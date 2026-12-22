@@ -1,6 +1,6 @@
 //! Unified facade over runtime discovery, driver lookup and verified handles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,23 +10,23 @@ use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
 use crate::handles::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
 use crate::manifest::{Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
-use crate::supervise::Supervisor;
 use crate::{
-    Attestation, Capabilities, CapabilitySupportSet, Driver, FrameSink, ModelCatalog,
-    PermissionMode, ProbeReport, PureReasoningSupport, Session, SessionHandle, SessionOptions,
-    SessionProfile, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, FrameSink,
+    ModelCatalog, ProbeReport, PureReasoningSupport, Sdk, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
 };
 
-pub(crate) const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 type DriverEntries = Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>;
+type HostAuthStates = Arc<Mutex<HashMap<(RuntimeHandle, String), CapabilitySupport>>>;
 
 /// One hub over a runtime registry and an ordered driver set.
 #[derive(Clone)]
 pub struct AgentsHub {
     registry: RuntimeRegistry,
     drivers: DriverEntries,
+    host_auth: HostAuthStates,
     registered_acp_agents: Arc<tokio::sync::Mutex<BTreeMap<String, (AcpAgentSpec, RuntimeHandle)>>>,
     cwd: PathBuf,
 }
@@ -65,6 +65,7 @@ impl AgentsHub {
         let hub = Self {
             registry: RuntimeRegistry::new(),
             drivers: Arc::new(Mutex::new(Vec::new())),
+            host_auth: Arc::new(Mutex::new(HashMap::new())),
             registered_acp_agents: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             cwd: cwd.into(),
         };
@@ -105,7 +106,8 @@ impl AgentsHub {
     /// Resolves the first driver matching the transport identity; a miss is `UNSUPPORTED`.
     ///
     /// # Errors
-    /// Returns `UNSUPPORTED` when no registered driver serves the transport.
+    /// Returns `UNSUPPORTED` when no registered driver serves the transport; the
+    /// message names the Cargo feature that supplies one.
     pub fn driver(&self, transport: &Transport) -> Result<Arc<dyn Driver>, Refused> {
         self.drivers
             .lock()
@@ -113,7 +115,7 @@ impl AgentsHub {
             .iter()
             .find(|(candidate, _)| same_transport(candidate, transport))
             .map(|(_, driver)| driver.clone())
-            .ok_or_else(|| Refusal::Unsupported.into())
+            .ok_or_else(|| missing_driver(transport))
     }
 
     /// Resolves a token that was issued by this hub's runtime registry.
@@ -146,7 +148,15 @@ impl AgentsHub {
     /// Returns `INTERNAL` when the built-in manifest is invalid.
     pub async fn discover(&self, env: &ProbeEnv) -> Result<DiscoveryReport, Refused> {
         let manifest = self.manifest()?;
-        Ok(Discovery::run(&manifest, env, &Supervisor::new(), &self.registry).await)
+        Ok(Discovery::run(&manifest, env, &self.registry).await)
+    }
+
+    /// Runs discovery with the current process `ProbeEnv::current()`.
+    ///
+    /// # Errors
+    /// Returns `INTERNAL` when the built-in manifest is invalid.
+    pub async fn discover_default(&self) -> Result<DiscoveryReport, Refused> {
+        self.discover(&ProbeEnv::current()).await
     }
 
     /// Registers a custom ACP agent subprocess after validation and trust checks.
@@ -183,78 +193,96 @@ impl AgentsHub {
                 args: spec.argv.clone(),
             },
         }];
-        let manifest = Manifest {
-            version: 2,
-            entries: vec![Entry {
-                id: spec.id.clone(),
-                display_name: None,
-                command: Some(spec.program.clone()),
-                aliases: Vec::new(),
-                bindings: bindings.clone(),
-                catalog: None,
-                probe: None,
-            }],
-        };
-        let staging = RuntimeRegistry::new();
-        let report = Discovery::run(&manifest, env, &Supervisor::new(), &staging).await;
-        let verdict = report
-            .candidates
-            .into_iter()
-            .next()
-            .map(|(_, verdict)| verdict);
-        let handle = match verdict {
-            Some(Discovered::Verified(staged)) => {
-                let program = staging
-                    .resolve(&staged)
-                    .map_err(|_| {
-                        refusal(
-                            Refusal::UntrustedFile,
-                            &spec.id,
-                            "program or shebang interpreter is not a trusted file",
-                        )
-                    })?
-                    .canonical
-                    .clone();
-                let verified = VerifiedRuntime::verify(spec.id.clone(), bindings, None, &program)
-                    .map_err(|_| {
-                    refusal(
-                        Refusal::UntrustedFile,
-                        &spec.id,
-                        "program or shebang interpreter is not a trusted file",
-                    )
-                })?;
-                self.registry
-                    .issue(verified.with_launch(spec.client_info.clone(), spec.env_keys.clone()))
-            }
-            Some(Discovered::NotInstalled) => {
-                return Err(refusal(
-                    Refusal::NotInstalled,
-                    &spec.id,
-                    "program is not installed on the login PATH",
-                ));
-            }
-            Some(Discovered::ProbeFailed(_)) => {
-                return Err(refusal(
-                    Refusal::ProbeFailed,
-                    &spec.id,
-                    "login PATH resolution probe failed",
-                ));
-            }
-            Some(Discovered::UntrustedFile(_)) => {
-                return Err(refusal(
+        let verified = if std::path::Path::new(&spec.program).is_absolute() {
+            VerifiedRuntime::verify(
+                spec.id.clone(),
+                bindings,
+                None,
+                std::path::Path::new(&spec.program),
+            )
+            .map_err(|_| {
+                refusal(
                     Refusal::UntrustedFile,
                     &spec.id,
                     "program or shebang interpreter is not a trusted file",
-                ));
-            }
-            None => {
-                return Err(refusal(
-                    Refusal::ProbeFailed,
-                    &spec.id,
-                    "login PATH resolution produced no verdict",
-                ));
+                )
+            })?
+        } else {
+            let manifest = Manifest {
+                version: 2,
+                entries: vec![Entry {
+                    id: spec.id.clone(),
+                    display_name: None,
+                    command: Some(spec.program.clone()),
+                    aliases: Vec::new(),
+                    bindings: bindings.clone(),
+                    catalog: None,
+                    probe: None,
+                }],
+            };
+            let staging = RuntimeRegistry::new();
+            let report = Discovery::run(&manifest, env, &staging).await;
+            let verdict = report
+                .candidates
+                .into_iter()
+                .next()
+                .map(|(_, verdict)| verdict);
+            match verdict {
+                Some(Discovered::Verified(staged)) => {
+                    let program = staging
+                        .resolve(&staged)
+                        .map_err(|_| {
+                            refusal(
+                                Refusal::UntrustedFile,
+                                &spec.id,
+                                "program or shebang interpreter is not a trusted file",
+                            )
+                        })?
+                        .canonical
+                        .clone();
+                    VerifiedRuntime::verify(spec.id.clone(), bindings, None, &program).map_err(
+                        |_| {
+                            refusal(
+                                Refusal::UntrustedFile,
+                                &spec.id,
+                                "program or shebang interpreter is not a trusted file",
+                            )
+                        },
+                    )?
+                }
+                Some(Discovered::NotInstalled) => {
+                    return Err(refusal(
+                        Refusal::NotInstalled,
+                        &spec.id,
+                        "program is not installed on the login PATH",
+                    ));
+                }
+                Some(Discovered::ProbeFailed(_)) => {
+                    return Err(refusal(
+                        Refusal::ProbeFailed,
+                        &spec.id,
+                        "login PATH resolution probe failed",
+                    ));
+                }
+                Some(Discovered::UntrustedFile(_)) => {
+                    return Err(refusal(
+                        Refusal::UntrustedFile,
+                        &spec.id,
+                        "program or shebang interpreter is not a trusted file",
+                    ));
+                }
+                None => {
+                    return Err(refusal(
+                        Refusal::ProbeFailed,
+                        &spec.id,
+                        "login PATH resolution produced no verdict",
+                    ));
+                }
             }
         };
+        let handle = self
+            .registry
+            .issue(verified.with_launch(spec.client_info.clone()));
         registered.insert(spec.id.clone(), (spec, handle.clone()));
         Ok(handle)
     }
@@ -365,7 +393,74 @@ impl AgentsHub {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let driver = self.profile_driver(runtime, profile)?;
-        driver.probe(runtime, &self.registry, profile).await
+        let binding = self
+            .registry
+            .resolve(runtime)?
+            .binding_for_profile(profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?
+            .id
+            .clone();
+        let result = driver.probe(runtime, &self.registry, profile).await;
+        match &result {
+            Ok(report) => self.record_host_auth(runtime, &binding, report.host_auth),
+            Err(error) if error.code == Refusal::HostAuthUnavailable => {
+                self.record_host_auth(runtime, &binding, CapabilitySupport::ProtocolUnsupported);
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Returns the host authentication observed for the binding owning `profile`.
+    ///
+    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without
+    /// a binding owning the profile or a driver admitting it.
+    pub(crate) fn host_auth_support_for(
+        &self,
+        runtime: &RuntimeHandle,
+        profile: SessionProfile,
+    ) -> Result<CapabilitySupport, Refused> {
+        self.profile_driver(runtime, profile)?;
+        let verified = self.registry.resolve(runtime)?;
+        let binding = verified
+            .binding_for_profile(profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        Ok(self
+            .host_auth
+            .lock()
+            .expect("host auth registry poisoned")
+            .get(&(runtime.clone(), binding.id.clone()))
+            .copied()
+            .unwrap_or(CapabilitySupport::Unobserved))
+    }
+
+    fn record_host_auth(&self, runtime: &RuntimeHandle, binding: &str, support: CapabilitySupport) {
+        if support == CapabilitySupport::Unobserved {
+            return;
+        }
+        self.host_auth
+            .lock()
+            .expect("host auth registry poisoned")
+            .insert((runtime.clone(), binding.to_owned()), support);
+    }
+
+    fn record_open_auth_failure(
+        &self,
+        runtime: &RuntimeHandle,
+        profile: SessionProfile,
+        error: &Refused,
+    ) {
+        if error.code != Refusal::HostAuthUnavailable {
+            return;
+        }
+        if let Ok(verified) = self.registry.resolve(runtime)
+            && let Some(binding) = verified.binding_for_profile(profile)
+        {
+            self.record_host_auth(runtime, &binding.id, CapabilitySupport::ProtocolUnsupported);
+        }
     }
 
     /// Reads the model catalog through the verified host catalog binding only.
@@ -397,51 +492,118 @@ impl AgentsHub {
         runtime: &RuntimeHandle,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        let mut options = options;
+        if options.cwd.as_os_str().is_empty() {
+            options.cwd = self.cwd.clone();
+        }
         let cwd = canonical_cwd(&options.cwd)?;
         let driver = self.profile_driver(runtime, options.profile)?;
-        if options.profile != SessionProfile::Agentic
-            && (options.permission_mode != PermissionMode::DenyAll
-                || options.resume.is_some()
-                || !options.mcp_servers.is_empty())
-        {
-            return Err(Refusal::InvalidInput.into());
-        }
-        if options.profile == SessionProfile::PureReasoning && options.model.is_some() {
-            return Err(Refusal::InvalidInput.into());
-        }
-        if options
-            .timeout
-            .is_some_and(|timeout| timeout.is_zero() || timeout > MAX_TURN_TIMEOUT)
-        {
-            return Err(Refusal::InvalidInput.into());
-        }
-        let declared = driver.declared();
-        if options.profile == SessionProfile::Agentic
-            && options.permission_mode == PermissionMode::AllowAll
-            && !declared.permission_policy
-        {
-            return Err(Refusal::Unsupported.into());
-        }
-        if options.model.is_some() && !driver.supports_model_selection() {
-            return Err(Refusal::Unsupported.into());
-        }
-        crate::contracts::validate_session_options(&*driver, &options)?;
-        let timeout = options.timeout;
-        let mut options = options;
         options.cwd = cwd;
-        let session = driver.open(runtime, &self.registry, options).await?;
-        Ok(Box::new(BoundedSession {
-            inner: session,
-            timeout,
-            admission: tokio::sync::Mutex::new(()),
-        }))
+        let profile = options.profile;
+        crate::contracts::validate_admission(&*driver, &options)?;
+        let session = driver
+            .open(runtime, &self.registry, options)
+            .await
+            .inspect_err(|error| {
+                self.record_open_auth_failure(runtime, profile, error);
+            })?;
+        let binding = self
+            .registry
+            .resolve(runtime)?
+            .binding_for_profile(profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?
+            .id
+            .clone();
+        Ok(Box::new(BoundedSession::new(session, None).with_auth(
+            Arc::clone(&self.host_auth),
+            runtime.clone(),
+            binding,
+        )))
     }
 }
 
-struct BoundedSession {
+struct AuthRecorder {
+    host_auth: HostAuthStates,
+    runtime: RuntimeHandle,
+    binding: String,
+}
+
+impl AuthRecorder {
+    fn record_failure(&self, error: &Refused) {
+        if error.code == Refusal::HostAuthUnavailable {
+            self.host_auth
+                .lock()
+                .expect("host auth registry poisoned")
+                .insert(
+                    (self.runtime.clone(), self.binding.clone()),
+                    CapabilitySupport::ProtocolUnsupported,
+                );
+        }
+    }
+
+    fn record_success(&self) {
+        self.host_auth
+            .lock()
+            .expect("host auth registry poisoned")
+            .insert(
+                (self.runtime.clone(), self.binding.clone()),
+                CapabilitySupport::Supported,
+            );
+    }
+}
+
+pub(crate) struct BoundedSession {
     inner: Box<dyn Session>,
     timeout: Option<Duration>,
     admission: tokio::sync::Mutex<()>,
+    auth: Option<AuthRecorder>,
+}
+
+impl BoundedSession {
+    pub(crate) fn new(inner: Box<dyn Session>, timeout: Option<Duration>) -> Self {
+        Self {
+            inner,
+            timeout,
+            admission: tokio::sync::Mutex::new(()),
+            auth: None,
+        }
+    }
+
+    pub(crate) fn with_auth(
+        mut self,
+        host_auth: HostAuthStates,
+        runtime: RuntimeHandle,
+        binding: String,
+    ) -> Self {
+        self.auth = Some(AuthRecorder {
+            host_auth,
+            runtime,
+            binding,
+        });
+        self
+    }
+
+    fn record_auth_failure(&self, error: &Refused) {
+        if let Some(auth) = &self.auth {
+            auth.record_failure(error);
+        }
+    }
+
+    fn record_auth_success(&self) {
+        if let Some(auth) = &self.auth {
+            auth.record_success();
+        }
+    }
+
+    fn record_auth_outcome(&self, result: &Result<TurnOutcome, Refused>) {
+        match result {
+            Ok(outcome) if matches!(outcome.stop, StopReason::EndTurn) => {
+                self.record_auth_success();
+            }
+            Ok(_) => {}
+            Err(error) => self.record_auth_failure(error),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -463,31 +625,22 @@ impl Session for BoundedSession {
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
-        self.inner.attest().await
+        let result = self.inner.attest().await;
+        match &result {
+            Ok(_) => self.record_auth_success(),
+            Err(error) => self.record_auth_failure(error),
+        }
+        result
     }
 
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        if let TurnRequest::StructuredShot(task) = &request
-            && task
-                .deadline
-                .is_some_and(|deadline| deadline.is_zero() || deadline > MAX_TURN_TIMEOUT)
-        {
-            return Err(Refusal::InvalidInput.into());
-        }
-        let bound = match (self.timeout, &request) {
-            (Some(timeout), TurnRequest::StructuredShot(task)) => Some(
-                task.deadline
-                    .map_or(timeout, |deadline| timeout.min(deadline)),
-            ),
-            (Some(timeout), _) => Some(timeout),
-            (None, TurnRequest::StructuredShot(task)) => task.deadline,
-            (None, _) => None,
-        };
-        let deadline = bound.map(|bound| tokio::time::Instant::now() + bound);
+        let deadline = self
+            .timeout
+            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
         let _admission = match deadline {
             Some(deadline) => {
                 tokio::select! {
@@ -501,7 +654,9 @@ impl Session for BoundedSession {
             None => self.admission.lock().await,
         };
         let Some(deadline) = deadline else {
-            return self.inner.turn(request, sink).await;
+            let result = self.inner.turn(request, sink).await;
+            self.record_auth_outcome(&result);
+            return result;
         };
         if tokio::time::Instant::now() >= deadline {
             return Err(Refusal::Timeout.into());
@@ -510,7 +665,10 @@ impl Session for BoundedSession {
         tokio::pin!(turn);
         tokio::select! {
             biased;
-            result = &mut turn => result,
+            result = &mut turn => {
+                self.record_auth_outcome(&result);
+                result
+            }
             () = tokio::time::sleep_until(deadline) => {
                 let cancel = self.inner.cancel();
                 tokio::pin!(cancel);
@@ -561,6 +719,41 @@ impl Session for BoundedSession {
     }
 }
 
+/// Maps a transport with no registered driver to an actionable `UNSUPPORTED` refusal.
+fn missing_driver(transport: &Transport) -> Refused {
+    let feature = match transport {
+        Transport::Acp { .. } => Some("acp"),
+        Transport::NativeSdk {
+            sdk: Sdk::Claude, ..
+        } => Some("claude"),
+        Transport::NativeSdk {
+            sdk: Sdk::Codex, ..
+        } => Some("codex"),
+        Transport::NativeSdk { sdk: Sdk::Dsh, .. } => Some("dsh"),
+        Transport::Rpc { protocol, .. } if protocol == "omp-rpc" => Some("omp-rpc"),
+        Transport::Rpc { protocol, .. } if protocol == "pi-rpc" => Some("pi-rpc"),
+        Transport::Headless { protocol, .. } if protocol == "omp-headless" => {
+            Some("omp-structured-shot")
+        }
+        Transport::Rpc { .. } | Transport::Headless { .. } => None,
+    };
+    let message = feature.map_or_else(
+        || {
+            "no driver registered for transport; enable the Cargo feature for this transport or register_driver".to_owned()
+        },
+        |feature| {
+            format!(
+                "no driver registered for transport; enable the Cargo feature `{feature}` or register_driver"
+            )
+        },
+    );
+    Refused {
+        code: Refusal::Unsupported,
+        message,
+        source: None,
+    }
+}
+
 /// Canonicalizes an effective session working directory; missing or non-directory paths are `INVALID_INPUT`.
 ///
 /// # Errors
@@ -590,6 +783,7 @@ pub fn same_transport(a: &Transport, b: &Transport) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classify;
     use crate::manifest::{CatalogBinding, ProfileBinding};
     use crate::refusal::Refused;
     use crate::{
@@ -644,6 +838,8 @@ mod tests {
         structured_shot: StructuredShotSupport,
         catalogs: Vec<CatalogSource>,
         open_code: Option<Refusal>,
+        probe_auth: CapabilitySupport,
+        probe_error: Option<Refusal>,
     }
 
     #[async_trait::async_trait]
@@ -687,6 +883,13 @@ mod tests {
             _registry: &RuntimeRegistry,
             profile: SessionProfile,
         ) -> Result<ProbeReport, Refused> {
+            if let Some(code) = self.probe_error {
+                return Err(Refused {
+                    code,
+                    message: "stub probe".to_owned(),
+                    source: None,
+                });
+            }
             Ok(ProbeReport {
                 runtime: runtime.clone(),
                 driver: self.id(),
@@ -696,6 +899,7 @@ mod tests {
                 supported_profiles: self.profiles.clone(),
                 pure_reasoning_support: self.pure_reasoning,
                 structured_shot_support: self.structured_shot,
+                host_auth: self.probe_auth,
                 handshake: Duration::ZERO,
             })
         }
@@ -730,6 +934,92 @@ mod tests {
         }
     }
 
+    struct ReadyDriver {
+        id: DriverId,
+        transport: Transport,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for ReadyDriver {
+        fn id(&self) -> DriverId {
+            self.id
+        }
+
+        fn transport(&self) -> Transport {
+            self.transport.clone()
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Ok(Box::new(ReadySession))
+        }
+    }
+
+    struct ReadySession;
+
+    #[async_trait::async_trait]
+    impl Session for ReadySession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage: None,
+            })
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
     fn acp_driver(open_code: Option<Refusal>) -> StubDriver {
         StubDriver {
             transport: acp_transport(),
@@ -743,6 +1033,8 @@ mod tests {
             structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             catalogs: Vec::new(),
             open_code,
+            probe_auth: CapabilitySupport::Unobserved,
+            probe_error: None,
         }
     }
 
@@ -759,6 +1051,8 @@ mod tests {
             structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             catalogs: vec![CatalogSource::OmpRpcAvailableModels],
             open_code,
+            probe_auth: CapabilitySupport::Unobserved,
+            probe_error: None,
         }
     }
 
@@ -838,6 +1132,245 @@ mod tests {
                 .expect_err("missing binding")
                 .code,
             Refusal::Unsupported
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_dependent_turn_success_records_host_auth_across_drivers() {
+        for (id, transport) in [
+            (DriverId::Acp, Transport::Acp { args: Vec::new() }),
+            (
+                DriverId::Claude,
+                Transport::NativeSdk {
+                    sdk: Sdk::Claude,
+                    args: Vec::new(),
+                },
+            ),
+            (
+                DriverId::Codex,
+                Transport::NativeSdk {
+                    sdk: Sdk::Codex,
+                    args: Vec::new(),
+                },
+            ),
+            (
+                DriverId::Dsh,
+                Transport::NativeSdk {
+                    sdk: Sdk::Dsh,
+                    args: Vec::new(),
+                },
+            ),
+            (
+                DriverId::OmpRpc,
+                Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            ),
+            (
+                DriverId::OmpStructuredShot,
+                Transport::Headless {
+                    protocol: "omp-headless".to_owned(),
+                    args: Vec::new(),
+                },
+            ),
+            (
+                DriverId::PiRpc,
+                Transport::Rpc {
+                    protocol: "pi-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            ),
+        ] {
+            let hub = AgentsHub::with_drivers(
+                vec![Arc::new(ReadyDriver {
+                    id,
+                    transport: transport.clone(),
+                })],
+                std::env::temp_dir(),
+            );
+            let verified = VerifiedRuntime::verify(
+                "host".to_owned(),
+                vec![ProfileBinding::new(
+                    "agentic".to_owned(),
+                    vec![SessionProfile::Agentic],
+                    transport,
+                )],
+                None,
+                Path::new("/bin/sh"),
+            )
+            .expect("verify fixture host");
+            let runtime = hub.registry().issue(verified);
+            let session = hub
+                .open_session(
+                    &runtime,
+                    SessionOptions::new(std::env::temp_dir()).with_profile(SessionProfile::Agentic),
+                )
+                .await
+                .expect("open ready session");
+            assert_eq!(
+                hub.host_auth_support_for(&runtime, SessionProfile::Agentic)
+                    .expect("initial auth state"),
+                CapabilitySupport::Unobserved,
+                "{id:?}"
+            );
+            let mut sink = Vec::new();
+            let outcome = session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "hello".to_owned(),
+                    },
+                    &mut sink,
+                )
+                .await
+                .expect("successful ready turn");
+            assert_eq!(outcome.stop, StopReason::EndTurn, "{id:?}");
+            assert_eq!(
+                hub.host_auth_support_for(&runtime, SessionProfile::Agentic)
+                    .expect("ready auth state"),
+                CapabilitySupport::Supported,
+                "{id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unobserved_host_auth_does_not_overwrite_known_state() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(acp_driver(None)), Arc::new(rpc_driver(None))],
+            std::env::temp_dir(),
+        );
+        let runtime = issue(&hub.registry, bindings(), None);
+        hub.record_host_auth(&runtime, "pure_reasoning", CapabilitySupport::Supported);
+        hub.record_host_auth(&runtime, "pure_reasoning", CapabilitySupport::Unobserved);
+        assert_eq!(
+            hub.host_auth_support_for(&runtime, SessionProfile::PureReasoning)
+                .expect("cached auth"),
+            CapabilitySupport::Supported
+        );
+    }
+
+    #[tokio::test]
+    async fn host_auth_cache_defaults_unobserved_and_tracks_probe_evidence_per_runtime() {
+        let mut driver = rpc_driver(None);
+        driver.probe_auth = CapabilitySupport::Supported;
+        let hub = AgentsHub::with_drivers(vec![Arc::new(driver)], std::env::temp_dir());
+        let runtime = issue(&hub.registry, bindings(), None);
+        let other_runtime = issue(&hub.registry, bindings(), None);
+        let entry = Entry {
+            id: "omp".to_owned(),
+            display_name: None,
+            command: Some("omp".to_owned()),
+            aliases: Vec::new(),
+            bindings: vec![ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![SessionProfile::PureReasoning],
+                transport: rpc_transport(),
+            }],
+            catalog: None,
+            probe: None,
+        };
+        let before = classify(&entry, &Discovered::Verified(runtime.clone()), &hub);
+        assert_eq!(
+            before.profile_bindings[0].host_auth,
+            CapabilitySupport::Unobserved
+        );
+        assert_eq!(
+            hub.supported_profiles(&runtime).expect("profiles"),
+            vec![SessionProfile::PureReasoning]
+        );
+        assert_eq!(
+            hub.structured_shot_support_for(&runtime, SessionProfile::PureReasoning)
+                .expect("structured support"),
+            StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+        );
+
+        let report = hub
+            .probe_for(&runtime, SessionProfile::PureReasoning)
+            .await
+            .expect("authenticated probe");
+        assert_eq!(report.host_auth, CapabilitySupport::Supported);
+        assert_eq!(
+            hub.host_auth_support_for(&runtime, SessionProfile::PureReasoning)
+                .expect("cached auth"),
+            CapabilitySupport::Supported
+        );
+        assert_eq!(
+            hub.host_auth_support_for(&other_runtime, SessionProfile::PureReasoning)
+                .expect("other runtime auth"),
+            CapabilitySupport::Unobserved
+        );
+        let after = classify(&entry, &Discovered::Verified(runtime.clone()), &hub);
+        assert_eq!(
+            after.profile_bindings[0].host_auth,
+            CapabilitySupport::Supported
+        );
+    }
+
+    #[tokio::test]
+    async fn host_auth_cache_records_only_explicit_auth_failures() {
+        let mut auth_driver = rpc_driver(None);
+        auth_driver.probe_error = Some(Refusal::HostAuthUnavailable);
+        let auth_hub = AgentsHub::with_drivers(vec![Arc::new(auth_driver)], std::env::temp_dir());
+        let auth_runtime = issue(&auth_hub.registry, bindings(), None);
+        assert_eq!(
+            auth_hub
+                .probe_for(&auth_runtime, SessionProfile::PureReasoning)
+                .await
+                .expect_err("auth probe refuses")
+                .code,
+            Refusal::HostAuthUnavailable
+        );
+        assert_eq!(
+            auth_hub
+                .host_auth_support_for(&auth_runtime, SessionProfile::PureReasoning)
+                .expect("auth state"),
+            CapabilitySupport::ProtocolUnsupported
+        );
+
+        let mut generic_driver = rpc_driver(None);
+        generic_driver.probe_error = Some(Refusal::ProtocolError);
+        let generic_hub =
+            AgentsHub::with_drivers(vec![Arc::new(generic_driver)], std::env::temp_dir());
+        let generic_runtime = issue(&generic_hub.registry, bindings(), None);
+        assert_eq!(
+            generic_hub
+                .probe_for(&generic_runtime, SessionProfile::PureReasoning)
+                .await
+                .expect_err("generic probe refuses")
+                .code,
+            Refusal::ProtocolError
+        );
+        assert_eq!(
+            generic_hub
+                .host_auth_support_for(&generic_runtime, SessionProfile::PureReasoning)
+                .expect("generic auth state"),
+            CapabilitySupport::Unobserved
+        );
+
+        let open_hub = AgentsHub::with_drivers(
+            vec![Arc::new(rpc_driver(Some(Refusal::HostAuthUnavailable)))],
+            std::env::temp_dir(),
+        );
+        let open_runtime = issue(&open_hub.registry, bindings(), None);
+        let cwd = tempfile::tempdir().expect("cwd");
+        assert_eq!(
+            open_hub
+                .open_session(
+                    &open_runtime,
+                    SessionOptions::new(cwd.path()).with_profile(SessionProfile::PureReasoning),
+                )
+                .await
+                .err()
+                .expect("auth open refuses")
+                .code,
+            Refusal::HostAuthUnavailable
+        );
+        assert_eq!(
+            open_hub
+                .host_auth_support_for(&open_runtime, SessionProfile::PureReasoning)
+                .expect("open auth state"),
+            CapabilitySupport::ProtocolUnsupported
         );
     }
 

@@ -22,6 +22,7 @@ thread_local! {
 
 /// A shell dialect with a supported batch-probe script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProbeShell {
     /// Zsh.
     Zsh,
@@ -35,48 +36,154 @@ pub enum ProbeShell {
 
 /// Caller-owned identity and timing for a discovery batch.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ProbeEnv {
-    /// Absolute login-shell executable.
+    /// Login-shell executable used only by explicit shell probing.
     pub shell: PathBuf,
-    /// Isolated HOME used for shell startup files.
+    /// Caller HOME used for PATH enrichment and isolated only for opt-in shell probing.
     pub home: PathBuf,
     /// Current user id used by the file trust rules.
     pub uid: u32,
-    /// Maximum duration of the shell batch.
+    /// Maximum duration of an opt-in shell batch.
     pub deadline: Duration,
-    /// Caller environment overrides used for PATH enrichment.
+    /// Caller environment overrides; `PATH` selects the pure-Rust scan path when supplied.
     pub env: HashMap<String, String>,
 }
 
-/// One shell attempt, including the `/bin/sh` fallback.
+impl ProbeEnv {
+    /// Creates an explicit discovery environment.
+    #[must_use]
+    pub fn new(
+        shell: impl Into<PathBuf>,
+        home: impl Into<PathBuf>,
+        uid: u32,
+        deadline: Duration,
+        env: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            shell: shell.into(),
+            home: home.into(),
+            uid,
+            deadline,
+            env,
+        }
+    }
+
+    /// Replaces the opt-in login shell.
+    #[must_use]
+    pub fn with_shell(mut self, shell: impl Into<PathBuf>) -> Self {
+        self.shell = shell.into();
+        self
+    }
+
+    /// Replaces the caller home directory.
+    #[must_use]
+    pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.home = home.into();
+        self
+    }
+
+    /// Replaces the current user id.
+    #[must_use]
+    pub fn with_uid(mut self, uid: u32) -> Self {
+        self.uid = uid;
+        self
+    }
+
+    /// Replaces the opt-in shell probe deadline.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// Replaces the caller environment overrides.
+    #[must_use]
+    pub fn with_env(mut self, env: HashMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// Captures the current process identity, HOME, shell and discovery variables.
+    #[must_use]
+    pub fn current() -> Self {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+        let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
+        let env = ["PATH", "VOLTA_HOME", "NVM_DIR"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+            .collect();
+        Self {
+            shell: PathBuf::from(shell),
+            home,
+            uid: rustix::process::geteuid().as_raw(),
+            deadline: Duration::from_secs(5),
+            env,
+        }
+    }
+}
+
+/// One discovery batch, including an opt-in `/bin/sh` fallback.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ShellAnswer {
-    /// A clean, nonce-framed batch.
+    /// A clean discovery batch.
     Clean(BatchProbe),
-    /// A failed shell attempt and its diagnostic.
+    /// A failed discovery batch and its diagnostic.
     Failed(ProbeFailure),
 }
 
-/// Verified framing from one batch.
+/// Verified candidates from one batch.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BatchProbe {
-    /// Shell that actually ran.
+    /// Shell dialect used by the batch; `Sh` also identifies a pure-Rust PATH scan.
     pub shell: ProbeShell,
-    /// Whether this was the `/bin/sh -c` fallback.
+    /// Whether this was an opt-in `/bin/sh -c` fallback; false for pure-Rust PATH scans.
     pub fallback: bool,
-    /// Wall time including shell cleanup.
+    /// Wall time for the batch.
     pub elapsed: Duration,
-    /// Command names paired with absolute paths reported by the shell.
+    /// Command names paired with absolute paths reported by the batch.
     pub found: Vec<(String, PathBuf)>,
+}
+
+impl BatchProbe {
+    /// Creates one verified discovery batch.
+    #[must_use]
+    pub fn new(
+        shell: ProbeShell,
+        fallback: bool,
+        elapsed: Duration,
+        found: Vec<(String, PathBuf)>,
+    ) -> Self {
+        Self {
+            shell,
+            fallback,
+            elapsed,
+            found,
+        }
+    }
 }
 
 /// A diagnostic that prevents treating absence as `NOT_INSTALLED`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ProbeFailure {
     /// Requested shell dialect.
     pub shell: ProbeShell,
     /// Human-readable failure detail.
     pub detail: String,
+}
+
+impl ProbeFailure {
+    /// Creates one discovery probe failure.
+    #[must_use]
+    pub fn new(shell: ProbeShell, detail: impl Into<String>) -> Self {
+        Self {
+            shell,
+            detail: detail.into(),
+        }
+    }
 }
 
 impl ProbeShell {
@@ -207,7 +314,7 @@ async fn run_batch(
         ("LANG".to_owned(), OsString::from("en_US.UTF-8")),
     ];
     let tree = match supervisor
-        .spawn(crate::supervise::SpawnSpec {
+        .spawn_isolated(crate::supervise::SpawnSpec {
             program,
             args: &args,
             cwd: &env.home,
@@ -489,7 +596,7 @@ fn resolve_shell(shell: ProbeShell, env: &ProbeEnv) -> Option<PathBuf> {
         .find(|path| trusted_file(path, env.uid).is_ok())
 }
 
-fn quote(value: &str) -> String {
+pub(super) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
@@ -535,25 +642,25 @@ mod tests {
                 .expect_err("non-executable")
                 .contains("not executable")
         );
-        for mode in [0o755, 0o775, 0o757] {
+        for mode in [0o755, 0o775] {
             fs::set_permissions(&executable, fs::Permissions::from_mode(mode)).expect("set mode");
             let result = trusted_file(&executable, current_uid());
-            if mode == 0o755 {
-                assert!(result.is_ok(), "{result:?}");
-                if current_uid() != 0 {
-                    assert!(
-                        trusted_file(&executable, current_uid() + 1)
-                            .expect_err("wrong owner")
-                            .contains("foreign owner")
-                    );
-                }
-            } else {
-                assert!(
-                    result
-                        .expect_err("writable file")
-                        .contains("group or other writable")
-                );
-            }
+            assert!(result.is_ok(), "{result:?}");
+        }
+        if current_uid() != 0 {
+            assert!(
+                trusted_file(&executable, current_uid() + 1)
+                    .expect_err("wrong owner")
+                    .contains("foreign owner")
+            );
+        }
+        for mode in [0o757, 0o777] {
+            fs::set_permissions(&executable, fs::Permissions::from_mode(mode)).expect("set mode");
+            assert!(
+                trusted_file(&executable, current_uid())
+                    .expect_err("world-writable file")
+                    .contains("world writable")
+            );
         }
     }
 
@@ -675,8 +782,7 @@ mod tests {
     }
 
     fn current_uid() -> u32 {
-        use rustix::process::geteuid;
-        geteuid().as_raw()
+        ProbeEnv::current().uid
     }
 
     #[test]

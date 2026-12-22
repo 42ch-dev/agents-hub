@@ -11,6 +11,7 @@ use crate::{CatalogSource, SessionProfile, Transport};
 /// A versioned collection of declarative harness entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Manifest {
     /// Schema version; currently only version 2 is accepted.
     #[serde(default = "version_two")]
@@ -23,6 +24,7 @@ pub struct Manifest {
 /// A declarative harness entry, without terminal or interactive state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Entry {
     /// Stable candidate id.
     pub id: String,
@@ -49,6 +51,7 @@ pub struct Entry {
 /// One ordered profile binding and its transport recipe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ProfileBinding {
     /// Binding identifier, unique within one host entry.
     pub id: String,
@@ -61,6 +64,7 @@ pub struct ProfileBinding {
 /// A host-level read-only catalog recipe bound to one host binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub struct CatalogBinding {
     /// Binding identifier whose transport launches the catalog recipe.
     pub binding: String,
@@ -71,15 +75,87 @@ pub struct CatalogBinding {
 /// Shell selection for discovery; empty means all supported shells.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Probe {
     /// Shells to probe, in order.
     #[serde(default)]
     pub shells: Vec<ProbeShell>,
 }
 
+impl ProfileBinding {
+    /// Creates one ordered profile binding.
+    #[must_use]
+    pub fn new(id: String, profiles: Vec<SessionProfile>, transport: Transport) -> Self {
+        Self {
+            id,
+            profiles,
+            transport,
+        }
+    }
+
+    /// Replaces the binding identifier.
+    #[must_use]
+    pub fn with_id(mut self, id: String) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Replaces the bound execution profiles.
+    #[must_use]
+    pub fn with_profiles(mut self, profiles: Vec<SessionProfile>) -> Self {
+        self.profiles = profiles;
+        self
+    }
+
+    /// Replaces the transport recipe.
+    #[must_use]
+    pub fn with_transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
+    }
+}
+
+impl CatalogBinding {
+    /// Creates one host-level catalog binding.
+    #[must_use]
+    pub fn new(binding: String, source: CatalogSource) -> Self {
+        Self { binding, source }
+    }
+
+    /// Replaces the launch binding identifier.
+    #[must_use]
+    pub fn with_binding(mut self, binding: String) -> Self {
+        self.binding = binding;
+        self
+    }
+
+    /// Replaces the catalog recipe.
+    #[must_use]
+    pub fn with_source(mut self, source: CatalogSource) -> Self {
+        self.source = source;
+        self
+    }
+}
+
+impl Probe {
+    /// Creates explicit discovery shell options.
+    #[must_use]
+    pub fn new(shells: Vec<ProbeShell>) -> Self {
+        Self { shells }
+    }
+
+    /// Replaces the discovery shells.
+    #[must_use]
+    pub fn with_shells(mut self, shells: Vec<ProbeShell>) -> Self {
+        self.shells = shells;
+        self
+    }
+}
+
 /// A shell dialect supported by batch discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ProbeShell {
     /// POSIX shell syntax.
     Posix,
@@ -91,6 +167,7 @@ pub enum ProbeShell {
 
 /// User and application manifests layered over built-in entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Overrides {
     /// User-level overrides.
     pub user: Option<Manifest>,
@@ -98,8 +175,31 @@ pub struct Overrides {
     pub app: Option<Manifest>,
 }
 
+impl Overrides {
+    /// Creates user and application manifest layers.
+    #[must_use]
+    pub fn new(user: Option<Manifest>, app: Option<Manifest>) -> Self {
+        Self { user, app }
+    }
+
+    /// Replaces the user-level overrides.
+    #[must_use]
+    pub fn with_user(mut self, user: Option<Manifest>) -> Self {
+        self.user = user;
+        self
+    }
+
+    /// Replaces the application-level overrides.
+    #[must_use]
+    pub fn with_app(mut self, app: Option<Manifest>) -> Self {
+        self.app = app;
+        self
+    }
+}
+
 /// A manifest validation or override failure.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ManifestError {
     /// A normalized command or alias belongs to multiple entries.
     #[error("alias `{0}` belongs to more than one entry")]
@@ -188,6 +288,26 @@ fn validate_routes_with(
 }
 
 impl Manifest {
+    /// Creates a versioned manifest.
+    #[must_use]
+    pub fn new(version: u32, entries: Vec<Entry>) -> Self {
+        Self { version, entries }
+    }
+
+    /// Replaces the schema version.
+    #[must_use]
+    pub fn with_version(mut self, version: u32) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Replaces the manifest entries.
+    #[must_use]
+    pub fn with_entries(mut self, entries: Vec<Entry>) -> Self {
+        self.entries = entries;
+        self
+    }
+
     /// Parses JSON and rejects duplicate ids, ambiguous names and invalid routes.
     ///
     /// # Errors
@@ -301,6 +421,77 @@ impl Manifest {
 }
 
 impl Entry {
+    /// Creates one declarative harness entry.
+    #[must_use]
+    pub fn new(
+        id: String,
+        display_name: Option<String>,
+        command: Option<String>,
+        aliases: Vec<String>,
+        bindings: Vec<ProfileBinding>,
+        catalog: Option<CatalogBinding>,
+        probe: Option<Probe>,
+    ) -> Self {
+        Self {
+            id,
+            display_name,
+            command,
+            aliases,
+            bindings,
+            catalog,
+            probe,
+        }
+    }
+
+    /// Replaces the stable candidate id.
+    #[must_use]
+    pub fn with_id(mut self, id: String) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Replaces the human-readable name.
+    #[must_use]
+    pub fn with_display_name(mut self, display_name: Option<String>) -> Self {
+        self.display_name = display_name;
+        self
+    }
+
+    /// Replaces the executable name.
+    #[must_use]
+    pub fn with_command(mut self, command: Option<String>) -> Self {
+        self.command = command;
+        self
+    }
+
+    /// Replaces the alternative discovery names.
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: Vec<String>) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    /// Replaces the execution-profile bindings.
+    #[must_use]
+    pub fn with_bindings(mut self, bindings: Vec<ProfileBinding>) -> Self {
+        self.bindings = bindings;
+        self
+    }
+
+    /// Replaces the host-level catalog binding.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Option<CatalogBinding>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
+    /// Replaces the discovery probe options.
+    #[must_use]
+    pub fn with_probe(mut self, probe: Option<Probe>) -> Self {
+        self.probe = probe;
+        self
+    }
+
     /// Layers set fields from `override_` over this entry.
     ///
     /// `None` options and empty vectors inherit the existing value; the override bindings replace
@@ -460,24 +651,7 @@ mod tests {
             omp.bindings[2].transport,
             Transport::Headless {
                 protocol: "omp-headless".to_owned(),
-                args: [
-                    "-p",
-                    "--mode",
-                    "json",
-                    "--output-schema-mode",
-                    "strict",
-                    "--no-session",
-                    "--no-tools",
-                    "--no-extensions",
-                    "--no-skills",
-                    "--no-rules",
-                    "--no-context-files",
-                    "--no-lsp",
-                    "--no-title",
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+                args: Vec::new(),
             }
         );
         assert_eq!(
@@ -499,10 +673,7 @@ mod tests {
                 source: CatalogSource::CodexModelList,
             })
         );
-        assert_eq!(
-            entry("dsh").catalog.as_ref().map(|catalog| catalog.source),
-            Some(CatalogSource::DshDriverProfile)
-        );
+        assert!(entry("dsh").catalog.is_none());
         assert_eq!(
             entry("kimi").catalog.as_ref().map(|catalog| catalog.source),
             Some(CatalogSource::KimiProviderList)
@@ -518,11 +689,7 @@ mod tests {
             entry("pi").bindings[0].transport,
             Transport::Rpc {
                 protocol: "pi-rpc".to_owned(),
-                args: vec![
-                    "--mode".to_owned(),
-                    "rpc".to_owned(),
-                    "--no-session".to_owned(),
-                ],
+                args: Vec::new(),
             }
         );
     }
@@ -617,7 +784,7 @@ mod tests {
                 bindings: vec![replacement_binding.clone()],
                 catalog: Some(CatalogBinding {
                     binding: "other".to_owned(),
-                    source: CatalogSource::Fixture,
+                    source: CatalogSource::CodexModelList,
                 }),
                 probe: Some(Probe {
                     shells: vec![ProbeShell::Sh],
@@ -630,7 +797,7 @@ mod tests {
         assert_eq!(layered.bindings, vec![replacement_binding]);
         assert_eq!(
             layered.catalog.as_ref().map(|catalog| catalog.source),
-            Some(CatalogSource::Fixture)
+            Some(CatalogSource::CodexModelList)
         );
         assert_eq!(layered.probe.expect("probe").shells, vec![ProbeShell::Sh]);
 
@@ -679,7 +846,7 @@ mod tests {
         assert_eq!(resolved.entries[0].catalog, builtin.entries[0].catalog);
 
         let catalog_only = Manifest::parse_overrides(
-            r#"{"version":2,"entries":[{"id":"host","catalog":{"binding":"agentic","source":"fixture"}}]}"#,
+            r#"{"version":2,"entries":[{"id":"host","catalog":{"binding":"agentic","source":"codex_model_list"}}]}"#,
         )
         .expect("parse catalog-only override");
         assert!(catalog_only.entries[0].bindings.is_empty());
@@ -696,7 +863,7 @@ mod tests {
             resolved.entries[0].catalog,
             Some(CatalogBinding {
                 binding: "agentic".to_owned(),
-                source: CatalogSource::Fixture,
+                source: CatalogSource::CodexModelList,
             })
         );
 
@@ -735,7 +902,7 @@ mod tests {
         }
 
         let unknown_catalog = Manifest::parse_overrides(
-            r#"{"version":2,"entries":[{"id":"standalone","bindings":[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}}],"catalog":{"binding":"missing","source":"fixture"}}]}"#,
+            r#"{"version":2,"entries":[{"id":"standalone","bindings":[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}}],"catalog":{"binding":"missing","source":"codex_model_list"}}]}"#,
         )
         .expect("catalog binding check deferred");
         let error = resolve(

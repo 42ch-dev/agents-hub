@@ -26,13 +26,14 @@ For an in-repo app, add `"path": "../../crates/agents-hub-nshm"` alongside `vers
   registered Native Shell module name is `agents-hub`
   (`#[native_module("agents-hub")]` in `crates/agents-hub-nshm/src/lib.rs`); TypeScript
   therefore imports from `"agents-hub"`.
-- There is **no `all-drivers` feature** in `agents-hub-nshm`; list the driver features
-  you need explicitly.
-- `fixture` is a **test-only** feature that adds scripted fixture drivers for
-  `nsh test`; it is not a production harness driver.
+- `all-drivers` enables every built-in driver feature; `agents-hub-nshm` defaults to
+  `default = []` (slim) and accepts explicit driver features or `all-drivers`.
+- There is no `fixture` feature in the published crate; development Mock and latency
+  fixtures live in the non-published `crates/agents-hub-dev` crate.
 - Keep manifest grants minimal. The workbench grants only `${dataDir}` filesystem
-  writes and the optional `AGENTS_HUB_LOOPBACK_BASE_URL` and
-  `AGENTS_HUB_LOOPBACK_MODEL` environment variables.
+  writes and the optional `AGENTS_HUB_LOOPBACK_BASE_URL`,
+  `AGENTS_HUB_LOOPBACK_MODEL`, and dev-only `AGENTS_HUB_LOOPBACK_PROGRAM`
+  environment variables.
 
 ## Discover, probe and run a session
 
@@ -68,21 +69,20 @@ try {
 
   const runtime: RuntimeView | undefined = discovery.runtimes[0];
   if (runtime) {
-    const supportedProfiles: SessionProfileView[] = hub.supportedProfiles(runtime);
-    // supportedProfiles: "agentic" | "pure_reasoning" | "structured_shot"
-    const profile: SessionProfileView = "agentic"; // must be in supportedProfiles
-    const capabilities = hub.capabilitiesFor(runtime, profile);
+    // discovery.adaptations[].supportedProfiles lists host-supported profiles
+    const profile: SessionProfileView = "agentic"; // must be supported
+    const inspection = hub.inspectProfile(runtime, profile);
+    const capabilities = inspection.capabilities;
     // capabilities: streaming, cancel, permissionPolicy, mcpInjection, resume (booleans)
-    const support: CapabilitySupportView = hub.capabilitySupportFor(runtime, profile);
+    const support: CapabilitySupportView = inspection.support;
     // support: same five fields, each
     //   "supported" | "not_implemented" | "protocol_unsupported" | "unobserved"
-    const pureReasoningSupport: PureReasoningSupportView =
-      hub.pureReasoningSupportFor(runtime, profile);
+    const pureReasoningSupport: PureReasoningSupportView = inspection.pureReasoningSupport;
     // pureReasoningSupport: { zeroToolSeal, destinationAttestation }, each a
     //   CapabilitySupportView level
-    const structuredShotSupport: StructuredShotSupportView =
-      hub.structuredShotSupportFor(runtime, profile);
-    // structuredShotSupport: { outputSchema }, a CapabilitySupportView level
+    const structuredShotSupport: StructuredShotSupportView = inspection.structuredShotSupport;
+    // structuredShotSupport: { outputSchema }, a CapabilitySupportView level;
+    // inspection also carries supportsModelSelection and hostAuth ("unobserved" | "ready" | "unavailable")
 
     try {
       const probe = await hub.probeFor(runtime, profile);
@@ -106,7 +106,7 @@ try {
     // const catalog = await hub.listModels(runtime);
 
     const session = await hub.openSession(runtime, {
-      profile, // must be in hub.supportedProfiles(runtime)
+      profile, // must be in the discovery adaptation's supportedProfiles
       permissionMode: "allowAll", // requires capabilities.permissionPolicy; default is "denyAll"
       cwd: "/path/to/working-dir",
       timeoutMs: 30_000,
@@ -130,10 +130,9 @@ try {
         { profile: "agentic", prompt: "Summarize the repository" },
         (frame) => {
           frames.push(frame);
-          hub.ack(frame.seq);
         },
       );
-      console.log(outcome.stop.reason, outcome.stop.code);
+      console.log(outcome.stop.reason);
     } catch (error) {
       const refusal = AgentsHub.parseRefusal(error);
       if (refusal) console.error(refusal.code, refusal.message);
@@ -157,30 +156,27 @@ Call shapes:
   may override `cwd`).
 - `hub.discover()` returns opaque runtime handles plus `notInstalled`, `untrusted`,
   `probeFailed`, `spellings` and `adaptations`; it never returns executables or paths.
-- `hub.capabilitiesFor(runtime, profile)` is synchronous and returns the driver
-  bound to that profile's five declared core capability booleans (`streaming`,
-  `cancel`, `permissionPolicy`, `mcpInjection`, `resume`), the conservative
-  projection of the support levels (a bool is `true` only when its level is
-  `"supported"`). Profile-scoped queries resolve the verified binding owning
-  `profile`, then the driver matching that binding transport by `same_transport`;
-  a missing binding, missing driver or driver profile refusal throws `UNSUPPORTED`
-  (an unissued handle throws `UNKNOWN_RUNTIME`).
-- `hub.capabilitySupportFor(runtime, profile)` is synchronous and returns the
-  driver's `CapabilitySupportView` levels for the same five fields (`"supported"`,
-  `"not_implemented"`, `"protocol_unsupported"` or `"unobserved"` per capability).
-  `unobserved` means declared by the driver but not confirmed on this host; it is
-  not a failure, and hard probe failures or untrusted files remain `probe_failed`
-  adaptations or probe refusals. A `ready` `ProfileBindingView` row means a
-  verified installed runtime, a registered driver for the binding transport and a
-  driver admitting that profile, not that every capability is supported.
-- `hub.supportedProfiles(runtime)` is synchronous and host-level: it returns the
-  deduplicated `SessionProfileView[]` (`"agentic"`, `"pure_reasoning"`,
-  `"structured_shot"` in `SessionProfile::ALL` order) of verified binding profiles
-  whose registered driver admits them. `hub.pureReasoningSupportFor(runtime,
-  profile)` returns `PureReasoningSupportView { zeroToolSeal,
-  destinationAttestation }` and `hub.structuredShotSupportFor(runtime, profile)`
-  returns `StructuredShotSupportView { outputSchema }`; both mirror profile-query
-  refusals. Built-in drivers report `[agentic]` for `acp`, `claude`, `dsh` and
+- `hub.inspectProfile(runtime, profile)` is synchronous and returns one unified
+  `ProfileBindingView` row carrying `capabilities` (the five declared core
+  capability booleans: `streaming`, `cancel`, `permissionPolicy`, `mcpInjection`,
+  `resume`; a bool is `true` only when its level is `"supported"`),
+  `supportsModelSelection`, `support` (`CapabilitySupportView` levels:
+  `"supported"`, `"not_implemented"`, `"protocol_unsupported"` or `"unobserved"`
+  per capability), `pureReasoningSupport` (`PureReasoningSupportView { zeroToolSeal,
+  destinationAttestation }`), `structuredShotSupport` (`StructuredShotSupportView
+  { outputSchema }`) and `hostAuth` (`"unobserved" | "ready" | "unavailable"`).
+  Profile-scoped inspection resolves the verified binding owning `profile`; only a
+  profile with no binding row throws `UNSUPPORTED` (an unissued handle throws
+  `UNKNOWN_RUNTIME`). A missing or non-admitting driver returns an `unadapted`
+  row with `driver: null` and all-`unobserved` support. `unobserved` means declared
+  by the driver but not confirmed on this host, not a failure; hard probe failures or
+  untrusted files remain `probe_failed` adaptations or probe refusals. A `ready`
+  `ProfileBindingView` row means a verified installed runtime, a registered driver
+  for the binding transport and a driver admitting that profile, not that every
+  capability is supported. Separate capability/support query helpers are removed.
+  Host-level `supportedProfiles` come from `DiscoveryView.adaptations[].supportedProfiles`
+  (`"agentic"`, `"pure_reasoning"`, `"structured_shot"` in `SessionProfile::ALL`
+  order). Built-in drivers report `[agentic]` for `acp`, `claude`, `dsh` and
   `pi-rpc`, `[agentic, structured_shot]` for `codex`, `[pure_reasoning]` for
   `omp-rpc`, and `[structured_shot]` for `omp-structured-shot`. `omp-rpc` reports
   both PureReasoning levels `"supported"`; `codex` and `omp-structured-shot` report
@@ -240,15 +236,15 @@ Call shapes:
   `3_600_000` milliseconds.
 - `session.turn(request, onFrame)` streams sanitized `FrameView` events
   (`text`, `thought`, `tool_call`, `tool_call_update`, `status`) with a per-turn `seq`.
-  Call `hub.ack(frame.seq)` for each frame. `TurnRequestView` accepts `{ profile,
-  prompt, consent?, outputSchema?, deadlineMs? }`; `pure_reasoning` requires `consent`
-  (`{ provider, modelId, api, baseUrl }`), and `structured_shot` requires
-  `outputSchema`. `deadlineMs` is optional for `structured_shot`; when omitted, the
-  session timeout applies if present, otherwise the turn has no deadline. When
-  `hub.pureReasoningSupportFor(runtime, profile)` is not both
-  `"supported"` (every built-in driver except `omp-rpc`), `Session::prepare_turn`
-  runs `attest()` then `check_prelude()` and propagates the actual refusal instead
-  of a fixed code; the seal and prelude refusal semantics stay unchanged.
+  No acknowledgement call is used. `TurnRequestView` accepts `{ profile?, prompt,
+  consent?, outputSchema? }`; an omitted `profile` means the session's bound
+  profile; `pure_reasoning` requires `consent` (`{ provider, modelId, api,
+  baseUrl }`), and `structured_shot` requires `outputSchema`; the session's
+  `timeoutMs` is the sole overall turn bound. When the inspected
+  `pureReasoningSupport` is not both `"supported"` (every built-in driver except
+  `omp-rpc`), `Session::prepare_turn` runs `attest()` then `check_prelude()` and
+  propagates the actual refusal instead of a fixed code; the seal and prelude
+  refusal semantics stay unchanged.
 - `session.cancel()` requests cancellation during an active turn; `session.close()`
   returns a `ReclaimProofView` with `reason`, `leaderExit`, `treeExit`, `survivors`,
   `abort`, `cleanup`, `escalatedToKill` and `class`.

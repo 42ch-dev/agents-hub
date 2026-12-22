@@ -17,7 +17,6 @@ export type ProfileFilter = "all" | Profile;
 export type PolicyChoice = "none" | "allowAll" | "denyAll";
 export type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed" | "attention";
 
-export const STRUCTURED_SHOT_DEADLINE_MS = 30_000;
 export const MAX_FRAMES = 500;
 
 export type SessionInfo = {
@@ -171,8 +170,6 @@ function readonlyReasonCopy(readonlyReason: string | null): string {
       return t("readonly_reason.fixture_managed_destination");
     case "runtime_managed_destination":
       return t("readonly_reason.runtime_managed_destination");
-    case "driver_pinned_destination":
-      return t("readonly_reason.driver_pinned_destination");
     default:
       return readonlyReason;
   }
@@ -267,6 +264,8 @@ export function refusalCopy(code: RefusalCode): string {
       return t("refusal.INVALID_INPUT");
     case "HANDLE_CLOSED":
       return t("refusal.HANDLE_CLOSED");
+    case "HOST_AUTH_UNAVAILABLE":
+      return t("refusal.HOST_AUTH_UNAVAILABLE");
     case "INTERNAL":
       return t("refusal.INTERNAL");
   }

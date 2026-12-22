@@ -4,17 +4,19 @@ use std::collections::BTreeSet;
 
 use agents_hub::TurnFrame;
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropEnum, PropError, TsTypes};
+use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
-use serde_json::{Map, Value};
 
-pub(crate) const MAX_STRING_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_TOOL_NAME_BYTES: usize = 128;
 pub(crate) const MAX_TOOL_INPUT_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_FRAMES_PER_TURN: usize = 8192;
 pub(crate) const MAX_BYTES_PER_TURN: usize = 64 * 1024 * 1024;
 
 /// One ordered, allowlisted event delivered for a turn.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum FrameView {
     /// User-visible text.
     Text {
@@ -36,9 +38,9 @@ pub enum FrameView {
         seq: u64,
         /// Caller-visible call identifier.
         id: String,
-        /// Allowlisted tool name.
+        /// Validated tool name.
         name: String,
-        /// Sanitized structured tool input.
+        /// Exact structured tool input.
         input: Value,
     },
     /// New output from an existing tool call.
@@ -47,7 +49,7 @@ pub enum FrameView {
         seq: u64,
         /// Identifier of the original call.
         id: String,
-        /// Sanitized tool output.
+        /// Exact tool output.
         output: String,
     },
     /// A fixed kernel status.
@@ -106,6 +108,7 @@ fn value_bytes(value: &Value) -> usize {
 
 /// Fixed status vocabulary permitted to cross the boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StatusMessage {
     /// The turn is starting.
     Starting,
@@ -240,31 +243,27 @@ pub(crate) struct EventMapper {
 }
 
 impl EventMapper {
-    /// Maps one driver frame, substituting fixed status for unsafe input.
+    /// Maps one driver frame, validating opaque metadata and preserving payload content.
     pub(crate) fn map(&mut self, frame: TurnFrame) -> FrameView {
         self.sequence = self.sequence.saturating_add(1);
         let seq = self.sequence;
         match frame {
-            TurnFrame::Text { delta } => match sanitize_string(delta) {
-                Some(delta) => FrameView::Text { seq, delta },
-                None => failed(seq),
-            },
-            TurnFrame::Thought { delta } => match sanitize_string(delta) {
-                Some(delta) => FrameView::Thought { seq, delta },
-                None => failed(seq),
-            },
+            TurnFrame::Text { delta } => FrameView::Text { seq, delta },
+            TurnFrame::Thought { delta } => FrameView::Thought { seq, delta },
             TurnFrame::ToolCall { id, name, input } => {
-                let Some(id) = sanitize_string(id) else {
+                let Some(id) = sanitize_metadata(id) else {
                     return failed(seq);
                 };
-                let name = sanitize_tool_name(&name);
-                match sanitize_input(input) {
+                if !valid_tool_name(&name) {
+                    return failed(seq);
+                }
+                match validate_input(input) {
                     Some(input) => {
                         self.tool_calls.insert(id.clone());
                         FrameView::ToolCall {
                             seq,
                             id,
-                            name: name.to_owned(),
+                            name,
                             input,
                         }
                     }
@@ -272,7 +271,7 @@ impl EventMapper {
                 }
             }
             TurnFrame::ToolCallUpdate { id, output } => {
-                let Some(id) = sanitize_string(id) else {
+                let Some(id) = sanitize_metadata(id) else {
                     return failed(seq);
                 };
                 if !self.tool_calls.contains(&id) {
@@ -281,10 +280,7 @@ impl EventMapper {
                         message: StatusMessage::Failed,
                     };
                 }
-                match sanitize_string(output) {
-                    Some(output) => FrameView::ToolCallUpdate { seq, id, output },
-                    None => failed(seq),
-                }
+                FrameView::ToolCallUpdate { seq, id, output }
             }
             TurnFrame::Status { message } => {
                 let message = match message.as_str() {
@@ -297,6 +293,7 @@ impl EventMapper {
                 };
                 FrameView::Status { seq, message }
             }
+            _ => failed(seq),
         }
     }
 }
@@ -308,88 +305,38 @@ fn failed(seq: u64) -> FrameView {
     }
 }
 
-fn sanitize_tool_name(name: &str) -> &'static str {
-    match name {
-        "read" => "read",
-        "write" => "write",
-        "edit" => "edit",
-        "bash" => "bash",
-        "glob" => "glob",
-        "grep" => "grep",
-        "web_search" => "web_search",
-        "web_fetch" => "web_fetch",
-        "task" => "task",
-        _ => "tool",
-    }
+fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TOOL_NAME_BYTES
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
-fn sensitive_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    [
-        "password",
-        "authorization",
-        "path",
-        "cwd",
-        "env",
-        "api_key",
-        "apikey",
-        "secret",
-        "command",
-        "cmd",
-        "shell",
-        "argv",
-        "executable",
-    ]
-    .contains(&key.as_str())
-        || key.ends_with("_key")
-        || key.contains("token")
-        || key.contains("secret")
-}
-
-fn sanitize_input(input: Value) -> Option<Value> {
+fn validate_input(input: Value) -> Option<Value> {
     if serde_json::to_vec(&input).ok()?.len() > MAX_TOOL_INPUT_BYTES {
         return None;
     }
-    sanitize_json(input, 0)
+    valid_json_depth(&input, 0).then_some(input)
 }
 
-fn sanitize_json(value: Value, depth: usize) -> Option<Value> {
+fn valid_json_depth(value: &Value, depth: usize) -> bool {
     if depth > 64 {
-        return None;
+        return false;
     }
     match value {
-        value @ (Value::Null | Value::Bool(_)) => Some(value),
-        Value::Number(number) => {
-            if number.as_f64().is_some_and(f64::is_finite) {
-                Some(Value::Number(number))
-            } else {
-                None
-            }
-        }
-        Value::String(value) => sanitize_string(value).map(Value::String),
         Value::Array(values) => values
-            .into_iter()
-            .map(|value| sanitize_json(value, depth + 1))
-            .collect::<Option<Vec<_>>>()
-            .map(Value::Array),
-        Value::Object(values) => {
-            let mut sanitized = Map::new();
-            for (key, value) in values {
-                if sensitive_key(&key) {
-                    continue;
-                }
-                if key.len() > MAX_STRING_BYTES || unsafe_text(&key) {
-                    return None;
-                }
-                sanitized.insert(key, sanitize_json(value, depth + 1)?);
-            }
-            Some(Value::Object(sanitized))
-        }
+            .iter()
+            .all(|value| valid_json_depth(value, depth + 1)),
+        Value::Object(values) => values
+            .values()
+            .all(|value| valid_json_depth(value, depth + 1)),
+        _ => true,
     }
 }
 
-fn sanitize_string(value: String) -> Option<String> {
-    if value.len() > MAX_STRING_BYTES || unsafe_text(&value) {
+fn sanitize_metadata(value: String) -> Option<String> {
+    if value.len() > MAX_METADATA_BYTES || unsafe_text(&value) {
         return None;
     }
     Some(value)
@@ -532,23 +479,25 @@ mod tests {
     }
 
     #[test]
-    fn sanitizes_sensitive_fields_and_refuses_unsafe_values() {
+    fn preserves_tool_payloads_and_refuses_invalid_metadata() {
         let mut mapper = EventMapper::default();
+        let input = json!({
+            "nested": {"password": "literal", "auth_token": "literal", "keep": "yes"},
+            "path": "/Users/private/file",
+            "cwd": "/tmp/work",
+            "command": "printf \\\\"
+        });
         let safe = mapper.map(TurnFrame::ToolCall {
             id: "safe".to_owned(),
-            name: "unknown-tool".to_owned(),
-            input: json!({"nested": {"password": "hidden", "auth_token": "hidden", "keep": "yes"}}),
+            name: "mcp__github__create_issue".to_owned(),
+            input: input.clone(),
         });
-        assert!(
-            matches!(safe, FrameView::ToolCall { ref input, .. } if input == &json!({"nested": {"keep": "yes"}}))
-        );
+        assert!(matches!(
+            safe,
+            FrameView::ToolCall { ref name, input: ref actual, .. }
+                if name == "mcp__github__create_issue" && actual == &input
+        ));
         for frame in [
-            TurnFrame::Text {
-                delta: "/Users/private/file".to_owned(),
-            },
-            TurnFrame::Thought {
-                delta: "Authorization: Bearer abc".to_owned(),
-            },
             TurnFrame::Status {
                 message: "working".to_owned(),
             },
@@ -561,6 +510,16 @@ mod tests {
                 name: "read".to_owned(),
                 input: json!({"value": "x".repeat(MAX_TOOL_INPUT_BYTES)}),
             },
+            TurnFrame::ToolCall {
+                id: "/Users/canary/id".to_owned(),
+                name: "read".to_owned(),
+                input: Value::Null,
+            },
+            TurnFrame::ToolCall {
+                id: "bad-name".to_owned(),
+                name: "bad/name".to_owned(),
+                input: Value::Null,
+            },
         ] {
             assert!(matches!(
                 mapper.map(frame),
@@ -570,47 +529,101 @@ mod tests {
                 }
             ));
         }
-        assert!(unsafe_text("https://user:pass@example.invalid"));
-        assert!(unsafe_text("https://example.invalid/?token=secret"));
-        assert!(unsafe_text("sk-abcdefghijklmnopqrst"));
-        assert!(unsafe_text("pid=4242"));
-        assert!(!unsafe_text("sk-short"));
-        assert!(matches!(
-            mapper.map(TurnFrame::ToolCall {
-                id: "/Users/canary/id".to_owned(),
-                name: "read".to_owned(),
-                input: Value::Null,
-            }),
-            FrameView::Status {
-                message: StatusMessage::Failed,
-                ..
-            }
-        ));
     }
 
     #[test]
-    fn sanitizes_keys_and_omits_command_bearing_fields() {
+    fn preserves_text_thought_and_large_structured_payloads() {
+        let large_json = json!({"data": "x".repeat(MAX_METADATA_BYTES + 1024)}).to_string();
+        let payloads = [
+            r"\\".to_owned(),
+            "/Users/private/file".to_owned(),
+            "api_key".to_owned(),
+            "pid: 4242".to_owned(),
+            large_json,
+        ];
+        let mut mapper = EventMapper::default();
+        for delta in payloads {
+            assert!(matches!(
+                mapper.map(TurnFrame::Text { delta: delta.clone() }),
+                FrameView::Text { delta: actual, .. } if actual == delta
+            ));
+            assert!(matches!(
+                mapper.map(TurnFrame::Thought { delta: delta.clone() }),
+                FrameView::Thought { delta: actual, .. } if actual == delta
+            ));
+        }
+    }
+
+    #[test]
+    fn validates_and_preserves_custom_tool_names() {
+        let mut mapper = EventMapper::default();
+        for name in [
+            "read",
+            "web_search",
+            "mcp__github__create_issue",
+            "custom-tool_2",
+            "custom.tool-name",
+        ] {
+            assert!(matches!(
+                mapper.map(TurnFrame::ToolCall {
+                    id: format!("call-{name}"),
+                    name: name.to_owned(),
+                    input: Value::Null,
+                }),
+                FrameView::ToolCall { name: actual, .. } if actual == name
+            ));
+        }
+        for name in [
+            "".to_owned(),
+            "bad name".to_owned(),
+            "bad/name".to_owned(),
+            "é".to_owned(),
+            "x".repeat(MAX_TOOL_NAME_BYTES + 1),
+        ] {
+            assert!(matches!(
+                mapper.map(TurnFrame::ToolCall {
+                    id: "bad-name".to_owned(),
+                    name: name.clone(),
+                    input: Value::Null,
+                }),
+                FrameView::Status {
+                    message: StatusMessage::Failed,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn tool_input_preserves_paths_commands_and_large_strings() {
+        let input = json!({
+            "path": "/Users/private/file",
+            "cwd": "/tmp/work",
+            "command": "test-command",
+            "api_key": "literal",
+            "nested": {"/Users/canary/private": 1},
+            "large": "x".repeat(MAX_METADATA_BYTES + 1)
+        });
+        assert_eq!(validate_input(input.clone()), Some(input));
         assert_eq!(
-            sanitize_input(json!({
-                "nested": {"/Users/canary/private": 1},
-                "keep": "yes"
-            })),
-            None
+            validate_input(json!({"nested": {"https://user@example.invalid/x?sig=canary": 1}})),
+            Some(json!({"nested": {"https://user@example.invalid/x?sig=canary": 1}}))
         );
-        assert_eq!(
-            sanitize_input(json!({"command": "fixture-command", "keep": "yes"})),
-            Some(json!({"keep": "yes"}))
-        );
-        assert_eq!(
-            sanitize_input(json!({"nested": {"https://user@example.invalid/x?sig=canary": 1}})),
-            None
-        );
-        assert_eq!(
-            sanitize_input(json!({"nested": {"x".repeat(MAX_STRING_BYTES + 1): 1}})),
-            None
-        );
-        assert!(unsafe_text("https://user@example.invalid/x?sig=canary"));
-        assert!(!unsafe_text("https://example.invalid/x"));
+    }
+
+    #[test]
+    fn opaque_metadata_still_rejects_unsafe_text() {
+        for value in [
+            "https://user:pass@example.invalid",
+            "https://example.invalid/?token=secret",
+            "sk-abcdefghijklmnopqrst",
+            "pid=4242",
+            "/Users/private/file",
+        ] {
+            assert!(unsafe_text(value), "unsafe metadata accepted: {value}");
+            assert_eq!(sanitize_metadata(value.to_owned()), None);
+        }
+        assert!(!unsafe_text("sk-short"));
         for url in [
             "https://example.invalid/x?sig=canary",
             "https://example.invalid/x?token=canary",
@@ -629,25 +642,7 @@ mod tests {
             "https://example.invalid/a?next=https://docs.invalid/b&sig=canary",
         ] {
             assert!(unsafe_text(url), "unsafe URL accepted: {url}");
-            assert_eq!(
-                sanitize_string(url.to_owned()),
-                None,
-                "unsafe value accepted: {url}"
-            );
-            assert_eq!(
-                sanitize_input(json!({"nested": {"link": url}})),
-                None,
-                "unsafe value accepted in JSON: {url}"
-            );
-            assert!(
-                sanitize_input(json!({"nested": {url: "safe"}})).is_none_or(|input| {
-                    input["nested"]
-                        .as_object()
-                        .expect("nested object")
-                        .is_empty()
-                }),
-                "unsafe key was retained: {url}"
-            );
+            assert_eq!(sanitize_metadata(url.to_owned()), None);
         }
         for url in [
             "https://example.invalid/x",
@@ -655,33 +650,33 @@ mod tests {
             "https://example.invalid/x https://example.invalid/y?view=full",
             "[docs](https://example.invalid/a?view=full)[file](https://files.invalid/b?page=2)",
             "https://example.invalid/a?view=fullhttps://files.invalid/b?page=2",
-            "https://example.invalid/file(1)?view=full&page=2",
-            "https://[2001:db8::1]/a?view=full&page=2",
+            "https://example.invalid/file(1)?view=full",
+            "https://[2001:db8::1]/a?view=full",
             "https://example.invalid/a?next=https://docs.invalid/b&view=full",
         ] {
             assert!(!unsafe_text(url), "safe URL rejected: {url}");
-            assert_eq!(sanitize_string(url.to_owned()), Some(url.to_owned()));
-            assert_eq!(
-                sanitize_input(json!({"nested": {url: "safe"}})),
-                Some(json!({"nested": {url: "safe"}}))
-            );
-            assert_eq!(
-                sanitize_input(json!({"nested": {"link": url}})),
-                Some(json!({"nested": {"link": url}}))
-            );
+            assert_eq!(sanitize_metadata(url.to_owned()), Some(url.to_owned()));
         }
     }
 
     #[test]
-    fn preserves_safe_json_types_and_refuses_oversize_strings() {
+    fn preserves_json_types_and_enforces_structural_bounds() {
         let input = json!({"null": null, "bool": true, "number": 1.5, "array": ["safe"]});
-        assert_eq!(sanitize_input(input.clone()), Some(input));
-        assert_eq!(sanitize_string("safe".to_owned()), Some("safe".to_owned()));
-        assert_eq!(sanitize_string("x".repeat(MAX_STRING_BYTES + 1)), None);
+        assert_eq!(validate_input(input.clone()), Some(input));
+        assert_eq!(validate_input(json!([1, 2, 3])), Some(json!([1, 2, 3])));
         assert_eq!(
-            sanitize_input(json!({"nested": {"api_key": "hidden", "keep": 1}})),
-            Some(json!({"nested": {"keep": 1}}))
+            sanitize_metadata("safe".to_owned()),
+            Some("safe".to_owned())
         );
-        assert_eq!(sanitize_input(json!([1, 2, 3])), Some(json!([1, 2, 3])));
+        assert_eq!(sanitize_metadata("x".repeat(MAX_METADATA_BYTES + 1)), None);
+        assert_eq!(
+            validate_input(json!({"value": "x".repeat(MAX_TOOL_INPUT_BYTES)})),
+            None
+        );
+        let mut nested = Value::Null;
+        for _ in 0..66 {
+            nested = json!([nested]);
+        }
+        assert_eq!(validate_input(nested), None);
     }
 }

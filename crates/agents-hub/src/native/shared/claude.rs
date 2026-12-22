@@ -1,7 +1,7 @@
 //! Supervised Claude Code driver using `claude-codes` CLI protocol types.
 //!
 //! The command is built by `ClaudeCliBuilder::build_command`, spawned by the
-//! kernel supervisor with a cleared environment, and handed to `AsyncClient`.
+//! kernel supervisor with the inherited caller environment, and handed to `AsyncClient`.
 //! Capabilities stay limited to what the fixture proves: streaming and
 //! interrupt cancellation.
 
@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, Supervisor, TreeExit, TreeGuard, apply_non_secret_env,
+    ReclaimRequest, Supervisor, TreeExit, TreeGuard, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
@@ -32,6 +33,24 @@ use claude_codes::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
+const SEALED_ARGS: &[&str] = &[
+    "--print",
+    "--verbose",
+    "--output-format",
+    "stream-json",
+    "--input-format",
+    "stream-json",
+];
+const SEALED_OPTIONS: &[&str] = &[
+    "--print",
+    "--verbose",
+    "--output-format",
+    "--input-format",
+    "--mcp-config",
+    "--resume",
+    "--model",
+    "--session-id",
+];
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
@@ -233,6 +252,20 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     }
 }
 
+// ClaudeCliBuilder owns final argv construction (including its fixed
+// --print/--verbose/stream-json flags); this driver validates binding extras
+// against the sealed options and refuses non-empty extras because the SDK has
+// no argument passthrough.
+fn validate_binding_args(transport: &Transport) -> Result<(), Refused> {
+    compose_launch_args(
+        SEALED_ARGS,
+        SEALED_OPTIONS,
+        transport.args(),
+        ExtraArgPolicy::Refuse,
+    )
+    .map(|_| ())
+}
+
 struct Connected {
     client: AsyncClient,
     tree: TreeGuard,
@@ -263,10 +296,7 @@ async fn spawn_connected(
         None => builder,
     };
     let mut command = builder.build_command().map_err(sdk_error)?;
-    // Keep the child isolated from the caller's credentials while retaining
-    // only the non-secret allowlist; stderr is discarded because the SDK
-    // stores a piped stderr without ever draining it.
-    apply_non_secret_env(&mut command);
+    // The SDK stores piped stderr without draining it.
     command.stderr(Stdio::null());
 
     let spawned = Supervisor::new()
@@ -363,6 +393,7 @@ impl Driver for ClaudeDriver {
             .binding_for_profile(profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        validate_binding_args(&binding.transport)?;
         let mut connected =
             spawn_connected(&verified, &std::env::temp_dir(), None, None, None, None).await?;
         let evidence = tokio::time::timeout(
@@ -392,6 +423,7 @@ impl Driver for ClaudeDriver {
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
+            host_auth: CapabilitySupport::Unobserved,
             handshake: started.elapsed(),
         })
     }
@@ -402,53 +434,58 @@ impl Driver for ClaudeDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
-        let verified = registry.resolve(runtime)?;
-        registry.revalidate(runtime)?;
-        let binding = verified
-            .binding_for_profile(options.profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
-        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
-            Some(config) => Some(write_private_mcp_config(&config)?),
-            None => None,
-        };
-        let cwd = std::fs::canonicalize(&options.cwd)
-            .map_err(|_| Refused::from(Refusal::InvalidInput))?;
-        if !cwd.is_dir() {
-            return Err(Refusal::InvalidInput.into());
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session: Result<Box<dyn Session>, Refused> = async {
+            let verified = registry.resolve(runtime)?;
+            registry.revalidate(runtime)?;
+            let binding = verified
+                .binding_for_profile(options.profile)
+                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            validate_transport(&binding.transport)?;
+            validate_binding_args(&binding.transport)?;
+            let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
+                Some(config) => Some(write_private_mcp_config(&config)?),
+                None => None,
+            };
+            let cwd = std::fs::canonicalize(&options.cwd)
+                .map_err(|_| Refused::from(Refusal::InvalidInput))?;
+            if !cwd.is_dir() {
+                return Err(Refusal::InvalidInput.into());
+            }
+            let model = match options.model.as_ref() {
+                Some(selection) => Some(validate_model_id(&selection.model_id)?),
+                None => None,
+            };
+            let mcp_config_path = mcp_config_guard
+                .as_ref()
+                .map(|guard| guard.cli_path.clone());
+            let connected = spawn_connected(
+                &verified,
+                &cwd,
+                options.resume.as_deref(),
+                model,
+                mcp_config_path,
+                mcp_config_guard,
+            )
+            .await?;
+            Ok(Box::new(ClaudeSession {
+                client: AsyncMutex::new(connected.client),
+                tree: AsyncMutex::new(Some(connected.tree)),
+                mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
+                handle: SessionHandle::mint(),
+                capabilities: self.declared(),
+                closed: AtomicBool::new(false),
+                active_turn: AtomicBool::new(false),
+                cancel_requested: AtomicBool::new(false),
+                cancel_complete: AsyncMutex::new(None),
+                turning: AsyncMutex::new(()),
+                cancel_notify: Arc::new(Notify::new()),
+                close_notify: Arc::new(Notify::new()),
+                close_proof: AsyncMutex::new(None),
+            }) as Box<dyn Session>)
         }
-        let model = match options.model.as_ref() {
-            Some(selection) => Some(validate_model_id(&selection.model_id)?),
-            None => None,
-        };
-        let mcp_config_path = mcp_config_guard
-            .as_ref()
-            .map(|guard| guard.cli_path.clone());
-        let connected = spawn_connected(
-            &verified,
-            &cwd,
-            options.resume.as_deref(),
-            model,
-            mcp_config_path,
-            mcp_config_guard,
-        )
-        .await?;
-        Ok(Box::new(ClaudeSession {
-            client: AsyncMutex::new(connected.client),
-            tree: AsyncMutex::new(Some(connected.tree)),
-            mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
-            handle: SessionHandle::mint(),
-            capabilities: self.declared(),
-            closed: AtomicBool::new(false),
-            active_turn: AtomicBool::new(false),
-            cancel_requested: AtomicBool::new(false),
-            cancel_complete: AsyncMutex::new(None),
-            turning: AsyncMutex::new(()),
-            cancel_notify: Arc::new(Notify::new()),
-            close_notify: Arc::new(Notify::new()),
-            close_proof: AsyncMutex::new(None),
-        }))
+        .await;
+        Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
 
@@ -467,7 +504,7 @@ fn cancelled_outcome() -> TurnOutcome {
 
 fn process_output(
     output: ClaudeOutput,
-    sink: &dyn FrameSink,
+    sink: &mut dyn FrameSink,
     usage: &mut Option<Usage>,
 ) -> Result<Option<TurnOutcome>, Refused> {
     match output {
@@ -530,15 +567,14 @@ fn process_output(
                     output_tokens: u64::from(reported.output_tokens),
                 });
             }
-            let stop = if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
-                StopReason::EndTurn
+            if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
+                Ok(Some(TurnOutcome {
+                    stop: StopReason::EndTurn,
+                    usage: *usage,
+                }))
             } else {
-                StopReason::Refused(Refusal::ProtocolError)
-            };
-            Ok(Some(TurnOutcome {
-                stop,
-                usage: *usage,
-            }))
+                Err(Refusal::ProtocolError.into())
+            }
         }
         ClaudeOutput::Error(_) => Err(Refusal::ProtocolError.into()),
         _ => Ok(None),
@@ -547,7 +583,7 @@ fn process_output(
 
 async fn drain_stream(
     stream: &mut ResponseStream<'_>,
-    sink: &dyn FrameSink,
+    sink: &mut dyn FrameSink,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     closed: &AtomicBool,
@@ -629,14 +665,6 @@ async fn reclaim_tree(tree: TreeGuard, reason: ReclaimReason) -> ReclaimProof {
     }
 }
 
-fn ensure_reclaimed(proof: ReclaimProof) -> Result<(), Refused> {
-    match (&proof.tree_exit, &proof.cleanup) {
-        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
-        _ => Err(Refusal::ReclaimUnverified.into()),
-    }
-}
-
 fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
     match error.code {
         Refusal::Timeout => ReclaimReason::Timeout,
@@ -676,6 +704,7 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
 }
 
 /// A resident supervised Claude CLI session.
+#[non_exhaustive]
 pub struct ClaudeSession {
     client: AsyncMutex<AsyncClient>,
     tree: AsyncMutex<Option<TreeGuard>>,
@@ -698,7 +727,11 @@ impl ClaudeSession {
         self.close_proof.lock().await.clone()
     }
 
-    async fn run_turn(&self, prompt: &str, sink: &dyn FrameSink) -> Result<TurnOutcome, Refused> {
+    async fn run_turn(
+        &self,
+        prompt: &str,
+        sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
         let mut client = self.client.lock().await;
         let mut stream = client.query_stream(prompt).await.map_err(sdk_error)?;
         let phase = drain_stream(
@@ -756,7 +789,7 @@ impl Session for ClaudeSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());

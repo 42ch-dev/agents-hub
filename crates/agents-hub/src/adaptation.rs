@@ -15,6 +15,7 @@ use crate::{
 /// How far a manifest entry can be adapted on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AdaptationStatus {
     /// The driver serves the entry.
     Ready,
@@ -42,6 +43,7 @@ impl AdaptationStatus {
 /// Why a manifest entry has its adaptation status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AdaptationReason {
     /// No restriction applies.
     None,
@@ -80,6 +82,7 @@ impl AdaptationReason {
 
 /// The adaptation verdict for one `(binding, profile)` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProfileBindingAdaptation {
     /// Binding identifier.
     pub binding: String,
@@ -93,14 +96,22 @@ pub struct ProfileBindingAdaptation {
     pub driver: Option<DriverId>,
     /// Driver support levels, or all `Unobserved` when no driver is registered.
     pub support: CapabilitySupportSet,
+    /// Whether the registered driver accepts a per-session model override.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_model_selection: bool,
     /// PureReasoning-scoped support, or all `Unobserved` when no driver is registered.
     pub pure_reasoning_support: PureReasoningSupport,
     /// StructuredShot-scoped support, or all `Unobserved` when no driver is registered.
     pub structured_shot_support: StructuredShotSupport,
+    /// Host authentication observed for this runtime binding.
+    ///
+    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
+    pub host_auth: CapabilitySupport,
 }
 
 /// The adaptation verdict for one manifest entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Adaptation {
     /// Manifest entry identifier.
     pub entry: String,
@@ -116,6 +127,64 @@ pub struct Adaptation {
     pub catalog_available: bool,
     /// Catalog recipe vocabulary when available; `None` otherwise.
     pub catalog_source: Option<CatalogSource>,
+}
+
+impl ProfileBindingAdaptation {
+    /// Creates one binding adaptation verdict.
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the locked public record"
+    )]
+    pub fn new(
+        binding: String,
+        profile: SessionProfile,
+        status: AdaptationStatus,
+        reason: AdaptationReason,
+        driver: Option<DriverId>,
+        support: CapabilitySupportSet,
+        supports_model_selection: bool,
+        pure_reasoning_support: PureReasoningSupport,
+        structured_shot_support: StructuredShotSupport,
+        host_auth: CapabilitySupport,
+    ) -> Self {
+        Self {
+            binding,
+            profile,
+            status,
+            reason,
+            driver,
+            support,
+            supports_model_selection,
+            pure_reasoning_support,
+            structured_shot_support,
+            host_auth,
+        }
+    }
+}
+
+impl Adaptation {
+    /// Creates one manifest-entry adaptation verdict.
+    #[must_use]
+    pub fn new(
+        entry: String,
+        status: AdaptationStatus,
+        reason: AdaptationReason,
+        supported_profiles: Vec<SessionProfile>,
+        profile_bindings: Vec<ProfileBindingAdaptation>,
+        catalog_available: bool,
+        catalog_source: Option<CatalogSource>,
+    ) -> Self {
+        Self {
+            entry,
+            status,
+            reason,
+            supported_profiles,
+            profile_bindings,
+            catalog_available,
+            catalog_source,
+        }
+    }
 }
 
 fn verdict_rank(discovered: &Discovered) -> u8 {
@@ -186,6 +255,9 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
             || CapabilitySupportSet::all(CapabilitySupport::Unobserved),
             |driver| driver.support(),
         );
+        let supports_model_selection = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_model_selection());
         let pure_reasoning_support = driver.as_ref().map_or_else(
             || PureReasoningSupport::all(CapabilitySupport::Unobserved),
             |driver| driver.pure_reasoning_support(),
@@ -199,6 +271,12 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
             .map(|driver| driver.supported_profiles())
             .unwrap_or_default();
         for profile in &binding.profiles {
+            let host_auth = match discovered {
+                Discovered::Verified(runtime) => hub
+                    .host_auth_support_for(runtime, *profile)
+                    .unwrap_or(CapabilitySupport::Unobserved),
+                _ => CapabilitySupport::Unobserved,
+            };
             let (status, reason) = binding_verdict(
                 discovered,
                 driver.as_ref().is_some(),
@@ -211,8 +289,10 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
                 reason,
                 driver: driver_id,
                 support,
+                supports_model_selection,
                 pure_reasoning_support,
                 structured_shot_support,
+                host_auth,
             });
         }
     }

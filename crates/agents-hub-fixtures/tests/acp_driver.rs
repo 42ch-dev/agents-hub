@@ -11,16 +11,13 @@ use std::time::{Duration, Instant};
 use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimReason,
-    ReclaimRequest, Supervisor, TreeExit,
-};
 use agents_hub::{
-    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, CatalogBinding, ClientInfo, Driver,
-    DriverId, FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
+    FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify,
 };
+use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
 
 static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
@@ -97,51 +94,11 @@ const SECRET_ENV: [(&str, &str); 6] = [
     ("TEST_TOKEN", "sentinel-test-token"),
     ("SOME_SECRET", "sentinel-some-secret"),
     ("GOOGLE_API_KEY", "sentinel-google-key"),
-    ("AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET", "must-not-leak"),
+    ("AGENTS_HUB_CALLER_SECRET_CANARY", "caller-secret-canary"),
 ];
 
-fn fixture_env_keys() -> Vec<String> {
-    vec![
-        "FIXTURE_PLAN".to_owned(),
-        "FIXTURE_PID_FILE".to_owned(),
-        "FIXTURE_REQUESTS_FILE".to_owned(),
-    ]
-}
-
-fn enable_fixture_env(registry: &RuntimeRegistry, handle: &RuntimeHandle) -> RuntimeHandle {
-    let verified = registry
-        .resolve(handle)
-        .expect("discovered fixture runtime");
-    let bindings = verified
-        .bindings
-        .iter()
-        .map(|binding| ProfileBinding {
-            id: binding.id.clone(),
-            profiles: binding.profiles.clone(),
-            transport: binding.transport.clone(),
-        })
-        .collect();
-    let catalog = verified.catalog.as_ref().map(|catalog| CatalogBinding {
-        binding: catalog.binding.clone(),
-        source: catalog.source,
-    });
-    let verified = VerifiedRuntime::verify(
-        verified.entry_id.clone(),
-        bindings,
-        catalog,
-        &verified.canonical,
-    )
-    .expect("re-verify fixture runtime")
-    .with_launch(None, fixture_env_keys());
-    registry.issue(verified)
-}
-
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -198,14 +155,14 @@ impl Harness {
         )
         .expect("manifest");
         let registry = RuntimeRegistry::new();
-        let env = ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
+        let env = ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
             home,
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: std::collections::HashMap::new(),
-        };
-        let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+            current_uid(),
+            Duration::from_secs(5),
+            std::collections::HashMap::new(),
+        );
+        let report = Discovery::run(&manifest, &env, &registry).await;
         let discovered = report
             .candidates
             .iter()
@@ -214,7 +171,7 @@ impl Harness {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("fixture not discovered: {:?}", report.candidates));
-        let runtime = enable_fixture_env(&registry, &discovered);
+        let runtime = discovered;
         Self {
             _root: root,
             _guard: guard,
@@ -237,10 +194,7 @@ impl Harness {
     }
 
     fn options(&self, mode: PermissionMode) -> SessionOptions {
-        SessionOptions {
-            permission_mode: mode,
-            ..SessionOptions::new(self.cwd.clone())
-        }
+        SessionOptions::new(self.cwd.clone()).with_permission_mode(mode)
     }
 
     fn set_plan(&self, plan: &str) {
@@ -251,13 +205,13 @@ impl Harness {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Collector {
-    frames: Mutex<Vec<TurnFrame>>,
+    frames: std::sync::Arc<Mutex<Vec<TurnFrame>>>,
 }
 
 impl FrameSink for Collector {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.frames.lock().expect("frames lock").push(frame);
         Ok(())
     }
@@ -266,22 +220,6 @@ impl FrameSink for Collector {
 impl Collector {
     fn take(&self) -> Vec<TurnFrame> {
         std::mem::take(&mut *self.frames.lock().expect("frames lock"))
-    }
-}
-
-fn fast_budget() -> ReclaimBudget {
-    ReclaimBudget {
-        term_grace: Duration::from_millis(15),
-        kill_grace: Duration::from_millis(500),
-        poll: Duration::from_millis(2),
-    }
-}
-
-fn reclaim_request(reason: ReclaimReason, abort: AbortObservation) -> ReclaimRequest {
-    ReclaimRequest {
-        reason,
-        abort,
-        budget: fast_budget(),
     }
 }
 
@@ -353,6 +291,123 @@ fn live_fixture_members(pgids: &HashSet<u32>) -> Vec<String> {
         }
     }
     live
+}
+
+#[tokio::test]
+async fn host_auth_cache_tracks_successful_turn() {
+    let harness = Harness::new("echo 1 1").await;
+    let hub = AgentsHub::with_drivers(vec![Arc::new(AcpDriver::new())], harness.cwd.clone());
+    let executable = harness._root.path().join("home/bin/acp-peer-fixture");
+    let verified = VerifiedRuntime::verify(
+        "acp-fixture".to_owned(),
+        vec![ProfileBinding::new(
+            "acp".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp { args: Vec::new() },
+        )],
+        None,
+        &executable,
+    )
+    .expect("verified fixture runtime");
+    let runtime = hub.registry().issue(verified);
+    let manifest = Manifest::parse(
+        r#"{"version":2,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
+    )
+    .expect("fixture manifest");
+    let entry = manifest.entries.into_iter().next().expect("fixture entry");
+    let host_auth = || {
+        classify(&entry, &Discovered::Verified(runtime.clone()), &hub)
+            .profile_bindings
+            .into_iter()
+            .find(|row| row.profile == SessionProfile::Agentic)
+            .expect("Agentic binding")
+            .host_auth
+    };
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let session = hub
+        .open_session(
+            &runtime,
+            SessionOptions::new(harness.cwd.clone())
+                .with_profile(SessionProfile::Agentic)
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open ACP session");
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    let mut collector = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect("successful ACP turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    session.close().await.expect("close ACP session");
+}
+
+#[tokio::test]
+async fn acp_has_no_sealed_flags_and_passes_binding_args_as_data() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("bin dir");
+    let target = bin.join("acp-peer-fixture");
+    fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
+    set_mode(&target, 0o755);
+    write_rc(&home);
+    let record = root.path().join("args.txt");
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd).expect("cwd");
+    let wrapper = root.path().join("acp-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec '{}' \"$@\"\n",
+            record.display(),
+            target.display()
+        ),
+    )
+    .expect("wrapper script");
+    set_mode(&wrapper, 0o755);
+    let registry = RuntimeRegistry::new();
+    let verified = VerifiedRuntime::verify(
+        "acp-extras".to_owned(),
+        vec![ProfileBinding::new(
+            "acp".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp {
+                args: vec!["--mode".to_owned(), "acp".to_owned(), "--data".to_owned()],
+            },
+        )],
+        None,
+        &wrapper,
+    )
+    .expect("verified acp extras");
+    let runtime = registry.issue(verified);
+    unsafe {
+        std::env::set_var("FIXTURE_PLAN", "echo 1 1");
+    }
+    let session = AcpDriver::new()
+        .open(&runtime, &registry, SessionOptions::new(&cwd))
+        .await;
+    let result = match session {
+        Ok(session) => {
+            let _ = session.close().await;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
+    assert!(result.is_ok(), "acp args must remain data: {result:?}");
+    assert_eq!(
+        fs::read_to_string(&record).expect("recorded args"),
+        "--mode\nacp\n--data\n"
+    );
 }
 
 #[tokio::test]
@@ -428,7 +483,7 @@ async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
 
     let refusal = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
@@ -483,7 +538,7 @@ async fn cancel_returns_timeout_when_turn_ignores_cancel() {
     let session = Arc::new(
         harness
             .driver
-            .open_session(
+            .open(
                 &harness.runtime,
                 &harness.registry,
                 harness.options(PermissionMode::DenyAll),
@@ -491,12 +546,12 @@ async fn cancel_returns_timeout_when_turn_ignores_cancel() {
             .await
             .expect("open ignore-cancel session"),
     );
-    let sink = Arc::new(Collector::default());
+    let sink = Collector::default();
     let turn_task = tokio::spawn({
         let session = session.clone();
-        let sink = sink.clone();
+        let mut sink = sink.clone();
         async move {
-            let sink_ref: &dyn FrameSink = sink.as_ref();
+            let sink_ref: &mut dyn FrameSink = &mut sink;
             session
                 .turn(
                     TurnRequest::Agentic {
@@ -519,13 +574,7 @@ async fn cancel_returns_timeout_when_turn_ignores_cancel() {
         elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
         "cancel wait elapsed {elapsed:?}"
     );
-    let proof = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Timeout,
-            AbortObservation::Requested,
-        ))
-        .await
-        .expect("reclaim proof");
+    let proof = session.close().await.expect("close after ignored cancel");
     assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
     let joined = tokio::time::timeout(Duration::from_secs(3), turn_task)
         .await
@@ -547,13 +596,13 @@ async fn echo_turn_streams_frames_in_order_and_ends() {
         .await
         .expect("open session");
     assert!(session.id().as_str().starts_with("ses_"));
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("echo turn");
@@ -583,13 +632,13 @@ async fn v1_stream_preserves_message_and_thought_notification_order() {
         )
         .await
         .expect("open stream session");
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "stream".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("stream turn");
@@ -648,7 +697,7 @@ async fn permission_mode_decides_turn_by_option_kind() {
     let harness = Harness::new("permission").await;
     let session = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::AllowAll),
@@ -660,21 +709,16 @@ async fn permission_mode_decides_turn_by_option_kind() {
             TurnRequest::Agentic {
                 prompt: "needs permission".to_owned(),
             },
-            &Collector::default(),
+            &mut Collector::default(),
         )
         .await
         .expect("allowed turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    let _ = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Shutdown,
-            AbortObservation::NotRequested,
-        ))
-        .await;
+    let _ = session.close().await;
 
     let denying = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
@@ -686,18 +730,12 @@ async fn permission_mode_decides_turn_by_option_kind() {
             TurnRequest::Agentic {
                 prompt: "needs permission".to_owned(),
             },
-            &Collector::default(),
+            &mut Collector::default(),
         )
         .await
         .expect("denied turn");
     assert_eq!(outcome.stop, StopReason::Cancelled);
-    let proof = denying
-        .reclaim(reclaim_request(
-            ReclaimReason::Shutdown,
-            AbortObservation::NotRequested,
-        ))
-        .await
-        .expect("reclaim proof");
+    let proof = denying.close().await.expect("close denying session");
     assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
 }
 
@@ -707,7 +745,7 @@ async fn deadline_then_cancel_settles_cancelled() {
     let session = Arc::new(
         harness
             .driver
-            .open_session(
+            .open(
                 &harness.runtime,
                 &harness.registry,
                 harness.options(PermissionMode::DenyAll),
@@ -715,12 +753,12 @@ async fn deadline_then_cancel_settles_cancelled() {
             .await
             .expect("open hanging session"),
     );
-    let sink = Arc::new(Collector::default());
+    let sink = Collector::default();
     let mut turn_task = tokio::spawn({
         let session = session.clone();
-        let sink = sink.clone();
+        let mut sink = sink.clone();
         async move {
-            let sink_ref: &dyn FrameSink = sink.as_ref();
+            let sink_ref: &mut dyn FrameSink = &mut sink;
             session
                 .turn(
                     TurnRequest::Agentic {
@@ -743,21 +781,9 @@ async fn deadline_then_cancel_settles_cancelled() {
         .expect("turn task join");
     let outcome = joined.expect("turn outcome");
     assert_eq!(outcome.stop, StopReason::Cancelled);
-    let proof = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Cancelled,
-            AbortObservation::Observed,
-        ))
-        .await
-        .expect("reclaim proof");
-    assert_eq!(proof.class(), ReclaimClass::Cancelled);
-    assert_eq!(proof.abort, AbortObservation::Observed);
-    assert_eq!(
-        proof.cleanup,
-        Cleanup::Done {
-            escalated_to_kill: false
-        }
-    );
+    let proof = session.close().await.expect("close cancelled session");
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
 }
 
 #[tokio::test]
@@ -766,7 +792,7 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
     let session = Arc::new(
         harness
             .driver
-            .open_session(
+            .open(
                 &harness.runtime,
                 &harness.registry,
                 harness.options(PermissionMode::DenyAll),
@@ -774,12 +800,12 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
             .await
             .expect("open ignore-cancel session"),
     );
-    let sink = Arc::new(Collector::default());
+    let sink = Collector::default();
     let turn_task = tokio::spawn({
         let session = session.clone();
-        let sink = sink.clone();
+        let mut sink = sink.clone();
         async move {
-            let sink_ref: &dyn FrameSink = sink.as_ref();
+            let sink_ref: &mut dyn FrameSink = &mut sink;
             session
                 .turn(
                     TurnRequest::Agentic {
@@ -796,23 +822,13 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
         cancel.is_err(),
         "ignore-cancel fixture must not settle protocol cancel"
     );
-    let proof = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Timeout,
-            AbortObservation::Requested,
-        ))
-        .await
-        .expect("reclaim proof");
-    assert_eq!(proof.class(), ReclaimClass::Timeout);
-    assert_eq!(proof.reason, ReclaimReason::Timeout);
-    assert_eq!(proof.abort, AbortObservation::Requested);
-    assert_eq!(proof.leader_exit, LeaderExit::Exited);
-    assert_eq!(
-        proof.cleanup,
-        Cleanup::Done {
-            escalated_to_kill: false
-        }
-    );
+    let proof = session.close().await.expect("close ignore-cancel session");
+    assert_eq!(proof.reason, ReclaimReason::Shutdown);
+    assert!(matches!(
+        proof.leader_exit,
+        LeaderExit::Exited | LeaderExit::Gone
+    ));
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
     assert!(matches!(
         proof.tree_exit,
         TreeExit::Gone | TreeExit::ZombiesOnly
@@ -829,20 +845,14 @@ async fn ignore_term_escalates_to_sigkill() {
     let harness = Harness::new("ignore-term").await;
     let session = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open ignore-term session");
-    let proof = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Shutdown,
-            AbortObservation::NotRequested,
-        ))
-        .await
-        .expect("reclaim proof");
+    let proof = session.close().await.expect("close ignore-term session");
     assert_eq!(proof.leader_exit, LeaderExit::Exited);
     assert_eq!(
         proof.cleanup,
@@ -861,7 +871,7 @@ async fn close_after_handshake_deadline_keeps_independent_budget_and_cached_proo
     let harness = Harness::new("ignore-term").await;
     let session = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
@@ -886,7 +896,7 @@ async fn repeated_close_returns_the_first_reclaim_proof() {
     let harness = Harness::new("ignore-term").await;
     let session = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
@@ -899,14 +909,8 @@ async fn repeated_close_returns_the_first_reclaim_proof() {
         second, first,
         "repeat close fabricated or replaced survivor evidence"
     );
-    let reclaimed = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Timeout,
-            AbortObservation::Requested,
-        ))
-        .await
-        .expect("repeated reclaim");
-    assert_eq!(reclaimed, first, "repeat reclaim replaced the first proof");
+    let reclaimed = session.close().await.expect("repeated close");
+    assert_eq!(reclaimed, first, "repeat close replaced the first proof");
 }
 
 #[tokio::test]
@@ -914,7 +918,7 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
     let harness = Harness::new("child 30").await;
     let session = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
@@ -926,7 +930,7 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
             TurnRequest::Agentic {
                 prompt: "spawn child".to_owned(),
             },
-            &Collector::default(),
+            &mut Collector::default(),
         )
         .await
         .expect("child turn");
@@ -944,15 +948,9 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
         .expect("child pid");
     assert_ne!(leader, child);
     assert!(pid_is_live(child), "child must be alive before reclaim");
-    let proof = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Cancelled,
-            AbortObservation::Observed,
-        ))
-        .await
-        .expect("reclaim proof");
+    let proof = session.close().await.expect("close child session");
     assert_eq!(proof.pgid, Some(leader));
-    assert_eq!(proof.class(), ReclaimClass::Cancelled);
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
     assert!(matches!(
         proof.leader_exit,
         LeaderExit::Exited | LeaderExit::Gone
@@ -998,7 +996,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                 harness.set_plan("echo 1 4");
                 let session = harness
                     .driver
-                    .open_session(
+                    .open(
                         &harness.runtime,
                         &harness.registry,
                         harness.options(PermissionMode::DenyAll),
@@ -1010,18 +1008,12 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         TurnRequest::Agentic {
                             prompt: "cycle".to_owned(),
                         },
-                        &Collector::default(),
+                        &mut Collector::default(),
                     )
                     .await
                     .expect("echo cycle turn");
                 assert_eq!(outcome.stop, StopReason::EndTurn);
-                let proof = session
-                    .reclaim(reclaim_request(
-                        ReclaimReason::Shutdown,
-                        AbortObservation::NotRequested,
-                    ))
-                    .await
-                    .expect("reclaim proof");
+                let proof = session.close().await.expect("close echo cycle");
                 assert_eq!(
                     proof.cleanup,
                     Cleanup::Done {
@@ -1035,7 +1027,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                 let session = Arc::new(
                     harness
                         .driver
-                        .open_session(
+                        .open(
                             &harness.runtime,
                             &harness.registry,
                             harness.options(PermissionMode::DenyAll),
@@ -1043,12 +1035,12 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         .await
                         .expect("open cancel cycle"),
                 );
-                let sink = Arc::new(Collector::default());
+                let sink = Collector::default();
                 let task = tokio::spawn({
                     let session = session.clone();
-                    let sink = sink.clone();
+                    let mut sink = sink.clone();
                     async move {
-                        let sink_ref: &dyn FrameSink = sink.as_ref();
+                        let sink_ref: &mut dyn FrameSink = &mut sink;
                         session
                             .turn(
                                 TurnRequest::Agentic {
@@ -1067,13 +1059,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                     .expect("join")
                     .expect("turn");
                 assert_eq!(outcome.stop, StopReason::Cancelled);
-                let proof = session
-                    .reclaim(reclaim_request(
-                        ReclaimReason::Cancelled,
-                        AbortObservation::Observed,
-                    ))
-                    .await
-                    .expect("reclaim proof");
+                let proof = session.close().await.expect("close cancel cycle");
                 assert_eq!(
                     proof.cleanup,
                     Cleanup::Done {
@@ -1087,7 +1073,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                 let session = Arc::new(
                     harness
                         .driver
-                        .open_session(
+                        .open(
                             &harness.runtime,
                             &harness.registry,
                             harness.options(PermissionMode::DenyAll),
@@ -1095,12 +1081,12 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         .await
                         .expect("open kill cycle"),
                 );
-                let sink = Arc::new(Collector::default());
+                let sink = Collector::default();
                 let task = tokio::spawn({
                     let session = session.clone();
-                    let sink = sink.clone();
+                    let mut sink = sink.clone();
                     async move {
-                        let sink_ref: &dyn FrameSink = sink.as_ref();
+                        let sink_ref: &mut dyn FrameSink = &mut sink;
                         session
                             .turn(
                                 TurnRequest::Agentic {
@@ -1113,13 +1099,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                 });
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let _ = tokio::time::timeout(Duration::from_millis(20), session.cancel()).await;
-                let proof = session
-                    .reclaim(reclaim_request(
-                        ReclaimReason::Timeout,
-                        AbortObservation::Requested,
-                    ))
-                    .await
-                    .expect("reclaim proof");
+                let proof = session.close().await.expect("close kill cycle");
                 assert_eq!(
                     proof.cleanup,
                     Cleanup::Done {
@@ -1136,6 +1116,77 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
 }
 
 #[tokio::test]
+async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
+    let harness = Harness::new("slow 45").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_secs(120))),
+        )
+        .await
+        .expect("open slow ACP session");
+    let mut sink = Collector::default();
+    let started = Instant::now();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "slow".to_owned(),
+            },
+            &mut sink,
+        )
+        .await
+        .expect("45s ACP turn must succeed under 120s timeout");
+    assert!(started.elapsed() >= Duration::from_secs(40));
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    session.close().await.expect("close slow session");
+
+    harness.set_plan("slow 45");
+    let session = Arc::new(
+        harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                harness
+                    .options(PermissionMode::DenyAll)
+                    .with_permission_mode(PermissionMode::DenyAll)
+                    .with_timeout(Some(Duration::from_millis(200))),
+            )
+            .await
+            .expect("open short ACP session"),
+    );
+    let sink = Collector::default();
+    let turn_session = Arc::clone(&session);
+    let mut turn_sink = sink.clone();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "slow".to_owned(),
+                },
+                &mut turn_sink,
+            )
+            .await
+    });
+    let error = turn
+        .await
+        .expect("join turn")
+        .expect_err("short ACP timeout must fire");
+    assert_eq!(error.code, Refusal::Timeout);
+    let proof = session.close().await.expect("close after timeout");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+}
+
+#[tokio::test]
 async fn structured_shot_turn_is_unsupported() {
     let harness = Harness::new("echo 1 4").await;
     let session = harness
@@ -1147,15 +1198,14 @@ async fn structured_shot_turn_is_unsupported() {
         )
         .await
         .expect("open echo session");
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let error = session
         .turn(
-            TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
-                prompt: "task".to_owned(),
-                output_schema: serde_json::json!({"type": "object"}),
-                deadline: Some(Duration::from_secs(5)),
-            }),
-            &sink,
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "task".to_owned(),
+                serde_json::json!({"type": "object"}),
+            )),
+            &mut sink,
         )
         .await
         .expect_err("one-shot is unsupported on ACP");
@@ -1242,26 +1292,26 @@ async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
     let options = harness
         .options(PermissionMode::DenyAll)
         .with_mcp_servers(vec![
-            McpServer {
-                name: "local-tools".to_owned(),
-                transport: McpTransport::Stdio {
+            McpServer::new(
+                "local-tools".to_owned(),
+                McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: vec!["--stdio".to_owned(), "serve".to_owned()],
                     env_keys: vec!["MCP_EXTRA_VALUE".to_owned(), "MCP_ABSENT_VALUE".to_owned()],
                 },
-            },
-            McpServer {
-                name: "remote-http".to_owned(),
-                transport: McpTransport::Http {
+            ),
+            McpServer::new(
+                "remote-http".to_owned(),
+                McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
                 },
-            },
-            McpServer {
-                name: "remote-sse".to_owned(),
-                transport: McpTransport::Sse {
+            ),
+            McpServer::new(
+                "remote-sse".to_owned(),
+                McpTransport::Sse {
                     url: "https://fixture.invalid/sse".to_owned(),
                 },
-            },
+            ),
         ]);
     let session = harness
         .driver
@@ -1307,20 +1357,20 @@ async fn resume_sends_session_load_with_token_cwd_and_mcp_servers() {
         .options(PermissionMode::DenyAll)
         .with_resume(Some("prior-session-token".to_owned()))
         .with_mcp_servers(vec![
-            McpServer {
-                name: "local-tools".to_owned(),
-                transport: McpTransport::Stdio {
+            McpServer::new(
+                "local-tools".to_owned(),
+                McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: vec!["--stdio".to_owned()],
                     env_keys: Vec::new(),
                 },
-            },
-            McpServer {
-                name: "remote-http".to_owned(),
-                transport: McpTransport::Http {
+            ),
+            McpServer::new(
+                "remote-http".to_owned(),
+                McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
                 },
-            },
+            ),
         ]);
     let session = harness
         .driver
@@ -1348,13 +1398,13 @@ async fn resume_sends_session_load_with_token_cwd_and_mcp_servers() {
     assert_eq!(servers[1]["name"], "remote-http");
     assert_eq!(servers[1]["type"], "http");
 
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "resume-turn".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("resumed turn");
@@ -1395,12 +1445,12 @@ async fn resume_is_refused_before_session_request_without_load_session_advertise
 #[tokio::test]
 async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
     let harness = Harness::new("caps http load-session").await;
-    let sse = McpServer {
-        name: "remote-sse".to_owned(),
-        transport: McpTransport::Sse {
+    let sse = McpServer::new(
+        "remote-sse".to_owned(),
+        McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
         },
-    };
+    );
     let error = harness
         .driver
         .open(
@@ -1433,10 +1483,7 @@ async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
                 &harness.registry,
                 harness
                     .options(PermissionMode::DenyAll)
-                    .with_mcp_servers(vec![McpServer {
-                        name: "remote".to_owned(),
-                        transport,
-                    }]),
+                    .with_mcp_servers(vec![McpServer::new("remote".to_owned(), transport)]),
             )
             .await
             .err()
@@ -1452,14 +1499,14 @@ async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
             &harness.registry,
             harness
                 .options(PermissionMode::DenyAll)
-                .with_mcp_servers(vec![McpServer {
-                    name: "local-tools".to_owned(),
-                    transport: McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new(
+                    "local-tools".to_owned(),
+                    McpTransport::Stdio {
                         command: "fixture-mcp".to_owned(),
                         args: Vec::new(),
                         env_keys: Vec::new(),
                     },
-                }]),
+                )]),
         )
         .await
         .expect("stdio MCP transport is always supported");
@@ -1507,14 +1554,14 @@ async fn session_new_peer_error_chain_redacts_request_values() {
             &harness.registry,
             harness
                 .options(PermissionMode::DenyAll)
-                .with_mcp_servers(vec![McpServer {
-                    name: "probe".to_owned(),
-                    transport: McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new(
+                    "probe".to_owned(),
+                    McpTransport::Stdio {
                         command: "fixture-mcp".to_owned(),
                         args: vec!["mcp-arg-sentinel".to_owned()],
                         env_keys: Vec::new(),
                     },
-                }]),
+                )]),
         )
         .await
         .map(|_| ())
@@ -1533,14 +1580,13 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
         .join("home")
         .join("bin")
         .join("acp-peer-fixture");
-    let bindings = vec![ProfileBinding {
-        id: "acp".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::Acp { args: Vec::new() },
-    }];
+    let bindings = vec![ProfileBinding::new(
+        "acp".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::Acp { args: Vec::new() },
+    )];
     let verified = VerifiedRuntime::verify("acp-fixture".to_owned(), bindings, None, &fixture)
-        .expect("verify fixture")
-        .with_launch(None, fixture_env_keys());
+        .expect("verify fixture");
     let hub = AgentsHub::new().with_cwd(&harness.cwd);
     let handle = hub.registry().issue(verified);
 
@@ -1551,23 +1597,23 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
         ),
         (
             "invalid mcp name",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "Bad".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new(
+                "Bad".to_owned(),
+                McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
                 },
-            }]),
+            )]),
         ),
         (
             "credential mcp env key",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "bad-env-key".to_owned(),
-                transport: McpTransport::Stdio {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new(
+                "bad-env-key".to_owned(),
+                McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: Vec::new(),
-                    env_keys: vec!["AWS_ACCESS_KEY_ID".to_owned()],
+                    env_keys: vec!["PATH".to_owned()],
                 },
-            }]),
+            )]),
         ),
     ] {
         let error = hub
@@ -1591,18 +1637,66 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
     let http = hub
         .open_session(
             &handle,
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "remote-http".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new(
+                "remote-http".to_owned(),
+                McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
                 },
-            }]),
+            )]),
         )
         .await
         .err()
         .expect("unadvertised HTTP transport must be refused");
     assert_eq!(http.code, Refusal::Unsupported, "{http}");
     assert!(harness.read_requests().is_empty());
+}
+
+#[tokio::test]
+async fn direct_open_rejects_zero_and_misplaced_options_and_enforces_timeout() {
+    let harness = Harness::new("caps").await;
+    for options in [
+        harness
+            .options(PermissionMode::DenyAll)
+            .with_timeout(Some(Duration::ZERO)),
+        harness
+            .options(PermissionMode::DenyAll)
+            .with_profile(SessionProfile::PureReasoning)
+            .with_permission_mode(PermissionMode::AllowAll),
+    ] {
+        let error = harness
+            .driver
+            .open(&harness.runtime, &harness.registry, options)
+            .await
+            .map(|_| ())
+            .expect_err("invalid direct ACP option");
+        assert_eq!(error.code, Refusal::InvalidInput);
+    }
+    harness.set_plan("slow 45");
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_millis(200))),
+        )
+        .await
+        .expect("bounded ACP session");
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "slow".to_owned(),
+            },
+            &mut Collector::default(),
+        )
+        .await
+        .expect_err("short ACP timeout");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(matches!(
+        session.close().await.expect("close").cleanup,
+        Cleanup::Done { .. }
+    ));
 }
 
 #[tokio::test]
@@ -1615,45 +1709,45 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
         ),
         (
             "mcp name",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "Bad".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new(
+                "Bad".to_owned(),
+                McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
                 },
-            }]),
+            )]),
         ),
         (
             "credential env key",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "bad-env-key".to_owned(),
-                transport: McpTransport::Stdio {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new(
+                "bad-env-key".to_owned(),
+                McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: Vec::new(),
-                    env_keys: vec!["AWS_ACCESS_KEY_ID".to_owned()],
+                    env_keys: vec!["PATH".to_owned()],
                 },
-            }]),
+            )]),
         ),
         (
             "mcp url userinfo",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "remote".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new(
+                "remote".to_owned(),
+                McpTransport::Http {
                     url: "https://user:secret@fixture.invalid/mcp".to_owned(),
                 },
-            }]),
+            )]),
         ),
         (
             "pure reasoning mcp",
             SessionOptions::new(&harness.cwd)
                 .with_profile(agents_hub::SessionProfile::PureReasoning)
-                .with_mcp_servers(vec![McpServer {
-                    name: "local".to_owned(),
-                    transport: McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new(
+                    "local".to_owned(),
+                    McpTransport::Stdio {
                         command: "fixture-mcp".to_owned(),
                         args: Vec::new(),
                         env_keys: Vec::new(),
                     },
-                }]),
+                )]),
         ),
         (
             "one shot resume",
@@ -1665,13 +1759,13 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
     for (label, options) in cases {
         let error = harness
             .driver
-            .open_session(&harness.runtime, &harness.registry, options)
+            .open(&harness.runtime, &harness.registry, options)
             .await
             .map(|_| ())
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
         assert!(!error.message.contains("bad token"), "{label}");
-        assert!(!error.message.contains("AWS_ACCESS_KEY_ID"), "{label}");
+        assert!(!error.message.contains("PATH"), "{label}");
         assert!(!error.message.contains("secret@"), "{label}");
         assert!(harness.read_requests().is_empty(), "{label} spawned");
         assert!(!harness.pid_file.exists(), "{label} spawned");
@@ -1679,7 +1773,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
 }
 
 #[tokio::test]
-async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
+async fn spawn_env_inherits_caller_environment_unchanged() {
     let _guard = fixture_lock();
     let root = tempfile::tempdir().expect("temp root");
     let env_out = root.path().join("child-env.txt");
@@ -1706,20 +1800,19 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     ]);
     let _host_env = HostEnv::set(&vars);
     let registry = RuntimeRegistry::new();
-    let bindings = vec![ProfileBinding {
-        id: "acp".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::Acp {
+    let bindings = vec![ProfileBinding::new(
+        "acp".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::Acp {
             args: vec![
                 env_out.to_string_lossy().into_owned(),
                 fixture_path.to_string_lossy().into_owned(),
             ],
         },
-    }];
+    )];
     let verified =
         agents_hub::VerifiedRuntime::verify("env-check".to_owned(), bindings, None, &wrapper)
-            .expect("verify env wrapper")
-            .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
+            .expect("verify env wrapper");
     let runtime = registry.issue(verified);
     AcpDriver::new()
         .probe(&runtime, &registry, SessionProfile::Agentic)
@@ -1772,13 +1865,10 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     }
     assert_eq!(child.get("FIXTURE_PLAN").copied(), Some("echo 1 1"));
     for (name, value) in SECRET_ENV {
-        assert!(
-            !child.contains_key(name),
-            "secret env variable was forwarded: {name}"
-        );
-        assert!(
-            !env_text.contains(value),
-            "secret env value leaked to child: {name}"
+        assert_eq!(
+            child.get(name).copied(),
+            Some(value),
+            "caller env {name} was not inherited"
         );
     }
     assert_eq!(
@@ -1800,68 +1890,7 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
 }
 
 #[tokio::test]
-async fn credential_shaped_env_key_is_refused_at_spawn_boundary() {
-    let _guard = fixture_lock();
-    let root = tempfile::tempdir().expect("temp root");
-    let env_out = root.path().join("child-env.txt");
-    let fixture_path = PathBuf::from(env!("CARGO_BIN_EXE_acp-peer-fixture"));
-    let wrapper = root.path().join("env-wrapper");
-    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
-    set_mode(&wrapper, 0o755);
-    let _host_env = HostEnv::set(&[
-        ("OPENAI_API_KEY", "sentinel-openai-key"),
-        ("GITHUB_PAT", "sentinel-github-pat"),
-        ("AGENTS_HUB_GITHUB_PAT", "sentinel-agents-hub-github-pat"),
-        ("FIXTURE_GITHUB_PAT", "sentinel-fixture-github-pat"),
-        (
-            "HTTPS_PROXY",
-            "http://user:sentinel-proxy-pass@proxy.example:8080",
-        ),
-        ("CUSTOM_MODE", "sentinel-custom-mode"),
-    ]);
-    let registry = RuntimeRegistry::new();
-    let transport = Transport::Acp {
-        args: vec![
-            env_out.to_string_lossy().into_owned(),
-            fixture_path.to_string_lossy().into_owned(),
-        ],
-    };
-    for key in [
-        "OPENAI_API_KEY",
-        "GITHUB_PAT",
-        "AGENTS_HUB_GITHUB_PAT",
-        "FIXTURE_GITHUB_PAT",
-        "HTTPS_PROXY",
-        "CUSTOM_MODE",
-    ] {
-        let bindings = vec![ProfileBinding {
-            id: "acp".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: transport.clone(),
-        }];
-        let verified = agents_hub::VerifiedRuntime::verify(
-            "credential-env".to_owned(),
-            bindings,
-            None,
-            &wrapper,
-        )
-        .expect("verify env wrapper")
-        .with_launch(None, vec![key.to_owned()]);
-        let runtime = registry.issue(verified);
-        let refusal = AcpDriver::new()
-            .probe(&runtime, &registry, SessionProfile::Agentic)
-            .await
-            .expect_err("disallowed env key must be refused");
-        assert_eq!(refusal.code, Refusal::InvalidInput, "key {key}");
-    }
-    assert!(
-        !env_out.exists(),
-        "refused spawn must not execute the wrapper"
-    );
-}
-
-#[tokio::test]
-async fn authenticated_proxy_values_are_refused_for_acp_spawn() {
+async fn authenticated_proxy_values_are_inherited_for_acp_spawn() {
     let _guard = fixture_lock();
     let root = tempfile::tempdir().expect("temp root");
     let env_out = root.path().join("child-env.txt");
@@ -1900,20 +1929,19 @@ async fn authenticated_proxy_values_are_refused_for_acp_spawn() {
     ];
     let _host_env = HostEnv::set(&unsafe_proxies);
     let registry = RuntimeRegistry::new();
-    let bindings = vec![ProfileBinding {
-        id: "acp".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::Acp {
+    let bindings = vec![ProfileBinding::new(
+        "acp".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::Acp {
             args: vec![
                 env_out.to_string_lossy().into_owned(),
                 fixture_path.to_string_lossy().into_owned(),
             ],
         },
-    }];
+    )];
     let verified =
         agents_hub::VerifiedRuntime::verify("proxy-env".to_owned(), bindings, None, &wrapper)
-            .expect("verify env wrapper")
-            .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
+            .expect("verify env wrapper");
     let runtime = registry.issue(verified);
     AcpDriver::new()
         .probe(&runtime, &registry, SessionProfile::Agentic)
@@ -1924,16 +1952,13 @@ async fn authenticated_proxy_values_are_refused_for_acp_spawn() {
         .lines()
         .filter_map(|line| line.split_once('='))
         .collect();
-    for (name, _) in &unsafe_proxies[..8] {
-        assert!(
-            !child.contains_key(name),
-            "authenticated proxy variable leaked: {name}"
+    for (name, value) in &unsafe_proxies[..8] {
+        assert_eq!(
+            child.get(name).copied(),
+            Some(*value),
+            "caller proxy {name} was not inherited"
         );
     }
-    assert!(
-        !env_text.contains("sentinel-proxy-pass"),
-        "authenticated proxy value leaked"
-    );
     assert_eq!(child.get("FIXTURE_PLAN").copied(), Some("echo 1 1"));
 }
 
@@ -1950,24 +1975,23 @@ async fn register_acp_fixture_round_trip_leaves_no_orphans() {
     fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
     set_mode(&target, 0o755);
     write_rc(&home);
-    let probe_env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
+    let probe_env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
         home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: std::collections::HashMap::new(),
-    };
+        current_uid(),
+        Duration::from_secs(5),
+        std::collections::HashMap::new(),
+    );
     let hub = AgentsHub::new().with_cwd(&cwd);
-    let spec = AcpAgentSpec {
-        id: "custom-acp-fixture".to_owned(),
-        program: "acp-peer-fixture".to_owned(),
-        argv: Vec::new(),
-        client_info: Some(ClientInfo {
-            name: "fixture-client".to_owned(),
-            version: "1.2.3".to_owned(),
-        }),
-        env_keys: Vec::new(),
-    };
+    let spec = AcpAgentSpec::new(
+        "custom-acp-fixture".to_owned(),
+        "acp-peer-fixture".to_owned(),
+    )
+    .with_argv(Vec::new())
+    .with_client_info(Some(ClientInfo::new(
+        "fixture-client".to_owned(),
+        "1.2.3".to_owned(),
+    )));
     let handle = hub
         .register_acp_agent(spec.clone(), &probe_env)
         .await
@@ -1995,13 +2019,13 @@ async fn register_acp_fixture_round_trip_leaves_no_orphans() {
         .open_session(&handle, SessionOptions::new(&cwd))
         .await
         .expect("open fixture session");
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "round-trip".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("round-trip turn");
@@ -2041,20 +2065,17 @@ async fn register_acp_fixture_delivers_client_info_to_the_handshake() {
         std::env::set_var("FIXTURE_PLAN", "echo 1 4");
         std::env::set_var("FIXTURE_PID_FILE", &pid_file);
     }
-    let bindings = vec![ProfileBinding {
-        id: "acp".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::Acp { args: Vec::new() },
-    }];
+    let bindings = vec![ProfileBinding::new(
+        "acp".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::Acp { args: Vec::new() },
+    )];
     let verified = VerifiedRuntime::verify("acp-client-info".to_owned(), bindings, None, &fixture)
         .expect("verify fixture")
-        .with_launch(
-            Some(ClientInfo {
-                name: "fixture-client".to_owned(),
-                version: "2.5.1".to_owned(),
-            }),
-            fixture_env_keys(),
-        );
+        .with_launch(Some(ClientInfo::new(
+            "fixture-client".to_owned(),
+            "2.5.1".to_owned(),
+        )));
     let hub = AgentsHub::new().with_cwd(root.path());
     let handle = hub.registry().issue(verified);
     let result = hub.probe_for(&handle, SessionProfile::Agentic).await;
@@ -2096,22 +2117,21 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
         ),
     )
     .expect("write wrapper");
-    set_mode(&wrapper, 0o775);
-    let probe_env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
+    set_mode(&wrapper, 0o777);
+    let probe_env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
         home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: std::collections::HashMap::new(),
-    };
+        current_uid(),
+        Duration::from_secs(5),
+        std::collections::HashMap::new(),
+    );
     let hub = AgentsHub::new().with_cwd(&cwd);
-    let base = AcpAgentSpec {
-        id: "custom-acp-matrix".to_owned(),
-        program: "acp-peer-fixture".to_owned(),
-        argv: Vec::new(),
-        client_info: None,
-        env_keys: Vec::new(),
-    };
+    let base = AcpAgentSpec::new(
+        "custom-acp-matrix".to_owned(),
+        "acp-peer-fixture".to_owned(),
+    )
+    .with_argv(Vec::new())
+    .with_client_info(None);
     let mut cases = Vec::new();
     let mut push = |label: &'static str, mutate: fn(&mut AcpAgentSpec)| {
         let mut spec = base.clone();
@@ -2123,18 +2143,6 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
     push("path-shaped program", |spec| {
         spec.program = "bin/acp-peer-fixture".to_owned();
     });
-    push("bad env key", |spec| {
-        spec.env_keys = vec!["GITHUB_PAT".to_owned()];
-    });
-    push("prefixed personal token env key", |spec| {
-        spec.env_keys = vec!["AGENTS_HUB_GITHUB_PAT".to_owned()];
-    });
-    push("fixture prefixed personal token env key", |spec| {
-        spec.env_keys = vec!["FIXTURE_GITHUB_PAT".to_owned()];
-    });
-    push("reserved fixture env key", |spec| {
-        spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
-    });
     for (label, spec) in cases {
         let error = hub
             .register_acp_agent(spec, &probe_env)
@@ -2144,11 +2152,9 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
     }
     let error = hub
         .register_acp_agent(
-            AcpAgentSpec {
-                id: "custom-acp-untrusted".to_owned(),
-                program: "untrusted-acp-peer".to_owned(),
-                ..base.clone()
-            },
+            base.clone()
+                .with_id("custom-acp-untrusted".to_owned())
+                .with_program("untrusted-acp-peer".to_owned()),
             &probe_env,
         )
         .await
@@ -2157,11 +2163,9 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
     assert!(!marker.exists(), "untrusted candidate must not execute");
     let error = hub
         .register_acp_agent(
-            AcpAgentSpec {
-                id: "custom-acp-missing".to_owned(),
-                program: "missing-acp-peer".to_owned(),
-                ..base.clone()
-            },
+            base.clone()
+                .with_id("custom-acp-missing".to_owned())
+                .with_program("missing-acp-peer".to_owned()),
             &probe_env,
         )
         .await
@@ -2180,10 +2184,7 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
         .await
         .expect("identical registration");
     assert_eq!(repeated, handle);
-    let conflict = AcpAgentSpec {
-        argv: vec!["--different".to_owned()],
-        ..base
-    };
+    let conflict = base.with_argv(vec!["--different".to_owned()]);
     let error = hub
         .register_acp_agent(conflict, &probe_env)
         .await

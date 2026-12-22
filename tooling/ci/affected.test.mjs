@@ -412,7 +412,7 @@ test('the tests lane selects from the base copy and shards every event', () => {
   assert.doesNotMatch(job, /--all-features/);
   assert.ok(job.includes('*" --workspace "* | *" -p agents-hub "*) groups+=(agents-hub/all-drivers) ;;'));
   assert.ok(
-    job.includes('*" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/fixture) ;;'),
+    job.includes('*" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/all-drivers) ;;'),
   );
   assert.ok(job.includes('features=(--features "$(IFS=,; echo "${groups[*]}")")'));
   // A failed nextest run must still report doctests; a failed setup or
@@ -599,7 +599,7 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   assert.equal(run.match(/nsh check/g).length, 1);
   const initial = run.indexOf('nsh test agents-hub.test.tsx');
   const build = run.indexOf(
-    'cargo build --locked -p agents-hub-nshm --features fixture --bin nshm-latency-fixture',
+    'cargo build --locked -p agents-hub-dev --bin nshm-latency-fixture',
   );
   const install = run.indexOf('install -m 755 target/debug/nshm-latency-fixture');
   const full = run.lastIndexOf('nsh test\n');
@@ -641,7 +641,7 @@ test('the lint lane runs the semver and core-only gates without sqlx', () => {
   );
   assert.ok(
     job.includes(
-      'cargo clippy --locked --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/fixture -- -D warnings',
+      'cargo clippy --locked --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/all-drivers -- -D warnings',
     ),
   );
   assert.ok(job.includes("shared-key: lint-${{ hashFiles('Cargo.lock') }}"));

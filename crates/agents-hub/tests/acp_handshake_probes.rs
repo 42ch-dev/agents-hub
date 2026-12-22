@@ -13,11 +13,9 @@ use std::time::{Duration, Instant};
 use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::Supervisor;
-use agents_hub::supervise::{Cleanup, TreeExit};
 use agents_hub::{
-    PermissionMode, ProfileBinding, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
-    SessionProfile,
+    Cleanup, Driver, PermissionMode, ProfileBinding, Refusal, Refused, RuntimeRegistry,
+    SessionOptions, SessionProfile, TreeExit,
 };
 use tempfile::TempDir;
 
@@ -54,12 +52,8 @@ enum Outcome {
     HandshakeFailed(Refusal),
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 fn manifest_for(tool: &str, command: &str, args: &[&str]) -> Manifest {
@@ -95,8 +89,8 @@ fn proof_qualifier(tool: &str) -> &'static str {
     }
 }
 
-fn close_outcome(close: Result<agents_hub::supervise::ReclaimProof, Refused>) -> Outcome {
-    use agents_hub::supervise::{Cleanup, TreeExit};
+fn close_outcome(close: Result<agents_hub::ReclaimProof, Refused>) -> Outcome {
+    use agents_hub::{Cleanup, TreeExit};
     match close {
         Ok(proof)
             if matches!(proof.cleanup, Cleanup::Done { .. })
@@ -202,19 +196,19 @@ impl Drop for ProbeEnvGuard {
 async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) -> Outcome {
     let manifest = manifest_for(tool, command, args);
     let registry = RuntimeRegistry::new();
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home: home.to_path_buf(),
-        uid: current_uid(),
-        deadline: DISCOVERY_DEADLINE,
-        env: HashMap::new(),
-    };
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home.to_path_buf(),
+        current_uid(),
+        DISCOVERY_DEADLINE,
+        HashMap::new(),
+    );
     let cwd = TempDir::new().expect("probe cwd");
     let started = Instant::now();
     let _env = ProbeEnvGuard::set(home);
     let probe = async {
         let discovery_started = Instant::now();
-        let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+        let report = Discovery::run(&manifest, &env, &registry).await;
         let discovery_ms = discovery_started.elapsed().as_millis();
         let verdict = report
             .candidates
@@ -229,11 +223,9 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
             Some(Discovered::Verified(runtime)) => {
                 let driver = AcpDriver::new();
                 let handshake_started = Instant::now();
-                let options = SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(cwd.path().to_path_buf())
-                };
-                match driver.open_session(&runtime, &registry, options).await {
+                let options = SessionOptions::new(cwd.path().to_path_buf())
+                    .with_permission_mode(PermissionMode::DenyAll);
+                match driver.open(&runtime, &registry, options).await {
                     Ok(session) => {
                         let handshake_ms = handshake_started.elapsed().as_millis();
                         let close_started = Instant::now();
@@ -290,6 +282,13 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
                 );
                 Outcome::ProbeFailed(detail)
             }
+            Some(_) => {
+                let detail = "discovery reported an unknown verdict".to_owned();
+                println!(
+                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} result=PROBE_FAILED detail={detail}"
+                );
+                Outcome::ProbeFailed(detail)
+            }
             None => {
                 let detail = "discovery reported no candidate record".to_owned();
                 println!(
@@ -336,16 +335,16 @@ async fn absent_binary_is_not_installed_and_recorded() {
 
 #[test]
 fn non_reclaimed_proof_returns_failure() {
-    let proof = agents_hub::supervise::ReclaimProof {
-        pgid: Some(42),
-        reason: agents_hub::supervise::ReclaimReason::Shutdown,
-        leader_exit: agents_hub::supervise::LeaderExit::NotObserved,
-        tree_exit: TreeExit::Alive { survivors: vec![] },
-        abort: agents_hub::supervise::AbortObservation::NotRequested,
-        cleanup: Cleanup::Done {
+    let proof = agents_hub::ReclaimProof::new(
+        Some(42),
+        agents_hub::ReclaimReason::Shutdown,
+        agents_hub::LeaderExit::NotObserved,
+        TreeExit::Alive { survivors: vec![] },
+        agents_hub::AbortObservation::NotRequested,
+        Cleanup::Done {
             escalated_to_kill: true,
         },
-    };
+    );
     let outcome = close_outcome(Ok(proof));
     assert_eq!(outcome, Outcome::ReclaimFailed(Refusal::DescendantsAlive));
     assert_eq!(wire("mastracode", &outcome), "RECLAIM_FAILED");
@@ -424,13 +423,13 @@ fn admitted_probe_recipes_match_manifest() {
             .unwrap_or_else(|| panic!("{tool} manifest entry missing"));
         assert_eq!(
             entry.bindings,
-            vec![ProfileBinding {
-                id: "agentic".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: agents_hub::Transport::Acp {
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                agents_hub::Transport::Acp {
                     args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                },
-            }],
+                }
+            )],
             "{tool} manifest transport drifted from probe recipe"
         );
     }

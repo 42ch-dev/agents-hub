@@ -1,13 +1,14 @@
 import { AgentsHub } from "agents-hub";
 import type { ContractView, FrameView, PermissionMode, ProbeView, ReclaimProofView, RuntimeView, TurnOutcomeView } from "agents-hub";
+import { DevAgentsHub } from "agents-hub-dev";
 
 export const denyAll: PermissionMode = "denyAll";
 export const allowAll: PermissionMode = "allowAll";
 
 export async function openForemanHub() {
-  const hub = await AgentsHub.open();
+  const hub = await DevAgentsHub.open();
   const discovery = await hub.discover();
-  return { hub, discovery };
+  return { hub: hub as unknown as AgentsHub, discovery };
 }
 
 export async function runForemanTurn(
@@ -37,7 +38,7 @@ export async function runForemanTurn(
 }
 
 export function injectMcp(hub: AgentsHub, runtime: RuntimeView): never {
-  if (!hub.capabilitiesFor(runtime, "agentic").mcpInjection) {
+  if (!hub.inspectProfile(runtime, "agentic").capabilities.mcpInjection) {
     throw new McpInjectionRefusal("MCP injection is unsupported");
   }
   throw new McpInjectionRefusal("the NSHM contract exposes no MCP injection request");

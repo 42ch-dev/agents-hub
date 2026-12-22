@@ -1,5 +1,4 @@
-//! Separate OS process used by the fixture-only NSHM latency driver.
-#![cfg(feature = "fixture")]
+//! Separate OS process used by the development-only NSHM latency driver.
 
 use std::io::{BufRead as _, Write as _};
 use std::time::Duration;

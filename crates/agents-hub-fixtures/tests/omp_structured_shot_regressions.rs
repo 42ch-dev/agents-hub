@@ -27,7 +27,7 @@ case " $* " in
 esac
 env > "$0.turn-env"
 cat >/dev/null
-printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"agent_end"}'
 "#;
 const ENV_CHILD_TEST: &str = "probe_and_turn_environment_child";
 const HOST_HOME: &str = "/host/home-canary";
@@ -42,7 +42,14 @@ const PRESERVED_ENV_KEYS: &[&str] = &[
     "OMP_PROFILE",
     "PI_CONFIG_DIR",
 ];
-const STRIPPED_ENV_KEYS: &[&str] = &["OPENAI_API_KEY", "UNRELATED_TOKEN", "GITHUB_PAT"];
+const CALLER_ENV_KEYS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "STEPFUN_CN_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MINIMAX_API_KEY",
+    "UNRELATED_TOKEN",
+    "GITHUB_PAT",
+];
 
 struct Fixture {
     _root: TempDir,
@@ -102,18 +109,17 @@ impl Fixture {
 struct Recorder(Mutex<Vec<TurnFrame>>);
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
     }
 }
 
-fn request(deadline: Option<Duration>) -> TurnRequest {
-    TurnRequest::StructuredShot(StructuredShotTask {
-        prompt: "deterministic prompt".to_owned(),
-        output_schema: json!({"type": "object"}),
-        deadline,
-    })
+fn request(_deadline: Option<Duration>) -> TurnRequest {
+    TurnRequest::StructuredShot(StructuredShotTask::new(
+        "deterministic prompt".to_owned(),
+        json!({"type": "object"}),
+    ))
 }
 
 fn sidecar(executable: &Path, suffix: &str) -> PathBuf {
@@ -143,10 +149,11 @@ fn assert_host_auth_environment(path: &Path) {
             "host-auth child dropped {key}: {env:?}"
         );
     }
-    for key in STRIPPED_ENV_KEYS {
-        assert!(
-            !env.contains_key(*key),
-            "host-auth child inherited unrelated secret {key}: {env:?}"
+    for key in CALLER_ENV_KEYS {
+        assert_eq!(
+            env.get(*key).map(String::as_str),
+            Some(format!("secret-{key}-canary").as_str()),
+            "host-auth child rewrote unrelated caller variable {key}: {env:?}"
         );
     }
     assert_eq!(
@@ -156,7 +163,7 @@ fn assert_host_auth_environment(path: &Path) {
     );
 }
 
-async fn assert_environment_preserved_without_unrelated_secrets() {
+async fn assert_environment_inherited_unchanged() {
     let fixture = Fixture::new(ENV_SCRIPT);
     let driver = OmpStructuredShotDriver::new();
     driver
@@ -170,9 +177,9 @@ async fn assert_environment_preserved_without_unrelated_secrets() {
     assert_host_auth_environment(&sidecar(&fixture.executable, ".probe-env"));
 
     let session = fixture.open().await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
-        .turn(request(None), &recorder)
+        .turn(request(None), &mut recorder)
         .await
         .expect("host-auth turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -181,7 +188,7 @@ async fn assert_environment_preserved_without_unrelated_secrets() {
 }
 
 #[test]
-fn probe_and_turn_preserve_host_auth_env_and_strip_unrelated_secrets() {
+fn probe_and_turn_preserve_host_auth_env_and_inherit_unrelated_caller_env() {
     let mut command = Command::new(std::env::current_exe().expect("current test executable"));
     command
         .args(["--exact", ENV_CHILD_TEST, "--nocapture"])
@@ -190,7 +197,7 @@ fn probe_and_turn_preserve_host_auth_env_and_strip_unrelated_secrets() {
     for key in PRESERVED_ENV_KEYS {
         command.env(key, format!("/host/{key}-canary"));
     }
-    for key in STRIPPED_ENV_KEYS {
+    for key in CALLER_ENV_KEYS {
         command.env(key, format!("secret-{key}-canary"));
     }
     let output = command
@@ -213,28 +220,23 @@ fn probe_and_turn_environment_child() {
         .enable_all()
         .build()
         .expect("environment child runtime")
-        .block_on(assert_environment_preserved_without_unrelated_secrets());
+        .block_on(assert_environment_inherited_unchanged());
 }
 
 #[tokio::test]
-async fn direct_sessions_reject_invalid_deadlines_before_spawn() {
+async fn direct_sessions_reject_zero_session_timeout_before_spawn() {
     let fixture = Fixture::new(SPAWN_SCRIPT);
-    let session = fixture.open().await;
-    let recorder = Recorder::default();
-    for deadline in [Duration::ZERO, Duration::from_millis(3_600_001)] {
-        let error = session
-            .turn(request(Some(deadline)), &recorder)
-            .await
-            .expect_err("invalid direct deadline must be refused");
-        assert_eq!(error.code, Refusal::InvalidInput);
-        assert!(
-            !fixture.caller.join("spawned").exists(),
-            "deadline {deadline:?} reached process creation"
-        );
-    }
-    assert!(recorder.0.lock().expect("recorder lock").is_empty());
-    session
-        .close()
+    let error = OmpStructuredShotDriver::new()
+        .open(
+            &fixture.runtime,
+            &fixture.registry,
+            SessionOptions::new(fixture.caller.clone())
+                .with_profile(SessionProfile::StructuredShot)
+                .with_timeout(Some(Duration::ZERO)),
+        )
         .await
-        .expect("close invalid-deadline session");
+        .err()
+        .expect("zero session timeout must be refused");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!fixture.caller.join("spawned").exists());
 }

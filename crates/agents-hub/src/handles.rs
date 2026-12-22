@@ -102,6 +102,7 @@ impl FileId {
 
 /// One verified execution-profile binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifiedBinding {
     /// Binding identifier.
     pub id: String,
@@ -111,8 +112,21 @@ pub struct VerifiedBinding {
     pub transport: Transport,
 }
 
+impl VerifiedBinding {
+    /// Creates one verified execution-profile binding.
+    #[must_use]
+    pub fn new(id: String, profiles: Vec<SessionProfile>, transport: Transport) -> Self {
+        Self {
+            id,
+            profiles,
+            transport,
+        }
+    }
+}
+
 /// One verified host-level read-only catalog binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifiedCatalogBinding {
     /// Binding identifier whose transport launches the catalog recipe.
     pub binding: String,
@@ -120,6 +134,18 @@ pub struct VerifiedCatalogBinding {
     pub source: CatalogSource,
     /// Transport copied from the matching host binding.
     pub transport: Transport,
+}
+
+impl VerifiedCatalogBinding {
+    /// Creates one verified catalog binding.
+    #[must_use]
+    pub fn new(binding: String, source: CatalogSource, transport: Transport) -> Self {
+        Self {
+            binding,
+            source,
+            transport,
+        }
+    }
 }
 
 /// A verified executable with metadata readable by the Rust driver boundary.
@@ -139,8 +165,6 @@ pub struct VerifiedRuntime {
     pub file_id: FileId,
     /// Optional ACP client identity applied at the initialize handshake.
     pub client_info: Option<ClientInfo>,
-    /// Host environment variable names forwarded to the child process.
-    pub env_keys: Vec<String>,
     /// Verified execution-profile bindings in manifest order.
     pub bindings: Vec<VerifiedBinding>,
     /// Verified host-level read-only catalog binding, when declared.
@@ -180,8 +204,8 @@ fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     if metadata.mode() & 0o111 == 0 {
         return Err("not executable".to_owned());
     }
-    if metadata.mode() & 0o022 != 0 {
-        return Err("group or other writable".to_owned());
+    if metadata.mode() & 0o002 != 0 {
+        return Err("world writable".to_owned());
     }
     validate_owner(metadata.uid(), uid)
 }
@@ -234,7 +258,7 @@ fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
         line.extend_from_slice(bytes);
     }
     let text = std::str::from_utf8(&line).map_err(|_| "shebang line is not UTF-8".to_owned())?;
-    let trimmed = text.trim_start_matches([' ', '\t']);
+    let trimmed = text.trim_end_matches('\r').trim_start_matches([' ', '\t']);
     let interpreter = trimmed.split([' ', '\t']).next().unwrap_or("");
     if interpreter.is_empty() {
         return Err("empty shebang".to_owned());
@@ -295,7 +319,6 @@ impl VerifiedRuntime {
             canonical,
             file_id,
             client_info: None,
-            env_keys: Vec::new(),
             bindings,
             catalog,
         })
@@ -315,11 +338,10 @@ impl VerifiedRuntime {
         self.catalog.as_ref()
     }
 
-    /// Attaches launch-only settings before the runtime is issued.
+    /// Attaches launch-only client identity before the runtime is issued.
     #[must_use]
-    pub fn with_launch(mut self, client_info: Option<ClientInfo>, env_keys: Vec<String>) -> Self {
+    pub fn with_launch(mut self, client_info: Option<ClientInfo>) -> Self {
         self.client_info = client_info;
-        self.env_keys = env_keys;
         self
     }
 }
@@ -345,6 +367,7 @@ struct RegistryState {
 /// Issues and resolves runtime handles; handles are opaque across the NSHM/JS
 /// boundary, while Rust drivers resolve verified metadata from this registry.
 #[derive(Default, Clone)]
+#[non_exhaustive]
 pub struct RuntimeRegistry(Arc<Mutex<RegistryState>>);
 
 impl RuntimeRegistry {
@@ -515,11 +538,11 @@ mod tests {
                     .code,
                 Refusal::UntrustedFile
             );
-            fs::set_permissions(&plain, fs::Permissions::from_mode(0o775))
-                .expect("mark fixture writable");
+            fs::set_permissions(&plain, fs::Permissions::from_mode(0o777))
+                .expect("mark fixture world writable");
             assert_eq!(
                 VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &plain)
-                    .expect_err("group-writable file")
+                    .expect_err("world-writable file")
                     .code,
                 Refusal::UntrustedFile
             );
@@ -555,12 +578,12 @@ mod tests {
             VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &executable)
                 .expect("verify fixture"),
         );
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o775))
-            .expect("make fixture group-writable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o777))
+            .expect("make fixture world-writable");
         assert_eq!(
             registry
                 .revalidate(&handle)
-                .expect_err("group-writable fixture")
+                .expect_err("world-writable fixture")
                 .code,
             Refusal::UntrustedFile
         );
@@ -584,6 +607,10 @@ mod tests {
         );
         assert_eq!(
             shebang_interpreter(&script(b"#!\t/usr/bin/env python\r\n")).expect("tab separator"),
+            Some(std::path::PathBuf::from("/usr/bin/env"))
+        );
+        assert_eq!(
+            shebang_interpreter(&script(b"#!/usr/bin/env\r\n")).expect("crlf shebang"),
             Some(std::path::PathBuf::from("/usr/bin/env"))
         );
         for (label, body) in [
@@ -721,8 +748,6 @@ mod tests {
         )
         .expect_err("duplicate profiles fail");
         assert_eq!(error.code, Refusal::InvalidInput);
-        let launched = verified.with_launch(None, vec!["EXAMPLE_KEY".to_owned()]);
-        assert_eq!(launched.env_keys, vec!["EXAMPLE_KEY".to_owned()]);
     }
 
     #[test]

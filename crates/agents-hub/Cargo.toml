@@ -2,7 +2,7 @@
 name = "agents-hub"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
@@ -11,6 +11,10 @@ description = "Capability-typed local harness kernel: verified runtimes, headles
 keywords = ["agents", "harness", "acp", "cli", "tokio"]
 categories = ["concurrency", "development-tools"]
 include = ["src/**", "harnesses.json", "examples/**", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 serde.workspace = true
@@ -29,7 +33,7 @@ deepseek-harness-sdk = { version = "0.2.5", default-features = false, optional =
 rustix = { version = "1", features = ["process"] }
 
 [features]
-default = []
+default = ["all-drivers"]
 acp = ["dep:agent-client-protocol", "dep:tokio-util"]
 claude = ["dep:claude-codes"]
 codex = ["dep:codex-codes"]

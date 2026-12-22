@@ -107,7 +107,14 @@ function makeBinding(
     status: "ready",
     reason: "none",
     driver: driverForBinding(entry, profile),
+    capabilities: READY_CAPABILITIES,
+    supportsModelSelection:
+      entry === "codex" ||
+      entry === "dsh" ||
+      entry === "claude" ||
+      (entry === "omp" && profile === "structured_shot"),
     support: READY_SUPPORT,
+    hostAuth: "unobserved",
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
     structuredShotSupport:
       profile === "structured_shot" ? READY_STRUCTURED_SHOT_SUPPORT : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
@@ -188,11 +195,10 @@ type FakeHubOptions = {
   support?: CapabilitySupportView;
   pureSupport?: PureReasoningSupportView;
   structuredShotSupport?: StructuredShotSupportView;
-  capabilitiesFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilityView;
-  supportFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
-  pureSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
-  structuredShotSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => StructuredShotSupportView;
-  supportedProfilesFor?: (runtime: RuntimeView) => SessionProfileView[];
+  inspectCapabilities?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilityView;
+  inspectSupport?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
+  inspectPureReasoningSupport?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
+  inspectStructuredShotSupport?: (runtime: RuntimeView, profile: SessionProfileView) => StructuredShotSupportView;
   catalog?: ModelCatalogView;
   listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
   discover?: () => Promise<DiscoveryView>;
@@ -203,20 +209,24 @@ type FakeHubOptions = {
 function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
   const hub = {
     discover: options.discover ?? (async () => discovery),
-    capabilitiesFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.capabilitiesFor?.(runtime, profile) ?? options.capabilities ?? READY_CAPABILITIES,
-    capabilitySupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.supportFor?.(runtime, profile) ?? options.support ?? READY_SUPPORT,
-    supportedProfiles: (runtime: RuntimeView) =>
-      options.supportedProfilesFor?.(runtime) ??
-      discovery.adaptations.find((item) => item.entry === runtime.entry)?.supportedProfiles ??
-      profilesForEntry(runtime.entry),
-    pureReasoningSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.pureSupportFor?.(runtime, profile) ?? options.pureSupport ?? READY_PURE_SUPPORT,
-    structuredShotSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.structuredShotSupportFor?.(runtime, profile) ??
-      options.structuredShotSupport ??
-      READY_STRUCTURED_SHOT_SUPPORT,
+    inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) => {
+      const binding = discovery.adaptations
+        .find((item) => item.entry === runtime.entry)
+        ?.profileBindings.find((item) => item.profile === profile);
+      if (!binding) throw new Error(`profile binding unavailable: ${runtime.entry}/${profile}`);
+      return {
+        ...binding,
+        capabilities:
+          options.inspectCapabilities?.(runtime, profile) ?? options.capabilities ?? binding.capabilities,
+        support: options.inspectSupport?.(runtime, profile) ?? options.support ?? binding.support,
+        pureReasoningSupport:
+          options.inspectPureReasoningSupport?.(runtime, profile) ?? options.pureSupport ?? binding.pureReasoningSupport,
+        structuredShotSupport:
+          options.inspectStructuredShotSupport?.(runtime, profile) ??
+          options.structuredShotSupport ??
+          binding.structuredShotSupport,
+      };
+    },
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
     probeFor:
       options.probeFor ??
@@ -228,7 +238,6 @@ function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): Agents
       (async () => {
         throw new Error("open session not scripted");
       }),
-    ack: () => undefined,
     close: async () => undefined,
   };
   return hub as unknown as AgentsHub;
@@ -291,7 +300,7 @@ const DUPLICATE_FRAME_SESSION: FakeSession = {
     onFrame?.({ kind: "text", seq: 1, delta: "first" });
     onFrame?.({ kind: "text", seq: 1, delta: "second" });
     onFrame?.({ kind: "text", seq: 1, delta: "third" });
-    return { stop: { reason: "end_turn", code: null } };
+    return { stop: { reason: "end_turn" } };
   },
   cancel: async () => undefined,
   close: async () => RECLAIM_PROOF,
@@ -606,6 +615,13 @@ const PARTIAL_BINDING_DISCOVERY: DiscoveryView = {
           status: "unadapted",
           reason: "driver_not_registered",
           driver: null,
+          capabilities: {
+            streaming: false,
+            cancel: false,
+            permissionPolicy: false,
+            mcpInjection: false,
+            resume: false,
+          },
           support: UNOBSERVED_SUPPORT,
           pureReasoningSupport: UNOBSERVED_PURE_SUPPORT,
           structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
@@ -627,7 +643,7 @@ const PARTIAL_BINDING_DISCOVERY: DiscoveryView = {
 
 function captureHub(): AgentsHub {
   return fakeHub(CAPTURE_DISCOVERY, {
-    capabilitiesFor: (runtime, profile) => {
+    inspectCapabilities: (runtime, profile) => {
       if (runtime.entry === "omp") {
         return {
           ...READY_CAPABILITIES,
@@ -636,7 +652,7 @@ function captureHub(): AgentsHub {
       }
       return READY_CAPABILITIES;
     },
-    supportFor: (runtime, profile) => {
+    inspectSupport: (runtime, profile) => {
       if (runtime.entry === "omp") {
         if (profile === "pure_reasoning") return OMP_PURE_SUPPORT;
         if (profile === "structured_shot") return OMP_STRUCTURED_SHOT_SUPPORT;
@@ -646,8 +662,8 @@ function captureHub(): AgentsHub {
       if (runtime.entry === "opencode") return OPENCODE_CAPTURE_SUPPORT;
       return READY_SUPPORT;
     },
-    pureSupportFor: (runtime) => CAPTURE_PURE_SUPPORTS[runtime.entry] ?? READY_PURE_SUPPORT,
-    structuredShotSupportFor: (runtime, profile) =>
+    inspectPureReasoningSupport: (runtime) => CAPTURE_PURE_SUPPORTS[runtime.entry] ?? READY_PURE_SUPPORT,
+    inspectStructuredShotSupport: (runtime, profile) =>
       profile === "structured_shot" &&
       (runtime.entry === "codex" || runtime.entry === "omp" || runtime.entry.startsWith("fixture-"))
         ? READY_STRUCTURED_SHOT_SUPPORT
@@ -702,23 +718,17 @@ function createScenarioHub(): AgentsHub {
       return captureHub();
     case "capability-refusal-with-binding":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
-        capabilitiesFor: () => {
+        inspectCapabilities: () => {
           throw { code: "PROTOCOL_ERROR", message: "capability fetch failed" };
         },
       });
     case "partial-binding":
       return fakeHub(PARTIAL_BINDING_DISCOVERY, {
-        capabilitiesFor: (_runtime, profile) => {
-          if (profile === "agentic") {
-            throw { code: "UNSUPPORTED", message: "driver not registered for agentic" };
-          }
-          return { ...READY_CAPABILITIES, permissionPolicy: false };
-        },
-        supportFor: (_runtime, profile) =>
+        inspectSupport: (_runtime, profile) =>
           profile === "pure_reasoning" ? OMP_PURE_SUPPORT : UNOBSERVED_SUPPORT,
-        pureSupportFor: (_runtime, profile) =>
+        inspectPureReasoningSupport: (_runtime, profile) =>
           profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
-        structuredShotSupportFor: () => UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+        inspectStructuredShotSupport: () => UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
         catalog: {
           providers: [
             {
@@ -783,17 +793,17 @@ function createScenarioHub(): AgentsHub {
           spellings: [{ spelling: "omp", entry: "omp" }],
         },
         {
-          capabilitiesFor: (_runtime, profile) => ({
+          inspectCapabilities: (_runtime, profile) => ({
             ...READY_CAPABILITIES,
             permissionPolicy: profile === "agentic",
           }),
-          supportFor: (_runtime, profile) => {
+          inspectSupport: (_runtime, profile) => {
             if (profile === "pure_reasoning") return OMP_PURE_SUPPORT;
             if (profile === "structured_shot") return OMP_STRUCTURED_SHOT_SUPPORT;
             return OMP_AGENTIC_SUPPORT;
           },
-          pureSupportFor: () => READY_PURE_SUPPORT,
-          structuredShotSupportFor: (_runtime, profile) =>
+          inspectPureReasoningSupport: () => READY_PURE_SUPPORT,
+          inspectStructuredShotSupport: (_runtime, profile) =>
             profile === "structured_shot"
               ? READY_STRUCTURED_SHOT_SUPPORT
               : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
@@ -845,15 +855,15 @@ function createScenarioHub(): AgentsHub {
       );
     case "ac5":
       return fakeHub(AC5_DISCOVERY, {
-        supportFor: (runtime, profile) => {
+        inspectSupport: (runtime, profile) => {
           if (runtime.entry === "omp") {
             return profile === "pure_reasoning" ? AC5_OMP_PURE_SUPPORT : AC5_AGENTIC_SUPPORT;
           }
           return AC5_AGENTIC_SUPPORT;
         },
-        pureSupportFor: (runtime) =>
+        inspectPureReasoningSupport: (runtime) =>
           runtime.entry === "omp" ? READY_PURE_SUPPORT : AC5_CODEX_PURE_SUPPORT,
-        structuredShotSupportFor: (runtime, profile) =>
+        inspectStructuredShotSupport: (runtime, profile) =>
           profile === "structured_shot" &&
           (runtime.entry === "codex" || runtime.entry === "omp")
             ? READY_STRUCTURED_SHOT_SUPPORT
@@ -861,7 +871,7 @@ function createScenarioHub(): AgentsHub {
       });
     case "codex-structured-shot-partial":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
-        structuredShotSupportFor: (_runtime, profile) =>
+        inspectStructuredShotSupport: (_runtime, profile) =>
           profile === "structured_shot"
             ? PARTIAL_STRUCTURED_SHOT_SUPPORT
             : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,

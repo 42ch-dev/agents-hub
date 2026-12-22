@@ -13,9 +13,9 @@ roles, platform support, the desktop workbench, and the workspace crate layout.
 | Workspace version | `0.1.0-alpha.0` |
 | MSRV (rust-version) | `1.97` |
 | Rust edition | `2024` |
-| agents-hub default features | `none` |
+| agents-hub default features | `all-drivers` |
 | agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
-| agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `fixture` |
+| agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
 | nsh-core | `0.10.1` |
 
 ## Rust and Native Shell hosts
@@ -23,7 +23,7 @@ roles, platform support, the desktop workbench, and the workspace crate layout.
 | Host | Crate | Surface |
 |---|---|---|
 | Rust | `agents-hub` | Kernel contracts, manifest and discovery runtime, executable trust and opaque runtime handles, supervision and reclaim proofs, host traits, and feature-gated drivers (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers`). |
-| Native Shell | `agents-hub-nshm` | Opaque Native Shell 0.10 module exposing only `AgentsHub` and `Session`. It forwards driver features explicitly (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`) and adds the test-only `fixture` feature; there is no `all-drivers` feature. |
+| Native Shell | `agents-hub-nshm` | Opaque Native Shell 0.10 module exposing only `AgentsHub` and `Session`. It forwards driver features explicitly (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`) and provides `all-drivers`. |
 
 Choose the Rust crate `agents-hub` for Rust services, CLIs and applications that embed
 the kernel in-process. Choose `agents-hub-nshm` for Native Shell 0.10 apps that need the
@@ -78,10 +78,11 @@ host (fixture-verified only).
 The app's zero-cost Loopback/Mock mode uses the standalone helper
 `apps/workbench/scripts/loopback-server.ts`, which binds `127.0.0.1` only and
 speaks deterministic OpenAI/Anthropic frames. The app grants only `${dataDir}`
-filesystem writes plus the optional `AGENTS_HUB_LOOPBACK_BASE_URL` and
-`AGENTS_HUB_LOOPBACK_MODEL` environment variables. The app manifest enables
+filesystem writes plus the optional `AGENTS_HUB_LOOPBACK_BASE_URL`,
+`AGENTS_HUB_LOOPBACK_MODEL`, and dev-only `AGENTS_HUB_LOOPBACK_PROGRAM`
+environment variables. The app manifest enables
 `agents-hub-nshm` features `acp`, `claude`, `codex`, `dsh`, `omp-rpc`,
-`omp-structured-shot`, `pi-rpc` and `fixture`.
+`omp-structured-shot`, `pi-rpc` and `all-drivers`.
 
 ## Workspace crate map
 
@@ -100,7 +101,7 @@ filesystem writes plus the optional `AGENTS_HUB_LOOPBACK_BASE_URL` and
   `cargo run -p agents-hub --example discover_and_run --features all-drivers`).
 - `examples/mind-viewer-pure-reasoning` — Native Shell PureReasoning prototype; see
   [its README](../examples/mind-viewer-pure-reasoning/README.md).
-- `examples/mstar-factory-desktop` — Native Shell probe, AgenticSession and reclaim
+- `examples/mstar-factory-desktop` — Native Shell probe, session and reclaim
   prototype; see [its README](../examples/mstar-factory-desktop/README.md).
 - `fixtures/agents-hub-consumer` — Native Shell boundary and latency tests.
 - `apps/workbench` — Native Shell 0.10 desktop acceptance workbench; see

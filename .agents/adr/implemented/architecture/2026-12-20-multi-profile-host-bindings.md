@@ -75,7 +75,7 @@ levels to `Supported`. `Driver::probe` now takes the requested profile and every
 `Driver::supported_profiles()` derives `OneShot` from declared capability coverage and
 `one_shot_support().is_supported()`. `Driver::supports_catalog(source)` declares accepted
 catalog recipes (`acp`: `kimi_provider_list` and `opencode_models`; `codex`:
-`codex_model_list`; `dsh`: `dsh_driver_profile` only with loopback config; `omp-rpc`:
+`codex_model_list`; `dsh`: no production catalog source; `omp-rpc`:
 `omp_rpc_available_models`). `AcpDriver::list_models` selects by `CatalogSource` instead
 of entry id.
 
@@ -95,12 +95,17 @@ levels, registered rows remain `Ready` when verified with driver metadata, host
 discovery is `Verified`, the catalog binding resolves to a registered driver, and
 `driver.supports_catalog(source)` holds; `catalog_source` is `Some(source)` exactly then.
 
+**Sealed launch arguments belong to the driver.** Binding `args` are extra data
+composed after driver-owned sealed args; sealed options cannot be redefined. The
+proposed `2026-12-21-release-010-root-cause-kernel.md` ADR owns this policy and
+removes sealed flags from manifest bindings.
+
 **Built-in manifest declarations and omp handling.** `omp` declares one `acp` binding for
 `agentic` with `args: ["--mode", "acp"]` and one `pure_reasoning` binding over `omp-rpc`,
 with host catalog `omp_rpc_available_models` on the `pure_reasoning` binding. `codex`
 binds `agentic` to `[agentic, one_shot]` with catalog `codex_model_list`; `kimi` and
 `opencode` declare `kimi_provider_list`/`opencode_models` on their `acp` binding; `dsh`
-declares `dsh_driver_profile`. All 26 hosts and 27 bindings remain declared. `omp` caveats
+declares no catalog binding. All 26 hosts and 27 bindings remain declared. `omp` caveats
 are documented in the supported-harnesses page: `omp --mode acp` completes initialize but
 has no stable ACP model catalog, writes session JSONL/log artifacts under `<HOME>/.omp`
 even with `--no-session`, and silently ignores `-p`/`-c`/`-r`/`--model`; host catalog reads

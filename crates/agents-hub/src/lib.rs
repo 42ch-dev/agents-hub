@@ -3,17 +3,16 @@
 //! `agents-hub` discovers headless agent harnesses from a declarative manifest,
 //! verifies runtime executables, issues opaque runtime handles, runs bounded
 //! sessions with ordered streaming frames, and proves process-tree reclaim on close.
-//! Drivers are feature-gated and disabled by default (`default = []`): `acp`,
-//! `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, or
-//! `all-drivers` for all seven. The built-in manifest declares 26 harness
-//! entries; opening a session requires both the matching driver feature and an
-//! installed, trusted executable.
+//! Drivers are feature-gated and enabled by default through `all-drivers`: `acp`,
+//! `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`. Use
+//! `default-features = false` for the slim kernel-only build. The built-in manifest
+//! declares 26 harness entries; opening a session requires both the matching
+//! driver feature and an installed, trusted executable.
 //!
 //! # Example
 //!
 //! ```
-//! use agents_hub::discovery::Discovery;
-//! use agents_hub::{AgentsHub, PermissionMode, SessionOptions};
+//! use agents_hub::{AgentsHub, Discovery, PermissionMode, SessionOptions};
 //!
 //! let manifest = Discovery::builtin_manifest().expect("built-in manifest parses");
 //! assert!(!manifest.entries.is_empty());
@@ -23,17 +22,22 @@
 //! assert_eq!(options.permission_mode, PermissionMode::DenyAll);
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+extern crate self as agents_hub;
+
 mod acp_agent;
 mod adaptation;
 mod capability;
-pub mod catalog;
+pub(crate) mod catalog;
 mod contracts;
-pub mod discovery;
+#[path = "discovery/mod.rs"]
+mod discovery_impl;
 mod handles;
 mod hub;
 pub mod manifest;
 mod refusal;
-pub mod supervise;
+pub(crate) mod supervise;
 
 pub use acp_agent::{AcpAgentSpec, ClientInfo, validate_mcp_server};
 pub use adaptation::{
@@ -45,11 +49,23 @@ pub use capability::{
     StructuredShotSupport,
 };
 pub use contracts::{
-    AgenticSession, Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink,
-    McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
-    ProviderInfo, PureReasoning, Sdk, Session, SessionBounds, SessionOptions, SessionProfile,
-    SessionSeal, StopReason, StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage, readonly_reason,
+    Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink, McpServer, McpTransport,
+    ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport, ProviderInfo,
+    PureReasoning, Sdk, Session, SessionOptions, SessionProfile, SessionSeal, StopReason,
+    StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, open_bounded,
+    readonly_reason,
+};
+/// Documented discovery contract; implementation details stay crate-private.
+pub mod discovery {
+    pub use crate::discovery_impl::{
+        BatchProbe, Discovered, Discovery, DiscoveryReport, PathEnrichment, ProbeEnv, ProbeFailure,
+        ProbeShell, ShellAnswer,
+    };
+}
+
+pub use discovery::{
+    BatchProbe, Discovered, Discovery, DiscoveryReport, PathEnrichment, ProbeEnv, ProbeFailure,
+    ProbeShell, ShellAnswer,
 };
 pub use handles::{
     FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedBinding,
@@ -58,6 +74,10 @@ pub use handles::{
 pub use hub::{AgentsHub, canonical_cwd, same_transport};
 pub use manifest::{CatalogBinding, ProfileBinding};
 pub use refusal::{Refusal, Refused};
+pub use supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,
+    TreeExit,
+};
 
 #[cfg(feature = "acp")]
 mod acp;
@@ -72,21 +92,23 @@ mod acp;
 mod native;
 
 #[cfg(feature = "acp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "acp")))]
 pub use acp::{AcpDriver, AcpSession};
-#[cfg(feature = "omp-rpc")]
-pub use native::drivers::omp_rpc::RpcWriteObservation;
-#[cfg(feature = "dsh")]
-#[doc(hidden)]
-pub use native::dsh_monotonic_ns;
 #[cfg(feature = "claude")]
+#[cfg_attr(docsrs, doc(cfg(feature = "claude")))]
 pub use native::{ClaudeDriver, ClaudeSession};
 #[cfg(feature = "codex")]
-pub use native::{CodexCatalogDriver, CodexDriver, CodexSession};
+#[cfg_attr(docsrs, doc(cfg(feature = "codex")))]
+pub use native::{CodexDriver, CodexSession};
 #[cfg(feature = "dsh")]
-pub use native::{DshApi, DshDriver, DshModelConfig, DshSession, DshTimeouts};
+#[cfg_attr(docsrs, doc(cfg(feature = "dsh")))]
+pub use native::{DshDriver, DshSession, DshTimeouts};
 #[cfg(feature = "omp-rpc")]
-pub use native::{OmpRpcCatalogDriver, OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
+#[cfg_attr(docsrs, doc(cfg(feature = "omp-rpc")))]
+pub use native::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 #[cfg(feature = "omp-structured-shot")]
+#[cfg_attr(docsrs, doc(cfg(feature = "omp-structured-shot")))]
 pub use native::{OmpStructuredShotDriver, OmpStructuredShotSession};
 #[cfg(feature = "pi-rpc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pi-rpc")))]
 pub use native::{PiRpcDriver, PiRpcSession, PiRpcTimeouts};

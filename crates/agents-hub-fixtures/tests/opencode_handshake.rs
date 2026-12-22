@@ -18,11 +18,11 @@ use agent_client_protocol::{Agent, ByteStreams, Client, on_receive_notification}
 use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{AbortObservation, ReclaimRequest, Supervisor};
 use agents_hub::{
     CatalogBinding, Driver, PermissionMode, ProfileBinding, Refusal, RuntimeHandle,
-    RuntimeRegistry, Session, SessionOptions, SessionProfile, VerifiedRuntime,
+    RuntimeRegistry, SessionOptions, SessionProfile, VerifiedRuntime,
 };
+use agents_hub_dev::supervise::{AbortObservation, ReclaimRequest, Supervisor};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::ChildStdout;
@@ -36,12 +36,8 @@ fn fixture_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -95,14 +91,14 @@ impl Harness {
         )
         .expect("manifest");
         let registry = RuntimeRegistry::new();
-        let env = ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
+        let env = ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
             home,
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        };
-        let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        );
+        let report = Discovery::run(&manifest, &env, &registry).await;
         let discovered = report
             .candidates
             .iter()
@@ -117,16 +113,18 @@ impl Harness {
         let bindings = verified
             .bindings
             .iter()
-            .map(|binding| ProfileBinding {
-                id: binding.id.clone(),
-                profiles: binding.profiles.clone(),
-                transport: binding.transport.clone(),
+            .map(|binding| {
+                ProfileBinding::new(
+                    binding.id.clone(),
+                    binding.profiles.clone(),
+                    binding.transport.clone(),
+                )
             })
             .collect();
-        let catalog = verified.catalog.as_ref().map(|catalog| CatalogBinding {
-            binding: catalog.binding.clone(),
-            source: catalog.source,
-        });
+        let catalog = verified
+            .catalog
+            .as_ref()
+            .map(|catalog| CatalogBinding::new(catalog.binding.clone(), catalog.source));
         let runtime = registry.issue(
             VerifiedRuntime::verify(
                 verified.entry_id.clone(),
@@ -134,11 +132,7 @@ impl Harness {
                 catalog,
                 &verified.canonical,
             )
-            .expect("re-verify fixture runtime")
-            .with_launch(
-                None,
-                vec!["FIXTURE_PLAN".to_owned(), "FIXTURE_PID_FILE".to_owned()],
-            ),
+            .expect("re-verify fixture runtime"),
         );
         Self {
             _root: root,
@@ -152,10 +146,7 @@ impl Harness {
     }
 
     fn options(&self) -> SessionOptions {
-        SessionOptions {
-            permission_mode: PermissionMode::DenyAll,
-            ..SessionOptions::new(self.cwd.clone())
-        }
+        SessionOptions::new(self.cwd.clone()).with_permission_mode(PermissionMode::DenyAll)
     }
 }
 
@@ -183,7 +174,7 @@ async fn no_first_byte_times_out_at_startup_stage() {
     let started = Instant::now();
     let refusal = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .open(&harness.runtime, &harness.registry, harness.options())
         .await
         .err()
         .expect("silent session must time out");
@@ -241,7 +232,7 @@ async fn delayed_first_byte_near_three_seconds_succeeds_for_probe_and_open() {
     let started = Instant::now();
     let session = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .open(&harness.runtime, &harness.registry, harness.options())
         .await
         .expect("delayed first byte near 3s must succeed for open");
     let elapsed = started.elapsed();
@@ -291,7 +282,7 @@ async fn delayed_session_new_times_out_at_session_new_stage() {
     let started = Instant::now();
     let refusal = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .open(&harness.runtime, &harness.registry, harness.options())
         .await
         .err()
         .expect("delayed session/new must time out");
@@ -332,7 +323,7 @@ async fn delayed_initialize_inside_bound_succeeds() {
 
     let session = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .open(&harness.runtime, &harness.registry, harness.options())
         .await
         .expect("session within bound succeeds");
     session.close().await.expect("session closes");
@@ -350,7 +341,7 @@ async fn wrong_protocol_version_is_protocol_error() {
 
     let refusal = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .open(&harness.runtime, &harness.registry, harness.options())
         .await
         .err()
         .expect("wrong version must fail session open");
@@ -553,13 +544,13 @@ async fn discover_diagnosis_target(
     args: &[&str],
     home: &Path,
 ) -> Result<DiagnosisTarget, DiagnosisFailure> {
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home: home.to_path_buf(),
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home.to_path_buf(),
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let registry = RuntimeRegistry::new();
     let args_json = args
         .iter()
@@ -569,7 +560,7 @@ async fn discover_diagnosis_target(
     let manifest = Manifest::parse(&format!(
         r#"{{"version":2,"entries":[{{"id":"{tool}","command":"{tool}","bindings":[{{"id":"acp","profiles":["agentic"],"transport":{{"acp":{{"args":[{args_json}]}}}}}}]}}]}}"#
     )).expect("diagnosis manifest");
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&manifest, &env, &registry).await;
     let verdict = report
         .candidates
         .into_iter()
@@ -579,6 +570,7 @@ async fn discover_diagnosis_target(
         Some(Discovered::NotInstalled) | None => Err(DiagnosisFailure::NotInstalled),
         Some(Discovered::UntrustedFile(_)) => Err(DiagnosisFailure::UntrustedFile),
         Some(Discovered::ProbeFailed(_)) => Err(DiagnosisFailure::ProbeFailed),
+        Some(_) => Err(DiagnosisFailure::ProbeFailed),
     }
 }
 
@@ -586,13 +578,13 @@ async fn discover_diagnosis_target(
 struct VersionProbe {
     text: String,
     status: Option<std::process::ExitStatus>,
-    proof: Option<agents_hub::supervise::ReclaimProof>,
+    proof: Option<agents_hub_dev::supervise::ReclaimProof>,
     elapsed: Duration,
 }
 
 impl VersionProbe {
     fn reclaimed(&self) -> bool {
-        use agents_hub::supervise::TreeExit;
+        use agents_hub_dev::supervise::TreeExit;
         self.proof
             .as_ref()
             .is_some_and(|proof| matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly))
@@ -609,16 +601,16 @@ async fn version_probe_in(program: &Path, home: &Path) -> VersionProbe {
     let env = private_probe_env(home);
     let cwd = std::env::temp_dir();
     let args = [std::ffi::OsString::from("--version")];
-    let spec = agents_hub::supervise::SpawnSpec {
+    let spec = agents_hub_dev::supervise::SpawnSpec {
         program,
         args: &args,
         cwd: &cwd,
         env: &env,
-        stdin: agents_hub::supervise::StdioMode::Piped,
-        stdout: agents_hub::supervise::StdioMode::Piped,
-        stderr: agents_hub::supervise::StdioMode::Null,
+        stdin: agents_hub_dev::supervise::StdioMode::Piped,
+        stdout: agents_hub_dev::supervise::StdioMode::Piped,
+        stderr: agents_hub_dev::supervise::StdioMode::Null,
     };
-    let spawned = Supervisor::new().spawn(spec).await;
+    let spawned = Supervisor::new().spawn_isolated(spec).await;
     let (text, status, proof) = match spawned {
         Ok(spawned) => {
             let (mut tree, mut stdio) = spawned.into_parts();
@@ -639,7 +631,7 @@ async fn version_probe_in(program: &Path, home: &Path) -> VersionProbe {
             let version = match output {
                 Ok(text) => text,
                 Err(_) => {
-                    if let agents_hub::supervise::LeaderState::Exited(status) = tree.leader() {
+                    if let agents_hub_dev::supervise::LeaderState::Exited(status) = tree.leader() {
                         if !status.success() {
                             "PROBE_FAILED".to_owned()
                         } else {
@@ -652,7 +644,7 @@ async fn version_probe_in(program: &Path, home: &Path) -> VersionProbe {
             };
             let status = tokio::time::timeout(Duration::from_millis(200), async {
                 loop {
-                    if let agents_hub::supervise::LeaderState::Exited(status) = tree.leader() {
+                    if let agents_hub_dev::supervise::LeaderState::Exited(status) = tree.leader() {
                         return status;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -667,9 +659,9 @@ async fn version_probe_in(program: &Path, home: &Path) -> VersionProbe {
             };
             let proof = tree
                 .reclaim(ReclaimRequest {
-                    reason: agents_hub::supervise::ReclaimReason::Shutdown,
+                    reason: agents_hub_dev::supervise::ReclaimReason::Shutdown,
                     abort: AbortObservation::NotRequested,
-                    budget: agents_hub::supervise::ReclaimBudget::default(),
+                    budget: agents_hub_dev::supervise::ReclaimBudget::default(),
                 })
                 .await;
             (text, status, Some(proof))
@@ -783,16 +775,16 @@ async fn direct_probe_observed_in(
         observed_eof: Mutex::new(false),
     });
     let env = private_probe_env(home);
-    let spec = agents_hub::supervise::SpawnSpec {
+    let spec = agents_hub_dev::supervise::SpawnSpec {
         program,
         args,
         cwd: &cwd,
         env: &env,
-        stdin: agents_hub::supervise::StdioMode::Piped,
-        stdout: agents_hub::supervise::StdioMode::Piped,
-        stderr: agents_hub::supervise::StdioMode::Null,
+        stdin: agents_hub_dev::supervise::StdioMode::Piped,
+        stdout: agents_hub_dev::supervise::StdioMode::Piped,
+        stderr: agents_hub_dev::supervise::StdioMode::Null,
     };
-    let spawned = Supervisor::new().spawn(spec).await;
+    let spawned = Supervisor::new().spawn_isolated(spec).await;
 
     let (mut tree, stdio, spawn_ms) = match spawned {
         Ok(spawned) => {
@@ -926,7 +918,7 @@ async fn direct_probe_observed_in(
         )
     } else if startup_timed_out {
         "TIMEOUT:startup".to_owned()
-    } else if let agents_hub::supervise::LeaderState::Exited(status) = tree.leader() {
+    } else if let agents_hub_dev::supervise::LeaderState::Exited(status) = tree.leader() {
         if !status.success() {
             "PROBE_FAILED:nonzero-exit".to_owned()
         } else if observed_eof || result.classification.is_empty() {
@@ -951,9 +943,9 @@ async fn direct_probe_observed_in(
     let remaining = total_deadline.saturating_duration_since(Instant::now());
     let proof = tree
         .reclaim(ReclaimRequest {
-            reason: agents_hub::supervise::ReclaimReason::Shutdown,
+            reason: agents_hub_dev::supervise::ReclaimReason::Shutdown,
             abort: AbortObservation::NotRequested,
-            budget: agents_hub::supervise::ReclaimBudget {
+            budget: agents_hub_dev::supervise::ReclaimBudget {
                 term_grace: remaining.saturating_sub(Duration::from_millis(100)),
                 kill_grace: remaining.min(Duration::from_millis(100)),
                 poll: Duration::from_millis(20),
@@ -961,7 +953,7 @@ async fn direct_probe_observed_in(
         })
         .await;
 
-    use agents_hub::supervise::{Cleanup, TreeExit};
+    use agents_hub_dev::supervise::{Cleanup, TreeExit};
     let reclaim_failed = !matches!(proof.cleanup, Cleanup::Done { .. })
         || !matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly);
     let shutdown_overran = Instant::now() >= total_deadline;
@@ -990,13 +982,10 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
     let started = Instant::now();
     let total_deadline = started + Duration::from_secs(10);
     let result = driver
-        .open_session(
+        .open(
             &target.runtime,
             &target.registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(std::env::temp_dir())
-            },
+            SessionOptions::new(std::env::temp_dir()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await;
     let handshake_ms = started.elapsed().as_millis();
@@ -1004,17 +993,9 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
         Ok(session) => {
             let shutdown_started = Instant::now();
             let remaining = total_deadline.saturating_duration_since(Instant::now());
-            let close = session
-                .reclaim(ReclaimRequest {
-                    reason: agents_hub::supervise::ReclaimReason::Shutdown,
-                    abort: AbortObservation::NotRequested,
-                    budget: agents_hub::supervise::ReclaimBudget {
-                        term_grace: remaining * 4 / 5,
-                        kill_grace: remaining - remaining * 4 / 5,
-                        poll: Duration::from_millis(20),
-                    },
-                })
-                .await;
+            let close = tokio::time::timeout(remaining, session.close())
+                .await
+                .unwrap_or_else(|_| Err(agents_hub::Refusal::Timeout.into()));
             let shutdown_ms = shutdown_started.elapsed().as_millis();
             if Instant::now() >= total_deadline {
                 println!(
@@ -1024,12 +1005,14 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
             }
             let classification = match close {
                 Ok(proof)
-                    if matches!(proof.cleanup, agents_hub::supervise::Cleanup::Done { .. })
-                        && matches!(
-                            proof.tree_exit,
-                            agents_hub::supervise::TreeExit::Gone
-                                | agents_hub::supervise::TreeExit::ZombiesOnly
-                        ) =>
+                    if matches!(
+                        proof.cleanup,
+                        agents_hub_dev::supervise::Cleanup::Done { .. }
+                    ) && matches!(
+                        proof.tree_exit,
+                        agents_hub_dev::supervise::TreeExit::Gone
+                            | agents_hub_dev::supervise::TreeExit::ZombiesOnly
+                    ) =>
                 {
                     "OK".to_owned()
                 }
@@ -1095,15 +1078,15 @@ async fn diagnosis_rejects_untrusted_candidate() {
         0o777,
     );
     let manifest = Manifest::parse(r#"{"version":2,"entries":[{"id":"diagnosis-peer","command":"diagnosis-peer","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#).expect("manifest");
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
         home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let registry = RuntimeRegistry::new();
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&manifest, &env, &registry).await;
     assert!(matches!(
         report.candidates[0].1,
         Discovered::UntrustedFile(_)
@@ -1137,15 +1120,15 @@ async fn diagnosis_classifies_failed_and_absent_discovery_without_launch() {
             .is_some_and(|command| command.ends_with('\0')),
         "embedded NUL survives manifest parsing"
     );
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home: home.clone(),
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home.clone(),
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let registry = RuntimeRegistry::new();
-    let report = Discovery::run(&failing, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&failing, &env, &registry).await;
     assert_eq!(report.candidates.len(), 1, "{report:#?}");
     assert_eq!(report.candidates[0].0, "failing-discovery\0");
     assert!(
@@ -1161,7 +1144,7 @@ async fn diagnosis_classifies_failed_and_absent_discovery_without_launch() {
         r#"{"version":2,"entries":[{"id":"absent-discovery","command":"absent-discovery","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
     )
     .expect("manifest");
-    let report = Discovery::run(&absent, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&absent, &env, &registry).await;
     assert_eq!(report.candidates.len(), 1, "{report:#?}");
     assert_eq!(report.candidates[0].0, "absent-discovery");
     assert!(

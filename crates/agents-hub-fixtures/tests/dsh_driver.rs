@@ -10,51 +10,17 @@ use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{Cleanup, ReclaimProof, ReclaimReason, Supervisor, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink, McpServer,
     McpTransport, PermissionMode, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
     RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile, StopReason, Transport,
     TurnFrame, TurnRequest,
 };
-use agents_hub::{DshApi, DshDriver, DshModelConfig, DshTimeouts};
+use agents_hub::{DshDriver, DshTimeouts};
+use agents_hub_dev::supervise::{Cleanup, ReclaimProof, ReclaimReason, TreeExit};
+use agents_hub_dev::{DshApi, DshLoopbackDriver, DshModelConfig};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "TMPDIR",
-    "TMP",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "HOME",
-    "USER",
-    "SHELL",
-    "TERM",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "OMP_AGENT_DIR",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "DSH_HOME",
-    "PI_CODING_AGENT_DIR",
-    "OMP_PROFILE",
-    "PI_CONFIG_DIR",
-];
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -161,20 +127,20 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home: self.home.clone(),
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        }
+        ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
+            self.home.clone(),
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        )
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
         let manifest = Manifest::parse(
-            r#"{"version":2,"entries":[{"id":"dsh","command":"dsh","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"dsh","args":["--profile","sdk"]}}}]}]}"#,
+            r#"{"version":2,"entries":[{"id":"dsh","command":"dsh","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"dsh"}}}]}]}"#,
         ).expect("manifest");
-        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        let report = Discovery::run(&manifest, &self.env(), registry).await;
         report
             .candidates
             .into_iter()
@@ -209,32 +175,26 @@ impl Fixture {
             .open(
                 runtime,
                 registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open DSH session");
         (session, dir)
     }
 
-    async fn open_with(
+    async fn open_with<D: Driver>(
         &self,
         registry: &RuntimeRegistry,
         runtime: &RuntimeHandle,
         scenario: &str,
-        driver: DshDriver,
+        driver: D,
     ) -> (Box<dyn Session>, PathBuf) {
         let dir = self.run_dir(scenario);
         let session = driver
             .open(
                 runtime,
                 registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open DSH session");
@@ -242,11 +202,8 @@ impl Fixture {
     }
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 #[derive(Default)]
@@ -257,7 +214,7 @@ impl Recorder {
     }
 }
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder").push(frame);
         Ok(())
     }
@@ -333,11 +290,8 @@ async fn wait_for_pids(dir: &Path) -> Vec<u32> {
     fixture_pids(dir)
 }
 
-fn short_driver(admission: Duration) -> DshDriver {
-    DshDriver::with_timeouts(DshTimeouts {
-        admission,
-        request: Duration::from_secs(30),
-    })
+fn short_driver(_admission: Duration) -> DshDriver {
+    DshDriver::with_timeouts(DshTimeouts::new(Duration::from_secs(30)))
 }
 
 async fn fixture_env(dir: &Path) -> Value {
@@ -390,8 +344,8 @@ fn temp_attempt_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn loopback_driver(base_url: &str) -> DshDriver {
-    DshDriver::with_model_config(DshModelConfig {
+fn loopback_driver(base_url: &str) -> DshLoopbackDriver {
+    DshLoopbackDriver::with_model_config(DshModelConfig {
         provider: "loopback".to_owned(),
         model: "loopback-model".to_owned(),
         api: DshApi::OpenAiCompletions,
@@ -402,7 +356,7 @@ fn loopback_driver(base_url: &str) -> DshDriver {
 
 #[tokio::test]
 async fn invalid_loopback_configuration_is_rejected_by_the_constructor() {
-    let error = DshDriver::with_model_config(DshModelConfig {
+    let error = DshLoopbackDriver::with_model_config(DshModelConfig {
         provider: "loopback".to_owned(),
         model: "loopback-model".to_owned(),
         api: DshApi::OpenAiCompletions,
@@ -473,13 +427,13 @@ async fn loopback_fixture_writes_only_selected_profile_and_reclaims_after_turn()
             "profile contains {forbidden}"
         );
     }
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "loopback".into(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("fixture turn");
@@ -515,6 +469,113 @@ async fn default_fixture_does_not_write_a_loopback_profile() {
 }
 
 #[tokio::test]
+async fn native_sdk_dsh_refuses_extras_and_sealed_collisions_before_spawn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let fixture_exe = fixture.home.join("bin/dsh");
+    for (args, expected) in [
+        (vec!["--extra".to_owned()], Refusal::Unsupported),
+        (vec!["--profile=sdk".to_owned()], Refusal::InvalidInput),
+    ] {
+        let marker = fixture
+            .home
+            .join(format!("dsh-spawned-{}", expected.as_str()));
+        let wrapper = fixture
+            .home
+            .join("bin")
+            .join(format!("dsh-wrapper-{}", expected.as_str()));
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nprintf spawned > '{}'\nexec '{}' \"$@\"\n",
+                marker.display(),
+                fixture_exe.display()
+            ),
+        )
+        .expect("dsh wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "dsh".to_owned(),
+            vec![agents_hub::ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::NativeSdk {
+                    sdk: Sdk::Dsh,
+                    args,
+                },
+            )],
+            None,
+            &wrapper,
+        )
+        .expect("verified dsh");
+        let runtime = registry.issue(verified);
+        let dir = fixture.run_dir("positive");
+        for result in [
+            DshDriver::default()
+                .probe(&runtime, &registry, SessionProfile::Agentic)
+                .await
+                .map(|_| ()),
+            DshDriver::default()
+                .open(&runtime, &registry, SessionOptions::new(dir.clone()))
+                .await
+                .map(|_| ()),
+        ] {
+            let error = result.expect_err("extras must be refused or invalid");
+            assert_eq!(error.code, expected);
+        }
+        assert!(!marker.exists(), "dsh probe/open spawned a child");
+        assert!(!dir.join("fixture-args.json").exists());
+    }
+}
+
+#[tokio::test]
+async fn dump_config_argv_uses_driver_sealed_args() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let root = tempfile::tempdir().expect("dump config root");
+    let record = root.path().join("dump-args.txt");
+    let wrapper = root.path().join("dsh-dump-wrapper");
+    let real = fixture.home.join("bin/dsh");
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--profile\" ] && [ \"$2\" = \"sdk\" ] && [ \"$3\" = \"--dump-config\" ]; then\n  printf '%s\\n' \"$@\" > '{}'\n  printf '%s\\n' '- id: agent-default-model' '  config:' '    provider: deepseek-official' '    model: deepseek-flash'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+            record.display(),
+            real.display()
+        ),
+    )
+    .expect("dump wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "dsh".to_owned(),
+        vec![agents_hub::ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+        )],
+        None,
+        &wrapper,
+    )
+    .expect("verified dump wrapper");
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(verified);
+    let dir = fixture.run_dir("positive");
+    let session = DshDriver::default()
+        .open(&runtime, &registry, SessionOptions::new(dir.clone()))
+        .await
+        .expect("open dsh with sealed dump-config argv");
+    let args = fs::read_to_string(&record).expect("dump argv");
+    assert_eq!(args, "--profile\nsdk\n--dump-config\n");
+    let _ = session;
+}
+
+#[tokio::test]
 async fn declares_honest_capabilities_and_probe_reclaims() {
     let _lock = lock_env();
     let fixture = Fixture::new();
@@ -526,7 +587,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         driver.transport(),
         Transport::NativeSdk {
             sdk: Sdk::Dsh,
-            args: vec!["--profile".into(), "sdk".into()]
+            args: Vec::new()
         }
     );
     let expected = Capabilities {
@@ -566,6 +627,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         }
     );
     assert_eq!(report.support, support);
+    assert_eq!(report.host_auth, CapabilitySupport::Supported);
     assert_eq!(report.supported_profiles, driver.supported_profiles());
     assert_eq!(
         report.pure_reasoning_support,
@@ -580,6 +642,44 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
 }
 
 #[tokio::test]
+async fn host_auth_refusal_is_stable_and_sanitized() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let executable = fixture.home.join("bin/dsh");
+    fs::write(
+        &executable,
+        "#!/bin/sh\nprintf '401 Unauthorized: API_KEY=sentinel-dsh-key /private/dsh/config.yml\\n' >&2\nexit 1\n",
+    )
+    .expect("auth launcher");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("launcher mode");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let expected = "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration or the caller environment";
+    let mut messages = Vec::new();
+    for _ in 0..2 {
+        let error = DshDriver::default()
+            .probe(&runtime, &registry, SessionProfile::Agentic)
+            .await
+            .expect_err("missing host auth refuses");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(error.message, expected);
+        assert_error_chain_redacted(
+            &error,
+            &[
+                "sentinel-dsh-key",
+                "API_KEY",
+                "/private/dsh",
+                "config.yml",
+                "Unauthorized",
+            ],
+        );
+        messages.push(error.message);
+    }
+    assert_eq!(messages[0], messages[1]);
+}
+
+#[tokio::test]
 async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir() {
     let _lock = lock_env();
     let fixture = Fixture::new();
@@ -588,6 +688,7 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
     let temp = std::env::temp_dir();
     let scenario = temp.join("fixture-scenario");
     let env_file = temp.join("fixture-env.json");
+    let init_file = temp.join("fixture-init.json");
     fs::write(&scenario, "cancel-waiting").expect("scenario");
     let driver = loopback_driver("http://127.0.0.1:8080/v1");
     let probe_task = tokio::spawn(async move {
@@ -602,6 +703,18 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(env_file.exists(), "loopback child never started");
+    for _ in 0..1000 {
+        if init_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let init: Value = serde_json::from_str(
+        &fs::read_to_string(&init_file).expect("fixture initialize parameters"),
+    )
+    .expect("fixture init json");
+    assert_eq!(init["provider"], "loopback");
+    assert_eq!(init["model"], "loopback-model");
     let env: Value = serde_json::from_str(&fs::read_to_string(&env_file).expect("fixture env"))
         .expect("fixture env json");
     let attempt = attempt_dir(&env);
@@ -632,10 +745,13 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
 }
 
 #[tokio::test]
-async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
+async fn positive_turn_streams_mapped_frames_with_inherited_caller_env() {
     let _lock = lock_env();
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
+        ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
+        ("DEEPSEEK_API_KEY", "sentinel-deepseek-key"),
+        ("MINIMAX_API_KEY", "sentinel-minimax-key"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
         ("HTTP_PROXY", "http://127.0.0.1:9"),
         ("http_proxy", "http://127.0.0.1:9"),
@@ -653,13 +769,13 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
     assert_no_caller_attempt_dirs(&dir);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".into(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .unwrap_or_else(|error| panic!("turn failed: {error:?}; dir={dir:?}"));
@@ -672,47 +788,30 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     assert_eq!(prompt_lines(&dir).len(), 1);
     let env = fixture_env(&dir).await;
     let env_object = env.as_object().expect("env object");
-    for key in env_object.keys() {
-        if key.starts_with("__CF_") {
-            continue;
-        }
-        assert!(
-            ENV_ALLOWLIST.contains(&key.as_str())
-                || matches!(
-                    key.as_str(),
-                    "DSH_ATTEMPT_DIR" | "DSH_ATTEMPT_ID" | "DEEPSEEK_API_KEY"
-                ),
-            "unexpected env key: {key}"
-        );
-    }
-    for name in ENV_ALLOWLIST {
-        assert_eq!(
-            env.get(name).and_then(Value::as_str),
-            std::env::var(name).ok().as_deref(),
-            "allowlisted env mismatch: {name}"
-        );
-    }
+    assert_eq!(
+        env_object
+            .get("AGENTS_HUB_ENV_INHERIT_CANARY")
+            .and_then(Value::as_str),
+        Some("arbitrary-caller-value")
+    );
     assert!(env_object.contains_key("DSH_ATTEMPT_DIR"));
     assert!(env_object.contains_key("DSH_ATTEMPT_ID"));
     assert!(!env_object.contains_key("DSH_LAUNCH_MONO_NS"));
-    let expected_deepseek_key = std::env::var("DEEPSEEK_API_KEY")
-        .ok()
-        .filter(|value| !value.is_empty());
-    assert_eq!(
-        env.get("DEEPSEEK_API_KEY").and_then(Value::as_str),
-        expected_deepseek_key.as_deref(),
-        "Official mode forwards only the matching DEEPSEEK_API_KEY when non-empty"
-    );
     for (name, value) in SECRET_ENV {
-        assert!(
-            !env_object.contains_key(name),
-            "secret env variable leaked to child: {name}"
+        assert_eq!(
+            env_object.get(name).and_then(Value::as_str),
+            Some(value),
+            "caller env {name} was not inherited"
         );
-        assert!(
-            !env_object
-                .values()
-                .any(|entry| entry.as_str() == Some(value)),
-            "secret env value leaked to child: {name}"
+    }
+    for (name, value) in [
+        ("DEEPSEEK_API_KEY", "sentinel-deepseek-key"),
+        ("MINIMAX_API_KEY", "sentinel-minimax-key"),
+    ] {
+        assert_eq!(
+            env_object.get(name).and_then(Value::as_str),
+            Some(value),
+            "caller env {name} was not inherited"
         );
     }
     assert_eq!(
@@ -739,7 +838,7 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
 }
 
 #[tokio::test]
-async fn authenticated_proxy_values_are_refused_for_dsh_spawn() {
+async fn authenticated_proxy_values_are_inherited_for_dsh_spawn() {
     let _lock = lock_env();
     let unsafe_proxies = [
         (
@@ -774,29 +873,26 @@ async fn authenticated_proxy_values_are_refused_for_dsh_spawn() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".into(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");
     let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
     let env: Value = serde_json::from_str(&env_text).expect("env json");
     let env_object = env.as_object().expect("env object");
-    for (name, _) in unsafe_proxies {
-        assert!(
-            !env_object.contains_key(name),
-            "authenticated proxy variable leaked: {name}"
+    for (name, value) in unsafe_proxies {
+        assert_eq!(
+            env_object.get(name).and_then(Value::as_str),
+            Some(value),
+            "caller proxy {name} was not inherited"
         );
     }
-    assert!(
-        !env_text.contains("sentinel-proxy-pass"),
-        "authenticated proxy value leaked"
-    );
     session.close().await.expect("close");
 }
 
@@ -813,13 +909,13 @@ async fn turn_succeeds_without_receipt_files_and_removes_temp_attempt_dir() {
     assert!(!attempt.join("mcp-ready.json").exists());
     assert!(!attempt.join("dsh-ready.json").exists());
     assert!(!attempt.join("dsh-closed.json").exists());
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "no receipts".into(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("receipt-free turn");
@@ -847,24 +943,21 @@ async fn protocol_and_failure_paths_reclaim_without_orphans() {
         let runtime = fixture.discover(&registry).await;
         let dir = fixture.run_dir(scenario);
         let session = DshDriver::default()
-            .open_concrete(
+            .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open");
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let result = tokio::time::timeout(
             Duration::from_secs(3),
             session.turn(
                 TurnRequest::Agentic {
                     prompt: "trigger".into(),
                 },
-                &recorder,
+                &mut recorder,
             ),
         )
         .await
@@ -879,7 +972,7 @@ async fn protocol_and_failure_paths_reclaim_without_orphans() {
             "scenario {scenario}: {error}"
         );
         assert_clean_proof(&session.close().await.expect("close"));
-        assert_clean_proof(&session.reclaim_proof().await.expect("proof"));
+        assert_clean_proof(&session.close().await.expect("proof"));
         let pids = wait_for_pids(&dir).await;
         assert_no_group_members(pids[0]).await;
     }
@@ -894,18 +987,15 @@ async fn cancel_while_waiting_reclaims_tree_and_can_cancel_stream() {
         let runtime = fixture.discover(&registry).await;
         let dir = fixture.run_dir(scenario);
         let session = short_driver(Duration::from_secs(10))
-            .open_concrete(
+            .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open");
         let session = Arc::new(session);
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let turn_session = session.clone();
         let turn = tokio::spawn(async move {
             turn_session
@@ -913,7 +1003,7 @@ async fn cancel_while_waiting_reclaims_tree_and_can_cancel_stream() {
                     TurnRequest::Agentic {
                         prompt: "cancel me".into(),
                     },
-                    &recorder,
+                    &mut recorder,
                 )
                 .await
         });
@@ -930,7 +1020,7 @@ async fn cancel_while_waiting_reclaims_tree_and_can_cancel_stream() {
         let pids = wait_for_pids(&dir).await;
         assert_eq!(pids.len(), 2, "leader and child: {pids:?}");
         assert_clean_proof(&session.close().await.expect("close"));
-        assert_clean_proof(&session.reclaim_proof().await.expect("proof"));
+        assert_clean_proof(&session.close().await.expect("proof"));
         assert_no_group_members(pids[0]).await;
     }
 }
@@ -943,19 +1033,16 @@ async fn stalled_read_can_be_cancelled_and_reclaims_tree() {
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("stalled-read");
     let session = short_driver(Duration::from_secs(10))
-        .open_concrete(
+        .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open");
     wait_for_pids(&dir).await;
     let session = Arc::new(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
@@ -963,7 +1050,7 @@ async fn stalled_read_can_be_cancelled_and_reclaims_tree() {
                 TurnRequest::Agentic {
                     prompt: "stall".into(),
                 },
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -976,20 +1063,17 @@ async fn stalled_read_can_be_cancelled_and_reclaims_tree() {
 }
 
 #[tokio::test]
-async fn repeated_turns_succeed_without_receipts_even_with_short_admission_budget() {
+async fn repeated_turns_succeed_without_runtime_receipt_files_even_with_short_admission_budget() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("positive");
     let session = short_driver(Duration::from_millis(1))
-        .open_concrete(
+        .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open");
@@ -997,13 +1081,13 @@ async fn repeated_turns_succeed_without_receipts_even_with_short_admission_budge
     let attempt = attempt_dir(&env);
     tokio::time::sleep(Duration::from_millis(50)).await;
     for turn_index in 0..2 {
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let outcome = session
             .turn(
                 TurnRequest::Agentic {
                     prompt: "receipt-free".into(),
                 },
-                &recorder,
+                &mut recorder,
             )
             .await
             .unwrap_or_else(|error| panic!("turn {turn_index} failed: {error}"));
@@ -1017,33 +1101,84 @@ async fn repeated_turns_succeed_without_receipts_even_with_short_admission_budge
 }
 
 #[tokio::test]
+async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("slow-turn-45s");
+    let session = DshDriver::default()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_secs(120))),
+        )
+        .await
+        .expect("open bounded session");
+    let mut recorder = Recorder::default();
+    let started = Instant::now();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "slow".into(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("45s turn must succeed under 120s timeout");
+    assert!(started.elapsed() >= Duration::from_secs(40));
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_clean_proof(&session.close().await.expect("close"));
+    let dir = fixture.run_dir("hang-turn");
+    let session = DshDriver::default()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_millis(200))),
+        )
+        .await
+        .expect("open short bounded session");
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hang".into(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("short timeout must fire");
+    assert_eq!(error.code, Refusal::Timeout);
+    let proof = session.close().await.expect("close after timeout");
+    assert_clean_proof(&proof);
+}
+
+#[tokio::test]
 async fn non_reading_peer_bounds_write_and_reclaims_tree() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("stalled-write");
-    let session = DshDriver::with_timeouts(DshTimeouts {
-        admission: Duration::from_secs(2),
-        request: Duration::from_millis(250),
-    })
-    .open_concrete(
-        &runtime,
-        &registry,
-        SessionOptions {
-            permission_mode: PermissionMode::DenyAll,
-            ..SessionOptions::new(dir.clone())
-        },
-    )
-    .await
-    .expect("open");
+    let session = DshDriver::with_timeouts(DshTimeouts::new(Duration::from_millis(250)))
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open");
     let session = Arc::new(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let prompt = format!("{{\"blob\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
-            .turn(TurnRequest::Agentic { prompt }, &recorder)
+            .turn(TurnRequest::Agentic { prompt }, &mut recorder)
             .await
     });
     wait_for_file(&dir.join("fixture-initialized")).await;
@@ -1060,10 +1195,9 @@ async fn non_reading_peer_bounds_write_and_reclaims_tree() {
         "write deadline was unbounded: {:?}",
         started.elapsed()
     );
-    let proof = session.reclaim_proof().await.expect("retained proof");
+    let proof = session.close().await.expect("close after timeout");
     assert_eq!(proof.reason, ReclaimReason::Timeout);
     assert_clean_proof(&proof);
-    assert_clean_proof(&session.close().await.expect("close"));
     assert_no_group_members(pids[0]).await;
 }
 
@@ -1075,23 +1209,20 @@ async fn stalled_write_can_be_cancelled_and_reclaims_tree() {
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("stalled-write");
     let session = short_driver(Duration::from_secs(2))
-        .open_concrete(
+        .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open");
     let session = Arc::new(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let turn_session = session.clone();
     let prompt = format!("{{\"blob\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
     let turn = tokio::spawn(async move {
         turn_session
-            .turn(TurnRequest::Agentic { prompt }, &recorder)
+            .turn(TurnRequest::Agentic { prompt }, &mut recorder)
             .await
     });
     wait_for_file(&dir.join("fixture-initialized")).await;
@@ -1100,12 +1231,8 @@ async fn stalled_write_can_be_cancelled_and_reclaims_tree() {
     session.cancel().await.expect("cancel stalled write");
     let outcome = turn.await.expect("join").expect("cancelled outcome");
     assert_eq!(outcome.stop, StopReason::Cancelled);
-    let proof = session
-        .reclaim_proof()
-        .await
-        .expect("reclaim proof before cancel returns");
+    let proof = session.close().await.expect("close after cancel");
     assert_clean_proof(&proof);
-    assert_clean_proof(&session.close().await.expect("close"));
     assert_no_group_members(pids[0]).await;
 }
 
@@ -1117,28 +1244,24 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
         let dir = fixture.run_dir("silent-after-receipt");
-        let session = DshDriver::with_timeouts(DshTimeouts {
-            admission: Duration::from_secs(2),
-            request: Duration::from_millis(250),
-        })
-        .open_concrete(
-            &runtime,
-            &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
-        )
-        .await
-        .expect("open");
-        let recorder = Recorder::default();
+        let session = DshDriver::default()
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.clone())
+                    .with_permission_mode(PermissionMode::DenyAll)
+                    .with_timeout(Some(Duration::from_millis(250))),
+            )
+            .await
+            .expect("open bounded session");
+        let mut recorder = Recorder::default();
         let started = Instant::now();
         let error = session
             .turn(
                 TurnRequest::Agentic {
                     prompt: "silent".into(),
                 },
-                &recorder,
+                &mut recorder,
             )
             .await
             .expect_err("silent terminal wait must time out");
@@ -1146,10 +1269,8 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
         assert!(started.elapsed() < Duration::from_secs(2));
         let pids = fixture_pids(&dir);
         assert_eq!(prompt_lines(&dir).len(), 1);
-        let proof = session.reclaim_proof().await.expect("retained proof");
-        assert_eq!(proof.reason, ReclaimReason::Timeout);
+        let proof = session.close().await.expect("close");
         assert_clean_proof(&proof);
-        assert_clean_proof(&session.close().await.expect("close"));
         assert_no_group_members(pids[0]).await;
     }
     {
@@ -1158,18 +1279,15 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
         let runtime = fixture.discover(&registry).await;
         let dir = fixture.run_dir("silent-after-receipt");
         let session = short_driver(Duration::from_secs(2))
-            .open_concrete(
+            .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open");
         let session = Arc::new(session);
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let turn_session = session.clone();
         let turn = tokio::spawn(async move {
             turn_session
@@ -1177,7 +1295,7 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
                     TurnRequest::Agentic {
                         prompt: "silent".into(),
                     },
-                    &recorder,
+                    &mut recorder,
                 )
                 .await
         });
@@ -1186,12 +1304,8 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
         session.cancel().await.expect("cancel silent peer");
         let outcome = turn.await.expect("join").expect("cancelled outcome");
         assert_eq!(outcome.stop, StopReason::Cancelled);
-        let proof = session
-            .reclaim_proof()
-            .await
-            .expect("reclaim before cancel returns");
+        let proof = session.close().await.expect("close after cancel");
         assert_clean_proof(&proof);
-        assert_clean_proof(&session.close().await.expect("close"));
         assert_no_group_members(pids[0]).await;
     }
 }
@@ -1204,13 +1318,10 @@ async fn cancel_between_turns_is_invalid_input() {
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("ready-before-poll");
     let session = DshDriver::default()
-        .open_concrete(
+        .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open");
@@ -1218,13 +1329,13 @@ async fn cancel_between_turns_is_invalid_input() {
         session.cancel().await.expect_err("idle cancel").code,
         Refusal::InvalidInput
     );
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".into(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");
@@ -1236,19 +1347,19 @@ async fn cancel_between_turns_is_invalid_input() {
 }
 
 #[tokio::test]
-async fn early_notifications_are_delivered_in_order_after_receipt() {
+async fn early_events_before_matching_receipt_are_ignored() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "early-events").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "early".into(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("early events turn");
@@ -1256,7 +1367,7 @@ async fn early_notifications_are_delivered_in_order_after_receipt() {
     assert_eq!(
         recorder.frames(),
         vec![TurnFrame::Text {
-            delta: "early".to_owned()
+            delta: "after-receipt".to_owned()
         }]
     );
     assert_eq!(prompt_lines(&dir).len(), 1);
@@ -1271,14 +1382,14 @@ async fn mismatched_response_ids_are_protocol_errors() {
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
         let (session, _dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let error = tokio::time::timeout(
             Duration::from_secs(2),
             session.turn(
                 TurnRequest::Agentic {
                     prompt: "trigger".into(),
                 },
-                &recorder,
+                &mut recorder,
             ),
         )
         .await
@@ -1290,6 +1401,41 @@ async fn mismatched_response_ids_are_protocol_errors() {
 }
 
 #[tokio::test]
+async fn mismatched_receipt_cannot_complete_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("wrong-receipt");
+    let session = DshDriver::default()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_millis(250))),
+        )
+        .await
+        .expect("open bounded session");
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "wrong receipt".into(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("a prior-turn receipt must not complete this prompt");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(recorder.frames().is_empty());
+    assert_eq!(prompt_lines(&dir).len(), 1);
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert_no_group_members(fixture_pids(&dir)[0]).await;
+}
+
+#[tokio::test]
 async fn delayed_prior_turn_idle_cannot_complete_the_next_prompt() {
     let _lock = lock_env();
     let fixture = Fixture::new();
@@ -1297,23 +1443,20 @@ async fn delayed_prior_turn_idle_cannot_complete_the_next_prompt() {
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("two-turns");
     let session = DshDriver::default()
-        .open_concrete(
+        .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open");
-    let first = Recorder::default();
+    let mut first = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "prompt-one".into(),
             },
-            &first,
+            &mut first,
         )
         .await
         .expect("first turn");
@@ -1324,13 +1467,13 @@ async fn delayed_prior_turn_idle_cannot_complete_the_next_prompt() {
             delta: "first-turn".to_owned()
         }]
     );
-    let second = Recorder::default();
+    let mut second = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "prompt-two".into(),
             },
-            &second,
+            &mut second,
         )
         .await
         .expect("second turn");
@@ -1350,20 +1493,20 @@ async fn delayed_prior_turn_idle_cannot_complete_the_next_prompt() {
 }
 
 #[tokio::test]
-async fn successive_early_events_do_not_inherit_previous_trailing_events() {
+async fn successive_turns_do_not_inherit_pre_receipt_events() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "early-events").await;
     for turn_index in 0..2 {
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let outcome = session
             .turn(
                 TurnRequest::Agentic {
                     prompt: format!("prompt-{turn_index}"),
                 },
-                &recorder,
+                &mut recorder,
             )
             .await
             .expect("early turn");
@@ -1371,9 +1514,9 @@ async fn successive_early_events_do_not_inherit_previous_trailing_events() {
         assert_eq!(
             recorder.frames(),
             vec![TurnFrame::Text {
-                delta: "early".to_owned()
+                delta: "after-receipt".to_owned()
             }],
-            "turn {turn_index} consumed another turn's trailing events"
+            "turn {turn_index} consumed another turn's pre-receipt events"
         );
     }
     assert_eq!(prompt_lines(&dir).len(), 2);
@@ -1387,13 +1530,13 @@ async fn initialization_notifications_are_not_delivered_to_turn() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "init-events").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".into(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -1417,13 +1560,13 @@ async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "sentinel-error").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let error = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "trigger".into(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("peer error");
@@ -1461,6 +1604,48 @@ async fn resume_is_refused_before_spawn_with_honest_not_implemented_level() {
 }
 
 #[tokio::test]
+async fn direct_open_rejects_zero_and_misplaced_options_and_enforces_timeout() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let driver = DshDriver::default();
+    for options in [
+        SessionOptions::new(fixture.run_dir("positive")).with_timeout(Some(Duration::ZERO)),
+        SessionOptions::new(fixture.run_dir("positive"))
+            .with_profile(SessionProfile::PureReasoning)
+            .with_permission_mode(PermissionMode::AllowAll),
+    ] {
+        let error = driver
+            .open(&runtime, &registry, options)
+            .await
+            .map(|_| ())
+            .expect_err("invalid direct DSH option");
+        assert_eq!(error.code, Refusal::InvalidInput);
+    }
+    let dir = fixture.run_dir("silent-after-receipt");
+    let session = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir).with_timeout(Some(Duration::from_millis(200))),
+        )
+        .await
+        .expect("bounded DSH session");
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "silent".into(),
+            },
+            &mut Recorder::default(),
+        )
+        .await
+        .expect_err("short DSH timeout");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
 async fn direct_open_validates_and_refuses_mcp_before_spawn() {
     let _lock = lock_env();
     let fixture = Fixture::new();
@@ -1476,14 +1661,14 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
             "pure reasoning mcp",
             SessionOptions::new(PathBuf::new())
                 .with_profile(SessionProfile::PureReasoning)
-                .with_mcp_servers(vec![McpServer {
-                    name: "probe".to_owned(),
-                    transport: McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new(
+                    "probe".to_owned(),
+                    McpTransport::Stdio {
                         command: "python3".to_owned(),
                         args: Vec::new(),
                         env_keys: Vec::new(),
                     },
-                }]),
+                )]),
         ),
         (
             "one shot resume",
@@ -1493,64 +1678,57 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
         ),
         (
             "mcp name",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "Bad".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new(
+                "Bad".to_owned(),
+                McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
                 },
-            }]),
+            )]),
         ),
         (
             "mcp env key",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "probe".to_owned(),
-                transport: McpTransport::Stdio {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new(
+                "probe".to_owned(),
+                McpTransport::Stdio {
                     command: "python3".to_owned(),
                     args: Vec::new(),
-                    env_keys: vec!["OPENAI_API_KEY".to_owned()],
+                    env_keys: vec!["PATH".to_owned()],
                 },
-            }]),
+            )]),
         ),
     ];
     for (label, options) in invalid_cases {
         let dir = fixture.run_dir("positive");
         let error = driver
-            .open(
-                &runtime,
-                &registry,
-                SessionOptions {
-                    cwd: dir.clone(),
-                    ..options
-                },
-            )
+            .open(&runtime, &registry, options.with_cwd(dir.clone()))
             .await
             .map(|_| ())
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
         assert!(!error.message.contains("bad token"), "{label}");
-        assert!(!error.message.contains("OPENAI_API_KEY"), "{label}");
+        assert!(!error.message.contains("PATH"), "{label}");
         assert!(!dir.join("fixture-args.json").exists(), "{label} spawned");
     }
     for (label, server) in [
         (
             "stdio",
-            McpServer {
-                name: "probe".to_owned(),
-                transport: McpTransport::Stdio {
+            McpServer::new(
+                "probe".to_owned(),
+                McpTransport::Stdio {
                     command: "python3".to_owned(),
                     args: Vec::new(),
                     env_keys: Vec::new(),
                 },
-            },
+            ),
         ),
         (
             "http",
-            McpServer {
-                name: "remote".to_owned(),
-                transport: McpTransport::Http {
+            McpServer::new(
+                "remote".to_owned(),
+                McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
                 },
-            },
+            ),
         ),
     ] {
         let dir = fixture.run_dir("positive");
@@ -1596,20 +1774,20 @@ async fn pure_reasoning_and_missing_runtime_refuse_without_disturbing_session() 
         Refusal::Unsupported
     );
     let pure = agents_hub::PureReasoning::new(
-        agents_hub::Destination {
-            provider: "p".into(),
-            model_id: "m".into(),
-            api: "openai-completions".into(),
-            base_url: "http://127.0.0.1/v1".into(),
-        },
+        agents_hub::Destination::new(
+            "p".to_owned(),
+            "m".to_owned(),
+            "openai-completions".to_owned(),
+            "http://127.0.0.1/v1".to_owned(),
+        ),
         "{}".into(),
         json!({"type": "object"}),
     )
     .expect("pure");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     assert_eq!(
         session
-            .turn(TurnRequest::PureReasoning(pure), &recorder)
+            .turn(TurnRequest::PureReasoning(pure), &mut recorder)
             .await
             .expect_err("pure")
             .code,
@@ -1621,7 +1799,7 @@ async fn pure_reasoning_and_missing_runtime_refuse_without_disturbing_session() 
                 TurnRequest::Agentic {
                     prompt: "alive".into()
                 },
-                &recorder
+                &mut recorder
             )
             .await
             .expect("alive")
@@ -1633,10 +1811,7 @@ async fn pure_reasoning_and_missing_runtime_refuse_without_disturbing_session() 
         .open(
             &RuntimeHandle::mint(),
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
     {

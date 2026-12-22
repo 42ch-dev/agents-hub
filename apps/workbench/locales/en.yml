@@ -206,14 +206,12 @@ console:
   streaming: "Streaming…"
   cancel: "Cancel"
   frameCount: "%{count} frame(s)"
-  eventsLabel: "Streaming events (hub.ack on each frame)"
+  eventsLabel: "Streaming events (no per-frame acknowledgement)"
   noFrames: "No frames yet."
   stopReason: "stop.reason: %{reason}"
-  stopReasonCode: "stop.reason: %{reason} · code: %{code}"
 readonly_reason:
   fixture_managed_destination: "fixture_managed_destination"
   runtime_managed_destination: "runtime_managed_destination"
-  driver_pinned_destination: "driver_pinned_destination"
 refusal:
   NOT_INSTALLED: "The runtime is not installed on this host."
   PROBE_FAILED: "The runtime probe failed."
@@ -238,4 +236,5 @@ refusal:
   RECLAIM_UNVERIFIED: "Session reclaim could not be proven."
   INVALID_INPUT: "The input is invalid."
   HANDLE_CLOSED: "The runtime handle is closed."
+  HOST_AUTH_UNAVAILABLE: "The host runtime authentication is unavailable; log in or configure credentials in the host's own configuration."
   INTERNAL: "An internal error occurred."

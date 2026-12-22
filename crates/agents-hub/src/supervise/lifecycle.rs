@@ -1,0 +1,26 @@
+//! Process-tree reclaim checks shared by every driver and catalog path.
+
+use std::borrow::Borrow;
+
+use super::{Cleanup, ReclaimProof, TreeExit};
+use crate::{Refusal, Refused};
+
+pub(crate) fn ensure_reclaimed(proof: impl Borrow<ReclaimProof>) -> Result<(), Refused> {
+    let proof = proof.borrow();
+    match (&proof.tree_exit, &proof.cleanup) {
+        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
+        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
+        _ => Err(Refusal::ReclaimUnverified.into()),
+    }
+}
+
+#[cfg(any(feature = "acp", feature = "codex"))]
+pub(crate) fn classify_reclaim(proof: ReclaimProof, cause: Refused) -> Refused {
+    match ensure_reclaimed(&proof) {
+        Ok(()) => cause,
+        Err(reclaim) => Refused {
+            source: Some(Box::new(cause)),
+            ..reclaim
+        },
+    }
+}

@@ -3,9 +3,7 @@
 use crate::contracts::{McpServer, McpTransport};
 use crate::manifest::Manifest;
 use crate::refusal::{Refusal, Refused};
-use crate::supervise::env::{
-    acp_registration_env_key_allowed, credential_shaped_env_key, reserved_env_key,
-};
+use crate::supervise::env::reserved_env_key;
 
 const MAX_RESUME_BYTES: usize = 512;
 const MAX_MCP_SERVERS: usize = 16;
@@ -16,6 +14,7 @@ const MAX_MCP_URL_BYTES: usize = 2048;
 
 /// Optional ACP client identity sent in the `initialize` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ClientInfo {
     /// Client implementation name.
     pub name: String,
@@ -23,8 +22,34 @@ pub struct ClientInfo {
     pub version: String,
 }
 
+impl ClientInfo {
+    /// Creates an ACP client identity.
+    #[must_use]
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+        }
+    }
+
+    /// Replaces the client implementation name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Replaces the client implementation version.
+    #[must_use]
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
+    }
+}
+
 /// A custom ACP agent subprocess registration request.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AcpAgentSpec {
     /// Entry identifier; unique within one hub.
     pub id: String,
@@ -34,8 +59,47 @@ pub struct AcpAgentSpec {
     pub argv: Vec<String>,
     /// Optional ACP client identity for the handshake.
     pub client_info: Option<ClientInfo>,
-    /// Host environment variable names forwarded to the agent process.
-    pub env_keys: Vec<String>,
+}
+
+impl AcpAgentSpec {
+    /// Creates a custom ACP agent registration.
+    #[must_use]
+    pub fn new(id: impl Into<String>, program: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            program: program.into(),
+            argv: Vec::new(),
+            client_info: None,
+        }
+    }
+
+    /// Replaces the stable entry identifier.
+    #[must_use]
+    pub fn with_id(mut self, id: String) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Replaces the agent program.
+    #[must_use]
+    pub fn with_program(mut self, program: String) -> Self {
+        self.program = program;
+        self
+    }
+
+    /// Replaces the argument vector.
+    #[must_use]
+    pub fn with_argv(mut self, argv: Vec<String>) -> Self {
+        self.argv = argv;
+        self
+    }
+
+    /// Replaces the optional client identity.
+    #[must_use]
+    pub fn with_client_info(mut self, client_info: Option<ClientInfo>) -> Self {
+        self.client_info = client_info;
+        self
+    }
 }
 
 pub(crate) fn refusal(code: Refusal, id: &str, rule: &str) -> Refused {
@@ -73,11 +137,30 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 pub(crate) fn valid_program(program: &str) -> bool {
-    !program.is_empty()
-        && program.len() <= 256
-        && program != "."
-        && program != ".."
-        && !program.contains('/')
+    if program.is_empty()
+        || program.len() > 256
+        || program == "."
+        || program == ".."
+        || program.contains('\0')
+    {
+        return false;
+    }
+    if std::path::Path::new(program).is_absolute() {
+        return !program.ends_with('/')
+            && program
+                .split('/')
+                .skip(1)
+                .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+    }
+    !program.contains('/')
+}
+
+fn trusted_absolute_program(program: &str) -> bool {
+    if !std::path::Path::new(program).is_absolute() {
+        return true;
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    crate::handles::trusted_file_chain(std::path::Path::new(program), uid).is_ok()
 }
 
 fn valid_client_field(value: &str) -> bool {
@@ -121,7 +204,14 @@ pub(crate) fn validate_acp_agent_spec(
     if !valid_program(&spec.program) {
         return Err(invalid_input(
             &spec.id,
-            "program must be a bare name of at most 256 bytes",
+            "program must be a bare name or a trusted absolute file of at most 256 bytes",
+        ));
+    }
+    if !trusted_absolute_program(&spec.program) {
+        return Err(refusal(
+            Refusal::UntrustedFile,
+            &spec.id,
+            "program or shebang interpreter is not a trusted file",
         ));
     }
     if spec.argv.iter().any(|arg| arg.contains('\0')) {
@@ -141,38 +231,6 @@ pub(crate) fn validate_acp_agent_spec(
             return Err(invalid_input(
                 &spec.id,
                 "client_info version must be non-empty, at most 128 bytes, and free of control characters",
-            ));
-        }
-    }
-    for (index, key) in spec.env_keys.iter().enumerate() {
-        if !valid_env_key(key) {
-            return Err(invalid_input(
-                &spec.id,
-                "env_keys entries must match [A-Z_][A-Z0-9_]* and be at most 128 bytes",
-            ));
-        }
-        if spec.env_keys[..index].contains(key) {
-            return Err(invalid_input(
-                &spec.id,
-                "env_keys must not contain duplicate names",
-            ));
-        }
-        if credential_shaped_env_key(key) {
-            return Err(invalid_input(
-                &spec.id,
-                "env_keys are not permitted; use approved extension names",
-            ));
-        }
-        if reserved_env_key(key) {
-            return Err(invalid_input(
-                &spec.id,
-                "env_keys must not name loader, fixture, or base host variables",
-            ));
-        }
-        if !acp_registration_env_key_allowed(key) {
-            return Err(invalid_input(
-                &spec.id,
-                "env_keys must name only explicitly approved non-secret extension variables outside reserved namespaces",
             ));
         }
     }
@@ -266,8 +324,15 @@ fn validate_mcp_stdio(
     if !valid_program(program) {
         return Err(invalid_input(
             name,
-            "program must be a bare name of at most 256 bytes",
+            "program must be a bare name or a trusted absolute file of at most 256 bytes",
         ));
+    }
+    if !trusted_absolute_program(program) {
+        return Err(Refused {
+            code: Refusal::UntrustedFile,
+            message: format!("mcp_servers: {name}: program is not a trusted executable"),
+            source: None,
+        });
     }
     if program.contains('\0') {
         return Err(invalid_input(name, "program must not contain NUL bytes"));
@@ -306,12 +371,6 @@ fn validate_mcp_stdio(
             return Err(invalid_input(
                 name,
                 "env_keys must not contain duplicate names",
-            ));
-        }
-        if credential_shaped_env_key(key) {
-            return Err(invalid_input(
-                name,
-                "secret-shaped env_keys are not permitted",
             ));
         }
         if reserved_env_key(key) {

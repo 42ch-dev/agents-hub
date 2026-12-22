@@ -4,23 +4,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::{
-    Destination, FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession,
-    StructuredShotTask, TurnFrame, TurnRequest,
+    FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession, StructuredShotTask,
+    TurnFrame, TurnRequest,
 };
-#[cfg(feature = "fixture")]
-use nsh_core::element::JsObject;
 use nsh_core::element::{Callback, Instance, JsError, class};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_TURN};
-#[cfg(feature = "fixture")]
-use crate::latency;
-#[cfg(feature = "fixture")]
-use crate::latency::LatencyTurnView;
-use crate::views::{ReclaimProofView, TurnOutcomeView, TurnRequestView, refusal_to_js_error};
-
-const MAX_DURATION_MS: u64 = 3_600_000;
+use crate::views::{
+    ReclaimProofView, SessionProfileView, TurnOutcomeView, TurnRequestView, refusal_to_js_error,
+};
 
 struct CancelState {
     handle: tokio::task::JoinHandle<Result<(), Refused>>,
@@ -40,33 +34,18 @@ async fn take_finished_cancel(slot: &mut Option<CancelState>) -> Option<Result<(
 #[class]
 pub struct Session {
     pub(crate) session: Arc<dyn DriverSession>,
-    profile: String,
+    profile: SessionProfileView,
     cancel: Arc<AsyncMutex<Option<CancelState>>>,
     late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
-    #[cfg(feature = "fixture")]
-    latency: Arc<latency::LatencyState>,
-}
-
-/// Fixture-only counts of flushed RPC writes and their prompt subset.
-#[cfg(feature = "fixture")]
-#[derive(Debug, Clone, Copy, JsObject)]
-#[prop(exact)]
-pub struct RpcWriteView {
-    /// Total RPC lines flushed to the child process.
-    pub writes: u64,
-    /// RPC lines that carry a consumer prompt.
-    pub prompts: u64,
 }
 
 impl Session {
-    pub(crate) fn new(session: Box<dyn DriverSession>, profile: String) -> Self {
+    pub(crate) fn new(session: Box<dyn DriverSession>, profile: SessionProfileView) -> Self {
         Self {
             session: Arc::from(session),
             profile,
             cancel: Arc::new(AsyncMutex::new(None)),
             late_cancel_error: Arc::new(AsyncMutex::new(None)),
-            #[cfg(feature = "fixture")]
-            latency: Arc::new(latency::LatencyState::default()),
         }
     }
 
@@ -76,76 +55,50 @@ impl Session {
     /// Returns a deterministic refusal or an invalid request error.
     pub(crate) async fn prepare_turn(
         session: &Arc<dyn DriverSession>,
-        profile: &str,
+        profile: SessionProfileView,
         request: TurnRequestView,
     ) -> Result<TurnRequest, JsError> {
-        if request.profile != profile {
+        if request
+            .profile
+            .is_some_and(|requested| requested != profile)
+        {
             return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
         }
         let invalid = || refusal_to_js_error(Refused::from(Refusal::InvalidInput));
-        let request = match request.profile.as_str() {
-            #[cfg(feature = "fixture")]
-            "latency" => {
-                if request.consent.is_some()
-                    || request.output_schema.is_some()
-                    || request.deadline_ms.is_some()
-                {
+        let request = match profile {
+            SessionProfileView::Agentic => {
+                if request.consent.is_some() || request.output_schema.is_some() {
                     return Err(invalid());
                 }
                 TurnRequest::Agentic {
                     prompt: request.prompt,
                 }
             }
-            "agentic" => {
-                if request.consent.is_some()
-                    || request.output_schema.is_some()
-                    || request.deadline_ms.is_some()
-                {
-                    return Err(invalid());
-                }
-                TurnRequest::Agentic {
-                    prompt: request.prompt,
-                }
-            }
-            "pure_reasoning" => {
-                if request.deadline_ms.is_some() {
-                    return Err(invalid());
-                }
+            SessionProfileView::PureReasoning => {
                 let consent = request
                     .consent
                     .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::ConsentMissing)))?;
                 TurnRequest::PureReasoning(
                     PureReasoning::new(
-                        Destination {
-                            provider: consent.provider,
-                            model_id: consent.model_id,
-                            api: consent.api,
-                            base_url: consent.base_url,
-                        },
+                        agents_hub::Destination::new(
+                            consent.provider,
+                            consent.model_id,
+                            consent.api,
+                            consent.base_url,
+                        ),
                         request.prompt,
                         request.output_schema.unwrap_or(Value::Null),
                     )
                     .map_err(refusal_to_js_error)?,
                 )
             }
-            "structured_shot" => {
+            SessionProfileView::StructuredShot => {
                 if request.consent.is_some() {
                     return Err(invalid());
                 }
                 let output_schema = request.output_schema.ok_or_else(invalid)?;
-                if request
-                    .deadline_ms
-                    .is_some_and(|deadline_ms| !(1..=MAX_DURATION_MS).contains(&deadline_ms))
-                {
-                    return Err(invalid());
-                }
-                TurnRequest::StructuredShot(StructuredShotTask {
-                    prompt: request.prompt,
-                    output_schema,
-                    deadline: request.deadline_ms.map(Duration::from_millis),
-                })
+                TurnRequest::StructuredShot(StructuredShotTask::new(request.prompt, output_schema))
             }
-            _ => return Err(invalid()),
         };
         if let TurnRequest::PureReasoning(pure) = &request
             && !session.pure_reasoning_support().is_supported()
@@ -170,31 +123,20 @@ impl Session {
     pub async fn turn(
         this: Instance<Self>,
         request: TurnRequestView,
-        #[args(on_frame)] on_frame: Callback<FrameView, ()>,
+        #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
     ) -> Result<TurnOutcomeView, JsError> {
         if this.is_disposed() {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
-        #[cfg(feature = "fixture")]
-        let (session, profile, latency) = this.with(|value| {
-            (
-                value.session.clone(),
-                value.profile.clone(),
-                value.latency.clone(),
-            )
-        });
-        #[cfg(not(feature = "fixture"))]
-        let (session, profile) = this.with(|value| (value.session.clone(), value.profile.clone()));
-        let request = Self::prepare_turn(&session, &profile, request).await?;
+        let (session, profile) = this.with(|value| (value.session.clone(), value.profile));
+        let request = Self::prepare_turn(&session, profile, request).await?;
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let sink = JsFrameSink {
+        let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
-            #[cfg(feature = "fixture")]
-            latency: latency.frame_state(),
         };
-        let turn = session.turn(request, &sink);
+        let turn = session.turn(request, &mut sink);
         tokio::pin!(turn);
 
         loop {
@@ -204,25 +146,23 @@ impl Session {
                     let mapped = result
                         .map(TurnOutcomeView::from)
                         .map_err(refusal_to_js_error);
-                    #[cfg(feature = "fixture")]
-                    latency.finish();
                     receiver.close();
                     while let Ok(frame) = receiver.try_recv() {
-                        on_frame.post(frame);
-                        #[cfg(feature = "fixture")]
-                        latency.post_enqueued();
+                        if let Some(on_frame) = &on_frame {
+                            on_frame.post(frame);
+                        }
+
                     }
                     return mapped;
                 }
                 frame = receiver.recv() => {
                     let Some(frame) = frame else {
-                        #[cfg(feature = "fixture")]
-                        latency.finish();
                         return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
                     };
-                    on_frame.post(frame);
-                    #[cfg(feature = "fixture")]
-                    latency.post_enqueued();
+                    if let Some(on_frame) = &on_frame {
+                        on_frame.post(frame);
+                    }
+
                 }
             }
         }
@@ -238,11 +178,6 @@ impl Session {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
         let session = this.with(|value| value.session.clone());
-        #[cfg(feature = "fixture")]
-        let latency = this.with(|value| {
-            value.latency.cancel_started();
-            value.latency.clone()
-        });
         let cancel = this.with(|value| value.cancel.clone());
         let mut slot = cancel.lock().await;
         if slot
@@ -257,7 +192,7 @@ impl Session {
         let driver = session.clone();
         let operation = tokio::spawn(async move { driver.cancel().await });
         *slot = Some(CancelState { handle: operation });
-        let outcome = match tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(5),
             &mut slot.as_mut().expect("cancel operation").handle,
         )
@@ -275,49 +210,7 @@ impl Session {
                 Some(Err(error)) => Err(refusal_to_js_error(error)),
                 Some(Ok(())) | None => Err(refusal_to_js_error(Refused::from(Refusal::Timeout))),
             },
-        };
-        #[cfg(feature = "fixture")]
-        latency.cancel_acknowledged();
-        outcome
-    }
-
-    /// Starts a fixture-only Rust monotonic clock for the next measured turn.
-    #[cfg(feature = "fixture")]
-    pub fn begin_latency_turn(this: Instance<Self>) -> Result<u64, JsError> {
-        this.with(|value| value.latency.begin())
-            .map_err(refusal_to_js_error)
-    }
-
-    /// Records a JavaScript acknowledgement on the active Rust clock.
-    #[cfg(feature = "fixture")]
-    pub fn ack_latency_frame(this: Instance<Self>, seq: u64) {
-        this.with(|value| value.latency.ack(seq));
-    }
-
-    /// Takes the completed fixture-only latency report.
-    #[cfg(feature = "fixture")]
-    pub fn take_latency_report(this: Instance<Self>) -> Option<LatencyTurnView> {
-        this.with(|value| value.latency.take())
-    }
-
-    /// Returns fixture-only transport write counts for an omp RPC session.
-    #[cfg(feature = "fixture")]
-    pub fn rpc_writes(this: Instance<Self>) -> Option<RpcWriteView> {
-        this.with(|value| {
-            let _session = value.session.as_ref();
-            #[cfg(feature = "omp-rpc")]
-            if let Some(driver) = _session
-                .as_any()
-                .downcast_ref::<agents_hub::OmpRpcSession>()
-            {
-                let observation = driver.rpc_writes();
-                return Some(RpcWriteView {
-                    writes: observation.writes(),
-                    prompts: observation.prompts(),
-                });
-            }
-            None
-        })
+        }
     }
 
     /// Reclaims the session and returns the driver's real proof.
@@ -411,17 +304,10 @@ pub(crate) struct JsFrameSink {
     pub(crate) sender: mpsc::UnboundedSender<FrameView>,
     pub(crate) mapper: Mutex<EventMapper>,
     pub(crate) budget: Mutex<FrameBudget>,
-    #[cfg(feature = "fixture")]
-    pub(crate) latency: Option<Arc<latency::FrameMeasurement>>,
 }
 
 impl FrameSink for JsFrameSink {
-    #[cfg(feature = "fixture")]
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         let mut mapper = self.mapper.lock().expect("event mapper poisoned");
         let frame = mapper.map(frame);
         let bytes = frame.budget_bytes();
@@ -434,20 +320,16 @@ impl FrameSink for JsFrameSink {
         budget.frames = frames;
         budget.bytes = total_bytes;
         drop(budget);
-        #[cfg(feature = "fixture")]
-        if let Some(latency) = &self.latency {
-            latency.boundary(frame.seq());
-        }
         self.sender
             .send(frame)
             .map_err(|_| Refusal::Cancelled.into())
     }
 }
 
-#[cfg(all(test, feature = "fixture"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use agents_hub::supervise::{
+    use agents_hub::{
         AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
     };
     use agents_hub::{
@@ -455,6 +337,7 @@ mod tests {
         TurnOutcome,
     };
     use async_trait::async_trait;
+    use serde_json::json;
     use tokio::sync::Notify;
 
     struct GatedDriver {
@@ -486,7 +369,7 @@ mod tests {
         async fn turn(
             &self,
             _request: TurnRequest,
-            _sink: &dyn FrameSink,
+            _sink: &mut dyn FrameSink,
         ) -> Result<TurnOutcome, Refused> {
             Err(Refusal::Unsupported.into())
         }
@@ -500,16 +383,16 @@ mod tests {
         async fn close(&self) -> Result<ReclaimProof, Refused> {
             self.close_entered.notify_one();
             self.release_close.notified().await;
-            Ok(ReclaimProof {
-                pgid: None,
-                reason: ReclaimReason::Shutdown,
-                leader_exit: LeaderExit::Gone,
-                tree_exit: TreeExit::Gone,
-                abort: AbortObservation::NotRequested,
-                cleanup: Cleanup::Done {
+            Ok(ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                LeaderExit::Gone,
+                TreeExit::Gone,
+                AbortObservation::NotRequested,
+                Cleanup::Done {
                     escalated_to_kill: false,
                 },
-            })
+            ))
         }
     }
 
@@ -531,7 +414,7 @@ mod tests {
                             CapabilitySupport::ProtocolUnsupported,
                         ),
                     }),
-                    "agentic".to_owned(),
+                    SessionProfileView::Agentic,
                 ));
                 let close_instance = instance.clone();
                 let close =
@@ -554,18 +437,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepare_structured_shot_preserves_payload_canaries() {
+        let prompt = "\\ /Users/private/file api_key".to_owned();
+        let output_schema = json!({"data": "x".repeat(70 * 1024)});
+        let driver = Arc::new(GatedDriver {
+            cancel_entered: Arc::new(Notify::new()),
+            close_entered: Arc::new(Notify::new()),
+            release_cancel: Arc::new(Notify::new()),
+            release_close: Arc::new(Notify::new()),
+            pure_reasoning_support: PureReasoningSupport::all(
+                CapabilitySupport::ProtocolUnsupported,
+            ),
+        }) as Arc<dyn DriverSession>;
+        let prepared = Session::prepare_turn(
+            &driver,
+            SessionProfileView::StructuredShot,
+            TurnRequestView {
+                profile: Some(SessionProfileView::StructuredShot),
+                consent: None,
+                prompt: prompt.clone(),
+                output_schema: Some(output_schema.clone()),
+            },
+        )
+        .await
+        .expect("structured shot request prepares");
+        let TurnRequest::StructuredShot(task) = prepared else {
+            panic!("expected StructuredShot request");
+        };
+        assert_eq!(task.prompt, prompt);
+        assert_eq!(task.output_schema, output_schema);
+    }
+
+    #[tokio::test]
     async fn prepare_turn_uses_pure_reasoning_support_for_prelude_gate() {
         let request = || TurnRequestView {
-            profile: "pure_reasoning".to_owned(),
+            profile: Some(SessionProfileView::PureReasoning),
             consent: Some(crate::views::DestinationView {
-                provider: "fixture".to_owned(),
-                model_id: "fixture-model".to_owned(),
-                api: "fixture".to_owned(),
-                base_url: "https://fixture.invalid".to_owned(),
+                provider: "test".to_owned(),
+                model_id: "test-model".to_owned(),
+                api: "test".to_owned(),
+                base_url: "https://test.invalid".to_owned(),
             }),
             prompt: "{}".to_owned(),
             output_schema: None,
-            deadline_ms: None,
         };
         let driver = |support| {
             Arc::new(GatedDriver {
@@ -578,17 +492,19 @@ mod tests {
         };
 
         let supported = driver(PureReasoningSupport::all(CapabilitySupport::Supported));
-        let prepared = Session::prepare_turn(&supported, "pure_reasoning", request())
-            .await
-            .expect("supported PureReasoning session skips prelude attestation");
+        let prepared =
+            Session::prepare_turn(&supported, SessionProfileView::PureReasoning, request())
+                .await
+                .expect("supported PureReasoning session skips prelude attestation");
         assert!(matches!(prepared, TurnRequest::PureReasoning(_)));
 
         let unsupported = driver(PureReasoningSupport::all(
             CapabilitySupport::ProtocolUnsupported,
         ));
-        let error = Session::prepare_turn(&unsupported, "pure_reasoning", request())
-            .await
-            .expect_err("unsupported PureReasoning session must attest");
+        let error =
+            Session::prepare_turn(&unsupported, SessionProfileView::PureReasoning, request())
+                .await
+                .expect_err("unsupported PureReasoning session must attest");
         assert_eq!(error.code(), Some("UNSUPPORTED"));
     }
 }

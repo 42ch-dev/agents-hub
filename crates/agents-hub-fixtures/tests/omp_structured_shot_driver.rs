@@ -8,16 +8,16 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agents_hub::discovery::Discovery;
+use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::CatalogBinding;
-use agents_hub::supervise::{Cleanup, ReclaimProof, TreeExit};
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
     FrameSink, ModelSelection, OmpStructuredShotDriver, PureReasoning, PureReasoningSupport,
     Refusal, Refused, RuntimeHandle, Session, SessionOptions, SessionProfile, StopReason,
     StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
-    same_transport,
+    classify, same_transport,
 };
+use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -38,7 +38,13 @@ const HEADLESS_ARGS: &[&str] = &[
     "--no-title",
 ];
 const WAIT_BUDGET: Duration = Duration::from_secs(10);
-const TURN_DEADLINE: Duration = Duration::from_secs(2);
+// Full-workspace parallelism can delay fixture fork/exec well beyond the
+// operational wait budget. Keep a separate firm readiness deadline so scheduler
+// latency is not misreported as a driver timeout or reclaim failure.
+const READY_BUDGET: Duration = Duration::from_secs(15);
+// The session deadline includes fixture process startup. Keep enough margin
+// that this test exercises the hung-turn timeout rather than scheduler latency.
+const TURN_DEADLINE: Duration = Duration::from_secs(10);
 const PROMPT: &str = "stdin-prompt-canary: keep this out of argv and frames";
 const RAW_ENV_CANARY: &str = "raw-env-canary";
 const RAW_STDERR_CANARY: &str = "raw-stderr-canary";
@@ -112,8 +118,8 @@ impl Fixture {
     }
 }
 
-#[derive(Default)]
-struct Recorder(Mutex<Vec<TurnFrame>>);
+#[derive(Default, Clone)]
+struct Recorder(std::sync::Arc<Mutex<Vec<TurnFrame>>>);
 
 impl Recorder {
     fn frames(&self) -> Vec<TurnFrame> {
@@ -122,7 +128,7 @@ impl Recorder {
 }
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
     }
@@ -160,12 +166,8 @@ fn yielded() -> Value {
     })
 }
 
-fn request(prompt: &str, schema: Value, deadline: Option<Duration>) -> TurnRequest {
-    TurnRequest::StructuredShot(StructuredShotTask {
-        prompt: prompt.to_owned(),
-        output_schema: schema,
-        deadline,
-    })
+fn request(prompt: &str, schema: Value, _deadline: Option<Duration>) -> TurnRequest {
+    TurnRequest::StructuredShot(StructuredShotTask::new(prompt.to_owned(), schema))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> T {
@@ -398,14 +400,29 @@ fn group_members(pgid: u32) -> Vec<u32> {
 }
 
 async fn wait_for_file(path: &Path) {
-    tokio::time::timeout(WAIT_BUDGET, async {
+    tokio::time::timeout(READY_BUDGET, async {
         while !path.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap_or_else(|error| {
-        panic!("fixture never wrote {}: {error}", path.display());
+        let entries = path
+            .parent()
+            .map(|parent| {
+                fs::read_dir(parent)
+                    .map(|entries| {
+                        entries
+                            .map(|entry| entry.map(|entry| entry.path()).unwrap_or_default())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        panic!(
+            "fixture never wrote {} within {READY_BUDGET:?}: {error}; entries={entries:?}",
+            path.display()
+        );
     });
 }
 
@@ -478,6 +495,13 @@ impl Drop for HangTeardown {
                 .status();
         }
 
+        // During unwinding the original Tokio runtime is already gone. The
+        // process group is killed above; do not mask the primary failure with
+        // a secondary reactor panic from best-effort async close.
+        if std::thread::panicking() {
+            return;
+        }
+
         // Drop cannot await on the test runtime, so close on a separately bounded runtime.
         let session = Arc::clone(&self.session);
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -526,22 +550,18 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
     );
     assert_eq!(
         entry.catalog,
-        Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        })
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels
+        ))
     );
 
     let headless = Transport::Headless {
         protocol: "omp-headless".to_owned(),
-        args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+        args: Vec::new(),
     };
     assert_eq!(entry.bindings[2].transport, headless);
-    let expected_args = HEADLESS_ARGS
-        .iter()
-        .map(|arg| (*arg).to_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(headless.args(), expected_args.as_slice());
+    assert!(headless.args().is_empty());
     assert!(same_transport(
         &headless,
         &Transport::Headless {
@@ -638,14 +658,157 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
 }
 
 #[tokio::test]
+async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
+    let fixture = Fixture::new();
+    let manifest = Discovery::builtin_manifest().expect("built-in manifest");
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp manifest entry")
+        .clone();
+    let executable = fixture._root.path().join("bin/omp");
+
+    let mut bindings = entry.bindings.clone();
+    bindings[2].transport = Transport::Headless {
+        protocol: "omp-headless".to_owned(),
+        args: vec!["--extra".to_owned(), "value".to_owned()],
+    };
+    let verified = VerifiedRuntime::verify(
+        entry.id.clone(),
+        bindings,
+        entry.catalog.clone(),
+        &executable,
+    )
+    .expect("verified runtime with extras");
+    let runtime = fixture.hub.registry().issue(verified);
+    let caller = fixture.caller("success");
+    let session = OmpStructuredShotDriver::new()
+        .open(
+            &runtime,
+            fixture.hub.registry(),
+            SessionOptions::new(caller.clone()).with_profile(SessionProfile::StructuredShot),
+        )
+        .await
+        .expect("open structured-shot session");
+    let mut recorder = Recorder::default();
+    session
+        .turn(request(PROMPT, output_schema(), None), &mut recorder)
+        .await
+        .expect("turn with extras");
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    let args = read_args(&caller);
+    let expected_prefix = HEADLESS_ARGS
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(&args[1..=HEADLESS_ARGS.len()], expected_prefix.as_slice());
+    assert_eq!(
+        &args[args.len() - 2..],
+        &["--extra".to_owned(), "value".to_owned()],
+        "binding extras must be appended after sealed args"
+    );
+
+    let mut collision_bindings = entry.bindings.clone();
+    collision_bindings[2].transport = Transport::Headless {
+        protocol: "omp-headless".to_owned(),
+        args: vec!["--mode=json".to_owned()],
+    };
+    let collision =
+        VerifiedRuntime::verify(entry.id, collision_bindings, entry.catalog, &executable)
+            .expect("verified runtime with collision");
+    let collision_runtime = fixture.hub.registry().issue(collision);
+    let collision_caller = fixture.caller("success");
+    let error = OmpStructuredShotDriver::new()
+        .open(
+            &collision_runtime,
+            fixture.hub.registry(),
+            SessionOptions::new(collision_caller.clone())
+                .with_profile(SessionProfile::StructuredShot),
+        )
+        .await
+        .err()
+        .expect("sealed option collision must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!collision_caller.join("fixture-args.json").exists());
+}
+
+#[tokio::test]
+async fn probe_appends_binding_extras_after_sealed_args() {
+    let fixture = Fixture::new();
+    let manifest = Discovery::builtin_manifest().expect("built-in manifest");
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp manifest entry")
+        .clone();
+    let executable = fixture._root.path().join("bin/omp");
+    let probe_record = fixture._root.path().join("probe-argv.txt");
+    let probe_wrapper = fixture._root.path().join("bin/omp-probe-wrapper");
+    fs::write(
+        &probe_wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+            probe_record.display()
+        ),
+    )
+    .expect("probe wrapper");
+    fs::set_permissions(&probe_wrapper, fs::Permissions::from_mode(0o755))
+        .expect("probe wrapper mode");
+    let mut bindings = entry.bindings.clone();
+    bindings[2].transport = Transport::Headless {
+        protocol: "omp-headless".to_owned(),
+        args: vec!["--extra".to_owned(), "value".to_owned()],
+    };
+    let verified = VerifiedRuntime::verify(
+        entry.id.clone(),
+        bindings,
+        entry.catalog.clone(),
+        &probe_wrapper,
+    )
+    .expect("verified runtime with extras");
+    let runtime = fixture.hub.registry().issue(verified);
+    OmpStructuredShotDriver::new()
+        .probe(
+            &runtime,
+            fixture.hub.registry(),
+            SessionProfile::StructuredShot,
+        )
+        .await
+        .expect("probe with extras");
+    let _ = executable;
+    let expected_prefix = HEADLESS_ARGS
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect::<Vec<_>>();
+    let args: Vec<String> = fs::read_to_string(&probe_record)
+        .expect("probe argv")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(&args[..HEADLESS_ARGS.len()], expected_prefix.as_slice());
+    assert_eq!(
+        &args[HEADLESS_ARGS.len()..],
+        &[
+            "--extra".to_owned(),
+            "value".to_owned(),
+            "--version".to_owned()
+        ],
+        "probe extras must be appended before the trailing --version"
+    );
+}
+
+#[tokio::test]
 async fn success_emits_only_the_last_yield_and_cleans_private_files() {
     let fixture = Fixture::new();
     let caller = fixture.caller("success");
     let session = fixture.open(&caller, None).await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let schema = output_schema();
     let result = session
-        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .turn(request(PROMPT, schema.clone(), None), &mut recorder)
         .await;
     let proof = session.close().await.expect("close successful session");
     let outcome = result.expect("successful StructuredShot turn");
@@ -684,7 +847,10 @@ async fn success_emits_only_the_last_yield_and_cleans_private_files() {
             frame["toolName"].as_str() == Some("yield") && frame["isError"] == Value::Bool(false)
         })
         .expect("final yield frame");
-    assert_eq!(last_yield["result"]["details"], yielded());
+    assert_eq!(
+        last_yield["result"]["details"],
+        json!({"status": "success", "data": yielded()})
+    );
     assert_eq!(
         transcript.last().and_then(|frame| frame["type"].as_str()),
         Some("agent_end")
@@ -698,13 +864,22 @@ async fn success_emits_only_the_last_yield_and_cleans_private_files() {
 async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
     let fixture = Fixture::new();
 
-    for scenario in ["envelope-success", "multi-agent-end"] {
+    for (scenario, expected) in [
+        ("envelope-success", yielded()),
+        ("multi-agent-end", yielded()),
+        ("envelope-approved", json!({"status": "approved"})),
+        (
+            "envelope-nested-success",
+            json!({"status": "success", "data": 1}),
+        ),
+        ("envelope-extra-sibling", yielded()),
+    ] {
         let caller = fixture.caller(scenario);
         let session = fixture.open(&caller, None).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let schema = output_schema();
         let outcome = session
-            .turn(request(PROMPT, schema.clone(), None), &recorder)
+            .turn(request(PROMPT, schema.clone(), None), &mut recorder)
             .await
             .unwrap_or_else(|error| panic!("{scenario} failed: {error:?}"));
         let proof = session.close().await.expect("close session");
@@ -716,7 +891,7 @@ async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
         };
         assert_eq!(
             serde_json::from_str::<Value>(delta).expect("yield JSON"),
-            yielded(),
+            expected,
             "{scenario}"
         );
         let observation = assert_schema_observation(&caller, PROMPT, &schema);
@@ -724,35 +899,40 @@ async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
         assert_private_cleanup(&observation);
     }
 
-    let caller = fixture.caller("envelope-error");
+    let caller = fixture.caller("envelope-aborted");
     let session = fixture.open(&caller, None).await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let schema = output_schema();
     let error = session
-        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .turn(request(PROMPT, schema.clone(), None), &mut recorder)
         .await
-        .expect_err("error envelope must fail closed");
+        .expect_err("aborted envelope must fail closed");
     let proof = session.close().await.expect("close session");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert!(recorder.frames().is_empty());
     let observation = assert_schema_observation(&caller, PROMPT, &schema);
     assert_clean_proof(&proof);
     assert_private_cleanup(&observation);
+}
 
+#[tokio::test]
+async fn host_auth_refusal_is_stable_and_sanitized() {
+    let fixture = Fixture::new();
     let caller = fixture.caller("auth-error-stderr");
     let session = fixture.open(&caller, None).await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
+    let schema = output_schema();
     let error = session
-        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .turn(request(PROMPT, schema.clone(), None), &mut recorder)
         .await
         .expect_err("auth error stderr scenario must fail");
     let proof = session.close().await.expect("close session");
-    assert_eq!(error.code, Refusal::ProtocolError);
-    assert!(
-        error.message.contains("auth_error"),
-        "expected sanitized auth_error class in {:?}",
-        error.message
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_eq!(
+        error.message,
+        "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
     );
+    assert!(!error.message.contains("stderr:"));
     for forbidden in [
         "test-bearer-token-0000",
         "sk-test-not-real-0000",
@@ -774,7 +954,44 @@ async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
 }
 
 #[tokio::test]
-async fn preserves_host_auth_and_forwards_only_matching_provider_key() {
+async fn host_auth_cache_tracks_successful_turn() {
+    let fixture = Fixture::new();
+    let caller = fixture.caller("success");
+    let entry = Discovery::builtin_manifest()
+        .expect("builtin manifest")
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp entry");
+    let host_auth = || {
+        classify(
+            &entry,
+            &Discovered::Verified(fixture.runtime.clone()),
+            &fixture.hub,
+        )
+        .profile_bindings
+        .into_iter()
+        .find(|row| row.profile == SessionProfile::StructuredShot)
+        .expect("StructuredShot binding")
+        .host_auth
+    };
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let session = fixture.open(&caller, None).await;
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(request(PROMPT, output_schema(), None), &mut recorder)
+        .await
+        .expect("successful StructuredShot turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    assert_clean_proof(&session.close().await.expect("close StructuredShot session"));
+}
+
+#[tokio::test]
+async fn preserves_host_auth_and_inherits_caller_env() {
     if std::env::var_os("OMP_SHOT_ENV_CHILD").is_none() {
         let temp = tempfile::tempdir().expect("env temp root");
         let home = temp.path().join("home");
@@ -788,7 +1005,7 @@ async fn preserves_host_auth_and_forwards_only_matching_provider_key() {
         let status = Command::new(std::env::current_exe().expect("current test exe"))
             .args([
                 "--exact",
-                "preserves_host_auth_and_forwards_only_matching_provider_key",
+                "preserves_host_auth_and_inherits_caller_env",
                 "--nocapture",
             ])
             .env("OMP_SHOT_ENV_CHILD", "1")
@@ -799,7 +1016,10 @@ async fn preserves_host_auth_and_forwards_only_matching_provider_key() {
             .env("PI_CODING_AGENT_DIR", &pi_agent)
             .env("PI_CONFIG_DIR", &pi_config)
             .env("STEPFUN_CN_API_KEY", "stepfun-test-canary")
+            .env("DEEPSEEK_API_KEY", "deepseek-test-canary")
+            .env("MINIMAX_API_KEY", "minimax-test-canary")
             .env("OPENAI_API_KEY", "openai-unrelated-canary")
+            .env("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value")
             .status()
             .expect("spawn env isolation child test");
         assert!(status.success(), "env child test failed: {status}");
@@ -810,19 +1030,18 @@ async fn preserves_host_auth_and_forwards_only_matching_provider_key() {
     let caller = fixture.caller("success");
     let mut options =
         SessionOptions::new(caller.clone()).with_profile(SessionProfile::StructuredShot);
-    options.model = Some(ModelSelection {
-        provider: Some("stepfun-cn".to_owned()),
-        model_id: "step-2-16k".to_owned(),
-    });
+    options.model = Some(
+        ModelSelection::new("step-2-16k".to_owned()).with_provider(Some("stepfun-cn".to_owned())),
+    );
     let session = fixture
         .hub
         .open_session(&fixture.runtime, options)
         .await
         .expect("open model-selected StructuredShot session");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let schema = output_schema();
     let outcome = session
-        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .turn(request(PROMPT, schema.clone(), None), &mut recorder)
         .await
         .expect("model-selected turn");
     let proof = session.close().await.expect("close session");
@@ -855,15 +1074,19 @@ async fn preserves_host_auth_and_forwards_only_matching_provider_key() {
             "host auth env {key} must be preserved"
         );
     }
-    assert_eq!(
-        env.get("STEPFUN_CN_API_KEY").map(String::as_str),
-        Some("stepfun-test-canary"),
-        "matching provider API key must be forwarded"
-    );
-    assert!(
-        !env.contains_key("OPENAI_API_KEY"),
-        "unrelated provider API key must not be forwarded"
-    );
+    for key in [
+        "STEPFUN_CN_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "MINIMAX_API_KEY",
+        "OPENAI_API_KEY",
+        "AGENTS_HUB_ENV_INHERIT_CANARY",
+    ] {
+        assert_eq!(
+            env.get(key).map(String::as_str),
+            std::env::var(key).ok().as_deref(),
+            "caller env {key} was not inherited"
+        );
+    }
     assert_clean_proof(&proof);
     assert_private_cleanup(&observation);
 }
@@ -874,6 +1097,12 @@ async fn exit_codes_map_to_refusals_without_host_detail_leaks() {
     // output-schema, request/runtime, and cost-cap exits are protocol refusals.
     let cases = [
         ("missing-yield", 4, Refusal::ProtocolError, output_schema()),
+        (
+            "exit-four-with-valid-yield",
+            4,
+            Refusal::ProtocolError,
+            output_schema(),
+        ),
         (
             "invalid-schema",
             2,
@@ -887,9 +1116,9 @@ async fn exit_codes_map_to_refusals_without_host_detail_leaks() {
         let fixture = Fixture::new();
         let caller = fixture.caller(scenario);
         let session = fixture.open(&caller, None).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let result = session
-            .turn(request(PROMPT, schema.clone(), None), &recorder)
+            .turn(request(PROMPT, schema.clone(), None), &mut recorder)
             .await;
         let proof = session.close().await.expect("close refused session");
         let error = result.expect_err("fixture failure must refuse");
@@ -934,14 +1163,14 @@ async fn structured_shot_driver_refuses_other_profiles_without_spawning() {
 
     let caller = fixture.caller("success");
     let session = fixture.open(&caller, None).await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let pure = PureReasoning::new(
-        Destination {
-            provider: "loopback".to_owned(),
-            model_id: "synthetic-model".to_owned(),
-            api: "openai-completions".to_owned(),
-            base_url: "http://127.0.0.1:43117/v1".to_owned(),
-        },
+        Destination::new(
+            "loopback".to_owned(),
+            "synthetic-model".to_owned(),
+            "openai-completions".to_owned(),
+            "http://127.0.0.1:43117/v1".to_owned(),
+        ),
         "{}".to_owned(),
         json!({}),
     )
@@ -954,7 +1183,7 @@ async fn structured_shot_driver_refuses_other_profiles_without_spawning() {
     ];
     let mut results = Vec::new();
     for request in requests {
-        results.push(session.turn(request, &recorder).await);
+        results.push(session.turn(request, &mut recorder).await);
     }
     let proof = session.close().await.expect("close unspawned session");
     for result in results {
@@ -975,15 +1204,12 @@ async fn cancel_reclaims_the_hung_fixture_process_tree() {
     let caller = fixture.caller("hang");
     let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, None).await);
     let mut teardown = HangTeardown::new(Arc::clone(&session), caller.clone());
-    let recorder = Arc::new(Recorder::default());
+    let recorder = Recorder::default();
     let turn_session = Arc::clone(&session);
-    let turn_recorder = Arc::clone(&recorder);
+    let mut turn_recorder = recorder.clone();
     let turn = tokio::spawn(async move {
         turn_session
-            .turn(
-                request(PROMPT, output_schema(), None),
-                turn_recorder.as_ref(),
-            )
+            .turn(request(PROMPT, output_schema(), None), &mut turn_recorder)
             .await
     });
 
@@ -1021,17 +1247,14 @@ async fn cancel_reclaims_the_hung_fixture_process_tree() {
 async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
     let fixture = Fixture::new();
     let caller = fixture.caller("hang");
-    let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, None).await);
+    let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, Some(TURN_DEADLINE)).await);
     let mut teardown = HangTeardown::new(Arc::clone(&session), caller.clone());
-    let recorder = Arc::new(Recorder::default());
+    let recorder = Recorder::default();
     let turn_session = Arc::clone(&session);
-    let turn_recorder = Arc::clone(&recorder);
+    let mut turn_recorder = recorder.clone();
     let turn = tokio::spawn(async move {
         turn_session
-            .turn(
-                request(PROMPT, output_schema(), Some(TURN_DEADLINE)),
-                turn_recorder.as_ref(),
-            )
+            .turn(request(PROMPT, output_schema(), None), &mut turn_recorder)
             .await
     });
 

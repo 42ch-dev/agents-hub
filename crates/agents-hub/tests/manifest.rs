@@ -63,10 +63,10 @@ fn three_entry_manifest_round_trips_through_json() {
     assert_eq!(manifest.entries[2].bindings.len(), 2);
     assert_eq!(
         manifest.entries[2].catalog,
-        Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        })
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels
+        ))
     );
 }
 
@@ -496,14 +496,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
             "acp",
             &["--mode", "acp", "--no-session"][..],
         ),
-        (
-            "pi",
-            "pi",
-            &[][..],
-            "rpc",
-            "pi-rpc",
-            &["--mode", "rpc", "--no-session"][..],
-        ),
+        ("pi", "pi", &[][..], "rpc", "pi-rpc", &[][..]),
     ];
     let mut canonical = std::collections::BTreeSet::new();
     let mut aliases = std::collections::BTreeSet::<String>::new();
@@ -521,39 +514,21 @@ fn builtin_executable_anchors_match_pinned_recipes() {
         );
         let expected_bindings = if id == "omp" {
             vec![
-                ProfileBinding {
-                    id: "acp".to_owned(),
-                    profiles: vec![SessionProfile::Agentic],
-                    transport: expected_transport("acp", "acp", &["--mode", "acp"]),
-                },
-                ProfileBinding {
-                    id: "pure_reasoning".to_owned(),
-                    profiles: vec![SessionProfile::PureReasoning],
-                    transport: expected_transport("rpc", "omp-rpc", &[]),
-                },
-                ProfileBinding {
-                    id: "structured_shot".to_owned(),
-                    profiles: vec![SessionProfile::StructuredShot],
-                    transport: expected_transport(
-                        "headless",
-                        "omp-headless",
-                        &[
-                            "-p",
-                            "--mode",
-                            "json",
-                            "--output-schema-mode",
-                            "strict",
-                            "--no-session",
-                            "--no-tools",
-                            "--no-extensions",
-                            "--no-skills",
-                            "--no-rules",
-                            "--no-context-files",
-                            "--no-lsp",
-                            "--no-title",
-                        ],
-                    ),
-                },
+                ProfileBinding::new(
+                    "acp".to_owned(),
+                    vec![SessionProfile::Agentic],
+                    expected_transport("acp", "acp", &["--mode", "acp"]),
+                ),
+                ProfileBinding::new(
+                    "pure_reasoning".to_owned(),
+                    vec![SessionProfile::PureReasoning],
+                    expected_transport("rpc", "omp-rpc", &[]),
+                ),
+                ProfileBinding::new(
+                    "structured_shot".to_owned(),
+                    vec![SessionProfile::StructuredShot],
+                    expected_transport("headless", "omp-headless", &[]),
+                ),
             ]
         } else {
             let profiles = if id == "codex" {
@@ -561,11 +536,11 @@ fn builtin_executable_anchors_match_pinned_recipes() {
             } else {
                 vec![SessionProfile::Agentic]
             };
-            vec![ProfileBinding {
-                id: "agentic".to_owned(),
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
                 profiles,
-                transport: expected_transport(transport, recipe, args),
-            }]
+                expected_transport(transport, recipe, args),
+            )]
         };
         assert_eq!(entry.bindings, expected_bindings, "{id}");
         for alias in expected_aliases {
@@ -616,67 +591,46 @@ fn builtin_manifest_v2_pins_catalogs_and_omp_routes() {
     assert_eq!(
         omp.bindings,
         vec![
-            ProfileBinding {
-                id: "acp".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: Transport::Acp {
+            ProfileBinding::new(
+                "acp".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp {
                     args: vec!["--mode".to_owned(), "acp".to_owned()],
-                },
-            },
-            ProfileBinding {
-                id: "pure_reasoning".to_owned(),
-                profiles: vec![SessionProfile::PureReasoning],
-                transport: Transport::Rpc {
+                }
+            ),
+            ProfileBinding::new(
+                "pure_reasoning".to_owned(),
+                vec![SessionProfile::PureReasoning],
+                Transport::Rpc {
                     protocol: "omp-rpc".to_owned(),
                     args: Vec::new(),
-                },
-            },
-            ProfileBinding {
-                id: "structured_shot".to_owned(),
-                profiles: vec![SessionProfile::StructuredShot],
-                transport: Transport::Headless {
+                }
+            ),
+            ProfileBinding::new(
+                "structured_shot".to_owned(),
+                vec![SessionProfile::StructuredShot],
+                Transport::Headless {
                     protocol: "omp-headless".to_owned(),
-                    args: [
-                        "-p",
-                        "--mode",
-                        "json",
-                        "--output-schema-mode",
-                        "strict",
-                        "--no-session",
-                        "--no-tools",
-                        "--no-extensions",
-                        "--no-skills",
-                        "--no-rules",
-                        "--no-context-files",
-                        "--no-lsp",
-                        "--no-title",
-                    ]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-                },
-            },
+                    args: Vec::new(),
+                }
+            ),
         ]
     );
     assert_eq!(
         omp.catalog,
-        Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        })
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels
+        ))
     );
     for (id, binding, source) in [
         ("codex", "agentic", CatalogSource::CodexModelList),
         ("kimi", "agentic", CatalogSource::KimiProviderList),
         ("opencode", "agentic", CatalogSource::OpencodeModels),
-        ("dsh", "agentic", CatalogSource::DshDriverProfile),
     ] {
         assert_eq!(
             entry(id).catalog,
-            Some(CatalogBinding {
-                binding: binding.to_owned(),
-                source,
-            }),
+            Some(CatalogBinding::new(binding.to_owned(), source)),
             "{id}"
         );
     }
@@ -738,29 +692,25 @@ fn builtin_transport_fields_reject_unknown_and_pty_arguments() {
 #[test]
 fn over_replaces_set_fields_and_inherits_unset_fields() {
     let builtin = three_entries().entries.remove(0);
-    let override_binding = ProfileBinding {
-        id: "override".to_owned(),
-        profiles: vec![SessionProfile::StructuredShot],
-        transport: Transport::Rpc {
+    let override_binding = ProfileBinding::new(
+        "override".to_owned(),
+        vec![SessionProfile::StructuredShot],
+        Transport::Rpc {
             protocol: "override-v1".into(),
             args: vec![],
         },
-    };
-    let override_catalog = CatalogBinding {
-        binding: "override".to_owned(),
-        source: CatalogSource::Fixture,
-    };
-    let override_ = Entry {
-        id: builtin.id.clone(),
-        display_name: None,
-        command: Some("cursor-agent-preview".into()),
-        aliases: vec!["preview".into()],
-        bindings: vec![override_binding.clone()],
-        catalog: Some(override_catalog.clone()),
-        probe: Some(Probe {
-            shells: vec![ProbeShell::Sh],
-        }),
-    };
+    );
+    let override_catalog =
+        CatalogBinding::new("override".to_owned(), CatalogSource::CodexModelList);
+    let override_ = Entry::new(
+        builtin.id.clone(),
+        None,
+        Some("cursor-agent-preview".into()),
+        vec!["preview".into()],
+        vec![override_binding.clone()],
+        Some(override_catalog.clone()),
+        Some(Probe::new(vec![ProbeShell::Sh])),
+    );
 
     let merged = builtin.over(&override_).expect("matching ids");
     assert_eq!(merged.display_name, builtin.display_name);
@@ -770,15 +720,7 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
     assert_eq!(merged.catalog, Some(override_catalog));
     assert_eq!(merged.probe.unwrap().shells, vec![ProbeShell::Sh]);
 
-    let empty = Entry {
-        id: builtin.id.clone(),
-        display_name: None,
-        command: None,
-        aliases: vec![],
-        bindings: vec![],
-        catalog: None,
-        probe: None,
-    };
+    let empty = Entry::new(builtin.id.clone(), None, None, vec![], vec![], None, None);
     assert_eq!(
         builtin.over(&empty).expect("empty override inherits"),
         builtin
@@ -786,15 +728,15 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
 
     let codex = three_entries().entries.remove(1);
     let inherited_catalog = codex
-        .over(&Entry {
-            id: codex.id.clone(),
-            display_name: None,
-            command: None,
-            aliases: vec![],
-            bindings: vec![],
-            catalog: None,
-            probe: None,
-        })
+        .over(&Entry::new(
+            codex.id.clone(),
+            None,
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+        ))
         .expect("unset catalog inherits");
     assert_eq!(inherited_catalog, codex);
 }
@@ -803,15 +745,15 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
 fn over_refuses_mismatched_ids() {
     let builtin = three_entries().entries.remove(0);
     let error = builtin
-        .over(&Entry {
-            id: "other".into(),
-            display_name: None,
-            command: None,
-            aliases: vec![],
-            bindings: builtin.bindings.clone(),
-            catalog: builtin.catalog.clone(),
-            probe: None,
-        })
+        .over(&Entry::new(
+            "other".into(),
+            None,
+            None,
+            vec![],
+            builtin.bindings.clone(),
+            builtin.catalog.clone(),
+            None,
+        ))
         .expect_err("mismatched id must fail");
     assert!(matches!(
         error,
@@ -851,14 +793,8 @@ fn resolve_layers_app_then_user_over_builtin_field_by_field() {
     )
     .expect("app override");
 
-    let resolved = resolve(
-        &builtin,
-        &Overrides {
-            user: Some(user),
-            app: Some(app),
-        },
-    )
-    .expect("resolve overrides");
+    let resolved =
+        resolve(&builtin, &Overrides::new(Some(user), Some(app))).expect("resolve overrides");
     let entry = resolved
         .normalize("user-cursor")
         .expect("overridden command");
@@ -867,14 +803,14 @@ fn resolve_layers_app_then_user_over_builtin_field_by_field() {
     assert_eq!(entry.aliases, vec!["user-agent"]);
     assert_eq!(
         entry.bindings,
-        vec![ProfileBinding {
-            id: "app".into(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::NativeSdk {
+        vec![ProfileBinding::new(
+            "app".into(),
+            vec![SessionProfile::Agentic],
+            Transport::NativeSdk {
                 sdk: Sdk::Codex,
                 args: vec!["--app".into()],
-            },
-        }]
+            }
+        )]
     );
     assert_eq!(entry.probe, builtin.entries[0].probe);
 }
@@ -890,14 +826,8 @@ fn resolve_keeps_builtin_order_and_appends_new_ids() {
         r#"{"version": 2, "entries": [{"id": "app-only", "aliases": ["app"], "bindings": [{"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": []}}}]}]}"#,
     )
     .expect("app entry");
-    let resolved = resolve(
-        &builtin,
-        &Overrides {
-            user: Some(user),
-            app: Some(app),
-        },
-    )
-    .expect("resolve new ids");
+    let resolved =
+        resolve(&builtin, &Overrides::new(Some(user), Some(app))).expect("resolve new ids");
     assert_eq!(
         resolved
             .entries
@@ -939,14 +869,8 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
     )
     .expect("field-only override parses");
     assert!(field_only.entries[0].bindings.is_empty());
-    let resolved = resolve(
-        &builtin,
-        &Overrides {
-            user: Some(field_only),
-            app: None,
-        },
-    )
-    .expect("resolve field-only override");
+    let resolved = resolve(&builtin, &Overrides::new(Some(field_only), None))
+        .expect("resolve field-only override");
     let omp = resolved
         .normalize("omp-override")
         .expect("renamed omp entry");
@@ -956,40 +880,28 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
     assert_eq!(omp.catalog, omp_builtin.catalog);
 
     let catalog_only = Manifest::parse_overrides(
-        r#"{"version": 2, "entries": [{"id": "omp", "catalog": {"binding": "pure_reasoning", "source": "fixture"}}]}"#,
+        r#"{"version": 2, "entries": [{"id": "omp", "catalog": {"binding": "pure_reasoning", "source": "codex_model_list"}}]}"#,
     )
     .expect("catalog-only override parses");
     assert!(catalog_only.entries[0].bindings.is_empty());
-    let resolved = resolve(
-        &builtin,
-        &Overrides {
-            user: None,
-            app: Some(catalog_only),
-        },
-    )
-    .expect("resolve catalog-only override");
+    let resolved = resolve(&builtin, &Overrides::new(None, Some(catalog_only)))
+        .expect("resolve catalog-only override");
     let omp = resolved.normalize("omp").expect("omp entry");
     assert_eq!(omp.bindings, omp_bindings);
     assert_eq!(
         omp.catalog,
-        Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::Fixture,
-        })
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::CodexModelList
+        ))
     );
 
     let explicit_empty = Manifest::parse_overrides(
         r#"{"version": 2, "entries": [{"id": "omp", "bindings": [], "display_name": "Inherited"}]}"#,
     )
     .expect("explicit empty bindings override parses");
-    let resolved = resolve(
-        &builtin,
-        &Overrides {
-            user: Some(explicit_empty),
-            app: None,
-        },
-    )
-    .expect("resolve explicit empty bindings override");
+    let resolved = resolve(&builtin, &Overrides::new(Some(explicit_empty), None))
+        .expect("resolve explicit empty bindings override");
     let omp = resolved.normalize("omp").expect("omp entry");
     assert_eq!(omp.display_name.as_deref(), Some("Inherited"));
     assert_eq!(omp.bindings, omp_bindings);
@@ -999,14 +911,8 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
         r#"{"version": 2, "entries": [{"id": "standalone", "command": "standalone", "bindings": []}]}"#,
     ] {
         let layer = Manifest::parse_overrides(json).expect("standalone override parses");
-        let error = resolve(
-            &builtin,
-            &Overrides {
-                user: Some(layer),
-                app: None,
-            },
-        )
-        .expect_err("standalone host without bindings must fail resolve");
+        let error = resolve(&builtin, &Overrides::new(Some(layer), None))
+            .expect_err("standalone host without bindings must fail resolve");
         assert!(matches!(error, ManifestError::EmptyBindings(id) if id == "standalone"));
     }
 
@@ -1022,7 +928,7 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
     assert!(matches!(empty_bindings, ManifestError::EmptyBindings(id) if id == "host"));
 
     let unknown_catalog = Manifest::parse(
-        r#"{"version": 2, "entries": [{"id": "host", "command": "host", "bindings": [{"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": []}}}], "catalog": {"binding": "missing", "source": "fixture"}}]}"#,
+        r#"{"version": 2, "entries": [{"id": "host", "command": "host", "bindings": [{"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": []}}}], "catalog": {"binding": "missing", "source": "codex_model_list"}}]}"#,
     )
     .expect_err("full parse rejects unknown catalog binding");
     assert!(matches!(unknown_catalog, ManifestError::UnknownCatalogBinding(id) if id == "missing"));

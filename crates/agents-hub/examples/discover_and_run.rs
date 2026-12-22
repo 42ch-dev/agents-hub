@@ -27,13 +27,7 @@ fn probe_env() -> ProbeEnv {
     let uid = rustix::process::geteuid().as_raw();
     #[cfg(not(unix))]
     let uid = 0;
-    ProbeEnv {
-        shell,
-        home,
-        uid,
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    }
+    ProbeEnv::new(shell, home, uid, Duration::from_secs(5), HashMap::new())
 }
 
 #[tokio::main]
@@ -53,6 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Discovered::NotInstalled => not_installed += 1,
             Discovered::ProbeFailed(_) => probe_failed += 1,
             Discovered::UntrustedFile(_) => untrusted += 1,
+            _ => probe_failed += 1,
         }
     }
     println!(

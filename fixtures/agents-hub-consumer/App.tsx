@@ -1,5 +1,5 @@
 import { mount, signal, Text, View } from "nsh";
-import { AgentsHub } from "agents-hub";
+import { DevAgentsHub } from "agents-hub-dev";
 
 function App() {
   const status = signal("boundary ready");
@@ -10,6 +10,6 @@ function App() {
   );
 }
 
-void AgentsHub.open();
+void DevAgentsHub.open();
 
 mount(App);

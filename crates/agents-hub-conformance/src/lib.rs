@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, TreeExit,
+use agents_hub::{
+    AbortObservation, Cleanup, DriverId, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason,
+    Refusal, TreeExit,
 };
-use agents_hub::{DriverId, Refusal};
 use serde::{Deserialize, Serialize};
 
 mod checks;
@@ -318,11 +318,13 @@ impl ReclaimProofReport {
             TreeExit::ZombiesOnly => (TreeExitReport::ZombiesOnly, 0),
             TreeExit::Alive { survivors } => (TreeExitReport::Alive, survivors.len()),
             TreeExit::Unverified => (TreeExitReport::Unverified, 0),
+            _ => (TreeExitReport::Unverified, 0),
         };
         let (cleanup, escalated_to_kill) = match &proof.cleanup {
             Cleanup::Done { escalated_to_kill } => (CleanupReport::Done, Some(*escalated_to_kill)),
             Cleanup::Failed { .. } => (CleanupReport::Failed, None),
             Cleanup::Skipped => (CleanupReport::Skipped, None),
+            _ => (CleanupReport::Failed, None),
         };
         Self {
             reason: proof.reason,
@@ -457,10 +459,7 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                     Ok(binary) => Prepared::Ready(Suite {
                         config,
                         driver: ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
-                            agents_hub::DshTimeouts {
-                                admission: config.deadline.max(Duration::from_secs(1)),
-                                request: Duration::from_secs(10),
-                            },
+                            agents_hub::DshTimeouts::new(Duration::from_secs(10)),
                         )),
                         binary,
                     }),
@@ -482,11 +481,10 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                     Ok(binary) => Prepared::Ready(Suite {
                         config,
                         driver: ActiveDriver::OmpRpc(agents_hub::OmpRpcDriver::with_timeouts(
-                            agents_hub::OmpRpcTimeouts {
-                                command: Duration::from_secs(5),
-                                ready: Duration::from_secs(5),
-                                result: Duration::from_secs(10),
-                            },
+                            agents_hub::OmpRpcTimeouts::new(
+                                Duration::from_secs(5),
+                                Duration::from_secs(5),
+                            ),
                         )),
                         binary,
                     }),

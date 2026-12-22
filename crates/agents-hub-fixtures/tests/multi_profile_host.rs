@@ -9,21 +9,17 @@ use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{Cleanup, Supervisor, TreeExit};
 use agents_hub::{
     AcpDriver, AgentsHub, CapabilitySupport, CatalogSource, Driver, DriverId, FrameSink, ModelInfo,
-    OmpRpcCatalogDriver, OmpRpcDriver, PermissionMode, ProviderInfo, PureReasoningSupport, Refusal,
-    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame,
-    TurnRequest,
+    PermissionMode, ProviderInfo, PureReasoningSupport, Refusal, SessionOptions, SessionProfile,
+    StopReason, StructuredShotSupport, Transport, TurnFrame, TurnRequest,
 };
+use agents_hub_dev::OmpRpcCatalogDriver;
+use agents_hub_dev::supervise::{Cleanup, TreeExit};
 use tempfile::TempDir;
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 fn write_wrapper(path: &Path) {
@@ -77,7 +73,7 @@ impl FixtureHost {
         fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
 
         let acp_driver = AcpDriver::new();
-        let rpc_driver = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf());
+        let rpc_driver = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf());
         let hub = AgentsHub::with_drivers(
             vec![Arc::new(acp_driver), Arc::new(rpc_driver.clone())],
             &cwd,
@@ -87,14 +83,14 @@ impl FixtureHost {
             r#"{"version":2,"entries":[{"id":"multi-profile-fixture","command":"multi-profile-host","aliases":["multi-profile-host-alias"],"bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":["--mode","acp"]}}},{"id":"pure_reasoning","profiles":["pure_reasoning"],"transport":{"rpc":{"protocol":"omp-rpc","args":[]}}}],"catalog":{"binding":"pure_reasoning","source":"omp_rpc_available_models"}}]}"#,
         )
         .expect("v2 manifest");
-        let env = ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
+        let env = ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
             home,
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        };
-        let report = Discovery::run(&manifest, &env, &Supervisor::new(), hub.registry()).await;
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        );
+        let report = Discovery::run(&manifest, &env, hub.registry()).await;
         assert_eq!(
             report.candidates.len(),
             2,
@@ -136,7 +132,7 @@ struct Collector {
 }
 
 impl FrameSink for Collector {
-    fn push(&self, frame: TurnFrame) -> Result<(), agents_hub::Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), agents_hub::Refused> {
         self.frames.lock().expect("frames lock").push(frame);
         Ok(())
     }
@@ -263,8 +259,10 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         .hub
         .probe_for(&host.handle, SessionProfile::PureReasoning)
         .await
-        .expect_err("omp RPC probe carries no consent destination");
-    assert_eq!(pure_probe.code, Refusal::ConsentMissing);
+        .expect("prompt-free omp RPC probe");
+    assert_eq!(pure_probe.profile, SessionProfile::PureReasoning);
+    assert_eq!(pure_probe.driver, DriverId::OmpRpc);
+    assert_eq!(pure_probe.host_auth, CapabilitySupport::Supported);
 
     let catalog = host
         .hub
@@ -276,14 +274,14 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
     assert_eq!(catalog.readonly_reason, None);
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo {
-            id: "loopback".to_owned(),
-            models: vec![ModelInfo {
-                model_id: "synthetic-model".to_owned(),
-                api: Some("openai-completions".to_owned()),
-                base_url: Some("http://127.0.0.1:43117/v1".to_owned()),
-            }],
-        }]
+        vec![ProviderInfo::new(
+            "loopback".to_owned(),
+            vec![ModelInfo::new(
+                "synthetic-model".to_owned(),
+                Some("openai-completions".to_owned()),
+                Some("http://127.0.0.1:43117/v1".to_owned())
+            )]
+        )]
     );
     let args: Vec<String> = serde_json::from_str(
         &fs::read_to_string(host._catalog_home.path().join("fixture-args.json"))
@@ -300,13 +298,13 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         .open_session(&host.handle, SessionOptions::new(&host.cwd))
         .await
         .expect("open agentic ACP session");
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "multi-profile".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("agentic turn");
@@ -341,11 +339,9 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         .hub
         .open_session(
             &host.handle,
-            SessionOptions {
-                profile: SessionProfile::PureReasoning,
-                permission_mode: PermissionMode::AllowAll,
-                ..SessionOptions::new(&host.cwd)
-            },
+            SessionOptions::new(&host.cwd)
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::AllowAll),
         )
         .await
         .map(|_| ())

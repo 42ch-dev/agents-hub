@@ -13,6 +13,7 @@ use super::refusal::{Refusal, Refused};
 
 /// The consent-bound destination of a pure reasoning turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Destination {
     /// Provider identifier supplied by the caller.
     pub provider: String,
@@ -25,12 +26,71 @@ pub struct Destination {
 }
 
 impl Destination {
+    /// Creates a consent-bound destination.
+    #[must_use]
+    pub fn new(
+        provider: impl Into<String>,
+        model_id: impl Into<String>,
+        api: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            model_id: model_id.into(),
+            api: api.into(),
+            base_url: base_url.into(),
+        }
+    }
+
+    /// Replaces the provider identifier.
+    #[must_use]
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = provider.into();
+        self
+    }
+
+    /// Replaces the exact model identifier.
+    #[must_use]
+    pub fn with_model_id(mut self, model_id: impl Into<String>) -> Self {
+        self.model_id = model_id.into();
+        self
+    }
+
+    /// Replaces the API protocol identifier.
+    #[must_use]
+    pub fn with_api(mut self, api: impl Into<String>) -> Self {
+        self.api = api.into();
+        self
+    }
+
+    /// Replaces the upstream base URL.
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
     /// Returns true when any field is blank after trimming.
     #[must_use]
     pub fn has_blank_field(&self) -> bool {
         [&self.provider, &self.model_id, &self.api, &self.base_url]
             .iter()
             .any(|field| field.trim().is_empty())
+    }
+
+    /// Builds a destination from a catalog provider id and model entry.
+    ///
+    /// Returns `None` when the catalog omits the API or base URL, or when a
+    /// field is blank or the base URL is unreadable.
+    #[must_use]
+    pub fn from_model_info(provider: impl Into<String>, model: &ModelInfo) -> Option<Self> {
+        let destination = Self {
+            provider: provider.into(),
+            model_id: model.model_id.clone(),
+            api: model.api.clone()?,
+            base_url: model.base_url.clone()?,
+        };
+        (!destination.has_blank_field() && destination.is_readable()).then_some(destination)
     }
 
     /// Checks for non-blank fields and a base URL shaped as `scheme://host`.
@@ -115,22 +175,23 @@ impl Attestation {
 
 /// A sealed zero-tool, zero-context reasoning turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PureReasoning {
     /// The destination explicitly authorized by the caller.
     pub destination: Destination,
-    /// The serialized JSON object sent as the prompt.
+    /// The prompt text sent to the destination.
     pub prompt: String,
     /// The JSON Schema required for the response.
     pub output_schema: serde_json::Value,
 }
 
 impl PureReasoning {
-    /// Validates consent and the single-object prompt before constructing a turn.
+    /// Validates consent and a non-empty prompt before constructing a turn.
     ///
     /// # Errors
     ///
     /// Returns `CONSENT_MISSING` for an empty destination field and `INVALID_INPUT`
-    /// when the prompt is not exactly one JSON object.
+    /// when the prompt is empty or whitespace-only.
     pub fn new(
         destination: Destination,
         prompt: String,
@@ -139,9 +200,7 @@ impl PureReasoning {
         if destination.has_blank_field() {
             return Err(Refused::from(Refusal::ConsentMissing));
         }
-        let parsed: serde_json::Value =
-            serde_json::from_str(&prompt).map_err(|_| Refused::from(Refusal::InvalidInput))?;
-        if !parsed.is_object() {
+        if prompt.trim().is_empty() {
             return Err(Refused::from(Refusal::InvalidInput));
         }
         Ok(Self {
@@ -149,6 +208,27 @@ impl PureReasoning {
             prompt,
             output_schema,
         })
+    }
+
+    /// Replaces the consent-bound destination.
+    #[must_use]
+    pub fn with_destination(mut self, destination: Destination) -> Self {
+        self.destination = destination;
+        self
+    }
+
+    /// Replaces the prompt text.
+    #[must_use]
+    pub fn with_prompt(mut self, prompt: String) -> Self {
+        self.prompt = prompt;
+        self
+    }
+
+    /// Replaces the required output schema.
+    #[must_use]
+    pub fn with_output_schema(mut self, output_schema: serde_json::Value) -> Self {
+        self.output_schema = output_schema;
+        self
     }
 
     /// Returns the core capabilities required to prove this contract.
@@ -171,17 +251,26 @@ impl PureReasoning {
 /// Static permission mode for a driver session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PermissionMode {
     /// Reject every permission request the driver routes; never widens what the harness already allows.
     #[default]
     DenyAll,
     /// Accept every permission request the driver routes.
     AllowAll,
+    /// Use the driver family's default permission behavior.
+    ///
+    /// ACP fails closed by selecting a reject option, or cancelling when no
+    /// reject option is offered. Native drivers do not reinterpret this mode;
+    /// their SDK/headless launch behavior and host configuration remain
+    /// authoritative.
+    Default,
 }
 
 /// The calling mode a session is admitted for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SessionProfile {
     /// A resident multi-turn agent session.
     Agentic,
@@ -194,6 +283,16 @@ pub enum SessionProfile {
 impl SessionProfile {
     /// Every session profile in declaration order.
     pub const ALL: &'static [Self] = &[Self::Agentic, Self::PureReasoning, Self::StructuredShot];
+
+    pub(crate) const fn agentic_capabilities() -> super::Capabilities {
+        super::Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: false,
+            mcp_injection: false,
+            resume: false,
+        }
+    }
 
     /// Returns the stable snake_case literal for this profile.
     #[must_use]
@@ -248,6 +347,7 @@ impl From<SessionProfile> for String {
 
 /// A model and optional provider override for an agentic or structured-shot session.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ModelSelection {
     /// Provider identifier; the runtime default applies when absent.
     pub provider: Option<String>,
@@ -255,8 +355,34 @@ pub struct ModelSelection {
     pub model_id: String,
 }
 
+impl ModelSelection {
+    /// Creates an exact model selection using the runtime default provider.
+    #[must_use]
+    pub fn new(model_id: impl Into<String>) -> Self {
+        Self {
+            provider: None,
+            model_id: model_id.into(),
+        }
+    }
+
+    /// Replaces the optional exact catalog provider identifier.
+    #[must_use]
+    pub fn with_provider(mut self, provider: Option<String>) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    /// Replaces the exact model identifier.
+    #[must_use]
+    pub fn with_model_id(mut self, model_id: impl Into<String>) -> Self {
+        self.model_id = model_id.into();
+        self
+    }
+}
+
 /// Transport used to start an MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum McpTransport {
     /// A local MCP program, its arguments and environment variable names read from the hub process.
     Stdio {
@@ -272,6 +398,7 @@ pub enum McpTransport {
 
 /// One MCP server requested for an agentic session.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct McpServer {
     /// Caller-visible server name.
     pub name: String,
@@ -279,104 +406,65 @@ pub struct McpServer {
     pub transport: McpTransport,
 }
 
-/// Resource bounds applied to a resident agentic session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionBounds {
-    /// Maximum number of turns before the session stops.
-    pub max_turns: u32,
-    /// Maximum idle interval before the session stops.
-    pub idle: Duration,
-    /// Maximum retained working-set size.
-    pub working_set: usize,
-}
-
-impl Default for SessionBounds {
-    fn default() -> Self {
+impl McpServer {
+    /// Creates one MCP server request.
+    #[must_use]
+    pub fn new(name: impl Into<String>, transport: McpTransport) -> Self {
         Self {
-            max_turns: 16,
-            idle: Duration::from_secs(300),
-            working_set: 8,
+            name: name.into(),
+            transport,
         }
     }
-}
 
-/// A resident multi-turn session.
-pub struct AgenticSession {
-    /// MCP servers requested for the session.
-    mcp_servers: Vec<McpServer>,
-    /// Bounds applied to the session.
-    bounds: SessionBounds,
-}
-
-impl AgenticSession {
-    /// Creates an agentic session storing the requested MCP servers.
-    ///
-    /// Hub admission validates the servers and checks driver support before a session opens.
-    ///
-    /// # Errors
-    ///
-    /// Currently infallible; the result keeps the existing public contract.
-    pub fn new(mcp_servers: Vec<McpServer>) -> Result<Self, Refused> {
-        Ok(Self {
-            mcp_servers,
-            bounds: SessionBounds::default(),
-        })
-    }
-
-    /// Replaces the resource bounds applied to the session.
+    /// Replaces the caller-visible server name.
     #[must_use]
-    pub fn with_bounds(mut self, bounds: SessionBounds) -> Self {
-        self.bounds = bounds;
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
         self
     }
 
-    /// Returns the MCP servers requested for the session.
+    /// Replaces the server transport.
     #[must_use]
-    pub fn mcp_servers(&self) -> &[McpServer] {
-        &self.mcp_servers
-    }
-
-    /// Returns the bounds applied to the session.
-    #[must_use]
-    pub const fn bounds(&self) -> &SessionBounds {
-        &self.bounds
-    }
-
-    /// Returns the capabilities required to prove this contract.
-    #[must_use]
-    pub const fn required_capabilities() -> super::Capabilities {
-        super::Capabilities {
-            streaming: true,
-            cancel: true,
-            permission_policy: false,
-            mcp_injection: false,
-            resume: false,
-        }
-    }
-}
-
-impl std::fmt::Debug for AgenticSession {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AgenticSession")
-            .field("mcp_servers", &self.mcp_servers)
-            .field("bounds", &self.bounds)
-            .finish()
+    pub fn with_transport(mut self, transport: McpTransport) -> Self {
+        self.transport = transport;
+        self
     }
 }
 
 /// A bounded stateless structured-execution request.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StructuredShotTask {
     /// Prompt supplied to the task.
     pub prompt: String,
     /// JSON Schema required for the result.
     pub output_schema: serde_json::Value,
-    /// Optional deadline applied by the caller around the turn.
-    pub deadline: Option<Duration>,
 }
 
 impl StructuredShotTask {
+    /// Creates a structured-execution request.
+    #[must_use]
+    pub fn new(prompt: impl Into<String>, output_schema: serde_json::Value) -> Self {
+        Self {
+            prompt: prompt.into(),
+            output_schema,
+        }
+    }
+
+    /// Replaces the prompt.
+    #[must_use]
+    pub fn with_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.prompt = prompt.into();
+        self
+    }
+
+    /// Replaces the required output schema.
+    #[must_use]
+    pub fn with_output_schema(mut self, output_schema: serde_json::Value) -> Self {
+        self.output_schema = output_schema;
+        self
+    }
+
     /// Returns the capabilities required to prove this contract.
     #[must_use]
     pub const fn required_capabilities() -> super::Capabilities {
@@ -392,6 +480,7 @@ impl StructuredShotTask {
 
 /// A request that starts exactly one turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TurnRequest {
     /// A sealed reasoning turn.
     PureReasoning(PureReasoning),
@@ -404,6 +493,7 @@ pub enum TurnRequest {
 /// One streamed frame emitted during a turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TurnFrame {
     /// Incremental user-visible text.
     Text { delta: String },
@@ -432,6 +522,7 @@ pub enum TurnFrame {
 /// The reason a turn stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum StopReason {
     /// The model finished its turn normally.
     EndTurn,
@@ -439,8 +530,6 @@ pub enum StopReason {
     MaxTurns,
     /// Cancellation settled the turn.
     Cancelled,
-    /// A deterministic refusal settled the turn.
-    Refused(Refusal),
 }
 
 /// Token usage reported for a completed turn.
@@ -462,7 +551,7 @@ pub struct TurnOutcome {
 }
 
 /// Destination for frames produced by one turn.
-pub trait FrameSink: Send + Sync {
+pub trait FrameSink: Send {
     /// Returns this sink as a type-erased value when the implementation supports it.
     fn as_any(&self) -> &dyn std::any::Any {
         &()
@@ -473,12 +562,53 @@ pub trait FrameSink: Send + Sync {
     /// # Errors
     ///
     /// Returns a `Refused` when the consumer can no longer accept frames.
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused>;
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused>;
+}
+
+impl FrameSink for () {
+    fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+        Ok(())
+    }
+}
+
+impl FrameSink for Vec<TurnFrame> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
+        self.push(frame);
+        Ok(())
+    }
+}
+
+impl<F> FrameSink for F
+where
+    F: FnMut(TurnFrame) -> Result<(), Refused> + Send,
+{
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
+        self(frame)
+    }
+}
+
+impl FrameSink for std::sync::Mutex<Vec<TurnFrame>> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
+        self.get_mut()
+            .map_err(|_| Refused::from(Refusal::Internal))?
+            .push(frame);
+        Ok(())
+    }
+}
+
+impl FrameSink for std::sync::Arc<std::sync::Mutex<Vec<TurnFrame>>> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
+        self.lock()
+            .map_err(|_| Refused::from(Refusal::Internal))?
+            .push(frame);
+        Ok(())
+    }
 }
 
 /// A concrete headless driver implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DriverId {
     /// Agent Client Protocol driver.
     Acp,
@@ -499,6 +629,7 @@ pub enum DriverId {
 /// Native SDK implementations supported by the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Sdk {
     /// Claude Code native SDK.
     Claude,
@@ -506,13 +637,12 @@ pub enum Sdk {
     Codex,
     /// DeepSeek Harness native SDK.
     Dsh,
-    /// oh-my-pi RPC transport.
-    OmpRpc,
 }
 
 /// A closed list of headless transports, with no PTY or TUI recipe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum Transport {
     /// Agent Client Protocol over stdio.
     Acp {
@@ -559,8 +689,102 @@ impl Transport {
     }
 }
 
+/// Policy for binding-supplied extra launch arguments.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtraArgPolicy {
+    /// Append extras unchanged after driver-owned sealed arguments.
+    #[cfg(any(
+        feature = "acp",
+        feature = "codex",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        feature = "pi-rpc",
+        test
+    ))]
+    Append,
+    /// Refuse any non-empty extras because the driver has no passthrough.
+    Refuse,
+}
+
+/// Validates binding extras against a driver's sealed options and policy.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
+pub(crate) fn validate_binding_extras(
+    sealed_options: &[&str],
+    extra_args: &[String],
+    policy: ExtraArgPolicy,
+) -> Result<(), Refused> {
+    for extra in extra_args {
+        for option in sealed_options {
+            if extra
+                .strip_prefix(option)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+            {
+                return Err(Refused {
+                    code: Refusal::InvalidInput,
+                    message: format!("binding argument redefines sealed option {option}"),
+                    source: None,
+                });
+            }
+        }
+    }
+    if policy == ExtraArgPolicy::Refuse && !extra_args.is_empty() {
+        return Err(Refused {
+            code: Refusal::Unsupported,
+            message: "driver does not accept binding arguments".to_owned(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+/// Composes direct-launch arguments as sealed arguments followed by binding
+/// extras. SDK-owned drivers use the same validation and pass only extras to
+/// their SDK's argv builder where one exists.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
+pub(crate) fn compose_launch_args(
+    sealed_args: &[&str],
+    sealed_options: &[&str],
+    extra_args: &[String],
+    policy: ExtraArgPolicy,
+) -> Result<Vec<String>, Refused> {
+    validate_binding_extras(sealed_options, extra_args, policy)?;
+    let mut args = Vec::with_capacity(sealed_args.len() + extra_args.len());
+    args.extend(sealed_args.iter().map(|arg| (*arg).to_owned()));
+    args.extend(extra_args.iter().cloned());
+    Ok(args)
+}
+
 /// Observations produced by a driver handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProbeReport {
     /// Runtime that completed the handshake.
     pub runtime: RuntimeHandle,
@@ -578,11 +802,126 @@ pub struct ProbeReport {
     pub pure_reasoning_support: PureReasoningSupport,
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupport,
+    /// Host authentication observed by the probe or handshake.
+    ///
+    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
+    pub host_auth: CapabilitySupport,
     /// Time spent completing the handshake.
     pub handshake: Duration,
 }
 
+impl ProbeReport {
+    /// Creates one driver handshake report.
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the locked public record"
+    )]
+    pub fn new(
+        runtime: RuntimeHandle,
+        driver: DriverId,
+        profile: SessionProfile,
+        negotiated: super::Capabilities,
+        support: super::CapabilitySupportSet,
+        supported_profiles: Vec<SessionProfile>,
+        pure_reasoning_support: PureReasoningSupport,
+        structured_shot_support: StructuredShotSupport,
+        host_auth: CapabilitySupport,
+        handshake: Duration,
+    ) -> Self {
+        Self {
+            runtime,
+            driver,
+            profile,
+            negotiated,
+            support,
+            supported_profiles,
+            pure_reasoning_support,
+            structured_shot_support,
+            host_auth,
+            handshake,
+        }
+    }
+
+    /// Replaces the verified runtime handle.
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: RuntimeHandle) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Replaces the driver identifier.
+    #[must_use]
+    pub fn with_driver(mut self, driver: DriverId) -> Self {
+        self.driver = driver;
+        self
+    }
+
+    /// Replaces the probed session profile.
+    #[must_use]
+    pub fn with_profile(mut self, profile: SessionProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Replaces the negotiated capabilities.
+    #[must_use]
+    pub fn with_negotiated(mut self, negotiated: super::Capabilities) -> Self {
+        self.negotiated = negotiated;
+        self
+    }
+
+    /// Replaces the driver support levels.
+    #[must_use]
+    pub fn with_support(mut self, support: super::CapabilitySupportSet) -> Self {
+        self.support = support;
+        self
+    }
+
+    /// Replaces the supported session profiles.
+    #[must_use]
+    pub fn with_supported_profiles(mut self, supported_profiles: Vec<SessionProfile>) -> Self {
+        self.supported_profiles = supported_profiles;
+        self
+    }
+
+    /// Replaces the PureReasoning support levels.
+    #[must_use]
+    pub fn with_pure_reasoning_support(
+        mut self,
+        pure_reasoning_support: PureReasoningSupport,
+    ) -> Self {
+        self.pure_reasoning_support = pure_reasoning_support;
+        self
+    }
+
+    /// Replaces the StructuredShot support level.
+    #[must_use]
+    pub fn with_structured_shot_support(
+        mut self,
+        structured_shot_support: StructuredShotSupport,
+    ) -> Self {
+        self.structured_shot_support = structured_shot_support;
+        self
+    }
+
+    /// Replaces the observed host authentication support.
+    #[must_use]
+    pub fn with_host_auth(mut self, host_auth: CapabilitySupport) -> Self {
+        self.host_auth = host_auth;
+        self
+    }
+
+    /// Replaces the handshake duration.
+    #[must_use]
+    pub fn with_handshake(mut self, handshake: Duration) -> Self {
+        self.handshake = handshake;
+        self
+    }
+}
+
 /// Caller-owned options used to open a driver session.
+#[non_exhaustive]
 pub struct SessionOptions {
     /// Execution profile admitted when the session opens.
     pub profile: SessionProfile,
@@ -598,6 +937,12 @@ pub struct SessionOptions {
     pub resume: Option<String>,
     /// MCP servers requested for an agentic session.
     pub mcp_servers: Vec<McpServer>,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self::new(PathBuf::new())
+    }
 }
 
 impl SessionOptions {
@@ -619,6 +964,34 @@ impl SessionOptions {
     #[must_use]
     pub fn with_profile(mut self, profile: SessionProfile) -> Self {
         self.profile = profile;
+        self
+    }
+
+    /// Replaces the static permission mode.
+    #[must_use]
+    pub fn with_permission_mode(mut self, permission_mode: PermissionMode) -> Self {
+        self.permission_mode = permission_mode;
+        self
+    }
+
+    /// Replaces the working directory.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = cwd.into();
+        self
+    }
+
+    /// Replaces the overall turn timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Replaces the optional model selection.
+    #[must_use]
+    pub fn with_model(mut self, model: Option<ModelSelection>) -> Self {
+        self.model = model;
         self
     }
 
@@ -650,32 +1023,69 @@ impl std::fmt::Debug for SessionOptions {
     }
 }
 
-/// Validates resume and MCP fields against the profile and the driver's support levels.
+/// Validates profile, permission mode, model, resume, MCP servers and timeout
+/// for hub, NSHM and direct driver opens.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_INPUT` for misplaced or malformed resume/MCP fields and
-/// `UNSUPPORTED` when the driver does not implement the requested capability.
-pub(crate) fn validate_session_options(
-    driver: &dyn Driver,
+/// Returns `INVALID_INPUT` for misplaced or malformed options and an
+/// unrepresentable timeout, and `UNSUPPORTED` when the driver does not
+/// admit the requested profile or capability.
+pub(crate) fn validate_admission<D: Driver + ?Sized>(
+    driver: &D,
     options: &SessionOptions,
 ) -> Result<(), Refused> {
-    if (options.resume.is_some() || !options.mcp_servers.is_empty())
-        && options.profile != SessionProfile::Agentic
+    if options.profile != SessionProfile::Agentic
+        && (options.permission_mode == PermissionMode::AllowAll
+            || options.resume.is_some()
+            || !options.mcp_servers.is_empty())
     {
-        return Err(Refused {
-            code: Refusal::InvalidInput,
-            message: format!(
-                "{:?} profile does not admit resume or MCP servers",
-                options.profile
-            ),
-            source: None,
-        });
+        return Err(Refusal::InvalidInput.into());
+    }
+    if options.profile == SessionProfile::PureReasoning && options.model.is_some() {
+        return Err(Refusal::InvalidInput.into());
+    }
+    if options.timeout.is_some_and(|timeout| {
+        timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none()
+    }) {
+        return Err(Refusal::InvalidInput.into());
     }
     if let Some(resume) = &options.resume {
         validate_resume(resume)?;
     }
     validate_mcp_servers(&options.mcp_servers)?;
+    if !driver.supported_profiles().contains(&options.profile) {
+        return Err(Refusal::Unsupported.into());
+    }
+    if options.profile == SessionProfile::Agentic
+        && options.permission_mode == PermissionMode::AllowAll
+        && !driver.declared().permission_policy
+    {
+        return Err(Refusal::Unsupported.into());
+    }
+    if let Some(model) = &options.model {
+        if !driver.supports_model_selection() {
+            return Err(Refusal::Unsupported.into());
+        }
+        if model.provider.is_some() && !driver.supports_model_provider() {
+            return Err(Refused {
+                code: Refusal::Unsupported,
+                message: "driver does not accept a model provider override".to_owned(),
+                source: None,
+            });
+        }
+        if model
+            .provider
+            .as_deref()
+            .is_some_and(|provider| !crate::catalog::safe_catalog_name(provider))
+        {
+            return Err(Refused {
+                code: Refusal::InvalidInput,
+                message: "model provider must be an exact catalog provider id".to_owned(),
+                source: None,
+            });
+        }
+    }
     let support = driver.support();
     if options.resume.is_some() && support.resume != CapabilitySupport::Supported {
         return Err(Refused {
@@ -697,6 +1107,7 @@ pub(crate) fn validate_session_options(
 /// Where a runtime model catalog was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CatalogSource {
     /// Codex app-server `model/list`.
     CodexModelList,
@@ -706,14 +1117,24 @@ pub enum CatalogSource {
     KimiProviderList,
     /// opencode `models`.
     OpencodeModels,
-    /// The loopback profile the DSH driver itself injects.
-    DshDriverProfile,
-    /// Scripted fixture catalog.
-    Fixture,
+}
+
+impl CatalogSource {
+    /// Returns the stable snake_case literal for this catalog recipe.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::CodexModelList => "codex_model_list",
+            Self::OmpRpcAvailableModels => "omp_rpc_available_models",
+            Self::KimiProviderList => "kimi_provider_list",
+            Self::OpencodeModels => "opencode_models",
+        }
+    }
 }
 
 /// One provider and the models it serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ProviderInfo {
     /// Provider identifier as reported by the runtime.
     pub id: String,
@@ -721,8 +1142,20 @@ pub struct ProviderInfo {
     pub models: Vec<ModelInfo>,
 }
 
+impl ProviderInfo {
+    /// Creates one provider and its models.
+    #[must_use]
+    pub fn new(id: impl Into<String>, models: Vec<ModelInfo>) -> Self {
+        Self {
+            id: id.into(),
+            models,
+        }
+    }
+}
+
 /// One model a runtime reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelInfo {
     /// Exact model identifier.
     pub model_id: String,
@@ -732,8 +1165,21 @@ pub struct ModelInfo {
     pub base_url: Option<String>,
 }
 
+impl ModelInfo {
+    /// Creates one runtime model entry.
+    #[must_use]
+    pub fn new(model_id: impl Into<String>, api: Option<String>, base_url: Option<String>) -> Self {
+        Self {
+            model_id: model_id.into(),
+            api,
+            base_url,
+        }
+    }
+}
+
 /// A read-only provider/model catalog for one runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelCatalog {
     /// Providers in runtime order.
     pub providers: Vec<ProviderInfo>,
@@ -746,6 +1192,28 @@ pub struct ModelCatalog {
 }
 
 impl ModelCatalog {
+    /// Creates a complete runtime catalog.
+    #[must_use]
+    pub fn new(
+        providers: Vec<ProviderInfo>,
+        source: CatalogSource,
+        customizable: bool,
+        readonly_reason: Option<String>,
+    ) -> Self {
+        Self {
+            providers,
+            source,
+            customizable,
+            readonly_reason,
+        }
+    }
+
+    /// Removes providers and models that cross the kernel's credential/host-detail boundary.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        crate::catalog::sanitize_catalog(self)
+    }
+
     /// Builds a catalog whose destination fields cannot be overridden.
     #[must_use]
     pub fn readonly(source: CatalogSource, providers: Vec<ProviderInfo>, reason: &str) -> Self {
@@ -773,10 +1241,6 @@ impl ModelCatalog {
 pub mod readonly_reason {
     /// The runtime owns every destination field (codex).
     pub const RUNTIME_MANAGED_DESTINATION: &str = "runtime_managed_destination";
-    /// The driver injects one pinned profile (DSH loopback).
-    pub const DRIVER_PINNED_DESTINATION: &str = "driver_pinned_destination";
-    /// The fixture owns the values.
-    pub const FIXTURE_MANAGED_DESTINATION: &str = "fixture_managed_destination";
 }
 
 /// A headless driver that probes and opens verified runtimes.
@@ -804,7 +1268,7 @@ pub trait Driver: Send + Sync {
             .iter()
             .copied()
             .filter(|profile| match profile {
-                SessionProfile::Agentic => declared.covers(AgenticSession::required_capabilities()),
+                SessionProfile::Agentic => declared.covers(SessionProfile::agentic_capabilities()),
                 SessionProfile::PureReasoning => {
                     declared.covers(PureReasoning::required_capabilities())
                         && self.pure_reasoning_support().is_supported()
@@ -844,6 +1308,10 @@ pub trait Driver: Send + Sync {
     fn supports_model_selection(&self) -> bool {
         false
     }
+    /// Returns whether the driver can carry an exact catalog provider override.
+    fn supports_model_provider(&self) -> bool {
+        false
+    }
     /// Lists the models a runtime reports, without sending a prompt.
     ///
     /// # Errors
@@ -857,17 +1325,60 @@ pub trait Driver: Send + Sync {
         let _ = (runtime, registry);
         Err(Refusal::Unsupported.into())
     }
-    /// Opens a session for a verified runtime.
+    /// Opens a session for a verified runtime after shared admission.
+    ///
+    /// Implementations must validate the options before spawning and apply
+    /// the session timeout through the shared admission and timeout wrapper.
     ///
     /// # Errors
     ///
-    /// Returns a deterministic refusal when the session cannot be opened.
+    /// Returns a deterministic refusal when admission fails or the session
+    /// cannot be opened.
     async fn open(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused>;
+}
+
+/// Admits options, applies the shared timeout and wraps the returned session.
+///
+/// Custom [`Driver`] implementations can use this helper from their [`Driver::open`].
+///
+/// # Errors
+///
+/// Returns the admission refusal or the raw open refusal.
+pub async fn open_bounded<D, F, Fut>(
+    driver: &D,
+    options: SessionOptions,
+    raw: F,
+) -> Result<Box<dyn Session>, Refused>
+where
+    D: Driver + ?Sized,
+    F: FnOnce(SessionOptions) -> Fut,
+    Fut: Future<Output = Result<Box<dyn Session>, Refused>>,
+{
+    let timeout = admit(driver, &options)?;
+    let session = raw(options).await?;
+    Ok(bound_session(session, timeout))
+}
+
+/// Validates options and returns the session timeout to apply.
+pub(crate) fn admit<D: Driver + ?Sized>(
+    driver: &D,
+    options: &SessionOptions,
+) -> Result<Option<Duration>, Refused> {
+    validate_admission(driver, options)?;
+    Ok(options.timeout)
+}
+
+/// Wraps a driver session with the single shared timeout.
+pub(crate) fn bound_session(
+    session: Box<dyn Session>,
+    timeout: Option<Duration>,
+) -> Box<dyn Session> {
+    Box::new(crate::hub::BoundedSession::new(session, timeout))
 }
 
 /// A live headless session owned by one driver.
@@ -901,7 +1412,7 @@ pub trait Session: Send + Sync {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused>;
     /// Requests protocol-level cancellation and waits for the turn to settle.
     ///
@@ -957,6 +1468,50 @@ mod tests {
     }
 
     #[test]
+    fn compose_launch_args_keeps_sealed_order_and_refuses_sealed_redefinitions() {
+        let sealed = ["--mode", "rpc", "--no-session"];
+        let options = ["--mode", "--no-session"];
+        let extras = vec!["--extra".to_owned(), "value".to_owned()];
+        assert_eq!(
+            compose_launch_args(&sealed, &options, &extras, ExtraArgPolicy::Append)
+                .expect("append extras"),
+            vec![
+                "--mode".to_owned(),
+                "rpc".to_owned(),
+                "--no-session".to_owned(),
+                "--extra".to_owned(),
+                "value".to_owned(),
+            ]
+        );
+        for collision in ["--mode", "--mode=rpc", "--no-session=true"] {
+            let error = compose_launch_args(
+                &sealed,
+                &options,
+                &[collision.to_owned()],
+                ExtraArgPolicy::Append,
+            )
+            .expect_err("sealed option must be refused");
+            assert_eq!(error.code, Refusal::InvalidInput);
+        }
+        let refused = compose_launch_args(
+            &sealed,
+            &options,
+            &["--extra".to_owned()],
+            ExtraArgPolicy::Refuse,
+        )
+        .expect_err("refuse policy rejects extras");
+        assert_eq!(refused.code, Refusal::Unsupported);
+        let collision = compose_launch_args(
+            &sealed,
+            &options,
+            &["--mode=json".to_owned()],
+            ExtraArgPolicy::Refuse,
+        )
+        .expect_err("refuse policy still refuses sealed collisions as invalid input");
+        assert_eq!(collision.code, Refusal::InvalidInput);
+    }
+
+    #[test]
     fn transport_args_returns_variant_launch_args() {
         let args = vec!["--mode".to_owned(), "acp".to_owned()];
         assert_eq!(
@@ -1004,6 +1559,8 @@ mod tests {
         declared: super::super::Capabilities,
         pure_reasoning: PureReasoningSupport,
         structured_shot: StructuredShotSupport,
+        model_selection: bool,
+        model_provider: bool,
     }
 
     #[async_trait]
@@ -1028,6 +1585,14 @@ mod tests {
             self.structured_shot
         }
 
+        fn supports_model_selection(&self) -> bool {
+            self.model_selection
+        }
+
+        fn supports_model_provider(&self) -> bool {
+            self.model_provider
+        }
+
         async fn probe(
             &self,
             _runtime: &RuntimeHandle,
@@ -1045,6 +1610,45 @@ mod tests {
         ) -> Result<Box<dyn Session>, Refused> {
             Err(Refusal::Unsupported.into())
         }
+    }
+
+    #[test]
+    fn model_provider_requires_a_capable_driver_and_an_exact_catalog_id() {
+        let base = ProfileStub {
+            declared: super::super::Capabilities {
+                streaming: true,
+                cancel: true,
+                ..super::super::Capabilities::default()
+            },
+            pure_reasoning: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+            structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            model_selection: true,
+            model_provider: false,
+        };
+        let selected = SessionOptions::new(".").with_model(Some(
+            ModelSelection::new("model-1").with_provider(Some("openai".to_owned())),
+        ));
+        assert_eq!(
+            validate_admission(&base, &selected)
+                .expect_err("provider cannot be ignored")
+                .code,
+            Refusal::Unsupported
+        );
+
+        let capable = ProfileStub {
+            model_provider: true,
+            ..base
+        };
+        assert!(validate_admission(&capable, &selected).is_ok());
+        let invalid = SessionOptions::new(".").with_model(Some(
+            ModelSelection::new("model-1").with_provider(Some("bad provider".to_owned())),
+        ));
+        assert_eq!(
+            validate_admission(&capable, &invalid)
+                .expect_err("invalid provider id")
+                .code,
+            Refusal::InvalidInput
+        );
     }
 
     #[test]
@@ -1108,6 +1712,8 @@ mod tests {
                 declared,
                 pure_reasoning,
                 structured_shot,
+                model_selection: false,
+                model_provider: false,
             };
             assert_eq!(driver.supported_profiles(), expected);
         }

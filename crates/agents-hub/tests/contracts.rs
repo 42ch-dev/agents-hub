@@ -5,27 +5,26 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agents_hub::{
-    AgenticSession, Attestation, Capabilities, CatalogSource, Destination, DriverId, McpServer,
+    Attestation, Capabilities, CatalogSource, Destination, DriverId, FrameSink, McpServer,
     McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProfileBinding,
     ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    SessionBounds, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
-    StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnHandle, readonly_reason,
-    validate_mcp_server,
+    SessionHandle, SessionOptions, SessionProfile, SessionSeal, StructuredShotSupport,
+    StructuredShotTask, Transport, TurnFrame, TurnHandle, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
 fn destination() -> Destination {
-    Destination {
-        provider: "fixture".into(),
-        model_id: "fixture-model".into(),
-        api: "responses".into(),
-        base_url: "https://fixture.invalid/v1".into(),
-    }
+    Destination::new(
+        "fixture".to_owned(),
+        "fixture-model".to_owned(),
+        "responses".to_owned(),
+        "https://fixture.invalid/v1".to_owned(),
+    )
 }
 
 #[test]
 fn every_refusal_round_trips_through_wire_and_json() {
-    assert_eq!(Refusal::ALL.len(), 24);
+    assert_eq!(Refusal::ALL.len(), 25);
     assert_eq!(
         Refusal::parse("PROTOCOL_ERROR"),
         Some(Refusal::ProtocolError)
@@ -197,14 +196,14 @@ fn runtime_trust_pins_canonical_registration_retargeting_and_changed_identity() 
     let handle = registry.issue(
         VerifiedRuntime::verify(
             "fixture".to_owned(),
-            vec![ProfileBinding {
-                id: "agentic".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: Transport::Rpc {
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Rpc {
                     protocol: "fixture".to_owned(),
                     args: vec![],
                 },
-            }],
+            )],
             None,
             &link,
         )
@@ -256,18 +255,13 @@ fn destination_readability_checks_blank_fields_and_url_shape() {
         assert!(!changed.is_readable(), "{field}");
     }
     for base_url in ["fixture.invalid/v1", "://host", "https:///v1", "https://"] {
-        let changed = Destination {
-            base_url: base_url.into(),
-            ..valid.clone()
-        };
+        let changed = valid.clone().with_base_url(base_url.to_owned());
         assert!(!changed.is_readable(), "{base_url}");
     }
     assert!(
-        Destination {
-            base_url: " https://fixture.invalid ".into(),
-            ..valid
-        }
-        .is_readable()
+        valid
+            .with_base_url(" https://fixture.invalid ".to_owned())
+            .is_readable()
     );
 }
 
@@ -288,10 +282,7 @@ fn prelude_checks_each_field_in_fail_closed_order() {
         .check_prelude(&consent)
         .expect("complete attestation passes");
 
-    let blank_consent = Destination {
-        provider: " \t".into(),
-        ..consent.clone()
-    };
+    let blank_consent = consent.clone().with_provider(" \t".to_owned());
     assert_eq!(
         Attestation {
             session: None,
@@ -364,10 +355,7 @@ fn prelude_checks_each_field_in_fail_closed_order() {
     }
     for model in [
         None,
-        Some(Destination {
-            base_url: "not-a-url".into(),
-            ..consent.clone()
-        }),
+        Some(consent.clone().with_base_url("not-a-url".to_owned())),
     ] {
         let attestation = Attestation {
             session: Some(SessionSeal { model, ..seal() }),
@@ -382,10 +370,7 @@ fn prelude_checks_each_field_in_fail_closed_order() {
         None,
         Some(vec![]),
         Some(vec![consent.clone(), consent.clone()]),
-        Some(vec![Destination {
-            api: "different".into(),
-            ..consent.clone()
-        }]),
+        Some(vec![consent.clone().with_api("different".to_owned())]),
     ] {
         let attestation = Attestation {
             session: Some(seal()),
@@ -397,14 +382,8 @@ fn prelude_checks_each_field_in_fail_closed_order() {
         );
     }
     for model in [
-        Destination {
-            provider: "other".into(),
-            ..consent.clone()
-        },
-        Destination {
-            model_id: "other".into(),
-            ..consent.clone()
-        },
+        consent.clone().with_provider("other".to_owned()),
+        consent.clone().with_model_id("other".to_owned()),
     ] {
         let attestation = Attestation {
             session: Some(SessionSeal {
@@ -419,14 +398,10 @@ fn prelude_checks_each_field_in_fail_closed_order() {
         );
     }
     for model in [
-        Destination {
-            api: "other".into(),
-            ..consent.clone()
-        },
-        Destination {
-            base_url: "https://other.invalid/v1".into(),
-            ..consent.clone()
-        },
+        consent.clone().with_api("other".to_owned()),
+        consent
+            .clone()
+            .with_base_url("https://other.invalid/v1".to_owned()),
     ] {
         let attestation = Attestation {
             session: Some(SessionSeal {
@@ -457,7 +432,7 @@ fn prelude_checks_each_field_in_fail_closed_order() {
 }
 
 #[test]
-fn pure_reasoning_validates_consent_and_single_object_prompt() {
+fn pure_reasoning_validates_consent_and_accepts_plain_text_prompt() {
     for field in ["provider", "model_id", "api", "base_url"] {
         for blank in ["", " \t"] {
             let mut incomplete = destination();
@@ -477,13 +452,18 @@ fn pure_reasoning_validates_consent_and_single_object_prompt() {
             );
         }
     }
-    for prompt in ["", "not json", "[]", "null", "{} {}"] {
+    for prompt in ["", " \t\n"] {
         assert_eq!(
             PureReasoning::new(destination(), prompt.into(), json!({}))
                 .unwrap_err()
                 .code,
             Refusal::InvalidInput,
         );
+    }
+    for prompt in ["plain text prompt", "@mention", "[]", "{} {}"] {
+        let turn = PureReasoning::new(destination(), prompt.into(), json!({}))
+            .expect("non-empty prompt accepted");
+        assert_eq!(turn.prompt, prompt);
     }
     let turn = PureReasoning::new(
         destination(),
@@ -508,51 +488,56 @@ fn permission_mode_defaults_to_deny_all() {
     let mode = PermissionMode::default();
     assert_eq!(mode, PermissionMode::DenyAll);
     assert_ne!(mode, PermissionMode::AllowAll);
+    assert_ne!(mode, PermissionMode::Default);
+    assert_eq!(
+        serde_json::to_value(PermissionMode::Default).expect("serialize default mode"),
+        json!("default")
+    );
 }
 
 #[test]
-fn agentic_session_requires_streaming_and_cancel_only() {
-    let session = AgenticSession::new(Vec::new()).expect("empty MCP list");
-    assert_eq!(
-        *session.bounds(),
-        SessionBounds {
-            max_turns: 16,
-            idle: Duration::from_secs(300),
-            working_set: 8
-        }
+fn destination_builds_from_model_info_and_frame_sinks_accept_conveniences() {
+    let info = ModelInfo::new(
+        "model-1".to_owned(),
+        Some("responses".to_owned()),
+        Some("https://gateway.example/v1".to_owned()),
     );
-    assert!(session.mcp_servers().is_empty());
     assert_eq!(
-        AgenticSession::required_capabilities(),
-        Capabilities {
-            streaming: true,
-            cancel: true,
-            ..Capabilities::default()
-        }
+        Destination::from_model_info("provider-1", &info),
+        Some(Destination::new(
+            "provider-1".to_owned(),
+            "model-1".to_owned(),
+            "responses".to_owned(),
+            "https://gateway.example/v1".to_owned()
+        ))
     );
-    let server = McpServer {
-        name: "fixture".into(),
-        transport: McpTransport::Stdio {
-            command: "fixture".into(),
-            args: vec![],
-            env_keys: vec![],
-        },
+    assert_eq!(
+        Destination::from_model_info(
+            "provider-1",
+            &ModelInfo::new(
+                "model-1".to_owned(),
+                None,
+                Some("https://gateway.example/v1".to_owned())
+            )
+        ),
+        None
+    );
+    let frame = TurnFrame::Text {
+        delta: "x".to_owned(),
     };
-    let session = AgenticSession::new(vec![server.clone()]).expect("stores MCP servers");
-    assert_eq!(session.mcp_servers(), std::slice::from_ref(&server));
-}
-
-#[test]
-fn agentic_session_bounds_are_configurable() {
-    let bounds = SessionBounds {
-        max_turns: 3,
-        idle: Duration::from_secs(15),
-        working_set: 2,
+    ().push(frame.clone()).expect("unit sink");
+    let mut collected: Vec<TurnFrame> = Vec::new();
+    FrameSink::push(&mut collected, frame.clone()).expect("vec sink");
+    assert_eq!(collected.as_slice(), std::slice::from_ref(&frame));
+    let mut captured: Vec<TurnFrame> = Vec::new();
+    let mut sink = |frame: TurnFrame| -> Result<(), Refused> {
+        captured.push(frame);
+        Ok(())
     };
-    let session = AgenticSession::new(Vec::new())
-        .expect("empty MCP list")
-        .with_bounds(bounds);
-    assert_eq!(*session.bounds(), bounds);
+    sink.push(frame.clone()).expect("closure sink");
+    let mut seen = std::sync::Mutex::new(Vec::new());
+    seen.push(frame.clone()).expect("mutex vec sink");
+    assert_eq!(seen.lock().expect("seen lock").len(), 1);
 }
 
 #[test]
@@ -573,14 +558,14 @@ fn verified_runtime_constructor_registers_through_public_ingress() {
     let handle = registry.issue(
         VerifiedRuntime::verify(
             "fixture".into(),
-            vec![ProfileBinding {
-                id: "agentic".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: Transport::Rpc {
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Rpc {
                     protocol: "fixture".into(),
                     args: vec!["--fixture".into()],
                 },
-            }],
+            )],
             None,
             &executable,
         )
@@ -648,14 +633,10 @@ fn minted_handles_are_128_bit_lowercase_hex_and_unique() {
 
 #[test]
 fn model_catalog_constructors_keep_the_customizable_invariant() {
-    let providers = vec![ProviderInfo {
-        id: "codex".into(),
-        models: vec![ModelInfo {
-            model_id: "gpt-fixture".into(),
-            api: None,
-            base_url: None,
-        }],
-    }];
+    let providers = vec![ProviderInfo::new(
+        "codex".to_owned(),
+        vec![ModelInfo::new("gpt-fixture".to_owned(), None, None)],
+    )];
     let readonly = ModelCatalog::readonly(
         CatalogSource::CodexModelList,
         providers.clone(),
@@ -680,14 +661,6 @@ fn model_catalog_constructors_keep_the_customizable_invariant() {
         readonly_reason::RUNTIME_MANAGED_DESTINATION,
         "runtime_managed_destination"
     );
-    assert_eq!(
-        readonly_reason::DRIVER_PINNED_DESTINATION,
-        "driver_pinned_destination"
-    );
-    assert_eq!(
-        readonly_reason::FIXTURE_MANAGED_DESTINATION,
-        "fixture_managed_destination"
-    );
 }
 
 #[test]
@@ -695,8 +668,6 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
     let catalogs = [
         CatalogSource::CodexModelList,
         CatalogSource::OmpRpcAvailableModels,
-        CatalogSource::DshDriverProfile,
-        CatalogSource::Fixture,
         CatalogSource::KimiProviderList,
         CatalogSource::OpencodeModels,
     ];
@@ -710,8 +681,6 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
         [
             "codex_model_list",
             "omp_rpc_available_models",
-            "dsh_driver_profile",
-            "fixture",
             "kimi_provider_list",
             "opencode_models"
         ]
@@ -727,14 +696,14 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
 
     let catalog = ModelCatalog::customizable(
         CatalogSource::OmpRpcAvailableModels,
-        vec![ProviderInfo {
-            id: "provider-fixture".into(),
-            models: vec![ModelInfo {
-                model_id: "model-fixture".into(),
-                api: Some("responses".into()),
-                base_url: Some("https://fixture.invalid/v1".into()),
-            }],
-        }],
+        vec![ProviderInfo::new(
+            "provider-fixture".to_owned(),
+            vec![ModelInfo::new(
+                "model-fixture".to_owned(),
+                Some("responses".to_owned()),
+                Some("https://fixture.invalid/v1".to_owned()),
+            )],
+        )],
     );
     let encoded = serde_json::to_value(&catalog).expect("serialize catalog");
     assert_eq!(
@@ -833,7 +802,7 @@ fn structured_shot_and_wire_contracts_keep_their_shapes() {
         json!("pi_rpc")
     );
     assert_eq!(Sdk::Dsh, serde_json::from_value(json!("dsh")).expect("sdk"));
-    for sdk in [Sdk::Claude, Sdk::Codex, Sdk::Dsh, Sdk::OmpRpc] {
+    for sdk in [Sdk::Claude, Sdk::Codex, Sdk::Dsh] {
         let transport = Transport::NativeSdk {
             sdk,
             args: Vec::new(),
@@ -919,27 +888,23 @@ fn session_options_v2_defaults_and_builder() {
     assert!(debug.contains("profile: StructuredShot"));
     assert!(debug.contains("timeout: None"));
     assert!(debug.contains("model: None"));
-    let selection = ModelSelection {
-        provider: Some("provider".into()),
-        model_id: "model".into(),
-    };
-    let options = SessionOptions {
-        timeout: Some(Duration::from_millis(50)),
-        model: Some(selection.clone()),
-        ..SessionOptions::new("/tmp/other")
-    };
+    let selection =
+        ModelSelection::new("model".to_owned()).with_provider(Some("provider".to_owned()));
+    let options = SessionOptions::new("/tmp/other")
+        .with_timeout(Some(Duration::from_millis(50)))
+        .with_model(Some(selection.clone()));
     assert_eq!(options.model, Some(selection));
 }
 
 fn mcp_stdio(command: &str, args: Vec<String>, env_keys: Vec<String>) -> McpServer {
-    McpServer {
-        name: "fixture".into(),
-        transport: McpTransport::Stdio {
+    McpServer::new(
+        "fixture".to_owned(),
+        McpTransport::Stdio {
             command: command.into(),
             args,
             env_keys,
         },
-    }
+    )
 }
 
 fn assert_invalid(server: &McpServer, label: &str, forbidden: &[&str]) {
@@ -963,14 +928,14 @@ fn mcp_server_validation_accepts_valid_transports_and_limits() {
     let max_program = "p".repeat(256);
     let args: Vec<String> = (0..64).map(|_| "arg".to_owned()).collect();
     let env_keys: Vec<String> = (0..32).map(|index| format!("VAR_{index}")).collect();
-    let stdio = McpServer {
-        name: max_name,
-        transport: McpTransport::Stdio {
+    let stdio = McpServer::new(
+        max_name,
+        McpTransport::Stdio {
             command: max_program,
             args,
             env_keys,
         },
-    };
+    );
     validate_mcp_server(&stdio).expect("stdio at limits");
     for url in [
         "http://127.0.0.1:8080/mcp",
@@ -978,15 +943,19 @@ fn mcp_server_validation_accepts_valid_transports_and_limits() {
         "http://[::1]:9000/mcp",
         "https://fixture.invalid/mcp?q=1",
     ] {
-        validate_mcp_server(&McpServer {
-            name: "http-server".into(),
-            transport: McpTransport::Http { url: url.into() },
-        })
+        validate_mcp_server(&McpServer::new(
+            "http-server".to_owned(),
+            McpTransport::Http {
+                url: url.to_owned(),
+            },
+        ))
         .expect("valid http url");
-        validate_mcp_server(&McpServer {
-            name: "sse-server".into(),
-            transport: McpTransport::Sse { url: url.into() },
-        })
+        validate_mcp_server(&McpServer::new(
+            "sse-server".to_owned(),
+            McpTransport::Sse {
+                url: url.to_owned(),
+            },
+        ))
         .expect("valid sse url");
     }
     let max_arg = "a".repeat(4096);
@@ -1008,12 +977,12 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         ("space name", "bad name"),
         ("slash name", "bad/name"),
     ] {
-        let server = McpServer {
-            name: name.to_owned(),
-            transport: McpTransport::Http {
+        let server = McpServer::new(
+            name.to_owned(),
+            McpTransport::Http {
                 url: "https://fixture.invalid/mcp".into(),
             },
-        };
+        );
         assert_invalid(&server, label, &[name]);
         let error = validate_mcp_server(&server).expect_err(label);
         assert!(
@@ -1032,7 +1001,10 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         ("dot program", ".".to_owned()),
         ("dotdot program", "..".to_owned()),
         ("relative program", "bin/tool".to_owned()),
-        ("absolute program", "/usr/bin/env".to_owned()),
+        (
+            "traversal absolute program",
+            "/usr/bin/../bin/env".to_owned(),
+        ),
         ("long program", "p".repeat(257)),
         ("nul program", "bad\0program-marker".to_owned()),
     ] {
@@ -1068,18 +1040,6 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
     );
     assert_invalid(&duplicate, "duplicate env key", &["CUSTOM_MODE"]);
     for key in [
-        "OPENAI_API_KEY",
-        "SESSION_TOKEN",
-        "CLIENT_SECRET",
-        "AWS_CREDENTIAL",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_ACCESS_KEY",
-        "AZURE_KEY_ID",
-        "TLS_PRIVATE_KEY",
-        "SIGNING_KEY",
-        "DB_PASSWORD",
-        "DB_PASSWD",
-        "AUTH_HEADER",
         "PATH",
         "HOME",
         "XDG_CONFIG_HOME",
@@ -1092,6 +1052,18 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         let server = mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]);
         assert_invalid(&server, key, &[key]);
     }
+    for key in [
+        "OPENAI_API_KEY",
+        "SESSION_TOKEN",
+        "CLIENT_SECRET",
+        "AWS_CREDENTIAL",
+        "AWS_ACCESS_KEY_ID",
+        "DB_PASSWORD",
+        "AUTH_HEADER",
+    ] {
+        validate_mcp_server(&mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]))
+            .expect("credential-shaped env key forwards by name only");
+    }
     for server in [too_many, long_arg, nul_arg, too_many_keys, duplicate] {
         let error = validate_mcp_server(&server).expect_err("invalid stdio");
         assert!(
@@ -1100,6 +1072,25 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
             error.message
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_server_validation_accepts_a_trusted_absolute_program_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let program = directory.path().join("mcp-tool");
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o775))
+        .expect("group-writable mode");
+    let trusted = mcp_stdio(program.to_str().expect("utf8 path"), Vec::new(), Vec::new());
+    validate_mcp_server(&trusted).expect("trusted absolute program is allowed");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777))
+        .expect("world-writable mode");
+    let error = validate_mcp_server(&trusted).expect_err("world-writable absolute program");
+    assert_eq!(error.code, Refusal::UntrustedFile);
+    assert!(!error.message.contains(program.to_str().expect("utf8 path")));
 }
 
 #[test]
@@ -1135,10 +1126,7 @@ fn mcp_server_validation_rejects_bad_urls() {
             McpTransport::Http { url: url.clone() },
             McpTransport::Sse { url: url.clone() },
         ] {
-            let server = McpServer {
-                name: "fixture".into(),
-                transport,
-            };
+            let server = McpServer::new("fixture".to_owned(), transport);
             assert_invalid(&server, label, &[url.as_str()]);
             let error = validate_mcp_server(&server).expect_err(label);
             assert!(

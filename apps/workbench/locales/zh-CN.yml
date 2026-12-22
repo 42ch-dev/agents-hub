@@ -206,14 +206,12 @@ console:
   streaming: "正在流式输出…"
   cancel: "取消"
   frameCount: "%{count} 帧"
-  eventsLabel: "流式事件（每帧调用 hub.ack）"
+  eventsLabel: "流式事件（无需逐帧确认）"
   noFrames: "暂无帧。"
   stopReason: "stop.reason: %{reason}"
-  stopReasonCode: "stop.reason: %{reason} · code: %{code}"
 readonly_reason:
   fixture_managed_destination: "夹具管理目的地"
   runtime_managed_destination: "运行时管理目的地"
-  driver_pinned_destination: "驱动固定目的地"
 refusal:
   NOT_INSTALLED: "此主机未安装该运行时。"
   PROBE_FAILED: "运行时探测失败。"
@@ -238,4 +236,5 @@ refusal:
   RECLAIM_UNVERIFIED: "无法证明会话回收完成。"
   INVALID_INPUT: "输入无效。"
   HANDLE_CLOSED: "运行时句柄已关闭。"
+  HOST_AUTH_UNAVAILABLE: "主机运行时认证不可用；请在主机自身配置中登录或配置凭据。"
   INTERNAL: "发生内部错误。"

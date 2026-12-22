@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { baselineTag } from '../git/baseline.mjs';
 import {
   checkManifests,
+  checkPublicApiEvolution,
   isSemver,
   main,
   parseToml,
@@ -304,6 +305,48 @@ test('rejects a non-SemVer workspace version', () => {
 test('accepts a clean publishable workspace', () => {
   const root = fixture(cleanFixture);
   assert.deepEqual(checkManifests(root), []);
+});
+
+const apiSource = (root, crate, file, source) => {
+  const dir = join(root, 'crates', crate, 'src');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, file), source);
+};
+
+test('rejects a public enum without non_exhaustive', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'contracts.rs', 'pub enum Evolving { One }\n');
+  assert.match(checkPublicApiEvolution(root)[0], /public enum Evolving must be #\[non_exhaustive\]/);
+});
+
+test('rejects a growable public-field struct without non_exhaustive', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub-nshm', 'views.rs', 'pub struct Request { pub prompt: String }\n');
+  assert.match(checkPublicApiEvolution(root)[0], /public struct Request must be #\[non_exhaustive\]/);
+});
+
+test('rejects a public tuple struct field without non_exhaustive', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'handles.rs', 'pub struct PublicTuple(pub String);\n');
+  assert.match(checkPublicApiEvolution(root)[0], /public struct PublicTuple must be #\[non_exhaustive\]/);
+});
+
+test('accepts annotated enums and structs, opaque structs and closed data shapes', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'capability.rs', `
+    #[non_exhaustive]
+    pub enum Evolving { One }
+    #[non_exhaustive]
+    pub struct Request { pub prompt: String }
+    pub struct Opaque { prompt: String }
+    pub struct Unit;
+    pub struct Tuple(String);
+    pub struct Capabilities { pub streaming: bool }
+    pub(crate) enum Internal { One }
+    // pub enum Commented { One }
+    const TEXT: &str = "pub enum Text { One }";
+  `);
+  assert.deepEqual(checkPublicApiEvolution(root), []);
 });
 
 test('leaves a private crate unchecked, including its versionless path dependencies', () => {

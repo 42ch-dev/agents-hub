@@ -6,20 +6,17 @@ use std::time::Duration;
 
 use agents_hub::discovery::Discovered;
 use agents_hub::manifest::Entry;
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
-};
 use agents_hub::{
-    AgentsHub, Attestation, Capabilities, CapabilitySupport, Driver, DriverId, FrameSink,
-    ProbeReport, ProfileBinding, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
-    StructuredShotTask, Transport, TurnOutcome, TurnRequest, VerifiedRuntime, classify,
+    AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport, Cleanup, Driver,
+    DriverId, FrameSink, LeaderExit, ProbeReport, ProfileBinding, ReclaimProof, ReclaimReason,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TreeExit,
+    TurnOutcome, TurnRequest, VerifiedRuntime, classify,
 };
 use serde_json::json;
 use tokio::sync::Notify;
 
 const SHORT_DEADLINE: Duration = Duration::from_millis(20);
-const LONG_DEADLINE: Duration = Duration::from_millis(3_600_000);
 
 #[derive(Default)]
 struct TurnState {
@@ -82,30 +79,34 @@ impl Driver for ContractDriver {
         _registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: self.id(),
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            self.id(),
             profile,
-            negotiated: self.declared,
-            support: self.support(),
-            supported_profiles: self.supported_profiles(),
-            pure_reasoning_support: self.pure_reasoning_support(),
-            structured_shot_support: self.structured_shot_support,
-            handshake: Duration::ZERO,
-        })
+            self.declared,
+            self.support(),
+            self.supported_profiles(),
+            self.pure_reasoning_support(),
+            self.structured_shot_support,
+            agents_hub::CapabilitySupport::Unobserved,
+            Duration::ZERO,
+        ))
     }
 
     async fn open(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
-        _options: SessionOptions,
+        options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        Ok(Box::new(ContractSession {
-            declared: self.declared,
-            hang: self.hang,
-            state: Arc::clone(&self.state),
-        }))
+        agents_hub::open_bounded(self, options, |_| async move {
+            Ok(Box::new(ContractSession {
+                declared: self.declared,
+                hang: self.hang,
+                state: Arc::clone(&self.state),
+            }) as Box<dyn Session>)
+        })
+        .await
     }
 }
 
@@ -132,7 +133,7 @@ impl Session for ContractSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        _sink: &dyn FrameSink,
+        _sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         self.state.started.fetch_add(1, Ordering::SeqCst);
         self.state
@@ -158,21 +159,21 @@ impl Session for ContractSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        Ok(ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: LeaderExit::Gone,
-            tree_exit: TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Skipped,
-        })
+        Ok(ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::Gone,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Skipped,
+        ))
     }
 }
 
 struct NoopSink;
 
 impl FrameSink for NoopSink {
-    fn push(&self, _frame: agents_hub::TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, _frame: agents_hub::TurnFrame) -> Result<(), Refused> {
         Ok(())
     }
 }
@@ -185,11 +186,11 @@ fn fixture_transport() -> Transport {
 }
 
 fn fixture_binding() -> ProfileBinding {
-    ProfileBinding {
-        id: "structured-shot".to_owned(),
-        profiles: vec![SessionProfile::StructuredShot],
-        transport: fixture_transport(),
-    }
+    ProfileBinding::new(
+        "structured-shot".to_owned(),
+        vec![SessionProfile::StructuredShot],
+        fixture_transport(),
+    )
 }
 
 fn issue_runtime(hub: &AgentsHub, binding: ProfileBinding) -> RuntimeHandle {
@@ -237,12 +238,8 @@ async fn open_structured_shot(
     (session, state)
 }
 
-fn structured_shot_task(deadline: Option<Duration>) -> StructuredShotTask {
-    StructuredShotTask {
-        prompt: r#"{"task":true}"#.to_owned(),
-        output_schema: json!({"type": "object"}),
-        deadline,
-    }
+fn structured_shot_task() -> StructuredShotTask {
+    StructuredShotTask::new(r#"{"task":true}"#.to_owned(), json!({"type": "object"}))
 }
 
 async fn assert_timeout_cancels(
@@ -253,7 +250,7 @@ async fn assert_timeout_cancels(
 ) {
     let session: Arc<dyn Session> = Arc::from(session);
     let turn_session = Arc::clone(&session);
-    let turn = tokio::spawn(async move { turn_session.turn(request, &NoopSink).await });
+    let turn = tokio::spawn(async move { turn_session.turn(request, &mut NoopSink).await });
     state.turn_started.notified().await;
     tokio::task::yield_now().await;
     assert_eq!(
@@ -414,15 +411,15 @@ async fn hub_probe_and_adaptation_expose_structured_shot_support() {
         .await
         .expect("probe structured shot");
     assert_eq!(report.structured_shot_support, support);
-    let entry = Entry {
-        id: "structured-shot-fixture".to_owned(),
-        display_name: None,
-        command: None,
-        aliases: Vec::new(),
-        bindings: vec![binding],
-        catalog: None,
-        probe: None,
-    };
+    let entry = Entry::new(
+        "structured-shot-fixture".to_owned(),
+        None,
+        None,
+        Vec::new(),
+        vec![binding],
+        None,
+        None,
+    );
     let adaptation = classify(&entry, &Discovered::Verified(RuntimeHandle::mint()), &hub);
     assert_eq!(adaptation.profile_bindings.len(), 1);
     assert_eq!(
@@ -432,15 +429,15 @@ async fn hub_probe_and_adaptation_expose_structured_shot_support() {
 }
 
 #[tokio::test]
-async fn structured_shot_without_a_deadline_completes_without_a_session_timeout() {
+async fn structured_shot_without_a_session_timeout_completes() {
     let (session, state) = open_structured_shot(None, false).await;
     let outcome = session
         .turn(
-            TurnRequest::StructuredShot(structured_shot_task(None)),
-            &NoopSink,
+            TurnRequest::StructuredShot(structured_shot_task()),
+            &mut NoopSink,
         )
         .await
-        .expect("structured shot turn without deadline");
+        .expect("structured shot turn without session timeout");
     assert_eq!(
         outcome,
         TurnOutcome {
@@ -450,59 +447,20 @@ async fn structured_shot_without_a_deadline_completes_without_a_session_timeout(
     );
     assert_eq!(state.started.load(Ordering::SeqCst), 1);
     assert_eq!(state.cancelled.load(Ordering::SeqCst), 0);
-    {
-        let requests = state.requests.lock().expect("turn request lock");
-        match requests.as_slice() {
-            [TurnRequest::StructuredShot(task)] => assert_eq!(task.deadline, None),
-            other => panic!("unexpected structured shot requests: {other:?}"),
-        }
-    }
     session
         .close()
         .await
         .expect("close structured shot session");
 }
 
-#[tokio::test]
-async fn structured_shot_rejects_invalid_supplied_deadlines_before_the_turn() {
-    for deadline in [Duration::ZERO, LONG_DEADLINE + Duration::from_millis(1)] {
-        let (session, state) = open_structured_shot(None, true).await;
-        let error = session
-            .turn(
-                TurnRequest::StructuredShot(structured_shot_task(Some(deadline))),
-                &NoopSink,
-            )
-            .await
-            .expect_err("invalid structured shot deadline");
-        assert_eq!(error.code, Refusal::InvalidInput);
-        assert_eq!(state.started.load(Ordering::SeqCst), 0);
-        assert_eq!(state.cancelled.load(Ordering::SeqCst), 0);
-        session
-            .close()
-            .await
-            .expect("close structured shot session");
-    }
-}
-
 #[tokio::test(start_paused = true)]
-async fn structured_shot_deadline_and_session_timeout_cancel_on_expiry() {
-    for (session_timeout, task_deadline, expected) in [
-        (None, Some(SHORT_DEADLINE), SHORT_DEADLINE),
-        (Some(SHORT_DEADLINE), None, SHORT_DEADLINE),
-        (
-            Some(Duration::from_secs(5)),
-            Some(SHORT_DEADLINE),
-            SHORT_DEADLINE,
-        ),
-        (Some(SHORT_DEADLINE), Some(LONG_DEADLINE), SHORT_DEADLINE),
-    ] {
-        let (session, state) = open_structured_shot(session_timeout, true).await;
-        assert_timeout_cancels(
-            session,
-            state,
-            TurnRequest::StructuredShot(structured_shot_task(task_deadline)),
-            expected,
-        )
-        .await;
-    }
+async fn session_timeout_cancels_structured_shot_on_expiry() {
+    let (session, state) = open_structured_shot(Some(SHORT_DEADLINE), true).await;
+    assert_timeout_cancels(
+        session,
+        state,
+        TurnRequest::StructuredShot(structured_shot_task()),
+        SHORT_DEADLINE,
+    )
+    .await;
 }

@@ -13,18 +13,18 @@ use std::io::{Seek, SeekFrom, Write as _};
 use std::sync::{Arc, Mutex};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
-use agents_hub::supervise::Supervisor;
-#[cfg(feature = "tier2")]
-use agents_hub::supervise::{
-    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, SpawnSpec, StdioMode,
-};
 #[cfg(feature = "tier2")]
 use agents_hub::{
     Destination, FrameSink, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry, Session,
     StopReason, TurnFrame, TurnRequest,
 };
 use agents_hub::{PermissionMode, Refusal, SessionOptions, SessionProfile, Transport};
+use agents_hub_dev::supervise::Supervisor;
+#[cfg(feature = "tier2")]
+use agents_hub_dev::supervise::{
+    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
+    ReclaimRequest, SpawnSpec, StdioMode,
+};
 #[cfg(feature = "tier2")]
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -214,13 +214,13 @@ async fn run_tier1(
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))
             .map_err(|_| Refusal::Internal)?;
     }
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
         home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     run_tier1_with_env(entry, checks, reclaim, env, temp.path().to_path_buf()).await
 }
 
@@ -253,9 +253,10 @@ async fn run_tier1_with_env(
         Transport::NativeSdk { sdk, .. } => match sdk {
             agents_hub::Sdk::Codex => active_codex().ok_or(Refusal::Unsupported)?,
             agents_hub::Sdk::Dsh => active_dsh().ok_or(Refusal::Unsupported)?,
-            agents_hub::Sdk::Claude | agents_hub::Sdk::OmpRpc => {
+            agents_hub::Sdk::Claude => {
                 return Err(Refusal::Unsupported);
             }
+            _ => return Err(Refusal::Unsupported),
         },
         Transport::Rpc { protocol, .. } if protocol == "omp-rpc" => {
             active_omp().ok_or(Refusal::Unsupported)?
@@ -266,10 +267,11 @@ async fn run_tier1_with_env(
         Transport::Rpc { .. } | Transport::Headless { .. } => {
             return Err(Refusal::Unsupported);
         }
+        _ => return Err(Refusal::Unsupported),
     };
 
     let registry = agents_hub::RuntimeRegistry::new();
-    let discovery = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let discovery = Discovery::run(&manifest, &env, &registry).await;
     if !discovery
         .answers
         .iter()
@@ -365,6 +367,9 @@ async fn run_tier1_with_env(
                 error.code.as_str()
             };
             let mut evidence = vec![format!("failure={}", error.code.as_str())];
+            if error.code == Refusal::HostAuthUnavailable {
+                evidence.push("host_auth=protocol_unsupported".to_owned());
+            }
             if error.code == Refusal::ConsentMissing {
                 evidence.push("process_launched=false".to_owned());
             } else if matches!(
@@ -405,6 +410,7 @@ async fn run_tier1_with_env(
         vec![
             format!("driver={:?}", probe.driver),
             format!("handshake_ms={}", probe.handshake.as_millis()),
+            format!("host_auth={}", probe.host_auth.as_str()),
         ],
     );
 
@@ -412,11 +418,9 @@ async fn run_tier1_with_env(
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                profile,
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(cwd)
-            },
+            SessionOptions::new(cwd)
+                .with_profile(profile)
+                .with_permission_mode(PermissionMode::DenyAll),
         )
         .await
     {
@@ -428,6 +432,10 @@ async fn run_tier1_with_env(
             // clean and unclean expired cleanup in the driver.
             let mut evidence = vec![format!("failure={}", error.code.as_str())];
             let status = match error.code {
+                Refusal::HostAuthUnavailable => {
+                    evidence.push("host_auth=protocol_unsupported".to_owned());
+                    RealStatus::VendorAuthLocked
+                }
                 Refusal::ProtocolError | Refusal::Unsupported => RealStatus::Unsupported,
                 Refusal::Timeout => {
                     evidence.push("reclaim=unverified".to_owned());
@@ -537,6 +545,7 @@ fn explicit_no_credential_auth_refusal(message: &str) -> bool {
 // ordinary probe failures stay Unverified with their original code preserved.
 fn classify_probe_refusal(code: Refusal, auth_refusal: bool) -> RealStatus {
     match code {
+        Refusal::HostAuthUnavailable => RealStatus::VendorAuthLocked,
         Refusal::ProbeFailed | Refusal::CapabilityUnproven if auth_refusal => {
             RealStatus::VendorAuthLocked
         }
@@ -583,7 +592,7 @@ impl Tier2Recorder {
 
 #[cfg(feature = "tier2")]
 impl FrameSink for Tier2Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0
             .lock()
             .map_err(|_| Refused::from(Refusal::Internal))?
@@ -789,7 +798,7 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         stdout: StdioMode::Piped,
         stderr: StdioMode::Null,
     };
-    let spawned = match Supervisor::new().spawn(spec).await {
+    let spawned = match Supervisor::new().spawn_isolated(spec).await {
         Ok(spawned) => spawned,
         Err(_) => {
             push(
@@ -973,15 +982,15 @@ async fn run_tier2_child(
         return finish_report(entry, RealStatus::Unsupported, checks, reclaim, started);
     }
     let home = dirs.home.clone();
-    let probe_env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home: home.clone(),
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+    let probe_env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home.clone(),
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let registry = RuntimeRegistry::new();
-    let discovery = Discovery::run(&manifest, &probe_env, &Supervisor::new(), &registry).await;
+    let discovery = Discovery::run(&manifest, &probe_env, &registry).await;
     if !discovery
         .answers
         .iter()
@@ -1620,6 +1629,10 @@ async fn observe_and_reclaim_tree(
                 let remaining = deadline.saturating_duration_since(now);
                 tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
             }
+            _ => {
+                wait_failed = true;
+                break;
+            }
         }
     }
     let reason = if timed_out {
@@ -1658,12 +1671,12 @@ fn expected_loopback_path(entry: &str) -> &'static str {
 #[cfg(feature = "tier2")]
 fn turn_request(entry: &str, base_url: &str) -> Result<TurnRequest, Refusal> {
     if entry == "omp" {
-        let destination = Destination {
-            provider: "loopback".to_owned(),
-            model_id: "loopback-model".to_owned(),
-            api: "openai-completions".to_owned(),
-            base_url: base_url.to_owned(),
-        };
+        let destination = Destination::new(
+            "loopback".to_owned(),
+            "loopback-model".to_owned(),
+            "openai-completions".to_owned(),
+            base_url.to_owned(),
+        );
         PureReasoning::new(
             destination,
             r#"{"ok":true,"at":"@safe"}"#.to_owned(),
@@ -1763,15 +1776,13 @@ async fn run_positive_phase(
         driver.open(
             runtime,
             registry,
-            SessionOptions {
-                profile: if entry == "omp" {
+            SessionOptions::new(cwd.to_path_buf())
+                .with_profile(if entry == "omp" {
                     SessionProfile::PureReasoning
                 } else {
                     SessionProfile::Agentic
-                },
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(cwd.to_path_buf())
-            },
+                })
+                .with_permission_mode(PermissionMode::DenyAll),
         ),
     )
     .await
@@ -1809,8 +1820,8 @@ async fn run_positive_phase(
             ));
         }
     };
-    let recorder = Tier2Recorder::default();
-    let turn = tokio::time::timeout(budget, session.turn(request, &recorder)).await;
+    let mut recorder = Tier2Recorder::default();
+    let turn = tokio::time::timeout(budget, session.turn(request, &mut recorder)).await;
     let close = tokio::time::timeout(Duration::from_secs(15), session.close()).await;
     let expected_path = expected_loopback_path(entry);
     let log = server.requests();
@@ -1947,15 +1958,13 @@ async fn run_cancel_phase(
         driver.open(
             runtime,
             registry,
-            SessionOptions {
-                profile: if entry == "omp" {
+            SessionOptions::new(cwd.to_path_buf())
+                .with_profile(if entry == "omp" {
                     SessionProfile::PureReasoning
                 } else {
                     SessionProfile::Agentic
-                },
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(cwd.to_path_buf())
-            },
+                })
+                .with_permission_mode(PermissionMode::DenyAll),
         ),
     )
     .await
@@ -1995,8 +2004,9 @@ async fn run_cancel_phase(
     };
     let recorder = Tier2Recorder::default();
     let turn_session = Arc::clone(&session);
-    let turn_sink = recorder.clone();
-    let mut turn_task = tokio::spawn(async move { turn_session.turn(request, &turn_sink).await });
+    let mut turn_sink = recorder.clone();
+    let mut turn_task =
+        tokio::spawn(async move { turn_session.turn(request, &mut turn_sink).await });
     let wait_request =
         tokio::time::timeout(Duration::from_secs(15), server.wait_for_requests(1)).await;
     let mut cancel_us = 0u128;
@@ -2218,10 +2228,7 @@ fn active_codex() -> Option<ActiveDriver> {
 #[cfg(feature = "dsh")]
 fn active_dsh() -> Option<ActiveDriver> {
     Some(ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
-        agents_hub::DshTimeouts {
-            admission: Duration::from_secs(5),
-            request: Duration::from_secs(10),
-        },
+        agents_hub::DshTimeouts::new(Duration::from_secs(10)),
     )))
 }
 
@@ -2233,11 +2240,10 @@ fn active_dsh() -> Option<ActiveDriver> {
 #[cfg(feature = "omp-rpc")]
 fn active_omp() -> Option<ActiveDriver> {
     Some(ActiveDriver::OmpRpc(
-        agents_hub::OmpRpcDriver::with_timeouts(agents_hub::OmpRpcTimeouts {
-            command: Duration::from_secs(5),
-            ready: Duration::from_secs(5),
-            result: Duration::from_secs(10),
-        }),
+        agents_hub::OmpRpcDriver::with_timeouts(agents_hub::OmpRpcTimeouts::new(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )),
     ))
 }
 
@@ -2256,19 +2262,8 @@ fn active_pi() -> Option<ActiveDriver> {
     None
 }
 
-#[cfg(unix)]
 fn current_uid() -> u32 {
-    // SAFETY: geteuid has no arguments or mutable memory and always succeeds.
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: the declaration above matches the platform C signature.
-    unsafe { geteuid() }
-}
-
-#[cfg(not(unix))]
-fn current_uid() -> u32 {
-    0
+    agents_hub::discovery::ProbeEnv::current().uid
 }
 
 #[cfg(test)]
@@ -2373,6 +2368,10 @@ mod tests {
 
     #[test]
     fn vendor_auth_classification_combines_driver_contract_and_auth_evidence() {
+        assert_eq!(
+            classify_probe_refusal(Refusal::HostAuthUnavailable, false),
+            RealStatus::VendorAuthLocked
+        );
         assert_eq!(
             classify_probe_refusal(Refusal::ProbeFailed, false),
             RealStatus::Unverified
@@ -2488,7 +2487,10 @@ mod tests {
             stdout: StdioMode::Piped,
             stderr: StdioMode::Null,
         };
-        let spawned = Supervisor::new().spawn(spec).await.expect("spawn fixture");
+        let spawned = Supervisor::new()
+            .spawn_isolated(spec)
+            .await
+            .expect("spawn fixture");
         let (tree, stdio) = spawned.into_parts();
         drop(stdio);
         observe_and_reclaim_tree(tree, timeout, budget).await
@@ -2508,17 +2510,18 @@ mod tests {
         assert!(outcome.exit_success);
         assert_eq!(
             outcome.proof.leader_exit,
-            agents_hub::supervise::LeaderExit::Exited
+            agents_hub_dev::supervise::LeaderExit::Exited
         );
         assert_eq!(outcome.proof.reason, ReclaimReason::Shutdown);
         assert_eq!(outcome.proof.abort, AbortObservation::NotRequested);
         assert!(matches!(
             outcome.proof.cleanup,
-            agents_hub::supervise::Cleanup::Done { .. }
+            agents_hub_dev::supervise::Cleanup::Done { .. }
         ));
         assert!(matches!(
             outcome.proof.tree_exit,
-            agents_hub::supervise::TreeExit::Gone | agents_hub::supervise::TreeExit::ZombiesOnly
+            agents_hub_dev::supervise::TreeExit::Gone
+                | agents_hub_dev::supervise::TreeExit::ZombiesOnly
         ));
     }
 
@@ -2539,15 +2542,15 @@ mod tests {
         assert_eq!(outcome.proof.abort, AbortObservation::NotRequested);
         assert_eq!(
             outcome.proof.leader_exit,
-            agents_hub::supervise::LeaderExit::Exited
+            agents_hub_dev::supervise::LeaderExit::Exited
         );
         assert!(matches!(
             outcome.proof.cleanup,
-            agents_hub::supervise::Cleanup::Done { .. }
+            agents_hub_dev::supervise::Cleanup::Done { .. }
         ));
         assert_eq!(
             outcome.proof.tree_exit,
-            agents_hub::supervise::TreeExit::Gone
+            agents_hub_dev::supervise::TreeExit::Gone
         );
     }
 

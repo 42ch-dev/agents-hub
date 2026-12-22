@@ -3,16 +3,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
-};
+use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
-    AgentsHub, Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogBinding,
-    CatalogSource, Driver, DriverId, FrameSink, McpServer, McpTransport, ModelCatalog,
-    ModelSelection, PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnOutcome,
-    TurnRequest, VerifiedRuntime, same_transport,
+    AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport,
+    CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, Driver, DriverId, FrameSink,
+    LeaderExit, McpServer, McpTransport, ModelCatalog, ModelSelection, PermissionMode, ProbeReport,
+    ProfileBinding, PureReasoningSupport, ReclaimProof, ReclaimReason, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
+    StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome, TurnRequest,
+    VerifiedRuntime, same_transport,
 };
 
 struct StubDriver {
@@ -89,11 +88,7 @@ fn counting_stub(
 }
 
 fn binding(id: &str, profiles: &[SessionProfile], transport: Transport) -> ProfileBinding {
-    ProfileBinding {
-        id: id.to_owned(),
-        profiles: profiles.to_vec(),
-        transport,
-    }
+    ProfileBinding::new(id.to_owned(), profiles.to_vec(), transport)
 }
 
 fn issued_runtime(
@@ -183,13 +178,61 @@ fn same_transport_matches_variant_and_identity_ignoring_args() {
 }
 
 #[test]
-fn driver_lookup_miss_returns_unsupported() {
+fn driver_lookup_miss_returns_unsupported_and_names_feature() {
     let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
-    let error = hub
-        .driver(&Transport::Acp { args: Vec::new() })
-        .err()
-        .expect("no registered driver");
-    assert_eq!(error.code, Refusal::Unsupported);
+    for (transport, feature) in [
+        (Transport::Acp { args: Vec::new() }, "acp"),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            "claude",
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            "codex",
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            "dsh",
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            "omp-rpc",
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            "pi-rpc",
+        ),
+        (
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+            "omp-structured-shot",
+        ),
+    ] {
+        let error = hub.driver(&transport).err().expect("no registered driver");
+        assert_eq!(error.code, Refusal::Unsupported, "{transport:?}");
+        assert!(
+            error.message.contains(feature),
+            "missing-driver refusal for {transport:?} did not name `{feature}`: {}",
+            error.message
+        );
+    }
 }
 
 #[test]
@@ -326,6 +369,85 @@ fn pi_manifest_transport_is_unsupported_without_pi_rpc_feature() {
         Err(error) => error,
     };
     assert_eq!(error.code, Refusal::Unsupported);
+    assert!(
+        error.message.contains("pi-rpc"),
+        "missing-driver refusal must name `pi-rpc`: {}",
+        error.message
+    );
+}
+
+#[test]
+fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_feature() {
+    let hub = AgentsHub::new();
+    let cases = [
+        (
+            Transport::Acp { args: Vec::new() },
+            "acp",
+            cfg!(feature = "acp"),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            "claude",
+            cfg!(feature = "claude"),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            "codex",
+            cfg!(feature = "codex"),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            "dsh",
+            cfg!(feature = "dsh"),
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            "omp-rpc",
+            cfg!(feature = "omp-rpc"),
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            "pi-rpc",
+            cfg!(feature = "pi-rpc"),
+        ),
+        (
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+            "omp-structured-shot",
+            cfg!(feature = "omp-structured-shot"),
+        ),
+    ];
+    for (transport, feature, enabled) in cases {
+        match hub.driver(&transport) {
+            Ok(_) => assert!(enabled, "unexpected driver for {transport:?}"),
+            Err(error) => {
+                assert!(!enabled, "missing driver for {transport:?}");
+                assert_eq!(error.code, Refusal::Unsupported, "{transport:?}");
+                assert!(
+                    error.message.contains(feature),
+                    "missing-driver refusal for {transport:?} did not name `{feature}`: {}",
+                    error.message
+                );
+            }
+        }
+    }
 }
 
 #[cfg(not(any(
@@ -552,17 +674,18 @@ impl Driver for SupportProbeDriver {
                 ..Capabilities::default()
             })
             .with("cancel", CapabilitySupport::ProtocolUnsupported);
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: self.id(),
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            self.id(),
             profile,
-            negotiated: support.to_capabilities(),
+            support.to_capabilities(),
             support,
-            supported_profiles: self.supported_profiles(),
-            pure_reasoning_support: self.pure_reasoning_support(),
-            structured_shot_support: self.structured_shot_support(),
-            handshake: Duration::ZERO,
-        })
+            self.supported_profiles(),
+            self.pure_reasoning_support(),
+            self.structured_shot_support(),
+            agents_hub::CapabilitySupport::Unobserved,
+            Duration::ZERO,
+        ))
     }
 
     async fn open(
@@ -692,7 +815,7 @@ impl Session for UnmanagedSession {
     async fn turn(
         &self,
         _request: TurnRequest,
-        _sink: &dyn FrameSink,
+        _sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         Ok(TurnOutcome {
             stop: StopReason::EndTurn,
@@ -705,14 +828,14 @@ impl Session for UnmanagedSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        Ok(ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: LeaderExit::Gone,
-            tree_exit: TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Skipped,
-        })
+        Ok(ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::Gone,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Skipped,
+        ))
     }
 }
 
@@ -743,10 +866,7 @@ async fn allow_all_requires_permission_policy() {
     let refused = hub
         .open_session(
             &handle,
-            SessionOptions {
-                permission_mode: PermissionMode::AllowAll,
-                ..SessionOptions::new(hub.cwd())
-            },
+            SessionOptions::new(hub.cwd()).with_permission_mode(PermissionMode::AllowAll),
         )
         .await
         .err()
@@ -901,13 +1021,13 @@ struct MatrixDriver {
     pure_reasoning_support: PureReasoningSupport,
     model_selection: bool,
     hang: bool,
-    gated: bool,
+    _gated: bool,
     cancel_hangs: bool,
     cancel_entered: Arc<tokio::sync::Notify>,
     opened: Arc<AtomicUsize>,
     cancelled: Arc<AtomicUsize>,
     started: Arc<AtomicUsize>,
-    release: Arc<tokio::sync::Notify>,
+    _release: Arc<tokio::sync::Notify>,
     last: Arc<Mutex<Option<OpenedOptions>>>,
 }
 
@@ -937,6 +1057,10 @@ impl Driver for MatrixDriver {
         self.model_selection
     }
 
+    fn supports_model_provider(&self) -> bool {
+        self.model_selection
+    }
+
     async fn probe(
         &self,
         _runtime: &RuntimeHandle,
@@ -952,26 +1076,29 @@ impl Driver for MatrixDriver {
         _registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        self.opened.fetch_add(1, Ordering::SeqCst);
-        *self.last.lock().expect("options lock") = Some(OpenedOptions {
-            profile: options.profile,
-            permission_mode: options.permission_mode,
-            cwd: options.cwd,
-            timeout: options.timeout,
-            model: options.model,
-            resume: options.resume,
-            mcp_servers: options.mcp_servers,
-        });
-        Ok(Box::new(MatrixSession {
-            declared: self.declared,
-            hang: self.hang,
-            gated: self.gated,
-            cancel_hangs: self.cancel_hangs,
-            cancel_entered: Arc::clone(&self.cancel_entered),
-            cancelled: Arc::clone(&self.cancelled),
-            started: Arc::clone(&self.started),
-            release: Arc::clone(&self.release),
-        }))
+        agents_hub::open_bounded(self, options, |options| async move {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            *self.last.lock().expect("options lock") = Some(OpenedOptions {
+                profile: options.profile,
+                permission_mode: options.permission_mode,
+                cwd: options.cwd,
+                timeout: options.timeout,
+                model: options.model,
+                resume: options.resume,
+                mcp_servers: options.mcp_servers,
+            });
+            Ok(Box::new(MatrixSession {
+                declared: self.declared,
+                hang: self.hang,
+                gated: self._gated,
+                cancel_hangs: self.cancel_hangs,
+                cancel_entered: Arc::clone(&self.cancel_entered),
+                cancelled: Arc::clone(&self.cancelled),
+                started: Arc::clone(&self.started),
+                release: Arc::clone(&self._release),
+            }) as Box<dyn Session>)
+        })
+        .await
     }
 }
 
@@ -1003,7 +1130,7 @@ impl Session for MatrixSession {
     async fn turn(
         &self,
         _request: TurnRequest,
-        _sink: &dyn FrameSink,
+        _sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.gated {
             self.started.fetch_add(1, Ordering::SeqCst);
@@ -1029,21 +1156,21 @@ impl Session for MatrixSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        Ok(ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: LeaderExit::Gone,
-            tree_exit: TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Skipped,
-        })
+        Ok(ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::Gone,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Skipped,
+        ))
     }
 }
 
 struct NoopSink;
 
 impl FrameSink for NoopSink {
-    fn push(&self, _frame: agents_hub::TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, _frame: agents_hub::TurnFrame) -> Result<(), Refused> {
         Ok(())
     }
 }
@@ -1054,8 +1181,8 @@ struct MatrixFixture {
     opened: Arc<AtomicUsize>,
     cancelled: Arc<AtomicUsize>,
     cancel_entered: Arc<tokio::sync::Notify>,
-    started: Arc<AtomicUsize>,
-    release: Arc<tokio::sync::Notify>,
+    _started: Arc<AtomicUsize>,
+    _release: Arc<tokio::sync::Notify>,
     last: Arc<Mutex<Option<OpenedOptions>>>,
 }
 
@@ -1157,13 +1284,13 @@ fn build_matrix_fixture(
             pure_reasoning_support,
             model_selection,
             hang,
-            gated,
+            _gated: gated,
             cancel_hangs,
             cancel_entered: Arc::clone(&cancel_entered),
             opened: Arc::clone(&opened),
             cancelled: Arc::clone(&cancelled),
             started: Arc::clone(&started),
-            release: Arc::clone(&release),
+            _release: Arc::clone(&release),
             last: Arc::clone(&last),
         })],
         std::env::temp_dir(),
@@ -1179,10 +1306,51 @@ fn build_matrix_fixture(
         opened,
         cancelled,
         cancel_entered,
-        started,
-        release,
+        _started: started,
+        _release: release,
         last,
     }
+}
+
+#[tokio::test]
+async fn open_session_defaults_to_hub_cwd_and_admits_permission_mode_default() {
+    let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
+    let directory = tempfile::tempdir().expect("session cwd");
+    let hub = fixture.hub.clone().with_cwd(directory.path());
+    let session = hub
+        .open_session(
+            &fixture.handle,
+            SessionOptions::default().with_permission_mode(PermissionMode::Default),
+        )
+        .await
+        .expect("default cwd and host-default permission mode open");
+    let opened = fixture
+        .last
+        .lock()
+        .expect("options lock")
+        .clone()
+        .expect("opened options");
+    assert_eq!(
+        opened.cwd,
+        std::fs::canonicalize(directory.path()).expect("canonical cwd")
+    );
+    assert_eq!(opened.permission_mode, PermissionMode::Default);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn discover_default_uses_the_current_process_probe_env() {
+    let directory = tempfile::tempdir().expect("cwd");
+    let hub = AgentsHub::with_drivers(Vec::new(), directory.path());
+    let report = hub.discover_default().await.expect("discover default");
+    assert!(!report.candidates.is_empty());
+    assert!(matches!(
+        report.answers.first(),
+        Some(agents_hub::discovery::ShellAnswer::Clean(_))
+    ));
+    let env = ProbeEnv::current();
+    assert!(env.deadline > Duration::ZERO);
+    assert!(!env.shell.as_os_str().is_empty());
 }
 
 #[tokio::test]
@@ -1302,19 +1470,14 @@ async fn agentic_admission_uses_declared_profile_metadata() {
 
 #[tokio::test]
 async fn model_refuses_before_spawn_without_support() {
-    let selection = ModelSelection {
-        provider: Some("provider".to_owned()),
-        model_id: "model".to_owned(),
-    };
+    let selection =
+        ModelSelection::new("model".to_owned()).with_provider(Some("provider".to_owned()));
     let refused = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, false, false);
     let error = refused
         .hub
         .open_session(
             &refused.handle,
-            SessionOptions {
-                model: Some(selection.clone()),
-                ..SessionOptions::new(refused.hub.cwd())
-            },
+            SessionOptions::new(refused.hub.cwd()).with_model(Some(selection.clone())),
         )
         .await
         .err()
@@ -1326,11 +1489,9 @@ async fn model_refuses_before_spawn_without_support() {
         .hub
         .open_session(
             &refused.handle,
-            SessionOptions {
-                profile: SessionProfile::StructuredShot,
-                model: Some(selection.clone()),
-                ..SessionOptions::new(refused.hub.cwd())
-            },
+            SessionOptions::new(refused.hub.cwd())
+                .with_profile(SessionProfile::StructuredShot)
+                .with_model(Some(selection.clone())),
         )
         .await
         .err()
@@ -1344,12 +1505,10 @@ async fn model_refuses_before_spawn_without_support() {
         .hub
         .open_session(
             &supported.handle,
-            SessionOptions {
-                cwd: session_dir.path().to_path_buf(),
-                timeout: Some(Duration::from_millis(250)),
-                model: Some(selection.clone()),
-                ..SessionOptions::new(supported.hub.cwd())
-            },
+            SessionOptions::new(supported.hub.cwd())
+                .with_cwd(session_dir.path().to_path_buf())
+                .with_timeout(Some(Duration::from_millis(250)))
+                .with_model(Some(selection.clone())),
         )
         .await
         .expect("supported model override opens");
@@ -1372,11 +1531,9 @@ async fn model_refuses_before_spawn_without_support() {
         .hub
         .open_session(
             &supported.handle,
-            SessionOptions {
-                profile: SessionProfile::StructuredShot,
-                model: Some(selection.clone()),
-                ..SessionOptions::new(supported.hub.cwd())
-            },
+            SessionOptions::new(supported.hub.cwd())
+                .with_profile(SessionProfile::StructuredShot)
+                .with_model(Some(selection.clone())),
         )
         .await
         .expect("supported structured-shot model override opens");
@@ -1392,32 +1549,32 @@ async fn model_refuses_before_spawn_without_support() {
 }
 
 fn mcp_http(name: &str) -> McpServer {
-    McpServer {
-        name: name.to_owned(),
-        transport: McpTransport::Http {
+    McpServer::new(
+        name.to_owned(),
+        McpTransport::Http {
             url: "https://fixture.invalid/mcp".to_owned(),
         },
-    }
+    )
 }
 
 fn mcp_stdio(name: &str) -> McpServer {
-    McpServer {
-        name: name.to_owned(),
-        transport: McpTransport::Stdio {
+    McpServer::new(
+        name.to_owned(),
+        McpTransport::Stdio {
             command: "fixture-mcp".to_owned(),
             args: vec!["--stdio".to_owned()],
             env_keys: vec!["CUSTOM_MODE".to_owned()],
         },
-    }
+    )
 }
 
 fn mcp_sse(name: &str) -> McpServer {
-    McpServer {
-        name: name.to_owned(),
-        transport: McpTransport::Sse {
+    McpServer::new(
+        name.to_owned(),
+        McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
         },
-    }
+    )
 }
 
 #[tokio::test]
@@ -1454,25 +1611,25 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
         .map(|index| mcp_http(&format!("server-{index}")))
         .collect();
     let duplicate = vec![mcp_http("dup"), mcp_http("dup")];
-    let bad_url = McpServer {
-        name: "bad-url".to_owned(),
-        transport: McpTransport::Http {
+    let bad_url = McpServer::new(
+        "bad-url".to_owned(),
+        McpTransport::Http {
             url: "ftp://fixture.invalid/mcp".to_owned(),
         },
-    };
-    let bad_env_key = McpServer {
-        name: "bad-env-key".to_owned(),
-        transport: McpTransport::Stdio {
+    );
+    let bad_env_key = McpServer::new(
+        "bad-env-key".to_owned(),
+        McpTransport::Stdio {
             command: "fixture-mcp".to_owned(),
             args: Vec::new(),
-            env_keys: vec!["AWS_ACCESS_KEY_ID".to_owned()],
+            env_keys: vec!["PATH".to_owned()],
         },
-    };
+    );
     for (label, servers) in [
         ("too many", too_many),
         ("duplicate", duplicate),
         ("bad url", vec![bad_url]),
-        ("credential env key", vec![bad_env_key]),
+        ("reserved env key", vec![bad_env_key]),
     ] {
         let error = fixture
             .hub
@@ -1490,7 +1647,7 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
             error.message
         );
         assert!(
-            !error.message.contains("AWS_ACCESS_KEY_ID"),
+            !error.message.contains("PATH"),
             "{label} leaked the env key: {}",
             error.message
         );
@@ -1667,22 +1824,15 @@ async fn bad_cwd_is_invalid_input() {
 
 #[tokio::test]
 async fn misplaced_mode_model_and_duration_are_invalid_input() {
-    let selection = ModelSelection {
-        provider: None,
-        model_id: "model".to_owned(),
-    };
+    let selection = ModelSelection::new("model".to_owned()).with_provider(None);
     let pure = pure_reasoning_fixture(DriverId::OmpRpc, streaming_and_cancel());
     for options in [
-        SessionOptions {
-            profile: SessionProfile::PureReasoning,
-            permission_mode: PermissionMode::AllowAll,
-            ..SessionOptions::new(pure.hub.cwd())
-        },
-        SessionOptions {
-            profile: SessionProfile::PureReasoning,
-            model: Some(selection),
-            ..SessionOptions::new(pure.hub.cwd())
-        },
+        SessionOptions::new(pure.hub.cwd())
+            .with_profile(SessionProfile::PureReasoning)
+            .with_permission_mode(PermissionMode::AllowAll),
+        SessionOptions::new(pure.hub.cwd())
+            .with_profile(SessionProfile::PureReasoning)
+            .with_model(Some(selection)),
     ] {
         let error = pure
             .hub
@@ -1695,16 +1845,7 @@ async fn misplaced_mode_model_and_duration_are_invalid_input() {
     assert_eq!(pure.opened.load(Ordering::SeqCst), 0);
 
     let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, true, false);
-    for options in [
-        SessionOptions {
-            timeout: Some(Duration::ZERO),
-            ..SessionOptions::new(fixture.hub.cwd())
-        },
-        SessionOptions {
-            timeout: Some(Duration::from_millis(3_600_001)),
-            ..SessionOptions::new(fixture.hub.cwd())
-        },
-    ] {
+    for options in [SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::ZERO))] {
         let error = fixture
             .hub
             .open_session(&fixture.handle, options)
@@ -1723,10 +1864,7 @@ async fn bounded_session_returns_timeout_and_cancels() {
         .hub
         .open_session(
             &fixture.handle,
-            SessionOptions {
-                timeout: Some(Duration::from_millis(20)),
-                ..SessionOptions::new(fixture.hub.cwd())
-            },
+            SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::from_millis(20))),
         )
         .await
         .expect("open bounded session");
@@ -1736,7 +1874,7 @@ async fn bounded_session_returns_timeout_and_cancels() {
             TurnRequest::Agentic {
                 prompt: "hang".to_owned(),
             },
-            &NoopSink,
+            &mut NoopSink,
         )
         .await
         .expect_err("bounded turn must time out");
@@ -1761,10 +1899,7 @@ async fn bounded_session_times_out_cancel_join_when_cancel_never_settles() {
         .hub
         .open_session(
             &fixture.handle,
-            SessionOptions {
-                timeout: Some(Duration::from_millis(20)),
-                ..SessionOptions::new(fixture.hub.cwd())
-            },
+            SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::from_millis(20))),
         )
         .await
         .expect("open bounded session");
@@ -1781,7 +1916,7 @@ async fn bounded_session_times_out_cancel_join_when_cancel_never_settles() {
             TurnRequest::Agentic {
                 prompt: "hang".to_owned(),
             },
-            &NoopSink,
+            &mut NoopSink,
         ),
     )
     .await;
@@ -1808,150 +1943,54 @@ async fn bounded_session_times_out_cancel_join_when_cancel_never_settles() {
 }
 
 #[tokio::test]
-async fn queued_turn_deadline_does_not_cancel_owner_turn() {
-    let fixture = matrix_fixture_with_gate(
-        DriverId::Codex,
-        streaming_and_cancel(),
-        true,
-        true,
-        false,
-        true,
-        false,
-    );
-    let session = Arc::new(
-        fixture
-            .hub
-            .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
-            .await
-            .expect("open session"),
-    );
-    let first_session = Arc::clone(&session);
-    let first = tokio::spawn(async move {
-        first_session
-            .turn(
-                TurnRequest::Agentic {
-                    prompt: "first".to_owned(),
-                },
-                &NoopSink,
-            )
-            .await
-    });
-    for _ in 0..1000 {
-        if fixture.started.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
-    let started = std::time::Instant::now();
-    let error = session
-        .turn(
-            TurnRequest::StructuredShot(StructuredShotTask {
-                prompt: "second".to_owned(),
-                output_schema: serde_json::json!({"type": "object"}),
-                deadline: Some(Duration::from_millis(30)),
-            }),
-            &NoopSink,
-        )
-        .await
-        .expect_err("queued turn deadline must time out");
-    assert_eq!(error.code, Refusal::Timeout);
-    assert!(started.elapsed() < Duration::from_millis(500));
-    assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
-    fixture.release.notify_one();
-    let outcome = first.await.expect("join").expect("first turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
-    session.close().await.expect("close");
-}
-
-#[tokio::test]
-async fn waiter_resumed_after_deadline_and_admission_returns_timeout_without_start() {
-    let fixture = matrix_fixture_with_gate(
-        DriverId::Codex,
-        streaming_and_cancel(),
-        true,
-        true,
-        false,
-        true,
-        false,
-    );
-    let session = Arc::new(
-        fixture
-            .hub
-            .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
-            .await
-            .expect("open session"),
-    );
-    let first_session = Arc::clone(&session);
-    let first = tokio::spawn(async move {
-        first_session
-            .turn(
-                TurnRequest::Agentic {
-                    prompt: "first".to_owned(),
-                },
-                &NoopSink,
-            )
-            .await
-    });
-    for _ in 0..1000 {
-        if fixture.started.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
-    let mut second = std::pin::pin!(session.turn(
-        TurnRequest::StructuredShot(StructuredShotTask {
-            prompt: "second".to_owned(),
-            output_schema: serde_json::json!({"type": "object"}),
-            deadline: Some(Duration::from_millis(30)),
-        }),
-        &NoopSink,
-    ));
-    std::future::poll_fn(|cx| {
-        let _ = Future::poll(second.as_mut(), cx);
-        std::task::Poll::Ready(())
-    })
-    .await;
-    fixture.release.notify_one();
-    let first_outcome = first.await.expect("join").expect("first turn");
-    assert_eq!(first_outcome.stop, StopReason::EndTurn);
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let error = second
-        .await
-        .expect_err("expired waiter must not start the driver");
-    assert_eq!(error.code, Refusal::Timeout);
-    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 0);
-    session.close().await.expect("close");
-}
-
-#[tokio::test]
-async fn structured_shot_deadline_bounds_turn_without_session_timeout() {
+async fn direct_open_validates_and_enforces_session_timeout() {
     let fixture = matrix_fixture(DriverId::Codex, streaming_and_cancel(), true, true, true);
-    let session = fixture
+    let driver = fixture
         .hub
-        .open_session(
+        .driver(&Transport::Rpc {
+            protocol: "matrix".to_owned(),
+            args: Vec::new(),
+        })
+        .expect("matrix driver");
+    let error = driver
+        .open(
             &fixture.handle,
-            SessionOptions::new(fixture.hub.cwd()).with_profile(SessionProfile::StructuredShot),
+            fixture.hub.registry(),
+            SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::ZERO)),
         )
         .await
-        .expect("open one-shot session");
-    let error = session
+        .err()
+        .expect("zero timeout must be refused");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    let session = driver
+        .open(
+            &fixture.handle,
+            fixture.hub.registry(),
+            SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::from_secs(86_400))),
+        )
+        .await
+        .expect("positive timeout above former cap must be accepted");
+    session.close().await.expect("close");
+    let bounded = driver
+        .open(
+            &fixture.handle,
+            fixture.hub.registry(),
+            SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::from_millis(20))),
+        )
+        .await
+        .expect("short timeout opens");
+    let error = bounded
         .turn(
-            TurnRequest::StructuredShot(StructuredShotTask {
+            TurnRequest::Agentic {
                 prompt: "hang".to_owned(),
-                output_schema: serde_json::json!({"type": "object"}),
-                deadline: Some(Duration::from_millis(20)),
-            }),
-            &NoopSink,
+            },
+            &mut NoopSink,
         )
         .await
-        .expect_err("one-shot deadline must bound the turn");
+        .expect_err("direct open must enforce the timeout");
     assert_eq!(error.code, Refusal::Timeout);
     assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 1);
-    session.close().await.expect("close");
+    bounded.close().await.expect("close");
 }
 
 #[test]
@@ -2095,17 +2134,18 @@ impl Driver for RoutingDriver {
             .lock()
             .expect("probe profiles lock")
             .push(profile);
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: self.id,
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            self.id,
             profile,
-            negotiated: self.declared,
-            support: self.support(),
-            supported_profiles: self.profiles.clone(),
-            pure_reasoning_support: self.pure_reasoning_support,
-            structured_shot_support: self.structured_shot_support,
-            handshake: Duration::ZERO,
-        })
+            self.declared,
+            self.support(),
+            self.profiles.clone(),
+            self.pure_reasoning_support,
+            self.structured_shot_support,
+            agents_hub::CapabilitySupport::Unobserved,
+            Duration::ZERO,
+        ))
     }
 
     async fn list_models(
@@ -2626,10 +2666,10 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     let runtime = issued_runtime(
         &hub,
         bindings(),
-        Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        }),
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels,
+        )),
     );
     let models = hub.list_models(&runtime).await.expect("host catalog");
     assert_eq!(models.source, CatalogSource::OmpRpcAvailableModels);
@@ -2655,10 +2695,10 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     let acp_catalog = issued_runtime(
         &hub,
         bindings(),
-        Some(CatalogBinding {
-            binding: "acp".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        }),
+        Some(CatalogBinding::new(
+            "acp".to_owned(),
+            CatalogSource::OmpRpcAvailableModels,
+        )),
     );
     assert_eq!(
         hub.list_models(&acp_catalog)
@@ -2670,10 +2710,10 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     let rpc_unsupported_recipe = issued_runtime(
         &hub,
         bindings(),
-        Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::CodexModelList,
-        }),
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::CodexModelList,
+        )),
     );
     assert_eq!(
         hub.list_models(&rpc_unsupported_recipe)
@@ -2692,10 +2732,10 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
                 args: Vec::new(),
             },
         )],
-        Some(CatalogBinding {
-            binding: "catalog_only".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        }),
+        Some(CatalogBinding::new(
+            "catalog_only".to_owned(),
+            CatalogSource::OmpRpcAvailableModels,
+        )),
     );
     assert_eq!(
         hub.list_models(&driverless_catalog)

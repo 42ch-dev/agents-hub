@@ -6,6 +6,7 @@ use std::process::Command;
 
 /// How a child's standard streams are wired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StdioMode {
     /// Create a pipe the parent owns.
     Piped,
@@ -13,8 +14,8 @@ pub enum StdioMode {
     Null,
 }
 
-/// The complete description of a child tree spawn. `env` is an allowlist; the host
-/// environment is cleared before the allowlisted entries are applied.
+/// The complete description of a child tree spawn. `env` entries override the
+/// inherited caller environment unless an isolated spawn variant is used.
 pub struct SpawnSpec<'a> {
     /// Absolute, already verified executable path.
     pub program: &'a Path,
@@ -22,7 +23,7 @@ pub struct SpawnSpec<'a> {
     pub args: &'a [OsString],
     /// Working directory for the child.
     pub cwd: &'a Path,
-    /// The only environment entries the child sees.
+    /// Environment entries applied on top of the inherited caller environment.
     pub env: &'a [(String, OsString)],
     /// Standard input wiring.
     pub stdin: StdioMode,
@@ -33,6 +34,7 @@ pub struct SpawnSpec<'a> {
 }
 
 /// Windows creation flag that keeps a child from opening a console window.
+#[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Builds a command isolated from the caller's terminal and process group.

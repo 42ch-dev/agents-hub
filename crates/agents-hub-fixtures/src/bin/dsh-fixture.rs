@@ -78,7 +78,19 @@ fn main() {
     drop(child);
 
     if scenario == "cancel-waiting" {
-        wait_on_stdin();
+        let stdin = io::stdin();
+        let mut lines = BufReader::new(stdin.lock()).lines();
+        while let Some(Ok(line)) = lines.next() {
+            let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if request.get("method").and_then(Value::as_str) == Some("initialize") {
+                write_json(
+                    &cwd.join("fixture-init.json"),
+                    request.get("params").unwrap_or(&Value::Null),
+                );
+            }
+        }
         return;
     }
 
@@ -86,7 +98,7 @@ fn main() {
     let mut lines = BufReader::new(stdin.lock()).lines();
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let mut two_turn_prompts = 0_u32;
+    let mut prompt_count = 0_u32;
     loop {
         let line = match lines.next() {
             Some(Ok(line)) => line,
@@ -161,6 +173,8 @@ fn main() {
                     .pointer("/params/sessionId")
                     .and_then(Value::as_str)
                     .unwrap_or(SESSION_ID);
+                prompt_count += 1;
+                let message_id = format!("msg-{prompt_count}");
                 if scenario == "cancel-waiting" || scenario == "cancel-stream" {
                     write_json(&cwd.join("prompt-received"), &json!({}));
                     wait_on_stdin();
@@ -184,17 +198,33 @@ fn main() {
                         json!({"sessionId": session_id, "status": "idle"}),
                     );
                 }
+                if scenario == "two-turns" && prompt_count == 2 {
+                    // Release turn one's delayed receipt and idle only after prompt two is read.
+                    inbox_receipt(&mut out, session_id, "msg-1");
+                    notify(
+                        &mut out,
+                        "session.status",
+                        json!({"sessionId": session_id, "status": "idle"}),
+                    );
+                }
+                respond(&mut out, &request, json!({"messageId": message_id}));
+                if scenario == "early-events" {
+                    inbox_receipt(&mut out, session_id, &message_id);
+                    notify(
+                        &mut out,
+                        "session.event",
+                        json!({"sessionId": session_id, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "after-receipt"}]}}})}),
+                    );
+                    notify(
+                        &mut out,
+                        "session.status",
+                        json!({"sessionId": session_id, "status": "idle"}),
+                    );
+                    continue;
+                }
                 if scenario == "two-turns" {
-                    two_turn_prompts += 1;
-                    if two_turn_prompts == 2 {
-                        // Release turn one's delayed idle only after prompt two is read.
-                        notify(
-                            &mut out,
-                            "session.status",
-                            json!({"sessionId": session_id, "status": "idle"}),
-                        );
-                    }
-                    let text = if two_turn_prompts == 1 {
+                    inbox_receipt(&mut out, session_id, &message_id);
+                    let text = if prompt_count == 1 {
                         "first-turn"
                     } else {
                         "second-turn"
@@ -209,8 +239,8 @@ fn main() {
                         "session.event",
                         json!({"sessionId": session_id, "event": json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}})}),
                     );
+                    continue;
                 }
-                respond(&mut out, &request, json!({"messageId": "msg-1"}));
                 if scenario == "late-response-id" {
                     send_line(
                         &mut out,
@@ -219,11 +249,34 @@ fn main() {
                     hang();
                 }
                 if scenario == "silent-after-receipt" {
+                    inbox_receipt(&mut out, session_id, &message_id);
                     write_json(&cwd.join("fixture-prompt-ack"), &json!({}));
                     hang();
                 }
+                if scenario == "wrong-receipt" {
+                    inbox_receipt(&mut out, session_id, "prior-turn");
+                    notify(
+                        &mut out,
+                        "session.event",
+                        json!({"sessionId": session_id, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "stale"}]}}})}),
+                    );
+                    notify(
+                        &mut out,
+                        "session.event",
+                        json!({"sessionId": session_id, "event": json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}})}),
+                    );
+                    hang();
+                }
+                if scenario == "slow-turn-45s" {
+                    std::thread::sleep(std::time::Duration::from_secs(45));
+                    positive_turn(&mut out, session_id, &message_id);
+                    continue;
+                }
+                if scenario == "hang-turn" {
+                    hang();
+                }
                 match scenario.as_str() {
-                    "two-turns" => {}
+                    "two-turns" | "early-events" | "wrong-receipt" => {}
                     "eof" => {
                         unsafe extern "C" {
                             fn close(fd: i32) -> i32;
@@ -263,7 +316,7 @@ fn main() {
                         );
                         hang();
                     }
-                    _ => positive_turn(&mut out, session_id),
+                    _ => positive_turn(&mut out, session_id, &message_id),
                 }
             }
             _ => {}
@@ -285,7 +338,16 @@ fn notify(out: &mut impl Write, method: &str, params: Value) {
     );
 }
 
-fn positive_turn(out: &mut impl Write, session_id: &str) {
+fn inbox_receipt(out: &mut impl Write, session_id: &str, message_id: &str) {
+    notify(
+        out,
+        "session.event",
+        json!({"sessionId": session_id, "event": json!({"type": "agent/inbox/spliced", "data": {"inserted": [{"id": message_id}]}})}),
+    );
+}
+
+fn positive_turn(out: &mut impl Write, session_id: &str, message_id: &str) {
+    inbox_receipt(out, session_id, message_id);
     notify(
         out,
         "session.event",

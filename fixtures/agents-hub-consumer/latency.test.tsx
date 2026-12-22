@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
-import { AgentsHub } from "agents-hub";
-import type { FrameView, Session, TurnOutcomeView } from "agents-hub";
+import type { FrameView, TurnOutcomeView } from "agents-hub";
+import { DevAgentsHub } from "agents-hub-dev";
+import type { DevSession } from "agents-hub-dev";
 
 const SAMPLES = 30;
 const FRAMES = 20;
@@ -36,11 +37,11 @@ function emit(kind: LatencyKind, index: number, frames: number, elapsed: number[
   console.log(`LATENCY run=${RUN_ID} ${kind} ${index} ${frames} ${elapsed.join(",")} ${stats.p50} ${stats.p95} ${stats.p99} ${stats.max}`);
 }
 
-async function measuredTurn(session: Session, prompt: string, hang: boolean): Promise<{ outcome: TurnOutcomeView; report: LatencyReport }> {
+async function measuredTurn(session: DevSession, prompt: string, hang: boolean): Promise<{ outcome: TurnOutcomeView; report: LatencyReport }> {
   expect(session.beginLatencyTurn()).toBe(0);
   const gate = Promise.withResolvers<void>();
   let frames = 0;
-  const outcomePromise = session.turn({ profile: "latency", prompt }, (frame: FrameView) => {
+  const outcomePromise = session.turn({ prompt }, (frame: FrameView) => {
     frames += 1;
     session.ackLatencyFrame(frame.seq);
     if (hang && frames === 1) gate.resolve();
@@ -60,13 +61,13 @@ async function measuredTurn(session: Session, prompt: string, hang: boolean): Pr
 
 test("real process driver stream/cancel latency", async () => {
   await open("./App.tsx");
-  const hub = await AgentsHub.open();
+  const hub = await DevAgentsHub.open();
   const discovery = await hub.discover();
   const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-latency-process");
   expect(runtime).toBeDefined();
   console.log(`LATENCY_RUN_ID ${RUN_ID}`);
   console.log(`LATENCY_ENV os=${process.platform} arch=${process.arch} warmup=1 stream_samples=${SAMPLES} cancel_samples=${SAMPLES} frames=${FRAMES} producer_interval_ms=5 clock=rust-instant`);
-  const session = await hub.openSession(runtime!, { profile: "latency" });
+  const session = await hub.openSession(runtime!, { profile: "agentic" });
 
   const warmup = await measuredTurn(session, JSON.stringify({ frames: FRAMES }), false);
   expect(warmup.outcome.stop.reason).toBe("end_turn");

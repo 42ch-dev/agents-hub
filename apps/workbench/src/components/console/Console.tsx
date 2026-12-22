@@ -354,12 +354,7 @@ export function Console(props: { store: WorkbenchStore }) {
           <View testID="turn-outcome" style={styles.infoBox}>
             <Text style={styles.sectionTitle}>TurnOutcomeView</Text>
             <Text testID="outcome-reason" style={styles.body}>
-              {result().stop.code
-                ? t("console.stopReasonCode", {
-                    reason: result().stop.reason,
-                    code: result().stop.code ?? "",
-                  })
-                : t("console.stopReason", { reason: result().stop.reason })}
+              {t("console.stopReason", { reason: result().stop.reason })}
             </Text>
           </View>
         )}

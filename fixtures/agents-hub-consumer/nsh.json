@@ -9,9 +9,12 @@
       "version": "0.1.0-alpha.0",
       "features": [
         "acp",
-        "codex",
-        "fixture"
+        "codex"
       ]
+    },
+    "agents-hub-dev": {
+      "path": "../../crates/agents-hub-dev",
+      "version": "0.1.0-alpha.0"
     }
   }
 }

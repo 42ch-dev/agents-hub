@@ -218,8 +218,6 @@ const CATALOG_SOURCE_LITERALS = {
   OmpRpcAvailableModels: 'omp_rpc_available_models',
   KimiProviderList: 'kimi_provider_list',
   OpencodeModels: 'opencode_models',
-  DshDriverProfile: 'dsh_driver_profile',
-  Fixture: 'fixture',
 };
 
 const MATRIX_FEATURES = ['acp', 'claude', 'codex', 'dsh', 'omp-rpc', 'omp-structured-shot', 'pi-rpc'];
@@ -630,13 +628,16 @@ function parseSupportsCatalog(impl, label) {
     `${label}: supports_catalog`,
   );
   if (block.error) return { error: block.error };
-  const body = stripRustComments(block.block.slice(1, -1)).replace(/\s+/g, ' ').trim();
+  const body = stripRustComments(block.block.slice(1, -1));
+  const tokens = body.match(/[A-Za-z_][A-Za-z0-9_]*|::|=|;|\(|\)|&&|\|/g) || [];
+  if (tokens.join(' ') === 'let _ = source ; false') return { sources: [] };
+  const normalized = body.replace(/\s+/g, ' ').trim();
   const sourcesPattern = /CatalogSource::[A-Za-z]+(?:\s*\|\s*CatalogSource::[A-Za-z]+)*/;
   const list = sourcesPattern.exec(body);
   if (
     !list ||
     !/^(?:matches!\(\s*source\s*,\s*CatalogSource::[A-Za-z]+(?:\s*\|\s*CatalogSource::[A-Za-z]+)*\s*\)|matches!\(\s*source\s*,\s*CatalogSource::[A-Za-z]+(?:\s*\|\s*CatalogSource::[A-Za-z]+)*\s*\)\s*&&\s*matches!\(\s*self\.model_config\s*,\s*ModelConfig::Loopback\(_\)\s*\))$/.test(
-      body,
+      normalized,
     )
   ) {
     return { error: `${label}: unrecognized supports_catalog override` };
@@ -693,7 +694,7 @@ function parseSupports(block, name, label) {
 
 const CONTRACTS_SOURCE = 'crates/agents-hub/src/contracts.rs';
 const HUB_SOURCE = 'crates/agents-hub/src/hub.rs';
-const PROFILE_CONTRACTS = ['AgenticSession', 'PureReasoning', 'StructuredShotTask'];
+const PROFILE_CONTRACTS = ['PureReasoning', 'StructuredShotTask'];
 
 function parseContractRequiredCapabilities(source, contract) {
   const impl = extractBlock(source, new RegExp(`impl\\s+${contract}\\s*\\{`), `impl ${contract}`);
@@ -705,6 +706,18 @@ function parseContractRequiredCapabilities(source, contract) {
   );
   if (block.error) return { error: block.error };
   return parseCapabilities(block.block, `${contract}::required_capabilities`);
+}
+
+function parseAgenticRequiredCapabilities(source) {
+  const impl = extractBlock(source, /impl\s+SessionProfile\s*\{/, 'impl SessionProfile');
+  if (impl.error) return { error: impl.error };
+  const block = extractBlock(
+    impl.block,
+    /fn\s+agentic_capabilities\s*\(\s*\)\s*->\s*super::Capabilities\s*\{/,
+    'SessionProfile::agentic_capabilities',
+  );
+  if (block.error) return { error: block.error };
+  return parseCapabilities(block.block, 'SessionProfile::agentic_capabilities');
 }
 
 function admissionRuleDepth(code, index) {
@@ -812,22 +825,13 @@ function parseAdmissionRules(source) {
       'profile_driver binding lookup',
       /let driver = self\.profile_driver\(runtime, options\.profile\)\?;/,
     ],
-    ['driver.declared() binding', /let declared = driver\.declared\(\);/],
     [
-      'Agentic AllowAll permission policy rule',
-      /if options\.profile == SessionProfile::Agentic && options\.permission_mode == PermissionMode::AllowAll && !declared\.permission_policy \{ return Err\(Refusal::Unsupported\.into\(\)\); \}/,
-    ],
-    [
-      'model/supports_model_selection rule',
-      /if options\.model\.is_some\(\) && !driver\.supports_model_selection\(\) \{ return Err\(Refusal::Unsupported\.into\(\)\); \}/,
-    ],
-    [
-      'session option validation',
-      /crate::contracts::validate_session_options\(&\*driver, &options\)\?;/,
+      'shared admission validation',
+      /crate::contracts::validate_admission\(&\*driver, &options\)\?;/,
     ],
     [
       'driver.open call',
-      /let session = driver\.open\(runtime, &self\.registry, options\)\.await\?;/,
+      /let session = driver\.open\(runtime, &self\.registry, options\)\.await\.(?:map_err|inspect_err)\(/,
     ],
   ];
   const positions = {};
@@ -839,12 +843,8 @@ function parseAdmissionRules(source) {
     remainder = remainder.replace(new RegExp(pattern.source, 'g'), ' ');
   }
   const order = [
-    ['profile_driver binding lookup', 'driver.declared() binding'],
-    ['profile_driver binding lookup', 'Agentic AllowAll permission policy rule'],
-    ['driver.declared() binding', 'Agentic AllowAll permission policy rule'],
-    ['Agentic AllowAll permission policy rule', 'model/supports_model_selection rule'],
-    ['model/supports_model_selection rule', 'session option validation'],
-    ['session option validation', 'driver.open call'],
+    ['profile_driver binding lookup', 'shared admission validation'],
+    ['shared admission validation', 'driver.open call'],
   ];
   for (const [before, after] of order) {
     if (positions[before] >= positions[after]) {
@@ -949,6 +949,9 @@ function checkCapabilityMatrix(root) {
       if (parsed.error) errors.push(`${CONTRACTS_SOURCE}: ${parsed.error}`);
       else requiredCapabilities[contract] = parsed.capabilities;
     }
+    const agentic = parseAgenticRequiredCapabilities(contractsSource);
+    if (agentic.error) errors.push(`${CONTRACTS_SOURCE}: ${agentic.error}`);
+    else requiredCapabilities.Agentic = agentic.capabilities;
   }
   let admission;
   if (hubSource !== undefined) {
@@ -1110,9 +1113,9 @@ function checkCapabilityMatrix(root) {
       CAPABILITY_FIELDS.every((field) => !required[field] || declaredCaps[field]);
     const profileErrors = [];
     for (const profile of profiles) {
-      if (profile === 'Agentic' && !covers(caps, requiredCapabilities.AgenticSession)) {
+      if (profile === 'Agentic' && !covers(caps, requiredCapabilities.Agentic)) {
         profileErrors.push(
-          `${spec.feature} supported_profiles includes Agentic but declared() does not cover AgenticSession::required_capabilities()`,
+          `${spec.feature} supported_profiles includes Agentic but declared() does not cover SessionProfile::agentic_capabilities()`,
         );
       }
       if (

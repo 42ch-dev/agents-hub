@@ -15,9 +15,11 @@ that the executable is installed, adapted, or real-binary verified.
   executable.
 - `native_sdk` — in-process native SDK adapters (`claude`, `codex`, `dsh`).
 - `rpc` — versioned JSONL RPC protocols (`omp-rpc` for `omp --mode rpc`, `pi-rpc` for
-  `pi --mode rpc --no-session`).
+  `pi --mode rpc --no-session`). The driver owns those sealed flags; binding `args`
+  are appended extras.
 - `headless` — one-process structured-output protocols; `omp-headless` runs
-  `omp --mode json` with strict schema output and isolated per-turn state.
+  `omp --mode json` with strict schema output and isolated per-turn state. The
+  headless flags are driver-owned sealed args; binding `args` are appended extras.
 
 Each host is declared once with an ordered `bindings: Vec<ProfileBinding>` where
 `ProfileBinding { id, profiles, transport }` binds one transport recipe to one or
@@ -39,8 +41,8 @@ catalog binding. A verified handle is not a capability or conformance claim.
 |---|---|---|---|---|
 | `claude` | `claude` | `claude-code` | `agentic`: `agentic` → `native_sdk` (`claude`) | — |
 | `codex` | `codex` | — | `agentic`: `agentic`, `structured_shot` → `native_sdk` (`codex`) | `agentic` → `codex_model_list` |
-| `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`) | `agentic` → `dsh_driver_profile` |
-| `omp` | `omp` | `oh-my-pi` | `acp`: `agentic` → `acp` args `--mode acp`; `pure_reasoning`: `pure_reasoning` → `rpc` (`omp-rpc`); `structured_shot`: `structured_shot` → `headless` (`omp-headless`) args `-p --mode json --output-schema-mode strict --no-session --no-tools --no-extensions --no-skills --no-rules --no-context-files --no-lsp --no-title` | `pure_reasoning` → `omp_rpc_available_models` |
+| `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`) | — |
+| `omp` | `omp` | `oh-my-pi` | `acp`: `agentic` → `acp` args `--mode acp`; `pure_reasoning`: `pure_reasoning` → `rpc` (`omp-rpc`); `structured_shot`: `structured_shot` → `headless` (`omp-headless`) | `pure_reasoning` → `omp_rpc_available_models` |
 | `hermes` | `hermes` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `devin` | `devin` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `opencode` | `opencode` | `opencode-v2` | `agentic`: `agentic` → `acp` args `acp` | `agentic` → `opencode_models` |
@@ -56,7 +58,7 @@ catalog binding. A verified handle is not a capability or conformance claim.
 | `vibe-acp` | `vibe-acp` | `vibe`, `mistral-vibe` | `agentic`: `agentic` → `acp` args `acp` | — |
 | `agy` | `agy` | `antigravity` | `agentic`: `agentic` → `acp` args `acp --process-per-session` | — |
 | `codebuddy` | `codebuddy` | `codebuddy-code` | `agentic`: `agentic` → `acp` args `--acp` | — |
-| `pi` | `pi` | — | `agentic`: `agentic` → `rpc` (`pi-rpc`) args `--mode rpc --no-session` | — |
+| `pi` | `pi` | — | `agentic`: `agentic` → `rpc` (`pi-rpc`) | — |
 | `goose` | `goose` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `gemini` | `gemini` | — | `agentic`: `agentic` → `acp` args `--acp` | — |
 | `mastracode` | `mastracode` | — | `agentic`: `agentic` → `acp` args `--acp` | — |
@@ -76,13 +78,12 @@ catalog binding. A verified handle is not a capability or conformance claim.
   strict schema output, a private `0700` `TurnGuard` directory (holding only the
   `0600` `schema.json`, `0600` `overlay.yml`, and the probe temp `cwd`), a
   no-fallback config overlay, optional `--model` selection, multi-`agent_end` retry
-  recovery, and `result.details` envelope unwrapping. Ambient host config env
-  (`HOME`, `XDG_*`, `OMP_AGENT_DIR`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE`,
-  `PI_CONFIG_DIR`) is preserved via `non_secret_env()`, and only the single
-  matching `<PROVIDER>_API_KEY` from the host environment is forwarded when
-  `options.model.provider` is known (never unrelated credentials, never in
-  loopback or isolated test runs, and never exposed in NSHM, logs, argv or
-  refusals). Only the last valid non-error `yield`
+  recovery, explicit outer `result.details.status` / terminal `details.data`
+  yield handling, and no fallback. The child inherits the caller process
+  environment (including ambient host `HOME`) unchanged; the kernel does not
+  inspect, map, inject or log provider secrets, and callers own
+  process-environment hygiene. Discovery and test/loopback fixtures keep their
+  own explicit isolation. Only the final valid non-error `yield`
   before `agent_end` becomes a frame, and stderr is sanitized before any error
   reporting. Exit `0` succeeds only with that yield and `agent_end`; exit `2` maps
   to `INVALID_INPUT`, exits `1`/`3`/`4` map to `PROTOCOL_ERROR`, and missing or
@@ -157,7 +158,7 @@ The manifest file is `crates/agents-hub/harnesses.json`.
   binding transport, or `!driver.supports_catalog(source)` returns `UNSUPPORTED`
   without spawning. `open_session` keeps the `Agentic`-only `AllowAll` permission
   policy gate (`driver.declared()`), the `model` gate
-  (`supports_model_selection()`), and `validate_session_options` before
+  (`supports_model_selection()`), and `validate_admission` before
   `driver.open`.
 - Native Shell: `hub.discover()` returns `spellings` rows
   (`{ spelling, entry }`, mapping each command and alias spelling to a manifest
@@ -175,11 +176,12 @@ The manifest file is `crates/agents-hub/harnesses.json`.
   discovery is `verified`, the catalog binding resolves to a registered driver,
   and `driver.supports_catalog(source)` holds; `catalogSource` is `Some(source)`
   exactly when available.
-- Native Shell hub methods (camelCase generated): `capabilitiesFor(runtime,
-  profile)`, `capabilitySupportFor(runtime, profile)`, `pureReasoningSupportFor(runtime,
-  profile)`, `structuredShotSupportFor(runtime, profile)`, `probeFor(runtime, profile)`,
-  host-level `supportedProfiles(runtime)`, host read-only `listModels(runtime)`,
-  and `openSession(runtime, contract)`. `ProbeView` carries `runtime`, `driver`,
+- Native Shell hub methods (camelCase generated): `inspectProfile(runtime, profile)`
+  returning one unified `ProfileBindingView` row (`capabilities`,
+  `supportsModelSelection`, `support`, `pureReasoningSupport`, `structuredShotSupport`,
+  `hostAuth`), `probeFor(runtime, profile)`, host read-only `listModels(runtime)`,
+  and `openSession(runtime, contract)`; host-level `supportedProfiles` come from
+  `DiscoveryView.adaptations[].supportedProfiles`. `ProbeView` carries `runtime`, `driver`,
   `profile`, `negotiated`, `support`, `supportedProfiles`, `pureReasoningSupport`,
   `structuredShotSupport` and `handshakeMs`; its `profile` records the profile handed to
   the driver probe. `AdaptationView` has no flat `support` or
@@ -196,12 +198,10 @@ selects one binding on the same host and one source literal:
 | `omp_rpc_available_models` | `omp --mode rpc` `get_available_models` | `omp-rpc` | Customizable; ambient `HOME`; offline `--config` overlay; no configured-file write or prompt. |
 | `kimi_provider_list` | `kimi provider list --json` | `acp` | Read-only ACP host catalog recipe selected by `CatalogSource`. |
 | `opencode_models` | `opencode models` | `acp` | Read-only ACP host catalog recipe selected by `CatalogSource`. |
-| `dsh_driver_profile` | Driver-injected loopback profile | `dsh` | Only when loopback model config is active; official profile returns `UNSUPPORTED`; read-only. |
-| `fixture` | Scripted fixture catalog | fixture | Test-only; supports `catalog customizable` and `catalog unsupported` plans. |
 
 `Driver::supports_catalog(source)` is the driver-side declaration of accepted
 recipes (`acp`: `kimi_provider_list` and `opencode_models`; `codex`:
-`codex_model_list`; `dsh`: `dsh_driver_profile` only with loopback config;
+`codex_model_list`; `dsh`: no production catalog source;
 `omp-rpc`: `omp_rpc_available_models`; `claude` and `pi-rpc`: none). ACP catalog
 selection is by `CatalogSource`, not by manifest entry id or `DriverId`.
 `Adaptation.catalog_available` / `catalog_source` and the NSHM
@@ -217,7 +217,7 @@ sanitized model list is empty are omitted.
 | `acp` | `acp` | yes | yes | yes | yes | yes | yes | no | no | yes | no |
 | `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | yes |
 | `codex` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
-| `dsh` | `native_sdk` | yes | yes | no | no | no | yes | no | no | yes (loopback profile only) | yes |
+| `dsh` | `native_sdk` | yes | yes | no | no | no | yes | no | no | no | yes |
 | `omp-rpc` | `rpc` | yes | yes | no | no | no | no | yes | no | yes | no |
 | `omp-structured-shot` | `headless` | yes | yes | no | no | no | no | no | yes | no | yes |
 | `pi-rpc` | `rpc` | yes | yes | no | no | no | yes | no | no | no | no |
@@ -335,7 +335,7 @@ Column meaning and derivation:
   overrides: `acp`, `claude`, `dsh` and `pi-rpc` return `[agentic]`, `codex`
   returns `[agentic, structured_shot]`, `omp-rpc` returns `[pure_reasoning]`, and
   `omp-structured-shot` returns `[structured_shot]`. The trait default derives
-  `agentic` from `AgenticSession::required_capabilities()`, `pure_reasoning` from
+  `agentic` from `streaming && cancel`, `pure_reasoning` from
   `PureReasoning::required_capabilities()` together with
   `pure_reasoning_support().is_supported()`, and `structured_shot` from
   `StructuredShotTask::required_capabilities()` together with
@@ -353,9 +353,8 @@ Column meaning and derivation:
   resolves only the verified host catalog binding, and a driver returning false
   for the declared source returns `UNSUPPORTED` without spawning. `acp` accepts
   the `kimi_provider_list` and `opencode_models` recipes, `codex` accepts
-  `codex_model_list`, `omp-rpc` accepts `omp_rpc_available_models`, and `dsh`
-  accepts `dsh_driver_profile` only when its configured loopback profile is active
-  (`DshDriver::with_model_config`); otherwise `dsh` refuses `UNSUPPORTED`.
+  `codex_model_list`, and `omp-rpc` accepts `omp_rpc_available_models`. `dsh` has no
+  production catalog source and refuses `UNSUPPORTED`.
 - `permission_policy` means the driver routes harness permission requests and enforces
   `PermissionMode`; `AllowAll` is refused unless it is `supported` (`acp`, `codex`).
   Claude and DSH expose permission settings their drivers do not route
@@ -419,8 +418,9 @@ Column meaning and derivation:
   non-empty MCP servers with `UNSUPPORTED`. DSH resolves its default model
   dynamically via `dsh --profile sdk --dump-config` (no hardcoded model id),
   returns sanitized `PROBE_FAILED` on resolution failure, supports
-  `model_selection`, and forwards the single matching `<PROVIDER>_API_KEY` only
-  under `ModelConfig::Official` (never in loopback mode).
+  `model_selection`, and launches over the ambient host `HOME` with the caller
+  process environment inherited unchanged; the kernel never maps, injects or
+  logs provider secrets, and callers own environment hygiene.
 - For `omp-rpc`, `mcp_injection` and `resume` are `not_implemented` by the sealed
   PureReasoning driver profile (`--no-session --no-tools`, hub rejects agentic),
   not an omp CLI limit; the omp CLI exposes resume/session flags for its own
@@ -443,7 +443,7 @@ Column meaning and derivation:
   `unobserved` means implemented/declared but not exercised by the handshake, not
   a failure, and re-probe or session evidence confirms it. `omp-rpc` probe refuses
   `CONSENT_MISSING` before any report, so its levels are read through `support()`
-  or `capabilitySupportFor`; its `ProbeReport.profile` records the requested
+  or `inspectProfile(runtime, profile).support`; its `ProbeReport.profile` records the requested
   profile when a report is produced.
 - `ProbeView.profile` and `ProbeReport.profile` name the execution profile the
   driver probe was invoked for, and `ProbeView.structuredShotSupport` /

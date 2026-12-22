@@ -1,9 +1,9 @@
 //! Supervised Pi-compatible JSONL RPC driver.
 //!
 //! Spawns `pi --mode rpc --no-session` (or its PiG-compatible sibling) under the
-//! kernel supervisor with a strict LF-delimited JSONL transport, an env allowlist,
-//! bounded handshake, `agent_settled` turn completion, `abort` cancellation, and
-//! stdin-EOF shutdown followed by process-tree reclaim.
+//! kernel supervisor with a strict LF-delimited JSONL transport, inherited caller
+//! environment, bounded handshake, `agent_settled` turn completion, `abort`
+//! cancellation, and stdin-EOF shutdown followed by process-tree reclaim.
 
 use std::ffi::OsString;
 use std::fs;
@@ -12,10 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use crate::supervise::env::non_secret_env;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
+    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
@@ -31,13 +30,14 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::native::lifecycle::ensure_reclaimed;
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::refusal::host_auth_unavailable;
 
 const PROTOCOL: &str = "pi-rpc";
 const RPC_ARGS: &[&str] = &["--mode", "rpc", "--no-session"];
+const RPC_SEALED_OPTIONS: &[&str] = &["--mode", "--no-session"];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const COMMAND_BUDGET: Duration = Duration::from_secs(10);
-const RESULT_BUDGET: Duration = Duration::from_secs(60);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const ORDERLY_EOF_BUDGET: Duration = Duration::from_secs(1);
@@ -60,11 +60,42 @@ fn protocol_error(message: impl Into<String>) -> Refused {
     refused(Refusal::ProtocolError, message)
 }
 
+fn is_host_auth_error(frame: &Map<String, Value>) -> bool {
+    [frame.get("error"), frame.get("message")]
+        .into_iter()
+        .flatten()
+        .filter_map(|value| {
+            value
+                .as_str()
+                .or_else(|| value.get("message").and_then(Value::as_str))
+        })
+        .any(|text| {
+            let lower = text.to_ascii_lowercase();
+            [
+                "no api key found for the selected model",
+                "no api key",
+                "/login",
+                "not logged in",
+                "login required",
+                "authentication required",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        })
+}
+
+fn pi_error(frame: &Map<String, Value>, fallback: &str) -> Refused {
+    if is_host_auth_error(frame) {
+        host_auth_unavailable(DriverId::PiRpc)
+    } else {
+        protocol_error(fallback)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Timeouts {
     handshake: Duration,
     command: Duration,
-    result: Duration,
 }
 
 impl Default for Timeouts {
@@ -72,20 +103,40 @@ impl Default for Timeouts {
         Self {
             handshake: HANDSHAKE_BUDGET,
             command: COMMAND_BUDGET,
-            result: RESULT_BUDGET,
         }
     }
 }
 
 /// Explicit deadline budgets for deterministic timeout tests.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct PiRpcTimeouts {
     /// Bound for the get_state handshake.
     pub handshake: Duration,
     /// Bound for one command write/response.
     pub command: Duration,
-    /// Bound for the final `agent_settled` event.
-    pub result: Duration,
+}
+
+impl PiRpcTimeouts {
+    /// Creates explicit protocol-step budgets.
+    #[must_use]
+    pub fn new(handshake: Duration, command: Duration) -> Self {
+        Self { handshake, command }
+    }
+
+    /// Replaces the handshake budget.
+    #[must_use]
+    pub fn with_handshake(mut self, handshake: Duration) -> Self {
+        self.handshake = handshake;
+        self
+    }
+
+    /// Replaces the command budget.
+    #[must_use]
+    pub fn with_command(mut self, command: Duration) -> Self {
+        self.command = command;
+        self
+    }
 }
 
 impl From<PiRpcTimeouts> for Timeouts {
@@ -93,13 +144,13 @@ impl From<PiRpcTimeouts> for Timeouts {
         Self {
             handshake: timeouts.handshake,
             command: timeouts.command,
-            result: timeouts.result,
         }
     }
 }
 
 /// Driver for the supervised Pi/PiG JSONL RPC adapter.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct PiRpcDriver {
     timeouts: Timeouts,
 }
@@ -168,7 +219,7 @@ impl Driver for PiRpcDriver {
     fn transport(&self) -> Transport {
         Transport::Rpc {
             protocol: PROTOCOL.to_owned(),
-            args: RPC_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            args: Vec::new(),
         }
     }
 
@@ -201,8 +252,14 @@ impl Driver for PiRpcDriver {
             .binding_for_profile(profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        let launch_args = compose_launch_args(
+            RPC_ARGS,
+            RPC_SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
         let cwd = std::env::temp_dir();
-        let (stdin, process) = spawn_process(&verified, binding.transport.args(), &cwd).await?;
+        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
         let session = PiRpcSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
@@ -249,6 +306,7 @@ impl Driver for PiRpcDriver {
                     supported_profiles: self.supported_profiles(),
                     pure_reasoning_support: self.pure_reasoning_support(),
                     structured_shot_support: self.structured_shot_support(),
+                    host_auth: CapabilitySupport::Unobserved,
                     handshake: elapsed,
                 })
             }
@@ -271,57 +329,68 @@ impl Driver for PiRpcDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
-        let verified = registry.resolve(runtime)?;
-        registry.revalidate(runtime)?;
-        let binding = verified
-            .binding_for_profile(options.profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
-        let cwd = fs::canonicalize(&options.cwd)
-            .map_err(|_| refused(Refusal::InvalidInput, "pi RPC working directory is missing"))?;
-        if !cwd.is_dir() {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "pi RPC working directory is not a directory",
-            ));
-        }
-        let (stdin, process) = spawn_process(&verified, binding.transport.args(), &cwd).await?;
-        let session = PiRpcSession {
-            handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
-            timeouts: self.timeouts,
-            closed: AtomicBool::new(false),
-            active: AtomicBool::new(false),
-            cancel_requested: AtomicBool::new(false),
-            cancel_complete: AsyncMutex::new(None),
-            pending_abort: AsyncMutex::new(Vec::new()),
-            turning: AsyncMutex::new(()),
-            next_id: AtomicU64::new(0),
-            stdin: AsyncMutex::new(Some(stdin)),
-            process: AsyncMutex::new(Some(process)),
-            close_shared: Arc::new(CloseShared::new()),
-        };
-        if let Err(error) = session.handshake().await {
-            let _ = session.stdin.lock().await.take();
-            if let Some(process) = session.process.lock().await.take() {
-                let proof = reclaim_process(
-                    process,
-                    reclaim_reason_for(&error),
-                    AbortObservation::NotRequested,
-                )
-                .await;
-                if let Err(reclaim) = ensure_reclaimed(&proof) {
-                    return Err(Refused {
-                        code: reclaim.code,
-                        message: reclaim.message,
-                        source: Some(Box::new(error)),
-                    });
-                }
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session: Result<Box<dyn Session>, Refused> = async {
+            let verified = registry.resolve(runtime)?;
+            registry.revalidate(runtime)?;
+            let binding = verified
+                .binding_for_profile(options.profile)
+                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            validate_transport(&binding.transport)?;
+            let launch_args = compose_launch_args(
+                RPC_ARGS,
+                RPC_SEALED_OPTIONS,
+                binding.transport.args(),
+                ExtraArgPolicy::Append,
+            )?;
+            let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+                refused(Refusal::InvalidInput, "pi RPC working directory is missing")
+            })?;
+            if !cwd.is_dir() {
+                return Err(refused(
+                    Refusal::InvalidInput,
+                    "pi RPC working directory is not a directory",
+                ));
             }
-            return Err(error);
+            let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
+            let session = PiRpcSession {
+                handle: SessionHandle::mint(),
+                capabilities: declared_capabilities(),
+                timeouts: self.timeouts,
+                closed: AtomicBool::new(false),
+                active: AtomicBool::new(false),
+                cancel_requested: AtomicBool::new(false),
+                cancel_complete: AsyncMutex::new(None),
+                pending_abort: AsyncMutex::new(Vec::new()),
+                turning: AsyncMutex::new(()),
+                next_id: AtomicU64::new(0),
+                stdin: AsyncMutex::new(Some(stdin)),
+                process: AsyncMutex::new(Some(process)),
+                close_shared: Arc::new(CloseShared::new()),
+            };
+            if let Err(error) = session.handshake().await {
+                let _ = session.stdin.lock().await.take();
+                if let Some(process) = session.process.lock().await.take() {
+                    let proof = reclaim_process(
+                        process,
+                        reclaim_reason_for(&error),
+                        AbortObservation::NotRequested,
+                    )
+                    .await;
+                    if let Err(reclaim) = ensure_reclaimed(&proof) {
+                        return Err(Refused {
+                            code: reclaim.code,
+                            message: reclaim.message,
+                            source: Some(Box::new(error)),
+                        });
+                    }
+                }
+                return Err(error);
+            }
+            Ok(Box::new(session) as Box<dyn Session>)
         }
-        Ok(Box::new(session))
+        .await;
+        Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
 
@@ -419,13 +488,12 @@ async fn spawn_process(
     cwd: &Path,
 ) -> Result<(ChildStdin, Process), Refused> {
     let args: Vec<OsString> = launch_args.iter().map(OsString::from).collect();
-    let env = non_secret_env();
     let spawned = match Supervisor::new()
         .spawn(SpawnSpec {
             program: verified.canonical.as_path(),
             args: &args,
             cwd,
-            env: &env,
+            env: &[],
             stdin: StdioMode::Piped,
             stdout: StdioMode::Piped,
             stderr: StdioMode::Piped,
@@ -494,19 +562,24 @@ async fn write_command(
 
 async fn next_frame(
     frames: &mut mpsc::Receiver<FrameEvent>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Map<String, Value>, Refused> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(Refused::from(Refusal::Timeout));
-    }
-    match tokio::time::timeout(remaining, frames.recv()).await {
-        Err(_) => Err(Refused::from(Refusal::Timeout)),
-        Ok(Some(FrameEvent::Frame(frame))) => Ok(frame),
-        Ok(Some(FrameEvent::Fatal(code))) => Err(Refused::from(code)),
-        Ok(Some(FrameEvent::Closed)) | Ok(None) => {
-            Err(protocol_error("pi RPC process closed its stdout"))
+    let event = match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Refused::from(Refusal::Timeout));
+            }
+            tokio::time::timeout(remaining, frames.recv())
+                .await
+                .map_err(|_| Refused::from(Refusal::Timeout))?
         }
+        None => frames.recv().await,
+    };
+    match event {
+        Some(FrameEvent::Frame(frame)) => Ok(frame),
+        Some(FrameEvent::Fatal(code)) => Err(Refused::from(code)),
+        Some(FrameEvent::Closed) | None => Err(protocol_error("pi RPC process closed its stdout")),
     }
 }
 
@@ -527,10 +600,13 @@ async fn request(
     write_command(stdin, &Value::Object(fields), budget).await?;
     let deadline = Instant::now() + budget;
     loop {
-        let frame = next_frame(&mut process.frames, deadline).await?;
+        let frame = next_frame(&mut process.frames, Some(deadline)).await?;
         let Some(kind) = frame.get("type").and_then(Value::as_str) else {
             return Err(protocol_error("pi RPC record type is missing or invalid"));
         };
+        if kind == "error" {
+            return Err(pi_error(&frame, "pi RPC returned an error"));
+        }
         if kind != "response" {
             continue;
         }
@@ -541,7 +617,7 @@ async fn request(
             return Err(protocol_error("pi RPC response command does not match"));
         }
         if frame.get("success").and_then(Value::as_bool) != Some(true) {
-            return Err(protocol_error("pi RPC command was not successful"));
+            return Err(pi_error(&frame, "pi RPC command was not successful"));
         }
         return Ok(frame.get("data").cloned().unwrap_or(Value::Null));
     }
@@ -553,7 +629,7 @@ async fn send_prompt(
     pending_abort: &AsyncMutex<Vec<String>>,
     id: &str,
     message: &str,
-    sink: &dyn FrameSink,
+    sink: &mut dyn FrameSink,
     timeouts: Timeouts,
 ) -> Result<TurnOutcome, Refused> {
     let mut fields = Map::new();
@@ -561,21 +637,23 @@ async fn send_prompt(
     fields.insert("type".to_owned(), Value::String("prompt".to_owned()));
     fields.insert("message".to_owned(), Value::String(message.to_owned()));
     write_command(stdin, &Value::Object(fields), timeouts.command).await?;
-    let deadline = Instant::now() + timeouts.result;
+    let ack_deadline = Instant::now() + timeouts.command;
     let mut accepted = false;
     loop {
+        let deadline = (!accepted).then_some(ack_deadline);
         let frame = next_frame(&mut process.frames, deadline).await?;
         let Some(kind) = frame.get("type").and_then(Value::as_str) else {
             return Err(protocol_error("pi RPC record type is missing or invalid"));
         };
         match kind {
+            "error" => return Err(pi_error(&frame, "pi RPC returned an error")),
             "response" => match frame.get("command").and_then(Value::as_str) {
                 Some("prompt") => {
                     if frame.get("id").and_then(Value::as_str) != Some(id) {
                         return Err(protocol_error("pi RPC prompt response id does not match"));
                     }
                     if frame.get("success").and_then(Value::as_bool) != Some(true) {
-                        return Err(protocol_error("pi RPC prompt was rejected"));
+                        return Err(pi_error(&frame, "pi RPC prompt was rejected"));
                     }
                     if accepted {
                         return Err(protocol_error("pi RPC duplicate prompt response"));
@@ -774,6 +852,7 @@ impl CloseShared {
 }
 
 /// A live supervised Pi/PiG JSONL RPC session.
+#[non_exhaustive]
 pub struct PiRpcSession {
     handle: SessionHandle,
     capabilities: Capabilities,
@@ -836,7 +915,11 @@ impl PiRpcSession {
         Ok(())
     }
 
-    async fn run_turn(&self, prompt: String, sink: &dyn FrameSink) -> Result<TurnOutcome, Refused> {
+    async fn run_turn(
+        &self,
+        prompt: String,
+        sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
         let id = self.next_id("prompt");
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
@@ -911,7 +994,7 @@ impl Session for PiRpcSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refused::from(Refusal::HandleClosed));
@@ -1046,6 +1129,15 @@ impl Session for PiRpcSession {
 }
 
 #[cfg(test)]
+fn assert_clean_proof(proof: &ReclaimProof) {
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1056,5 +1148,116 @@ mod tests {
             .await
             .expect_err("pi-rpc has no catalog command");
         assert_eq!(error.code, Refusal::Unsupported);
+    }
+
+    #[test]
+    fn error_frames_classify_auth_without_copying_host_detail() {
+        let auth = serde_json::json!({
+            "type": "error",
+            "message": "No API key found for the selected model; run /login"
+        });
+        let error = pi_error(
+            auth.as_object().expect("object"),
+            "pi RPC returned an error",
+        );
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert!(!error.message.contains("No API key"));
+        assert!(!error.message.contains("selected model"));
+
+        let generic = serde_json::json!({
+            "type": "error",
+            "message": "sentinel-host-detail"
+        });
+        let error = pi_error(
+            generic.as_object().expect("object"),
+            "pi RPC returned an error",
+        );
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.message, "pi RPC returned an error");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auth_refusal_is_sanitized_and_stderr_does_not_stall() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct NullSink;
+        impl FrameSink for NullSink {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("pi fixture dir");
+        let program = dir.path().join("pi");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+i=0; while [ $i -lt 8192 ]; do printf 'stderr-canary..............................' >&2; i=$((i+1)); done
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"isStreaming":false}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"No API key found for the selected model; run /login"}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write pi fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("pi fixture mode");
+        let verified = VerifiedRuntime::verify(
+            "pi".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: PiRpcDriver::new().transport(),
+            }],
+            None,
+            &program,
+        )
+        .expect("verify pi fixture");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
+            handshake: Duration::from_secs(5),
+            command: Duration::from_secs(5),
+        });
+        let probe = driver
+            .probe(&runtime, &registry, SessionProfile::Agentic)
+            .await
+            .expect("probe must drain stderr and handshake");
+        assert_eq!(probe.host_auth, CapabilitySupport::Unobserved);
+        let session = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path()).with_profile(SessionProfile::Agentic),
+            )
+            .await
+            .expect("open pi fixture");
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut NullSink,
+            )
+            .await
+            .expect_err("missing Pi auth must refuse");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable, "{error:?}");
+        assert_eq!(
+            error.message,
+            "Pi host authentication is unavailable; run pi /login or configure credentials in Pi's own host configuration or the caller environment"
+        );
+        assert!(!error.message.contains("stderr-canary"));
+        assert!(!error.message.contains("No API key"));
+        assert_clean_proof(&session.close().await.expect("close refused session"));
     }
 }

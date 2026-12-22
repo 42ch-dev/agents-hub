@@ -66,18 +66,13 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
     for signature in [
         "static open(options?: OpenOptions | null): Promise<AgentsHub>",
         "discover(): Promise<DiscoveryView>",
-        "capabilitiesFor(runtime: RuntimeView, profile: SessionProfileView): CapabilityView",
-        "capabilitySupportFor(runtime: RuntimeView, profile: SessionProfileView): CapabilitySupportView",
-        "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
-        "pureReasoningSupportFor(runtime: RuntimeView, profile: SessionProfileView): PureReasoningSupportView",
-        "structuredShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): StructuredShotSupportView",
+        "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
         "registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>",
-        "ack(seq: number): void",
         "close(): Promise<void>",
-        "turn(request: TurnRequestView, onFrame: (onFrame: FrameView) => void): Promise<TurnOutcomeView>",
+        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
         "cancel(): Promise<void>",
         "close(): Promise<ReclaimProofView>",
     ] {
@@ -96,7 +91,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "missing capability field:\n{dts}"
     );
     assert!(
-        dts.contains("export type PermissionMode = \"denyAll\" | \"allowAll\";"),
+        dts.contains("export type PermissionMode = \"denyAll\" | \"allowAll\" | \"default\";"),
         "missing PermissionMode union declaration:\n{dts}"
     );
     assert!(
@@ -137,7 +132,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 17] = [
+    let expectations: [(&str, &[&str]); 18] = [
         ("SpellingView", &["spelling: string;", "entry: string;"]),
         (
             "CapabilityView",
@@ -169,9 +164,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "status: string;",
                 "reason: string;",
                 "driver?: string | null;",
+                "capabilities: CapabilityView;",
+                "supportsModelSelection: boolean;",
                 "support: CapabilitySupportView;",
                 "pureReasoningSupport: PureReasoningSupportView;",
                 "structuredShotSupport: StructuredShotSupportView;",
+                "hostAuth: HostAuthStatus;",
             ],
         ),
         (
@@ -189,6 +187,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "supportedProfiles: (SessionProfileView)[];",
                 "pureReasoningSupport: PureReasoningSupportView;",
                 "structuredShotSupport: StructuredShotSupportView;",
+                "hostAuth: HostAuthStatus;",
                 "handshakeMs: number;",
             ],
         ),
@@ -239,7 +238,6 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "program: string;",
                 "argv: (string)[];",
                 "clientInfo?: ClientInfoView | null;",
-                "envKeys: (string)[];",
             ],
         ),
         (
@@ -256,7 +254,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         (
             "ContractView",
             &[
-                "profile: string;",
+                "profile: SessionProfileView;",
                 "permissionMode?: PermissionMode | null;",
                 "cwd?: string | null;",
                 "timeoutMs?: number | null;",
@@ -268,12 +266,15 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         (
             "TurnRequestView",
             &[
-                "profile: string;",
+                "profile?: SessionProfileView | null;",
                 "consent?: DestinationView | null;",
                 "prompt: string;",
                 "outputSchema?: unknown | null;",
-                "deadlineMs?: number | null;",
             ],
+        ),
+        (
+            "UsageView",
+            &["inputTokens: number;", "outputTokens: number;"],
         ),
     ];
     for (interface, expected) in expectations {
@@ -321,7 +322,7 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         .nth(1)
         .expect("FrameView declaration");
     let union = frame
-        .split("export interface LatencyFrameView")
+        .split("\nexport interface ")
         .next()
         .expect("event union only");
     assert_eq!(union.matches("seq: number;").count(), 5);

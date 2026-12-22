@@ -10,13 +10,13 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agents_hub::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
-use agents_hub::{DshApi, DshDriver, DshModelConfig};
 use agents_hub::{
-    FrameSink, PermissionMode, ProfileBinding, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    Driver, FrameSink, PermissionMode, ProfileBinding, Refused, RuntimeHandle, RuntimeRegistry,
+    Sdk, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
     VerifiedRuntime,
 };
+use agents_hub_dev::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
+use agents_hub_dev::{DshApi, DshLoopbackDriver, DshModelConfig};
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
 };
@@ -39,11 +39,11 @@ impl PrivateHome {
     }
 }
 
-#[derive(Default)]
-struct Recorder(std::sync::Mutex<Vec<TurnFrame>>);
+#[derive(Default, Clone)]
+struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<TurnFrame>>>);
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder").push(frame);
         Ok(())
     }
@@ -158,14 +158,14 @@ impl DshRuntime {
         let registry = RuntimeRegistry::new();
         let runtime = VerifiedRuntime::verify(
             "dsh".to_owned(),
-            vec![ProfileBinding {
-                id: "agentic".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: Transport::NativeSdk {
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::NativeSdk {
                     sdk: Sdk::Dsh,
-                    args: vec!["--profile".into(), "sdk".into()],
+                    args: Vec::new(),
                 },
-            }],
+            )],
             None,
             &program,
         )
@@ -308,7 +308,7 @@ fn attempt_directory(_dir: &Path) -> PathBuf {
     attempts.into_iter().next().expect("attempt directory")
 }
 
-fn assert_clean_proof(proof: &agents_hub::supervise::ReclaimProof) {
+fn assert_clean_proof(proof: &agents_hub_dev::supervise::ReclaimProof) {
     assert!(
         matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
         "tree not reclaimed: {proof:?}"
@@ -323,11 +323,11 @@ async fn runtime_open(
     runtime: &DshRuntime,
     server: &LoopbackServer,
     label: &str,
-) -> io::Result<(Box<agents_hub::DshSession>, PathBuf, PrivateHome)> {
+) -> io::Result<(Box<dyn Session>, PathBuf, PrivateHome)> {
     let home = PrivateHome::new(label)?;
     let dir = home.0.path().join("run");
     fs::create_dir_all(&dir)?;
-    let driver = DshDriver::with_model_config(DshModelConfig {
+    let driver = DshLoopbackDriver::with_model_config(DshModelConfig {
         provider: "loopback".to_owned(),
         model: "loopback-model".to_owned(),
         api: DshApi::OpenAiCompletions,
@@ -335,13 +335,10 @@ async fn runtime_open(
     })
     .expect("validated loopback config");
     let session = driver
-        .open_concrete(
+        .open(
             &runtime.handle,
             &runtime.registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("real DSH open");
@@ -350,8 +347,50 @@ async fn runtime_open(
 
 async fn private_home_assertions(attempt: &Path) {
     let profile = attempt.join("profiles/sdk/cordis.patch.yml");
-    let value: Value =
-        serde_json::from_str(&fs::read_to_string(&profile).expect("profile")).expect("profile");
+    let mut last_error = String::new();
+    let read = timeout(Duration::from_secs(5), async {
+        loop {
+            match fs::read_to_string(&profile) {
+                Ok(text) => {
+                    let complete = serde_json::from_str::<Value>(&text).is_ok_and(|value| {
+                        value[0]["config"]["providers"]
+                            .as_object()
+                            .is_some_and(|providers| providers.len() == 1)
+                    });
+                    if complete {
+                        return Ok(text);
+                    }
+                    last_error = "profile is incomplete".to_owned();
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    last_error = format!("profile is missing: {error}");
+                }
+                Err(error) => return Err(format!("profile read failed: {error}")),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let fail = |detail: String| -> ! {
+        let entries = fs::read_dir(attempt)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.map(|entry| entry.path()).unwrap_or_default())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|_| Vec::new());
+        panic!(
+            "read profile {}: {detail}; attempt={} entries={entries:?}",
+            profile.display(),
+            attempt.display()
+        );
+    };
+    let text = match read {
+        Ok(Ok(text)) => text,
+        Ok(Err(error)) => fail(error),
+        Err(_) => fail(format!("profile timeout; last={last_error}")),
+    };
+    let value: Value = serde_json::from_str(&text).expect("profile");
     assert_eq!(
         value[0]["config"]["providers"]
             .as_object()
@@ -359,9 +398,7 @@ async fn private_home_assertions(attempt: &Path) {
             .len(),
         1
     );
-    let text = fs::read_to_string(&profile)
-        .expect("profile text")
-        .to_ascii_lowercase();
+    let text = text.to_ascii_lowercase();
     for forbidden in ["apikey", "credential", "fallback", "deepseek-official"] {
         assert!(!text.contains(forbidden), "profile contains {forbidden}");
     }
@@ -478,14 +515,14 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
         .expect("private turn home");
     let attempt = attempt_directory(&dir);
     private_home_assertions(&attempt).await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = match timeout(
         REQUEST_BUDGET,
         session.turn(
             TurnRequest::Agentic {
                 prompt: "loopback".into(),
             },
-            &recorder,
+            &mut recorder,
         ),
     )
     .await
@@ -548,19 +585,19 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
     let (session, _dir, home) = runtime_open(&runtime, &server, "cancel")
         .await
         .expect("private cancel home");
-    let recorder = Arc::new(Recorder::default());
-    let sink: Arc<dyn FrameSink> = recorder.clone();
+    let recorder = Recorder::default();
+    let sink = recorder.clone();
     let turn_session = Arc::new(session);
     let turn = {
         let session = turn_session.clone();
-        let sink = sink.clone();
+        let mut sink = sink.clone();
         tokio::spawn(async move {
             session
                 .turn(
                     TurnRequest::Agentic {
                         prompt: "cancel-loopback".into(),
                     },
-                    sink.as_ref(),
+                    &mut sink,
                 )
                 .await
         })
@@ -609,10 +646,7 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
         ReclaimClass::Cancelled,
         "cancelled turn proof classification: {proof:?}"
     );
-    let proof_after_close = turn_session
-        .reclaim_proof()
-        .await
-        .expect("cached reclaim proof");
+    let proof_after_close = turn_session.close().await.expect("cached reclaim proof");
     assert_clean_proof(&proof_after_close);
     assert_eq!(
         proof_after_close, proof,

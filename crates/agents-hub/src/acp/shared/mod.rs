@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::ChildStdout;
 
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest, SpawnSpec,
-    StdioMode, Supervisor, TreeStdio,
+    StdioMode, Supervisor, TreeStdio, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
@@ -39,14 +40,16 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::acp::agentic::permission_response;
 use crate::acp_agent::ClientInfo;
-use crate::supervise::env::{acp_spawn_env_key_allowed, credential_shaped_env_key, non_secret_env};
 
+const SEALED_ARGS: &[&str] = &[];
+const SEALED_OPTIONS: &[&str] = &[];
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const SESSION_BUDGET: Duration = Duration::from_secs(30);
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(45);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
+const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "ACP host authentication is unavailable; log in with the ACP host or configure credentials in the ACP host's own configuration or the caller environment";
 
 #[derive(Clone, Copy)]
 struct Deadlines {
@@ -411,6 +414,9 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
 }
 
 fn map_acp_error(error: AcpError) -> Refused {
+    if error.code == ErrorCode::AUTH_REQUIRED {
+        return refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE);
+    }
     let code = if error.code == ErrorCode::REQUEST_CANCELLED {
         Refusal::Cancelled
     } else {
@@ -421,6 +427,35 @@ fn map_acp_error(error: AcpError) -> Refused {
         // Peer text may echo request or credential material.
         message: "ACP peer returned an error".to_owned(),
         source: None,
+    }
+}
+
+fn map_session_load_error(error: AcpError) -> Refused {
+    if error.code == ErrorCode::AUTH_REQUIRED {
+        map_acp_error(error)
+    } else {
+        refused(
+            Refusal::CapabilityUnproven,
+            "ACP peer rejected session/load",
+        )
+    }
+}
+
+fn refine_process_exit_refusal(
+    refusal: &mut Refused,
+    exited_successfully: bool,
+    startup_timed_out: bool,
+) {
+    if refusal.code == Refusal::HostAuthUnavailable {
+        return;
+    }
+    if !exited_successfully {
+        *refusal = refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
+    } else if refusal.code == Refusal::Timeout && !startup_timed_out {
+        *refusal = refused(
+            Refusal::ProtocolError,
+            "ACP process closed before handshake completed",
+        );
     }
 }
 
@@ -500,12 +535,12 @@ fn map_mcp_servers(
     Ok(mapped)
 }
 
-fn map_stop(reason: AcpStopReason) -> StopReason {
+fn map_stop(reason: AcpStopReason) -> Result<StopReason, Refused> {
     match reason {
-        AcpStopReason::EndTurn => StopReason::EndTurn,
-        AcpStopReason::MaxTurnRequests => StopReason::MaxTurns,
-        AcpStopReason::Cancelled => StopReason::Cancelled,
-        _ => StopReason::Refused(Refusal::Unsupported),
+        AcpStopReason::EndTurn => Ok(StopReason::EndTurn),
+        AcpStopReason::MaxTurnRequests => Ok(StopReason::MaxTurns),
+        AcpStopReason::Cancelled => Ok(StopReason::Cancelled),
+        _ => Err(Refusal::Unsupported.into()),
     }
 }
 
@@ -608,33 +643,13 @@ async fn spawn_acp(
     };
     let program = verified.canonical.clone();
     let client_info = verified.client_info.clone();
-    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let mut env = non_secret_env();
-    for key in &verified.env_keys {
-        if credential_shaped_env_key(key) {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "ACP runtime env_keys must not name credential-shaped variables",
-            ));
-        }
-        if !acp_spawn_env_key_allowed(key) {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "ACP runtime env_keys must name only explicitly approved non-secret extension variables",
-            ));
-        }
-        if env.iter().any(|(name, _)| name == key) {
-            continue;
-        }
-        if let Some(value) = std::env::var_os(key) {
-            env.push((key.clone(), value));
-        }
-    }
+    let composed = compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, args, ExtraArgPolicy::Append)?;
+    let os_args: Vec<OsString> = composed.iter().map(OsString::from).collect();
     let spec = SpawnSpec {
         program: &program,
         args: &os_args,
         cwd,
-        env: &env,
+        env: &[],
         stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: StdioMode::Null,
@@ -669,18 +684,18 @@ impl AcpDriver {
         }
     }
 
-    /// Opens a session returning the concrete session with its reclaim handle.
+    /// Opens the concrete ACP session behind [`Driver::open`].
     ///
     /// # Errors
     ///
     /// Returns a deterministic refusal when the runtime cannot be resolved, spawned or handshaken.
-    pub async fn open_session(
+    async fn open_session(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
+        crate::contracts::validate_admission(self, &options)?;
         let deadlines = Deadlines::new();
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
             &self.supervisor,
@@ -791,11 +806,8 @@ impl AcpDriver {
                         .await
                         {
                             Ok(Ok(_)) => SessionId::new(token),
-                            Ok(Err(_)) => {
-                                let _ = ready_tx.send(Err(refused(
-                                    Refusal::CapabilityUnproven,
-                                    "ACP peer rejected session/load",
-                                )));
+                            Ok(Err(error)) => {
+                                let _ = ready_tx.send(Err(map_session_load_error(error)));
                                 return Ok(());
                             }
                             Err(_) => {
@@ -852,16 +864,11 @@ impl AcpDriver {
             }),
             Err(mut refusal) => {
                 if let crate::supervise::LeaderState::Exited(status) = tree.leader() {
-                    if !status.success() {
-                        refusal =
-                            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
-                    } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out()
-                    {
-                        refusal = refused(
-                            Refusal::ProtocolError,
-                            "ACP process closed before handshake completed",
-                        );
-                    }
+                    refine_process_exit_refusal(
+                        &mut refusal,
+                        status.success(),
+                        trace.startup_timed_out(),
+                    );
                 }
 
                 join.abort();
@@ -976,14 +983,7 @@ impl Driver for AcpDriver {
         if let Err(refusal) = &mut handshake
             && let crate::supervise::LeaderState::Exited(status) = tree.leader()
         {
-            if !status.success() {
-                *refusal = refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
-            } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out() {
-                *refusal = refused(
-                    Refusal::ProtocolError,
-                    "ACP process closed before handshake completed",
-                );
-            }
+            refine_process_exit_refusal(refusal, status.success(), trace.startup_timed_out());
         }
         join.abort();
         let proof = tree.reclaim(deadlines.shutdown_request()).await;
@@ -1018,6 +1018,7 @@ impl Driver for AcpDriver {
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
+            host_auth: CapabilitySupport::Unobserved,
             handshake,
         })
     }
@@ -1065,13 +1066,15 @@ impl Driver for AcpDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        Ok(Box::new(
-            self.open_session(runtime, registry, options).await?,
-        ))
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session: Box<dyn Session> =
+            Box::new(self.open_session(runtime, registry, options).await?);
+        Ok(crate::contracts::bound_session(session, timeout))
     }
 }
 
 /// A live ACP session with an explicit reclaim handle.
+#[non_exhaustive]
 pub struct AcpSession {
     id: SessionHandle,
     negotiated: Capabilities,
@@ -1084,15 +1087,6 @@ pub struct AcpSession {
     runtime: RuntimeHandle,
     closed: AtomicBool,
     close_proof: Mutex<Option<ReclaimProof>>,
-}
-
-fn ensure_reclaimed(proof: &ReclaimProof) -> Result<(), Refused> {
-    use crate::supervise::{Cleanup, TreeExit};
-    match (&proof.tree_exit, &proof.cleanup) {
-        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
-        _ => Err(Refusal::ReclaimUnverified.into()),
-    }
 }
 
 impl AcpSession {
@@ -1125,6 +1119,10 @@ impl AcpSession {
 
 #[async_trait::async_trait]
 impl Session for AcpSession {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn id(&self) -> SessionHandle {
         self.id.clone()
     }
@@ -1140,7 +1138,7 @@ impl Session for AcpSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Refusal::HandleClosed.into());
@@ -1174,11 +1172,10 @@ impl Session for AcpSession {
                 ))
                 .block_task()
                 .await
-                .map(|response| TurnOutcome {
-                    stop: map_stop(response.stop_reason),
-                    usage: None,
-                })
-                .map_err(map_acp_error);
+                .map_err(map_acp_error)
+                .and_then(|response| {
+                    map_stop(response.stop_reason).map(|stop| TurnOutcome { stop, usage: None })
+                });
             {
                 let mut slot = shared.turn.lock().expect("turn slot lock");
                 if slot.as_ref().is_some_and(|(id, _)| *id == turn_id) {
@@ -1286,6 +1283,69 @@ mod tests {
             map_notification(&message, &shared),
             Some(TurnFrame::Text { ref delta }) if delta == "hello"
         ));
+    }
+
+    #[test]
+    fn auth_required_errors_are_sanitized() {
+        let error = AcpError::new(
+            ErrorCode::AUTH_REQUIRED,
+            "401 Unauthorized: API_KEY=sentinel-acp-key /private/acp/config.yml",
+        )
+        .data(serde_json::json!({"token": "sentinel-acp-token"}));
+        let refusal = map_acp_error(error);
+        assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+        assert_eq!(
+            refusal.message,
+            "ACP host authentication is unavailable; log in with the ACP host or configure credentials in the ACP host's own configuration or the caller environment"
+        );
+        assert!(refusal.source.is_none());
+        for forbidden in [
+            "sentinel-acp-key",
+            "sentinel-acp-token",
+            "API_KEY",
+            "/private/acp",
+            "config.yml",
+            "Unauthorized",
+        ] {
+            assert!(!refusal.message.contains(forbidden), "leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn session_load_preserves_capability_unproven_except_auth() {
+        let refusal = map_session_load_error(AcpError::new(
+            ErrorCode::INTERNAL_ERROR,
+            "fixture rejects session/load",
+        ));
+        assert_eq!(refusal.code, Refusal::CapabilityUnproven);
+        assert_eq!(refusal.message, "ACP peer rejected session/load");
+
+        let refusal = map_session_load_error(AcpError::new(
+            ErrorCode::AUTH_REQUIRED,
+            "Authentication required",
+        ));
+        assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+        assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+    }
+
+    #[test]
+    fn process_exit_does_not_overwrite_explicit_auth_refusal() {
+        for exited_successfully in [false, true] {
+            let mut refusal = refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE);
+            refine_process_exit_refusal(&mut refusal, exited_successfully, false);
+            assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+            assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+        }
+    }
+
+    #[test]
+    fn arbitrary_peer_text_does_not_classify_as_auth() {
+        let refusal = map_acp_error(AcpError::new(
+            ErrorCode::INTERNAL_ERROR,
+            "Authentication required: API_KEY=sentinel-acp-key",
+        ));
+        assert_eq!(refusal.code, Refusal::ProtocolError);
+        assert_eq!(refusal.message, "ACP peer returned an error");
     }
 
     #[test]
@@ -1463,7 +1523,7 @@ mod tests {
             .expect("past instant");
         let args = [OsString::from("30")];
         let spawned = Supervisor::new()
-            .spawn(SpawnSpec {
+            .spawn_isolated(SpawnSpec {
                 program: Path::new("/bin/sleep"),
                 args: &args,
                 cwd: Path::new("/"),

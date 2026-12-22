@@ -226,7 +226,7 @@ jobs:
       # `agents-hub-loopback/real-binaries` and `agents-hub-conformance/tier2`,
       # which need real harness binaries on the runner. The explicit groups keep
       # those suites compiled out.
-      - run: cargo clippy --locked --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/fixture -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/all-drivers -- -D warnings
 
   tests:
     needs: docs-only
@@ -364,7 +364,7 @@ jobs:
             *" --workspace "* | *" -p agents-hub "*) groups+=(agents-hub/all-drivers) ;;
           esac
           case " $args " in
-            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/fixture) ;;
+            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/all-drivers) ;;
           esac
           features=()
           if (( ${#groups[@]} )); then features=(--features "$(IFS=,; echo "${groups[*]}")"); fi
@@ -389,7 +389,7 @@ jobs:
             *" --workspace "* | *" -p agents-hub "*) groups+=(agents-hub/all-drivers) ;;
           esac
           case " $args " in
-            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/fixture) ;;
+            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/all-drivers) ;;
           esac
           features=()
           if (( ${#groups[@]} )); then features=(--features "$(IFS=,; echo "${groups[*]}")"); fi
@@ -423,7 +423,7 @@ jobs:
             *" --workspace "* | *" -p agents-hub "*) groups+=(agents-hub/all-drivers) ;;
           esac
           case " $args " in
-            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/fixture) ;;
+            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/all-drivers) ;;
           esac
           features=()
           if (( ${#groups[@]} )); then features=(--features "$(IFS=,; echo "${groups[*]}")"); fi
@@ -577,7 +577,7 @@ jobs:
             test)
               nsh test agents-hub.test.tsx
               cd ../..
-              cargo build --locked -p agents-hub-nshm --features fixture --bin nshm-latency-fixture
+              cargo build --locked -p agents-hub-dev --bin nshm-latency-fixture
               mkdir -p fixtures/agents-hub-consumer/target/debug
               install -m 755 target/debug/nshm-latency-fixture \
                 fixtures/agents-hub-consumer/target/debug/nshm-latency-fixture

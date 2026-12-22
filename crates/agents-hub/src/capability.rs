@@ -54,12 +54,15 @@ impl Capabilities {
 /// What a driver can prove about one capability on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CapabilitySupport {
     /// The driver implements the behavior over its runtime protocol today.
     Supported,
     /// The runtime protocol offers a surface this driver does not implement yet.
     NotImplemented,
     /// The runtime protocol cannot prove or carry the capability.
+    ///
+    /// For `host_auth`, this records an observed authentication-unavailable state.
     ProtocolUnsupported,
     /// Declared by the driver but not confirmed on this host.
     Unobserved,
@@ -88,6 +91,7 @@ impl CapabilitySupport {
 
 /// PureReasoning-scoped support levels for the demoted seal and attestation capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PureReasoningSupport {
     /// The session reports an empty tool surface before the prompt.
     pub zero_tool_seal: CapabilitySupport,
@@ -96,6 +100,18 @@ pub struct PureReasoningSupport {
 }
 
 impl PureReasoningSupport {
+    /// Creates explicit PureReasoning support levels.
+    #[must_use]
+    pub const fn new(
+        zero_tool_seal: CapabilitySupport,
+        destination_attestation: CapabilitySupport,
+    ) -> Self {
+        Self {
+            zero_tool_seal,
+            destination_attestation,
+        }
+    }
+
     /// Returns a set with both levels set to `level`.
     #[must_use]
     pub const fn all(level: CapabilitySupport) -> Self {
@@ -115,12 +131,19 @@ impl PureReasoningSupport {
 
 /// StructuredShot-scoped support for schema-constrained output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct StructuredShotSupport {
     /// The session returns a response matching the requested JSON Schema.
     pub output_schema: CapabilitySupport,
 }
 
 impl StructuredShotSupport {
+    /// Creates an explicit structured-output support level.
+    #[must_use]
+    pub const fn new(output_schema: CapabilitySupport) -> Self {
+        Self { output_schema }
+    }
+
     /// Returns a support set with the output schema level set to `level`.
     #[must_use]
     pub const fn all(level: CapabilitySupport) -> Self {
@@ -514,8 +537,6 @@ mod tests {
                 CatalogSource::OmpRpcAvailableModels,
                 CatalogSource::KimiProviderList,
                 CatalogSource::OpencodeModels,
-                CatalogSource::DshDriverProfile,
-                CatalogSource::Fixture,
             ] {
                 assert_eq!(
                     driver.supports_catalog(source),

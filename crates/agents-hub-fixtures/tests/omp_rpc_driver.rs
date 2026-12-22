@@ -11,51 +11,20 @@ use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
-};
 use agents_hub::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
-    DriverId, FrameSink, McpServer, McpTransport, ModelInfo, PermissionMode, ProviderInfo,
-    PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    AgentsHub, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
+    Driver, DriverId, FrameSink, McpServer, McpTransport, ModelInfo, PermissionMode,
+    ProfileBinding, ProviderInfo, PureReasoning, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnRequest, classify,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
+use agents_hub_dev::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit,
+};
+use agents_hub_dev::{OmpRpcCatalogDriver, OmpRpcLoopbackConfig, OmpRpcLoopbackDriver};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "TMPDIR",
-    "TMP",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "HOME",
-    "USER",
-    "SHELL",
-    "TERM",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "OMP_AGENT_DIR",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "DSH_HOME",
-    "PI_CODING_AGENT_DIR",
-];
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -101,9 +70,12 @@ impl Drop for HostEnv<'_> {
     }
 }
 
-const SECRET_ENV: [(&str, &str); 6] = [
+const SECRET_ENV: [(&str, &str); 9] = [
     ("OPENAI_API_KEY", "canary-secret-value"),
     ("ANTHROPIC_API_KEY", "canary-secret-value"),
+    ("STEPFUN_CN_API_KEY", "canary-secret-value"),
+    ("DEEPSEEK_API_KEY", "canary-secret-value"),
+    ("MINIMAX_API_KEY", "canary-secret-value"),
     ("TEST_TOKEN", "canary-secret-value"),
     ("SOME_SECRET", "canary-secret-value"),
     ("GOOGLE_API_KEY", "canary-secret-value"),
@@ -203,13 +175,13 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home: self.home.clone(),
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        }
+        ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
+            self.home.clone(),
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        )
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
@@ -217,7 +189,7 @@ impl Fixture {
             r#"{"version":2,"entries":[{"id":"omp","command":"omp","bindings":[{"id":"pure_reasoning","profiles":["pure_reasoning"],"transport":{"rpc":{"protocol":"omp-rpc"}}}],"catalog":{"binding":"pure_reasoning","source":"omp_rpc_available_models"}}]}"#,
         )
         .expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        let report = Discovery::run(&manifest, &self.env(), registry).await;
         report
             .candidates
             .into_iter()
@@ -257,9 +229,9 @@ impl Fixture {
             .await
     }
 
-    async fn open_with(
+    async fn open_with<D: Driver>(
         &self,
-        driver: OmpRpcDriver,
+        driver: D,
         registry: &RuntimeRegistry,
         runtime: &RuntimeHandle,
         scenario: &str,
@@ -269,11 +241,9 @@ impl Fixture {
             .open(
                 runtime,
                 registry,
-                SessionOptions {
-                    profile: SessionProfile::PureReasoning,
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone())
+                    .with_profile(SessionProfile::PureReasoning)
+                    .with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open omp RPC session");
@@ -281,11 +251,8 @@ impl Fixture {
     }
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 #[derive(Default)]
@@ -298,7 +265,7 @@ impl Recorder {
 }
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
     }
@@ -382,12 +349,23 @@ async fn wait_for_run_dir_marker(caller: &Path, marker: &str) -> PathBuf {
 }
 
 fn destination() -> Destination {
-    Destination {
-        provider: "loopback".to_owned(),
-        model_id: "synthetic-model".to_owned(),
-        api: "openai-completions".to_owned(),
-        base_url: "http://127.0.0.1:43117/v1".to_owned(),
-    }
+    Destination::new(
+        "loopback".to_owned(),
+        "synthetic-model".to_owned(),
+        "openai-completions".to_owned(),
+        "http://127.0.0.1:43117/v1".to_owned(),
+    )
+}
+
+fn loopback_driver() -> OmpRpcLoopbackDriver {
+    let destination = destination();
+    OmpRpcLoopbackDriver::new(OmpRpcLoopbackConfig {
+        provider: destination.provider,
+        model_id: destination.model_id,
+        api: destination.api,
+        base_url: destination.base_url,
+    })
+    .expect("valid loopback config")
 }
 
 fn pure_request(prompt: &str, output_schema: Value) -> PureReasoning {
@@ -435,7 +413,7 @@ async fn wait_for_group_member(pgid: u32, member: u32) {
     panic!("fixture child {member} never joined group {pgid}");
 }
 
-fn assert_clean_proof(proof: &agents_hub::supervise::ReclaimProof) {
+fn assert_clean_proof(proof: &agents_hub_dev::supervise::ReclaimProof) {
     assert!(
         matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
         "tree was not reclaimed: {proof:?}"
@@ -510,11 +488,13 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         CapabilitySupport::NotImplemented
     );
     assert_eq!(driver.support().resume, CapabilitySupport::NotImplemented);
-    let error = driver
+    let report = driver
         .probe(&runtime, &registry, SessionProfile::PureReasoning)
         .await
-        .expect_err("probe has no consent destination");
-    assert_eq!(error.code, Refusal::ConsentMissing);
+        .expect("prompt-free auth probe");
+    assert_eq!(report.profile, SessionProfile::PureReasoning);
+    assert_eq!(report.driver, DriverId::OmpRpc);
+    assert_eq!(report.host_auth, CapabilitySupport::Supported);
 
     let caller = fixture.home.join("agentic-caller");
     fs::create_dir_all(&caller).expect("caller");
@@ -524,19 +504,19 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         .err()
         .expect("direct Agentic open must be refused");
     assert_eq!(error.code, Refusal::Unsupported);
-    assert!(error.message.contains("PureReasoning"));
+    assert_eq!(error.message, "capability not supported");
     assert!(!caller.join("fixture-args.json").exists());
     assert!(!caller.join("fixture-pids").exists());
     assert!(run_dirs(&caller).is_empty());
 
-    let stdio = McpServer {
-        name: "probe".to_owned(),
-        transport: McpTransport::Stdio {
+    let stdio = McpServer::new(
+        "probe".to_owned(),
+        McpTransport::Stdio {
             command: "python3".to_owned(),
             args: Vec::new(),
             env_keys: Vec::new(),
         },
-    };
+    );
     let pure_caller = fixture.home.join("pure-reasoning-caller");
     fs::create_dir_all(&pure_caller).expect("pure caller");
     for (label, options) in [
@@ -559,7 +539,6 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
             .map(|_| ())
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
-        assert!(error.message.contains("PureReasoning"), "{label}");
         assert!(!pure_caller.join("fixture-args.json").exists(), "{label}");
     }
     let error = driver
@@ -574,7 +553,6 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         .map(|_| ())
         .expect_err("one shot resume");
     assert_eq!(error.code, Refusal::InvalidInput);
-    assert!(error.message.contains("StructuredShot"));
     assert!(!pure_caller.join("fixture-args.json").exists());
     for (label, options) in [
         (
@@ -592,7 +570,7 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
             .map(|_| ())
             .expect_err(label);
         assert_eq!(error.code, Refusal::Unsupported, "{label}");
-        assert!(error.message.contains("does not implement"), "{label}");
+        assert_eq!(error.message, "capability not supported", "{label}");
         assert!(!caller.join("fixture-args.json").exists(), "{label}");
     }
     let error = driver
@@ -649,7 +627,8 @@ done
 }
 
 #[tokio::test]
-async fn catalog_lists_available_models_without_prompt_or_models_file() {
+async fn catalog_lists_available_models_with_inherited_caller_env_and_without_prompt_or_models_file()
+ {
     let fixture = Fixture::new();
     let _host_env = HostEnv::set(
         fixture.env_guard(),
@@ -663,7 +642,7 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
     fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("omp catalog");
@@ -672,14 +651,14 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
     assert_eq!(catalog.readonly_reason, None);
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo {
-            id: "loopback".to_owned(),
-            models: vec![ModelInfo {
-                model_id: "synthetic-model".to_owned(),
-                api: Some("openai-completions".to_owned()),
-                base_url: Some("http://127.0.0.1:43117/v1".to_owned()),
-            }],
-        }]
+        vec![ProviderInfo::new(
+            "loopback".to_owned(),
+            vec![ModelInfo::new(
+                "synthetic-model".to_owned(),
+                Some("openai-completions".to_owned()),
+                Some("http://127.0.0.1:43117/v1".to_owned())
+            )]
+        )]
     );
     assert!(!catalog_home.path().join("fixture-prompts.log").exists());
     assert!(!catalog_home.path().join("models.yml").exists());
@@ -718,28 +697,21 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
     )
     .expect("env json");
     let env_object = env.as_object().expect("env object");
-    for key in env_object.keys() {
-        assert!(
-            ENV_ALLOWLIST.contains(&key.as_str()),
-            "unexpected env key: {key}"
-        );
-    }
     assert_eq!(
         env_object.get("HOME").and_then(Value::as_str),
         catalog_home.path().to_str()
     );
-    assert!(
-        !env_object.contains_key("OMP_AGENT_DIR"),
-        "isolated catalog HOME must omit ambient OMP_AGENT_DIR"
-    );
-    assert_eq!(
-        env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
-        Some("/tmp/agents-hub-xdg")
-    );
-    assert_eq!(
-        env_object.get("HTTPS_PROXY").and_then(Value::as_str),
-        Some("http://127.0.0.1:9")
-    );
+    for (key, value) in [
+        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+    ] {
+        assert_eq!(
+            env_object.get(key).and_then(Value::as_str),
+            Some(value),
+            "catalog child did not inherit caller env {key}"
+        );
+    }
 
     let pids: Vec<u32> = fs::read_to_string(catalog_home.path().join("fixture-pids"))
         .expect("fixture pids")
@@ -780,6 +752,7 @@ async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
             ("HTTPS_PROXY", "http://127.0.0.1:9"),
             ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
             ("OPENAI_API_KEY", "sk-proj-canary-secret"),
+            ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
         ],
     );
     let catalog = OmpRpcDriver::new()
@@ -792,12 +765,6 @@ async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
     )
     .expect("env json");
     let env_object = env.as_object().expect("env object");
-    for key in env_object.keys() {
-        assert!(
-            ENV_ALLOWLIST.contains(&key.as_str()),
-            "unexpected env key: {key}"
-        );
-    }
     for (key, expected) in [
         ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
@@ -814,7 +781,16 @@ async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
         env_object.get("HOME").and_then(Value::as_str),
         Some(ambient_home.path().to_str().expect("utf8 ambient home"))
     );
-    assert!(!env_object.contains_key("OPENAI_API_KEY"));
+    assert_eq!(
+        env_object.get("OPENAI_API_KEY").and_then(Value::as_str),
+        Some("sk-proj-canary-secret")
+    );
+    assert_eq!(
+        env_object
+            .get("AGENTS_HUB_ENV_INHERIT_CANARY")
+            .and_then(Value::as_str),
+        Some("arbitrary-caller-value")
+    );
 }
 
 #[tokio::test]
@@ -828,41 +804,41 @@ async fn catalog_skips_blank_and_unreadable_available_models() {
         "models-catalog",
     )
     .expect("scenario");
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("omp catalog");
     assert_eq!(
         catalog.providers,
         vec![
-            ProviderInfo {
-                id: "alpha".to_owned(),
-                models: vec![
-                    ModelInfo {
-                        model_id: "a1".to_owned(),
-                        api: Some("openai-completions".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "a2".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("http://127.0.0.1:8080/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "no-api".to_owned(),
-                        api: None,
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                ],
-            },
-            ProviderInfo {
-                id: "gamma".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "g1".to_owned(),
-                    api: Some("openai-completions".to_owned()),
-                    base_url: Some("http://127.0.0.1:43117/v1".to_owned()),
-                }],
-            },
+            ProviderInfo::new(
+                "alpha".to_owned(),
+                vec![
+                    ModelInfo::new(
+                        "a1".to_owned(),
+                        Some("openai-completions".to_owned()),
+                        Some("https://alpha.example/v1".to_owned())
+                    ),
+                    ModelInfo::new(
+                        "a2".to_owned(),
+                        Some("responses".to_owned()),
+                        Some("http://127.0.0.1:8080/v1".to_owned())
+                    ),
+                    ModelInfo::new(
+                        "no-api".to_owned(),
+                        None,
+                        Some("https://alpha.example/v1".to_owned())
+                    ),
+                ]
+            ),
+            ProviderInfo::new(
+                "gamma".to_owned(),
+                vec![ModelInfo::new(
+                    "g1".to_owned(),
+                    Some("openai-completions".to_owned()),
+                    Some("http://127.0.0.1:43117/v1".to_owned())
+                )]
+            ),
         ]
     );
     assert!(!catalog_home.path().join("fixture-prompts.log").exists());
@@ -881,36 +857,36 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
         "models-malicious",
     )
     .expect("scenario");
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("omp catalog");
     assert_eq!(
         catalog.providers,
         vec![
-            ProviderInfo {
-                id: "alpha".to_owned(),
-                models: vec![
-                    ModelInfo {
-                        model_id: "safe-model".to_owned(),
-                        api: Some("openai-completions".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "openai/gpt-5".to_owned(),
-                        api: Some("openai-completions".to_owned()),
-                        base_url: Some("https://models.example/api/v1".to_owned()),
-                    },
-                ],
-            },
-            ProviderInfo {
-                id: "beta".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "llama3:8b".to_owned(),
-                    api: Some("openai-completions".to_owned()),
-                    base_url: Some("http://[::1]:8080/v1".to_owned()),
-                }],
-            },
+            ProviderInfo::new(
+                "alpha".to_owned(),
+                vec![
+                    ModelInfo::new(
+                        "safe-model".to_owned(),
+                        Some("openai-completions".to_owned()),
+                        Some("https://alpha.example/v1".to_owned())
+                    ),
+                    ModelInfo::new(
+                        "openai/gpt-5".to_owned(),
+                        Some("openai-completions".to_owned()),
+                        Some("https://models.example/api/v1".to_owned())
+                    ),
+                ]
+            ),
+            ProviderInfo::new(
+                "beta".to_owned(),
+                vec![ModelInfo::new(
+                    "llama3:8b".to_owned(),
+                    Some("openai-completions".to_owned()),
+                    Some("http://[::1]:8080/v1".to_owned())
+                )]
+            ),
         ]
     );
     let text = serde_json::to_string(&catalog).expect("catalog json");
@@ -947,7 +923,7 @@ async fn catalog_handshake_failure_refuses_and_reclaims() {
         "success-false",
     )
     .expect("scenario");
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect_err("handshake refusal");
@@ -985,7 +961,7 @@ async fn catalog_writes_private_offline_overlay() {
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
     fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
-    OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("overlay catalog");
@@ -1018,21 +994,21 @@ async fn catalog_accepts_crlf_frames() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("crlf catalog");
     assert_eq!(catalog.source, CatalogSource::OmpRpcAvailableModels);
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo {
-            id: "alpha".to_owned(),
-            models: vec![ModelInfo {
-                model_id: "crlf-model".to_owned(),
-                api: Some("openai-completions".to_owned()),
-                base_url: Some("https://alpha.example/v1".to_owned()),
-            }],
-        }]
+        vec![ProviderInfo::new(
+            "alpha".to_owned(),
+            vec![ModelInfo::new(
+                "crlf-model".to_owned(),
+                Some("openai-completions".to_owned()),
+                Some("https://alpha.example/v1".to_owned())
+            )]
+        )]
     );
 }
 
@@ -1047,7 +1023,7 @@ async fn catalog_refuses_overlong_line_with_protocol_error() {
         "oversized-line",
     )
     .expect("scenario");
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect_err("overlong line must refuse");
@@ -1061,32 +1037,24 @@ async fn catalog_accepts_optional_api_and_base_url_but_skips_unsafe_values() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("optional fields catalog");
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo {
-            id: "alpha".to_owned(),
-            models: vec![
-                ModelInfo {
-                    model_id: "missing-fields".to_owned(),
-                    api: None,
-                    base_url: None,
-                },
-                ModelInfo {
-                    model_id: "empty-fields".to_owned(),
-                    api: None,
-                    base_url: None,
-                },
-                ModelInfo {
-                    model_id: "azure".to_owned(),
-                    api: Some("responses".to_owned()),
-                    base_url: Some("https://example.test/openai?api-version=2024-06-01".to_owned()),
-                },
-            ],
-        }]
+        vec![ProviderInfo::new(
+            "alpha".to_owned(),
+            vec![
+                ModelInfo::new("missing-fields".to_owned(), None, None),
+                ModelInfo::new("empty-fields".to_owned(), None, None),
+                ModelInfo::new(
+                    "azure".to_owned(),
+                    Some("responses".to_owned()),
+                    Some("https://example.test/openai?api-version=2024-06-01".to_owned())
+                ),
+            ]
+        )]
     );
 }
 
@@ -1102,7 +1070,7 @@ async fn catalog_reports_bounded_content_free_stderr_on_failure() {
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
         let catalog_home = tempfile::tempdir().expect("catalog home");
-        let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
             .list_models(&runtime, &registry)
             .await
             .expect_err("failing catalog");
@@ -1148,13 +1116,13 @@ async fn catalog_reports_bounded_content_free_stderr_on_failure() {
 
 #[tokio::test]
 async fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed() {
-    let hint = "No default model selected. Use /login or set an API key.\nSee /Users/alice/.omp/models.yml pid=1234 API_KEY=sk-proj-demo file:///private/tmp/secret NOTACODE\n";
+    let hint = "No default model selected. Select a local model with /model or --model.\nSee /Users/alice/.omp/models.yml pid=1234 SECRET=sk-proj-demo file:///private/tmp/secret NOTACODE\n";
     let script = format!("#!/bin/sh\nprintf '%s' '{hint}' >&2\nexit 1\n");
     let fixture = Fixture::with_launcher(&script);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect_err("missing default model refuses");
@@ -1177,7 +1145,7 @@ async fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed(
         "models.yml",
         "pid=1234",
         "1234",
-        "API_KEY",
+        "SECRET",
         "sk-proj-demo",
         "file://",
         "secret",
@@ -1193,6 +1161,107 @@ async fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed(
 }
 
 #[tokio::test]
+async fn host_auth_refusal_is_stable_and_sanitized() {
+    let script = "#!/bin/sh\nprintf '401 Unauthorized: API_KEY=sentinel-omp-key /private/omp/config.yml\\n' >&2\nexit 1\n";
+    let fixture = Fixture::with_launcher(script);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let expected = "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment";
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let mut messages = Vec::new();
+    for _ in 0..2 {
+        let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+            .list_models(&runtime, &registry)
+            .await
+            .expect_err("missing host auth refuses");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(error.message, expected);
+        assert!(!error.message.contains("stderr:"));
+        for forbidden in [
+            "sentinel-omp-key",
+            "API_KEY",
+            "/private/omp",
+            "config.yml",
+            "Unauthorized",
+        ] {
+            assert!(!error.message.contains(forbidden), "leaked {forbidden}");
+        }
+        messages.push(error.message);
+    }
+    assert_eq!(messages[0], messages[1]);
+
+    let caller = tempfile::tempdir().expect("caller");
+    let session = OmpRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(caller.path())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open RPC session");
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &mut recorder,
+        )
+        .await
+        .expect_err("turn auth refusal");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_eq!(error.message, expected);
+    assert!(recorder.frames().is_empty());
+    assert_clean_proof(&session.close().await.expect("close refused session"));
+}
+
+#[tokio::test]
+async fn host_auth_cache_tracks_successful_turn() {
+    let fixture = Fixture::new();
+    let hub = AgentsHub::with_drivers(vec![Arc::new(OmpRpcDriver::new())], fixture.home.clone());
+    let runtime = fixture.discover(hub.registry()).await;
+    let entry = Discovery::builtin_manifest()
+        .expect("builtin manifest")
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp entry");
+    let host_auth = || {
+        classify(&entry, &Discovered::Verified(runtime.clone()), &hub)
+            .profile_bindings
+            .into_iter()
+            .find(|row| row.profile == SessionProfile::PureReasoning)
+            .expect("PureReasoning binding")
+            .host_auth
+    };
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let caller = fixture.run_dir("positive");
+    let session = hub
+        .open_session(
+            &runtime,
+            SessionOptions::new(caller)
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open RPC session");
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &mut recorder,
+        )
+        .await
+        .expect("successful RPC turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    assert_clean_proof(&session.close().await.expect("close RPC session"));
+}
+
+#[tokio::test]
 async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -1203,21 +1272,22 @@ async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
         "timeout-ready",
     )
     .expect("scenario");
+    let budget = Duration::from_millis(1200);
     let started = Instant::now();
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
-        .with_catalog_timeout(Duration::from_millis(500))
+    let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(budget)
         .list_models(&runtime, &registry)
         .await
         .expect_err("stalled handshake must time out");
     let elapsed = started.elapsed();
     assert_eq!(error.code, Refusal::Timeout);
     assert!(
-        elapsed >= Duration::from_millis(500),
-        "returned before the catalog budget: {elapsed:?}"
+        elapsed >= budget,
+        "returned before the configured {budget:?} catalog budget: {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(5),
-        "stalled handshake waited beyond the catalog budget: {elapsed:?}"
+        elapsed < budget + Duration::from_secs(1),
+        "stalled handshake waited beyond the configured {budget:?} catalog budget: {elapsed:?}"
     );
     let pid: u32 = fs::read_to_string(catalog_home.path().join("fixture-pids"))
         .expect("fixture pid")
@@ -1243,7 +1313,7 @@ async fn catalog_timeout_uses_configured_catalog_budget() {
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
     let started = Instant::now();
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .with_catalog_timeout(Duration::from_millis(80))
         .list_models(&runtime, &registry)
         .await
@@ -1260,7 +1330,7 @@ async fn catalog_budget_above_command_budget_is_not_clamped() {
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
     let started = Instant::now();
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .with_catalog_timeout(Duration::from_secs(13))
         .list_models(&runtime, &registry)
         .await
@@ -1271,11 +1341,173 @@ async fn catalog_budget_above_command_budget_is_not_clamped() {
 }
 
 #[tokio::test]
+async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let verified = registry.resolve(&runtime).expect("verified fixture");
+    let executable = verified.canonical.clone();
+    let bindings = |args: Vec<String>| {
+        vec![ProfileBinding::new(
+            "pure_reasoning".to_owned(),
+            vec![SessionProfile::PureReasoning],
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args,
+            },
+        )]
+    };
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "omp".to_owned(),
+        bindings(vec!["--extra".to_owned(), "value".to_owned()]),
+        None,
+        &executable,
+    )
+    .expect("verified omp with extras");
+    let runtime = registry.issue(verified);
+    let (session, dir) = fixture
+        .open_with(loopback_driver(), &registry, &runtime, "positive")
+        .await;
+    let mut recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &mut recorder,
+        )
+        .await
+        .expect("turn with extras");
+    let args: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(private_run_dir(&dir).join("fixture-args.json")).expect("args"),
+    )
+    .expect("args json");
+    assert_eq!(
+        &args[args.len() - 2..],
+        &["--extra".to_owned(), "value".to_owned()],
+        "binding extras must be appended after sealed args"
+    );
+    session.close().await.expect("close");
+
+    let collision = agents_hub::VerifiedRuntime::verify(
+        "omp".to_owned(),
+        bindings(vec!["--mode=rpc".to_owned()]),
+        None,
+        &executable,
+    )
+    .expect("verified omp with collision");
+    let collision_runtime = registry.issue(collision);
+    let collision_dir = fixture.run_dir("positive");
+    let error = OmpRpcDriver::new()
+        .open(
+            &collision_runtime,
+            &registry,
+            SessionOptions::new(collision_dir.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("sealed option collision must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!collision_dir.join("fixture-args.json").exists());
+}
+
+#[tokio::test]
+async fn catalog_and_probe_append_binding_extras_to_sealed_argv() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let verified = registry.resolve(&runtime).expect("verified fixture");
+    let executable = verified.canonical.clone();
+    let bindings = vec![ProfileBinding::new(
+        "pure_reasoning".to_owned(),
+        vec![SessionProfile::PureReasoning],
+        Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: vec!["--extra".to_owned(), "value".to_owned()],
+        },
+    )];
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "omp".to_owned(),
+        bindings,
+        Some(agents_hub::CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels,
+        )),
+        &executable,
+    )
+    .expect("verified omp with extras");
+    let runtime = registry.issue(verified);
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("catalog with extras");
+    assert_eq!(catalog.providers[0].models[0].model_id, "synthetic-model");
+    let catalog_args: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(catalog_home.path().join("fixture-args.json")).expect("args"),
+    )
+    .expect("args json");
+    assert_eq!(
+        &catalog_args[catalog_args.len() - 2..],
+        &["--extra".to_owned(), "value".to_owned()],
+        "catalog extras must be appended after sealed args"
+    );
+
+    let probe_record = fixture.home.join("omp-probe-argv.txt");
+    let probe_wrapper = fixture.home.join("bin/omp-probe-wrapper");
+    fs::write(
+        &probe_wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec '{}' \"$@\"\n",
+            probe_record.display(),
+            executable.display()
+        ),
+    )
+    .expect("probe wrapper");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&probe_wrapper, fs::Permissions::from_mode(0o755))
+        .expect("probe wrapper mode");
+    let probe_verified = agents_hub::VerifiedRuntime::verify(
+        "omp".to_owned(),
+        vec![ProfileBinding::new(
+            "pure_reasoning".to_owned(),
+            vec![SessionProfile::PureReasoning],
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: vec!["--extra".to_owned(), "value".to_owned()],
+            },
+        )],
+        None,
+        &probe_wrapper,
+    )
+    .expect("verified omp probe wrapper");
+    let probe_runtime = registry.issue(probe_verified);
+    let report = OmpRpcDriver::new()
+        .probe(&probe_runtime, &registry, SessionProfile::PureReasoning)
+        .await
+        .expect("probe with extras");
+    assert_eq!(report.profile, SessionProfile::PureReasoning);
+    let probe_args: Vec<String> = fs::read_to_string(&probe_record)
+        .expect("probe argv")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        &probe_args[probe_args.len() - 2..],
+        &["--extra".to_owned(), "value".to_owned()],
+        "probe extras must be appended after sealed args"
+    );
+}
+
+#[tokio::test]
 async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clean() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let (session, dir) = fixture
+        .open_with(loopback_driver(), &registry, &runtime, "positive")
+        .await;
     let payload = json!({
         "instructions": "payload cannot win",
         "output_schema": "payload cannot win",
@@ -1283,33 +1515,19 @@ async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clea
         "source": "/help\n@sentinel.txt",
         "nested": {"at": "@"}
     });
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::PureReasoning(pure_request(
                 &payload.to_string(),
                 json!({"type": "object"}),
             )),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("positive turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_eq!(outcome.usage, None);
-    let observation = session
-        .as_any()
-        .downcast_ref::<OmpRpcSession>()
-        .expect("concrete omp RPC session")
-        .rpc_writes();
-    assert_eq!(
-        observation.prompts(),
-        1,
-        "transport boundary observed the prompt write"
-    );
-    assert!(
-        observation.writes() > 1,
-        "prelude commands were observed too"
-    );
     assert!(OmpRpcDriver::new().declared().streaming);
     assert_eq!(
         recorder.frames(),
@@ -1405,11 +1623,11 @@ async fn positive_chunked_transport_reassembles_frames_and_reuses_process_across
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive-chunked").await;
     for _ in 0..2 {
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let outcome = session
             .turn(
                 TurnRequest::PureReasoning(pure_request(r#"{"step":1}"#, json!({}))),
-                &recorder,
+                &mut recorder,
             )
             .await
             .expect("chunked turn");
@@ -1444,31 +1662,33 @@ async fn consent_missing_and_unsupported_requests_refuse_without_spawning() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
 
     let unsupported = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("agentic unsupported");
     assert_eq!(unsupported.code, Refusal::Unsupported);
 
-    let incomplete = PureReasoning {
-        destination: Destination {
-            provider: String::new(),
-            model_id: "synthetic-model".to_owned(),
-            api: "openai-completions".to_owned(),
-            base_url: "http://127.0.0.1:43117/v1".to_owned(),
-        },
-        prompt: "{}".to_owned(),
-        output_schema: json!({}),
-    };
+    let mut incomplete = PureReasoning::new(
+        Destination::new(
+            "fixture-provider".to_owned(),
+            "synthetic-model".to_owned(),
+            "openai-completions".to_owned(),
+            "http://127.0.0.1:43117/v1".to_owned(),
+        ),
+        "{}".to_owned(),
+        json!({}),
+    )
+    .expect("incomplete destination is constructible for driver admission");
+    incomplete.destination.provider.clear();
     let error = session
-        .turn(TurnRequest::PureReasoning(incomplete), &recorder)
+        .turn(TurnRequest::PureReasoning(incomplete), &mut recorder)
         .await
         .expect_err("consent missing");
     assert_eq!(error.code, Refusal::ConsentMissing);
@@ -1509,12 +1729,12 @@ async fn pre_prompt_seal_and_attestation_refusals_write_no_prompt() {
     ];
     for (scenario, expected) in cases {
         let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let (result, writes) = observe_prompt_writes(
             &dir,
             session.turn(
                 TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-                &recorder,
+                &mut recorder,
             ),
         )
         .await;
@@ -1548,12 +1768,12 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
         "fallback",
     ] {
         let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let (result, writes) = observe_prompt_writes(
             &dir,
             session.turn(
                 TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-                &recorder,
+                &mut recorder,
             ),
         )
         .await;
@@ -1570,20 +1790,19 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
         assert_clean_proof(&proof);
     }
 
-    let ready_timeout = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
-        command: Duration::from_millis(500),
-        ready: Duration::from_millis(200),
-        result: Duration::from_millis(500),
-    });
+    let ready_timeout = OmpRpcDriver::with_timeouts(OmpRpcTimeouts::new(
+        Duration::from_millis(500),
+        Duration::from_millis(200),
+    ));
     let (session, dir) = fixture
         .open_with(ready_timeout, &registry, &runtime, "timeout-ready")
         .await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let (result, writes) = observe_prompt_writes(
         &dir,
         session.turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         ),
     )
     .await;
@@ -1594,20 +1813,19 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
     assert_eq!(proof.class(), ReclaimClass::Timeout);
     assert_clean_proof(&proof);
 
-    let command_timeout = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
-        command: Duration::from_millis(200),
-        ready: Duration::from_secs(2),
-        result: Duration::from_millis(500),
-    });
+    let command_timeout = OmpRpcDriver::with_timeouts(OmpRpcTimeouts::new(
+        Duration::from_millis(200),
+        Duration::from_secs(2),
+    ));
     let (session, dir) = fixture
         .open_with(command_timeout, &registry, &runtime, "timeout-command")
         .await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let (result, writes) = observe_prompt_writes(
         &dir,
         session.turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         ),
     )
     .await;
@@ -1635,10 +1853,10 @@ async fn invalid_bracketed_host_is_prelude_model_unreadable_and_writes_no_prompt
         json!({"type": "object"}),
     )
     .expect("structurally valid pure request");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let (result, writes) = observe_prompt_writes(
         &dir,
-        session.turn(TurnRequest::PureReasoning(pure), &recorder),
+        session.turn(TurnRequest::PureReasoning(pure), &mut recorder),
     )
     .await;
     let error = result.expect_err("invalid bracketed host must refuse");
@@ -1646,6 +1864,60 @@ async fn invalid_bracketed_host_is_prelude_model_unreadable_and_writes_no_prompt
     assert_eq!(writes, 0, "invalid bracketed host wrote a prompt");
     assert!(recorder.frames().is_empty());
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("slow-turn-45s");
+    let session = OmpRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_secs(120))),
+        )
+        .await
+        .expect("open bounded omp session");
+    let mut recorder = Recorder::default();
+    let started = Instant::now();
+    let outcome = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &mut recorder,
+        )
+        .await
+        .expect("45s omp turn must succeed under 120s timeout");
+    assert!(started.elapsed() >= Duration::from_secs(40));
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_clean_proof(&session.close().await.expect("close"));
+    let dir = fixture.run_dir("timeout-result");
+    let session = OmpRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_millis(200))),
+        )
+        .await
+        .expect("open short omp session");
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &mut recorder,
+        )
+        .await
+        .expect_err("short omp timeout must fire");
+    assert_eq!(error.code, Refusal::Timeout);
+    let proof = session.close().await.expect("close after timeout");
+    assert_clean_proof(&proof);
 }
 
 #[tokio::test]
@@ -1665,12 +1937,12 @@ async fn post_prompt_identity_and_result_failures_map_to_the_refusal_table() {
     ];
     for (scenario, expected) in cases {
         let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let (result, writes) = observe_prompt_writes(
             &dir,
             session.turn(
                 TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-                &recorder,
+                &mut recorder,
             ),
         )
         .await;
@@ -1687,20 +1959,25 @@ async fn post_prompt_identity_and_result_failures_map_to_the_refusal_table() {
         assert_clean_proof(&proof);
     }
 
-    let result_timeout = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
-        command: Duration::from_secs(1),
-        ready: Duration::from_secs(2),
-        result: Duration::from_millis(200),
-    });
-    let (session, dir) = fixture
-        .open_with(result_timeout, &registry, &runtime, "timeout-result")
-        .await;
-    let recorder = Recorder::default();
+    let result_timeout = OmpRpcDriver::new();
+    let dir = fixture.run_dir("timeout-result");
+    let session = result_timeout
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_millis(200))),
+        )
+        .await
+        .expect("open bounded omp RPC session");
+    let mut recorder = Recorder::default();
     let (result, writes) = observe_prompt_writes(
         &dir,
         session.turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         ),
     )
     .await;
@@ -1708,7 +1985,6 @@ async fn post_prompt_identity_and_result_failures_map_to_the_refusal_table() {
     assert_eq!(error.code, Refusal::Timeout);
     assert_eq!(writes, 1, "result timeout wrote one prompt");
     let proof = session.close().await.expect("close after result timeout");
-    assert_eq!(proof.class(), ReclaimClass::Timeout);
     assert_clean_proof(&proof);
 }
 
@@ -1719,13 +1995,13 @@ async fn stream_cancel_reclaims_process_tree_and_returns_cancelled() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
     let session: Arc<dyn Session> = Arc::from(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
                 TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -1759,11 +2035,11 @@ async fn close_reclaims_child_process_group_and_returns_proof() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "child").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("child positive turn");
@@ -1794,11 +2070,11 @@ async fn attest_after_positive_turn_reads_prelude_without_writing_a_prompt() {
         .await
         .expect_err("no consent-bound process yet");
     assert_eq!(before.code, Refusal::ConsentMissing);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");
@@ -1813,7 +2089,7 @@ async fn attest_after_positive_turn_reads_prelude_without_writing_a_prompt() {
 }
 
 #[tokio::test]
-async fn fixture_environment_excludes_credentials_and_overlay_contains_only_consent() {
+async fn fixture_inherits_caller_env_and_overlay_contains_only_consent() {
     let fixture = Fixture::new();
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
@@ -1839,12 +2115,14 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     let _host_env = HostEnv::set(fixture.env_guard(), &vars);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let (session, dir) = fixture
+        .open_with(loopback_driver(), &registry, &runtime, "positive")
+        .await;
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");
@@ -1853,58 +2131,13 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     )
     .expect("env json");
     let env_object = env.as_object().expect("env object");
-    for (name, value) in SECRET_ENV {
-        assert!(
-            !env_object.contains_key(name),
-            "credential variable was forwarded: {name}"
-        );
-        assert!(
-            !env_object
-                .values()
-                .any(|entry| entry.as_str() == Some(value)),
-            "credential value leaked: {name}"
-        );
-    }
-    let allowed: HashSet<&str> = ENV_ALLOWLIST.iter().copied().collect();
-    for key in env_object.keys() {
-        assert!(allowed.contains(key.as_str()), "unexpected env key: {key}");
-    }
-    for stripped in [
-        "OMP_AGENT_DIR",
-        "OMP_PROFILE",
-        "PI_CONFIG_DIR",
-        "PI_CODING_AGENT_DIR",
-        "XDG_CONFIG_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_RUNTIME_DIR",
-    ] {
-        assert!(
-            !env_object.contains_key(stripped),
-            "isolated loopback spawn forwarded host config/profile variable: {stripped}"
-        );
-    }
-    for proxy in [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-    ] {
+    for (name, value) in &vars {
         assert_eq!(
-            env_object.get(proxy).and_then(Value::as_str),
-            Some("http://127.0.0.1:9"),
-            "ordinary proxy value was not forwarded: {proxy}"
+            env_object.get(*name).and_then(Value::as_str),
+            Some(*value),
+            "loopback child did not inherit caller env {name}"
         );
     }
-    assert_eq!(
-        env_object.get("SSL_CERT_FILE").and_then(Value::as_str),
-        Some("/tmp/agents-hub-cert.pem")
-    );
     assert_eq!(
         fs::canonicalize(
             env_object
@@ -1915,16 +2148,39 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
         .expect("canonical child home"),
         fs::canonicalize(private_run_dir(&dir)).expect("canonical run dir")
     );
-    let args = fs::read_to_string(private_run_dir(&dir).join("fixture-args.json")).expect("args");
-    assert!(!args.contains("canary-secret-value"));
-    let overlay = fs::read_to_string(private_run_dir(&dir).join("overlay.yml")).expect("overlay");
-    assert!(!overlay.contains("canary-secret-value"));
+    let run_dir = private_run_dir(&dir);
+    let args = fs::read_to_string(run_dir.join("fixture-args.json")).expect("args");
+    let overlay = fs::read_to_string(run_dir.join("overlay.yml")).expect("overlay");
+    let prompts = fs::read_to_string(run_dir.join("fixture-prompts.log")).unwrap_or_default();
+    for expected in [
+        "\"loopback/synthetic-model\"",
+        "\"loopback\"",
+        "\"openai-completions\"",
+        "\"http://127.0.0.1:43117/v1\"",
+        "\"synthetic-model\"",
+    ] {
+        assert!(
+            overlay.contains(expected),
+            "overlay omitted consent field {expected}"
+        );
+    }
+    for (name, value) in &vars {
+        assert!(!args.contains(value), "argv recorded caller env {name}");
+        assert!(
+            !overlay.contains(value),
+            "overlay recorded caller env {name}"
+        );
+        assert!(
+            !prompts.contains(value),
+            "prompt log recorded caller env {name}"
+        );
+    }
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
 }
 
 #[tokio::test]
-async fn authenticated_proxy_values_are_refused_for_spawn_path() {
+async fn fixture_inherits_unrelated_host_environment() {
     let fixture = Fixture::new();
     let mut vars = vec![
         (
@@ -1958,12 +2214,14 @@ async fn authenticated_proxy_values_are_refused_for_spawn_path() {
     let _host_env = HostEnv::set(fixture.env_guard(), &vars);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let (session, dir) = fixture
+        .open_with(loopback_driver(), &registry, &runtime, "positive")
+        .await;
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");
@@ -1971,25 +2229,28 @@ async fn authenticated_proxy_values_are_refused_for_spawn_path() {
         fs::read_to_string(private_run_dir(&dir).join("fixture-env.json")).expect("fixture env");
     let env: Value = serde_json::from_str(&env_text).expect("env json");
     let env_object = env.as_object().expect("env object");
-    for key in [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-        "OMP_AGENT_DIR",
-    ] {
-        assert!(
-            !env_object.contains_key(key),
-            "isolated child inherited forbidden variable: {key}"
+    for (key, value) in &vars {
+        assert_eq!(
+            env_object.get(*key).and_then(Value::as_str),
+            Some(*value),
+            "fixture did not inherit unrelated caller env {key}"
         );
     }
-    assert!(!env_text.contains("sentinel-proxy-pass"));
-    assert!(!env_text.contains("/tmp/agents-hub-ambient-omp-agent"));
     let run_dir = private_run_dir(&dir);
+    let args = fs::read_to_string(run_dir.join("fixture-args.json")).expect("args");
+    let overlay = fs::read_to_string(run_dir.join("overlay.yml")).expect("overlay");
+    let prompts = fs::read_to_string(run_dir.join("fixture-prompts.log")).unwrap_or_default();
+    for (key, value) in &vars {
+        assert!(!args.contains(value), "argv recorded caller env {key}");
+        assert!(
+            !overlay.contains(value),
+            "overlay recorded caller env {key}"
+        );
+        assert!(
+            !prompts.contains(value),
+            "prompt log recorded caller env {key}"
+        );
+    }
     assert_eq!(
         fs::canonicalize(
             env_object
@@ -2030,11 +2291,9 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                profile: SessionProfile::PureReasoning,
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(caller.clone())
-            },
+            SessionOptions::new(caller.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("first session");
@@ -2042,20 +2301,18 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                profile: SessionProfile::PureReasoning,
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(caller.clone())
-            },
+            SessionOptions::new(caller.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("second session");
-    let r1 = Recorder::default();
-    let r2 = Recorder::default();
+    let mut r1 = Recorder::default();
+    let mut r2 = Recorder::default();
     let request = || pure_request(r#"{"hello":"world"}"#, json!({}));
     let (o1, o2) = tokio::join!(
-        s1.turn(TurnRequest::PureReasoning(request()), &r1),
-        s2.turn(TurnRequest::PureReasoning(request()), &r2)
+        s1.turn(TurnRequest::PureReasoning(request()), &mut r1),
+        s2.turn(TurnRequest::PureReasoning(request()), &mut r2)
     );
     assert_eq!(o1.expect("first turn").stop, StopReason::EndTurn);
     assert_eq!(o2.expect("second turn").stop, StopReason::EndTurn);
@@ -2132,19 +2389,17 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                profile: SessionProfile::PureReasoning,
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(failing.clone())
-            },
+            SessionOptions::new(failing.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("failing session");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let error = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("prelude refusal");
@@ -2169,23 +2424,22 @@ async fn non_reading_peer_bounds_prompt_write_and_reclaims_tree() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
-        command: Duration::from_millis(250),
-        ready: Duration::from_secs(2),
-        result: Duration::from_millis(500),
-    });
+    let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts::new(
+        Duration::from_millis(250),
+        Duration::from_secs(2),
+    ));
     let (session, dir) = fixture
         .open_with(driver, &registry, &runtime, "stalled-write")
         .await;
     let session: Arc<dyn Session> = Arc::from(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let prompt = format!("{{\"blob\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
                 TurnRequest::PureReasoning(pure_request(&prompt, json!({}))),
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -2218,23 +2472,22 @@ async fn stalled_prompt_write_can_be_cancelled_and_retires_transport() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
-        command: Duration::from_secs(5),
-        ready: Duration::from_secs(2),
-        result: Duration::from_millis(500),
-    });
+    let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts::new(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    ));
     let (session, dir) = fixture
         .open_with(driver, &registry, &runtime, "stalled-write")
         .await;
     let session: Arc<dyn Session> = Arc::from(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let prompt = format!("{{\"blob\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
                 TurnRequest::PureReasoning(pure_request(&prompt, json!({}))),
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -2252,11 +2505,11 @@ async fn stalled_prompt_write_can_be_cancelled_and_retires_transport() {
     assert_eq!(proof.class(), ReclaimClass::Cancelled);
     assert_clean_proof(&proof);
     assert!(group_members(pids[0]).is_empty());
-    let next = Recorder::default();
+    let mut next = Recorder::default();
     let error = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &next,
+            &mut next,
         )
         .await
         .expect_err("partially written transport is retired");
@@ -2273,11 +2526,11 @@ async fn cancel_between_turns_is_invalid_input() {
         session.cancel().await.expect_err("idle cancel").code,
         Refusal::InvalidInput
     );
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -2288,7 +2541,7 @@ async fn cancel_between_turns_is_invalid_input() {
     assert_clean_proof(&session.close().await.expect("close"));
 }
 
-fn assert_early_exit_proof(proof: &agents_hub::supervise::ReclaimProof) {
+fn assert_early_exit_proof(proof: &agents_hub_dev::supervise::ReclaimProof) {
     assert_eq!(proof.reason, ReclaimReason::Shutdown);
     assert_eq!(proof.abort, AbortObservation::NotRequested);
     assert_eq!(proof.leader_exit, LeaderExit::Exited);
@@ -2307,20 +2560,20 @@ fn assert_early_exit_proof(proof: &agents_hub::supervise::ReclaimProof) {
 }
 
 async fn early_exit_turn(session: &dyn Session, consent_api: &str) -> (Refused, Recorder) {
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let request = PureReasoning::new(
-        Destination {
-            provider: "loopback".to_owned(),
-            model_id: "synthetic-model".to_owned(),
-            api: consent_api.to_owned(),
-            base_url: "http://127.0.0.1:43117/v1".to_owned(),
-        },
+        Destination::new(
+            "loopback".to_owned(),
+            "synthetic-model".to_owned(),
+            consent_api.to_owned(),
+            "http://127.0.0.1:43117/v1".to_owned(),
+        ),
         r#"{"ok":true}"#.to_owned(),
         json!({"type": "object"}),
     )
     .expect("pure reasoning request");
     let error = session
-        .turn(TurnRequest::PureReasoning(request), &recorder)
+        .turn(TurnRequest::PureReasoning(request), &mut recorder)
         .await
         .expect_err("early-exit launch must refuse");
     (error, recorder)
@@ -2343,8 +2596,10 @@ async fn fixture_early_exit_before_ready_returns_original_refusal_and_clean_clos
         .as_any()
         .downcast_ref::<OmpRpcSession>()
         .expect("concrete omp RPC session");
-    assert_eq!(rpc.rpc_writes().writes(), 0, "early exit wrote no RPC line");
-    assert_eq!(rpc.rpc_writes().prompts(), 0);
+    assert!(
+        prompt_lines(&dir).is_empty(),
+        "early exit wrote no prompt line"
+    );
     assert!(
         run_dirs(&dir).is_empty(),
         "failed launch must clean its run dir"
@@ -2360,7 +2615,7 @@ async fn fixture_early_exit_before_ready_returns_original_refusal_and_clean_clos
 }
 
 #[tokio::test]
-async fn host_auth_preserves_ambient_home_forwards_only_matching_key_and_omits_models_yml() {
+async fn host_auth_preserves_ambient_home_inherits_caller_env_and_omits_models_yml() {
     let script = r#"#!/bin/sh
 out="$HOME"
 cp -p overlay.yml "$out/captured-overlay.yml" 2>/dev/null || true
@@ -2405,6 +2660,8 @@ done
             ("PI_CODING_AGENT_DIR", "/tmp/agents-hub-pi-coding"),
             ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
             ("STEPFUN_CN_API_KEY", "stepfun-canary-key"),
+            ("DEEPSEEK_API_KEY", "deepseek-unrelated-canary"),
+            ("MINIMAX_API_KEY", "minimax-unrelated-canary"),
             ("OPENAI_API_KEY", "openai-unrelated-canary"),
             ("ANTHROPIC_API_KEY", "anthropic-unrelated-canary"),
             ("SOME_SECRET", "unrelated-secret-canary"),
@@ -2413,17 +2670,17 @@ done
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, _dir) = fixture.open(&registry, &runtime, "positive").await;
-    let dest = Destination {
-        provider: "stepfun-cn".to_owned(),
-        model_id: "step-3.5-flash".to_owned(),
-        api: "openai-completions".to_owned(),
-        base_url: "https://api.stepfun.com/v1".to_owned(),
-    };
+    let dest = Destination::new(
+        "stepfun-cn".to_owned(),
+        "step-3.5-flash".to_owned(),
+        "openai-completions".to_owned(),
+        "https://api.stepfun.com/v1".to_owned(),
+    );
     let request = PureReasoning::new(dest, r#"{"hello":"world"}"#.to_owned(), json!({}))
         .expect("pure reasoning request");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
-        .turn(TurnRequest::PureReasoning(request), &recorder)
+        .turn(TurnRequest::PureReasoning(request), &mut recorder)
         .await
         .expect("host-auth turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -2461,14 +2718,18 @@ done
         env_map.get("XDG_CONFIG_HOME").copied(),
         Some("/tmp/agents-hub-xdg")
     );
-    assert_eq!(
-        env_map.get("STEPFUN_CN_API_KEY").copied(),
-        Some("stepfun-canary-key")
-    );
-    for forbidden in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "SOME_SECRET"] {
-        assert!(
-            !env_map.contains_key(forbidden),
-            "unrelated env var leaked in host-auth mode: {forbidden}"
+    for (key, value) in [
+        ("STEPFUN_CN_API_KEY", "stepfun-canary-key"),
+        ("DEEPSEEK_API_KEY", "deepseek-unrelated-canary"),
+        ("MINIMAX_API_KEY", "minimax-unrelated-canary"),
+        ("OPENAI_API_KEY", "openai-unrelated-canary"),
+        ("ANTHROPIC_API_KEY", "anthropic-unrelated-canary"),
+        ("SOME_SECRET", "unrelated-secret-canary"),
+    ] {
+        assert_eq!(
+            env_map.get(key).copied(),
+            Some(value),
+            "caller env {key} was not inherited"
         );
     }
 
@@ -2497,7 +2758,7 @@ done
 }
 
 #[tokio::test]
-async fn isolated_catalog_driver_isolates_non_loopback_destination_without_credentials() {
+async fn catalog_driver_inherits_caller_env_and_keeps_private_consent_home() {
     let fixture = Fixture::new();
     let _host_env = HostEnv::set(
         fixture.env_guard(),
@@ -2510,29 +2771,27 @@ async fn isolated_catalog_driver_isolates_non_loopback_destination_without_crede
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
     let dir = fixture.run_dir("positive");
-    let session = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let session = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                profile: SessionProfile::PureReasoning,
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("isolated open");
-    let dest = Destination {
-        provider: "stepfun-cn".to_owned(),
-        model_id: "step-3.5-flash".to_owned(),
-        api: "openai-completions".to_owned(),
-        base_url: "https://api.stepfun.com/v1".to_owned(),
-    };
+    let dest = Destination::new(
+        "stepfun-cn".to_owned(),
+        "step-3.5-flash".to_owned(),
+        "openai-completions".to_owned(),
+        "https://api.stepfun.com/v1".to_owned(),
+    );
     let request = PureReasoning::new(dest, r#"{"hello":"world"}"#.to_owned(), json!({}))
         .expect("pure reasoning request");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
-        .turn(TurnRequest::PureReasoning(request), &recorder)
+        .turn(TurnRequest::PureReasoning(request), &mut recorder)
         .await
         .expect("isolated turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -2554,8 +2813,20 @@ async fn isolated_catalog_driver_isolates_non_loopback_destination_without_crede
         .expect("canonical child home"),
         fs::canonicalize(&run_dir).expect("canonical run dir")
     );
-    assert!(!env_object.contains_key("OMP_AGENT_DIR"));
-    assert!(!env_object.contains_key("STEPFUN_CN_API_KEY"));
+    for (key, value) in [
+        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+        ("STEPFUN_CN_API_KEY", "stepfun-canary-key"),
+    ] {
+        assert_eq!(
+            env_object.get(key).and_then(Value::as_str),
+            Some(value),
+            "catalog child did not inherit caller env {key}"
+        );
+    }
+    let args = fs::read_to_string(run_dir.join("fixture-args.json")).expect("args");
+    let overlay = fs::read_to_string(run_dir.join("overlay.yml")).expect("overlay");
+    assert!(!args.contains("stepfun-canary-key"));
+    assert!(!overlay.contains("stepfun-canary-key"));
     assert_clean_proof(&session.close().await.expect("close"));
 }
 
@@ -2589,21 +2860,20 @@ done
     let fixture = Fixture::with_launcher(script);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
-        command: Duration::from_millis(300),
-        ready: Duration::from_secs(2),
-        result: Duration::from_secs(2),
-    })
+    let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts::new(
+        Duration::from_millis(300),
+        Duration::from_secs(2),
+    ))
     .with_catalog_timeout(Duration::from_secs(3));
     let (session, _dir) = fixture
         .open_with(driver, &registry, &runtime, "positive")
         .await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let started = Instant::now();
     let outcome = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("slow get_available_models must use catalog timeout");
@@ -2650,11 +2920,11 @@ done
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, _dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");

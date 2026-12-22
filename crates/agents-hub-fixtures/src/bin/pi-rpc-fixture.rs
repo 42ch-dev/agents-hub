@@ -176,6 +176,47 @@ fn main() {
                             "data": {"disposition": "started"}
                         }),
                     ),
+                    "slow-turn-45s" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        std::thread::sleep(std::time::Duration::from_secs(45));
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "slow-turn"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_settled", "aborted": false}),
+                        );
+                    }
+                    "hang-turn" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        hang();
+                    }
                     "missing-settled" => {
                         send_line(
                             &mut out,

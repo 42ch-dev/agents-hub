@@ -76,8 +76,23 @@ name = "agents-hub-conformance"
 version = "0.1.0-alpha.0"
 dependencies = [
  "agents-hub",
+ "agents-hub-dev",
  "agents-hub-loopback",
  "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "agents-hub-dev"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "agents-hub",
+ "agents-hub-nshm",
+ "async-trait",
+ "nsh-core",
+ "rustix",
  "serde_json",
  "tempfile",
  "tokio",
@@ -89,6 +104,7 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "agent-client-protocol",
  "agents-hub",
+ "agents-hub-dev",
  "codex-codes",
  "serde",
  "serde_json",
@@ -102,6 +118,7 @@ name = "agents-hub-loopback"
 version = "0.1.0-alpha.0"
 dependencies = [
  "agents-hub",
+ "agents-hub-dev",
  "serde_json",
  "tempfile",
  "tokio",
@@ -112,6 +129,7 @@ name = "agents-hub-nshm"
 version = "0.1.0-alpha.0"
 dependencies = [
  "agents-hub",
+ "agents-hub-dev",
  "async-trait",
  "nsh-core",
  "serde_json",

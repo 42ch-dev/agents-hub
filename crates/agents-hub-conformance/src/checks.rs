@@ -12,16 +12,16 @@ use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,
-    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
-};
 use agents_hub::{
-    AgenticSession, Attestation, Capabilities, CapabilitySupport, Destination, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, ProbeReport, ProfileBinding, PureReasoning,
+    Attestation, Capabilities, CapabilitySupport, Destination, Driver, DriverId, FrameSink,
+    McpServer, McpTransport, PermissionMode, ProbeReport, ProfileBinding, PureReasoning,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
     SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
     TurnRequest, VerifiedRuntime,
+};
+use agents_hub_dev::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,
+    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -139,6 +139,7 @@ fn driver_name(driver: DriverId) -> &'static str {
         DriverId::OmpRpc => "omp_rpc",
         DriverId::OmpStructuredShot => "omp_structured_shot",
         DriverId::PiRpc => "pi_rpc",
+        _ => "unknown",
     }
 }
 
@@ -212,7 +213,7 @@ fn build_runtime(
         },
         FixtureKind::Dsh => Transport::NativeSdk {
             sdk: Sdk::Dsh,
-            args: vec!["--profile".to_owned(), "sdk".to_owned()],
+            args: Vec::new(),
         },
         FixtureKind::OmpRpc => Transport::Rpc {
             protocol: "omp-rpc".to_owned(),
@@ -222,11 +223,11 @@ fn build_runtime(
     };
     let verified = VerifiedRuntime::verify(
         format!("conformance-{}", fixture_protocol(suite.config.fixture)),
-        vec![ProfileBinding {
-            id: profile.as_str().to_owned(),
-            profiles: vec![profile],
+        vec![ProfileBinding::new(
+            profile.as_str().to_owned(),
+            vec![profile],
             transport,
-        }],
+        )],
         None,
         &suite.binary,
     )
@@ -383,7 +384,7 @@ impl Session for TmpdirSession {
     fn turn<'life0, 'life1, 'async_trait>(
         &'life0 self,
         request: TurnRequest,
-        sink: &'life1 dyn FrameSink,
+        sink: &'life1 mut dyn FrameSink,
     ) -> Pin<Box<dyn Future<Output = Result<TurnOutcome, Refused>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -435,11 +436,10 @@ async fn open_driver(
         .open(
             runtime,
             registry,
-            SessionOptions {
-                profile: fixture_profile(suite.config.fixture),
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(temp.path().to_path_buf())
-            },
+            SessionOptions::new(temp.path().to_path_buf())
+                .with_profile(fixture_profile(suite.config.fixture))
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(suite.config.deadline)),
         )
         .await
         .map_err(|error| error.code);
@@ -493,26 +493,27 @@ fn prompt_count(temp: &TempDir) -> usize {
         .unwrap_or(0)
 }
 
+#[derive(Clone)]
 struct RecordingSink {
-    frames: Mutex<Vec<TurnFrame>>,
+    frames: Arc<Mutex<Vec<TurnFrame>>>,
     first_tx: Option<mpsc::UnboundedSender<()>>,
 }
 
 impl RecordingSink {
-    fn collector() -> Arc<Self> {
-        Arc::new(Self {
-            frames: Mutex::new(Vec::new()),
+    fn collector() -> Self {
+        Self {
+            frames: Arc::new(Mutex::new(Vec::new())),
             first_tx: None,
-        })
+        }
     }
 
-    fn with_signal() -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
+    fn with_signal() -> (Self, mpsc::UnboundedReceiver<()>) {
         let (first_tx, first_rx) = mpsc::unbounded_channel();
         (
-            Arc::new(Self {
-                frames: Mutex::new(Vec::new()),
+            Self {
+                frames: Arc::new(Mutex::new(Vec::new())),
                 first_tx: Some(first_tx),
-            }),
+            },
             first_rx,
         )
     }
@@ -526,7 +527,7 @@ impl RecordingSink {
 }
 
 impl FrameSink for RecordingSink {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         let first = match self.frames.lock() {
             Ok(mut frames) => {
                 let first = frames.is_empty();
@@ -545,10 +546,10 @@ impl FrameSink for RecordingSink {
 fn spawn_turn(
     session: Arc<dyn Session>,
     request: TurnRequest,
-    sink: Arc<RecordingSink>,
+    mut sink: RecordingSink,
 ) -> JoinHandle<Result<TurnOutcome, Refused>> {
     tokio::spawn(async move {
-        let sink_ref: &dyn FrameSink = sink.as_ref();
+        let sink_ref: &mut dyn FrameSink = &mut sink;
         session.turn(request, sink_ref).await
     })
 }
@@ -623,15 +624,15 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
     let uid = fs::metadata(&home)
         .map(|metadata| metadata.uid())
         .unwrap_or(0);
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
         home,
         uid,
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let registry = RuntimeRegistry::new();
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&manifest, &env, &registry).await;
     let clean_batches = report
         .answers
         .iter()
@@ -718,31 +719,6 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
     let started = Instant::now();
     let declared = suite.driver.declared();
     let profile = fixture_profile(suite.config.fixture);
-    if suite.config.fixture == FixtureKind::OmpRpc {
-        let error = suite
-            .driver
-            .probe(&runtime, &registry, profile)
-            .await
-            .expect_err("omp RPC probe requires a consent destination");
-        if error.code != Refusal::ConsentMissing {
-            return Err(error.code);
-        }
-        let prompts = prompt_count(&temp);
-        if prompts != 0 {
-            return Err(Refusal::ProtocolError);
-        }
-        return Ok(vec![
-            format!("driver={}", driver_name(suite.config.driver)),
-            "probe=CONSENT_MISSING".to_owned(),
-            "handshake=requires_consent".to_owned(),
-            format!(
-                "negotiated={}",
-                capabilities_summary(&Capabilities::default())
-            ),
-            format!("declared={}", capabilities_summary(&declared)),
-            format!("prompt_writes={prompts}"),
-        ]);
-    }
     let report = suite
         .driver
         .probe(&runtime, &registry, profile)
@@ -770,6 +746,7 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
     Ok(vec![
         format!("driver={}", driver_name(report.driver)),
         format!("handshake_ms={}", started.elapsed().as_millis()),
+        format!("host_auth={}", report.host_auth.as_str()),
         format!("negotiated={}", capabilities_summary(&report.negotiated)),
         format!("declared={}", capabilities_summary(&declared)),
         format!("prompt_writes={prompts}"),
@@ -810,8 +787,8 @@ async fn stream_pipeline(
     temp: &TempDir,
     frames: usize,
 ) -> Result<Vec<String>, Refusal> {
-    let sink = RecordingSink::collector();
-    let sink_ref: &dyn FrameSink = sink.as_ref();
+    let mut sink = RecordingSink::collector();
+    let sink_ref: &mut dyn FrameSink = &mut sink;
     let request = turn_request(suite.config.fixture, "stream")?;
     let outcome = session
         .turn(request, sink_ref)
@@ -1143,10 +1120,7 @@ fn timeout_target(suite: &Suite) -> Result<Suite, &'static str> {
                     suite,
                     FixtureKind::Dsh,
                     ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
-                        agents_hub::DshTimeouts {
-                            admission: deadline.max(Duration::from_secs(1)),
-                            request: deadline,
-                        },
+                        agents_hub::DshTimeouts::new(deadline),
                     )),
                     deadline,
                 ))
@@ -1163,11 +1137,10 @@ fn timeout_target(suite: &Suite) -> Result<Suite, &'static str> {
                     suite,
                     FixtureKind::OmpRpc,
                     ActiveDriver::OmpRpc(agents_hub::OmpRpcDriver::with_timeouts(
-                        agents_hub::OmpRpcTimeouts {
-                            command: Duration::from_secs(5),
-                            ready: Duration::from_secs(5),
-                            result: deadline,
-                        },
+                        agents_hub::OmpRpcTimeouts::new(
+                            Duration::from_secs(5),
+                            Duration::from_secs(5),
+                        ),
                     )),
                     deadline,
                 ))
@@ -1216,9 +1189,9 @@ async fn check_timeout(suite: &Suite) -> CheckOutcome {
             return CheckOutcome::fail(name, code, vec![format!("request={}", code.as_str())]);
         }
     };
-    let sink = RecordingSink::collector();
+    let mut sink = RecordingSink::collector();
     let outer_bound = deadline.saturating_add(Duration::from_secs(2));
-    let probe = probe_turn_deadline(outer_bound, session.turn(request, sink.as_ref())).await;
+    let probe = probe_turn_deadline(outer_bound, session.turn(request, &mut sink)).await;
     let prompts = prompt_count(&temp);
     let verdict = judge_timeout(deadline, probe, prompts);
     let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
@@ -1295,7 +1268,7 @@ async fn force_kill_cycles(
             std::ffi::OsString::from(ready_arg),
         ];
         let spawned = match Supervisor::new()
-            .spawn(SpawnSpec {
+            .spawn_isolated(SpawnSpec {
                 program: Path::new("/bin/sh"),
                 args: &args,
                 cwd: temp.path(),
@@ -1471,11 +1444,13 @@ fn proof_summary(proof: &ReclaimProof) -> String {
         TreeExit::ZombiesOnly => "zombies_only".to_owned(),
         TreeExit::Alive { survivors } => format!("alive_survivors={}", survivors.len()),
         TreeExit::Unverified => "unverified".to_owned(),
+        _ => "unknown".to_owned(),
     };
     let leader = match proof.leader_exit {
         LeaderExit::NotObserved => "not_observed",
         LeaderExit::Exited => "exited",
         LeaderExit::Gone => "gone",
+        _ => "unknown",
     };
     let cleanup = match &proof.cleanup {
         Cleanup::Done { escalated_to_kill } => {
@@ -1487,6 +1462,7 @@ fn proof_summary(proof: &ReclaimProof) -> String {
         }
         Cleanup::Failed { .. } => "failed",
         Cleanup::Skipped => "skipped",
+        _ => "unknown",
     };
     format!(
         "leader_exit={leader},tree_exit={tree},cleanup={cleanup},class={}",
@@ -1501,6 +1477,7 @@ fn reclaim_class_name(class: ReclaimClass) -> &'static str {
         ReclaimClass::Timeout => "timeout",
         ReclaimClass::DescendantsAlive => "descendants_alive",
         ReclaimClass::Unverified => "unverified",
+        _ => "unknown",
     }
 }
 
@@ -1609,20 +1586,16 @@ async fn unsupported_zero_tool_seal_evidence(
             r#"{"prompt":"seal-check"}"#.to_owned(),
             json!({"type": "object"}),
         ) {
-            Ok(pure) => pure,
+            Ok(pure) => Some(pure),
             Err(error) => {
                 outcome = Err(error.code);
-                PureReasoning {
-                    destination: fixture_destination(),
-                    prompt: "{}".to_owned(),
-                    output_schema: json!({}),
-                }
+                None
             }
         };
-        if outcome.is_ok() {
-            let sink = RecordingSink::collector();
+        if let Some(pure) = pure {
+            let mut sink = RecordingSink::collector();
             match session
-                .turn(TurnRequest::PureReasoning(pure), sink.as_ref())
+                .turn(TurnRequest::PureReasoning(pure), &mut sink)
                 .await
             {
                 Err(error) if error.code == Refusal::Unsupported => {}
@@ -1691,10 +1664,10 @@ async fn omp_zero_tool_seal(
                 ));
             }
         };
-        let sink = RecordingSink::collector();
+        let mut sink = RecordingSink::collector();
         let result = timeout(
             first_frame_bound(&suite.config),
-            session.turn(request, sink.as_ref()),
+            session.turn(request, &mut sink),
         )
         .await;
         let error = match result {
@@ -1789,10 +1762,10 @@ async fn omp_zero_tool_seal(
             ));
         }
     };
-    let sink = RecordingSink::collector();
+    let mut sink = RecordingSink::collector();
     let result = timeout(
         first_frame_bound(&suite.config),
-        session.turn(request, sink.as_ref()),
+        session.turn(request, &mut sink),
     )
     .await;
     let outcome = match result {
@@ -1893,12 +1866,12 @@ async fn check_zero_tool_seal(suite: &Suite) -> CheckOutcome {
 }
 
 fn fixture_destination() -> Destination {
-    Destination {
-        provider: "fixture-provider".to_owned(),
-        model_id: "fixture-model".to_owned(),
-        api: "fixture-api".to_owned(),
-        base_url: "http://127.0.0.1:9/v1".to_owned(),
-    }
+    Destination::new(
+        "fixture-provider".to_owned(),
+        "fixture-model".to_owned(),
+        "openai-completions".to_owned(),
+        "http://127.0.0.1:43117/v1".to_owned(),
+    )
 }
 
 #[derive(Default)]
@@ -1924,10 +1897,7 @@ impl Driver for AdmissionStub {
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
-        PureReasoningSupport {
-            zero_tool_seal: CapabilitySupport::Supported,
-            destination_attestation: CapabilitySupport::Supported,
-        }
+        PureReasoningSupport::new(CapabilitySupport::Supported, CapabilitySupport::Supported)
     }
 
     fn probe<'life0, 'life1, 'life2, 'async_trait>(
@@ -1963,34 +1933,28 @@ impl Driver for AdmissionStub {
 }
 
 async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
-    let stdio = McpServer {
-        name: "factory".to_owned(),
-        transport: McpTransport::Stdio {
+    let stdio = McpServer::new(
+        "factory".to_owned(),
+        McpTransport::Stdio {
             command: "fixture-mcp".to_owned(),
             args: Vec::new(),
             env_keys: Vec::new(),
         },
-    };
-    let http = McpServer {
-        name: "factory-http".to_owned(),
-        transport: McpTransport::Http {
+    );
+    let http = McpServer::new(
+        "factory-http".to_owned(),
+        McpTransport::Http {
             url: "https://fixture.invalid/mcp".to_owned(),
         },
-    };
-    let servers = vec![stdio.clone(), http.clone()];
-    let session = AgenticSession::new(servers.clone()).map_err(|error| error.code)?;
-    if session.mcp_servers() != servers.as_slice() {
-        return Err(Refusal::ProtocolError);
-    }
-
+    );
     let temp = tempfile::tempdir().map_err(|_| Refusal::Internal)?;
     let verified = VerifiedRuntime::verify(
         "conformance-admission".to_owned(),
-        vec![ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic, SessionProfile::PureReasoning],
-            transport: Transport::Acp { args: Vec::new() },
-        }],
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic, SessionProfile::PureReasoning],
+            Transport::Acp { args: Vec::new() },
+        )],
         None,
         &suite.binary,
     )
@@ -2004,7 +1968,7 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
             "selected_driver_mcp_injection={}",
             suite.driver.declared().mcp_injection
         ),
-        "agentic_session_mcp_servers=stored".to_owned(),
+        "mcp_admission=session_options".to_owned(),
     ];
     for (label, server) in [("stdio", stdio.clone()), ("http", http.clone())] {
         let options = SessionOptions::new(temp.path()).with_mcp_servers(vec![server]);
@@ -2031,12 +1995,12 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
         }
         _ => return Err(Refusal::ProtocolError),
     }
-    let bad = McpServer {
-        name: "bad name".to_owned(),
-        transport: McpTransport::Sse {
+    let bad = McpServer::new(
+        "bad name".to_owned(),
+        McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
         },
-    };
+    );
     let options = SessionOptions::new(temp.path()).with_mcp_servers(vec![bad]);
     match hub.open_session(&handle, options).await {
         Err(error) if error.code == Refusal::InvalidInput => {
@@ -2144,7 +2108,7 @@ async fn dsh_mcp_injection(
         suite,
         FixtureKind::Dsh,
         ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
-            agents_hub::DshTimeouts { admission, request },
+            agents_hub::DshTimeouts::new(request),
         )),
         deadline,
     );
@@ -2187,8 +2151,8 @@ async fn dsh_mcp_injection(
                 ));
             }
         };
-        let sink = RecordingSink::collector();
-        let probe = probe_refusal_turn(watchdog, session.turn(request, sink.as_ref())).await;
+        let mut sink = RecordingSink::collector();
+        let probe = probe_refusal_turn(watchdog, session.turn(request, &mut sink)).await;
         let prompts = prompt_count(&temp);
         let frames_empty = sink.frames().is_empty();
         let close = close_session(session.as_ref(), close_bound(&suite.config)).await;

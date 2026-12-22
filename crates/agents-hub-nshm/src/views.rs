@@ -1,20 +1,18 @@
 //! Opaque runtime, capability, discovery and refusal views for Native Shell.
 
-use agents_hub::catalog::{safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name};
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
-};
 use agents_hub::{
-    AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, CatalogSource, ClientInfo,
-    DriverId, McpServer, McpTransport, ModelCatalog, ModelInfo, ProfileBindingAdaptation,
-    ProviderInfo, PureReasoningSupport, Refusal, SessionProfile, StopReason, StructuredShotSupport,
+    AbortObservation, AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, Cleanup,
+    ClientInfo, DriverId, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelInfo,
+    ProfileBindingAdaptation, ProviderInfo, PureReasoningSupport, ReclaimClass, ReclaimProof,
+    ReclaimReason, Refusal, SessionProfile, StopReason, StructuredShotSupport, TreeExit,
     TurnOutcome,
 };
-use nsh_core::element::{JsError, JsObject, PropEnum};
+use nsh_core::element::{Arg, JsError, JsIn, JsObject, PropEnum, PropError, TsTypes};
 use serde_json::Value;
 
 /// Exact session profile selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum SessionProfileView {
     /// A resident multi-turn agent session.
     #[prop(rename = "agentic")]
@@ -27,12 +25,34 @@ pub enum SessionProfileView {
     StructuredShot,
 }
 
+impl OpenOptions {
+    /// Creates default factory options.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { cwd: None }
+    }
+
+    /// Replaces the isolated working directory.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: Option<String>) -> Self {
+        self.cwd = cwd;
+        self
+    }
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl From<SessionProfile> for SessionProfileView {
     fn from(profile: SessionProfile) -> Self {
         match profile {
             SessionProfile::Agentic => Self::Agentic,
             SessionProfile::PureReasoning => Self::PureReasoning,
             SessionProfile::StructuredShot => Self::StructuredShot,
+            _ => unreachable!("session profile projection must be updated"),
         }
     }
 }
@@ -50,6 +70,7 @@ impl From<SessionProfileView> for SessionProfile {
 /// PureReasoning-scoped support levels for seal and destination attestation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct PureReasoningSupportView {
     /// The session reports an empty tool surface before the prompt.
     pub zero_tool_seal: CapabilitySupport,
@@ -69,6 +90,7 @@ impl From<PureReasoningSupport> for PureReasoningSupportView {
 /// StructuredShot-scoped support for schema-constrained output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct StructuredShotSupportView {
     /// The session returns a response matching the requested JSON Schema.
     pub output_schema: CapabilitySupport,
@@ -85,6 +107,7 @@ impl From<StructuredShotSupport> for StructuredShotSupportView {
 /// Adaptation facts for one `(binding, profile)` row; no host details.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ProfileBindingView {
     /// Binding identifier.
     pub binding: String,
@@ -96,12 +119,52 @@ pub struct ProfileBindingView {
     pub reason: String,
     /// Registered driver identifier, when one serves the binding transport.
     pub driver: Option<String>,
+    /// Declared capabilities projected from the binding driver's support levels.
+    pub capabilities: CapabilityView,
+    /// Whether the binding driver accepts a per-session model override.
+    pub supports_model_selection: bool,
     /// Per-capability support levels for the binding driver.
     pub support: CapabilitySupportView,
     /// PureReasoning-scoped seal and attestation support levels.
     pub pure_reasoning_support: PureReasoningSupportView,
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupportView,
+    /// Host authentication observed for this runtime binding.
+    pub host_auth: HostAuthStatus,
+}
+
+impl ProbeView {
+    /// Creates one negotiated handshake view.
+    #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the locked public record"
+    )]
+    pub fn new(
+        runtime: RuntimeView,
+        driver: String,
+        profile: SessionProfileView,
+        negotiated: CapabilityView,
+        support: CapabilitySupportView,
+        supported_profiles: Vec<SessionProfileView>,
+        pure_reasoning_support: PureReasoningSupportView,
+        structured_shot_support: StructuredShotSupportView,
+        host_auth: HostAuthStatus,
+        handshake_ms: f64,
+    ) -> Self {
+        Self {
+            runtime,
+            driver,
+            profile,
+            negotiated,
+            support,
+            supported_profiles,
+            pure_reasoning_support,
+            structured_shot_support,
+            host_auth,
+            handshake_ms,
+        }
+    }
 }
 
 impl From<ProfileBindingAdaptation> for ProfileBindingView {
@@ -112,9 +175,12 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
             status: adaptation.status.as_str().to_owned(),
             reason: adaptation.reason.as_str().to_owned(),
             driver: adaptation.driver.map(driver_name).map(str::to_owned),
+            capabilities: adaptation.support.to_capabilities().into(),
+            supports_model_selection: adaptation.supports_model_selection,
             support: adaptation.support.into(),
             pure_reasoning_support: adaptation.pure_reasoning_support.into(),
             structured_shot_support: adaptation.structured_shot_support.into(),
+            host_auth: HostAuthStatus::from(adaptation.host_auth),
         }
     }
 }
@@ -122,6 +188,7 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
 /// Adaptation facts for one manifest entry; no host details.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct AdaptationView {
     /// Manifest entry identifier.
     pub entry: String,
@@ -158,8 +225,7 @@ impl From<Adaptation> for AdaptationView {
             catalog_available: adaptation.catalog_available,
             catalog_source: adaptation
                 .catalog_source
-                .map(catalog_source_name)
-                .map(str::to_owned),
+                .map(|source| source.as_str().to_owned()),
         }
     }
 }
@@ -177,6 +243,7 @@ pub struct SpellingView {
 /// Options accepted by the asynchronous factory.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct OpenOptions {
     /// Isolated working location for harness sessions.
     pub cwd: Option<String>,
@@ -185,6 +252,7 @@ pub struct OpenOptions {
 /// Optional ACP client identity supplied for the handshake.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ClientInfoView {
     /// Client implementation name.
     pub name: String,
@@ -195,6 +263,7 @@ pub struct ClientInfoView {
 /// Custom ACP agent registration input; host details stay in the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct AcpAgentSpecView {
     /// Stable entry identifier; unique within the hub.
     pub id: String,
@@ -204,34 +273,89 @@ pub struct AcpAgentSpecView {
     pub argv: Vec<String>,
     /// Optional client identity for the handshake.
     pub client_info: Option<ClientInfoView>,
-    /// Environment variable names forwarded from the host; values stay in the kernel.
-    pub env_keys: Vec<String>,
+}
+
+impl ClientInfoView {
+    /// Creates an ACP client identity view.
+    #[must_use]
+    pub fn new(name: String, version: String) -> Self {
+        Self { name, version }
+    }
+
+    /// Replaces the client implementation name.
+    #[must_use]
+    pub fn with_name(mut self, name: String) -> Self {
+        self.name = name;
+        self
+    }
+
+    /// Replaces the client implementation version.
+    #[must_use]
+    pub fn with_version(mut self, version: String) -> Self {
+        self.version = version;
+        self
+    }
+}
+
+impl AcpAgentSpecView {
+    /// Creates a custom ACP agent registration view.
+    #[must_use]
+    pub fn new(id: String, program: String) -> Self {
+        Self {
+            id,
+            program,
+            argv: Vec::new(),
+            client_info: None,
+        }
+    }
+
+    /// Replaces the stable entry identifier.
+    #[must_use]
+    pub fn with_id(mut self, id: String) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Replaces the agent program.
+    #[must_use]
+    pub fn with_program(mut self, program: String) -> Self {
+        self.program = program;
+        self
+    }
+
+    /// Replaces the argument vector.
+    #[must_use]
+    pub fn with_argv(mut self, argv: Vec<String>) -> Self {
+        self.argv = argv;
+        self
+    }
+
+    /// Replaces the optional client identity.
+    #[must_use]
+    pub fn with_client_info(mut self, client_info: Option<ClientInfoView>) -> Self {
+        self.client_info = client_info;
+        self
+    }
 }
 
 impl From<ClientInfoView> for ClientInfo {
     fn from(info: ClientInfoView) -> Self {
-        Self {
-            name: info.name,
-            version: info.version,
-        }
+        Self::new(info.name, info.version)
     }
 }
 
 impl From<AcpAgentSpecView> for AcpAgentSpec {
     fn from(spec: AcpAgentSpecView) -> Self {
-        Self {
-            id: spec.id,
-            program: spec.program,
-            argv: spec.argv,
-            client_info: spec.client_info.map(Into::into),
-            env_keys: spec.env_keys,
-        }
+        Self::new(spec.id, spec.program)
+            .with_argv(spec.argv)
+            .with_client_info(spec.client_info.map(Into::into))
     }
 }
 
 /// Opaque discovery facts; host runtime details stay in the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct DiscoveryView {
     /// Verified runtime handles deduplicated by handle, with canonical manifest entry ids.
     pub runtimes: Vec<RuntimeView>,
@@ -250,6 +374,7 @@ pub struct DiscoveryView {
 /// Negotiated handshake facts without host runtime details.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ProbeView {
     /// Runtime that completed the handshake.
     pub runtime: RuntimeView,
@@ -267,6 +392,8 @@ pub struct ProbeView {
     pub pure_reasoning_support: PureReasoningSupportView,
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupportView,
+    /// Host authentication observed by the probe or handshake.
+    pub host_auth: HostAuthStatus,
     /// Handshake duration in milliseconds.
     pub handshake_ms: f64,
 }
@@ -274,6 +401,7 @@ pub struct ProbeView {
 /// Consent-bound destination supplied by the consumer.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct DestinationView {
     /// Provider identifier.
     pub provider: String,
@@ -288,6 +416,7 @@ pub struct DestinationView {
 /// Model and optional provider override for an agentic or structured-shot session.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ModelSelectionView {
     /// Provider identifier; the runtime default applies when absent.
     pub provider: Option<String>,
@@ -295,12 +424,75 @@ pub struct ModelSelectionView {
     pub model_id: String,
 }
 
+impl DestinationView {
+    /// Creates a consent-bound destination view.
+    #[must_use]
+    pub fn new(provider: String, model_id: String, api: String, base_url: String) -> Self {
+        Self {
+            provider,
+            model_id,
+            api,
+            base_url,
+        }
+    }
+
+    /// Replaces the provider identifier.
+    #[must_use]
+    pub fn with_provider(mut self, provider: String) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    /// Replaces the pinned model identifier.
+    #[must_use]
+    pub fn with_model_id(mut self, model_id: String) -> Self {
+        self.model_id = model_id;
+        self
+    }
+
+    /// Replaces the API protocol identifier.
+    #[must_use]
+    pub fn with_api(mut self, api: String) -> Self {
+        self.api = api;
+        self
+    }
+
+    /// Replaces the upstream base URL.
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: String) -> Self {
+        self.base_url = base_url;
+        self
+    }
+}
+
+impl ModelSelectionView {
+    /// Creates a model selection using the runtime default provider.
+    #[must_use]
+    pub fn new(model_id: String) -> Self {
+        Self {
+            provider: None,
+            model_id,
+        }
+    }
+
+    /// Replaces the optional provider identifier.
+    #[must_use]
+    pub fn with_provider(mut self, provider: Option<String>) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    /// Replaces the exact model identifier.
+    #[must_use]
+    pub fn with_model_id(mut self, model_id: String) -> Self {
+        self.model_id = model_id;
+        self
+    }
+}
+
 impl From<ModelSelectionView> for agents_hub::ModelSelection {
     fn from(selection: ModelSelectionView) -> Self {
-        Self {
-            provider: selection.provider,
-            model_id: selection.model_id,
-        }
+        Self::new(selection.model_id).with_provider(selection.provider)
     }
 }
 
@@ -315,6 +507,7 @@ impl From<agents_hub::ModelSelection> for ModelSelectionView {
 
 /// MCP transport kind requested for an agentic session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum McpTransportView {
     /// Local stdio transport.
     #[prop(rename = "stdio")]
@@ -330,6 +523,7 @@ pub enum McpTransportView {
 /// One MCP server requested for an agentic session; secret values stay out of the view.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct McpServerView {
     /// Caller-visible server name.
     pub name: String,
@@ -343,6 +537,63 @@ pub struct McpServerView {
     pub env_keys: Option<Vec<String>>,
     /// Remote endpoint URL when the transport is HTTP or SSE.
     pub url: Option<String>,
+}
+
+impl McpServerView {
+    /// Creates one MCP server view.
+    #[must_use]
+    pub fn new(name: String, transport: McpTransportView) -> Self {
+        Self {
+            name,
+            transport,
+            program: None,
+            args: None,
+            env_keys: None,
+            url: None,
+        }
+    }
+
+    /// Replaces the caller-visible server name.
+    #[must_use]
+    pub fn with_name(mut self, name: String) -> Self {
+        self.name = name;
+        self
+    }
+
+    /// Replaces the transport kind.
+    #[must_use]
+    pub fn with_transport(mut self, transport: McpTransportView) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Replaces the optional stdio program.
+    #[must_use]
+    pub fn with_program(mut self, program: Option<String>) -> Self {
+        self.program = program;
+        self
+    }
+
+    /// Replaces the optional stdio arguments.
+    #[must_use]
+    pub fn with_args(mut self, args: Option<Vec<String>>) -> Self {
+        self.args = args;
+        self
+    }
+
+    /// Replaces the optional stdio environment variable names.
+    #[must_use]
+    pub fn with_env_keys(mut self, env_keys: Option<Vec<String>>) -> Self {
+        self.env_keys = env_keys;
+        self
+    }
+
+    /// Replaces the optional remote endpoint URL.
+    #[must_use]
+    pub fn with_url(mut self, url: Option<String>) -> Self {
+        self.url = url;
+        self
+    }
 }
 
 impl From<McpServerView> for McpServer {
@@ -360,20 +611,21 @@ impl From<McpServerView> for McpServer {
                 url: server.url.unwrap_or_default(),
             },
         };
-        Self {
-            name: server.name,
-            transport,
-        }
+        Self::new(server.name, transport)
     }
 }
 
 /// Closed permission mode for an agentic session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum PermissionMode {
     /// Reject every permission request the driver routes.
     DenyAll,
     /// Accept every permission request the driver routes.
     AllowAll,
+    /// Defer to the host's own permission behavior.
+    #[prop(rename = "default")]
+    Default,
 }
 
 impl From<PermissionMode> for agents_hub::PermissionMode {
@@ -381,6 +633,7 @@ impl From<PermissionMode> for agents_hub::PermissionMode {
         match mode {
             PermissionMode::DenyAll => Self::DenyAll,
             PermissionMode::AllowAll => Self::AllowAll,
+            PermissionMode::Default => Self::Default,
         }
     }
 }
@@ -390,6 +643,8 @@ impl From<agents_hub::PermissionMode> for PermissionMode {
         match mode {
             agents_hub::PermissionMode::DenyAll => Self::DenyAll,
             agents_hub::PermissionMode::AllowAll => Self::AllowAll,
+            agents_hub::PermissionMode::Default => Self::Default,
+            _ => unreachable!("permission mode projection must be updated"),
         }
     }
 }
@@ -397,9 +652,10 @@ impl From<agents_hub::PermissionMode> for PermissionMode {
 /// Exact session contract selector.
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ContractView {
     /// Requested profile.
-    pub profile: String,
+    pub profile: SessionProfileView,
     /// Optional permission mode for an agentic session; absent means deny all.
     pub permission_mode: Option<PermissionMode>,
     /// Working directory override for this session.
@@ -414,20 +670,125 @@ pub struct ContractView {
     pub mcp_servers: Option<Vec<McpServerView>>,
 }
 
+impl ContractView {
+    /// Creates an exact session contract.
+    #[must_use]
+    pub fn new(profile: SessionProfileView) -> Self {
+        Self {
+            profile,
+            permission_mode: None,
+            cwd: None,
+            timeout_ms: None,
+            model: None,
+            resume: None,
+            mcp_servers: None,
+        }
+    }
+
+    /// Replaces the requested profile.
+    #[must_use]
+    pub fn with_profile(mut self, profile: SessionProfileView) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Replaces the optional permission mode.
+    #[must_use]
+    pub fn with_permission_mode(mut self, permission_mode: Option<PermissionMode>) -> Self {
+        self.permission_mode = permission_mode;
+        self
+    }
+
+    /// Replaces the working directory override.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: Option<String>) -> Self {
+        self.cwd = cwd;
+        self
+    }
+
+    /// Replaces the one-turn timeout in milliseconds.
+    #[must_use]
+    pub fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Replaces the optional model selection.
+    #[must_use]
+    pub fn with_model(mut self, model: Option<ModelSelectionView>) -> Self {
+        self.model = model;
+        self
+    }
+
+    /// Replaces the optional resume token.
+    #[must_use]
+    pub fn with_resume(mut self, resume: Option<String>) -> Self {
+        self.resume = resume;
+        self
+    }
+
+    /// Replaces the optional MCP server list.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, mcp_servers: Option<Vec<McpServerView>>) -> Self {
+        self.mcp_servers = mcp_servers;
+        self
+    }
+}
+
 /// Exact turn request union.
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct TurnRequestView {
-    /// Requested profile.
-    pub profile: String,
+    /// Requested profile; omitted means the session's bound profile.
+    pub profile: Option<SessionProfileView>,
     /// Consent destination for a sealed turn.
     pub consent: Option<DestinationView>,
     /// Prompt sent to the harness.
     pub prompt: String,
     /// Consumer output schema for a sealed or structured-shot turn.
     pub output_schema: Option<Value>,
-    /// Optional structured-shot deadline in milliseconds.
-    pub deadline_ms: Option<u64>,
+}
+
+impl TurnRequestView {
+    /// Creates one turn request.
+    #[must_use]
+    pub fn new(prompt: String) -> Self {
+        Self {
+            profile: None,
+            consent: None,
+            prompt,
+            output_schema: None,
+        }
+    }
+
+    /// Replaces the requested profile.
+    #[must_use]
+    pub fn with_profile(mut self, profile: Option<SessionProfileView>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Replaces the consent destination.
+    #[must_use]
+    pub fn with_consent(mut self, consent: Option<DestinationView>) -> Self {
+        self.consent = consent;
+        self
+    }
+
+    /// Replaces the prompt.
+    #[must_use]
+    pub fn with_prompt(mut self, prompt: String) -> Self {
+        self.prompt = prompt;
+        self
+    }
+
+    /// Replaces the consumer output schema.
+    #[must_use]
+    pub fn with_output_schema(mut self, output_schema: Option<Value>) -> Self {
+        self.output_schema = output_schema;
+        self
+    }
 }
 
 /// Stable final stop information.
@@ -436,8 +797,16 @@ pub struct TurnRequestView {
 pub struct StopView {
     /// Stop reason variant name.
     pub reason: String,
-    /// Refusal code when the turn stopped on a refusal.
-    pub code: Option<RefusalCode>,
+}
+
+/// Reported token usage for one completed turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct UsageView {
+    /// Input tokens consumed.
+    pub input_tokens: u64,
+    /// Output tokens produced.
+    pub output_tokens: u64,
 }
 
 /// Exactly one final turn outcome.
@@ -446,21 +815,26 @@ pub struct StopView {
 pub struct TurnOutcomeView {
     /// Stable stop information.
     pub stop: StopView,
+    /// Token usage when the transport reported it.
+    pub usage: Option<UsageView>,
 }
 
 impl From<TurnOutcome> for TurnOutcomeView {
     fn from(outcome: TurnOutcome) -> Self {
-        let (reason, code) = match outcome.stop {
-            StopReason::EndTurn => ("end_turn", None),
-            StopReason::MaxTurns => ("max_turns", None),
-            StopReason::Cancelled => ("cancelled", None),
-            StopReason::Refused(refusal) => ("refused", RefusalCode::from_refusal(refusal)),
+        let reason = match outcome.stop {
+            StopReason::EndTurn => "end_turn",
+            StopReason::MaxTurns => "max_turns",
+            StopReason::Cancelled => "cancelled",
+            _ => "unknown",
         };
         Self {
             stop: StopView {
                 reason: reason.to_owned(),
-                code,
             },
+            usage: outcome.usage.map(|usage| UsageView {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+            }),
         }
     }
 }
@@ -468,6 +842,7 @@ impl From<TurnOutcome> for TurnOutcomeView {
 /// Reclaim facts without process names or identities.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ReclaimProofView {
     /// Why reclaim was requested.
     pub reason: String,
@@ -490,34 +865,39 @@ pub struct ReclaimProofView {
 impl From<ReclaimProof> for ReclaimProofView {
     fn from(proof: ReclaimProof) -> Self {
         let class = match proof.class() {
-            agents_hub::supervise::ReclaimClass::Reclaimed => "reclaimed",
-            agents_hub::supervise::ReclaimClass::Cancelled => "cancelled",
-            agents_hub::supervise::ReclaimClass::Timeout => "timeout",
-            agents_hub::supervise::ReclaimClass::DescendantsAlive => "descendants_alive",
-            agents_hub::supervise::ReclaimClass::Unverified => "unverified",
+            ReclaimClass::Reclaimed => "reclaimed",
+            ReclaimClass::Cancelled => "cancelled",
+            ReclaimClass::Timeout => "timeout",
+            ReclaimClass::DescendantsAlive => "descendants_alive",
+            ReclaimClass::Unverified => "unverified",
+            _ => "unknown",
         };
         let (tree_exit, survivors) = match &proof.tree_exit {
             TreeExit::Gone => ("gone", 0),
             TreeExit::ZombiesOnly => ("zombies_only", 0),
             TreeExit::Alive { survivors } => ("alive", survivors.len()),
             TreeExit::Unverified => ("unverified", 0),
+            _ => ("unknown", 0),
         };
         let (cleanup, escalated_to_kill) = match proof.cleanup {
             Cleanup::Done { escalated_to_kill } => ("done", escalated_to_kill),
             Cleanup::Failed { .. } => ("failed", false),
             Cleanup::Skipped => ("skipped", false),
+            _ => ("unknown", false),
         };
         Self {
             reason: match proof.reason {
                 ReclaimReason::Shutdown => "shutdown",
                 ReclaimReason::Cancelled => "cancelled",
                 ReclaimReason::Timeout => "timeout",
+                _ => "unknown",
             }
             .to_owned(),
             leader_exit: match proof.leader_exit {
                 LeaderExit::NotObserved => "not_observed",
                 LeaderExit::Exited => "exited",
                 LeaderExit::Gone => "gone",
+                _ => "unknown",
             }
             .to_owned(),
             tree_exit: tree_exit.to_owned(),
@@ -526,6 +906,7 @@ impl From<ReclaimProof> for ReclaimProofView {
                 AbortObservation::NotRequested => "not_requested",
                 AbortObservation::Requested => "requested",
                 AbortObservation::Observed => "observed",
+                _ => "unknown",
             }
             .to_owned(),
             cleanup: cleanup.to_owned(),
@@ -537,6 +918,7 @@ impl From<ReclaimProof> for ReclaimProofView {
 
 /// A stable refusal code exposed as a string literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum RefusalCode {
     /// The runtime is not installed.
     #[prop(rename = "NOT_INSTALLED")]
@@ -544,6 +926,9 @@ pub enum RefusalCode {
     /// Runtime probing failed.
     #[prop(rename = "PROBE_FAILED")]
     ProbeFailed,
+    /// The host cannot authenticate with its own stored configuration.
+    #[prop(rename = "HOST_AUTH_UNAVAILABLE")]
+    HostAuthUnavailable,
     /// The runtime file is not trusted.
     #[prop(rename = "UNTRUSTED_FILE")]
     UntrustedFile,
@@ -619,6 +1004,7 @@ impl RefusalCode {
         match self {
             Self::NotInstalled => "NOT_INSTALLED",
             Self::ProbeFailed => "PROBE_FAILED",
+            Self::HostAuthUnavailable => "HOST_AUTH_UNAVAILABLE",
             Self::UntrustedFile => "UNTRUSTED_FILE",
             Self::UnknownRuntime => "UNKNOWN_RUNTIME",
             Self::Unsupported => "UNSUPPORTED",
@@ -648,6 +1034,7 @@ impl RefusalCode {
         Some(match refusal {
             Refusal::NotInstalled => Self::NotInstalled,
             Refusal::ProbeFailed => Self::ProbeFailed,
+            Refusal::HostAuthUnavailable => Self::HostAuthUnavailable,
             Refusal::UntrustedFile => Self::UntrustedFile,
             Refusal::UnknownRuntime => Self::UnknownRuntime,
             Refusal::Unsupported => Self::Unsupported,
@@ -704,6 +1091,7 @@ impl From<Capabilities> for CapabilityView {
 
 /// What a driver can prove about one capability on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum CapabilitySupport {
     /// The driver implements the behavior over its runtime protocol today.
     #[prop(rename = "supported")]
@@ -717,6 +1105,33 @@ pub enum CapabilitySupport {
     /// Declared by the driver but not confirmed on this host.
     #[prop(rename = "unobserved")]
     Unobserved,
+}
+
+/// Host authentication readiness observed for a runtime binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum HostAuthStatus {
+    /// No host authentication evidence has been observed.
+    #[prop(rename = "unobserved")]
+    Unobserved,
+    /// The host authentication path is ready.
+    #[prop(rename = "ready")]
+    Ready,
+    /// Host authentication was observed and is unavailable.
+    #[prop(rename = "unavailable")]
+    Unavailable,
+}
+
+impl From<agents_hub::CapabilitySupport> for HostAuthStatus {
+    fn from(support: agents_hub::CapabilitySupport) -> Self {
+        match support {
+            agents_hub::CapabilitySupport::Supported => Self::Ready,
+            agents_hub::CapabilitySupport::ProtocolUnsupported => Self::Unavailable,
+            agents_hub::CapabilitySupport::NotImplemented
+            | agents_hub::CapabilitySupport::Unobserved => Self::Unobserved,
+            _ => Self::Unobserved,
+        }
+    }
 }
 
 /// Per-capability support levels for one driver.
@@ -735,17 +1150,6 @@ pub struct CapabilitySupportView {
     pub resume: CapabilitySupport,
 }
 
-fn catalog_source_name(source: CatalogSource) -> &'static str {
-    match source {
-        CatalogSource::CodexModelList => "codex_model_list",
-        CatalogSource::OmpRpcAvailableModels => "omp_rpc_available_models",
-        CatalogSource::KimiProviderList => "kimi_provider_list",
-        CatalogSource::OpencodeModels => "opencode_models",
-        CatalogSource::DshDriverProfile => "dsh_driver_profile",
-        CatalogSource::Fixture => "fixture",
-    }
-}
-
 fn driver_name(driver: DriverId) -> &'static str {
     match driver {
         DriverId::Acp => "acp",
@@ -755,10 +1159,11 @@ fn driver_name(driver: DriverId) -> &'static str {
         DriverId::OmpRpc => "omp_rpc",
         DriverId::OmpStructuredShot => "omp_structured_shot",
         DriverId::PiRpc => "pi_rpc",
+        _ => "unknown",
     }
 }
 
-fn capability_support(level: agents_hub::CapabilitySupport) -> CapabilitySupport {
+pub(crate) fn capability_support(level: agents_hub::CapabilitySupport) -> CapabilitySupport {
     match level {
         agents_hub::CapabilitySupport::Supported => CapabilitySupport::Supported,
         agents_hub::CapabilitySupport::NotImplemented => CapabilitySupport::NotImplemented,
@@ -766,6 +1171,7 @@ fn capability_support(level: agents_hub::CapabilitySupport) -> CapabilitySupport
             CapabilitySupport::ProtocolUnsupported
         }
         agents_hub::CapabilitySupport::Unobserved => CapabilitySupport::Unobserved,
+        _ => CapabilitySupport::Unobserved,
     }
 }
 
@@ -793,6 +1199,7 @@ pub struct RuntimeView {
 /// One provider and its models in a runtime catalog.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ProviderView {
     /// Provider identifier.
     pub id: String,
@@ -803,6 +1210,7 @@ pub struct ProviderView {
 /// One model entry in a runtime catalog.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ModelView {
     /// Exact model identifier.
     pub model_id: String,
@@ -815,6 +1223,7 @@ pub struct ModelView {
 /// Opaque provider and model catalog for one runtime.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ModelCatalogView {
     /// Providers in runtime order.
     pub providers: Vec<ProviderView>,
@@ -826,57 +1235,69 @@ pub struct ModelCatalogView {
     pub readonly_reason: Option<String>,
 }
 
-impl ModelView {
-    fn safe_from(model: ModelInfo) -> Option<Self> {
-        if !safe_catalog_model_id(&model.model_id)
-            || model
-                .api
-                .as_deref()
-                .is_some_and(|api| !safe_catalog_name(api))
-            || model
-                .base_url
-                .as_deref()
-                .is_some_and(|url| !safe_catalog_base_url(url))
-        {
-            return None;
-        }
-        Some(Self {
-            model_id: model.model_id,
-            api: model.api,
-            base_url: model.base_url,
-        })
+impl ProviderView {
+    /// Creates one provider view.
+    #[must_use]
+    pub fn new(id: String, models: Vec<ModelView>) -> Self {
+        Self { id, models }
     }
 }
 
-impl ProviderView {
-    fn safe_from(provider: ProviderInfo) -> Option<Self> {
-        if !safe_catalog_name(&provider.id) {
-            return None;
+impl ModelView {
+    /// Creates one model view.
+    #[must_use]
+    pub fn new(model_id: String, api: Option<String>, base_url: Option<String>) -> Self {
+        Self {
+            model_id,
+            api,
+            base_url,
         }
-        let models: Vec<ModelView> = provider
-            .models
-            .into_iter()
-            .filter_map(ModelView::safe_from)
-            .collect();
-        if models.is_empty() {
-            return None;
+    }
+}
+
+impl ModelCatalogView {
+    /// Creates one opaque catalog view.
+    #[must_use]
+    pub fn new(
+        providers: Vec<ProviderView>,
+        source: String,
+        customizable: bool,
+        readonly_reason: Option<String>,
+    ) -> Self {
+        Self {
+            providers,
+            source,
+            customizable,
+            readonly_reason,
         }
-        Some(Self {
+    }
+}
+
+impl From<ModelInfo> for ModelView {
+    fn from(model: ModelInfo) -> Self {
+        Self {
+            model_id: model.model_id,
+            api: model.api,
+            base_url: model.base_url,
+        }
+    }
+}
+
+impl From<ProviderInfo> for ProviderView {
+    fn from(provider: ProviderInfo) -> Self {
+        Self {
             id: provider.id,
-            models,
-        })
+            models: provider.models.into_iter().map(Into::into).collect(),
+        }
     }
 }
 
 impl From<ModelCatalog> for ModelCatalogView {
     fn from(catalog: ModelCatalog) -> Self {
+        let catalog = catalog.sanitized();
         Self {
-            providers: catalog
-                .providers
-                .into_iter()
-                .filter_map(ProviderView::safe_from)
-                .collect(),
-            source: catalog_source_name(catalog.source).to_owned(),
+            providers: catalog.providers.into_iter().map(Into::into).collect(),
+            source: catalog.source.as_str().to_owned(),
             customizable: catalog.customizable,
             readonly_reason: catalog.readonly_reason,
         }
@@ -892,22 +1313,39 @@ pub struct RefusalView {
     pub message: String,
 }
 
-/// A probe of a thrown refusal.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+/// A non-throwing probe of a thrown refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusalProbe {
-    /// The stable refusal code.
-    pub code: String,
-    /// The human-readable detail.
-    pub message: String,
+    /// The stable refusal code, when the input is a refusal-shaped object.
+    pub code: Option<String>,
+    /// The human-readable detail, when the input is a refusal-shaped object.
+    pub message: Option<String>,
+}
+
+impl Arg for RefusalProbe {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "unknown".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        fn string_field(value: JsIn<'_>, key: &str) -> Option<String> {
+            value.field(key).ok()?.get().as_string()
+        }
+
+        Ok(Self {
+            code: string_field(value, "code"),
+            message: string_field(value, "message"),
+        })
+    }
 }
 
 /// Reads a refusal code and message from a thrown error.
 #[must_use]
 pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
-    let refusal = Refusal::parse(&error.code)?;
+    let refusal = Refusal::parse(error.code.as_deref()?)?;
     Some(RefusalView {
         code: RefusalCode::from_refusal(refusal)?,
-        message: error.message,
+        message: error.message?,
     })
 }
 

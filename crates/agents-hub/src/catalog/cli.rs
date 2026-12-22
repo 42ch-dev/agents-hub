@@ -10,7 +10,7 @@ use tokio::io::AsyncReadExt;
 use crate::catalog::{CatalogCwd, safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode,
-    Supervisor,
+    Supervisor, classify_reclaim, ensure_reclaimed,
 };
 use crate::{ModelInfo, ProviderInfo, Refusal, Refused, VerifiedRuntime};
 
@@ -36,14 +36,13 @@ fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
 
 async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Refused> {
     let cwd = CatalogCwd::new()?;
-    let env = crate::supervise::env::non_secret_env();
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let spawned = Supervisor::new()
         .spawn(SpawnSpec {
             program: runtime.canonical.as_path(),
             args: &os_args,
             cwd: cwd.path(),
-            env: &env,
+            env: &[],
             stdin: StdioMode::Null,
             stdout: StdioMode::Piped,
             stderr: StdioMode::Null,
@@ -56,15 +55,18 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
         })?;
     let (mut child, guard) = spawned.hand_over();
     let Some(stdout) = child.stdout.take() else {
-        let _ = guard
+        let proof = guard
             .reclaim(reclaim_request(ReclaimReason::Shutdown))
             .await;
         let _ = child.wait().await;
-        return Err(Refused {
-            code: Refusal::SpawnFailed,
-            message: "catalog CLI process has no stdout pipe".to_owned(),
-            source: None,
-        });
+        return Err(classify_reclaim(
+            proof,
+            Refused {
+                code: Refusal::SpawnFailed,
+                message: "catalog CLI process has no stdout pipe".to_owned(),
+                source: None,
+            },
+        ));
     };
     let read = async {
         let mut stdout = stdout.take(MAX_CLI_STDOUT_BYTES as u64 + 1);
@@ -85,29 +87,36 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
     let outcome = tokio::time::timeout(CLI_BUDGET, read).await;
     match outcome {
         Ok(Ok((output, status))) => {
-            let _ = guard
+            let proof = guard
                 .reclaim(reclaim_request(ReclaimReason::Shutdown))
                 .await;
             if !status.success() {
-                return Err(protocol_error("catalog CLI exited unsuccessfully"));
+                return Err(classify_reclaim(
+                    proof,
+                    protocol_error("catalog CLI exited unsuccessfully"),
+                ));
             }
+            ensure_reclaimed(&proof)?;
             Ok(output)
         }
         Ok(Err(error)) => {
-            let _ = guard
+            let proof = guard
                 .reclaim(reclaim_request(ReclaimReason::Shutdown))
                 .await;
             let _ = child.wait().await;
-            Err(error)
+            Err(classify_reclaim(proof, error))
         }
         Err(_) => {
-            let _ = guard.reclaim(reclaim_request(ReclaimReason::Timeout)).await;
+            let proof = guard.reclaim(reclaim_request(ReclaimReason::Timeout)).await;
             let _ = child.wait().await;
-            Err(Refused {
-                code: Refusal::Timeout,
-                message: "catalog CLI deadline elapsed".to_owned(),
-                source: None,
-            })
+            Err(classify_reclaim(
+                proof,
+                Refused {
+                    code: Refusal::Timeout,
+                    message: "catalog CLI deadline elapsed".to_owned(),
+                    source: None,
+                },
+            ))
         }
     }
 }
@@ -245,4 +254,81 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             ProviderInfo { id, models }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit};
+
+    fn proof(tree_exit: TreeExit, cleanup: Cleanup, reason: ReclaimReason) -> ReclaimProof {
+        ReclaimProof {
+            pgid: Some(42),
+            reason,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit,
+            abort: AbortObservation::NotRequested,
+            cleanup,
+        }
+    }
+
+    #[test]
+    fn reclaim_failure_overrides_each_primary_cli_failure_and_keeps_its_cause() {
+        for cause in [
+            Refusal::SpawnFailed,
+            Refusal::ProtocolError,
+            Refusal::Timeout,
+        ] {
+            let error = classify_reclaim(
+                proof(
+                    TreeExit::Alive {
+                        survivors: Vec::new(),
+                    },
+                    Cleanup::Failed {
+                        detail: "fixture".to_owned(),
+                    },
+                    ReclaimReason::Shutdown,
+                ),
+                Refused {
+                    code: cause,
+                    message: "primary".to_owned(),
+                    source: None,
+                },
+            );
+            assert_eq!(error.code, Refusal::DescendantsAlive);
+            assert_eq!(
+                error
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.downcast_ref::<Refused>())
+                    .map(|cause| cause.code),
+                Some(cause)
+            );
+        }
+    }
+
+    #[test]
+    fn clean_reclaim_keeps_the_primary_cli_failure() {
+        let cause = Refused {
+            code: Refusal::ProtocolError,
+            message: "primary".to_owned(),
+            source: None,
+        };
+        let error = classify_reclaim(
+            proof(
+                TreeExit::Gone,
+                Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+                ReclaimReason::Shutdown,
+            ),
+            Refused {
+                code: cause.code,
+                message: cause.message.clone(),
+                source: None,
+            },
+        );
+        assert_eq!(error.code, cause.code);
+        assert_eq!(error.message, cause.message);
+    }
 }

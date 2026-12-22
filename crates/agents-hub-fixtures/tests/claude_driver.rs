@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use agents_hub::ClaudeDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
     FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
@@ -19,6 +18,7 @@ use agents_hub::{
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, Usage,
     VerifiedRuntime,
 };
+use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -96,39 +96,6 @@ impl Drop for HostEnv {
     }
 }
 
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "TMPDIR",
-    "TMP",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "HOME",
-    "USER",
-    "SHELL",
-    "TERM",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "OMP_AGENT_DIR",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "DSH_HOME",
-    "PI_CODING_AGENT_DIR",
-];
-
 struct Fixture {
     _root: TempDir,
     home: PathBuf,
@@ -172,13 +139,13 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home: self.home.clone(),
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        }
+        ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
+            self.home.clone(),
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        )
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
@@ -186,7 +153,7 @@ impl Fixture {
             r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
         )
         .expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        let report = Discovery::run(&manifest, &self.env(), registry).await;
         report
             .candidates
             .into_iter()
@@ -221,10 +188,7 @@ impl Fixture {
             .open(
                 runtime,
                 registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open claude session");
@@ -232,11 +196,8 @@ impl Fixture {
     }
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 #[derive(Default)]
@@ -249,7 +210,7 @@ impl Recorder {
 }
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
     }
@@ -312,6 +273,18 @@ async fn wait_for_file(path: &Path) {
     panic!("fixture never wrote {path:?}");
 }
 
+async fn wait_for_json_file(path: &Path) -> Value {
+    for _ in 0..1000 {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(value) = serde_json::from_str(&text)
+        {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture never wrote complete JSON to {path:?}");
+}
+
 async fn assert_no_group_members(pgid: u32) {
     for _ in 0..500 {
         if group_members(pgid).is_empty() {
@@ -334,12 +307,12 @@ fn assert_clean_proof(proof: &ReclaimProof) {
 }
 
 fn destination() -> Destination {
-    Destination {
-        provider: "loopback".to_owned(),
-        model_id: "fixture-model".to_owned(),
-        api: "openai-completions".to_owned(),
-        base_url: "http://127.0.0.1:43117/v1".to_owned(),
-    }
+    Destination::new(
+        "loopback".to_owned(),
+        "fixture-model".to_owned(),
+        "openai-completions".to_owned(),
+        "http://127.0.0.1:43117/v1".to_owned(),
+    )
 }
 
 #[tokio::test]
@@ -422,6 +395,7 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         ("TEST_TOKEN", "sentinel-test-token"),
         ("SOME_SECRET", "sentinel-some-secret"),
         ("GOOGLE_API_KEY", "sentinel-google-key"),
+        ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
         ("HTTP_PROXY", "http://127.0.0.1:9"),
         ("http_proxy", "http://127.0.0.1:9"),
@@ -435,13 +409,13 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
     ]);
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
     assert_eq!(session.capabilities(), ClaudeDriver.declared());
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello fixture".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -499,34 +473,22 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
     let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
     let env: Value = serde_json::from_str(&env_text).expect("env json");
     let env = env.as_object().expect("env object");
-    for key in env.keys() {
-        assert!(
-            ENV_ALLOWLIST.contains(&key.as_str()),
-            "child environment key is not allowlisted: {key}"
-        );
-    }
-    for key_name in [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "TEST_TOKEN",
-        "SOME_SECRET",
-        "GOOGLE_API_KEY",
+    assert_eq!(
+        env.get("AGENTS_HUB_ENV_INHERIT_CANARY")
+            .and_then(Value::as_str),
+        Some("arbitrary-caller-value")
+    );
+    for (key, value) in [
+        ("OPENAI_API_KEY", "sentinel-openai-key"),
+        ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
+        ("TEST_TOKEN", "sentinel-test-token"),
+        ("SOME_SECRET", "sentinel-some-secret"),
+        ("GOOGLE_API_KEY", "sentinel-google-key"),
     ] {
-        assert!(
-            !env.contains_key(key_name),
-            "restricted child environment key was forwarded"
-        );
-    }
-    for marker in [
-        "sentinel-openai-key",
-        "sentinel-anthropic-key",
-        "sentinel-test-token",
-        "sentinel-some-secret",
-        "sentinel-google-key",
-    ] {
-        assert!(
-            !env_text.contains(marker),
-            "restricted child environment value was forwarded"
+        assert_eq!(
+            env.get(key).and_then(Value::as_str),
+            Some(value),
+            "caller env {key} was not inherited"
         );
     }
     assert_eq!(
@@ -564,7 +526,7 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
 }
 
 #[tokio::test]
-async fn authenticated_proxy_values_are_refused_for_spawn_command() {
+async fn authenticated_proxy_values_are_inherited_for_spawn_command() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -598,13 +560,13 @@ async fn authenticated_proxy_values_are_refused_for_spawn_command() {
         ("no_proxy", "//user:sentinel-proxy-pass@proxy.example:8080"),
     ]);
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");
@@ -621,15 +583,12 @@ async fn authenticated_proxy_values_are_refused_for_spawn_command() {
         "NO_PROXY",
         "no_proxy",
     ] {
-        assert!(
-            !env.contains_key(key),
-            "authenticated proxy variable leaked: {key}"
+        assert_eq!(
+            env.get(key).and_then(Value::as_str),
+            std::env::var(key).ok().as_deref(),
+            "caller proxy {key} was not inherited"
         );
     }
-    assert!(
-        !env_text.contains("sentinel-proxy-pass"),
-        "authenticated proxy value leaked"
-    );
     session.close().await.expect("close");
 }
 
@@ -640,14 +599,14 @@ async fn stderr_flood_completes_turn_and_close_cleanly() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "stderr-flood").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
         session.turn(
             TurnRequest::Agentic {
                 prompt: "flood stderr".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         ),
     )
     .await
@@ -674,7 +633,7 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
     let session = Arc::new(session);
-    let first = Recorder::default();
+    let mut first = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
@@ -682,7 +641,7 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
                 TurnRequest::Agentic {
                     prompt: "first".to_owned(),
                 },
-                &first,
+                &mut first,
             )
             .await
     });
@@ -699,13 +658,13 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
     assert_eq!(interrupts.lines().count(), 1);
     assert!(interrupts.contains("interrupt"));
 
-    let second = Recorder::default();
+    let mut second = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "second".to_owned(),
             },
-            &second,
+            &mut second,
         )
         .await
         .expect("second turn");
@@ -724,40 +683,29 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
 #[tokio::test]
 async fn error_paths_refuse_and_reclaim_without_orphans() {
     let _lock = lock_env();
-    for (scenario, check_clean) in [("error-result", true), ("malformed", false), ("eof", false)] {
+    for (scenario, _check_clean) in [("error-result", true), ("malformed", false), ("eof", false)] {
         let fixture = Fixture::new();
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
         let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             session.turn(
                 TurnRequest::Agentic {
                     prompt: "trigger".to_owned(),
                 },
-                &recorder,
+                &mut recorder,
             ),
         )
         .await
         .expect("turn stayed bounded");
         let pids = fixture_pids(&dir);
         let pgid = pids[0];
-        match result {
-            Ok(outcome) => {
-                assert_eq!(
-                    outcome.stop,
-                    StopReason::Refused(Refusal::ProtocolError),
-                    "scenario {scenario}"
-                );
-                assert_clean_proof(&session.close().await.expect("close"));
-            }
-            Err(error) => {
-                assert_eq!(error.code, Refusal::ProtocolError, "scenario {scenario}");
-                if check_clean {
-                    panic!("error-result scenario must not fail the turn");
-                }
-            }
+        let error = result.expect_err("failed turn must use the refusal channel");
+        assert_eq!(error.code, Refusal::ProtocolError, "scenario {scenario}");
+        if _check_clean {
+            assert_clean_proof(&session.close().await.expect("close"));
         }
         assert_no_group_members(pgid).await;
     }
@@ -784,10 +732,10 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
         json!({"type": "object"}),
     )
     .expect("pure request");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     assert_eq!(
         session
-            .turn(TurnRequest::PureReasoning(pure), &recorder)
+            .turn(TurnRequest::PureReasoning(pure), &mut recorder)
             .await
             .expect_err("pure reasoning refused")
             .code,
@@ -796,12 +744,11 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
     // The refusal did not disturb the supervised session.
     let structured_shot = session
         .turn(
-            TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
-                prompt: "still alive".to_owned(),
-                output_schema: json!({"type": "object"}),
-                deadline: Some(Duration::from_secs(5)),
-            }),
-            &recorder,
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "still alive".to_owned(),
+                json!({"type": "object"}),
+            )),
+            &mut recorder,
         )
         .await
         .expect_err("one-shot is unsupported on claude");
@@ -811,7 +758,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             TurnRequest::Agentic {
                 prompt: "still alive".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("agentic turn");
@@ -824,10 +771,8 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             .open(
                 &missing_handle,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(fixture.home.clone())
-                },
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .err()
@@ -845,10 +790,8 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(fixture.home.clone())
-                },
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .err()
@@ -867,7 +810,7 @@ async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
     let (session, dir) = fixture.open(&registry, &runtime, "cancel-held").await;
     fs::write(dir.join("hold-result"), "held").expect("hold result");
     let session: Arc<dyn Session> = Arc::from(session);
-    let first = Recorder::default();
+    let mut first = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
@@ -875,7 +818,7 @@ async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
                 TurnRequest::Agentic {
                     prompt: "held cancel".to_owned(),
                 },
-                &first,
+                &mut first,
             )
             .await
     });
@@ -897,13 +840,13 @@ async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
     let outcome = turn.await.expect("join turn").expect("cancelled outcome");
     assert_eq!(outcome.stop, StopReason::Cancelled);
 
-    let second = Recorder::default();
+    let mut second = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "second".to_owned(),
             },
-            &second,
+            &mut second,
         )
         .await
         .expect("next turn after confirmed cancel");
@@ -925,7 +868,7 @@ async fn unconfirmed_interrupt_times_out_and_retires_stream() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel-silent").await;
     let session: Arc<dyn Session> = Arc::from(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
@@ -933,7 +876,7 @@ async fn unconfirmed_interrupt_times_out_and_retires_stream() {
                 TurnRequest::Agentic {
                     prompt: "unacknowledged".to_owned(),
                 },
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -957,13 +900,13 @@ async fn unconfirmed_interrupt_times_out_and_retires_stream() {
         .expect("join turn")
         .expect_err("turn must report interrupt timeout");
     assert_eq!(error.code, Refusal::Timeout);
-    let next = Recorder::default();
+    let mut next = Recorder::default();
     let error = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "reuse".to_owned(),
             },
-            &next,
+            &mut next,
         )
         .await
         .expect_err("unconfirmed interrupt retires the stream");
@@ -983,13 +926,13 @@ async fn between_turns_cancel_is_invalid_input() {
         session.cancel().await.expect_err("idle cancel").code,
         Refusal::InvalidInput
     );
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -1015,9 +958,9 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
             SessionOptions::new(dir.clone())
                 .with_resume(Some("resume-token-1".to_owned()))
                 .with_mcp_servers(vec![
-                    McpServer {
-                        name: "local-probe".to_owned(),
-                        transport: McpTransport::Stdio {
+                    McpServer::new(
+                        "local-probe".to_owned(),
+                        McpTransport::Stdio {
                             command: "python3".to_owned(),
                             args: vec!["probe.py".to_owned(), "--flag".to_owned()],
                             env_keys: vec![
@@ -1025,26 +968,25 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
                                 "MCP_ABSENT_FIXTURE_KEY".to_owned(),
                             ],
                         },
-                    },
-                    McpServer {
-                        name: "remote-http".to_owned(),
-                        transport: McpTransport::Http {
+                    ),
+                    McpServer::new(
+                        "remote-http".to_owned(),
+                        McpTransport::Http {
                             url: "https://http.example.test/mcp".to_owned(),
                         },
-                    },
-                    McpServer {
-                        name: "remote-sse".to_owned(),
-                        transport: McpTransport::Sse {
+                    ),
+                    McpServer::new(
+                        "remote-sse".to_owned(),
+                        McpTransport::Sse {
                             url: "https://sse.example.test/mcp".to_owned(),
                         },
-                    },
+                    ),
                 ]),
         )
         .await
         .expect("open resumed claude session with MCP config");
-    wait_for_file(&dir.join("fixture-args.json")).await;
-    let args_text = fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args");
-    let args: Value = serde_json::from_str(&args_text).expect("args json");
+    let args = wait_for_json_file(&dir.join("fixture-args.json")).await;
+    let args_text = args.to_string();
     let args = args.as_array().expect("args array");
     let text_args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
     let resume_at = text_args
@@ -1094,11 +1036,7 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
             0o700
         );
     }
-    wait_for_file(&dir.join("fixture-mcp-config.json")).await;
-    let config: Value = serde_json::from_str(
-        &fs::read_to_string(dir.join("fixture-mcp-config.json")).expect("fixture mcp config"),
-    )
-    .expect("fixture mcp config JSON");
+    let config = wait_for_json_file(&dir.join("fixture-mcp-config.json")).await;
     assert_eq!(
         config,
         json!({
@@ -1120,14 +1058,12 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
             }
         })
     );
-    let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
-    assert!(
-        !env_text.contains("sentinel-mcp-value"),
-        "MCP env value leaked into child environment"
-    );
-    assert!(
-        !env_text.contains("MCP_FIXTURE_VALUE"),
-        "listed MCP env key was forwarded into the child environment"
+    let env = wait_for_json_file(&dir.join("fixture-env.json")).await;
+    let env = env.as_object().expect("fixture env object");
+    assert_eq!(
+        env.get("MCP_FIXTURE_VALUE").and_then(Value::as_str),
+        Some("sentinel-mcp-value"),
+        "caller MCP env was not inherited by the driver child"
     );
     let proof = session.close().await.expect("close resumed session");
     assert_clean_proof(&proof);
@@ -1142,14 +1078,14 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
 async fn mcp_config_is_removed_on_early_error_and_turn_error() {
     let _lock = lock_env();
     let _host_env = HostEnv::set(&[("MCP_FIXTURE_VALUE", "sentinel-mcp-value")]);
-    let mcp = McpServer {
-        name: "local-probe".to_owned(),
-        transport: McpTransport::Stdio {
+    let mcp = McpServer::new(
+        "local-probe".to_owned(),
+        McpTransport::Stdio {
             command: "python3".to_owned(),
             args: vec!["probe.py".to_owned()],
             env_keys: vec!["MCP_FIXTURE_VALUE".to_owned()],
         },
-    };
+    );
 
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -1185,11 +1121,7 @@ async fn mcp_config_is_removed_on_early_error_and_turn_error() {
         )
         .await
         .expect("open malformed claude session");
-    wait_for_file(&dir.join("fixture-args.json")).await;
-    let args: Value = serde_json::from_str(
-        &fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args"),
-    )
-    .expect("args json");
+    let args = wait_for_json_file(&dir.join("fixture-args.json")).await;
     let args = args.as_array().expect("args array");
     let text_args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
     let config_at = text_args
@@ -1202,13 +1134,13 @@ async fn mcp_config_is_removed_on_early_error_and_turn_error() {
         .expect("mcp config parent")
         .to_path_buf();
     assert!(config_path.is_file(), "MCP config file missing before turn");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let error = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "trigger".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("malformed peer line");
@@ -1235,56 +1167,56 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
         ),
         (
             "mcp name",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "Bad".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new(
+                "Bad".to_owned(),
+                McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
                 },
-            }]),
+            )]),
         ),
         (
             "mcp program",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "probe".to_owned(),
-                transport: McpTransport::Stdio {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new(
+                "probe".to_owned(),
+                McpTransport::Stdio {
                     command: "dir/prog".to_owned(),
                     args: Vec::new(),
                     env_keys: Vec::new(),
                 },
-            }]),
+            )]),
         ),
         (
             "mcp env key",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "probe".to_owned(),
-                transport: McpTransport::Stdio {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new(
+                "probe".to_owned(),
+                McpTransport::Stdio {
                     command: "python3".to_owned(),
                     args: Vec::new(),
-                    env_keys: vec!["OPENAI_API_KEY".to_owned()],
+                    env_keys: vec!["PATH".to_owned()],
                 },
-            }]),
+            )]),
         ),
         (
             "mcp url userinfo",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "remote".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new(
+                "remote".to_owned(),
+                McpTransport::Http {
                     url: "https://user:secret@example.test/mcp".to_owned(),
                 },
-            }]),
+            )]),
         ),
         (
             "pure reasoning mcp",
             SessionOptions::new(PathBuf::new())
                 .with_profile(agents_hub::SessionProfile::PureReasoning)
-                .with_mcp_servers(vec![McpServer {
-                    name: "local".to_owned(),
-                    transport: McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new(
+                    "local".to_owned(),
+                    McpTransport::Stdio {
                         command: "fixture-mcp".to_owned(),
                         args: Vec::new(),
                         env_keys: Vec::new(),
                     },
-                }]),
+                )]),
         ),
         (
             "one shot resume",
@@ -1296,20 +1228,13 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
     for (label, options) in cases {
         let dir = fixture.run_dir("positive");
         let error = ClaudeDriver
-            .open(
-                &runtime,
-                &registry,
-                SessionOptions {
-                    cwd: dir.clone(),
-                    ..options
-                },
-            )
+            .open(&runtime, &registry, options.with_cwd(dir.clone()))
             .await
             .map(|_| ())
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
         assert!(!error.message.contains("bad token"), "{label}");
-        assert!(!error.message.contains("OPENAI_API_KEY"), "{label}");
+        assert!(!error.message.contains("PATH"), "{label}");
         assert!(!error.message.contains("secret@"), "{label}");
         assert!(
             !dir.join("fixture-args.json").exists(),
@@ -1345,14 +1270,14 @@ async fn probe_requires_protocol_evidence_for_silent_executable() {
     )
     .expect("silent script");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("script mode");
-    let bindings = vec![ProfileBinding {
-        id: "agentic".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::NativeSdk {
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::NativeSdk {
             sdk: Sdk::Claude,
             args: Vec::new(),
         },
-    }];
+    )];
     let runtime = VerifiedRuntime::verify("claude".to_owned(), bindings, None, &script)
         .expect("verified script runtime");
     let handle = registry.issue(runtime);
@@ -1380,7 +1305,7 @@ async fn interrupt_eof_without_terminal_result_refuses_and_reclaims_tree() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel-eof").await;
     let session: Arc<dyn Session> = Arc::from(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
@@ -1388,7 +1313,7 @@ async fn interrupt_eof_without_terminal_result_refuses_and_reclaims_tree() {
                 TurnRequest::Agentic {
                     prompt: "interrupt eof".to_owned(),
                 },
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -1410,13 +1335,13 @@ async fn interrupt_eof_without_terminal_result_refuses_and_reclaims_tree() {
         .expect("join turn")
         .expect_err("turn must fail when interrupt confirmation is lost");
     assert_eq!(turn_error.code, Refusal::ProtocolError);
-    let next = Recorder::default();
+    let mut next = Recorder::default();
     let reuse = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "reuse".to_owned(),
             },
-            &next,
+            &mut next,
         )
         .await
         .expect_err("unconfirmed interrupt retires stream");
@@ -1432,13 +1357,13 @@ async fn sentinel_malformed_peer_error_exposes_only_safe_message() {
     let (session, _dir) = fixture
         .open(&registry, &runtime, "sentinel-malformed")
         .await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let error = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "trigger".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("malformed peer line");

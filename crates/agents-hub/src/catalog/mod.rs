@@ -3,10 +3,14 @@
 #[cfg(feature = "acp")]
 pub(crate) mod cli;
 
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 use std::path::{Path, PathBuf};
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(feature = "codex", feature = "omp-rpc"))]
 use std::time::Duration;
 
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 use crate::{Refusal, Refused};
 
 /// Maximum byte length of a catalog provider/name-like value.
@@ -16,6 +20,7 @@ pub const MAX_CATALOG_MODEL_BYTES: usize = 256;
 /// Maximum byte length of a catalog base URL.
 pub const MAX_CATALOG_URL_BYTES: usize = 2048;
 /// Default bound for one headless catalog read.
+#[cfg(any(feature = "codex", feature = "omp-rpc"))]
 pub const DEFAULT_CATALOG_BUDGET: Duration = Duration::from_secs(60);
 
 const MAX_CATALOG_UNBROKEN_ALNUM: usize = 48;
@@ -202,7 +207,7 @@ fn catalog_userinfo_like(value: &str) -> bool {
 
 /// Returns whether `value` is a safe catalog provider name or API label.
 #[must_use]
-pub fn safe_catalog_name(value: &str) -> bool {
+pub(crate) fn safe_catalog_name(value: &str) -> bool {
     if value.is_empty()
         || value.len() > MAX_CATALOG_NAME_BYTES
         || value.trim() != value
@@ -226,7 +231,7 @@ pub fn safe_catalog_name(value: &str) -> bool {
 
 /// Returns whether `value` is a safe catalog model identifier.
 #[must_use]
-pub fn safe_catalog_model_id(value: &str) -> bool {
+pub(crate) fn safe_catalog_model_id(value: &str) -> bool {
     if value.is_empty()
         || value.len() > MAX_CATALOG_MODEL_BYTES
         || value.trim() != value
@@ -256,7 +261,7 @@ pub fn safe_catalog_model_id(value: &str) -> bool {
 
 /// Returns whether `authority` is a safe host with optional port.
 #[must_use]
-pub fn safe_catalog_authority(authority: &str) -> bool {
+pub(crate) fn safe_catalog_authority(authority: &str) -> bool {
     if authority.is_empty() || catalog_strict_long_unbroken_alnum(authority) {
         return false;
     }
@@ -296,7 +301,7 @@ pub fn safe_catalog_authority(authority: &str) -> bool {
 
 /// Returns whether `value` is a safe `http`/`https` catalog base URL.
 #[must_use]
-pub fn safe_catalog_base_url(value: &str) -> bool {
+pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
     if value.is_empty()
         || value.len() > MAX_CATALOG_URL_BYTES
         || value.trim() != value
@@ -346,36 +351,111 @@ pub fn safe_catalog_base_url(value: &str) -> bool {
                     return false;
                 }
                 if !segment.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+                    byte.is_ascii_alphanumeric()
+                        || matches!(
+                            byte,
+                            b'-' | b'_'
+                                | b'.'
+                                | b'~'
+                                | b':'
+                                | b'@'
+                                | b'!'
+                                | b'$'
+                                | b'&'
+                                | b'\''
+                                | b'('
+                                | b')'
+                                | b'*'
+                                | b'+'
+                                | b','
+                                | b';'
+                                | b'='
+                        )
                 }) {
                     return false;
                 }
-                if catalog_strict_credential_like(segment) {
+                if segment.split([':', '@']).any(|part| {
+                    catalog_credential_prefixed(part) || catalog_strict_credential_word(part)
+                }) || catalog_long_unbroken_alnum(segment)
+                {
                     return false;
                 }
             }
         }
     }
     if let Some(query) = query {
-        let Some(version) = query.strip_prefix("api-version=") else {
-            return false;
-        };
-        if version.is_empty()
-            || version.len() > MAX_CATALOG_QUERY_VALUE_BYTES
-            || !version
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-            || catalog_strict_credential_like(version)
-        {
-            return false;
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return false;
+            };
+            if key.is_empty()
+                || value.is_empty()
+                || value.len() > MAX_CATALOG_QUERY_VALUE_BYTES
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+                || catalog_sensitive_query_key(key)
+                || !value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'.' | b'_' | b'-' | b'~' | b':' | b',')
+                })
+            {
+                return false;
+            }
+            if catalog_strict_credential_like(value) {
+                return false;
+            }
         }
     }
     true
 }
 
+fn catalog_sensitive_query_key(key: &str) -> bool {
+    let compact: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    matches!(
+        compact.as_str(),
+        "sig"
+            | "signature"
+            | "key"
+            | "apikey"
+            | "token"
+            | "accesstoken"
+            | "authtoken"
+            | "secret"
+            | "auth"
+            | "authorization"
+            | "password"
+            | "passwd"
+            | "credential"
+            | "credentials"
+    ) || catalog_credential_word(key)
+}
+
+/// Filters a catalog through the kernel's credential and host-detail boundary.
+pub(crate) fn sanitize_catalog(mut catalog: crate::ModelCatalog) -> crate::ModelCatalog {
+    catalog.providers.retain_mut(|provider| {
+        if !safe_catalog_name(&provider.id) {
+            return false;
+        }
+        provider.models.retain(|model| {
+            safe_catalog_model_id(&model.model_id)
+                && model.api.as_deref().is_none_or(safe_catalog_name)
+                && model.base_url.as_deref().is_none_or(safe_catalog_base_url)
+        });
+        !provider.models.is_empty()
+    });
+    catalog
+}
+
 /// A fresh private working directory for one headless catalog call.
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 pub(crate) struct CatalogCwd(PathBuf);
 
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 impl CatalogCwd {
     pub(crate) fn new() -> Result<Self, Refused> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -407,6 +487,7 @@ impl CatalogCwd {
     }
 }
 
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 impl Drop for CatalogCwd {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -461,6 +542,8 @@ mod tests {
             "http://[::1]:8080/v1",
             "https://example.test/openai?api-version=2024-06-01",
             "https://host/?api-version=2024-06-01",
+            "https://gateway.example/v1/accounts/023e105f4ecef8ad9ca31a8372d0c353/openai?region=us-east-1&api-version=2024-06-01",
+            "https://gateway.example/v1/models/gemini-2.0-flash:generateContent",
         ] {
             assert!(
                 safe_catalog_base_url(value),
@@ -474,7 +557,7 @@ mod tests {
         let lowercase40 = "a".repeat(40);
         let lowercase48 = "a".repeat(48);
         let mixed = format!("aB3{}", "a".repeat(29));
-        let lowercase_path = format!("https://host/{lowercase40}");
+        let lowercase_path = format!("https://host/{lowercase48}");
         for value in [
             "sk-proj-abcdef",
             "sk-aaaaaaaaaaaaaaaaa",

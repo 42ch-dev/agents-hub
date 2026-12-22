@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 agents-hub = { path = "../agents-hub", default-features = false }
+agents-hub-dev = { path = "../agents-hub-dev" }
 agents-hub-loopback = { path = "../agents-hub-loopback", optional = true }
 serde.workspace = true
 serde_json.workspace = true

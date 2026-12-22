@@ -17,6 +17,10 @@ pub(crate) fn permission_response(
             PermissionOptionKind::AllowOnce,
             PermissionOptionKind::AllowAlways,
         ],
+        PermissionMode::Default => [
+            PermissionOptionKind::RejectOnce,
+            PermissionOptionKind::RejectAlways,
+        ],
     };
     let option = preferred
         .iter()

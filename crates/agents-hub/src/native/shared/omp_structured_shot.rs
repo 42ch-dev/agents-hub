@@ -12,13 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::supervise::env::{
-    append_provider_api_key_env, non_secret_env, provider_api_key_env_name,
-};
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::refusal::host_auth_unavailable;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor, TreeExit,
-    TreeStdio,
+    TreeStdio, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
@@ -48,6 +47,22 @@ const HEADLESS_ARGS: &[&str] = &[
     "--no-lsp",
     "--no-title",
 ];
+const HEADLESS_SEALED_OPTIONS: &[&str] = &[
+    "-p",
+    "--mode",
+    "--output-schema-mode",
+    "--no-session",
+    "--no-tools",
+    "--no-extensions",
+    "--no-skills",
+    "--no-rules",
+    "--no-context-files",
+    "--no-lsp",
+    "--no-title",
+    "--config",
+    "--model",
+    "--output-schema",
+];
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
@@ -68,10 +83,12 @@ const STDERR_DIAGNOSTIC_CLASSES: &[(&str, &str)] = &[
     ("no models available", "no_models_available"),
     ("no api key", "auth_error"),
     ("invalid api key", "auth_error"),
+    ("missing api key", "auth_error"),
     ("not logged in", "auth_error"),
+    ("login required", "auth_error"),
     ("unauthorized", "auth_error"),
-    ("authentication", "auth_error"),
-    ("401", "auth_error"),
+    ("authentication required", "auth_error"),
+    ("authentication failed", "auth_error"),
     ("forbidden", "forbidden"),
     ("403", "forbidden"),
     ("rate limit", "rate_limited"),
@@ -153,6 +170,14 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 fn validate_model_selection(model: &ModelSelection) -> Result<(), Refused> {
+    if let Some(provider) = &model.provider
+        && !crate::catalog::safe_catalog_name(provider)
+    {
+        return Err(refused(
+            Refusal::InvalidInput,
+            "omp headless model provider is invalid",
+        ));
+    }
     if model.model_id.is_empty()
         || model.model_id.starts_with('-')
         || model
@@ -163,14 +188,6 @@ fn validate_model_selection(model: &ModelSelection) -> Result<(), Refused> {
         return Err(refused(
             Refusal::InvalidInput,
             "omp headless model_id is invalid",
-        ));
-    }
-    if let Some(provider) = &model.provider
-        && provider_api_key_env_name(provider).is_none()
-    {
-        return Err(refused(
-            Refusal::InvalidInput,
-            "omp headless model provider is invalid",
         ));
     }
     Ok(())
@@ -289,14 +306,6 @@ impl Drop for TurnGuard {
     }
 }
 
-fn turn_environment(model: Option<&ModelSelection>) -> Vec<(String, OsString)> {
-    let mut env = non_secret_env();
-    if let Some(provider) = model.and_then(|model| model.provider.as_deref()) {
-        append_provider_api_key_env(&mut env, provider);
-    }
-    env
-}
-
 #[derive(Default)]
 struct StderrTail {
     bytes: u64,
@@ -348,7 +357,13 @@ fn sanitize_stderr_summary(raw: &str) -> Option<String> {
 }
 
 fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused {
+    if error.code == Refusal::HostAuthUnavailable {
+        return error;
+    }
     if stderr.bytes > 0 && !matches!(error.code, Refusal::Cancelled | Refusal::DescendantsAlive) {
+        if stderr.summary().as_deref() == Some("auth_error") {
+            return host_auth_unavailable(DriverId::OmpStructuredShot);
+        }
         error.message = match stderr.summary() {
             Some(reason) => format!(
                 "{} (reason: {reason}; stderr: {} bytes)",
@@ -431,7 +446,6 @@ async fn spawn_process(
 async fn write_prompt(
     stdin: &mut ChildStdin,
     prompt: &str,
-    deadline: Option<Instant>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<(), Refused> {
@@ -441,16 +455,7 @@ async fn write_prompt(
             .await
             .map_err(|_| protocol_error("omp headless prompt write failed"))
     };
-    let delay = async {
-        match deadline {
-            Some(deadline) => {
-                tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await
-            }
-            None => std::future::pending::<()>().await,
-        }
-    };
     tokio::pin!(write);
-    tokio::pin!(delay);
     loop {
         tokio::select! {
             biased;
@@ -459,7 +464,6 @@ async fn write_prompt(
                     return Err(Refusal::Cancelled.into());
                 }
             }
-            _ = &mut delay => return Err(Refusal::Timeout.into()),
             result = &mut write => return result,
         }
     }
@@ -495,7 +499,6 @@ async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option
 
 async fn next_line(
     reader: &mut BufReader<ChildStdout>,
-    deadline: Option<Instant>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<Option<Vec<u8>>, Refused> {
@@ -503,20 +506,8 @@ async fn next_line(
         if cancel_requested.load(Ordering::Acquire) {
             return Err(Refusal::Cancelled.into());
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(Refusal::Timeout.into());
-        }
         let read = read_line_limited(reader);
-        let delay = async {
-            match deadline {
-                Some(deadline) => {
-                    tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
         tokio::pin!(read);
-        tokio::pin!(delay);
         tokio::select! {
             biased;
             _ = cancel_notify.notified() => {
@@ -524,13 +515,12 @@ async fn next_line(
                     return Err(Refusal::Cancelled.into());
                 }
             }
-            _ = &mut delay => return Err(Refusal::Timeout.into()),
             result = &mut read => return result.map_err(|_| protocol_error("omp headless NDJSON is invalid or too large")),
         }
     }
 }
 
-fn unwrap_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value, Refused> {
+fn parse_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value, Refused> {
     let details = frame
         .get("result")
         .and_then(|result| result.get("details"))
@@ -538,29 +528,28 @@ fn unwrap_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value,
     let object = details
         .as_object()
         .ok_or_else(|| protocol_error("omp headless yield result.details is not an object"))?;
-    // Only unwrap the exact `omp` yield envelope shapes so caller-supplied
-    // schemas with a top-level `status` field pass through verbatim.
-    match (object.len(), object.get("status").and_then(Value::as_str)) {
-        (2, Some("success")) => match object.get("data") {
-            Some(data) => Ok(data.clone()),
-            None => Ok(details.clone()),
-        },
-        (1, Some("success")) => Err(protocol_error(
-            "omp headless yield envelope is missing data",
-        )),
-        (2, Some(_)) if object.contains_key("error") => Err(protocol_error(
+    if object.get("status").and_then(Value::as_str) != Some("success") {
+        return Err(protocol_error(
             "omp headless yield reported non-success status",
-        )),
-        (1, Some(_)) => Err(protocol_error(
-            "omp headless yield reported non-success status",
-        )),
-        _ => Ok(details.clone()),
+        ));
     }
+    let is_section = object
+        .get("type")
+        .and_then(Value::as_array)
+        .is_some_and(|labels| !labels.is_empty() && labels.iter().all(Value::is_string));
+    if is_section {
+        return Err(protocol_error(
+            "omp headless yield returned a non-terminal section",
+        ));
+    }
+    object
+        .get("data")
+        .cloned()
+        .ok_or_else(|| protocol_error("omp headless yield envelope is missing data"))
 }
 
 async fn read_transcript(
     stdout: ChildStdout,
-    deadline: Option<Instant>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<(Option<Value>, bool), Refused> {
@@ -568,8 +557,7 @@ async fn read_transcript(
     let mut total_bytes = 0_usize;
     let mut yielded: Option<Result<Value, Refused>> = None;
     let mut agent_end = false;
-    while let Some(line) = next_line(&mut reader, deadline, cancel_requested, cancel_notify).await?
-    {
+    while let Some(line) = next_line(&mut reader, cancel_requested, cancel_notify).await? {
         total_bytes = total_bytes.saturating_add(line.len().saturating_add(1));
         if total_bytes > MAX_TRANSCRIPT_BYTES {
             return Err(protocol_error("omp headless NDJSON exceeds the byte bound"));
@@ -598,10 +586,15 @@ async fn read_transcript(
                 agent_end = false;
             }
             Some("tool_execution_end")
-                if frame.get("toolName").and_then(Value::as_str) == Some("yield")
-                    && frame.get("isError").and_then(Value::as_bool) == Some(false) =>
+                if frame.get("toolName").and_then(Value::as_str) == Some("yield") =>
             {
-                yielded = Some(unwrap_yield_details(frame));
+                yielded = Some(
+                    if frame.get("isError").and_then(Value::as_bool) == Some(false) {
+                        parse_yield_details(frame)
+                    } else {
+                        Err(protocol_error("omp headless yield tool failed"))
+                    },
+                );
             }
             Some("agent_end") => agent_end = true,
             _ => {}
@@ -613,14 +606,6 @@ async fn read_transcript(
         None => None,
     };
     Ok((yielded, agent_end))
-}
-
-fn ensure_reclaimed(proof: &ReclaimProof) -> Result<(), Refused> {
-    match (&proof.tree_exit, &proof.cleanup) {
-        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
-        _ => Err(Refusal::ReclaimUnverified.into()),
-    }
 }
 
 fn validate_close_proof(proof: &ReclaimProof) -> Result<ReclaimProof, Refused> {
@@ -755,7 +740,7 @@ impl Driver for OmpStructuredShotDriver {
     fn transport(&self) -> Transport {
         Transport::Headless {
             protocol: PROTOCOL.to_owned(),
-            args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            args: Vec::new(),
         }
     }
 
@@ -779,6 +764,10 @@ impl Driver for OmpStructuredShotDriver {
         true
     }
 
+    fn supports_model_provider(&self) -> bool {
+        true
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -795,17 +784,16 @@ impl Driver for OmpStructuredShotDriver {
             .binding_for_profile(profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        let launch_args = compose_launch_args(
+            HEADLESS_ARGS,
+            HEADLESS_SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
         let guard = TurnGuard::new(None, None)?;
-        let mut args: Vec<OsString> = binding
-            .transport
-            .args()
-            .iter()
-            .map(OsString::from)
-            .collect();
+        let mut args: Vec<OsString> = launch_args.into_iter().map(OsString::from).collect();
         args.push(OsString::from("--version"));
-        let env = turn_environment(None);
-        let (spawned, stderr) =
-            spawn_process(&verified.canonical, &args, &guard.path, &env).await?;
+        let (spawned, stderr) = spawn_process(&verified.canonical, &args, &guard.path, &[]).await?;
         let (mut tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
         let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
@@ -847,6 +835,7 @@ impl Driver for OmpStructuredShotDriver {
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
+            host_auth: CapabilitySupport::Unobserved,
             handshake: started.elapsed(),
         })
     }
@@ -857,52 +846,63 @@ impl Driver for OmpStructuredShotDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        if options.profile != SessionProfile::StructuredShot {
-            return Err(Refusal::Unsupported.into());
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session: Result<Box<dyn Session>, Refused> = async {
+            if options.profile != SessionProfile::StructuredShot {
+                return Err(Refusal::Unsupported.into());
+            }
+            let verified = registry.resolve(runtime)?;
+            registry.revalidate(runtime)?;
+            let binding = verified
+                .binding_for_profile(options.profile)
+                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            validate_transport(&binding.transport)?;
+            compose_launch_args(
+                HEADLESS_ARGS,
+                HEADLESS_SEALED_OPTIONS,
+                binding.transport.args(),
+                ExtraArgPolicy::Append,
+            )?;
+            let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+                refused(
+                    Refusal::InvalidInput,
+                    "omp headless working directory is missing",
+                )
+            })?;
+            if !cwd.is_dir() {
+                return Err(refused(
+                    Refusal::InvalidInput,
+                    "omp headless working directory is not a directory",
+                ));
+            }
+            if let Some(model) = &options.model {
+                validate_model_selection(model)?;
+            }
+            Ok(Box::new(OmpStructuredShotSession {
+                handle: SessionHandle::mint(),
+                capabilities: declared_capabilities(),
+                program: verified.canonical.clone(),
+                args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+                extra_args: binding.transport.args().to_vec(),
+                cwd,
+                model: options.model,
+                closed: AtomicBool::new(false),
+                active: AtomicBool::new(false),
+                cancel_requested: AtomicBool::new(false),
+                cancel_notify: Notify::new(),
+                turning: AsyncMutex::new(()),
+                process: AsyncMutex::new(None),
+                reclaim: ReclaimShared::new(),
+                #[cfg(test)]
+                spawn_barrier: None,
+                #[cfg(test)]
+                execute_barrier: None,
+                #[cfg(test)]
+                reclaim_proof_override: None,
+            }) as Box<dyn Session>)
         }
-        crate::contracts::validate_session_options(self, &options)?;
-        let verified = registry.resolve(runtime)?;
-        registry.revalidate(runtime)?;
-        let binding = verified
-            .binding_for_profile(options.profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
-        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
-            refused(
-                Refusal::InvalidInput,
-                "omp headless working directory is missing",
-            )
-        })?;
-        if !cwd.is_dir() {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "omp headless working directory is not a directory",
-            ));
-        }
-        if let Some(model) = &options.model {
-            validate_model_selection(model)?;
-        }
-        Ok(Box::new(OmpStructuredShotSession {
-            handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
-            program: verified.canonical.clone(),
-            args: binding.transport.args().to_vec(),
-            cwd,
-            model: options.model,
-            closed: AtomicBool::new(false),
-            active: AtomicBool::new(false),
-            cancel_requested: AtomicBool::new(false),
-            cancel_notify: Notify::new(),
-            turning: AsyncMutex::new(()),
-            process: AsyncMutex::new(None),
-            reclaim: ReclaimShared::new(),
-            #[cfg(test)]
-            spawn_barrier: None,
-            #[cfg(test)]
-            execute_barrier: None,
-            #[cfg(test)]
-            reclaim_proof_override: None,
-        }))
+        .await;
+        Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
 
@@ -946,11 +946,13 @@ struct ExecuteBarrier {
 }
 
 /// A live session that spawns one isolated process per StructuredShot turn.
+#[non_exhaustive]
 pub struct OmpStructuredShotSession {
     handle: SessionHandle,
     capabilities: Capabilities,
     program: PathBuf,
     args: Vec<String>,
+    extra_args: Vec<String>,
     cwd: PathBuf,
     model: Option<ModelSelection>,
     closed: AtomicBool,
@@ -969,7 +971,7 @@ pub struct OmpStructuredShotSession {
 }
 
 impl OmpStructuredShotSession {
-    async fn wait_for_exit(&self, deadline: Option<Instant>) -> Result<Option<i32>, Refused> {
+    async fn wait_for_exit(&self) -> Result<Option<i32>, Refused> {
         loop {
             let state = {
                 let mut process = self.process.lock().await;
@@ -985,15 +987,7 @@ impl OmpStructuredShotSession {
                 }
                 Some(LeaderState::Alive) => {}
             }
-            let remaining =
-                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-            if remaining == Some(Duration::ZERO) {
-                return Err(Refusal::Timeout.into());
-            }
-            let delay = remaining.map_or(Duration::from_millis(5), |remaining| {
-                Duration::from_millis(5).min(remaining)
-            });
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -1027,41 +1021,29 @@ impl OmpStructuredShotSession {
         proof
     }
 
-    async fn execute(
-        &self,
-        stdio: TreeStdio,
-        prompt: &str,
-        deadline: Option<Instant>,
-    ) -> Result<String, Refused> {
+    async fn execute(&self, stdio: TreeStdio, prompt: &str) -> Result<String, Refused> {
         let TreeStdio { mut stdin, stdout } = stdio;
         write_prompt(
             &mut stdin,
             prompt,
-            deadline,
             &self.cancel_requested,
             &self.cancel_notify,
         )
         .await?;
         drop(stdin);
-        let (yielded, agent_end) = read_transcript(
-            stdout,
-            deadline,
-            &self.cancel_requested,
-            &self.cancel_notify,
-        )
-        .await?;
-        let code = self.wait_for_exit(deadline).await?;
+        let (yielded, agent_end) =
+            read_transcript(stdout, &self.cancel_requested, &self.cancel_notify).await?;
+        let code = self.wait_for_exit().await?;
         outcome_for_exit(code, yielded, agent_end)
     }
 
     async fn run_turn(
         &self,
         task: crate::StructuredShotTask,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let overlay = render_overlay(self.model.as_ref())?;
         let guard = TurnGuard::new(Some(&task.output_schema), Some(&overlay))?;
-        let env = turn_environment(self.model.as_ref());
         let mut args: Vec<OsString> = self.args.iter().map(OsString::from).collect();
         args.push(OsString::from("--config"));
         args.push(OsString::from(guard.overlay_path()));
@@ -1071,7 +1053,7 @@ impl OmpStructuredShotSession {
         }
         args.push(OsString::from("--output-schema"));
         args.push(OsString::from(guard.schema_path()));
-        let deadline = task.deadline.map(|deadline| Instant::now() + deadline);
+        args.extend(self.extra_args.iter().map(OsString::from));
         let (stdio, stderr_state, stderr_task) = {
             let mut process = self.process.lock().await;
             if self.closed.load(Ordering::Acquire) {
@@ -1081,7 +1063,7 @@ impl OmpStructuredShotSession {
                 return Err(Refusal::Cancelled.into());
             }
             self.reclaim.reset();
-            let (spawned, stderr) = spawn_process(&self.program, &args, &self.cwd, &env).await?;
+            let (spawned, stderr) = spawn_process(&self.program, &args, &self.cwd, &[]).await?;
             let (tree, stdio) = spawned.into_parts();
             let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
             let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
@@ -1101,7 +1083,7 @@ impl OmpStructuredShotSession {
             }
             (stdio, stderr_state, stderr_task)
         };
-        let result = self.execute(stdio, &task.prompt, deadline).await;
+        let result = self.execute(stdio, &task.prompt).await;
         #[cfg(test)]
         if let Some(barrier) = &self.execute_barrier {
             barrier.finished.notify_one();
@@ -1177,7 +1159,7 @@ impl Session for OmpStructuredShotSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
@@ -1185,13 +1167,6 @@ impl Session for OmpStructuredShotSession {
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
-        }
-        if let TurnRequest::StructuredShot(task) = &request
-            && task.deadline.is_some_and(|deadline| {
-                deadline.is_zero() || deadline > crate::hub::MAX_TURN_TIMEOUT
-            })
-        {
-            return Err(Refusal::InvalidInput.into());
         }
         let TurnRequest::StructuredShot(task) = request else {
             return Err(Refusal::Unsupported.into());
@@ -1271,6 +1246,7 @@ impl Session for OmpStructuredShotSession {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::hub::BoundedSession;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     use std::task::Poll;
@@ -1280,11 +1256,11 @@ mod tests {
     const SUCCESS_SCRIPT: &str = r#"#!/bin/sh
 cat >/dev/null
 while [ ! -f release ]; do sleep 0.01; done
-printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"agent_end"}'
 "#;
     const YIELD_SCRIPT: &str = r#"#!/bin/sh
 cat >/dev/null
-printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"agent_end"}'
 "#;
     const HANG_SCRIPT: &str = r#"#!/bin/sh
 sleep 60 &
@@ -1296,11 +1272,11 @@ wait
     const NON_READING_SCRIPT: &str = r#"#!/bin/sh
 exec sleep 60
 "#;
-    const YIELD_LINE: &str = r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}"#;
+    const YIELD_LINE: &str = r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}"#;
     const AGENT_END_LINE: &str = r#"{"type":"agent_end"}"#;
 
-    #[derive(Default)]
-    struct Recorder(Mutex<Vec<TurnFrame>>);
+    #[derive(Default, Clone)]
+    struct Recorder(std::sync::Arc<Mutex<Vec<TurnFrame>>>);
 
     impl Recorder {
         fn frames(&self) -> Vec<TurnFrame> {
@@ -1309,7 +1285,7 @@ exec sleep 60
     }
 
     impl FrameSink for Recorder {
-        fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
             self.0.lock().expect("recorder lock").push(frame);
             Ok(())
         }
@@ -1321,7 +1297,7 @@ exec sleep 60
     }
 
     impl FrameSink for ReclaimCheckingRecorder {
-        fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
             let proof = self
                 .reclaim
                 .proof()
@@ -1361,15 +1337,14 @@ exec sleep 60
         }
     }
 
-    fn request(deadline: Option<Duration>) -> TurnRequest {
-        request_with_prompt("deterministic prompt".to_owned(), deadline)
+    fn request(_deadline: Option<Duration>) -> TurnRequest {
+        request_with_prompt("deterministic prompt".to_owned(), None)
     }
 
-    fn request_with_prompt(prompt: String, deadline: Option<Duration>) -> TurnRequest {
+    fn request_with_prompt(prompt: String, _deadline: Option<Duration>) -> TurnRequest {
         TurnRequest::StructuredShot(crate::StructuredShotTask {
             prompt,
             output_schema: serde_json::json!({"type": "object"}),
-            deadline,
         })
     }
 
@@ -1419,9 +1394,9 @@ exec sleep 60
     async fn run_session_fixture(root: &Path, script: &str, prompt: &str) -> FixtureResult {
         write_executable(root, script);
         let session = test_session(root, None);
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let result = session
-            .turn(request_with_prompt(prompt.to_owned(), None), &recorder)
+            .turn(request_with_prompt(prompt.to_owned(), None), &mut recorder)
             .await;
         let proof = session.close().await.expect("close fixture session");
         assert_clean_proof(&proof);
@@ -1504,6 +1479,7 @@ exec sleep 60
             capabilities: declared_capabilities(),
             program: root.join("omp"),
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            extra_args: Vec::new(),
             cwd: root.to_path_buf(),
             model: None,
             closed: AtomicBool::new(false),
@@ -1559,26 +1535,24 @@ exec sleep 60
     }
 
     async fn spawn_blocked_turn(
-        deadline: Option<Duration>,
-    ) -> (
-        Arc<OmpStructuredShotSession>,
-        TurnJoin,
-        Arc<Recorder>,
-        TempDir,
-    ) {
+        timeout: Option<Duration>,
+    ) -> (Arc<BoundedSession>, TurnJoin, Recorder, TempDir) {
         let root = tempfile::tempdir().expect("fixture root");
         write_executable(root.path(), NON_READING_SCRIPT);
         let barrier = Arc::new(SpawnBarrier::default());
         barrier.release.notify_one();
-        let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
-        let recorder = Arc::new(Recorder::default());
+        let session = Arc::new(BoundedSession::new(
+            Box::new(test_session(root.path(), Some(Arc::clone(&barrier)))),
+            timeout,
+        ));
+        let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = recorder.clone();
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(
-                    request_with_prompt("x".repeat(1024 * 1024), deadline),
-                    turn_recorder.as_ref(),
+                    request_with_prompt("x".repeat(1024 * 1024), None),
+                    &mut turn_recorder,
                 )
                 .await
         });
@@ -1589,8 +1563,8 @@ exec sleep 60
         (session, turn, recorder, root)
     }
 
-    async fn assert_blocked_write_survives(deadline: Option<Duration>, elapsed: Duration) {
-        let (session, turn, recorder, _root) = spawn_blocked_turn(deadline).await;
+    async fn assert_blocked_write_survives(timeout: Option<Duration>, elapsed: Duration) {
+        let (session, turn, recorder, _root) = spawn_blocked_turn(timeout).await;
         tokio::time::advance(elapsed).await;
         tokio::task::yield_now().await;
         assert!(
@@ -1617,7 +1591,7 @@ exec sleep 60
     struct HungTurn {
         session: Arc<OmpStructuredShotSession>,
         turn: TurnJoin,
-        recorder: Arc<Recorder>,
+        recorder: Recorder,
         teardown: ProcessTeardown,
         pgid: u32,
         _root: TempDir,
@@ -1629,14 +1603,11 @@ exec sleep 60
         let barrier = Arc::new(SpawnBarrier::default());
         barrier.release.notify_one();
         let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
-        let turn = tokio::spawn(async move {
-            turn_session
-                .turn(request(None), turn_recorder.as_ref())
-                .await
-        });
+        let mut turn_recorder = recorder.clone();
+        let turn =
+            tokio::spawn(async move { turn_session.turn(request(None), &mut turn_recorder).await });
         tokio::time::timeout(WAIT_BUDGET, barrier.published.notified())
             .await
             .expect("hung-turn publication settle budget");
@@ -1677,12 +1648,12 @@ exec sleep 60
         let barrier = Arc::new(SpawnBarrier::default());
         barrier.release.notify_one();
         let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = recorder.clone();
         let turn = tokio::spawn(async move {
             turn_session
-                .turn(request(deadline), turn_recorder.as_ref())
+                .turn(request(deadline), &mut turn_recorder)
                 .await
         });
 
@@ -1718,13 +1689,13 @@ exec sleep 60
         let root = tempfile::tempdir().expect("fixture root");
         write_executable(root.path(), YIELD_SCRIPT);
         let session = Arc::new(test_session(root.path(), None));
-        let recorder = ReclaimCheckingRecorder {
+        let mut recorder = ReclaimCheckingRecorder {
             frames: Recorder::default(),
             reclaim: Arc::clone(&session.reclaim),
         };
 
         let outcome = session
-            .turn(request(None), &recorder)
+            .turn(request(None), &mut recorder)
             .await
             .expect("successful StructuredShot turn");
         assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -1754,10 +1725,10 @@ exec sleep 60
                 detail: "deterministic reclaim failure".to_owned(),
             },
         });
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
 
         let error = session
-            .turn(request(None), &recorder)
+            .turn(request(None), &mut recorder)
             .await
             .expect_err("failed reclaim must refuse the yielded turn");
         assert_eq!(error.code, Refusal::ReclaimUnverified);
@@ -1778,14 +1749,11 @@ exec sleep 60
         let mut session = test_session(root.path(), None);
         session.execute_barrier = Some(Arc::clone(&barrier));
         let session = Arc::new(session);
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
-        let turn = tokio::spawn(async move {
-            turn_session
-                .turn(request(None), turn_recorder.as_ref())
-                .await
-        });
+        let mut turn_recorder = recorder.clone();
+        let turn =
+            tokio::spawn(async move { turn_session.turn(request(None), &mut turn_recorder).await });
         tokio::time::timeout(WAIT_BUDGET, barrier.finished.notified())
             .await
             .expect("post-execute barrier settle budget");
@@ -1832,12 +1800,12 @@ exec sleep 60
     }
 
     #[tokio::test(start_paused = true)]
-    async fn long_blocked_write_uses_the_task_deadline() {
+    async fn long_blocked_write_uses_the_session_timeout() {
         assert_blocked_write_survives(Some(Duration::from_secs(61)), Duration::from_secs(60)).await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn short_direct_deadline_bounds_blocked_write() {
+    async fn short_session_timeout_bounds_blocked_write() {
         let (session, turn, recorder, _root) =
             spawn_blocked_turn(Some(Duration::from_millis(500))).await;
         for _ in 0..2 {
@@ -1846,7 +1814,7 @@ exec sleep 60
         }
         let error = tokio::time::timeout(WAIT_BUDGET, turn)
             .await
-            .expect("direct deadline did not bound the blocked prompt write")
+            .expect("session timeout did not bound the blocked prompt write")
             .expect("blocked-write turn join")
             .expect_err("blocked write must time out");
         assert_eq!(error.code, Refusal::Timeout);
@@ -1865,24 +1833,28 @@ exec sleep 60
         write_executable(root.path(), NON_READING_SCRIPT);
         let barrier = Arc::new(SpawnBarrier::default());
         barrier.release.notify_one();
-        let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
-        let recorder = Arc::new(Recorder::default());
+        let session = Arc::new(BoundedSession::new(
+            Box::new(test_session(root.path(), Some(Arc::clone(&barrier)))),
+            Some(Duration::from_millis(500)),
+        ));
+        let raw = session
+            .as_any()
+            .downcast_ref::<OmpStructuredShotSession>()
+            .expect("bounded omp session inner");
+        let recorder = Recorder::default();
 
-        let process = session.process.lock().await;
+        let process = raw.process.lock().await;
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
-        let cancelled_turn = tokio::spawn(async move {
-            turn_session
-                .turn(request(None), turn_recorder.as_ref())
-                .await
-        });
+        let mut turn_recorder = recorder.clone();
+        let cancelled_turn =
+            tokio::spawn(async move { turn_session.turn(request(None), &mut turn_recorder).await });
         tokio::task::yield_now().await;
-        assert!(session.active.load(Ordering::Acquire));
+        assert!(raw.active.load(Ordering::Acquire));
 
         let cancel_session = Arc::clone(&session);
         let cancel = tokio::spawn(async move { cancel_session.cancel().await });
         tokio::task::yield_now().await;
-        assert!(session.cancel_requested.load(Ordering::Acquire));
+        assert!(raw.cancel_requested.load(Ordering::Acquire));
         drop(process);
         let outcome = tokio::time::timeout(WAIT_BUDGET, cancelled_turn)
             .await
@@ -1897,12 +1869,12 @@ exec sleep 60
             .expect("cancel session");
 
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = recorder.clone();
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(
-                    request_with_prompt("x".repeat(1024 * 1024), Some(Duration::from_millis(500))),
-                    turn_recorder.as_ref(),
+                    request_with_prompt("x".repeat(1024 * 1024), None),
+                    &mut turn_recorder,
                 )
                 .await
         });
@@ -1926,7 +1898,7 @@ exec sleep 60
         }
         let error = tokio::time::timeout(WAIT_BUDGET, turn)
             .await
-            .expect("stale permit bypassed the reused session deadline")
+            .expect("stale permit bypassed the reused session timeout")
             .expect("reused-session join")
             .expect_err("reused blocked write must time out");
         assert_eq!(error.code, Refusal::Timeout);
@@ -1940,58 +1912,83 @@ exec sleep 60
     async fn malformed_final_yield_does_not_reuse_an_earlier_payload() {
         let script = protocol_script(
             r#"cat >/dev/null
-printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"tool_execution_end","toolName":"yield","isError":false}' '{"type":"agent_end"}'"#,
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"tool_execution_end","toolName":"yield","isError":false}' '{"type":"agent_end"}'"#,
         );
         let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
         assert_protocol_failure(&result, &frames, "malformed final yield");
     }
 
     #[tokio::test]
-    async fn yield_envelope_unwraps_success_rejects_error_and_allows_direct_object() {
+    async fn explicit_outer_yield_status_controls_passthrough_and_refusal() {
         let cases = [
             (
-                "success envelope",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true}}}}"#,
-                Some(serde_json::json!({"ok": true})),
+                "approved payload is caller data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"status":"approved"}}}}"#,
+                Some(serde_json::json!({"status": "approved"})),
             ),
             (
-                "direct object fallback",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"ok":true}}}"#,
-                Some(serde_json::json!({"ok": true})),
+                "nested success payload is caller data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"status":"success","data":1}}}}"#,
+                Some(serde_json::json!({"status": "success", "data": 1})),
             ),
             (
-                "direct object with non-envelope status",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"completed","value":1}}}"#,
-                Some(serde_json::json!({"status": "completed", "value": 1})),
-            ),
-            (
-                "direct object with status success and schema sibling",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","answer":42}}}"#,
-                Some(serde_json::json!({"status": "success", "answer": 42})),
-            ),
-            (
-                "direct object with status success data and extra sibling",
+                "success with extra siblings",
                 r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true},"extra":true}}}"#,
-                Some(serde_json::json!({"status": "success", "data": {"ok": true}, "extra": true})),
+                Some(serde_json::json!({"ok": true})),
             ),
             (
-                "direct object with status error and schema siblings",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"error","code":500,"detail":"x"}}}"#,
-                Some(serde_json::json!({"status": "error", "code": 500, "detail": "x"})),
+                "terminal type with data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","type":"result","data":{"ok":true}}}}"#,
+                Some(serde_json::json!({"ok": true})),
             ),
             (
-                "error envelope",
+                "null is present data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":null}}}"#,
+                Some(Value::Null),
+            ),
+            (
+                "success missing data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success"}}}"#,
+                None,
+            ),
+            (
+                "section with data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","type":["section"],"data":{"ok":true}}}}"#,
+                None,
+            ),
+            (
+                "section without data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","type":["section"]}}}"#,
+                None,
+            ),
+            (
+                "aborted with data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"aborted","data":{"ok":true}}}}"#,
+                None,
+            ),
+            (
+                "non-success status",
                 r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"error","error":"boom"}}}"#,
                 None,
             ),
             (
-                "success envelope missing data",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success"}}}"#,
+                "missing status",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"data":{"ok":true}}}}"#,
+                None,
+            ),
+            (
+                "malformed status",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":7,"data":{"ok":true}}}}"#,
                 None,
             ),
             (
                 "non-object details",
                 r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":"raw"}}"#,
+                None,
+            ),
+            (
+                "missing details",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{}}"#,
                 None,
             ),
         ];
@@ -2016,11 +2013,26 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     }
 
     #[tokio::test]
+    async fn failed_or_malformed_final_yield_cannot_reuse_earlier_success() {
+        for final_yield in [
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":true,"result":{"details":{"status":"success","data":{"stale":true}}}}"#,
+            r#"{"type":"tool_execution_end","toolName":"yield","result":{"details":{"status":"success","data":{"stale":true}}}}"#,
+        ] {
+            let transcript = format!("{YIELD_LINE}\n{final_yield}\n{AGENT_END_LINE}\n");
+            let (result, frames, _) = run_transcript_fixture(transcript.as_bytes()).await;
+            assert_protocol_failure(&result, &frames, "failed final yield");
+            let error = result.expect_err("failed final yield must refuse");
+            assert_eq!(error.message, "omp headless yield tool failed");
+            assert!(error.source.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn multi_agent_end_retry_recovers_and_resets_stale_yield() {
         let retry_transcript = concat!(
             r#"{"type":"agent_start"}"#,
             "\n",
-            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"error","error":"transient"}}}"#,
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"aborted","error":"transient"}}}"#,
             "\n",
             r#"{"type":"agent_end"}"#,
             "\n",
@@ -2046,7 +2058,7 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let stale_transcript = concat!(
             r#"{"type":"agent_start"}"#,
             "\n",
-            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"ok":true}}}"#,
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true}}}}"#,
             "\n",
             r#"{"type":"agent_end"}"#,
             "\n",
@@ -2193,6 +2205,51 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         assert_eq!(tail.summary().as_deref(), Some("rate_limited"));
     }
 
+    #[test]
+    fn host_auth_failure_maps_to_stable_refusal_without_stderr_detail() {
+        for generic in [
+            "unknown field api_key",
+            "credential helper failed to start",
+            "request 401 not found",
+            "upstream error 1401",
+        ] {
+            assert_eq!(sanitize_stderr_summary(generic), None, "{generic}");
+            let mut tail = StderrTail::default();
+            tail.push(generic.as_bytes());
+            let error = append_stderr_diagnostic(
+                refused(
+                    Refusal::ProtocolError,
+                    "omp headless request failed (exit 1)",
+                ),
+                &tail,
+            );
+            assert_eq!(error.code, Refusal::ProtocolError, "{generic}");
+        }
+        let mut auth = StderrTail::default();
+        auth.push(b"401 Unauthorized: Bearer secret /private/path API_KEY=value\n");
+        let error = append_stderr_diagnostic(
+            refused(
+                Refusal::ProtocolError,
+                "omp headless request failed (exit 1)",
+            ),
+            &auth,
+        );
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(
+            error.message,
+            "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
+        );
+        for forbidden in [
+            "secret",
+            "/private/path",
+            "API_KEY",
+            "Unauthorized",
+            "stderr:",
+        ] {
+            assert!(!error.message.contains(forbidden));
+        }
+    }
+
     #[tokio::test]
     async fn malformed_ndjson_records_fail_closed_and_clean_up() {
         for (case, record) in [
@@ -2266,14 +2323,11 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         write_executable(root.path(), HANG_SCRIPT);
         let barrier = Arc::new(SpawnBarrier::default());
         let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
-        let turn = tokio::spawn(async move {
-            turn_session
-                .turn(request(None), turn_recorder.as_ref())
-                .await
-        });
+        let mut turn_recorder = recorder.clone();
+        let turn =
+            tokio::spawn(async move { turn_session.turn(request(None), &mut turn_recorder).await });
 
         tokio::time::timeout(WAIT_BUDGET, barrier.spawned.notified())
             .await

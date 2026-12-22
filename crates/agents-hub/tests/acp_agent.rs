@@ -15,12 +15,8 @@ use agents_hub::{
     SessionProfile, Transport, VerifiedBinding,
 };
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 struct Fixture {
@@ -51,13 +47,13 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home: self.home.clone(),
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        }
+        ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
+            self.home.clone(),
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        )
     }
 
     fn root_path(&self) -> String {
@@ -70,16 +66,12 @@ impl Fixture {
 }
 
 fn baseline_spec(program: &str) -> AcpAgentSpec {
-    AcpAgentSpec {
-        id: "custom-agent".to_owned(),
-        program: program.to_owned(),
-        argv: vec!["acp".to_owned()],
-        client_info: Some(ClientInfo {
-            name: "test-client".to_owned(),
-            version: "1.0".to_owned(),
-        }),
-        env_keys: vec!["AGENTS_HUB_TEST_FORWARD".to_owned()],
-    }
+    AcpAgentSpec::new("custom-agent".to_owned(), program.to_owned())
+        .with_argv(vec!["acp".to_owned()])
+        .with_client_info(Some(ClientInfo::new(
+            "test-client".to_owned(),
+            "1.0".to_owned(),
+        )))
 }
 
 struct RecordingDriver {
@@ -112,17 +104,18 @@ impl Driver for RecordingDriver {
         self.probe_calls.fetch_add(1, Ordering::SeqCst);
         registry.resolve(runtime)?;
         let support = self.support();
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: DriverId::Acp,
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            DriverId::Acp,
             profile,
-            negotiated: support.to_capabilities(),
+            support.to_capabilities(),
             support,
-            supported_profiles: self.supported_profiles(),
-            pure_reasoning_support: self.pure_reasoning_support(),
-            structured_shot_support: self.structured_shot_support(),
-            handshake: Duration::ZERO,
-        })
+            self.supported_profiles(),
+            self.pure_reasoning_support(),
+            self.structured_shot_support(),
+            agents_hub::CapabilitySupport::Unobserved,
+            Duration::ZERO,
+        ))
     }
 
     async fn open(
@@ -190,131 +183,36 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
     push("relative program", |spec| {
         spec.program = "bin/tool".to_owned()
     });
-    push("absolute program", |spec| {
-        spec.program = "/usr/bin/env".to_owned()
+    push("absolute traversal program", |spec| {
+        spec.program = "/usr/bin/../bin/env".to_owned()
     });
     push("long program", |spec| spec.program = "p".repeat(257));
     push("nul in argv", |spec| {
         spec.argv = vec!["bad\0argv-marker".to_owned()]
     });
     push("empty client name", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: String::new(),
-            version: "1".to_owned(),
-        });
+        spec.client_info = Some(ClientInfo::new(String::new(), "1".to_owned()));
     });
     push("long client name", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: "n".repeat(129),
-            version: "1".to_owned(),
-        });
+        spec.client_info = Some(ClientInfo::new("n".repeat(129), "1".to_owned()));
     });
     push("control client name", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: "bad\nname".to_owned(),
-            version: "1".to_owned(),
-        });
+        spec.client_info = Some(ClientInfo::new("bad\nname".to_owned(), "1".to_owned()));
     });
     push("empty client version", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: "client".to_owned(),
-            version: String::new(),
-        });
+        spec.client_info = Some(ClientInfo::new("client".to_owned(), String::new()));
     });
     push("long client version", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: "client".to_owned(),
-            version: "v".repeat(129),
-        });
+        spec.client_info = Some(ClientInfo::new("client".to_owned(), "v".repeat(129)));
     });
     push("control client version", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: "client".to_owned(),
-            version: "1\u{7}".to_owned(),
-        });
-    });
-    push("lowercase env key", |spec| {
-        spec.env_keys = vec!["custom_token".to_owned()];
-    });
-    push("digit env key", |spec| {
-        spec.env_keys = vec!["1TOKEN".to_owned()];
-    });
-    push("hyphen env key", |spec| {
-        spec.env_keys = vec!["CUSTOM-TOKEN".to_owned()];
-    });
-    push("empty env key", |spec| spec.env_keys = vec![String::new()]);
-    push("long env key", |spec| spec.env_keys = vec!["A".repeat(129)]);
-    push("duplicate env key", |spec| {
-        spec.env_keys = vec![
-            "AGENTS_HUB_TEST_FORWARD".to_owned(),
-            "AGENTS_HUB_TEST_FORWARD".to_owned(),
-        ];
-    });
-    push("api key env key", |spec| {
-        spec.env_keys = vec!["OPENAI_API_KEY".to_owned()];
-    });
-    push("token env key", |spec| {
-        spec.env_keys = vec!["SESSION_TOKEN".to_owned()];
-    });
-    push("secret env key", |spec| {
-        spec.env_keys = vec!["CLIENT_SECRET".to_owned()];
-    });
-    push("credential env key", |spec| {
-        spec.env_keys = vec!["AWS_CREDENTIAL".to_owned()];
-    });
-    push("password env key", |spec| {
-        spec.env_keys = vec!["DB_PASSWORD".to_owned()];
-    });
-    push("passwd env key", |spec| {
-        spec.env_keys = vec!["DB_PASSWD".to_owned()];
-    });
-    push("auth env key", |spec| {
-        spec.env_keys = vec!["AUTH_HEADER".to_owned()];
-    });
-    push("PATH env key", |spec| {
-        spec.env_keys = vec!["PATH".to_owned()]
-    });
-    push("HOME env key", |spec| {
-        spec.env_keys = vec!["HOME".to_owned()]
-    });
-    push("XDG env key", |spec| {
-        spec.env_keys = vec!["XDG_CONFIG_HOME".to_owned()];
-    });
-    push("HTTPS_PROXY env key", |spec| {
-        spec.env_keys = vec!["HTTPS_PROXY".to_owned()];
-    });
-    push("CODEX_HOME env key", |spec| {
-        spec.env_keys = vec!["CODEX_HOME".to_owned()];
-    });
-    push("lowercase proxy env key", |spec| {
-        spec.env_keys = vec!["https_proxy".to_owned()];
-    });
-    push("personal token env key", |spec| {
-        spec.env_keys = vec!["GITHUB_PAT".to_owned()];
-    });
-    push("agents-hub prefixed personal token env key", |spec| {
-        spec.env_keys = vec!["AGENTS_HUB_GITHUB_PAT".to_owned()];
-    });
-    push("fixture prefixed personal token env key", |spec| {
-        spec.env_keys = vec!["FIXTURE_GITHUB_PAT".to_owned()];
-    });
-    push("reserved fixture env key", |spec| {
-        spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
-    });
-    push("unrecognized env key", |spec| {
-        spec.env_keys = vec!["CUSTOM_MODE".to_owned()];
-    });
-    push("ld env key", |spec| {
-        spec.env_keys = vec!["LD_PRELOAD".to_owned()];
-    });
-    push("dyld env key", |spec| {
-        spec.env_keys = vec!["DYLD_INSERT_LIBRARIES".to_owned()];
+        spec.client_info = Some(ClientInfo::new("client".to_owned(), "1\u{7}".to_owned()));
     });
     cases
 }
 
 #[tokio::test]
-async fn spec_validation_rejects_bad_id_program_and_env_keys() {
+async fn spec_validation_rejects_bad_id_program_argv_and_client_info() {
     let fixture = Fixture::new();
     fixture.write_program("valid-custom-acp", "#!/bin/sh\nexit 0\n", 0o755);
     let (hub, open_calls, probe_calls, _) = recording_hub(&fixture.cwd);
@@ -342,6 +240,36 @@ async fn spec_validation_rejects_bad_id_program_and_env_keys() {
 }
 
 #[tokio::test]
+async fn registration_accepts_a_trusted_absolute_program_path() {
+    let fixture = Fixture::new();
+    let program = fixture.write_program("absolute-custom-acp", "#!/bin/sh\nexit 0\n", 0o775);
+    let (hub, open_calls, probe_calls, _) = recording_hub(&fixture.cwd);
+    let mut spec = baseline_spec(program.to_str().expect("utf8 program path"));
+    spec.program = program.to_string_lossy().into_owned();
+    spec.id = "absolute-custom-acp".to_owned();
+    let handle = hub
+        .register_acp_agent(spec.clone(), &fixture.env())
+        .await
+        .expect("trusted absolute program registers");
+    let verified = hub.registry().resolve(&handle).expect("resolve");
+    assert_eq!(
+        verified.canonical,
+        std::fs::canonicalize(&program).expect("canonical program")
+    );
+    assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).expect("world-writable");
+    let error = hub
+        .register_acp_agent(
+            spec.with_id("absolute-untrusted".to_owned()),
+            &fixture.env(),
+        )
+        .await
+        .expect_err("world-writable absolute program is refused");
+    assert_eq!(error.code, Refusal::UntrustedFile);
+}
+
+#[tokio::test]
 async fn registration_is_idempotent_for_an_identical_spec() {
     let fixture = Fixture::new();
     fixture.write_program("custom-acp-bin", "#!/bin/sh\nexit 0\n", 0o755);
@@ -366,16 +294,15 @@ async fn registration_is_idempotent_for_an_identical_spec() {
     assert_eq!(verified.entry_id, "custom-agent");
     assert_eq!(
         verified.bindings,
-        vec![VerifiedBinding {
-            id: "acp".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::Acp {
+        vec![VerifiedBinding::new(
+            "acp".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp {
                 args: vec!["acp".to_owned()]
-            },
-        }]
+            }
+        )]
     );
     assert_eq!(verified.client_info, spec.client_info);
-    assert_eq!(verified.env_keys, spec.env_keys);
     assert_eq!(
         hub.runtime_handle(first.as_str()).expect("issued runtime"),
         first
@@ -401,13 +328,10 @@ async fn conflicting_spec_for_a_registered_id_is_invalid_input() {
     changed_program.program = "other-custom-acp".to_owned();
     let mut changed_client = spec.clone();
     changed_client.client_info = None;
-    let mut changed_env = spec.clone();
-    changed_env.env_keys = Vec::new();
     for (label, conflict) in [
         ("argv", changed_argv),
         ("program", changed_program),
         ("client_info", changed_client),
-        ("env_keys", changed_env),
     ] {
         let error = hub
             .register_acp_agent(conflict, &fixture.env())
@@ -451,7 +375,7 @@ async fn registration_reports_missing_and_untrusted_programs_without_host_paths(
         error.message
     );
 
-    fixture.write_program("untrusted-custom-acp", "#!/bin/sh\nexit 0\n", 0o775);
+    fixture.write_program("untrusted-custom-acp", "#!/bin/sh\nexit 0\n", 0o777);
     let error = hub
         .register_acp_agent(baseline_spec("untrusted-custom-acp"), &fixture.env())
         .await
@@ -467,7 +391,7 @@ async fn registration_reports_missing_and_untrusted_programs_without_host_paths(
 
     let interpreter = fixture.home.join("untrusted-interpreter");
     fs::write(&interpreter, "#!/bin/sh\nexit 0\n").expect("write interpreter");
-    fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o775)).expect("interpreter mode");
+    fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o777)).expect("interpreter mode");
     fixture.write_program(
         "chain-custom-acp",
         &format!("#!{}\nexit 0\n", interpreter.display()),
@@ -498,8 +422,8 @@ async fn registration_reports_probe_failed_when_shell_batches_fail() {
     let error = hub
         .register_acp_agent(baseline_spec("\0"), &fixture.env())
         .await
-        .expect_err("nul program breaks every shell batch");
-    assert_eq!(error.code, Refusal::ProbeFailed, "{error}");
+        .expect_err("nul program is invalid input");
+    assert_eq!(error.code, Refusal::InvalidInput, "{error}");
     assert!(
         !error.message.contains(&fixture.root_path()),
         "{}",
@@ -661,10 +585,7 @@ async fn argv_with_nul_is_invalid_input_without_echo_and_allows_retry() {
         error.message
     );
     assert!(hub.registry().list().is_empty());
-    let fixed = AcpAgentSpec {
-        argv: vec![String::new(), "with space".to_owned()],
-        ..spec
-    };
+    let fixed = spec.with_argv(vec![String::new(), "with space".to_owned()]);
     let handle = hub
         .register_acp_agent(fixed, &fixture.env())
         .await
@@ -686,7 +607,7 @@ async fn invalidated_registration_is_reverified_before_succeeding() {
         .await
         .expect("registration");
     hub.registry().invalidate(&handle);
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o775)).expect("program mode");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).expect("program mode");
     let error = hub
         .register_acp_agent(spec, &fixture.env())
         .await
@@ -700,7 +621,7 @@ static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(feature = "acp")]
 #[tokio::test]
-async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
+async fn registered_runtime_forwards_client_info_and_inherits_caller_env() {
     use agents_hub::AcpDriver;
 
     let _guard = ENV_LOCK.lock().await;
@@ -714,32 +635,21 @@ async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
     );
     // SAFETY: the static lock serializes process-environment mutation in this test binary.
     unsafe {
-        std::env::set_var("AGENTS_HUB_TEST_FORWARD", "forwarded");
+        std::env::set_var("AGENTS_HUB_CALLER_CANARY", "forwarded");
         std::env::set_var("AGENTS_HUB_TEST_HIDDEN", "hidden");
-        std::env::set_var("FIXTURE_PLAN", "not-forwarded");
+        std::env::set_var("FIXTURE_PLAN", "fixture-plan");
     }
-    let spec = AcpAgentSpec {
-        id: "env-custom-agent".to_owned(),
-        program: "capture-acp".to_owned(),
-        argv: vec![capture_path.clone()],
-        client_info: Some(ClientInfo {
-            name: "capture-client".to_owned(),
-            version: "9.9".to_owned(),
-        }),
-        env_keys: vec!["AGENTS_HUB_TEST_FORWARD".to_owned()],
-    };
+    let spec = AcpAgentSpec::new("env-custom-agent".to_owned(), "capture-acp".to_owned())
+        .with_argv(vec![capture_path.clone()])
+        .with_client_info(Some(ClientInfo::new(
+            "capture-client".to_owned(),
+            "9.9".to_owned(),
+        )));
     let hub = AgentsHub::with_drivers(vec![Arc::new(AcpDriver::new())], fixture.cwd.clone());
     let registered = hub
         .register_acp_agent(spec, &fixture.env())
         .await
         .expect("register capture agent");
-    assert_eq!(
-        hub.registry()
-            .resolve(&registered)
-            .expect("registered runtime resolves")
-            .env_keys,
-        vec!["AGENTS_HUB_TEST_FORWARD".to_owned()]
-    );
     let mut probe_result = hub.probe_for(&registered, SessionProfile::Agentic).await;
     for _ in 0..2 {
         if capture.exists() {
@@ -749,7 +659,7 @@ async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
     }
     // SAFETY: the static lock serializes process-environment mutation in this test binary.
     unsafe {
-        std::env::remove_var("AGENTS_HUB_TEST_FORWARD");
+        std::env::remove_var("AGENTS_HUB_CALLER_CANARY");
         std::env::remove_var("AGENTS_HUB_TEST_HIDDEN");
         std::env::remove_var("FIXTURE_PLAN");
     }
@@ -760,12 +670,13 @@ async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
         .lines()
         .filter_map(|line| line.split_once('='))
         .collect();
-    assert_eq!(
-        child.get("AGENTS_HUB_TEST_FORWARD").copied(),
-        Some("forwarded")
-    );
-    assert!(!child.contains_key("AGENTS_HUB_TEST_HIDDEN"));
-    assert!(!child.contains_key("FIXTURE_PLAN"));
+    for (name, expected) in [
+        ("AGENTS_HUB_CALLER_CANARY", "forwarded"),
+        ("AGENTS_HUB_TEST_HIDDEN", "hidden"),
+        ("FIXTURE_PLAN", "fixture-plan"),
+    ] {
+        assert_eq!(child.get(name).copied(), Some(expected), "{name}");
+    }
     if let Ok(path) = std::env::var("PATH") {
         assert_eq!(child.get("PATH").copied(), Some(path.as_str()));
     }
@@ -775,63 +686,9 @@ async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
         .expect("registered runtime resolves");
     assert_eq!(
         verified.client_info,
-        Some(ClientInfo {
-            name: "capture-client".to_owned(),
-            version: "9.9".to_owned(),
-        })
-    );
-    assert_eq!(
-        verified.env_keys,
-        vec!["AGENTS_HUB_TEST_FORWARD".to_owned()]
-    );
-}
-
-// Fixture env keys are compiled out only when debug assertions are off (release builds).
-#[cfg(all(feature = "acp", not(debug_assertions)))]
-#[tokio::test]
-async fn direct_launch_refuses_fixture_env_keys_in_release_builds() {
-    use agents_hub::{AcpDriver, VerifiedRuntime};
-
-    let _guard = ENV_LOCK.lock().await;
-    let fixture = Fixture::new();
-    let capture = fixture.cwd.join("child-env.txt");
-    let capture_path = capture.to_string_lossy().into_owned();
-    let program = fixture.write_program(
-        "capture-acp",
-        "#!/bin/sh\n/usr/bin/env > \"$1\" || exit 1\nexit 1\n",
-        0o755,
-    );
-    // SAFETY: the static lock serializes process-environment mutation in this test binary.
-    unsafe {
-        std::env::set_var("FIXTURE_PLAN", "echo 1 1");
-    }
-    let verified = VerifiedRuntime::verify(
-        "fixture-env-sentinel".to_owned(),
-        vec![agents_hub::ProfileBinding {
-            id: "acp".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::Acp {
-                args: vec![capture_path],
-            },
-        }],
-        None,
-        &program,
-    )
-    .expect("verify capture program")
-    .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
-    let registry = RuntimeRegistry::new();
-    let runtime = registry.issue(verified);
-    let refusal = AcpDriver::new()
-        .probe(&runtime, &registry, SessionProfile::Agentic)
-        .await
-        .expect_err("fixture env key must be refused in release builds");
-    // SAFETY: the static lock serializes process-environment mutation in this test binary.
-    unsafe {
-        std::env::remove_var("FIXTURE_PLAN");
-    }
-    assert_eq!(refusal.code, Refusal::InvalidInput, "{refusal}");
-    assert!(
-        !capture.exists(),
-        "refused direct launch must not execute the program"
+        Some(ClientInfo::new(
+            "capture-client".to_owned(),
+            "9.9".to_owned(),
+        ))
     );
 }

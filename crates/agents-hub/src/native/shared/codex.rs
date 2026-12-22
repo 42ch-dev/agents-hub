@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_model_id};
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
-    TreeGuard, apply_non_secret_env,
+    TreeGuard, classify_reclaim, ensure_reclaimed,
 };
 #[cfg(feature = "codex")]
 use crate::{
@@ -35,11 +36,14 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 #[cfg(feature = "codex")]
 use crate::native::agentic::respond_request;
 
+const SEALED_ARGS: &[&str] = &["app-server", "--listen", "stdio://"];
+const SEALED_OPTIONS: &[&str] = &["--listen"];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const HANDSHAKE_REQUEST_BUDGET: Duration = Duration::from_secs(5);
 const MAX_MODEL_LIST_PAGES: usize = 16;
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
+const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "Codex host authentication is unavailable; run codex login or configure credentials in Codex's own host configuration or the caller environment";
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -122,16 +126,6 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
         code,
         message: format!("Codex {stage} failed"),
         source: None,
-    }
-}
-
-/// Omits the synthetic `"codex"` catalog bucket so `thread/start` and
-/// `thread/resume` use the host's configured `model_provider` instead of
-/// failing with `Model provider 'codex' not found`.
-fn effective_model_selection(selection: &ModelSelection) -> ModelSelection {
-    ModelSelection {
-        provider: selection.provider.clone().filter(|p| p != "codex"),
-        model_id: selection.model_id.clone(),
     }
 }
 
@@ -218,6 +212,10 @@ impl Driver for CodexDriver {
         true
     }
 
+    fn supports_model_provider(&self) -> bool {
+        true
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -225,15 +223,8 @@ impl Driver for CodexDriver {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
-        let reclaim_file = fixture_reclaim_file(None);
-        let (mut client, tree) = spawn_app_client(
-            runtime,
-            registry,
-            &std::env::temp_dir(),
-            None,
-            Some(profile),
-        )
-        .await?;
+        let (mut client, tree) =
+            spawn_app_client(runtime, registry, &std::env::temp_dir(), Some(profile)).await?;
         let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
             tokio::time::timeout(
                 HANDSHAKE_REQUEST_BUDGET,
@@ -261,7 +252,6 @@ impl Driver for CodexDriver {
                         budget: RECLAIM_BUDGET,
                     })
                     .await;
-                write_reclaim_witness(reclaim_file.as_deref(), b"reclaimed");
                 drop(client);
                 ensure_reclaimed(proof)?;
                 let support = support_levels().narrowed(&Capabilities {
@@ -279,24 +269,17 @@ impl Driver for CodexDriver {
                     supported_profiles: self.supported_profiles(),
                     pure_reasoning_support: self.pure_reasoning_support(),
                     structured_shot_support: self.structured_shot_support(),
+                    host_auth: CapabilitySupport::Unobserved,
                     handshake: started.elapsed(),
                 })
             }
-            Ok(Err(error)) => {
-                Err(
-                    reclaim_handshake_failure(tree, error, reclaim_file.as_deref(), || {
-                        drop(client);
-                    })
-                    .await,
-                )
-            }
-            Err(_) => Err(reclaim_handshake_failure(
-                tree,
-                Refusal::Timeout.into(),
-                reclaim_file.as_deref(),
-                || drop(client),
-            )
+            Ok(Err(error)) => Err(reclaim_handshake_failure(tree, error, || {
+                drop(client);
+            })
             .await),
+            Err(_) => {
+                Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await)
+            }
         }
     }
 
@@ -305,7 +288,7 @@ impl Driver for CodexDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        list_codex_models(runtime, registry, None).await
+        list_codex_models(runtime, registry).await
     }
 
     async fn open(
@@ -314,38 +297,42 @@ impl Driver for CodexDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
-        let mcp_config = codex_mcp_config(&options.mcp_servers)?;
-        let connected = spawn_connected(
-            runtime,
-            registry,
-            &options.cwd,
-            options.permission_mode,
-            options.model.as_ref(),
-            options.resume.as_deref(),
-            mcp_config,
-            options.profile,
-        )
-        .await?;
-        Ok(Box::new(CodexSession {
-            client: AsyncMutex::new(connected.client),
-            thread_id: connected.thread_id,
-            tree: AsyncMutex::new(Some(connected.tree)),
-            mode: connected.mode,
-            handle: SessionHandle::mint(),
-            capabilities: self.declared(),
-            closed: AtomicBool::new(false),
-            cancel_requested: AtomicBool::new(false),
-            startup: AtomicBool::new(false),
-            active_turn: AsyncMutex::new(None),
-            cancel_done: Arc::new(Notify::new()),
-            cancel_outcome: AsyncMutex::new(None),
-            interrupt_expired: AtomicBool::new(false),
-            turning: AsyncMutex::new(()),
-            close_notify: Arc::new(Notify::new()),
-            cancel_notify: Arc::new(Notify::new()),
-            close_proof: AsyncMutex::new(None),
-        }))
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session: Result<Box<dyn Session>, Refused> = async {
+            let mcp_config = codex_mcp_config(&options.mcp_servers)?;
+            let connected = spawn_connected(
+                runtime,
+                registry,
+                &options.cwd,
+                options.permission_mode,
+                options.model.as_ref(),
+                options.resume.as_deref(),
+                mcp_config,
+                options.profile,
+            )
+            .await?;
+            Ok(Box::new(CodexSession {
+                client: AsyncMutex::new(connected.client),
+                thread_id: connected.thread_id,
+                tree: AsyncMutex::new(Some(connected.tree)),
+                mode: connected.mode,
+                handle: SessionHandle::mint(),
+                capabilities: self.declared(),
+                closed: AtomicBool::new(false),
+                cancel_requested: AtomicBool::new(false),
+                startup: AtomicBool::new(false),
+                active_turn: AsyncMutex::new(None),
+                cancel_done: Arc::new(Notify::new()),
+                cancel_outcome: AsyncMutex::new(None),
+                interrupt_expired: AtomicBool::new(false),
+                turning: AsyncMutex::new(()),
+                close_notify: Arc::new(Notify::new()),
+                cancel_notify: Arc::new(Notify::new()),
+                close_proof: AsyncMutex::new(None),
+            }) as Box<dyn Session>)
+        }
+        .await;
+        Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
 
@@ -355,13 +342,6 @@ pub struct Connected {
     tree: TreeGuard,
     mode: PermissionMode,
 }
-
-// Fixture hooks are limited to test/debug builds; release builds compile them out
-// so the published crate never exposes a fixture Cargo feature.
-#[cfg(any(test, debug_assertions))]
-type AppClient = TestClient;
-#[cfg(not(any(test, debug_assertions)))]
-type AppClient = AsyncClient;
 
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     if matches!(
@@ -381,9 +361,8 @@ async fn spawn_app_client(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     cwd: &Path,
-    catalog_home: Option<&Path>,
     profile: Option<SessionProfile>,
-) -> Result<(AppClient, TreeGuard), Refused> {
+) -> Result<(AsyncClient, TreeGuard), Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
     let transport = match profile {
@@ -401,38 +380,30 @@ async fn spawn_app_client(
         }
     };
     validate_transport(transport)?;
+    // AppServerBuilder owns final argv construction (`app-server --listen
+    // stdio://`); validate sealed collisions and pass only binding extras
+    // through the SDK's extra_args passthrough.
+    let composed = compose_launch_args(
+        SEALED_ARGS,
+        SEALED_OPTIONS,
+        transport.args(),
+        ExtraArgPolicy::Append,
+    )?;
     let builder = AppServerBuilder::new()
         .command(verified.canonical.clone())
         .working_directory(cwd)
-        .extra_args(transport.args().iter().cloned());
-    let mut command = builder.build_command().map_err(sdk_error)?;
-    apply_non_secret_env(&mut command);
-    #[cfg(any(test, debug_assertions))]
-    if catalog_home.is_none() {
-        apply_fixture_environment(&mut command);
-    }
-    if let Some(home) = catalog_home {
-        command.env("HOME", home);
-        command.env_remove("CODEX_HOME");
-    }
-
+        .extra_args(composed[SEALED_ARGS.len()..].iter().cloned());
+    let command = builder.build_command().map_err(sdk_error)?;
     let spawned = Supervisor::new().spawn_command(command).await?;
 
     let (child, tree) = spawned.hand_over();
-    let reclaim_file = fixture_reclaim_file(catalog_home);
     let client = match AsyncClient::new(child) {
         Ok(client) => client,
         Err(error) => {
-            return Err(reclaim_handshake_failure(
-                tree,
-                sdk_error(error),
-                reclaim_file.as_deref(),
-                || {},
-            )
-            .await);
+            return Err(reclaim_handshake_failure(tree, sdk_error(error), || {}).await);
         }
     };
-    Ok((wrap_client(client, reclaim_file), tree))
+    Ok((client, tree))
 }
 
 /// Spawns and initializes a verified Codex app-server through the supervisor.
@@ -450,8 +421,7 @@ pub(crate) async fn spawn_connected(
     mcp_config: Option<serde_json::Value>,
     profile: SessionProfile,
 ) -> Result<Connected, Refused> {
-    let reclaim_file = fixture_reclaim_file(None);
-    let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None, Some(profile)).await?;
+    let (mut client, tree) = spawn_app_client(runtime, registry, cwd, Some(profile)).await?;
 
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
         tokio::time::timeout(
@@ -480,8 +450,7 @@ pub(crate) async fn spawn_connected(
         .map_err(|_| Refused::from(Refusal::Timeout))?
         .map_err(sdk_error)?;
 
-        let effective_model = model.map(effective_model_selection);
-        let effective_model = effective_model.as_ref();
+        let effective_model = model;
 
         // A timed-out start or resume may already have created/loaded a thread, so
         // never retry either call.
@@ -541,36 +510,24 @@ pub(crate) async fn spawn_connected(
     .await;
     match result {
         Ok(Ok(thread_id)) => Ok(Connected {
-            client: client.into_inner(),
+            client,
             thread_id,
             tree,
             mode,
         }),
-        Ok(Err(error)) => {
-            Err(
-                reclaim_handshake_failure(tree, error, reclaim_file.as_deref(), || drop(client))
-                    .await,
-            )
+        Ok(Err(error)) => Err(reclaim_handshake_failure(tree, error, || drop(client)).await),
+        Err(_) => {
+            Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await)
         }
-        Err(_) => Err(reclaim_handshake_failure(
-            tree,
-            Refusal::Timeout.into(),
-            reclaim_file.as_deref(),
-            || drop(client),
-        )
-        .await),
     }
 }
 
 async fn list_codex_models(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
-    catalog_home: Option<&Path>,
 ) -> Result<ModelCatalog, Refused> {
     let cwd = CatalogCwd::new()?;
-    let reclaim_file = fixture_reclaim_file(catalog_home);
-    let (mut client, tree) =
-        spawn_app_client(runtime, registry, cwd.path(), catalog_home, None).await?;
+    let (mut client, tree) = spawn_app_client(runtime, registry, cwd.path(), None).await?;
     let deadline = Instant::now() + DEFAULT_CATALOG_BUDGET;
     let result = tokio::time::timeout(DEFAULT_CATALOG_BUDGET, async {
         tokio::time::timeout(
@@ -647,19 +604,12 @@ async fn list_codex_models(
     let models = match result {
         Ok(Ok(models)) => models,
         Ok(Err(error)) => {
-            return Err(
-                reclaim_handshake_failure(tree, error, reclaim_file.as_deref(), || drop(client))
-                    .await,
-            );
+            return Err(reclaim_handshake_failure(tree, error, || drop(client)).await);
         }
         Err(_) => {
-            return Err(reclaim_handshake_failure(
-                tree,
-                Refusal::Timeout.into(),
-                reclaim_file.as_deref(),
-                || drop(client),
-            )
-            .await);
+            return Err(
+                reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await,
+            );
         }
     };
     let proof = tree
@@ -669,7 +619,6 @@ async fn list_codex_models(
             budget: RECLAIM_BUDGET,
         })
         .await;
-    write_reclaim_witness(reclaim_file.as_deref(), b"reclaimed");
     drop(client);
     ensure_reclaimed(proof)?;
     Ok(ModelCatalog::readonly(
@@ -682,198 +631,9 @@ async fn list_codex_models(
     ))
 }
 
-#[derive(Debug, Clone)]
-pub struct CodexCatalogDriver {
-    catalog_home: std::path::PathBuf,
-}
-
-impl CodexDriver {
-    /// Creates a test driver whose catalog read uses `home` instead of the inherited `HOME`.
-    #[must_use]
-    pub fn with_catalog_home(home: impl Into<std::path::PathBuf>) -> CodexCatalogDriver {
-        CodexCatalogDriver {
-            catalog_home: home.into(),
-        }
-    }
-}
-
-#[async_trait]
-impl Driver for CodexCatalogDriver {
-    fn id(&self) -> DriverId {
-        CodexDriver.id()
-    }
-
-    fn transport(&self) -> Transport {
-        CodexDriver.transport()
-    }
-
-    fn declared(&self) -> Capabilities {
-        CodexDriver.declared()
-    }
-
-    fn support(&self) -> CapabilitySupportSet {
-        CodexDriver.support()
-    }
-
-    fn supported_profiles(&self) -> Vec<SessionProfile> {
-        CodexDriver.supported_profiles()
-    }
-
-    fn pure_reasoning_support(&self) -> PureReasoningSupport {
-        CodexDriver.pure_reasoning_support()
-    }
-
-    fn structured_shot_support(&self) -> StructuredShotSupport {
-        CodexDriver.structured_shot_support()
-    }
-
-    fn supports_catalog(&self, source: CatalogSource) -> bool {
-        CodexDriver.supports_catalog(source)
-    }
-
-    fn supports_model_selection(&self) -> bool {
-        CodexDriver.supports_model_selection()
-    }
-
-    async fn probe(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-        profile: SessionProfile,
-    ) -> Result<ProbeReport, Refused> {
-        CodexDriver.probe(runtime, registry, profile).await
-    }
-
-    async fn list_models(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-    ) -> Result<ModelCatalog, Refused> {
-        list_codex_models(runtime, registry, Some(&self.catalog_home)).await
-    }
-
-    async fn open(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-        options: SessionOptions,
-    ) -> Result<Box<dyn Session>, Refused> {
-        CodexDriver.open(runtime, registry, options).await
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-struct TestClient {
-    inner: Option<AsyncClient>,
-    reclaimed: Option<std::path::PathBuf>,
-}
-
-// TestClient mirrors AsyncClient's SDK error type.
-#[allow(clippy::result_large_err)]
-#[cfg(any(test, debug_assertions))]
-impl TestClient {
-    async fn initialize(&mut self, params: &InitializeParams) -> Result<(), codex_codes::Error> {
-        self.inner
-            .as_mut()
-            .expect("live client")
-            .initialize(params)
-            .await
-            .map(|_| ())
-    }
-
-    async fn thread_start(
-        &mut self,
-        params: &ThreadStartParams,
-    ) -> Result<codex_codes::ThreadStartResponse, codex_codes::Error> {
-        self.inner
-            .as_mut()
-            .expect("live client")
-            .thread_start(params)
-            .await
-    }
-
-    async fn thread_resume(
-        &mut self,
-        params: &ThreadResumeParams,
-    ) -> Result<codex_codes::ThreadResumeResponse, codex_codes::Error> {
-        self.inner
-            .as_mut()
-            .expect("live client")
-            .thread_resume(params)
-            .await
-    }
-
-    async fn request<P: serde::Serialize, R: serde::de::DeserializeOwned>(
-        &mut self,
-        method: &str,
-        params: &P,
-    ) -> Result<R, codex_codes::Error> {
-        self.inner
-            .as_mut()
-            .expect("live client")
-            .request(method, params)
-            .await
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-impl Drop for TestClient {
-    fn drop(&mut self) {
-        use std::os::unix::fs::MetadataExt;
-        if let Some(path) = &self.reclaimed {
-            let reclaimed = std::fs::metadata(path).is_ok_and(|metadata| metadata.size() > 0);
-            let witness = path.with_extension("drop");
-            let _ = std::fs::write(
-                witness,
-                if reclaimed {
-                    b"after-reclaim".as_slice()
-                } else {
-                    b"before-reclaim".as_slice()
-                },
-            );
-        }
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-fn wrap_client(client: AsyncClient, reclaimed: Option<std::path::PathBuf>) -> AppClient {
-    TestClient {
-        inner: Some(client),
-        reclaimed,
-    }
-}
-
-#[cfg(not(any(test, debug_assertions)))]
-fn wrap_client(client: AsyncClient, _reclaimed: Option<std::path::PathBuf>) -> AppClient {
-    client
-}
-
-#[cfg(any(test, debug_assertions))]
-fn fixture_reclaim_file(catalog_home: Option<&Path>) -> Option<std::path::PathBuf> {
-    catalog_home
-        .map(|home| home.join("fixture-reclaimed"))
-        .or_else(|| std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from))
-}
-
-#[cfg(not(any(test, debug_assertions)))]
-fn fixture_reclaim_file(_catalog_home: Option<&Path>) -> Option<std::path::PathBuf> {
-    None
-}
-
-#[cfg(any(test, debug_assertions))]
-fn write_reclaim_witness(path: Option<&Path>, content: &[u8]) {
-    if let Some(path) = path {
-        let _ = std::fs::write(path, content);
-    }
-}
-
-#[cfg(not(any(test, debug_assertions)))]
-fn write_reclaim_witness(_path: Option<&Path>, _content: &[u8]) {}
-
 async fn reclaim_handshake_failure(
     tree: TreeGuard,
     cause: Refused,
-    reclaim_file: Option<&Path>,
     before_drop: impl FnOnce(),
 ) -> Refused {
     let proof = tree
@@ -883,62 +643,12 @@ async fn reclaim_handshake_failure(
             budget: RECLAIM_BUDGET,
         })
         .await;
-    write_reclaim_witness(reclaim_file, b"reclaimed");
     before_drop();
     classify_reclaim(proof, cause)
 }
 
-fn classify_reclaim(proof: ReclaimProof, cause: Refused) -> Refused {
-    match ensure_reclaimed(proof) {
-        Ok(()) => cause,
-        Err(reclaim) => Refused {
-            source: Some(Box::new(cause)),
-            ..reclaim
-        },
-    }
-}
-
-trait IntoInner {
-    fn into_inner(self) -> AsyncClient;
-}
-
-impl IntoInner for AsyncClient {
-    fn into_inner(self) -> AsyncClient {
-        self
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-impl IntoInner for TestClient {
-    fn into_inner(mut self) -> AsyncClient {
-        self.inner.take().expect("live client")
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-fn apply_fixture_environment(command: &mut tokio::process::Command) {
-    for name in [
-        "FIXTURE_PLAN",
-        "FIXTURE_PLAN_FILE",
-        "FIXTURE_PID_FILE",
-        "FIXTURE_REQUESTS_FILE",
-    ] {
-        if let Ok(value) = std::env::var(name) {
-            command.env(name, value);
-        }
-    }
-}
-
-fn ensure_reclaimed(proof: ReclaimProof) -> Result<(), Refused> {
-    use crate::supervise::{Cleanup, TreeExit};
-    match (&proof.tree_exit, &proof.cleanup) {
-        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
-        _ => Err(Refusal::ReclaimUnverified.into()),
-    }
-}
-
 /// A resident Codex thread.
+#[non_exhaustive]
 pub struct CodexSession {
     client: AsyncMutex<AsyncClient>,
     thread_id: String,
@@ -1015,7 +725,7 @@ impl Session for CodexSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
@@ -1023,13 +733,6 @@ impl Session for CodexSession {
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
-        }
-        if let TurnRequest::StructuredShot(task) = &request
-            && task.deadline.is_some_and(|deadline| {
-                deadline.is_zero() || deadline > crate::hub::MAX_TURN_TIMEOUT
-            })
-        {
-            return Err(Refusal::InvalidInput.into());
         }
         let (prompt, schema) = match request {
             TurnRequest::Agentic { prompt } => (prompt, None),
@@ -1262,7 +965,7 @@ fn cancelled_outcome() -> TurnOutcome {
 async fn stream_turn(
     client: &mut AsyncClient,
     mode: PermissionMode,
-    sink: &dyn FrameSink,
+    sink: &mut dyn FrameSink,
 ) -> Result<TurnOutcome, Refused> {
     let mut usage = None;
     loop {
@@ -1281,6 +984,11 @@ async fn stream_turn(
                         output_tokens: u64::try_from(last.output_tokens).unwrap_or(0),
                     });
                 }
+                if let Notification::Error(error) = &notification
+                    && let Some(refusal) = error_notification_refusal(error)
+                {
+                    return Err(refusal);
+                }
                 if let Some(frame) = notification_frame(&notification) {
                     sink.push(frame)?;
                 }
@@ -1289,7 +997,13 @@ async fn stream_turn(
                         stop: match completed.turn.status {
                             TurnStatus::Completed => StopReason::EndTurn,
                             TurnStatus::Interrupted => StopReason::Cancelled,
-                            TurnStatus::Failed => StopReason::Refused(Refusal::ProtocolError),
+                            TurnStatus::Failed => {
+                                return Err(completed
+                                    .turn
+                                    .error
+                                    .as_ref()
+                                    .map_or_else(|| Refusal::ProtocolError.into(), turn_error));
+                            }
                             TurnStatus::InProgress => return Err(Refusal::ProtocolError.into()),
                         },
                         usage,
@@ -1342,7 +1056,46 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
     }
 }
 
+fn host_auth_unavailable() -> Refused {
+    Refused {
+        code: Refusal::HostAuthUnavailable,
+        message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
+        source: None,
+    }
+}
+
+fn is_unauthorized_turn_error(error: &codex_codes::TurnError) -> bool {
+    matches!(
+        &error.codex_error_info,
+        Some(codex_codes::CodexErrorInfo::Unauthorized)
+    )
+}
+
+fn turn_error(error: &codex_codes::TurnError) -> Refused {
+    if is_unauthorized_turn_error(error) {
+        host_auth_unavailable()
+    } else {
+        Refusal::ProtocolError.into()
+    }
+}
+
+fn error_notification_refusal(error: &codex_codes::ErrorNotification) -> Option<Refused> {
+    if !error.will_retry && is_unauthorized_turn_error(&error.error) {
+        Some(host_auth_unavailable())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
+    if matches!(
+        &error,
+        codex_codes::Error::JsonRpc { data: Some(data), .. }
+            if data.get("codexErrorInfo").and_then(serde_json::Value::as_str)
+                == Some("unauthorized")
+    ) {
+        return host_auth_unavailable();
+    }
     let code = match error {
         codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
         _ => Refusal::ProtocolError,
@@ -1363,6 +1116,85 @@ mod tests {
 
     fn refusal(code: Refusal) -> Refused {
         code.into()
+    }
+
+    #[test]
+    fn structured_unauthorized_sdk_errors_are_sanitized() {
+        let refusal = sdk_error(codex_codes::Error::JsonRpc {
+            code: -32603,
+            message: "Unauthorized: API_KEY=sentinel-codex-key".to_owned(),
+            data: Some(serde_json::json!({
+                "codexErrorInfo": "unauthorized",
+                "token": "sentinel-codex-token"
+            })),
+        });
+        assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+        assert_eq!(
+            refusal.message,
+            "Codex host authentication is unavailable; run codex login or configure credentials in Codex's own host configuration or the caller environment"
+        );
+        assert!(refusal.source.is_none());
+        for forbidden in [
+            "sentinel-codex-key",
+            "sentinel-codex-token",
+            "API_KEY",
+            "Unauthorized",
+        ] {
+            assert!(!refusal.message.contains(forbidden), "leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn structured_unauthorized_turn_errors_are_sanitized() {
+        let error = codex_codes::TurnError {
+            message: "Unauthorized: API_KEY=sentinel-codex-key".to_owned(),
+            codex_error_info: Some(codex_codes::CodexErrorInfo::Unauthorized),
+            ..codex_codes::TurnError::default()
+        };
+        let refusal = turn_error(&error);
+        assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+        assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+        assert!(refusal.source.is_none());
+
+        let mut notification = codex_codes::ErrorNotification {
+            error,
+            thread_id: String::new(),
+            turn_id: String::new(),
+            will_retry: false,
+        };
+        assert_eq!(
+            error_notification_refusal(&notification)
+                .expect("terminal auth error")
+                .code,
+            Refusal::HostAuthUnavailable
+        );
+        notification.will_retry = true;
+        assert!(error_notification_refusal(&notification).is_none());
+    }
+
+    #[test]
+    fn arbitrary_turn_text_does_not_classify_as_auth() {
+        let refusal = turn_error(&codex_codes::TurnError {
+            message: "Authentication required: API_KEY=sentinel-codex-key".to_owned(),
+            ..codex_codes::TurnError::default()
+        });
+        assert_eq!(refusal.code, Refusal::ProtocolError);
+    }
+
+    #[test]
+    fn peer_text_alone_does_not_classify_as_auth() {
+        for error in [
+            codex_codes::Error::JsonRpc {
+                code: -32603,
+                message: "Unauthorized: API_KEY=sentinel-codex-key".to_owned(),
+                data: None,
+            },
+            codex_codes::Error::ProcessFailed(1, "Not logged in".to_owned()),
+        ] {
+            let refusal = sdk_error(error);
+            assert_eq!(refusal.code, Refusal::ProtocolError);
+            assert_eq!(refusal.message, "codex SDK request failed");
+        }
     }
 
     #[test]
@@ -1455,43 +1287,34 @@ mod tests {
     }
 
     #[test]
-    fn effective_model_selection_omits_synthetic_codex_provider() {
-        let synthetic = effective_model_selection(&ModelSelection {
+    fn model_provider_is_passed_through_as_an_exact_catalog_id() {
+        let selection = ModelSelection {
             provider: Some("codex".to_owned()),
             model_id: "gpt-5".to_owned(),
-        });
-        assert_eq!(synthetic.provider, None);
-        assert_eq!(synthetic.model_id, "gpt-5");
-        assert!(
-            checked_thread(
-                "thread/start",
-                "thread-1".to_owned(),
-                "gpt-5",
-                "openai",
-                Some(&synthetic),
-                None,
-            )
-            .is_ok()
-        );
-
-        let explicit = effective_model_selection(&ModelSelection {
-            provider: Some("requested-provider".to_owned()),
-            model_id: "gpt-5".to_owned(),
-        });
-        assert_eq!(explicit.provider.as_deref(), Some("requested-provider"));
-        assert_eq!(explicit.model_id, "gpt-5");
+        };
         assert_eq!(
             checked_thread(
                 "thread/start",
                 "thread-1".to_owned(),
                 "gpt-5",
-                "other-provider",
-                Some(&explicit),
+                "openai",
+                Some(&selection),
                 None,
             )
-            .expect_err("explicit provider mismatch must fail")
+            .expect_err("synthetic provider must not be special-cased")
             .code,
             Refusal::CapabilityUnproven
+        );
+        assert!(
+            checked_thread(
+                "thread/start",
+                "thread-1".to_owned(),
+                "gpt-5",
+                "codex",
+                Some(&selection),
+                None,
+            )
+            .is_ok()
         );
     }
 }

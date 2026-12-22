@@ -253,7 +253,7 @@ test('A2 fails on overridden or malformed Driver::declared bodies', async (t) =>
 test('A2 fails when contracts.rs required capabilities drift or cannot be parsed', async (t) => {
   const cases = [
     {
-      name: 'AgenticSession required capability changes',
+      name: 'SessionProfile::agentic_capabilities changes',
       transform: (text) =>
         text.replace(
           'super::Capabilities {\n            streaming: true,\n            cancel: true,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: false,',
@@ -331,52 +331,46 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
         ),
     },
     {
-      name: 'driver.declared() binding removed',
+      name: 'driver lookup by binding transport changed',
       transform: (text) =>
         text.replace(
-          'let declared = driver.declared();',
-          'let declared = driver.support().to_capabilities();',
+          'let driver = self.driver(&binding.transport)?;',
+          'let driver = self.driver(&binding.transport).map_err(|_| Refusal::Unsupported)?;',
         ),
     },
     {
-      name: 'AllowAll permission policy rule changed',
+      name: 'shared admission validation changed',
       transform: (text) =>
         text.replace(
-          'options.permission_mode == PermissionMode::AllowAll',
-          'options.permission_mode == PermissionMode::DenyAll',
+          'crate::contracts::validate_admission(&*driver, &options)?;',
+          'crate::contracts::validate_session_options(&*driver, &options)?;',
         ),
     },
     {
-      name: 'Agentic AllowAll profile gate changed',
+      name: 'shared admission validation gated to Agentic only',
       transform: (text) =>
         text.replace(
-          'if options.profile == SessionProfile::Agentic\n            && options.permission_mode == PermissionMode::AllowAll',
-          'if options.profile == SessionProfile::StructuredShot\n            && options.permission_mode == PermissionMode::AllowAll',
+          '        crate::contracts::validate_admission(&*driver, &options)?;',
+          '        if options.profile == SessionProfile::Agentic {\n            crate::contracts::validate_admission(&*driver, &options)?;\n        }',
         ),
     },
     {
-      name: 'model/supports_model_selection rule changed',
+      name: 'shared admission validation removed',
       transform: (text) =>
         text.replace(
-          'if options.model.is_some() && !driver.supports_model_selection()',
-          'if options.model.is_some() && !driver.supports_structured_shot()',
-        ),
-    },
-    {
-      name: 'session option validation removed',
-      transform: (text) =>
-        text.replace(
-          '        crate::contracts::validate_session_options(&*driver, &options)?;\n',
+          '        crate::contracts::validate_admission(&*driver, &options)?;\n',
           '',
         ),
     },
     {
-      name: 'session option validation after driver.open',
+      name: 'shared admission validation after driver.open',
       transform: (text) =>
-        text.replace(
-          '        crate::contracts::validate_session_options(&*driver, &options)?;\n        let timeout = options.timeout;\n        let mut options = options;\n        options.cwd = cwd;\n        let session = driver.open(runtime, &self.registry, options).await?;',
-          '        let timeout = options.timeout;\n        let mut options = options;\n        options.cwd = cwd;\n        let session = driver.open(runtime, &self.registry, options).await?;\n        crate::contracts::validate_session_options(&*driver, &options)?;',
-        ),
+        text
+          .replace('        crate::contracts::validate_admission(&*driver, &options)?;\n', '')
+          .replace(
+            '        let binding = self\n',
+            '        crate::contracts::validate_admission(&*driver, &options)?;\n        let binding = self\n',
+          ),
     },
     {
       name: 'DriverId hardcode rejected',
@@ -390,16 +384,16 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
       name: 'required_capabilities comparison reintroduced',
       transform: (text) =>
         text.replace(
-          'let declared = driver.declared();',
-          'let _ = PureReasoning::required_capabilities();\n        let declared = driver.declared();',
+          'let driver = self.driver(&binding.transport)?;',
+          'let _ = PureReasoning::required_capabilities();\n        let driver = self.driver(&binding.transport)?;',
         ),
     },
     {
       name: 'profile match reintroduced',
       transform: (text) =>
         text.replace(
-          'let declared = driver.declared();',
-          'match options.profile { _ => {} }\n        let declared = driver.declared();',
+          'let driver = self.profile_driver(runtime, options.profile)?;',
+          'match options.profile { _ => {} }\n        let driver = self.profile_driver(runtime, options.profile)?;',
         ),
     },
   ];
@@ -470,6 +464,18 @@ test('A2 fails on present but unrecognized structured_shot_support or supports_*
   );
 });
 
+test('A2 accepts harmless formatting in the default supports_catalog body', (t) => {
+  const root = makeFixture(t);
+  mutate(root, 'crates/agents-hub/src/native/shared/dsh.rs', (text) =>
+    text.replace(
+      '    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        let _ = source;\n        false\n    }',
+      '    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        let /* unused */ _ =\n            source\n        ;\n        false\n    }',
+    ),
+  );
+  const result = runDrift(root);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test('A2 fails when supports_catalog recipes drift from the manifest', async (t) => {
   const cases = [
     {
@@ -497,10 +503,10 @@ test('A2 fails when supports_catalog recipes drift from the manifest', async (t)
       file: 'crates/agents-hub/src/native/shared/dsh.rs',
       transform: (text) =>
         text.replace(
-          'matches!(source, CatalogSource::DshDriverProfile)',
-          'matches!(source, CatalogSource::CodexModelList)',
+          '    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        let _ = source;\n        false\n    }',
+          '    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        matches!(source, CatalogSource::CodexModelList)\n    }',
         ),
-      pattern: /not accepted by dsh supports_catalog/,
+      pattern: /dsh listModels: expected/,
     },
     {
       name: 'manifest catalog source changes',

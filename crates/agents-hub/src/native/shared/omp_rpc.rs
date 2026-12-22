@@ -16,17 +16,16 @@ use crate::catalog::{
     CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_base_url, safe_catalog_model_id,
     safe_catalog_name,
 };
-use crate::supervise::env::non_secret_env;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
+    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
     Driver, DriverId, FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, VerifiedRuntime,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -36,11 +35,49 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::native::pure::omp_rpc as pure_omp;
+use crate::refusal::host_auth_unavailable;
 
+const SEALED_ARGS: &[&str] = &[
+    "--mode",
+    "rpc",
+    "--no-session",
+    "--no-tools",
+    "--no-context-files",
+    "--no-rules",
+    "--no-skills",
+    "--no-extensions",
+    "--no-lsp",
+    "--no-pty",
+    "--no-judge",
+    "--no-spotlight",
+    "--no-title",
+    "--no-ui",
+];
+const SEALED_OPTIONS: &[&str] = &[
+    "--mode",
+    "--no-session",
+    "--no-tools",
+    "--no-context-files",
+    "--no-rules",
+    "--no-skills",
+    "--no-extensions",
+    "--no-lsp",
+    "--no-pty",
+    "--no-judge",
+    "--no-spotlight",
+    "--no-title",
+    "--no-ui",
+    "--thinking",
+    "--model",
+    "--config",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--offline",
+];
 const COMMAND_BUDGET: Duration = Duration::from_secs(10);
 const READY_BUDGET: Duration = Duration::from_secs(60);
-const RESULT_BUDGET: Duration = Duration::from_secs(60);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -95,109 +132,6 @@ const SAFE_STDERR_CODES: &[&str] = &[
 ];
 const RPC_PROTOCOL: &str = "omp-rpc";
 const OFFLINE_OVERLAY: &str = r#"{"models": {"offline": true, "noJudge": true, "noSpotlight": true}, "update": {"auto": false}, "telemetry": {"otlpExportEnabled": false}}"#;
-
-/// Counts completed RPC writes and the prompt subset at the transport boundary.
-#[derive(Debug, Default)]
-pub struct RpcWriteObservation {
-    writes: AtomicU64,
-    prompts: AtomicU64,
-}
-
-impl RpcWriteObservation {
-    fn record(&self, prompt: bool) {
-        self.writes.fetch_add(1, Ordering::SeqCst);
-        if prompt {
-            self.prompts.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Returns the number of flushed RPC lines written to the child.
-    #[must_use]
-    pub fn writes(&self) -> u64 {
-        self.writes.load(Ordering::SeqCst)
-    }
-
-    /// Returns the number of prompt lines among the flushed RPC writes.
-    #[must_use]
-    pub fn prompts(&self) -> u64 {
-        self.prompts.load(Ordering::SeqCst)
-    }
-}
-
-fn is_loopback_base_url(url: &str) -> bool {
-    if url.is_empty()
-        || url.trim() != url
-        || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return false;
-    }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let valid_port = |port: &str| {
-        !port.is_empty()
-            && port.bytes().all(|byte| byte.is_ascii_digit())
-            && port.parse::<u16>().is_ok_and(|port| port > 0)
-    };
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((host, suffix)) = bracketed.split_once(']') else {
-            return false;
-        };
-        if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(valid_port) {
-            return false;
-        }
-        return host.parse::<std::net::Ipv6Addr>().is_ok_and(|addr| {
-            addr.is_loopback()
-                || addr.is_unspecified()
-                || addr
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
-        });
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
-        return false;
-    }
-    if let Some(port) = port
-        && !valid_port(port)
-    {
-        return false;
-    }
-    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
-        return v4.is_loopback() || v4.is_unspecified();
-    }
-    host.strip_suffix('.')
-        .unwrap_or(host)
-        .eq_ignore_ascii_case("localhost")
-}
-
-fn strip_isolated_home_env(env: &mut Vec<(String, OsString)>) {
-    env.retain(|(name, _)| {
-        !matches!(
-            name.as_str(),
-            "HOME"
-                | "OMP_AGENT_DIR"
-                | "OMP_PROFILE"
-                | "PI_CONFIG_DIR"
-                | "PI_CODING_AGENT_DIR"
-                | "XDG_CONFIG_HOME"
-                | "XDG_CACHE_HOME"
-                | "XDG_DATA_HOME"
-                | "XDG_STATE_HOME"
-                | "XDG_RUNTIME_DIR"
-        )
-    });
-}
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
@@ -272,7 +206,6 @@ fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
 struct Timeouts {
     command: Duration,
     ready: Duration,
-    result: Duration,
     catalog: Duration,
 }
 
@@ -281,7 +214,6 @@ impl Default for Timeouts {
         Self {
             command: COMMAND_BUDGET,
             ready: READY_BUDGET,
-            result: RESULT_BUDGET,
             catalog: DEFAULT_CATALOG_BUDGET,
         }
     }
@@ -289,13 +221,34 @@ impl Default for Timeouts {
 
 /// Explicit deadline budgets for deterministic timeout tests.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct OmpRpcTimeouts {
     /// Bound for one command response.
     pub command: Duration,
     /// Bound from spawn to the unsolicited ready frame.
     pub ready: Duration,
-    /// Bound for the final prompt result.
-    pub result: Duration,
+}
+
+impl OmpRpcTimeouts {
+    /// Creates explicit protocol-step budgets.
+    #[must_use]
+    pub fn new(command: Duration, ready: Duration) -> Self {
+        Self { command, ready }
+    }
+
+    /// Replaces the command response budget.
+    #[must_use]
+    pub fn with_command(mut self, command: Duration) -> Self {
+        self.command = command;
+        self
+    }
+
+    /// Replaces the ready-frame budget.
+    #[must_use]
+    pub fn with_ready(mut self, ready: Duration) -> Self {
+        self.ready = ready;
+        self
+    }
 }
 
 impl From<OmpRpcTimeouts> for Timeouts {
@@ -303,7 +256,6 @@ impl From<OmpRpcTimeouts> for Timeouts {
         Self {
             command: timeouts.command,
             ready: timeouts.ready,
-            result: timeouts.result,
             catalog: DEFAULT_CATALOG_BUDGET,
         }
     }
@@ -311,15 +263,9 @@ impl From<OmpRpcTimeouts> for Timeouts {
 
 /// Driver for the supervised `omp --mode rpc` PureReasoning adapter.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct OmpRpcDriver {
     timeouts: Timeouts,
-}
-
-/// Test-only driver wrapper whose catalog read uses a private HOME.
-#[derive(Debug, Clone)]
-pub struct OmpRpcCatalogDriver {
-    timeouts: Timeouts,
-    catalog_home: PathBuf,
 }
 
 impl Default for OmpRpcDriver {
@@ -329,14 +275,12 @@ impl Default for OmpRpcDriver {
 }
 
 impl OmpRpcDriver {
-    fn open_with_isolation(
+    fn open_session(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
-        isolate_home: bool,
     ) -> Result<Box<dyn Session>, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         if options.profile != SessionProfile::PureReasoning {
@@ -355,6 +299,12 @@ impl OmpRpcDriver {
                 "runtime transport is not omp RPC",
             ));
         }
+        compose_launch_args(
+            SEALED_ARGS,
+            SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
         let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
             refused(
                 Refusal::InvalidInput,
@@ -371,10 +321,8 @@ impl OmpRpcDriver {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
             timeouts: self.timeouts,
-            writes: Arc::new(RpcWriteObservation::default()),
             runtime: runtime.clone(),
             registry: registry.clone(),
-            isolate_home,
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
@@ -383,6 +331,7 @@ impl OmpRpcDriver {
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
             close_proof: AsyncMutex::new(None),
+            extra_args: binding.transport.args().to_vec(),
         }))
     }
 
@@ -407,30 +356,6 @@ impl OmpRpcDriver {
     pub fn with_catalog_timeout(mut self, catalog: Duration) -> Self {
         self.timeouts.catalog = catalog;
         self
-    }
-
-    /// Creates a test driver whose catalog read uses `home` instead of the ambient `HOME`.
-    #[must_use]
-    pub fn with_catalog_home(home: impl Into<PathBuf>) -> OmpRpcCatalogDriver {
-        OmpRpcCatalogDriver {
-            timeouts: Timeouts::default(),
-            catalog_home: home.into(),
-        }
-    }
-}
-
-impl OmpRpcCatalogDriver {
-    /// Overrides the catalog read budget without changing command/ready/result bounds.
-    #[must_use]
-    pub fn with_catalog_timeout(mut self, catalog: Duration) -> Self {
-        self.timeouts.catalog = catalog;
-        self
-    }
-
-    fn base(&self) -> OmpRpcDriver {
-        OmpRpcDriver {
-            timeouts: self.timeouts,
-        }
     }
 }
 
@@ -497,13 +422,42 @@ impl StderrTail {
             .windows(MARKER.len())
             .any(|window| window == MARKER)
     }
+
+    fn is_auth_failure(&self) -> bool {
+        is_auth_failure_text(&String::from_utf8_lossy(&self.tail))
+    }
+}
+
+fn is_auth_failure_text(text: &str) -> bool {
+    let bounded = text
+        .char_indices()
+        .nth(4096)
+        .map_or(text, |(index, _)| &text[..index]);
+    let lower = bounded.to_ascii_lowercase();
+    [
+        "unauthorized",
+        "not logged in",
+        "login required",
+        "/login",
+        "invalid api key",
+        "no api key",
+        "missing api key",
+        "authentication required",
+        "authentication failed",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 const MISSING_DEFAULT_MODEL_MESSAGE: &str =
     "omp RPC exited before ready: no default model selected";
 
 fn map_catalog_error(error: Refused, pre_ready: bool, stderr: &StderrTail) -> Refused {
-    if pre_ready && error.code == Refusal::ProtocolError && stderr.contains_missing_default_model()
+    if error.code == Refusal::ProtocolError && stderr.is_auth_failure() {
+        host_auth_unavailable(DriverId::OmpRpc)
+    } else if pre_ready
+        && error.code == Refusal::ProtocolError
+        && stderr.contains_missing_default_model()
     {
         refused(Refusal::ProbeFailed, MISSING_DEFAULT_MODEL_MESSAGE)
     } else {
@@ -512,6 +466,9 @@ fn map_catalog_error(error: Refused, pre_ready: bool, stderr: &StderrTail) -> Re
 }
 
 fn append_catalog_stderr(mut error: Refused, stderr: &StderrTail) -> Refused {
+    if error.code == Refusal::HostAuthUnavailable {
+        return error;
+    }
     if stderr.bytes > 0 {
         error.message = match stderr.safe_code() {
             Some(code) => format!(
@@ -545,15 +502,24 @@ async fn read_catalog(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     timeouts: Timeouts,
-    catalog_home: Option<&Path>,
+    require_catalog_binding: bool,
 ) -> Result<ModelCatalog, Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
-    let catalog = verified
-        .catalog_binding()
-        .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?;
-    if !matches!(&catalog.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
-    {
+    let transport = if require_catalog_binding {
+        verified
+            .catalog_binding()
+            .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?
+            .transport
+            .clone()
+    } else {
+        verified
+            .binding_for_profile(SessionProfile::PureReasoning)
+            .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no PureReasoning binding"))?
+            .transport
+            .clone()
+    };
+    if !matches!(&transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL) {
         return Err(refused(
             Refusal::Unsupported,
             "runtime transport is not omp RPC",
@@ -564,41 +530,27 @@ async fn read_catalog(
     write_private_overlay(&overlay_file)?;
     let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
     let overlay_arg = overlay_path.to_string_lossy().into_owned();
-    let raw_args = [
-        "--mode",
-        "rpc",
-        "--no-session",
-        "--no-tools",
-        "--no-context-files",
-        "--no-rules",
-        "--no-skills",
-        "--no-extensions",
-        "--no-lsp",
-        "--no-pty",
-        "--no-judge",
-        "--no-spotlight",
-        "--no-title",
-        "--no-ui",
-        "--config",
-        overlay_arg.as_str(),
-        "--offline",
-    ];
-    let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
-    let mut env = crate::supervise::env::non_secret_env();
-    if let Some(home) = catalog_home {
-        env.retain(|(key, _)| key != "HOME" && key != "OMP_AGENT_DIR");
-        env.push(("HOME".to_owned(), home.as_os_str().to_owned()));
-    }
-    let (spawned, stderr) = Supervisor::new()
-        .spawn_with_stderr(SpawnSpec {
-            program: verified.canonical.as_path(),
-            args: &args,
-            cwd: cwd.path(),
-            env: &env,
-            stdin: StdioMode::Piped,
-            stdout: StdioMode::Piped,
-            stderr: StdioMode::Piped,
-        })
+    let sealed_tail = ["--config", overlay_arg.as_str(), "--offline"];
+    let sealed_refs: Vec<&str> = SEALED_ARGS.iter().copied().chain(sealed_tail).collect();
+    let composed = compose_launch_args(
+        &sealed_refs,
+        SEALED_OPTIONS,
+        transport.args(),
+        ExtraArgPolicy::Append,
+    )?;
+    let args: Vec<OsString> = composed.iter().map(OsString::from).collect();
+    let spec = SpawnSpec {
+        program: verified.canonical.as_path(),
+        args: &args,
+        cwd: cwd.path(),
+        env: &[],
+        stdin: StdioMode::Piped,
+        stdout: StdioMode::Piped,
+        stderr: StdioMode::Piped,
+    };
+    let supervisor = Supervisor::new();
+    let (spawned, stderr) = supervisor
+        .spawn_with_stderr(spec)
         .await
         .map_err(|error| Refused {
             code: Refusal::SpawnFailed,
@@ -610,7 +562,6 @@ async fn read_catalog(
     let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
     let (sender, frames) = mpsc::channel(64);
     let reader = tokio::spawn(read_frames(stdio.stdout, sender));
-    /* Catalog read never sends an assistant message; identity observation is inert. */
     let consent = Destination {
         provider: String::new(),
         model_id: String::new(),
@@ -624,6 +575,7 @@ async fn read_catalog(
         frames,
         reader,
         stderr_task: Some(stderr_task),
+        stderr: Arc::clone(&stderr_state),
         next_id: 0,
         ready: false,
         inbox_failure: None,
@@ -632,7 +584,6 @@ async fn read_catalog(
     };
     let cancel_requested = AtomicBool::new(false);
     let cancel_notify = Notify::new();
-    let observation = RpcWriteObservation::default();
     let pre_ready = AtomicBool::new(true);
     let result = tokio::time::timeout(timeouts.catalog, async {
         handshake(
@@ -641,7 +592,6 @@ async fn read_catalog(
             &cancel_requested,
             &cancel_notify,
             &consent,
-            &observation,
         )
         .await?;
         pre_ready.store(false, Ordering::Release);
@@ -654,7 +604,6 @@ async fn read_catalog(
             &cancel_requested,
             &cancel_notify,
             &consent,
-            &observation,
         )
         .await?;
         parse_available_models(&data)
@@ -755,76 +704,31 @@ impl Driver for OmpRpcDriver {
 
     async fn probe(
         &self,
-        _runtime: &RuntimeHandle,
-        _registry: &RuntimeRegistry,
-        _profile: SessionProfile,
-    ) -> Result<ProbeReport, Refused> {
-        // Launch argv pins a consented provider/model; probe carries no consent.
-        Err(refused(
-            Refusal::ConsentMissing,
-            "omp RPC probe requires a consent destination before launch",
-        ))
-    }
-
-    async fn list_models(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-    ) -> Result<ModelCatalog, Refused> {
-        read_catalog(runtime, registry, self.timeouts, None).await
-    }
-
-    async fn open(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-        options: SessionOptions,
-    ) -> Result<Box<dyn Session>, Refused> {
-        self.open_with_isolation(runtime, registry, options, false)
-    }
-}
-
-#[async_trait]
-impl Driver for OmpRpcCatalogDriver {
-    fn id(&self) -> DriverId {
-        self.base().id()
-    }
-
-    fn transport(&self) -> Transport {
-        self.base().transport()
-    }
-
-    fn declared(&self) -> Capabilities {
-        self.base().declared()
-    }
-
-    fn support(&self) -> CapabilitySupportSet {
-        self.base().support()
-    }
-
-    fn supported_profiles(&self) -> Vec<SessionProfile> {
-        self.base().supported_profiles()
-    }
-
-    fn pure_reasoning_support(&self) -> PureReasoningSupport {
-        self.base().pure_reasoning_support()
-    }
-
-    fn structured_shot_support(&self) -> StructuredShotSupport {
-        self.base().structured_shot_support()
-    }
-
-    fn supports_catalog(&self, source: CatalogSource) -> bool {
-        self.base().supports_catalog(source)
-    }
-
-    async fn probe(
-        &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        self.base().probe(runtime, registry, profile).await
+        if profile != SessionProfile::PureReasoning {
+            return Err(refused(
+                Refusal::Unsupported,
+                "omp RPC supports only PureReasoning sessions",
+            ));
+        }
+        let started = Instant::now();
+        read_catalog(runtime, registry, self.timeouts, false).await?;
+        let support = self.support();
+        Ok(ProbeReport {
+            runtime: runtime.clone(),
+            driver: DriverId::OmpRpc,
+            profile,
+            negotiated: support.to_capabilities(),
+            support,
+            supported_profiles: vec![SessionProfile::PureReasoning],
+            pure_reasoning_support: pure_reasoning_support(),
+            structured_shot_support: self.structured_shot_support(),
+            host_auth: CapabilitySupport::Supported,
+            handshake: started.elapsed(),
+        })
     }
 
     async fn list_models(
@@ -832,13 +736,7 @@ impl Driver for OmpRpcCatalogDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        read_catalog(
-            runtime,
-            registry,
-            self.timeouts,
-            Some(self.catalog_home.as_path()),
-        )
-        .await
+        read_catalog(runtime, registry, self.timeouts, true).await
     }
 
     async fn open(
@@ -847,8 +745,9 @@ impl Driver for OmpRpcCatalogDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        self.base()
-            .open_with_isolation(runtime, registry, options, true)
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session = self.open_session(runtime, registry, options)?;
+        Ok(crate::contracts::bound_session(session, timeout))
     }
 }
 
@@ -1169,6 +1068,7 @@ struct Process {
     frames: mpsc::Receiver<FrameEvent>,
     reader: JoinHandle<()>,
     stderr_task: Option<JoinHandle<()>>,
+    stderr: Arc<Mutex<StderrTail>>,
     next_id: u64,
     ready: bool,
     inbox_failure: Option<Refusal>,
@@ -1248,7 +1148,7 @@ impl Process {
 
     async fn next_frame(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         cancel_requested: &AtomicBool,
         cancel_notify: &Notify,
         consent: &Destination,
@@ -1260,8 +1160,14 @@ impl Process {
             if cancel_requested.load(Ordering::Acquire) {
                 return Err(Refused::from(Refusal::Cancelled));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let sleep = tokio::time::sleep(remaining);
+            let sleep = async {
+                match deadline {
+                    Some(deadline) => {
+                        tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::pin!(sleep);
             let event = tokio::select! {
                 biased;
@@ -1281,10 +1187,29 @@ impl Process {
             };
             let frame = match event {
                 Some(FrameEvent::Frame(frame)) => frame,
-                Some(FrameEvent::Fatal(code)) => return Err(Refused::from(code)),
+                Some(FrameEvent::Fatal(code)) => {
+                    if code == Refusal::ProtocolError
+                        && self
+                            .stderr
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_auth_failure()
+                    {
+                        return Err(host_auth_unavailable(DriverId::OmpRpc));
+                    }
+                    return Err(Refused::from(code));
+                }
                 Some(FrameEvent::Closed) | None => {
                     if let Some(code) = self.inbox_failure {
                         return Err(Refused::from(code));
+                    }
+                    if self
+                        .stderr
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_auth_failure()
+                    {
+                        return Err(host_auth_unavailable(DriverId::OmpRpc));
                     }
                     return Err(protocol_error("omp RPC process closed its stdout"));
                 }
@@ -1304,7 +1229,6 @@ async fn write_line(
     deadline: Instant,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
-    observation: &RpcWriteObservation,
 ) -> Result<(), Refused> {
     let Some(stdin) = stdin.as_mut() else {
         return Err(protocol_error("omp RPC stdin is closed"));
@@ -1347,7 +1271,6 @@ async fn write_line(
         _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
         result = stdin.flush() => result.map_err(|_| protocol_error("omp RPC write failed"))?,
     }
-    observation.record(line.contains("\"type\":\"prompt\""));
     Ok(())
 }
 
@@ -1361,7 +1284,6 @@ async fn request(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
-    observation: &RpcWriteObservation,
 ) -> Result<Value, Refused> {
     let id = process.next_id(prefix);
     let mut fields = Map::new();
@@ -1379,11 +1301,10 @@ async fn request(
         deadline,
         cancel_requested,
         cancel_notify,
-        observation,
     )
     .await?;
     let frame = process
-        .next_frame(deadline, cancel_requested, cancel_notify, consent)
+        .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
         .await?;
     if frame.get("type").and_then(Value::as_str) != Some("response") {
         return Err(protocol_error("omp RPC returned an unexpected reply"));
@@ -1392,6 +1313,19 @@ async fn request(
         return Err(protocol_error("omp RPC response id does not match"));
     }
     if frame.get("success").and_then(Value::as_bool) != Some(true) {
+        let nested_message = frame
+            .get("error")
+            .and_then(Value::as_object)
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str);
+        if ["error", "message"]
+            .iter()
+            .filter_map(|key| frame.get(*key).and_then(Value::as_str))
+            .chain(nested_message)
+            .any(is_auth_failure_text)
+        {
+            return Err(host_auth_unavailable(DriverId::OmpRpc));
+        }
         return Err(protocol_error("omp RPC command was not successful"));
     }
     Ok(frame.get("data").cloned().unwrap_or(Value::Null))
@@ -1403,11 +1337,15 @@ async fn handshake(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
-    observation: &RpcWriteObservation,
 ) -> Result<(), Refused> {
     let ready_deadline = Instant::now() + timeouts.ready;
     let frame = process
-        .next_frame(ready_deadline, cancel_requested, cancel_notify, consent)
+        .next_frame(
+            Some(ready_deadline),
+            cancel_requested,
+            cancel_notify,
+            consent,
+        )
         .await?;
     if frame.get("type").and_then(Value::as_str) != Some("ready") {
         return Err(protocol_error("omp RPC did not start with a ready frame"));
@@ -1433,7 +1371,6 @@ async fn handshake(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     Ok(())
@@ -1455,7 +1392,6 @@ async fn run_prelude(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
-    observation: &RpcWriteObservation,
 ) -> Result<Attestation, Refused> {
     let mut fast = Map::new();
     fast.insert("enabled".to_owned(), Value::Bool(false));
@@ -1468,7 +1404,6 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     reject_enabled(&response)?;
@@ -1483,7 +1418,6 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     reject_enabled(&response)?;
@@ -1496,7 +1430,6 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     let state = request(
@@ -1508,7 +1441,6 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     let models = request(
@@ -1520,7 +1452,6 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     pure_omp::check_prelude(&state, &models, consent)
@@ -1534,8 +1465,7 @@ async fn send_prompt(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
-    sink: &dyn FrameSink,
-    observation: &RpcWriteObservation,
+    sink: &mut dyn FrameSink,
 ) -> Result<TurnOutcome, Refused> {
     process.matched_assistant = false;
     let wire_id = process.next_id("wire");
@@ -1555,11 +1485,10 @@ async fn send_prompt(
         deadline,
         cancel_requested,
         cancel_notify,
-        observation,
     )
     .await?;
     let response = process
-        .next_frame(deadline, cancel_requested, cancel_notify, consent)
+        .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
         .await?;
     if response.get("type").and_then(Value::as_str) != Some("response") {
         return Err(protocol_error(
@@ -1582,12 +1511,7 @@ async fn send_prompt(
         return Err(protocol_error("omp RPC prompt did not invoke the agent"));
     }
     let result = process
-        .next_frame(
-            Instant::now() + timeouts.result,
-            cancel_requested,
-            cancel_notify,
-            consent,
-        )
+        .next_frame(None, cancel_requested, cancel_notify, consent)
         .await?;
     if result.get("type").and_then(Value::as_str) != Some("prompt_result") {
         return Err(protocol_error("omp RPC prompt result is missing"));
@@ -1613,7 +1537,6 @@ async fn send_prompt(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     let text = text_data
@@ -1629,34 +1552,7 @@ async fn send_prompt(
     })
 }
 
-fn render_models(consent: &Destination) -> String {
-    let quoted = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
-    [
-        "providers:".to_owned(),
-        format!("  {}:", quoted(&consent.provider)),
-        format!("    baseUrl: {}", quoted(&consent.base_url)),
-        format!("    api: {}", quoted(&consent.api)),
-        "    auth: none".to_owned(),
-        "    serverSideFallback: false".to_owned(),
-        "    models:".to_owned(),
-        format!("      - id: {}", quoted(&consent.model_id)),
-        format!("        name: {}", quoted(&consent.model_id)),
-        format!("        api: {}", quoted(&consent.api)),
-        "        reasoning: false".to_owned(),
-        "        input: [text]".to_owned(),
-        "        contextWindow: 8192".to_owned(),
-        "        maxTokens: 256".to_owned(),
-        "        cost:".to_owned(),
-        "          input: 0".to_owned(),
-        "          output: 0".to_owned(),
-        "          cacheRead: 0".to_owned(),
-        "          cacheWrite: 0".to_owned(),
-        String::new(),
-    ]
-    .join("\n")
-}
-
-fn render_overlay(consent: &Destination, isolate_home: bool) -> String {
+fn render_overlay(consent: &Destination) -> String {
     let quoted = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
     let pinned = format!("{}/{}", consent.provider, consent.model_id);
     let mut lines = vec![
@@ -1669,11 +1565,6 @@ fn render_overlay(consent: &Destination, isolate_home: bool) -> String {
         format!("  {}:", quoted(&consent.provider)),
         "    serverSideFallback: false".to_owned(),
     ];
-    if isolate_home {
-        lines.push(format!("    api: {}", quoted(&consent.api)));
-        lines.push(format!("    baseUrl: {}", quoted(&consent.base_url)));
-        lines.push(format!("    model: {}", quoted(&consent.model_id)));
-    }
     lines.extend([
         "advisor:".to_owned(),
         "  enabled: false".to_owned(),
@@ -1690,14 +1581,6 @@ fn render_overlay(consent: &Destination, isolate_home: bool) -> String {
         String::new(),
     ]);
     lines.join("\n")
-}
-
-fn ensure_reclaimed(proof: ReclaimProof) -> Result<(), Refused> {
-    match (&proof.tree_exit, &proof.cleanup) {
-        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refused::from(Refusal::DescendantsAlive)),
-        _ => Err(Refused::from(Refusal::ReclaimUnverified)),
-    }
 }
 
 async fn reclaim_process(
@@ -1783,14 +1666,13 @@ fn create_run_dir() -> Result<PathBuf, Refused> {
 }
 
 /// A live supervised `omp --mode rpc` session.
+#[non_exhaustive]
 pub struct OmpRpcSession {
     handle: SessionHandle,
     capabilities: Capabilities,
     timeouts: Timeouts,
-    writes: Arc<RpcWriteObservation>,
     runtime: RuntimeHandle,
     registry: RuntimeRegistry,
-    isolate_home: bool,
     closed: AtomicBool,
     active: AtomicBool,
     cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
@@ -1799,6 +1681,7 @@ pub struct OmpRpcSession {
     turning: AsyncMutex<()>,
     process: AsyncMutex<Option<Process>>,
     close_proof: AsyncMutex<Option<ReclaimProof>>,
+    extra_args: Vec<String>,
 }
 
 impl OmpRpcSession {
@@ -1814,20 +1697,11 @@ impl OmpRpcSession {
         self.close_proof.lock().await.clone()
     }
 
-    /// Returns a read-only view of completed RPC writes for fixture observations.
-    #[must_use]
-    pub fn rpc_writes(&self) -> Arc<RpcWriteObservation> {
-        self.writes.clone()
-    }
-
     async fn create_process(&self, consent: &Destination) -> Result<Process, Refused> {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
         let run_dir = create_run_dir()?;
-        let isolate_home = self.isolate_home
-            || is_loopback_base_url(&consent.base_url)
-            || !pure_omp::readable_base_url(&consent.base_url);
-        let result = Self::create_process_in(&verified, &run_dir, consent, isolate_home).await;
+        let result = Self::create_process_in(&verified, &run_dir, consent, &self.extra_args).await;
         match result {
             Ok(mut process) => {
                 process.run_dir = Some(run_dir);
@@ -1844,7 +1718,7 @@ impl OmpRpcSession {
         verified: &VerifiedRuntime,
         cwd: &Path,
         consent: &Destination,
-        isolate_home: bool,
+        extra_args: &[String],
     ) -> Result<Process, Refused> {
         let env_file = cwd.join(".env");
         let overlay_file = cwd.join("overlay.yml");
@@ -1854,38 +1728,13 @@ impl OmpRpcSession {
                 "omp RPC run directory cannot be prepared",
             )
         })?;
-        let overlay = render_overlay(consent, isolate_home);
+        let overlay = render_overlay(consent);
         fs::write(&overlay_file, overlay)
             .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC overlay cannot be written"))?;
-        if isolate_home {
-            let models_dir = cwd.join(".omp/agent");
-            fs::create_dir_all(&models_dir).map_err(|_| {
-                refused(
-                    Refusal::SpawnFailed,
-                    "omp RPC catalog directory cannot be written",
-                )
-            })?;
-            fs::write(models_dir.join("models.yml"), render_models(consent))
-                .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC catalog cannot be written"))?;
-        }
         let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
         let pinned_model = format!("{}/{}", consent.provider, consent.model_id);
         let overlay_arg = overlay_path.to_string_lossy().into_owned();
-        let raw_args = [
-            "--mode",
-            "rpc",
-            "--no-session",
-            "--no-tools",
-            "--no-context-files",
-            "--no-rules",
-            "--no-skills",
-            "--no-extensions",
-            "--no-lsp",
-            "--no-pty",
-            "--no-judge",
-            "--no-spotlight",
-            "--no-title",
-            "--no-ui",
+        let sealed_tail = [
             "--thinking",
             "off",
             "--model",
@@ -1898,32 +1747,33 @@ impl OmpRpcSession {
             "",
             "--offline",
         ];
-        let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
-
-        let mut env = non_secret_env();
-        if isolate_home {
-            strip_isolated_home_env(&mut env);
-            env.push(("HOME".to_owned(), cwd.as_os_str().to_owned()));
-        } else {
-            crate::supervise::env::append_provider_api_key_env(&mut env, &consent.provider);
-        }
-
-        let (spawned, stderr) = Supervisor::new()
-            .spawn_with_stderr(SpawnSpec {
-                program: verified.canonical.as_path(),
-                args: &args,
-                cwd,
-                env: &env,
-                stdin: StdioMode::Piped,
-                stdout: StdioMode::Piped,
-                stderr: StdioMode::Piped,
-            })
-            .await
-            .map_err(|error| Refused {
-                code: Refusal::SpawnFailed,
-                message: "omp RPC process failed to start".to_owned(),
-                source: Some(Box::new(error)),
-            })?;
+        let sealed_refs: Vec<&str> = SEALED_ARGS.iter().copied().chain(sealed_tail).collect();
+        let composed = compose_launch_args(
+            &sealed_refs,
+            SEALED_OPTIONS,
+            extra_args,
+            ExtraArgPolicy::Append,
+        )?;
+        let args: Vec<OsString> = composed.iter().map(OsString::from).collect();
+        let spec = SpawnSpec {
+            program: verified.canonical.as_path(),
+            args: &args,
+            cwd,
+            env: &[],
+            stdin: StdioMode::Piped,
+            stdout: StdioMode::Piped,
+            stderr: StdioMode::Piped,
+        };
+        let supervisor = Supervisor::new();
+        let (spawned, stderr) =
+            supervisor
+                .spawn_with_stderr(spec)
+                .await
+                .map_err(|error| Refused {
+                    code: Refusal::SpawnFailed,
+                    message: "omp RPC process failed to start".to_owned(),
+                    source: Some(Box::new(error)),
+                })?;
         let (tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
         let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
@@ -1936,6 +1786,7 @@ impl OmpRpcSession {
             frames,
             reader,
             stderr_task: Some(stderr_task),
+            stderr: stderr_state,
             next_id: 0,
             ready: false,
             inbox_failure: None,
@@ -1947,8 +1798,7 @@ impl OmpRpcSession {
     async fn run_turn(
         &self,
         pure: PureReasoning,
-        sink: &dyn FrameSink,
-        observation: &RpcWriteObservation,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let message = pure_omp::encode_prompt(&pure)?;
         let mut guard = self.process.lock().await;
@@ -1964,7 +1814,6 @@ impl OmpRpcSession {
                 &self.cancel_requested,
                 &self.cancel_notify,
                 &pure.destination,
-                observation,
             )
             .await?;
             process.ready = true;
@@ -1975,7 +1824,6 @@ impl OmpRpcSession {
             &self.cancel_requested,
             &self.cancel_notify,
             &pure.destination,
-            &self.writes,
         )
         .await?;
         send_prompt(
@@ -1986,7 +1834,6 @@ impl OmpRpcSession {
             &self.cancel_notify,
             &pure.destination,
             sink,
-            &self.writes,
         )
         .await
     }
@@ -2032,7 +1879,6 @@ impl Session for OmpRpcSession {
             &self.cancel_requested,
             &self.cancel_notify,
             &consent,
-            &self.writes,
         )
         .await;
         drop(guard);
@@ -2059,7 +1905,7 @@ impl Session for OmpRpcSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refused::from(Refusal::HandleClosed));
@@ -2077,7 +1923,7 @@ impl Session for OmpRpcSession {
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
-        let result = self.run_turn(pure, sink, &self.writes).await;
+        let result = self.run_turn(pure, sink).await;
         let error = match result {
             Ok(outcome) => {
                 *self.cancel_complete.lock().await = Some(Ok(()));
@@ -2214,10 +2060,8 @@ mod tests {
             handle: SessionHandle::mint(),
             capabilities: super::declared_capabilities(),
             timeouts: super::Timeouts::default(),
-            writes: Arc::new(super::RpcWriteObservation::default()),
             runtime: crate::RuntimeHandle::mint(),
             registry: RuntimeRegistry::new(),
-            isolate_home: false,
             closed: AtomicBool::new(true),
             active: AtomicBool::new(false),
             cancel_complete: Mutex::new(None),
@@ -2226,6 +2070,7 @@ mod tests {
             turning: Mutex::new(()),
             process: Mutex::new(None),
             close_proof: Mutex::new(Some(proof)),
+            extra_args: Vec::new(),
         }
     }
 
@@ -2591,7 +2436,7 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "http://127.0.0.1:43117/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, true)
+        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
             .await
             .expect("spawn");
         assert!(
@@ -2612,10 +2457,49 @@ mod tests {
     }
 
     #[test]
+    fn host_auth_failure_maps_to_stable_refusal_without_stderr_detail() {
+        assert!(super::is_auth_failure_text("missing API key"));
+        assert!(super::is_auth_failure_text("authentication required"));
+        for generic in [
+            "unknown field api_key",
+            "credential helper failed to start",
+            "request 401 not found",
+            "upstream error 1401",
+        ] {
+            assert!(!super::is_auth_failure_text(generic), "{generic}");
+            let mut tail = super::StderrTail::default();
+            tail.push(generic.as_bytes());
+            let error = super::map_catalog_error(
+                super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout"),
+                true,
+                &tail,
+            );
+            assert_eq!(error.code, Refusal::ProtocolError, "{generic}");
+        }
+        let mut auth = super::StderrTail::default();
+        auth.push(b"401 Unauthorized: API_KEY=secret /private/path\n");
+        let error = super::map_catalog_error(
+            super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout"),
+            true,
+            &auth,
+        );
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(
+            error.message,
+            "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
+        );
+        let error = super::append_catalog_stderr(error, &auth);
+        assert!(!error.message.contains("stderr:"));
+        for forbidden in ["secret", "/private/path", "API_KEY", "Unauthorized"] {
+            assert!(!error.message.contains(forbidden));
+        }
+    }
+
+    #[test]
     fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed() {
         let mut missing = super::StderrTail::default();
         missing.push(
-            b"No default model selected. Use /login, set an API key environment variable, or select a local model with /model or --model.\nSee /secret/path/models.yml\n",
+            b"No default model selected. Select a local model with /model or --model.\nSee /secret/path/models.yml SECRET=value\n",
         );
         let error = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
         let mapped = super::map_catalog_error(error, true, &missing);
@@ -2643,138 +2527,6 @@ mod tests {
     }
 
     #[test]
-    fn catalog_binds_the_consented_provider_and_model() {
-        let consent = crate::Destination {
-            provider: "loopback".to_owned(),
-            model_id: "synthetic-model".to_owned(),
-            api: "openai-completions".to_owned(),
-            base_url: "http://127.0.0.1:43117/v1".to_owned(),
-        };
-        let catalog = super::render_models(&consent);
-        assert!(catalog.contains("\"loopback\":"));
-        assert!(catalog.contains("baseUrl: \"http://127.0.0.1:43117/v1\""));
-        assert!(catalog.contains("api: \"openai-completions\""));
-        assert!(catalog.contains("auth: none"));
-        assert!(catalog.contains("- id: \"synthetic-model\""));
-        assert!(!catalog.contains("apiKey"));
-        assert!(!catalog.contains("https://"));
-    }
-
-    #[test]
-    fn strip_isolated_home_env_removes_all_host_config_and_profile_vars() {
-        use std::ffi::OsString;
-        let mut env = vec![
-            ("PATH".to_owned(), OsString::from("/usr/bin")),
-            ("HOME".to_owned(), OsString::from("/host/home")),
-            ("OMP_AGENT_DIR".to_owned(), OsString::from("/host/omp")),
-            ("OMP_PROFILE".to_owned(), OsString::from("work")),
-            ("PI_CONFIG_DIR".to_owned(), OsString::from("/host/pi")),
-            (
-                "PI_CODING_AGENT_DIR".to_owned(),
-                OsString::from("/host/pi-coding"),
-            ),
-            (
-                "XDG_CONFIG_HOME".to_owned(),
-                OsString::from("/host/xdg/config"),
-            ),
-            (
-                "XDG_CACHE_HOME".to_owned(),
-                OsString::from("/host/xdg/cache"),
-            ),
-            ("XDG_DATA_HOME".to_owned(), OsString::from("/host/xdg/data")),
-            (
-                "XDG_STATE_HOME".to_owned(),
-                OsString::from("/host/xdg/state"),
-            ),
-            (
-                "XDG_RUNTIME_DIR".to_owned(),
-                OsString::from("/host/xdg/run"),
-            ),
-            (
-                "HTTPS_PROXY".to_owned(),
-                OsString::from("http://127.0.0.1:9"),
-            ),
-        ];
-        super::strip_isolated_home_env(&mut env);
-        assert_eq!(
-            env,
-            vec![
-                ("PATH".to_owned(), OsString::from("/usr/bin")),
-                (
-                    "HTTPS_PROXY".to_owned(),
-                    OsString::from("http://127.0.0.1:9")
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn is_loopback_base_url_checks_strict_host_and_port() {
-        for url in [
-            "http://127.0.0.1/v1",
-            "http://127.0.0.1:43117/v1",
-            "http://127.0.0.2/v1",
-            "http://0.0.0.0/v1",
-            "https://127.0.0.1:8443/v1?x=1",
-            "http://localhost/v1",
-            "http://localhost./v1",
-            "http://localhost:8080/v1",
-            "HTTPS://LOCALHOST:443/v1",
-            "http://LocalHost/v1",
-            "http://[::1]/v1",
-            "http://[::1]:8080/v1",
-            "http://[0:0:0:0:0:0:0:1]/v1",
-            "http://[::ffff:127.0.0.1]/v1",
-            "http://[::]/v1",
-            "https://[::1]:443/v1#frag",
-            "http://127.0.0.1",
-            "http://localhost",
-            "http://[::1]",
-        ] {
-            assert!(
-                super::is_loopback_base_url(url),
-                "expected loopback for {url:?}"
-            );
-        }
-        for url in [
-            "",
-            "http://",
-            "https://",
-            "127.0.0.1:8080",
-            "localhost:8080/v1",
-            "ftp://127.0.0.1/v1",
-            "file://localhost/etc/passwd",
-            "http://127.0.0.1.evil.example/v1",
-            "http://notlocalhost/v1",
-            "http://localhost../v1",
-            "http://localhost.evil.example/v1",
-            "https://api.stepfun.com/v1",
-            "http://user@127.0.0.1/v1",
-            "http://127.0.0.1@evil.example/v1",
-            "http://user:pass@localhost:8080/v1",
-            "http://[::1]:0/v1",
-            "http://[::1]:65536/v1",
-            "http://[::1]:+80/v1",
-            "http://[::1]:abc/v1",
-            "http://[::1/v1",
-            "http://::1/v1",
-            "http://[::2]/v1",
-            "http://127.0.0.1:0/v1",
-            "http://127.0.0.1:65536/v1",
-            "http://127.0.0.1:+80/v1",
-            "http://127.0.0.1:abc/v1",
-            "https://[:::]",
-            " http://127.0.0.1/v1",
-            "http://127.0.0.1/v1\n",
-        ] {
-            assert!(
-                !super::is_loopback_base_url(url),
-                "expected non-loopback for {url:?}"
-            );
-        }
-    }
-
-    #[test]
     fn host_auth_overlay_omits_synthetic_model_overrides() {
         let consent = crate::Destination {
             provider: "stepfun-cn".to_owned(),
@@ -2782,7 +2534,7 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "https://api.stepfun.com/v1".to_owned(),
         };
-        let host_overlay = super::render_overlay(&consent, false);
+        let host_overlay = super::render_overlay(&consent);
         assert!(host_overlay.contains("enabledModels:\n  - \"stepfun-cn/step-3.5-flash\""));
         assert!(host_overlay.contains("retry:\n  modelFallback: false\n  fallbackOn: any"));
         assert!(host_overlay.contains("\"stepfun-cn\":\n    serverSideFallback: false"));
@@ -2798,11 +2550,6 @@ mod tests {
         assert!(!host_overlay.contains("\n    model:"));
         assert!(!host_overlay.contains("auth: none"));
         assert!(!host_overlay.contains("maxTokens: 256"));
-
-        let loopback_overlay = super::render_overlay(&consent, true);
-        assert!(loopback_overlay.contains("api: \"openai-completions\""));
-        assert!(loopback_overlay.contains("baseUrl: \"https://api.stepfun.com/v1\""));
-        assert!(loopback_overlay.contains("model: \"step-3.5-flash\""));
     }
 
     #[cfg(all(unix, test))]
@@ -2830,7 +2577,7 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "https://api.stepfun.com/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, false)
+        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
             .await
             .expect("spawn");
         assert_eq!(
@@ -2879,13 +2626,12 @@ mod tests {
                 "i=0; while [ $i -lt 512 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' >&2; i=$((i+1)); done",
             ),
         ];
-        let env = super::non_secret_env();
         let (spawned, stderr) = super::Supervisor::new()
             .spawn_with_stderr(super::SpawnSpec {
                 program: verified.canonical.as_path(),
                 args: &args,
                 cwd: &run_dir,
-                env: &env,
+                env: &[],
                 stdin: super::StdioMode::Piped,
                 stdout: super::StdioMode::Piped,
                 stderr: super::StdioMode::Piped,
@@ -2904,6 +2650,7 @@ mod tests {
             frames,
             reader,
             stderr_task: Some(stderr_task),
+            stderr: Arc::clone(&stderr_state),
             next_id: 0,
             ready: false,
             inbox_failure: None,

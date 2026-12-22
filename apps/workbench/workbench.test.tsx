@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import type { App, LayoutTreeNode } from "nsh/test";
 import { AgentsHub } from "agents-hub";
+import { DevAgentsHub } from "agents-hub-dev";
 import enLocaleUrl from "./locales/en.yml?url";
 import zhLocaleUrl from "./locales/zh-CN.yml?url";
 import type {
@@ -61,7 +62,12 @@ import {
 import type { UserTaskRow } from "./src/workbench";
 
 async function launch() {
-  const app = await open("./App.tsx", { width: 1280, height: 900, platform: "macos" });
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "macos",
+    host: { params: { devBackend: true } },
+  });
   await app.waitFor("id:runtime-fixture-scripted", { timeout: 30_000 });
   return app;
 }
@@ -191,7 +197,14 @@ function makeBinding(
     status: "ready",
     reason: "none",
     driver: driverForBinding(entry, profile),
+    capabilities: READY_CAPABILITIES,
+    supportsModelSelection:
+      entry === "codex" ||
+      entry === "dsh" ||
+      entry === "claude" ||
+      (entry === "omp" && profile === "structured_shot"),
     support: READY_SUPPORT,
+    hostAuth: "unobserved",
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
     structuredShotSupport:
       profile === "structured_shot" ? READY_STRUCTURED_SHOT_SUPPORT : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
@@ -227,6 +240,35 @@ function makeAdaptation(
     catalogSource,
   };
 }
+
+test("parseRefusal returns null for non-refusal unknowns", () => {
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  const throwingGetter = {
+    get code() {
+      throw new Error("code getter failed");
+    },
+    message: "detail",
+  };
+  for (const value of [
+    new Error("plain error"),
+    new TypeError("plain type error"),
+    null,
+    undefined,
+    {},
+    { code: 1, message: "wrong code type" },
+    { code: "UNKNOWN_RUNTIME" },
+    { code: "UNKNOWN_RUNTIME", message: 1 },
+    cyclic,
+    throwingGetter,
+  ]) {
+    expect(AgentsHub.parseRefusal(value)).toBeNull();
+  }
+  expect(AgentsHub.parseRefusal({ code: "UNKNOWN_RUNTIME", message: "unknown runtime" })).toEqual({
+    code: "UNKNOWN_RUNTIME",
+    message: "unknown runtime",
+  });
+});
 
 const OMP_SUPPORT: CapabilitySupportView = {
   streaming: "supported",
@@ -267,11 +309,10 @@ type FakeHubOptions = {
   support?: CapabilitySupportView;
   pureSupport?: PureReasoningSupportView;
   structuredShotSupport?: StructuredShotSupportView;
-  capabilitiesFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilityView;
-  supportFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
-  pureSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
-  structuredShotSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => StructuredShotSupportView;
-  supportedProfilesFor?: (runtime: RuntimeView) => SessionProfileView[];
+  inspectCapabilities?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilityView;
+  inspectSupport?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
+  inspectPureReasoningSupport?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
+  inspectStructuredShotSupport?: (runtime: RuntimeView, profile: SessionProfileView) => StructuredShotSupportView;
   catalog?: ModelCatalogView;
   discover?: () => Promise<DiscoveryView>;
   listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
@@ -282,20 +323,24 @@ type FakeHubOptions = {
 function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
   const hub = {
     discover: options.discover ?? (async () => discovery),
-    capabilitiesFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.capabilitiesFor?.(runtime, profile) ?? options.capabilities ?? READY_CAPABILITIES,
-    capabilitySupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.supportFor?.(runtime, profile) ?? options.support ?? READY_SUPPORT,
-    supportedProfiles: (runtime: RuntimeView) =>
-      options.supportedProfilesFor?.(runtime) ??
-      discovery.adaptations.find((item) => item.entry === runtime.entry)?.supportedProfiles ??
-      profilesForEntry(runtime.entry),
-    pureReasoningSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.pureSupportFor?.(runtime, profile) ?? options.pureSupport ?? READY_PURE_SUPPORT,
-    structuredShotSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.structuredShotSupportFor?.(runtime, profile) ??
-      options.structuredShotSupport ??
-      READY_STRUCTURED_SHOT_SUPPORT,
+    inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) => {
+      const binding = discovery.adaptations
+        .find((item) => item.entry === runtime.entry)
+        ?.profileBindings.find((item) => item.profile === profile);
+      if (!binding) throw new Error(`profile binding unavailable: ${runtime.entry}/${profile}`);
+      return {
+        ...binding,
+        capabilities:
+          options.inspectCapabilities?.(runtime, profile) ?? options.capabilities ?? binding.capabilities,
+        support: options.inspectSupport?.(runtime, profile) ?? options.support ?? binding.support,
+        pureReasoningSupport:
+          options.inspectPureReasoningSupport?.(runtime, profile) ?? options.pureSupport ?? binding.pureReasoningSupport,
+        structuredShotSupport:
+          options.inspectStructuredShotSupport?.(runtime, profile) ??
+          options.structuredShotSupport ??
+          binding.structuredShotSupport,
+      };
+    },
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
     probeFor:
       options.probeFor ??
@@ -307,7 +352,6 @@ function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): Agents
       (async () => {
         throw new Error("open session not scripted");
       }),
-    ack: () => undefined,
     close: async () => undefined,
   };
   return hub as unknown as AgentsHub;
@@ -522,10 +566,10 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   await app.waitFor("id:runtime-omp", { timeout: 30_000 });
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
 
-  // Default All filter shows omp primary Agentic with Pure Reasoning and Structured Schema Shot secondary badges.
+  // Default All filter shows omp primary Agentic without secondary sidebar badges; Inspector keeps profile badges.
   expect(app.shows("id:profile-group-agentic")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-structured_shot")).toBe(true);
@@ -1329,11 +1373,19 @@ test("stale probe completions cannot repopulate inspection selection", async () 
       discoverCalls += 1;
       return discovery;
     },
-    capabilitiesFor: () => capabilities,
-    capabilitySupportFor: () => READY_SUPPORT,
-    supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
-    pureReasoningSupportFor: () => READY_PURE_SUPPORT,
-    structuredShotSupportFor: () => UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+    inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) => {
+      const binding = discovery.adaptations
+        .find((item) => item.entry === runtime.entry)
+        ?.profileBindings.find((item) => item.profile === profile);
+      if (!binding) throw new Error(`profile binding unavailable: ${runtime.entry}/${profile}`);
+      return {
+        ...binding,
+        capabilities,
+        support: READY_SUPPORT,
+        pureReasoningSupport: READY_PURE_SUPPORT,
+        structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+      };
+    },
     listModels: async () => ({
       providers: [],
       source: "fixture",
@@ -1369,6 +1421,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     supportedProfiles: profilesForEntry(runtime.entry),
     pureReasoningSupport: READY_PURE_SUPPORT,
     structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+    hostAuth: "unobserved",
     handshakeMs: 1,
   };
   pending[0].resolve(probeView);
@@ -1502,7 +1555,7 @@ test("refused session close keeps the session open and retry succeeds", async ()
   store.dispose();
 });
 
-test("structured_shot turns send outputSchema and deadlineMs and agentic sends permissionMode", async () => {
+test("structured_shot turns send outputSchema without deadlineMs and agentic sends permissionMode", async () => {
   const discovery: DiscoveryView = {
     runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME],
     notInstalled: [],
@@ -1519,7 +1572,7 @@ test("structured_shot turns send outputSchema and deadlineMs and agentic sends p
   const session = {
     turn: async (request: unknown) => {
       requests.push(request);
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     close: async () => RECLAIM_PROOF,
   };
@@ -1541,14 +1594,13 @@ test("structured_shot turns send outputSchema and deadlineMs and agentic sends p
   store.policyChoice.set("denyAll");
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
-  expect(contracts[0]).toEqual({ profile: "structured_shot" });
+  expect(contracts[0]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
   expect(store.sessionInfo()?.mode).toBe(null);
   await store.sendPrompt();
   expect(requests[0]).toEqual({
     profile: "structured_shot",
     prompt: '{"ok":true}',
     outputSchema: { type: "object" },
-    deadlineMs: 30_000,
   });
   await store.closeSession();
 
@@ -1559,20 +1611,23 @@ test("structured_shot turns send outputSchema and deadlineMs and agentic sends p
   store.profile.set("structured_shot");
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
-  expect(contracts[1]).toEqual({ profile: "structured_shot" });
+  expect(contracts[1]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
   await store.sendPrompt();
   expect(requests[1]).toEqual({
     profile: "structured_shot",
     prompt: '{"ok":true}',
     outputSchema: { type: "object" },
-    deadlineMs: 30_000,
   });
   await store.closeSession();
 
   store.profile.set("agentic");
   store.policyChoice.set("allowAll");
   await store.openSession();
-  expect(contracts[2]).toEqual({ profile: "agentic", permissionMode: "allowAll" });
+  expect(contracts[2]).toEqual({
+    profile: "agentic",
+    permissionMode: "allowAll",
+    timeoutMs: 30_000,
+  });
   expect(store.sessionInfo()?.mode).toBe("allowAll");
   await store.closeSession();
   store.dispose();
@@ -1622,7 +1677,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   const session = {
     turn: async (request: unknown) => {
       requests.push(request);
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     close: async () => RECLAIM_PROOF,
   };
@@ -1668,6 +1723,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   expect(store.sessionOpen()).toBe(true);
   expect(contracts[0]).toEqual({
     profile: "structured_shot",
+    timeoutMs: 30_000,
     model: { provider: "stepfun-cn", modelId: "step-5" },
   });
   await store.closeSession();
@@ -1682,6 +1738,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   await store.openSession();
   expect(contracts[1]).toEqual({
     profile: "structured_shot",
+    timeoutMs: 30_000,
     model: { modelId: "providerless-model" },
   });
   await store.closeSession();
@@ -1695,7 +1752,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   store.profile.set("pure_reasoning");
   await store.openSession();
-  expect(contracts[2]).toEqual({ profile: "pure_reasoning" });
+  expect(contracts[2]).toEqual({ profile: "pure_reasoning", timeoutMs: 30_000 });
   await store.sendPrompt();
   expect(requests[0]).toEqual({
     profile: "pure_reasoning",
@@ -1723,6 +1780,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   await store.openSession();
   expect(contracts[3]).toEqual({
     profile: "structured_shot",
+    timeoutMs: 30_000,
     model: { provider: "codex", modelId: "gpt-6.3-astra" },
   });
   await store.closeSession();
@@ -1733,6 +1791,170 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   expect(store.selected()?.entry).toBe("omp");
   expect(store.profile()).toBe("pure_reasoning");
   expect(store.effectiveConsent().provider).toBe("loopback");
+  store.dispose();
+});
+
+test("Real mode forwards structured_shot model exactly when the selected binding supports model selection", async () => {
+  const dshRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000011",
+    entry: "dsh",
+  };
+  const claudeRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000012",
+    entry: "claude",
+  };
+  const opencodeRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000013",
+    entry: "opencode",
+  };
+  const acpFlagRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000014",
+    entry: "acp-flag",
+  };
+  const discovery: DiscoveryView = {
+    runtimes: [dshRuntime, claudeRuntime, opencodeRuntime, CODEX_RUNTIME, acpFlagRuntime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("dsh", {
+        supportedProfiles: ["agentic", "structured_shot"],
+        catalogSource: "fixture",
+        profileBindings: [
+          makeBinding("dsh", "agentic", { driver: "dsh" }),
+          makeBinding("dsh", "structured_shot", {
+            driver: "dsh",
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+      }),
+      makeAdaptation("claude", {
+        supportedProfiles: ["agentic", "pure_reasoning", "structured_shot"],
+        catalogSource: "fixture",
+        profileBindings: [
+          makeBinding("claude", "agentic", { driver: "claude" }),
+          makeBinding("claude", "pure_reasoning", {
+            driver: "claude",
+            pureReasoningSupport: READY_PURE_SUPPORT,
+          }),
+          makeBinding("claude", "structured_shot", {
+            driver: "claude",
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+      }),
+      makeAdaptation("opencode", {
+        supportedProfiles: ["agentic", "structured_shot"],
+        catalogSource: "fixture",
+        profileBindings: [
+          makeBinding("opencode", "agentic", { driver: "acp" }),
+          makeBinding("opencode", "structured_shot", {
+            driver: "acp",
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+      }),
+      makeAdaptation("codex", {
+        profileBindings: [
+          makeBinding("codex", "agentic", { driver: "codex" }),
+          makeBinding("codex", "structured_shot", {
+            driver: "codex",
+            supportsModelSelection: false,
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+        catalogSource: "fixture",
+      }),
+      makeAdaptation("acp-flag", {
+        supportedProfiles: ["agentic", "structured_shot"],
+        catalogSource: "fixture",
+        profileBindings: [
+          makeBinding("acp-flag", "agentic", { driver: "acp" }),
+          makeBinding("acp-flag", "structured_shot", {
+            driver: "acp",
+            supportsModelSelection: true,
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+      }),
+    ],
+    spellings: [
+      { spelling: "dsh", entry: "dsh" },
+      { spelling: "claude", entry: "claude" },
+      { spelling: "opencode", entry: "opencode" },
+      { spelling: "codex", entry: "codex" },
+      { spelling: "acp-flag", entry: "acp-flag" },
+    ],
+  };
+  const contracts: Record<string, unknown>[] = [];
+  const session = {
+    turn: async () => ({ stop: { reason: "end_turn" }, usage: null }),
+    close: async () => RECLAIM_PROOF,
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async (_runtime, contract) => {
+        contracts.push(contract as Record<string, unknown>);
+        return session;
+      },
+    }),
+  );
+  await store.discover();
+  await settle();
+  expect(store.selected()?.entry).toBe("dsh");
+
+  const openStructuredShot = async (
+    runtime: RuntimeView,
+    provider: string,
+    modelId: string,
+  ) => {
+    store.selectRuntime(runtime, "real");
+    await settle();
+    store.profile.set("structured_shot");
+    store.selectCatalogDestination({ provider, modelId, api: "", baseUrl: "" });
+    await store.openSession();
+    expect(store.sessionOpen()).toBe(true);
+    await store.closeSession();
+  };
+
+  // dsh and claude bindings report supportsModelSelection: true.
+  await openStructuredShot(dshRuntime, "dsh", "dsh-model");
+  expect(contracts[0]).toEqual({
+    profile: "structured_shot",
+    timeoutMs: 30_000,
+    model: { provider: "dsh", modelId: "dsh-model" },
+  });
+  await openStructuredShot(claudeRuntime, "claude", "claude-model");
+  expect(contracts[1]).toEqual({
+    profile: "structured_shot",
+    timeoutMs: 30_000,
+    model: { provider: "claude", modelId: "claude-model" },
+  });
+
+  // A non-supporting binding (acp driver) reports false: no model is forwarded.
+  await openStructuredShot(opencodeRuntime, "opencode", "opencode-model");
+  expect(contracts[2]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
+
+  // Driver names never decide: codex with the flag off omits the model.
+  await openStructuredShot(CODEX_RUNTIME, "codex", "gpt-6");
+  expect(contracts[3]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
+
+  // acp with the flag on forwards the model.
+  await openStructuredShot(acpFlagRuntime, "acp", "acp-model");
+  expect(contracts[4]).toEqual({
+    profile: "structured_shot",
+    timeoutMs: 30_000,
+    model: { provider: "acp", modelId: "acp-model" },
+  });
+
+  // The profile-level model gate stays independent of supportsModelSelection.
+  store.selectRuntime(claudeRuntime, "real");
+  await settle();
+  store.profile.set("pure_reasoning");
+  store.selectCatalogDestination({ provider: "claude", modelId: "claude-model", api: "", baseUrl: "" });
+  await store.openSession();
+  expect(contracts[5]).toEqual({ profile: "pure_reasoning", timeoutMs: 30_000 });
+  await store.closeSession();
   store.dispose();
 });
 
@@ -2003,15 +2225,15 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.texts()).toContain("Structured Schema Shot");
   expect(app.texts()).toContain("Pure Reasoning");
 
-  // All: one row per host under its primary profile, secondary badges for codex and omp.
+  // All: one row per host under its primary profile, without secondary sidebar badges.
   expect(app.shows("id:profile-group-agentic")).toBe(true);
   expect(app.shows("id:profile-group-pure_reasoning")).toBe(false);
   expect(app.shows("id:profile-group-structured_shot")).toBe(false);
   expect(app.count("id:runtime-codex")).toBe(1);
   expect(app.count("id:runtime-omp")).toBe(1);
-  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
 
   // Pure Reasoning: strict filter, only omp remains; empty attention is hidden.
@@ -2054,7 +2276,7 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   await app.press("id:bucket-notInstalled-toggle");
   await app.waitFor("id:bucket-row-notInstalled-kimi");
 
-  // All restores single rows with their secondary badges.
+  // All restores single rows without secondary badges.
   await app.press("id:profile-filter-all");
   await app.waitUntil(
     () => app.shows("id:runtime-omp") && app.shows("id:runtime-opencode"),
@@ -2062,9 +2284,9 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   );
   expect(app.count("id:runtime-codex")).toBe(1);
   expect(app.count("id:runtime-omp")).toBe(1);
-  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.shows("id:profile-group-structured_shot")).toBe(false);
   expect(app.shows("id:bucket-attention")).toBe(true);
 });
@@ -2443,7 +2665,7 @@ test("event feed retains a bounded frame window in order and renders inside a Sc
   const session: FakeSession = {
     turn: async (_request, onFrame) => {
       for (const frame of emitted) onFrame?.(frame);
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     close: async () => RECLAIM_PROOF,
   };
@@ -3294,7 +3516,7 @@ test("sendPrompt refuses while a session is closing", async () => {
   const session: FakeSession = {
     turn: async () => {
       turnCalls += 1;
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     close: () => closeGate.promise,
   };
@@ -3405,7 +3627,7 @@ test("stale cancelTurn rejection does not set turnRefusal", async () => {
   const session: FakeSession = {
     turn: async () => {
       turnCalls += 1;
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     cancel: () => cancelGate.promise,
     close: async () => RECLAIM_PROOF,
@@ -3512,7 +3734,7 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
   const session: FakeSession = {
     turn: async (_request, onFrame) => {
       onFrame?.({ kind: "text", seq: 1, delta: "hello" });
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     close: async () => RECLAIM_PROOF,
   };
@@ -3539,6 +3761,7 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
     supportedProfiles: profilesForEntry(FIXTURE_RUNTIME.entry),
     pureReasoningSupport: READY_PURE_SUPPORT,
     structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+    hostAuth: "unobserved",
     handshakeMs: 1,
   });
   store.selectInspection("grok");
@@ -3883,7 +4106,7 @@ test("catalogAvailable false skips listModels spawn and allowAll follows Console
   };
   const store = createStore(async () =>
     fakeHub(discovery, {
-      capabilitiesFor: (_runtime, profile) => ({
+      inspectCapabilities: (_runtime, profile) => ({
         ...READY_CAPABILITIES,
         permissionPolicy: profile === "agentic",
       }),
@@ -3927,7 +4150,7 @@ test("catalogAvailable false skips listModels spawn and allowAll follows Console
   store.dispose();
 });
 
-test("structured_shot selection consumes structuredShotSupportFor and renders only outputSchema", async () => {
+test("structured_shot selection consumes inspectStructuredShotSupport and renders only outputSchema", async () => {
   const codexSupportCalls: string[] = [];
   const discovery: DiscoveryView = {
     runtimes: [CODEX_RUNTIME],
@@ -3939,7 +4162,7 @@ test("structured_shot selection consumes structuredShotSupportFor and renders on
   };
   const store = createStore(async () =>
     fakeHub(discovery, {
-      structuredShotSupportFor: (_runtime, profile) => {
+      inspectStructuredShotSupport: (_runtime, profile) => {
         codexSupportCalls.push(profile);
         return READY_STRUCTURED_SHOT_SUPPORT;
       },
@@ -3980,67 +4203,50 @@ test("structured_shot support fallbacks expose one field and no deadline capabil
   expect(tableKeys).not.toContain("deadline");
 });
 
-test("structured_shot NSHM turn accepts an absent deadlineMs and rejects invalid supplied bounds", async () => {
-  const hub = await AgentsHub.open();
+test("dev backend reports the optional latency runtime as not installed when its helper is absent", async () => {
+  // DevAgentsHub.open() resolves the optional helper beside the running headless-runner
+  // executable; the explicit-path Rust hook open_with_host_executable is not exposed to JS.
+  // nsh test does not build the helper next to the runner, so the absent-helper path is
+  // exercised here and this assertion holds for standard worktrees.
+  const hub = await DevAgentsHub.open();
+  try {
+    const discovery = await hub.discover();
+    expect(discovery.runtimes.some((runtime) => runtime.entry === "fixture-latency-process")).toBe(false);
+    expect(discovery.notInstalled).toContain("fixture-latency-process");
+    const adaptation = discovery.adaptations.find(
+      (item) => item.entry === "fixture-latency-process",
+    );
+    expect(adaptation?.status).toBe("unadapted");
+    expect(adaptation?.reason).toBe("not_installed");
+  } finally {
+    await hub.close();
+  }
+});
+
+test("structured_shot NSHM turn rejects the removed request deadlineMs", async () => {
+  const hub = await DevAgentsHub.open();
   try {
     const discovery = await hub.discover();
     const runtime = discovery.runtimes.find((item) => item.entry === "fixture-scripted");
     if (!runtime) throw new Error("fixture-scripted runtime missing");
-    expect(hub.supportedProfiles(runtime)).toContain("structured_shot");
-    expect(hub.structuredShotSupportFor(runtime, "structured_shot")).toEqual({
+    expect(
+      discovery.adaptations.find((item) => item.entry === runtime.entry)?.supportedProfiles,
+    ).toContain("structured_shot");
+    expect(hub.inspectProfile(runtime, "structured_shot").structuredShotSupport).toEqual({
       outputSchema: "supported",
     });
     const session = await hub.openSession(runtime, { profile: "structured_shot" });
     try {
-      const outcome = await session.turn(
-        { profile: "structured_shot", prompt: '{"task":true}', outputSchema: { type: "object" } },
-        () => undefined,
-      );
-      expect(outcome.stop.reason).toBe("end_turn");
-      const valid = await session.turn(
-        {
-          profile: "structured_shot",
-          prompt: '{"task":true}',
-          outputSchema: { type: "object" },
-          deadlineMs: 1_500,
-        },
-        () => undefined,
-      );
-      expect(valid.stop.reason).toBe("end_turn");
-      for (const invalid of [0, 3_600_001]) {
-        let code: string | null = null;
-        try {
-          await session.turn(
-            {
-              profile: "structured_shot",
-              prompt: '{"task":true}',
-              outputSchema: { type: "object" },
-              deadlineMs: invalid,
-            },
-            () => undefined,
-          );
-        } catch (error) {
-          code = AgentsHub.parseRefusal(error)?.code ?? null;
-        }
-        expect(code).toBe("INVALID_INPUT");
+      let code: string | undefined;
+      try {
+        await session.turn(
+          { profile: "structured_shot", prompt: '{"task":true}', outputSchema: { type: "object" } },
+          () => undefined,
+        );
+      } catch (error) {
+        code = (error as { code?: string }).code;
       }
-      for (const invalid of [-1, 1.5]) {
-        let rejected = false;
-        try {
-          await session.turn(
-            {
-              profile: "structured_shot",
-              prompt: '{"task":true}',
-              outputSchema: { type: "object" },
-              deadlineMs: invalid,
-            },
-            () => undefined,
-          );
-        } catch {
-          rejected = true;
-        }
-        expect(rejected).toBe(true);
-      }
+      expect(code).toBe("UNSUPPORTED");
     } finally {
       await session.close();
     }

@@ -1,6 +1,10 @@
 import { expect, open, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
-import type { FrameView, RuntimeView } from "agents-hub";
+import type { FrameView, RuntimeView, Session } from "agents-hub";
+import { DevAgentsHub } from "agents-hub-dev";
+async function openHub() {
+  return (await DevAgentsHub.open()) as unknown as AgentsHub;
+}
 
 
 const consent = {
@@ -17,9 +21,33 @@ const pureRequest = {
   outputSchema: { type: "object" },
 };
 
+test("using disposes an open session", async () => {
+  const hub = await openHub();
+  try {
+    const discovery = await hub.discover();
+    const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-scripted");
+    if (!runtime) throw new Error("fixture-scripted runtime missing");
+    let disposed: Session | null = null;
+    {
+      using session = await hub.openSession(runtime, { profile: "agentic" });
+      disposed = session;
+    }
+    let refusal: unknown = null;
+    try {
+      await disposed.close();
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal instanceof Error).toBe(true);
+    expect((refusal as Error).message).toContain("disposed");
+  } finally {
+    await hub.close();
+  }
+});
+
 test("opaque discovery and real-driver PureReasoning refusal", async () => {
   const app = await open("./App.tsx");
-  const hub = await AgentsHub.open();
+  const hub = await openHub();
   const discovery = await hub.discover();
   const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted" && runtime.entry !== "fixture-latency-process").slice(0, 2);
   const refusals = [];
@@ -63,7 +91,7 @@ test("opaque discovery and real-driver PureReasoning refusal", async () => {
 test("scripted attestation refusal preserves zero prompt count", async () => {
   const app = await open("./App.tsx");
   await app.fake("agents-hub", "script", ["attest state"]);
-  const hub = await AgentsHub.open();
+  const hub = await openHub();
   const discovery = await hub.discover();
   const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
   const session = await hub.openSession(fixture, { profile: "pure_reasoning" });
@@ -97,11 +125,11 @@ test("scripted attestation refusal preserves zero prompt count", async () => {
 
 test("scripted permission modes decide and unmanaged allowAll refuses", async () => {
   const app = await open("./App.tsx");
-  const hub = await AgentsHub.open();
+  const hub = await openHub();
   const discovery = await hub.discover();
   const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
   await app.fake("agents-hub", "script", ["permission"]);
-  expect(hub.capabilitiesFor(fixture, "agentic").permissionPolicy).toBe(true);
+  expect(hub.inspectProfile(fixture, "agentic").capabilities.permissionPolicy).toBe(true);
   const allow = await hub.openSession(fixture, { profile: "agentic", permissionMode: "allowAll" });
   const allowed = await allow.turn({ profile: "agentic", prompt: "run" }, () => {});
   const deny = await hub.openSession(fixture, { profile: "agentic", permissionMode: "denyAll" });
@@ -114,7 +142,7 @@ test("scripted permission modes decide and unmanaged allowAll refuses", async ()
   for (const runtime of discovery.runtimes) {
     if (runtime.entry === "fixture-scripted" || runtime.entry === "fixture-latency-process") continue;
     try {
-      if (!hub.capabilitiesFor(runtime, "agentic").permissionPolicy) {
+      if (!hub.inspectProfile(runtime, "agentic").capabilities.permissionPolicy) {
         unmanaged = runtime;
         break;
       }
@@ -136,36 +164,39 @@ test("scripted permission modes decide and unmanaged allowAll refuses", async ()
   await hub.close();
 });
 
-test("structured events preserve order, sequence and sensitive-data refusal", async () => {
+test("structured events preserve order, sequence and payload canaries", async () => {
   const app = await open("./App.tsx");
   await app.fake("agents-hub", "script", ["structured-events"]);
-  const hub = await AgentsHub.open();
+  const hub = await openHub();
   const discovery = await hub.discover();
   const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
   const session = await hub.openSession(fixture, { profile: "pure_reasoning" });
   const frames: FrameView[] = [];
   const outcome = await session.turn(pureRequest, (frame) => {
     frames.push(frame);
-    hub.ack(frame.seq);
   });
   expect(outcome.stop.reason).toBe("end_turn");
   expect(frames.map((frame) => frame.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   expect(frames.map((frame) => frame.kind)).toEqual([
-    "thought", "status", "tool_call", "tool_call_update", "text", "status", "status", "status",
+    "thought", "status", "tool_call", "tool_call_update", "text", "status", "text", "status",
   ]);
   expect(frames[0]).toEqual({ seq: 1, kind: "thought", delta: "reason" });
   expect(frames[1]).toEqual({ seq: 2, kind: "status", message: "running" });
   expect(frames[2]).toEqual({
-    seq: 3, kind: "tool_call", id: "call-1", name: "read", input: { nested: { keep: "yes" } },
+    seq: 3,
+    kind: "tool_call",
+    id: "call-1",
+    name: "read",
+    input: { nested: { password: "canary-password", api_key: "canary-key", keep: "yes" } },
   });
   expect(frames[3]).toEqual({ seq: 4, kind: "tool_call_update", id: "call-1", output: "done" });
   expect(frames[4]).toEqual({ seq: 5, kind: "text", delta: "answer" });
-  for (const frame of frames.slice(5)) {
-    expect(frame).toEqual({ seq: frame.seq, kind: "status", message: "failed" });
-  }
+  expect(frames[5]).toEqual({ seq: 6, kind: "status", message: "failed" });
+  expect(frames[6]).toEqual({ seq: 7, kind: "text", delta: "/Users/canary/private" });
+  expect(frames[7]).toEqual({ seq: 8, kind: "status", message: "failed" });
   const serialized = JSON.stringify(frames);
-  for (const canary of ["canary-password", "canary-key", "/Users/", "arbitrary driver status"]) {
-    expect(serialized.includes(canary)).toBe(false);
+  for (const canary of ["canary-password", "canary-key", "/Users/canary/private"]) {
+    expect(serialized.includes(canary)).toBe(true);
   }
   const resetFrames: FrameView[] = [];
   const first = await session.turn(pureRequest, (frame) => resetFrames.push(frame));
@@ -181,7 +212,7 @@ test("structured events preserve order, sequence and sensitive-data refusal", as
 test("turn error drains frames posted before the refusal", async () => {
   const app = await open("./App.tsx");
   await app.fake("agents-hub", "script", ["frames-then-fail 3"]);
-  const hub = await AgentsHub.open();
+  const hub = await openHub();
   const discovery = await hub.discover();
   const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
   const session = await hub.openSession(fixture, { profile: "pure_reasoning" });
@@ -201,7 +232,7 @@ test("turn error drains frames posted before the refusal", async () => {
 });
 
 test("runtime surface has no arbitrary host operations", async () => {
-  const hub = await AgentsHub.open();
+  const hub = await openHub();
   for (const method of ["command", "shell", "exec", "spawn", "environ", "credential", "pid", "path"]) {
     expect(method in hub).toBe(false);
   }

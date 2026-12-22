@@ -7,12 +7,26 @@ use std::path::{Path, PathBuf};
 
 /// Existing absolute directories prepended to a caller's `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PathEnrichment {
     /// Directories in deterministic login-equivalent order.
     pub dirs: Vec<PathBuf>,
 }
 
 impl PathEnrichment {
+    /// Creates an explicit directory list.
+    #[must_use]
+    pub fn new(dirs: Vec<PathBuf>) -> Self {
+        Self { dirs }
+    }
+
+    /// Replaces the directory list.
+    #[must_use]
+    pub fn with_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.dirs = dirs;
+        self
+    }
+
     /// Detects existing login-equivalent directories without executing a shell.
     #[must_use]
     pub fn detect(home: &Path, env: &HashMap<String, String>) -> Self {
@@ -57,6 +71,8 @@ impl PathEnrichment {
         candidates.extend([
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/opt/homebrew/sbin"),
+        ]);
+        candidates.extend([
             PathBuf::from("/usr/local/bin"),
             PathBuf::from("/usr/local/sbin"),
         ]);
@@ -187,5 +203,18 @@ mod tests {
         let detected = PathEnrichment::detect(&temp.path().join("home"), &env);
         assert!(detected.dirs.contains(&volta.join("bin")));
         assert!(detected.dirs.contains(&node_bin));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_includes_usr_local_binaries_on_every_unix_platform() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let detected = PathEnrichment::detect(temp.path(), &HashMap::new());
+        for directory in ["/usr/local/bin", "/usr/local/sbin"] {
+            let directory = PathBuf::from(directory);
+            if directory.is_dir() {
+                assert!(detected.dirs.contains(&directory), "{directory:?}");
+            }
+        }
     }
 }

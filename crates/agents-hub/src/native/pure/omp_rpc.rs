@@ -200,9 +200,14 @@ pub(crate) fn escape_at(json: &str) -> String {
 /// Returns `INVALID_INPUT` when the payload is not one JSON object or the
 /// encoded message cannot be proven to decode to the frame.
 pub(crate) fn encode_prompt(pure: &PureReasoning) -> Result<String, Refused> {
-    let payload: Value = serde_json::from_str(&pure.prompt).map_err(|_| Refusal::InvalidInput)?;
-    let payload = payload.as_object().ok_or(Refusal::InvalidInput)?;
-    let mut frame = payload.clone();
+    let mut frame = match serde_json::from_str::<Value>(&pure.prompt) {
+        Ok(Value::Object(payload)) => payload,
+        _ => {
+            let mut payload = Map::new();
+            payload.insert("prompt".to_owned(), Value::String(pure.prompt.clone()));
+            payload
+        }
+    };
     // Reserved fields are kernel-owned and cannot be overwritten by payload keys.
     frame.insert("instructions".to_owned(), Value::String(String::new()));
     frame.insert("output_schema".to_owned(), pure.output_schema.clone());
@@ -452,15 +457,22 @@ mod tests {
     }
 
     #[test]
-    fn non_object_payload_is_invalid_input() {
+    fn plain_text_prompt_is_wrapped_and_keeps_at_escaping() {
         let pure = PureReasoning {
             destination: consent(),
-            prompt: "[1,2]".into(),
-            output_schema: json!({}),
+            prompt: "plain @ text".into(),
+            output_schema: json!({"type": "object"}),
         };
+        let message = encode_prompt(&pure).expect("encoded plain text");
+        assert!(!message.contains('@'));
+        let decoded: serde_json::Value = serde_json::from_str(&message).expect("decoded");
         assert_eq!(
-            encode_prompt(&pure).unwrap_err().code,
-            Refusal::InvalidInput
+            decoded,
+            json!({
+                "instructions": "",
+                "output_schema": {"type": "object"},
+                "prompt": "plain @ text"
+            })
         );
     }
 }

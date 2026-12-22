@@ -2,22 +2,28 @@
 
 `agents-hub-nshm` is the opaque Native Shell 0.10 module boundary over `agents-hub`
 (`nsh-core` 0.10). It exposes only two classes to TypeScript, `AgentsHub` and
-`Session`, for discovery, capabilities, probe, model catalogs, session streaming,
-cancel, refusal parsing and reclaim proofs. Host details such as commands, paths,
-environment, process ids and credentials stay in the kernel.
+`Session`, for discovery, unified profile inspection, probes, model catalogs,
+session streaming without acknowledgements, cancel, refusal parsing and reclaim
+proofs. Host details such as commands, paths, environment values, process ids and
+credentials stay in the kernel; driver children inherit the caller process
+environment unchanged and the kernel never reads, maps or logs provider secrets.
 
-Version `0.1.0-alpha.0` · Rust edition 2024 · MSRV 1.97 · Apache-2.0.
+Version `0.1.0-alpha.0` · Rust edition 2024 · MSRV 1.97 (`nsh-core` floor, independent of the kernel's measured MSRV) · Apache-2.0.
 
 ## Features
 
 | Feature | Description |
 |---|---|
-| `default = []` | No built-in drivers. |
-| `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc` | Forward the matching driver feature to `agents-hub`. |
-| `fixture` | Test-only scripted fixture drivers for `nsh test`; not a production harness driver. |
+| `default = []` | No built-in drivers; slim build. |
+| `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc` | Forward the matching driver feature to `agents-hub`; `omp-structured-shot` is Experimental. |
+| `all-drivers` | Enable every driver feature above. |
 
-There is **no `all-drivers` feature** in this crate; enable driver features explicitly.
-`agents-hub` is the only crate with `all-drivers`.
+Feature names match `agents-hub` (`all-drivers` and each driver), but the defaults
+intentionally differ: `agents-hub` defaults to `all-drivers` while this crate keeps
+`default = []` for the slim build. Enable `all-drivers` or explicit driver features
+in `nsh.json`. There is no `fixture` feature, latency binary, `ScriptedDriver` or
+magic `"latency"` profile in this published crate; development Mock and latency
+behavior lives in the non-published `crates/agents-hub-dev` crate.
 
 ## Minimal usage
 
@@ -43,8 +49,8 @@ const hub = await AgentsHub.open({ cwd: "/path/to/working-dir" });
 try {
   const discovery = await hub.discover();
   for (const runtime of discovery.runtimes) {
-    const capabilities = hub.capabilitiesFor(runtime, "agentic");
-    console.log(runtime.entry, capabilities.streaming);
+    const inspection = hub.inspectProfile(runtime, "agentic");
+    console.log(runtime.entry, inspection.capabilities.streaming, inspection.hostAuth);
   }
 } finally {
   await hub.close();
@@ -54,41 +60,66 @@ try {
 Runtime handles are opaque; `DiscoveryView` exposes only `runtimes`, `notInstalled`,
 `untrusted`, `probeFailed`, `spellings` and `adaptations`. Each adaptation row
 carries `supportedProfiles`, `profileBindings` (per-binding, per-profile `binding`,
-`profile`, `status`, `reason`, `driver`, `support`, `pureReasoningSupport`,
-`structuredShotSupport`) and host `catalogAvailable`/`catalogSource`. Profile-routed
-methods are `capabilitiesFor`, `capabilitySupportFor`, `pureReasoningSupportFor`,
-`structuredShotSupportFor` and `probeFor`; host `supportedProfiles` and the host read-only
-`listModels` are separate from the active execution profile. Sessions stream
-sanitized `FrameView` events through `session.turn(request, onFrame)` with
-`hub.ack(frame.seq)`, support `session.cancel()`, and return a `ReclaimProofView`
-from `session.close()`. Permission policy is a closed static field (`denyAll` or
-`allowAll`); there are no JavaScript permission callbacks.
+`profile`, `status`, `reason`, `driver`, `capabilities`, `supportsModelSelection`,
+`support`, `pureReasoningSupport`, `structuredShotSupport` and `hostAuth`) and host
+`catalogAvailable`/`catalogSource`. `hub.inspectProfile(runtime, profile)` returns
+one unified binding row; `probeFor` remains the handshake operation and `listModels`
+is the host read-only catalog query. `hostAuth` is `HostAuthStatus`: `"unobserved"`,
+`"ready"` or `"unavailable"`. `AgentsHub.parseRefusal` returns `null` for anything
+that is not a refusal-shaped object and never throws on a plain `Error`, `TypeError`
+or `null`. `AgentsHub.ack` and the write-only `acked` map do not exist.
+
+Sessions stream sanitized `FrameView` events through an optional
+`session.turn(request, onFrame?)`; frames remain FIFO, payload content (model text,
+thoughts, structured shots, tool names and tool input) passes through faithfully,
+and only opaque metadata is validated at the boundary. An omitted `request.profile`
+means the session's bound profile. Sessions support `session.cancel()`, return
+`TurnOutcomeView` with optional `usage`, reject a failed turn instead of projecting
+`stop: "refused"`, and return a `ReclaimProofView` from `session.close()`.
+Permission policy is the closed `PermissionMode` (`denyAll`, `allowAll`, `default`);
+`default` defers to the host's own permission behavior and every driver accepts it.
+There are no JavaScript permission callbacks.
 
 The `structured_shot` profile uses `StructuredShotSupportView { outputSchema }` and
-`hub.structuredShotSupportFor(runtime, profile)`. A turn supplies `outputSchema` and an
-optional `deadlineMs`; an omitted deadline uses the session timeout when present and
-otherwise runs without a deadline. `ContractView.model` is admitted on both `agentic`
-and `structured_shot` sessions (rejected with `INVALID_INPUT` on `pure_reasoning` and
-on fixture `latency` sessions) and requires `supports_model_selection()` (`codex`,
-`omp-structured-shot`, `dsh`, and `claude`; `acp`, `omp-rpc`, and `pi-rpc` report
-`false` for `0.1.0`). Provider-scoped `<PROVIDER>_API_KEY` forwarding happens solely
-inside the kernel for real host-authenticated child processes (`dsh` `Official`,
-`omp-rpc` host-auth, and `omp-structured-shot`) when the provider is known — never in
-loopback or isolated tests, and never exposed across the NSHM boundary, logs, argv,
-or refusals. The `omp` `structured_shot` binding selects the `omp-structured-shot`
-driver over `Transport::Headless`. Its `outputSchema` level is `supported`.
-Real-machine live verification passed for `omp` (`list_models`, host-auth
-`pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP within the
-`30s` session budget) and `dsh` (`agentic` `Official` via `--dump-config`).
-`codex` `list_models` passed (`CodexDriver` treats the synthetic `"codex"`
-catalog bucket as the runtime's default `model_provider`, omitting
-`model_provider` on `thread/start` and `thread/resume` so
-`list_models` → `open_session` round-trips cleanly while explicit non-`"codex"`
-providers remain strictly forwarded and attested; turns stalled past `60s` on
-this host), `opencode`
-and `kimi` `list_models` passed (see `docs/supported-harnesses.md` for ACP auth
-and upstream peer limits), and `claude`/`pi` are absent on this host
-(fixture-verified only).
+`hub.inspectProfile(runtime, profile).structuredShotSupport`. A turn supplies
+`outputSchema` only; there is no request-level deadline field. Opening the session
+with `ContractView.timeoutMs` sets the sole overall turn bound. `ContractView.model`
+is admitted on both `agentic` and `structured_shot` sessions (rejected with
+`INVALID_INPUT` on `pure_reasoning`) and requires the binding's
+`supportsModelSelection` (`codex`, `omp-structured-shot`, `dsh` and `claude` report
+true; `acp`, `omp-rpc` and `pi-rpc` report false). `ModelSelectionView.provider` is
+an optional exact catalog provider id and is refused when the driver cannot carry a
+provider override. The `omp` `structured_shot` binding selects the **Experimental**
+`omp-structured-shot` driver over `Transport::Headless`; its `outputSchema` level is
+`supported` and the label adds no support level. Only outer
+`result.details.status: "success"` with terminal `data` completes a turn, and that
+data crosses the boundary verbatim. The yield contract is fixture-proven until the
+separately authorized live run.
+
+## Credentials, host authentication and process-environment disclosure
+
+`agents-hub-nshm` exposes no credential values and no environment values. Driver
+children inherit the caller process environment unchanged, so unrelated secrets are
+not isolated from spawned harnesses; in Native Shell apps this native child
+inheritance is not filtered by the `nsh.json` JavaScript `process.env` allowlist.
+Callers own process-environment hygiene. Authentication is proven by the host
+through its own stored configuration or the inherited caller environment: the
+kernel reports `HostAuthStatus` per runtime binding as `unobserved` before any
+probe, handshake or turn, `ready` after a successful one and `unavailable` once
+authentication is proven to fail. Unavailable authentication rejects with
+`HOST_AUTH_UNAVAILABLE` and a constant sanitized message naming host login or the
+caller environment; no secret value, environment value or path is copied into a
+view, error or log. Custom ACP registration (`registerAcpAgent`) takes `id`,
+`program`, `argv` and optional `clientInfo` without an `env_keys` field; a custom
+agent child inherits the caller environment like every other driver child.
+
+## Development-only Mock
+
+Workbench development and test builds use the non-published `crates/agents-hub-dev`
+crate, which supplies `DevAgentsHub`/`DevSession` and development drivers through
+the Rust-only extra-driver constructor and public kernel extension points. No
+published crate depends on it, and this crate's published package contains no
+fixture, latency or mock artifact.
 
 See the Native Shell quickstart for the complete flow, custom ACP registration and
 local `nsh check` / `nsh test --release` hints.

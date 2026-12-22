@@ -21,12 +21,12 @@ import type {
   CanonicalRuntimeRow,
 } from "../../helpers/capabilities";
 import { entryProfiles, handlePrefix, isFixtureEntry } from "../../helpers/format";
-import type { BucketName, Profile } from "../../helpers/format";
+import type { BucketName } from "../../helpers/format";
 import type { WorkbenchStore } from "../../store/create-store";
 import { styles } from "../../theme/styles";
 import { AdaptationTag } from "../common/AdaptationTag";
 import { RefusalCard } from "../common/RefusalCard";
-import { ProfileGroup, profileLabel } from "./ProfileGroup";
+import { ProfileGroup } from "./ProfileGroup";
 import { ProfileSelector } from "./ProfileSelector";
 
 function AdaptationLegendTooltip(props: { status: AdaptationStatus }) {
@@ -247,11 +247,6 @@ export function Sidebar(props: { store: WorkbenchStore }) {
     );
   }
 
-  function secondaryProfiles(runtime: CanonicalRuntimeRow): Profile[] {
-    if (store.profileFilter() !== "all") return [];
-    return (runtime.adaptation?.supportedProfiles ?? []).slice(1);
-  }
-
   function bucketRowSelected(spelling: string): boolean {
     const current = selected();
     return (
@@ -344,30 +339,6 @@ export function Sidebar(props: { store: WorkbenchStore }) {
                     >
                       <View style={styles.field}>
                         <Text style={styles.body}>{runtime().entry}</Text>
-                        <If
-                          when={
-                            secondaryProfiles(runtime()).length > 0
-                              ? secondaryProfiles(runtime())
-                              : null
-                          }
-                        >
-                          {(profiles) => (
-                            <View style={styles.row}>
-                              <Each of={profiles()} key={(profile) => profile}>
-                                {(profile) => (
-                                  <View
-                                    testID={`profile-badge-${runtime().entry}-${profile()}`}
-                                    style={styles.badge}
-                                  >
-                                    <Text style={styles.badgeText}>
-                                      {profileLabel(profile())}
-                                    </Text>
-                                  </View>
-                                )}
-                              </Each>
-                            </View>
-                          )}
-                        </If>
                         <Text style={styles.mono}>{handlePrefix(runtime().handle)}</Text>
                         <If when={runtime().aliases.length > 0 ? runtime().aliases : null}>
                           {(aliases) => (

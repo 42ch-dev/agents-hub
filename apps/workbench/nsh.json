@@ -72,7 +72,8 @@
     "process": {
       "env": [
         "AGENTS_HUB_LOOPBACK_BASE_URL",
-        "AGENTS_HUB_LOOPBACK_MODEL"
+        "AGENTS_HUB_LOOPBACK_MODEL",
+        "AGENTS_HUB_LOOPBACK_PROGRAM"
       ]
     }
   },
@@ -81,15 +82,12 @@
       "path": "../../crates/agents-hub-nshm",
       "version": "0.1.0-alpha.0",
       "features": [
-        "acp",
-        "claude",
-        "codex",
-        "dsh",
-        "omp-rpc",
-        "omp-structured-shot",
-        "pi-rpc",
-        "fixture"
+        "all-drivers"
       ]
+    },
+    "agents-hub-dev": {
+      "path": "../../crates/agents-hub-dev",
+      "version": "0.1.0-alpha.0"
     }
   }
 }

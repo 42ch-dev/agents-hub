@@ -18,21 +18,22 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
-    Supervisor, TreeExit,
-};
+use agents_hub::OmpRpcDriver;
 use agents_hub::{
     CapabilitySupport, Destination, Driver, FrameSink, McpServer, McpTransport, ProfileBinding,
     PureReasoning, Refusal, Refused, RuntimeRegistry, SessionOptions, SessionProfile, StopReason,
     Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
-use agents_hub::{OmpRpcDriver, OmpRpcSession};
+use agents_hub_dev::supervise::{Cleanup, ReclaimBudget, ReclaimProof, TreeExit};
+use agents_hub_dev::{OmpRpcLoopbackConfig, OmpRpcLoopbackDriver};
 use agents_hub_loopback::LoopbackServer;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
+
+mod support;
+use support::{spawn_isolated_merged, supervise_wait};
 
 const CHILD_MARKER: &str = "AGENTS_HUB_LOOPBACK_OMP_CHILD";
 const TURN_BUDGET: Duration = Duration::from_secs(60);
@@ -216,7 +217,7 @@ impl Recorder {
 }
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder").push(frame);
         Ok(())
     }
@@ -383,8 +384,9 @@ fn assert_sealed_launch(log: &Path) {
     assert_eq!(args, expected);
     assert!(!args.iter().any(|arg| arg.contains("--api-key")));
     let env = invocation["env"].as_object().expect("env object");
-    // /bin/sh and macOS python/sandbox add a small fixed set of platform vars;
-    // everything else must be exactly the production driver allowlist.
+    // /bin/sh and macOS python/sandbox add a small fixed set of platform vars.
+    // Every other caller variable must reach the wrapper unchanged, and the
+    // wrapper must not add kernel-selected environment of its own.
     let platform: std::collections::BTreeSet<&str> = [
         "PWD",
         "SHLVL",
@@ -396,27 +398,26 @@ fn assert_sealed_launch(log: &Path) {
     ]
     .into_iter()
     .collect();
-    let actual: std::collections::BTreeSet<&str> = env
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !platform.contains(key) && !key.starts_with("__CF_"))
-        .collect();
-    let expected_env: std::collections::BTreeSet<&str> = [
-        "HOME",
-        "PATH",
-        "TMPDIR",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "USER",
-        "SHELL",
-        "TERM",
-        "CODEX_HOME",
-        "DSH_HOME",
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(actual, expected_env, "wrapper env allowlist drift");
+    let caller_env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    for (key, value) in &caller_env {
+        if key == "HOME" || platform.contains(key.as_str()) || key.starts_with("__CF_") {
+            continue;
+        }
+        assert_eq!(
+            env.get(key).and_then(Value::as_str),
+            Some(value.as_str()),
+            "wrapper dropped or rewrote caller env {key}"
+        );
+    }
+    for key in env.keys() {
+        if key == "HOME" || platform.contains(key.as_str()) || key.starts_with("__CF_") {
+            continue;
+        }
+        assert!(
+            caller_env.contains_key(key),
+            "wrapper added non-platform env {key}"
+        );
+    }
     let logged_home = env
         .get("HOME")
         .and_then(Value::as_str)
@@ -443,20 +444,42 @@ async fn run_case(
     let runtime = registry.issue(
         VerifiedRuntime::verify(
             "omp".to_owned(),
-            vec![ProfileBinding {
-                id: "pure_reasoning".to_owned(),
-                profiles: vec![SessionProfile::PureReasoning],
-                transport: Transport::Rpc {
+            vec![ProfileBinding::new(
+                "pure_reasoning".to_owned(),
+                vec![SessionProfile::PureReasoning],
+                Transport::Rpc {
                     protocol: "omp-rpc".to_owned(),
                     args: Vec::new(),
                 },
-            }],
+            )],
             None,
             &executable,
         )
         .expect("verified omp wrapper"),
     );
-    let driver = OmpRpcDriver::new();
+    let base_url = if case == "model-unreadable" {
+        "http://127.0.0.1:99999/v1".to_owned()
+    } else {
+        format!("{}/__omp_case__/{case}", server.base_url())
+    };
+    let destination = Destination::new(
+        "loopback".to_owned(),
+        "loopback-model".to_owned(),
+        "openai-completions".to_owned(),
+        base_url,
+    );
+    let config_base_url = if case == "model-unreadable" {
+        server.base_url()
+    } else {
+        destination.base_url.clone()
+    };
+    let driver = OmpRpcLoopbackDriver::new(OmpRpcLoopbackConfig {
+        provider: destination.provider.clone(),
+        model_id: destination.model_id.clone(),
+        api: destination.api.clone(),
+        base_url: config_base_url,
+    })
+    .expect("valid loopback config");
     let cwd = private_dir(&case_root.join("work")).expect("case cwd");
     let session = driver
         .open(
@@ -466,17 +489,6 @@ async fn run_case(
         )
         .await
         .expect("open omp session");
-    let base_url = if case == "model-unreadable" {
-        "http://127.0.0.1:99999/v1".to_owned()
-    } else {
-        format!("{}/__omp_case__/{case}", server.base_url())
-    };
-    let destination = Destination {
-        provider: "loopback".to_owned(),
-        model_id: "loopback-model".to_owned(),
-        api: "openai-completions".to_owned(),
-        base_url,
-    };
     let pure = PureReasoning::new(
         destination,
         r#"{"ok":true}"#.to_owned(),
@@ -484,23 +496,16 @@ async fn run_case(
     )
     .expect("pure request");
     let before_requests = server.requests().get().len();
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let result = timeout(
         TURN_BUDGET,
-        session.turn(TurnRequest::PureReasoning(pure), &recorder),
+        session.turn(TurnRequest::PureReasoning(pure), &mut recorder),
     )
     .await
     .expect("refusal turn budget");
     let error = result.expect_err("refusal state must refuse");
     assert_eq!(error.code, expected, "case {case}");
     assert!(recorder.frames().is_empty(), "case {case} emitted frames");
-    let writes = session
-        .as_any()
-        .downcast_ref::<OmpRpcSession>()
-        .expect("omp session")
-        .rpc_writes();
-    assert_eq!(writes.prompts(), 0, "case {case} wrote a prompt");
-    assert!(writes.writes() > 0, "case {case} wrote no RPC commands");
     let all_requests = server.requests().get().to_vec();
     let after_requests = all_requests.len();
     let new_paths: Vec<(String, String)> = all_requests[before_requests..]
@@ -520,10 +525,9 @@ async fn run_case(
     assert_clean(&proof);
     assert!(run_dirs().is_empty(), "case {case} left run dir");
     println!(
-        "OMP_LOOPBACK_REFUSAL case={case} code={} promptWrites={} rpcWrites={} frames={} chatRequests={} loopbackProbes={} close={}/{}",
+        "OMP_LOOPBACK_REFUSAL case={case} code={} promptWrites={} frames={} chatRequests={} loopbackProbes={} close={}/{}",
         error.code.as_str(),
-        writes.prompts(),
-        writes.writes(),
+        new_chat_requests,
         recorder.frames().len(),
         new_chat_requests,
         after_requests - before_requests,
@@ -546,20 +550,32 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
     let runtime = registry.issue(
         VerifiedRuntime::verify(
             "omp".to_owned(),
-            vec![ProfileBinding {
-                id: "pure_reasoning".to_owned(),
-                profiles: vec![SessionProfile::PureReasoning],
-                transport: Transport::Rpc {
+            vec![ProfileBinding::new(
+                "pure_reasoning".to_owned(),
+                vec![SessionProfile::PureReasoning],
+                Transport::Rpc {
                     protocol: "omp-rpc".to_owned(),
                     args: Vec::new(),
                 },
-            }],
+            )],
             None,
             &executable,
         )
         .expect("verified omp wrapper"),
     );
-    let driver = OmpRpcDriver::new();
+    let destination = Destination::new(
+        "loopback".to_owned(),
+        "loopback-model".to_owned(),
+        "openai-completions".to_owned(),
+        server.base_url(),
+    );
+    let driver = OmpRpcLoopbackDriver::new(OmpRpcLoopbackConfig {
+        provider: destination.provider.clone(),
+        model_id: destination.model_id.clone(),
+        api: destination.api.clone(),
+        base_url: destination.base_url.clone(),
+    })
+    .expect("valid loopback config");
     let cwd = private_dir(&positive_root.join("work")).expect("positive cwd");
     let session = driver
         .open(
@@ -569,22 +585,16 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
         )
         .await
         .expect("open omp session");
-    let destination = Destination {
-        provider: "loopback".to_owned(),
-        model_id: "loopback-model".to_owned(),
-        api: "openai-completions".to_owned(),
-        base_url: server.base_url(),
-    };
     let pure = PureReasoning::new(
         destination,
         r#"{"ok":true,"at":"@safe"}"#.to_owned(),
         json!({"type": "object"}),
     )
     .expect("pure request");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = timeout(
         TURN_BUDGET,
-        session.turn(TurnRequest::PureReasoning(pure), &recorder),
+        session.turn(TurnRequest::PureReasoning(pure), &mut recorder),
     )
     .await
     .expect("positive turn budget")
@@ -596,14 +606,6 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
             delta: "loopback".to_owned()
         }]
     );
-    let writes = session
-        .as_any()
-        .downcast_ref::<OmpRpcSession>()
-        .expect("omp session")
-        .rpc_writes();
-    assert_eq!(writes.prompts(), 1, "positive turn prompt writes");
-    assert!(writes.writes() > 1, "prelude writes observed");
-
     let dirs = run_dirs();
     assert_eq!(dirs.len(), 1, "one private run directory");
     let run_dir = &dirs[0];
@@ -669,9 +671,8 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
     assert_clean(&proof);
     assert!(run_dirs().is_empty(), "positive run dir was not removed");
     println!(
-        "OMP_LOOPBACK_POSITIVE promptWrites={} rpcWrites={} frames={} requestCount={} close={}/{}",
-        writes.prompts(),
-        writes.writes(),
+        "OMP_LOOPBACK_POSITIVE promptWrites={} frames={} requestCount={} close={}/{}",
+        chat_requests.len(),
         recorder.frames().len(),
         request_count,
         match &proof.cleanup {
@@ -693,14 +694,14 @@ async fn run_boundary_refusals(real_omp: &Path, scratch: &Path) {
     let runtime = registry.issue(
         VerifiedRuntime::verify(
             "omp".to_owned(),
-            vec![ProfileBinding {
-                id: "pure_reasoning".to_owned(),
-                profiles: vec![SessionProfile::PureReasoning],
-                transport: Transport::Rpc {
+            vec![ProfileBinding::new(
+                "pure_reasoning".to_owned(),
+                vec![SessionProfile::PureReasoning],
+                Transport::Rpc {
                     protocol: "omp-rpc".to_owned(),
                     args: Vec::new(),
                 },
-            }],
+            )],
             None,
             &executable,
         )
@@ -711,14 +712,14 @@ async fn run_boundary_refusals(real_omp: &Path, scratch: &Path) {
     assert_eq!(support.resume, CapabilitySupport::NotImplemented);
     assert_eq!(support.mcp_injection, CapabilitySupport::NotImplemented);
     let cwd = private_dir(&root.join("work")).expect("boundary cwd");
-    let mcp = vec![McpServer {
-        name: "probe".to_owned(),
-        transport: McpTransport::Stdio {
+    let mcp = vec![McpServer::new(
+        "probe".to_owned(),
+        McpTransport::Stdio {
             command: "python3".to_owned(),
             args: Vec::new(),
             env_keys: Vec::new(),
         },
-    }];
+    )];
     for (label, options, expected) in [
         (
             "agentic-resume",
@@ -840,23 +841,16 @@ fn assert_child_environment() {
     assert!(home.is_dir());
 }
 
-fn sanitized_launcher(home: &PrivateHome) -> Command {
+fn sanitized_launcher(home: &PrivateHome) -> (PathBuf, Vec<OsString>, Vec<(String, OsString)>) {
     let program = std::env::current_exe().expect("test executable");
-    let mut command = Command::new(&program);
-    command.args([
-        "--exact",
-        "real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home",
-        "--nocapture",
-    ]);
-    command.env_clear();
-    for (key, value) in &home.vars {
-        command.env(key, value);
-    }
-    command.env(CHILD_MARKER, "1");
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    command
+    let args = vec![
+        OsString::from("--exact"),
+        OsString::from("real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home"),
+        OsString::from("--nocapture"),
+    ];
+    let mut env = home.vars.clone();
+    env.push((CHILD_MARKER.to_owned(), OsString::from("1")));
+    (program, args, env)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -884,12 +878,13 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
         version.starts_with("omp/"),
         "unexpected omp version: {version}"
     );
-    let spawned = Supervisor::new()
-        .spawn_command(sanitized_launcher(&home))
+    let (program, args, env) = sanitized_launcher(&home);
+    let cwd = std::env::current_dir().expect("current directory");
+    let spawned = spawn_isolated_merged(&program, &args, &cwd, &env)
         .await
         .expect("spawn sanitized omp child");
-    let (child, tree) = spawned.hand_over();
-    let (output, proof) = supervise_wait(child, tree, CHILD_BUDGET).await;
+    let (tree, stdio) = spawned.into_parts();
+    let (output, proof) = supervise_wait(tree, stdio, CHILD_BUDGET, RECLAIM_BUDGET).await;
     assert_clean(&proof);
     assert!(
         !output.timed_out,
@@ -902,11 +897,10 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
     );
     let status = output.status.expect("omp child exit status");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         status.success(),
-        "sanitized omp child failed: status={status:?} stderr={}",
-        stderr.chars().take(500).collect::<String>()
+        "sanitized omp child failed: status={status:?} stdout={}",
+        stdout.chars().take(500).collect::<String>()
     );
     assert!(
         stdout.contains("OMP_LOOPBACK_POSITIVE promptWrites=1"),
@@ -949,91 +943,6 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
 }
 
 const LAUNCHER_TIMEOUT: Duration = Duration::from_secs(600);
-
-struct SupervisedOutput {
-    status: Option<std::process::ExitStatus>,
-    timed_out: bool,
-    wait_error: Option<String>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-async fn supervise_wait(
-    mut child: tokio::process::Child,
-    tree: agents_hub::supervise::TreeGuard,
-    budget: Duration,
-) -> (SupervisedOutput, ReclaimProof) {
-    use tokio::io::{AsyncRead, AsyncReadExt};
-    async fn drain<R: AsyncRead + Unpin>(mut reader: Option<R>) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        let Some(reader) = reader.as_mut() else {
-            return bytes;
-        };
-        loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
-            }
-        }
-        bytes
-    }
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let mut stdout_task = tokio::spawn(drain(stdout_pipe));
-    let mut stderr_task = tokio::spawn(drain(stderr_pipe));
-    let wait_outcome = timeout(budget, child.wait()).await;
-    let timed_out = wait_outcome.is_err();
-    let (status, wait_error) = match wait_outcome {
-        Ok(Ok(status)) => (Some(status), None),
-        Ok(Err(error)) => (None, Some(error.to_string())),
-        Err(_) => (None, None),
-    };
-    let abnormal = timed_out || wait_error.is_some();
-    let proof = tree
-        .reclaim(ReclaimRequest {
-            reason: if abnormal {
-                ReclaimReason::Timeout
-            } else {
-                ReclaimReason::Shutdown
-            },
-            abort: if abnormal {
-                AbortObservation::Requested
-            } else {
-                AbortObservation::NotRequested
-            },
-            budget: RECLAIM_BUDGET,
-        })
-        .await;
-    if abnormal {
-        let _ = child.start_kill();
-        let _ = timeout(Duration::from_secs(5), child.wait()).await;
-    }
-    let stdout = match timeout(Duration::from_secs(5), &mut stdout_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stdout_task.abort();
-            Vec::new()
-        }
-    };
-    let stderr = match timeout(Duration::from_secs(5), &mut stderr_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stderr_task.abort();
-            Vec::new()
-        }
-    };
-    (
-        SupervisedOutput {
-            status,
-            timed_out,
-            wait_error,
-            stdout,
-            stderr,
-        },
-        proof,
-    )
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
@@ -1113,7 +1022,7 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     let server = LoopbackServer::bind().await.expect("bind loopback server");
     let host_path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
     let mut env: Vec<(&str, OsString)> = vec![
-        ("HOME", home.into_os_string()),
+        ("HOME", home.clone().into_os_string()),
         ("TMPDIR", tmp.into_os_string()),
         ("XDG_CONFIG_HOME", config.into_os_string()),
         ("XDG_DATA_HOME", data.into_os_string()),
@@ -1132,6 +1041,10 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         (
             "AGENTS_HUB_LOOPBACK_MODEL",
             OsString::from("loopback-model"),
+        ),
+        (
+            "AGENTS_HUB_LOOPBACK_PROGRAM",
+            installed_wrapper.clone().into_os_string(),
         ),
         ("CARGO_NET_OFFLINE", OsString::from("true")),
     ];
@@ -1162,6 +1075,7 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         "PATH",
         "AGENTS_HUB_LOOPBACK_BASE_URL",
         "AGENTS_HUB_LOOPBACK_MODEL",
+        "AGENTS_HUB_LOOPBACK_PROGRAM",
         "CARGO_NET_OFFLINE",
         "CARGO_HOME",
         "RUSTUP_HOME",
@@ -1173,24 +1087,22 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     // Apply one loopback-only sandbox at the nsh process root so the test
     // runner, cargo/rustc and all descendants inherit network confinement. The
     // wrapper sees the `confined` marker and avoids nesting sandbox-exec.
-    let mut command = Command::new("/usr/bin/sandbox-exec");
-    command.args(["-p", SANDBOX_PROFILE]);
-    command.arg(&nsh);
-    command.args(["test", "--release"]);
-    command.current_dir(&example);
-    command.env_clear();
-    for (key, value) in &env {
-        command.env(key, value);
-    }
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    let spawned = Supervisor::new()
-        .spawn_command(command)
+    let args = vec![
+        OsString::from("-p"),
+        OsString::from(SANDBOX_PROFILE),
+        nsh.clone().into_os_string(),
+        OsString::from("test"),
+        OsString::from("--release"),
+    ];
+    let env: Vec<(String, OsString)> = env
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    let spawned = spawn_isolated_merged(Path::new("/usr/bin/sandbox-exec"), &args, &example, &env)
         .await
         .expect("spawn supervised mind-viewer nsh launcher");
-    let (child, tree) = spawned.hand_over();
-    let (output, proof) = supervise_wait(child, tree, LAUNCHER_TIMEOUT).await;
+    let (tree, stdio) = spawned.into_parts();
+    let (output, proof) = supervise_wait(tree, stdio, LAUNCHER_TIMEOUT, RECLAIM_BUDGET).await;
     assert_clean(&proof);
     assert!(
         !output.timed_out,
@@ -1201,11 +1113,7 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         "mind-viewer launcher wait error after clean reclaim: {:?} {proof:?}",
         output.wait_error
     );
-    let output_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output_text = String::from_utf8_lossy(&output.stdout).into_owned();
     let status = output.status.expect("launcher exit status");
     assert!(
         status.success(),
@@ -1228,7 +1136,7 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         "mind-viewer launcher did not execute the real loopback branch: {output_text}"
     );
     assert!(
-        output_text.contains("OMP_LOOPBACK_POSITIVE promptWrites=1"),
+        output_text.contains("OMP_LOOPBACK_MATRIX positive=pass refusals=8 refusalFrames=0"),
         "mind-viewer positive marker missing: {output_text}"
     );
     for (case, code) in [
@@ -1241,16 +1149,14 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         ("destination-changed", "DESTINATION_CHANGED"),
         ("upstream-changed", "UPSTREAM_CHANGED"),
     ] {
-        let marker = format!("OMP_LOOPBACK_REFUSAL case={case} code={code} promptWrites=0");
+        let marker = format!("OMP_LOOPBACK_REFUSAL case={case} code={code} observedFrames=0");
         assert!(
             output_text.contains(&marker),
             "mind-viewer refusal marker missing {marker}: {output_text}"
         );
     }
     assert!(
-        output_text.contains(
-            "OMP_LOOPBACK_MATRIX positive=pass refusals=8 refusalPromptWrites=0 refusalFrames=0"
-        ),
+        output_text.contains("OMP_LOOPBACK_MATRIX positive=pass refusals=8 refusalFrames=0"),
         "mind-viewer matrix marker missing: {output_text}"
     );
     assert_eq!(

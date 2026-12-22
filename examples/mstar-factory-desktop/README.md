@@ -1,6 +1,6 @@
 # mstar-factory desktop prototype
 
-Minimal Native Shell consumer of the probe, AgenticSession and reclaim contracts. `App.tsx` only mounts the app; the consumer-owned flow is `src/foreman-turn.tsx`.
+Minimal Native Shell consumer of the probe, agentic session and reclaim contracts. `App.tsx` only mounts the app; the consumer-owned flow is `src/foreman-turn.tsx`.
 
 ## Run
 
@@ -10,7 +10,7 @@ nsh check
 nsh test --release
 ```
 
-The app pins `agents-hub-nshm` by path with the `acp`, `codex`, `fixture` and `omp-rpc` features.
+The app pins `agents-hub-nshm` by path with `all-drivers` and uses the non-published `agents-hub-dev` module for scripted test runtimes.
 
 ## Contract
 
@@ -22,7 +22,7 @@ The tests cover:
 
 - scripted allowAll/denyAll permission decisions, turn errors and all reclaim proof fields;
 - discovered real runtimes reporting MCP injection false, refusing `allowAll` where `permissionPolicy` is false, and refusing unsupported contracts;
-- an installed Codex runtime completing its real probe, opening and closing an `allowAll` AgenticSession without sending a model prompt, with a real `ReclaimProof` and zero survivors;
+- an installed Codex runtime completing its real probe, opening and closing an `allowAll` agentic session without sending a model prompt, with a real `ReclaimProof` and zero survivors;
 - `SKIPPED_NO_RUNTIME` when no installed Codex runtime is discovered.
 
 No live provider, credential or model call is made. The real Codex test stops after probe/session close; the scripted fixture supplies the turn-completion path.

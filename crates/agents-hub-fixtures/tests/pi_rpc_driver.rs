@@ -6,11 +6,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{Cleanup, ReclaimClass, Supervisor, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
     FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
@@ -18,41 +17,9 @@ use agents_hub::{
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
+use agents_hub_dev::supervise::{Cleanup, ReclaimClass, TreeExit};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "TMPDIR",
-    "TMP",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "HOME",
-    "USER",
-    "SHELL",
-    "TERM",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "OMP_AGENT_DIR",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "DSH_HOME",
-    "PI_CODING_AGENT_DIR",
-];
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -143,21 +110,21 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home: self.home.clone(),
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        }
+        ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
+            self.home.clone(),
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        )
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
         let manifest = Manifest::parse(
-            r#"{"version":2,"entries":[{"id":"pi","command":"pi","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"rpc":{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}]}]}"#,
+            r#"{"version":2,"entries":[{"id":"pi","command":"pi","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"rpc":{"protocol":"pi-rpc"}}}]}]}"#,
         )
         .expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        let report = Discovery::run(&manifest, &self.env(), registry).await;
         report
             .candidates
             .into_iter()
@@ -192,10 +159,7 @@ impl Fixture {
             .open(
                 runtime,
                 registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir)
-                },
+                SessionOptions::new(dir).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
     }
@@ -215,15 +179,12 @@ impl Fixture {
     }
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
-#[derive(Default)]
-struct Recorder(Mutex<Vec<TurnFrame>>);
+#[derive(Default, Clone)]
+struct Recorder(std::sync::Arc<Mutex<Vec<TurnFrame>>>);
 
 impl Recorder {
     fn frames(&self) -> Vec<TurnFrame> {
@@ -232,7 +193,7 @@ impl Recorder {
 }
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
     }
@@ -363,7 +324,7 @@ fn prompt_messages(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn assert_clean_proof(proof: &agents_hub::supervise::ReclaimProof) {
+fn assert_clean_proof(proof: &agents_hub_dev::supervise::ReclaimProof) {
     assert!(
         matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
         "tree was not reclaimed: {proof:?}"
@@ -381,7 +342,7 @@ fn assert_clean_proof(proof: &agents_hub::supervise::ReclaimProof) {
     }
 }
 
-async fn wait_for_frames(recorder: &Arc<Recorder>, count: usize) {
+async fn wait_for_frames(recorder: &Recorder, count: usize) {
     for _ in 0..1000 {
         if recorder.frames().len() >= count {
             return;
@@ -402,11 +363,7 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
         driver.transport(),
         Transport::Rpc {
             protocol: "pi-rpc".to_owned(),
-            args: vec![
-                "--mode".to_owned(),
-                "rpc".to_owned(),
-                "--no-session".to_owned()
-            ],
+            args: Vec::new(),
         }
     );
     assert_eq!(
@@ -457,11 +414,11 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
 
     let wrong = agents_hub::VerifiedRuntime::verify(
         "wrong".to_owned(),
-        vec![ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::Acp { args: Vec::new() },
-        }],
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp { args: Vec::new() },
+        )],
         None,
         &fixture.home.join("bin/pi"),
     )
@@ -473,14 +430,14 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
         .expect_err("wrong transport");
     assert_eq!(error.code, Refusal::Unsupported);
 
-    let stdio = McpServer {
-        name: "probe".to_owned(),
-        transport: McpTransport::Stdio {
+    let stdio = McpServer::new(
+        "probe".to_owned(),
+        McpTransport::Stdio {
             command: "python3".to_owned(),
             args: Vec::new(),
             env_keys: Vec::new(),
         },
-    };
+    );
     let dir = fixture.run_dir("positive");
     let error = PiRpcDriver::new()
         .open(
@@ -558,10 +515,68 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
 }
 
 #[tokio::test]
+async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let executable = fixture.home.join("bin/pi");
+    let bindings = |args: Vec<String>| {
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args,
+            },
+        )]
+    };
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "pi".to_owned(),
+        bindings(vec!["--extra".to_owned(), "value".to_owned()]),
+        None,
+        &executable,
+    )
+    .expect("verified pi with extras");
+    let runtime = registry.issue(verified);
+    let dir = fixture.run_dir("positive");
+    let session = PiRpcDriver::new()
+        .open(&runtime, &registry, SessionOptions::new(dir.clone()))
+        .await
+        .expect("open pi with extras");
+    session.close().await.expect("close");
+    let args = read_args(&dir);
+    assert_eq!(
+        &args[1..],
+        &["--mode", "rpc", "--no-session", "--extra", "value"]
+    );
+
+    let collision = agents_hub::VerifiedRuntime::verify(
+        "pi".to_owned(),
+        bindings(vec!["--mode=json".to_owned()]),
+        None,
+        &executable,
+    )
+    .expect("verified pi with collision");
+    let collision_runtime = registry.issue(collision);
+    let collision_dir = fixture.run_dir("positive");
+    let error = PiRpcDriver::new()
+        .open(
+            &collision_runtime,
+            &registry,
+            SessionOptions::new(collision_dir.clone()),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("sealed option collision must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!collision_dir.join("fixture-args.json").exists());
+}
+
+#[tokio::test]
 async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_file_args() {
     let _env = lock_env();
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
+        ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
         ("HTTP_PROXY", "http://127.0.0.1:9"),
         ("http_proxy", "http://127.0.0.1:9"),
@@ -578,13 +593,13 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "Hello @file.txt".to_owned(),
             },
-            recorder.as_ref(),
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -612,27 +627,15 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
     );
     assert_eq!(prompt_messages(&dir), vec!["Hello @file.txt".to_owned()]);
     let env = read_env(&dir);
-    for key in env.keys() {
-        assert!(
-            ENV_ALLOWLIST.contains(&key.as_str()),
-            "unexpected environment variable forwarded: {key}"
-        );
-    }
-    for name in ENV_ALLOWLIST {
-        assert_eq!(
-            env.get(*name),
-            std::env::var(name).ok().as_ref(),
-            "allowlisted env mismatch: {name}"
-        );
-    }
+    assert_eq!(
+        env.get("AGENTS_HUB_ENV_INHERIT_CANARY").map(String::as_str),
+        Some("arbitrary-caller-value")
+    );
     for (name, value) in SECRET_ENV {
-        assert!(
-            !env.contains_key(name),
-            "secret env variable forwarded: {name}"
-        );
-        assert!(
-            !env.values().any(|candidate| candidate == value),
-            "secret env value leaked: {name}"
+        assert_eq!(
+            env.get(name).map(String::as_str),
+            Some(value),
+            "caller env {name} was not inherited"
         );
     }
     assert_eq!(
@@ -658,7 +661,7 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
 }
 
 #[tokio::test]
-async fn authenticated_proxy_values_are_refused_for_pi_spawn() {
+async fn authenticated_proxy_values_are_inherited_for_pi_spawn() {
     let _env = lock_env();
     let unsafe_proxies = [
         (
@@ -693,28 +696,24 @@ async fn authenticated_proxy_values_are_refused_for_pi_spawn() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::Agentic {
                 prompt: "Hello @file.txt".to_owned(),
             },
-            recorder.as_ref(),
+            &mut recorder,
         )
         .await
         .expect("positive turn");
     let env = read_env(&dir);
-    for (name, _) in unsafe_proxies {
-        assert!(
-            !env.contains_key(name),
-            "authenticated proxy variable leaked: {name}"
+    for (name, value) in unsafe_proxies {
+        assert_eq!(
+            env.get(name).map(String::as_str),
+            Some(value),
+            "caller proxy {name} was not inherited"
         );
     }
-    assert!(
-        !env.values()
-            .any(|value| value.contains("sentinel-proxy-pass")),
-        "authenticated proxy value leaked"
-    );
     assert_clean_proof(&session.close().await.expect("close"));
 }
 
@@ -725,17 +724,17 @@ async fn abort_cancels_active_turn_and_close_reclaims_child_group() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let recorder = Arc::new(Recorder::default());
+    let recorder = Recorder::default();
     let turn = {
         let session = session_arc.clone();
-        let recorder = recorder.clone();
+        let mut recorder = recorder.clone();
         tokio::spawn(async move {
             session
                 .turn(
                     TurnRequest::Agentic {
                         prompt: "cancel".to_owned(),
                     },
-                    recorder.as_ref(),
+                    &mut recorder,
                 )
                 .await
         })
@@ -831,11 +830,10 @@ async fn handshake_and_protocol_refusals_map_to_protocol_error() {
         .expect("missing cwd must refuse");
     assert_eq!(error.code, Refusal::InvalidInput);
 
-    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
-        handshake: Duration::from_millis(100),
-        command: Duration::from_secs(1),
-        result: Duration::from_secs(1),
-    });
+    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts::new(
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+    ));
     let dir = fixture.run_dir("hang-handshake");
     let error = fixture
         .open_in(driver, &registry, &runtime, dir)
@@ -860,11 +858,10 @@ async fn custom_command_timeout_bounds_prompt_write() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("custom-command-timeout");
-    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
-        handshake: Duration::from_secs(5),
-        command: Duration::from_millis(200),
-        result: Duration::from_secs(1),
-    });
+    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts::new(
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+    ));
     let session = fixture
         .open_in(driver, &registry, &runtime, dir.clone())
         .await
@@ -873,7 +870,7 @@ async fn custom_command_timeout_bounds_prompt_write() {
     let started = std::time::Instant::now();
     let error = tokio::time::timeout(
         Duration::from_secs(3),
-        session.turn(TurnRequest::Agentic { prompt }, &Recorder::default()),
+        session.turn(TurnRequest::Agentic { prompt }, &mut Recorder::default()),
     )
     .await
     .expect("command write stayed bounded")
@@ -890,6 +887,63 @@ async fn custom_command_timeout_bounds_prompt_write() {
 }
 
 #[tokio::test]
+async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
+    let _env = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("slow-turn-45s");
+    let session = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_secs(120))),
+        )
+        .await
+        .expect("open bounded pi session");
+    let mut recorder = Recorder::default();
+    let started = Instant::now();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "slow".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("45s pi turn must succeed under 120s timeout");
+    assert!(started.elapsed() >= Duration::from_secs(40));
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_clean_proof(&session.close().await.expect("close"));
+    let dir = fixture.run_dir("hang-turn");
+    let session = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_millis(200))),
+        )
+        .await
+        .expect("open short pi session");
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hang".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("short pi timeout must fire");
+    assert_eq!(error.code, Refusal::Timeout);
+    let proof = session.close().await.expect("close after timeout");
+    assert_clean_proof(&proof);
+}
+
+#[tokio::test]
 async fn turn_refusals_and_capabilities_stay_honest() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -903,13 +957,13 @@ async fn turn_refusals_and_capabilities_stay_honest() {
         "unsolicited-abort-response",
     ] {
         let (session, _dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let error = session
             .turn(
                 TurnRequest::Agentic {
                     prompt: "hello".to_owned(),
                 },
-                &recorder,
+                &mut recorder,
             )
             .await
             .expect_err(scenario);
@@ -921,18 +975,18 @@ async fn turn_refusals_and_capabilities_stay_honest() {
     let error = session.attest().await.expect_err("attestation unsupported");
     assert_eq!(error.code, Refusal::Unsupported);
     let pure = PureReasoning::new(
-        Destination {
-            provider: "loopback".to_owned(),
-            model_id: "synthetic-model".to_owned(),
-            api: "openai-completions".to_owned(),
-            base_url: "http://127.0.0.1:43117/v1".to_owned(),
-        },
+        Destination::new(
+            "loopback".to_owned(),
+            "synthetic-model".to_owned(),
+            "openai-completions".to_owned(),
+            "http://127.0.0.1:43117/v1".to_owned(),
+        ),
         "{\"prompt\":\"hello\"}".to_owned(),
         json!({"type": "object"}),
     )
     .expect("pure request");
     let error = session
-        .turn(TurnRequest::PureReasoning(pure), &Recorder::default())
+        .turn(TurnRequest::PureReasoning(pure), &mut Recorder::default())
         .await
         .expect_err("pure reasoning unsupported");
     assert_eq!(error.code, Refusal::Unsupported);
@@ -947,13 +1001,13 @@ async fn handled_prompt_succeeds_only_as_first_disposition() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "handled").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "handled".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("standalone handled disposition");
@@ -975,7 +1029,7 @@ async fn handled_prompt_succeeds_only_as_first_disposition() {
             TurnRequest::Agentic {
                 prompt: "duplicate".to_owned(),
             },
-            &Recorder::default(),
+            &mut Recorder::default(),
         )
         .await
         .expect_err("second prompt acknowledgement must be refused");
@@ -996,17 +1050,17 @@ async fn wrong_id_abort_response_is_rejected_and_reclaimed() {
         .open(&registry, &runtime, "cancel-wrong-abort-id")
         .await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let recorder = Arc::new(Recorder::default());
+    let recorder = Recorder::default();
     let turn = {
         let session = session_arc.clone();
-        let recorder = recorder.clone();
+        let mut recorder = recorder.clone();
         tokio::spawn(async move {
             session
                 .turn(
                     TurnRequest::Agentic {
                         prompt: "cancel-wrong-id".to_owned(),
                     },
-                    recorder.as_ref(),
+                    &mut recorder,
                 )
                 .await
         })
@@ -1040,14 +1094,14 @@ async fn late_abort_reply_survives_consecutive_cancel_turns() {
     let (session, dir) = fixture.open(&registry, &runtime, "cancel-late-reply").await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
     for (prompt, expected_delta) in [("turn-a", "cancel-ready-a"), ("turn-b", "cancel-ready-b")] {
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
         let turn = {
             let session = session_arc.clone();
-            let recorder = recorder.clone();
+            let mut recorder = recorder.clone();
             let prompt = prompt.to_owned();
             tokio::spawn(async move {
                 session
-                    .turn(TurnRequest::Agentic { prompt }, recorder.as_ref())
+                    .turn(TurnRequest::Agentic { prompt }, &mut recorder)
                     .await
             })
         };
@@ -1088,17 +1142,17 @@ async fn duplicate_abort_reply_is_rejected_and_reclaimed() {
         .open(&registry, &runtime, "cancel-duplicate-abort-reply")
         .await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let recorder = Arc::new(Recorder::default());
+    let recorder = Recorder::default();
     let turn = {
         let session = session_arc.clone();
-        let recorder = recorder.clone();
+        let mut recorder = recorder.clone();
         tokio::spawn(async move {
             session
                 .turn(
                     TurnRequest::Agentic {
                         prompt: "cancel-duplicate".to_owned(),
                     },
-                    recorder.as_ref(),
+                    &mut recorder,
                 )
                 .await
         })
@@ -1176,20 +1230,20 @@ const LIVE_PROBE_BUDGET: Duration = Duration::from_secs(20);
 
 async fn live_probe_tool(tool: &str) -> String {
     let host_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home: host_home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        host_home,
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let manifest = Manifest::parse(&format!(
-        r#"{{"version":2,"entries":[{{"id":"{tool}","command":"{tool}","bindings":[{{"id":"agentic","profiles":["agentic"],"transport":{{"rpc":{{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}}}}]}}]}}"#
+        r#"{{"version":2,"entries":[{{"id":"{tool}","command":"{tool}","bindings":[{{"id":"agentic","profiles":["agentic"],"transport":{{"rpc":{{"protocol":"pi-rpc"}}}}}}]}}]}}"#
     ))
     .expect("live pi rpc manifest");
     let registry = RuntimeRegistry::new();
     let discovery_started = std::time::Instant::now();
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&manifest, &env, &registry).await;
     let discovery_ms = discovery_started.elapsed().as_millis();
     let verdict = report
         .candidates
@@ -1213,10 +1267,8 @@ async fn live_probe_tool(tool: &str) -> String {
                 .open(
                     &runtime,
                     &registry,
-                    SessionOptions {
-                        permission_mode: PermissionMode::DenyAll,
-                        ..SessionOptions::new(cwd.path().to_path_buf())
-                    },
+                    SessionOptions::new(cwd.path().to_path_buf())
+                        .with_permission_mode(PermissionMode::DenyAll),
                 )
                 .await
             {
@@ -1248,6 +1300,7 @@ async fn live_probe_tool(tool: &str) -> String {
                 ),
             }
         }
+        Some(_) => format!("discovery_ms={discovery_ms} PROBE_FAILED detail=unknown verdict"),
     }
 }
 

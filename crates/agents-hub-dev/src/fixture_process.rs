@@ -1,12 +1,12 @@
 //! Fixture-only supervised JSON-lines process driver for NSHM latency measurements.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use agents_hub::supervise::{
+use crate::supervise::{
     AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
     SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
@@ -23,7 +23,30 @@ use tokio::sync::{Mutex, Notify};
 
 pub const PROTOCOL: &str = "agents-hub-latency-fixture";
 
-pub struct LatencyDriver;
+pub struct LatencyDriver {
+    fixture: Option<PathBuf>,
+}
+
+impl Default for LatencyDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatencyDriver {
+    /// Creates a driver that resolves its helper beside the host executable.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { fixture: None }
+    }
+
+    /// Uses an explicit helper executable, primarily for Rust integration tests.
+    #[must_use]
+    pub fn with_fixture(mut self, fixture: impl Into<PathBuf>) -> Self {
+        self.fixture = Some(fixture.into());
+        self
+    }
+}
 
 #[async_trait]
 impl Driver for LatencyDriver {
@@ -61,34 +84,39 @@ impl Driver for LatencyDriver {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         registry.revalidate(runtime)?;
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: self.id(),
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            self.id(),
             profile,
-            negotiated: self.declared(),
-            support: self.support(),
-            supported_profiles: self.supported_profiles(),
-            pure_reasoning_support: self.pure_reasoning_support(),
-            structured_shot_support: self.structured_shot_support(),
-            handshake: Duration::ZERO,
-        })
+            self.declared(),
+            self.support(),
+            self.supported_profiles(),
+            self.pure_reasoning_support(),
+            self.structured_shot_support(),
+            CapabilitySupport::Unobserved,
+            Duration::ZERO,
+        ))
     }
 
     async fn open(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
-        _options: SessionOptions,
+        options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        registry.revalidate(runtime)?;
-        Ok(Box::new(LatencySession {
-            id: SessionHandle::mint(),
-            process: Arc::new(Mutex::new(None)),
-            cancel_requested: Arc::new(AtomicBool::new(false)),
-            cancel_notify: Arc::new(Notify::new()),
-            cancel_done: Arc::new(Mutex::new(None)),
-            turning: Mutex::new(()),
-        }))
+        agents_hub::open_bounded(self, options, |_options| async move {
+            registry.revalidate(runtime)?;
+            Ok(Box::new(LatencySession {
+                id: SessionHandle::mint(),
+                process: Arc::new(Mutex::new(None)),
+                cancel_requested: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(Notify::new()),
+                cancel_done: Arc::new(Mutex::new(None)),
+                turning: Mutex::new(()),
+                fixture: self.fixture.clone(),
+            }) as Box<dyn Session>)
+        })
+        .await
     }
 }
 
@@ -99,6 +127,7 @@ struct LatencySession {
     cancel_notify: Arc<Notify>,
     cancel_done: Arc<Mutex<Option<Result<(), Refused>>>>,
     turning: Mutex<()>,
+    fixture: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -108,11 +137,11 @@ impl Session for LatencySession {
     }
 
     fn capabilities(&self) -> Capabilities {
-        LatencyDriver.declared()
+        LatencyDriver::new().declared()
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
-        LatencyDriver.pure_reasoning_support()
+        LatencyDriver::new().pure_reasoning_support()
     }
 
     async fn attest(&self) -> Result<agents_hub::Attestation, Refused> {
@@ -122,7 +151,7 @@ impl Session for LatencySession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let _turning = self.turning.lock().await;
         let TurnRequest::Agentic { prompt } = request else {
@@ -139,10 +168,10 @@ impl Session for LatencySession {
             .get("cancel_delay_ms")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let verified = current_fixture()?;
+        let verified = current_fixture(self.fixture.as_deref())?;
         let supervisor = Supervisor::new();
         let spawned = supervisor
-            .spawn(SpawnSpec {
+            .spawn_isolated(SpawnSpec {
                 program: &verified.canonical,
                 args: &[
                     OsString::from(frames.to_string()),
@@ -192,6 +221,7 @@ impl Session for LatencySession {
                         .to_owned();
                     if let Some(measurement) = &measurement {
                         measurement.produce();
+                        measurement.boundary(1);
                     }
                     sink.push(TurnFrame::Text { delta })?;
 
@@ -243,6 +273,7 @@ impl Session for LatencySession {
                             let delta = value.get("delta").and_then(Value::as_str).unwrap_or_default().to_owned();
                             if let Some(measurement) = &measurement {
                                 measurement.produce();
+                                measurement.boundary(emitted + 1);
                             }
                             if let Err(error) = sink.push(TurnFrame::Text { delta }) {
                                 break Err(error);
@@ -299,14 +330,14 @@ impl Session for LatencySession {
 
 async fn reclaim(session: &LatencySession) -> ReclaimProof {
     let Some(tree) = session.process.lock().await.take() else {
-        return ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: agents_hub::supervise::LeaderExit::NotObserved,
-            tree_exit: TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: agents_hub::supervise::Cleanup::Skipped,
-        };
+        return ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            agents_hub::LeaderExit::NotObserved,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            agents_hub::Cleanup::Skipped,
+        );
     };
     tree.reclaim(ReclaimRequest {
         reason: ReclaimReason::Shutdown,
@@ -316,34 +347,40 @@ async fn reclaim(session: &LatencySession) -> ReclaimProof {
     .await
 }
 
-fn current_fixture() -> Result<VerifiedRuntime, Refused> {
+fn current_fixture(fixture: Option<&Path>) -> Result<VerifiedRuntime, Refused> {
+    if let Some(fixture) = fixture {
+        return verify_fixture(fixture);
+    }
     let executable = std::env::current_exe().map_err(|_| Refusal::UntrustedFile)?;
     optional_fixture(&executable).ok_or(Refusal::UntrustedFile.into())
 }
 
-pub(crate) fn optional_fixture(executable: &Path) -> Option<VerifiedRuntime> {
-    let sibling = executable.parent()?.join(format!(
-        "nshm-latency-fixture{}",
-        std::env::consts::EXE_SUFFIX
-    ));
+fn verify_fixture(fixture: &Path) -> Result<VerifiedRuntime, Refused> {
     VerifiedRuntime::verify(
         "fixture-latency-process".to_owned(),
-        vec![ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: LatencyDriver.transport(),
-        }],
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            LatencyDriver::new().transport(),
+        )],
         None,
-        &sibling,
+        fixture,
     )
-    .ok()
+    .map_err(|_| Refusal::UntrustedFile.into())
 }
 
-pub fn fixture_transport() -> Transport {
-    Transport::Rpc {
-        protocol: PROTOCOL.to_owned(),
-        args: Vec::new(),
-    }
+pub(crate) fn fixture_path(executable: &Path) -> Option<PathBuf> {
+    executable.parent().map(|parent| {
+        parent.join(format!(
+            "nshm-latency-fixture{}",
+            std::env::consts::EXE_SUFFIX
+        ))
+    })
+}
+
+pub(crate) fn optional_fixture(executable: &Path) -> Option<VerifiedRuntime> {
+    let sibling = fixture_path(executable)?;
+    verify_fixture(&sibling).ok()
 }
 
 #[cfg(test)]
@@ -365,11 +402,11 @@ mod tests {
         assert!(optional_fixture(&executable).is_none());
         let error = VerifiedRuntime::verify(
             "fixture-latency-process".to_owned(),
-            vec![ProfileBinding {
-                id: "agentic".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: LatencyDriver.transport(),
-            }],
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                LatencyDriver::new().transport(),
+            )],
             None,
             &helper,
         )
@@ -385,11 +422,11 @@ mod tests {
     #[test]
     fn driver_declares_agentic_only_without_pure_reasoning_support() {
         assert_eq!(
-            LatencyDriver.supported_profiles(),
+            LatencyDriver::new().supported_profiles(),
             vec![SessionProfile::Agentic]
         );
         assert_eq!(
-            LatencyDriver.pure_reasoning_support(),
+            LatencyDriver::new().pure_reasoning_support(),
             PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
         );
     }

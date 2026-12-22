@@ -1,0 +1,21 @@
+[package]
+name = "agents-hub-dev"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Non-published loopback and fixture development drivers for agents-hub"
+
+[dependencies]
+agents-hub = { path = "../agents-hub", default-features = false, features = ["all-drivers"] }
+agents-hub-nshm = { path = "../agents-hub-nshm", default-features = false }
+async-trait.workspace = true
+nsh-core = "0.10.1"
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
