@@ -572,9 +572,9 @@ dependencies = [
 
 [[package]]
 name = "deepseek-harness-sdk"
-version = "0.2.5"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff247edd3ed4e90a9c88990d2a82d7258b970f9ca244de4ea66dd64b0a3dd78b"
+checksum = "e71eef3788f4f90d0fffb5c967cf13f6734615d63cbf6b79879ca6762557aae5"
 dependencies = [
  "nix",
  "serde",
@@ -2102,7 +2102,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
