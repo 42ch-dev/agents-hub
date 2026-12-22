@@ -145,107 +145,7 @@ jobs:
             )"
           fi
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
-  # The macOS relevance gate evaluates the pull request's merge-base diff with
-  # the helper the BASE commit carries, never the head's copy, and fails closed
-  # to `run-macos=true` on every uncertainty: missing or invalid SHA, an empty
-  # change, a Git failure, a missing base helper (covered by the inline fallback
-  # below while the helper is rolled out), or a detector that fails or prints
-  # anything but `true` or `false`. It runs only for a pull request that the
-  # docs-only gate did not already prove documentation-only; pushes, schedules
-  # and merge-queue entries run macOS directly.
-  macos-gate:
-    needs: docs-only
-    if: "!cancelled() && github.event_name == 'pull_request' && !(needs.docs-only.result == 'success' && needs.docs-only.outputs.is-docs-only == 'true')"
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      run-macos: ${{ steps.check.outputs.run-macos }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The base tree carries the trusted gate; the head is only input data.
-          ref: ${{ github.event.pull_request.base.sha }}
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 24.18.1
-          package-manager-cache: false
-      - id: check
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          # >>> macos-gate step
-          set -uo pipefail
-          result=true
-          work=$(mktemp -d) || work=''
-          if [ -n "$work" ]; then
-            trap 'rm -rf "$work"' EXIT
-            if git show "${BASE_SHA}:tooling/ci/macos-gate.mjs" >"$work/macos-gate.mjs" 2>/dev/null; then
-              status=0
-              output=$(node "$work/macos-gate.mjs" "$BASE_SHA" "$HEAD_SHA") || status=$?
-              if [ "$status" -eq 0 ]; then
-                case "$output" in
-                  true | false) result=$output ;;
-                esac
-              fi
-            else
-              status=0
-              output="$(
-                bash <<'FALLBACK'
-                # >>> macos-gate fallback
-                set -uo pipefail
-                run_macos=true
-                cleanup_paths=''
-                finish() {
-                  [ -z "$cleanup_paths" ] || rm -f "$cleanup_paths"
-                  printf '%s\n' "$run_macos"
-                }
-                trap finish EXIT
-                [[ "${BASE_SHA:-}" =~ ^[0-9a-fA-F]{40}$ && "${HEAD_SHA:-}" =~ ^[0-9a-fA-F]{40}$ ]] || exit 0
-                git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || exit 0
-                if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-                  git fetch --quiet --no-tags origin "$HEAD_SHA" >/dev/null 2>&1 || true
-                  git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || exit 0
-                fi
-                base=$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null) || exit 0
-                [ -n "$base" ] || exit 0
-                paths=$(mktemp) || exit 0
-                cleanup_paths=$paths
-                git diff --name-only --no-renames -z "$base" "$HEAD_SHA" >"$paths" 2>/dev/null || exit 0
-                count=0
-                relevant=false
-                while IFS= read -r -d '' path; do
-                  count=$((count + 1))
-                  case "$path" in
-                    .github/workflows/ci.yml | Cargo.lock | Cargo.toml | crates/agents-hub/Cargo.toml | crates/agents-hub/harnesses.json) relevant=true ;;
-                    crates/agents-hub/src/* | tooling/ci/*) relevant=true ;;
-                  esac
-                done <"$paths"
-                [ "$count" -gt 0 ] || exit 0
-                if [ "$relevant" = true ]; then
-                  run_macos=true
-                else
-                  run_macos=false
-                fi
-                # <<< macos-gate fallback
-          FALLBACK
-              )" || status=$?
-              if [ "$status" -eq 0 ]; then
-                case "$output" in
-                  true | false) result=$output ;;
-                esac
-              fi
-            fi
-          fi
-          case "$result" in
-            true | false) ;;
-            *) result=true ;;
-          esac
-          printf 'run-macos=%s\n' "$result" >> "$GITHUB_OUTPUT"
-          # <<< macos-gate step
-  # The code lanes — `lint`, `tests`, `nshm`, `msrv`, `macos`,
+  # The code lanes — `lint`, `tests`, `nshm`, `msrv`,
   # `clippy-features`, `nsh-consumers` and `docs` — are independent: none needs
   # another, so a code change starts all of them at once, and `corpus` starts in
   # parallel with every one of them. `lint` and `tests` each own a
@@ -795,23 +695,6 @@ jobs:
           toolchain: ${{ steps.msrv.outputs.toolchain }}
       - run: cargo check --locked -p "$CRATE" --all-targets
 
-  macos:
-    needs: [docs-only, macos-gate]
-    # A skipped macOS lane is allowed only for a pull request whose docs or
-    # relevance gate proved it unnecessary; pushes, schedules and merge-queue
-    # entries always run macOS, and a failed or skipped gate fails closed.
-    if: "!cancelled() && !(github.event_name == 'pull_request' && ((needs.docs-only.result == 'success' && needs.docs-only.outputs.is-docs-only == 'true') || (needs.macos-gate.result == 'success' && needs.macos-gate.outputs.run-macos == 'false')))"
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-      - run: cargo test --locked -p agents-hub --lib
-
   clippy-features:
     needs: docs-only
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
@@ -970,7 +853,7 @@ jobs:
         env:
           # Without the binary the git-cliff range test would skip; fail instead.
           REQUIRE_GIT_CLIFF: "1"
-        run: node --test tooling/ci/affected.test.mjs tooling/ci/macos-gate.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/ci/version-literals.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs
+        run: node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/ci/version-literals.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
       - name: Upload supervisor fixture diagnostics
@@ -986,7 +869,7 @@ jobs:
   # `always()` makes it run after a failed or skipped lane instead of being
   # skipped along with it, which is the whole point of an aggregate.
   rust:
-    needs: [docs-only, macos-gate, lint, tests, nshm, msrv, macos, clippy-features, nsh-consumers, docs, corpus]
+    needs: [docs-only, lint, tests, nshm, msrv, clippy-features, nsh-consumers, docs, corpus]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -996,13 +879,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           DOCS_ONLY_RESULT: ${{ needs.docs-only.result }}
           DOCS_ONLY: ${{ needs.docs-only.outputs.is-docs-only }}
-          MACOS_GATE_RESULT: ${{ needs.macos-gate.result }}
-          MACOS_RUN: ${{ needs.macos-gate.outputs.run-macos }}
           LINT_RESULT: ${{ needs.lint.result }}
           TESTS_RESULT: ${{ needs.tests.result }}
           NSHM_RESULT: ${{ needs.nshm.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
-          MACOS_RESULT: ${{ needs.macos.result }}
           CLIPPY_FEATURES_RESULT: ${{ needs.clippy-features.result }}
           NSH_CONSUMERS_RESULT: ${{ needs.nsh-consumers.result }}
           DOCS_RESULT: ${{ needs.docs.result }}
@@ -1016,11 +896,6 @@ jobs:
           if [ "$DOCS_ONLY_RESULT" = success ] && [ "$DOCS_ONLY" = true ]; then
             proven_docs_only=true
           fi
-          # A gate that did not succeed on a non-docs-only pull request means
-          # macOS ran without its relevance verdict; surface that degradation.
-          if [ "$EVENT_NAME" = pull_request ] && [ "$proven_docs_only" = false ] && [ "$MACOS_GATE_RESULT" != success ]; then
-            printf '::warning::macos-gate result=%s; macOS ran ungated\n' "$MACOS_GATE_RESULT"
-          fi
           failed=0
           require_lane() {
             lane=$1
@@ -1029,9 +904,6 @@ jobs:
               success) ;;
               skipped)
                 if [ "$proven_docs_only" = true ]; then
-                  return 0
-                fi
-                if [ "$lane" = macos ] && [ "$MACOS_GATE_RESULT" = success ] && [ "$MACOS_RUN" = false ]; then
                   return 0
                 fi
                 printf '::error::%s was skipped without a proven docs-only verdict\n' "$lane"
@@ -1047,7 +919,6 @@ jobs:
           require_lane tests "$TESTS_RESULT"
           require_lane nshm "$NSHM_RESULT"
           require_lane msrv "$MSRV_RESULT"
-          require_lane macos "$MACOS_RESULT"
           require_lane clippy-features "$CLIPPY_FEATURES_RESULT"
           require_lane nsh-consumers "$NSH_CONSUMERS_RESULT"
           require_lane docs "$DOCS_RESULT"

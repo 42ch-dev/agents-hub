@@ -641,14 +641,13 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   const rust = workflow.slice(workflow.indexOf('\n  rust:'));
   assert.match(
     rust,
-    /^ {4}needs: \[docs-only, macos-gate, lint, tests, nshm, msrv, macos, clippy-features, nsh-consumers, docs, corpus\]$/m,
+    /^ {4}needs: \[docs-only, lint, tests, nshm, msrv, clippy-features, nsh-consumers, docs, corpus\]$/m,
   );
   for (const lane of [
     'lint',
     'tests',
     'nshm',
     'msrv',
-    'macos',
     'clippy-features',
     'nsh-consumers',
     'docs',
@@ -675,7 +674,7 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
   const lanes = [
     {
       name: 'msrv',
-      next: 'macos',
+      next: 'clippy-features',
       runner: 'ubuntu-latest',
       expected: [
         rustToolchain,
@@ -683,19 +682,6 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
         'cargo check --locked -p "$CRATE" --all-targets',
       ],
       absent: [/cargo check[^\n]*--workspace/, /toolchain: 1\.97/],
-    },
-    {
-      name: 'macos',
-      next: 'clippy-features',
-      runner: 'macos-latest',
-      expected: [
-        rustToolchain,
-        'toolchain: stable',
-        'cargo test --locked -p agents-hub --lib',
-        'needs: [docs-only, macos-gate]',
-        "needs.macos-gate.outputs.run-macos == 'false'",
-      ],
-      absent: [/mold/, /apt-get/, /gdb/],
     },
     {
       name: 'clippy-features',
@@ -754,13 +740,8 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
     const end = workflow.indexOf(`\n  ${lane.next}:`);
     assert.ok(start > 0 && end > start, `${lane.name} job found`);
     const job = workflow.slice(start, end);
-    if (lane.name === 'macos') {
-      assert.match(job, /^ {4}needs: \[docs-only, macos-gate\]$/m, 'macos needs the PR gate');
-      assert.match(job, /^ {4}if: "/m, 'macos keeps the fail-closed guard');
-    } else {
-      assert.match(job, /^ {4}needs: docs-only$/m, `${lane.name} needs the detector`);
-      assert.ok(job.includes(`    if: "${guard}"`), `${lane.name} keeps the docs-only guard`);
-    }
+    assert.match(job, /^ {4}needs: docs-only$/m, `${lane.name} needs the detector`);
+    assert.ok(job.includes(`    if: "${guard}"`), `${lane.name} keeps the docs-only guard`);
     assert.match(job, new RegExp(`^ {4}runs-on: ${lane.runner}$`, 'm'), `${lane.name} runner`);
     for (const snippet of lane.expected) {
       assert.ok(job.includes(snippet), `${lane.name}: ${snippet}`);
@@ -771,7 +752,7 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
   }
 
   const msrvStart = workflow.indexOf('\n  msrv:');
-  const msrv = workflow.slice(msrvStart, workflow.indexOf('\n  macos:'));
+  const msrv = workflow.slice(msrvStart, workflow.indexOf('\n  clippy-features:'));
   assert.match(
     msrv,
     /^ {4}strategy:\n {6}fail-fast: false\n {6}matrix:\n {8}include:/m,
@@ -863,7 +844,7 @@ test('the corpus lane always runs the pinned CLI lints and tooling tests', () =>
   assert.ok(job.includes('mstar-harness lint .agents/adr --type adr'));
   assert.ok(
     job.includes(
-      'node --test tooling/ci/affected.test.mjs tooling/ci/macos-gate.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/ci/version-literals.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs',
+      'node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/ci/version-literals.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs',
     ),
   );
   assert.ok(job.includes('node tooling/ci/docs-drift.mjs'));
@@ -902,4 +883,26 @@ test('the SDK update workflow uses only github.token and documents its CI trigge
   assert.ok(workflow.includes('${{ github.token }}'));
   assert.ok(workflow.includes('GitHub does not fire\n# `pull_request` workflows for PRs created with `github.token`'));
   assert.ok(workflow.includes('# close/reopen the PR (or push an update) to trigger full CI.'));
+});
+
+test('PR CI has no macOS job or gate and the macOS workflow runs only on main, schedule and dispatch', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  assert.doesNotMatch(workflow, /^ {2}macos(-gate)?:/m);
+  assert.doesNotMatch(workflow, /macos-gate|needs\.macos|macos-latest/);
+  const macos = readFileSync(join(ROOT, '.github/workflows/macos.yml'), 'utf8');
+  assert.match(macos, /^on:\n {2}push:\n {4}branches: \[main\]\n {2}schedule:\n {4}- cron: '[0-9 ]+ \* \* \*'\n {2}workflow_dispatch:$/m);
+  assert.doesNotMatch(macos, /pull_request|merge_group/);
+  assert.ok(macos.includes('permissions:\n  contents: read\n'));
+  assert.match(macos, /^concurrency:\n {2}group: [^\n]+\n {2}cancel-in-progress: false$/m);
+  assert.match(macos, /^ {4}runs-on: macos-latest$/m);
+  assert.ok(macos.includes('cargo test --locked -p agents-hub --lib'));
+  assert.ok(macos.includes('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'));
+  assert.ok(macos.includes('dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca'));
+  assert.ok(macos.includes('Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'));
+  assert.ok(macos.includes("shared-key: macos-${{ hashFiles('Cargo.lock') }}"));
+  assert.ok(macos.includes("save-if: ${{ github.ref == 'refs/heads/main' }}"));
+  assert.ok(macos.includes('cache-on-failure: true'));
+  for (const line of macos.split('\n').filter((l) => l.trim().startsWith('uses:'))) {
+    assert.match(line, /uses: [A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40} /, line);
+  }
 });
