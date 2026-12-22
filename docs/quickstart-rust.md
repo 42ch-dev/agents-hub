@@ -1,308 +1,164 @@
 # Quickstart: Rust (`agents-hub`)
 
-Add the `agents-hub` kernel crate, enable the drivers you need (or rely on the default
-`all-drivers` set), discover installed harnesses, probe without sending a prompt, open a
-bounded session, stream frames, and reclaim the process tree with a proof.
+This guide shows you how to run an agentic turn with `agents-hub` and then adapt discovery, profiles, permission modes, model selection, MCP servers, and custom ACP agents.
 
-## Add the dependency
+## Run your first agentic turn
 
-Use the current version with Rust edition 2024. `agents-hub` has measured MSRV `1.89`
-(independent of `agents-hub-nshm`'s `1.97` `nsh-core` floor). The default feature set
-is `all-drivers`; use `default-features = false` for the slim kernel-only build.
+Install the crate with `cargo add agents-hub`, or declare `agents-hub = "<version>"` with the version on crates.io. The default `all-drivers` feature enables all built-in drivers. You also need `tokio` with the `macros` and `rt-multi-thread` features, Rust edition 2024, and MSRV `1.89` or newer. Log in to an installed harness before running this example, because each harness authenticates itself.
 
 ```toml
 [dependencies]
-agents-hub = { version = "0.1.0-alpha.0", features = ["all-drivers"] }
+agents-hub = "<version>"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Path or git equivalent:
-
-```toml
-[dependencies]
-agents-hub = { git = "https://github.com/42ch-dev/agents-hub", tag = "v0.1.0-alpha.0", features = ["all-drivers"] }
-```
-
-### Features
-
-| Feature | Effect |
-|---|---|
-| `default = ["all-drivers"]` | Enables all seven drivers below. Use `default-features = false` for the kernel-only slim build. |
-| `acp` | ACP over stdio driver. |
-| `claude` | Native Claude Code SDK driver. |
-| `codex` | Native Codex app-server driver. |
-| `dsh` | Native DeepSeek Harness SDK driver. |
-| `omp-rpc` | `omp --mode rpc` PureReasoning driver. |
-| `omp-structured-shot` | **Experimental.** `omp --mode json` StructuredShot driver over `headless`. |
-| `pi-rpc` | Pi JSONL RPC driver. |
-| `all-drivers` | Enables all seven drivers above. |
-
-Opening a session for a runtime whose driver feature is not enabled returns
-`UNSUPPORTED`, and the refusal names the Cargo feature that supplies the driver.
-
-## Minimal flow
-
-`crates/agents-hub/examples/discover_and_run.rs` only discovers installed harnesses,
-selects a supported profile, probes, opens one session and closes it with a reclaim
-proof; it never sends a turn or touches credentials. The snippet below extends that
-flow with `ProbeEnv::current()`, `hub.discover_default()` and one turn into a
-`Vec<TurnFrame>` sink, then closes with a reclaim proof. A bare `Vec<TurnFrame>`
-implements `FrameSink`, so no manual sink type is needed.
+The snippet below scans your `PATH` in pure Rust, opens the first verified runtime that admits `agentic`, sends one prompt, and closes the session with a reclaim proof.
 
 ```rust
 use std::time::Duration;
-
-use agents_hub::discovery::Discovered;
-use agents_hub::{
-    AgentsHub, PermissionMode, SessionOptions, SessionProfile, StructuredShotTask,
-    TurnRequest,
-};
+use agents_hub::{AgentsHub, Discovered, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cwd = std::env::current_dir()?;
-    let hub = AgentsHub::new().with_cwd(cwd.clone());
+    let hub = AgentsHub::new().with_cwd(std::env::current_dir()?);
     let report = hub.discover_default().await?;
-
-    for (name, verdict) in report.candidates {
-        let Discovered::Verified(handle) = verdict else {
-            continue;
-        };
-        let Some(profile) = hub.supported_profiles(&handle)?.into_iter().next() else {
-            continue;
-        };
-        match hub.probe_for(&handle, profile).await {
-            Ok(probe) => println!(
-                "{name}: {profile} host_auth={:?} handshake={:?}",
-                probe.host_auth, probe.handshake
-            ),
-            Err(error) => {
-                println!("{name}: probe refused {}: {}", error.code.as_str(), error.message);
-                continue;
-            }
-        }
-
-        let options = SessionOptions::new(cwd.clone())
-            .with_profile(profile)
-            .with_permission_mode(PermissionMode::Default)
-            .with_timeout(Some(Duration::from_secs(120)));
-        let session = match hub.open_session(&handle, options).await {
-            Ok(session) => session,
-            Err(error) => {
-                println!("{name}: open refused {}: {}", error.code.as_str(), error.message);
-                continue;
-            }
-        };
-
-        let request = match profile {
-            SessionProfile::Agentic => TurnRequest::Agentic {
-                prompt: "Reply with OK".to_owned(),
-            },
-            SessionProfile::StructuredShot => TurnRequest::StructuredShot(
-                StructuredShotTask::new(
-                    "Reply with a boolean ok field",
-                    serde_json::json!({
-                        "type": "object",
-                        "properties": { "ok": { "type": "boolean" } },
-                        "required": ["ok"]
-                    }),
-                ),
-            ),
-            SessionProfile::PureReasoning => {
-                println!(
-                    "{name}: pure_reasoning needs an explicit consent Destination; \
-                     see the PureReasoning section below"
-                );
-                let proof = session.close().await?;
-                println!("{name}: reclaim class {:?}", proof.class());
-                continue;
-            }
-            _ => {
-                println!("{name}: unsupported profile {profile:?}; skipping");
-                let proof = session.close().await?;
-                println!("{name}: reclaim class {:?}", proof.class());
-                continue;
-            }
-        };
-
-        // Vec<TurnFrame> implements FrameSink directly.
-        let mut frames = Vec::new();
-        match session.turn(request, &mut frames).await {
-            Ok(outcome) => println!(
-                "{name}: stop={:?} usage={:?} frames={}",
-                outcome.stop,
-                outcome.usage,
-                frames.len()
-            ),
-            Err(error) => println!(
-                "{name}: turn refused {}: {}",
-                error.code.as_str(),
-                error.message
-            ),
-        }
+    for (_, verdict) in report.candidates {
+        let Discovered::Verified(runtime) = verdict else { continue };
+        if !hub.supported_profiles(&runtime)?.contains(&SessionProfile::Agentic) { continue; }
+        let options = SessionOptions::new(hub.cwd()).with_timeout(Some(Duration::from_secs(60)));
+        let session = hub.open_session(&runtime, options).await?;
+        let mut frames = Vec::<TurnFrame>::new();
+        let result = session
+            .turn(TurnRequest::Agentic { prompt: "Reply with OK".to_owned() }, &mut frames)
+            .await;
         let proof = session.close().await?;
-        println!("{name}: reclaim class {:?}", proof.class());
+        let outcome = result?;
+        println!("stop={:?} frames={} reclaim={:?}", outcome.stop, frames.len(), proof.class());
+        break;
     }
     Ok(())
 }
 ```
 
-Add `serde_json = "1"` and `tokio = { version = "1", features = ["macros", "rt-multi-thread"] }`
-to your own binary for this snippet.
+You should see one line with a stop reason, a frame count, and a reclaim class. `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`, so routed permission prompts are rejected by default. If no installed harness verifies and admits `agentic`, the loop exits without printing a turn result.
 
-## Discovery: pure Rust by default, login shell opt-in
+## Select driver features
 
-```rust
-use agents_hub::discovery::ProbeEnv;
+Use `default-features = false` when you want the slim kernel without built-in drivers, and list only the driver features your app calls.
 
-let env = ProbeEnv::current();
-let report = hub.discover(&env).await?;
-// `hub.discover_default().await?` is shorthand for the same call.
-```
+| Feature | Effect |
+|---|---|
+| `default` | Enables `all-drivers`. |
+| `acp` | ACP over stdio driver. |
+| `claude` | Claude Code SDK driver. |
+| `codex` | Codex app-server driver. |
+| `dsh` | DeepSeek Harness SDK driver. |
+| `omp-rpc` | `omp --mode rpc` PureReasoning driver. |
+| `omp-structured-shot` | Experimental. `omp --mode json` StructuredShot driver over `headless`. |
+| `pi-rpc` | Pi JSONL RPC driver. |
+| `all-drivers` | Enables all seven drivers above. |
 
-`ProbeEnv::current()` captures the current process uid, `HOME`, `SHELL`, `PATH`,
-`VOLTA_HOME` and `NVM_DIR`; `hub.discover_default()` is equivalent to
-`hub.discover(&ProbeEnv::current())`.
-- `Discovery::run(&manifest, &env, hub.registry())` scans the merged caller `PATH` (or
-  `ProbeEnv.env["PATH"]` when provided) in pure Rust with cross-platform
-  `PathEnrichment`, without spawning a login shell.
-- `Discovery::run_with_login_shell(&manifest, &env, hub.registry())` is the explicit
-  login-shell opt-in. It isolates a temporary `HOME`, probes `zsh`, `bash` and `fish`
-  with `/bin/sh` fallback, and fixes the fish `set -gx PATH` syntax.
-- `Discovery::builtin_manifest()` returns the built-in schema-v2 `Manifest`.
-- `Discovered` has `Verified(RuntimeHandle)`, `NotInstalled`, `ProbeFailed(String)` and
-  `UntrustedFile(String)` variants. Discovery verifies canonical executable identity,
-  ownership/permissions and bounded shebang chains; handles are opaque tokens and
-  unissued tokens return `UNKNOWN_RUNTIME`.
-- `ProbeEnv` is constructible with `ProbeEnv::new(shell, home, uid, deadline, env)` and
-  `with_shell` / `with_home` / `with_uid` / `with_deadline` / `with_env` builders.
+Opening a session for a profile whose driver feature is disabled returns `UNSUPPORTED` and names the Cargo feature you need. To see discovery, probing, open, and close without sending a prompt, run `cargo run -p agents-hub --example discover_and_run` from the repository root.
 
-## Profiles and requests
+## Discover harnesses
 
-Profile admission resolves the verified host binding owning the requested profile, the
-driver matching that binding's transport by `same_transport`, and requires the driver's
-`supported_profiles()` to contain the profile; any miss returns `UNSUPPORTED` before
-spawning. `hub.supported_profiles(&handle)` lists admitted profiles in
-`SessionProfile::ALL` order.
+`hub.discover_default()` is shorthand for `hub.discover(&ProbeEnv::current())`. Both scan the merged caller `PATH` in pure Rust with `PathEnrichment` and do not spawn a login shell.
+
+- `ProbeEnv::current()` captures the process uid, `HOME`, `SHELL`, `PATH`, `VOLTA_HOME`, and `NVM_DIR`. Build a custom environment with `ProbeEnv::new(shell, home, uid, deadline, env)` and `with_*` builders.
+- `Discovery::builtin_manifest()` returns the embedded schema-v2 `Manifest`. Pass it with `ProbeEnv` and `hub.registry()` to `Discovery::run` for direct manifest scanning.
+- `Discovery::run_with_login_shell(&manifest, &env, hub.registry())` is the explicit login-shell opt-in. It uses an isolated temporary `HOME` and probes `zsh`, `bash`, or `fish` with a `/bin/sh` fallback.
+- `Discovered` variants in `report.candidates` are `Verified(RuntimeHandle)`, `NotInstalled`, `ProbeFailed(String)`, and `UntrustedFile(String)`. Only `Verified` values give you an opaque handle that `open_session` accepts. An unissued token returns `UNKNOWN_RUNTIME`.
+
+Before opening a session, you can inspect `hub.supported_profiles(&runtime)?` or run `hub.probe_for(&runtime, profile).await?` to complete a handshake without sending a model prompt. An empty `cwd` in `SessionOptions` resolves to `hub.cwd()`. A missing or non-directory `cwd` returns `INVALID_INPUT`.
+
+## Choose a profile and request
+
+Profile admission resolves the verified host binding for the requested profile, finds a registered driver for its transport, and checks `supported_profiles()`. Any mismatch returns `UNSUPPORTED` before a process spawns.
 
 | Profile | Built-in drivers | Request |
 |---|---|---|
 | `agentic` | `acp`, `claude`, `codex`, `dsh`, `pi-rpc` | `TurnRequest::Agentic { prompt }` |
 | `pure_reasoning` | `omp-rpc` | `TurnRequest::PureReasoning(PureReasoning)` |
-| `structured_shot` | `codex`, `omp-structured-shot` (**Experimental**) | `TurnRequest::StructuredShot(StructuredShotTask)` |
+| `structured_shot` | `codex`, `omp-structured-shot` (Experimental) | `TurnRequest::StructuredShot(StructuredShotTask)` |
 
-### Fail-closed PureReasoning
+### Run a PureReasoning turn
 
-`PureReasoning::new(destination, prompt, output_schema)` accepts a plain-text prompt
-(empty or whitespace-only returns `INVALID_INPUT`). The destination must carry
-non-blank `provider`, `model_id`, `api` and `base_url` (shaped as `scheme://host`);
-blank fields return `CONSENT_MISSING`. Build it with `Destination::new(...)` and
-`with_provider` / `with_model_id` / `with_api` / `with_base_url`, or derive it from a
-catalog entry with `Destination::from_model_info(provider, &model_info)`. On a turn,
-the 8-step prelude seal checks session state, empty system prompt, empty tools, empty
-history, readable session model, pinned single model, matching provider/model and
-matching API/base URL (the `@` escaping and seal are unchanged). Any mismatch fails
-closed with zero prompt writes and zero frames.
+Pass an explicit consent destination and a non-blank prompt to `PureReasoning::new`. Plain-text prompts are supported. Whitespace-only prompts return `INVALID_INPUT`, and blank destination fields return `CONSENT_MISSING`. Add `serde_json = "1"` to your dependencies for the `json!` macro.
 
-### Model selection and the single deadline
+```rust
+use agents_hub::{Destination, PureReasoning, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
 
-- `SessionOptions::model` is `Option<ModelSelection>`; build one with
-  `ModelSelection::new(model_id).with_provider(Some("catalog-provider".to_owned()))`.
-  `None` provider means the runtime default; a `Some` provider must be an exact catalog
-  provider id. `model` is admitted on `agentic` and `structured_shot` sessions and
-  rejected with `INVALID_INPUT` on `pure_reasoning`; it requires a driver whose
-  `supports_model_selection()` is `true` (`codex`, `omp-structured-shot`, `dsh`,
-  `claude`; `acp`, `omp-rpc` and `pi-rpc` report `false` for `0.1.0`). A provider
-  override additionally requires `supports_model_provider()` (`codex`,
-  `omp-structured-shot`, `dsh`). Codex catalogs read real host provider IDs through
-  `modelProvider/list` plus paginated `model/list`, with a `-32601` fallback to
-  `config/read`; no synthetic `codex` provider is emitted.
-- `SessionOptions::timeout` is the sole overall turn deadline for hub, Native Shell and
-  direct `Driver::open` calls. A zero timeout or unrepresentable checked deadline
-  returns `INVALID_INPUT`; any positive `Duration` is accepted with no fixed upper cap.
-  Drivers keep only protocol-step budgets (handshake, acknowledgement, cancel, reclaim,
-  close), not whole-turn budgets. `StructuredShotTask` has no deadline field:
-  `structured_shot` uses the session timeout when present and otherwise runs without a
-  deadline.
-- `SessionOptions` has public fields `profile`, `permission_mode`, `cwd`, `timeout`,
-  `model`, `resume`, `mcp_servers`. `SessionOptions::new(cwd)` defaults to
-  `SessionProfile::Agentic`, `PermissionMode::DenyAll`, no timeout/model/resume/MCP
-  servers; builders are `with_profile`, `with_permission_mode`, `with_cwd`,
-  `with_timeout`, `with_model`, `with_resume`, `with_mcp_servers`. Passing an empty
-  `cwd` to `hub.open_session` uses `hub.cwd()`; missing or non-directory paths return
-  `INVALID_INPUT`.
-- `PermissionMode` is closed: `DenyAll` (default), `AllowAll` and `Default`. `Default`
-  is accepted by every driver. ACP fails closed by selecting a reject option, or
-  cancelling when no reject option is offered; native drivers preserve host/SDK
-  default behavior. `AllowAll` on an `agentic` session requires `permission_policy`
-  support (`acp`, `codex`) and otherwise returns `UNSUPPORTED` before spawn. On
-  non-agentic profiles `AllowAll`, `resume` and MCP servers return `INVALID_INPUT`;
-  `DenyAll` and `Default` are accepted.
+let destination = Destination::new("openai", "model-id", "responses", "https://api.example.com/v1");
+let task = PureReasoning::new(destination, "Return a short summary".to_owned(), serde_json::json!({
+    "type": "object",
+    "properties": { "summary": { "type": "string" } },
+    "required": ["summary"]
+}))?;
+let options = SessionOptions::new(cwd).with_profile(SessionProfile::PureReasoning);
+let session = hub.open_session(&runtime, options).await?;
+let mut frames = Vec::<TurnFrame>::new();
+let result = session.turn(TurnRequest::PureReasoning(task), &mut frames).await;
+let proof = session.close().await?;
+println!("stop={:?} reclaim={:?}", result?.stop, proof.class());
+```
 
-## Frame sinks and outcomes
+`base_url` must be non-blank. Before the prompt is written, the 8-step prelude seal verifies zero tools, zero context, and an exact match between your `base_url` and the session's model base URL. A mismatch fails closed with zero prompt writes and zero frames. See [concepts and security](concepts-and-security.md) for the seal contract. `Destination::from_model_info` derives a destination from a catalog entry and requires `base_url` in `scheme://host` form.
 
-`Session::turn(&self, request, sink: &mut dyn FrameSink)` calls
-`FrameSink::push(&mut self, frame: TurnFrame) -> Result<(), Refused>`. `FrameSink`
-requires `Send` but **not** `Sync` and is implemented for:
+### Run a StructuredShot turn
 
-- `()` (discard frames),
-- `Vec<TurnFrame>` (push frames in order),
-- closures `FnMut(TurnFrame) -> Result<(), Refused> + Send`,
-- `Mutex<Vec<TurnFrame>>` and `Arc<Mutex<Vec<TurnFrame>>>`.
+Build a `StructuredShotTask::new(prompt, output_schema)` and pass `TurnRequest::StructuredShot(task)` on a `structured_shot` session. Only an outer `result.details.status` of `"success"` with terminal `details.data` completes the `omp-structured-shot` task. Returned data passes through verbatim. `omp-structured-shot` carries the Experimental label even though its `output_schema` support level is `Supported`.
+
+## Set permission modes
+
+`PermissionMode` has three variants: `DenyAll` (the default), `AllowAll`, and `Default`. Every driver accepts all three at open time, and behavior differs by driver family.
+
+- `DenyAll` rejects every permission request the driver routes.
+- `AllowAll` accepts permission requests the driver routes. On an `agentic` session, it requires `driver.declared().permission_policy` (`acp` and `codex` declare it) and otherwise returns `UNSUPPORTED` before spawn.
+- `Default` fails closed on ACP by selecting a reject option, or cancelling when no reject option is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `DenyAll` and `Default`. Only `AllowAll` accepts Codex permission requests. Drivers without permission routing (`claude`, `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults.
+
+On non-agentic profiles, `AllowAll`, `resume`, and MCP servers return `INVALID_INPUT`, while `DenyAll` and `Default` are accepted. There are no JavaScript permission callbacks. Read the [permission mode rules](concepts-and-security.md#permission-modes) for details.
+
+## Set timeouts and models
+
+- `SessionOptions.timeout` is the sole overall turn deadline for hub, Native Shell, and direct `Driver::open` calls. Use `.with_timeout(Some(Duration::from_secs(120)))`. Zero or unrepresentable durations return `INVALID_INPUT`. Any positive `Duration` is accepted with no fixed upper cap. Drivers keep separate protocol-step budgets for handshake, cancel, and close. `StructuredShotTask` has no per-task deadline field.
+- `SessionOptions.model` is `Option<ModelSelection>`. Build one with `ModelSelection::new(model_id).with_provider(Some("catalog-provider".to_owned()))`. An omitted provider (`None`) selects the runtime default.
+- Model selection is admitted on `agentic` and `structured_shot` and rejected with `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` to be true, which holds for `codex`, `omp-structured-shot`, `dsh`, and `claude`. A provider override also requires `supports_model_provider()` (`codex`, `omp-structured-shot`, and `dsh`).
+- A provider override must be an exact catalog provider ID, and an unsafe or unknown catalog name returns `INVALID_INPUT`. Codex catalogs query `modelProvider/list` and paginated `model/list`, falling back once to `config/read` on `-32601`. Provider IDs always come from the host.
+
+## Stream frames and handle refusals
+
+`session.turn(&self, request, sink: &mut dyn FrameSink)` pushes ordered frames into any `FrameSink`. The trait requires `Send` but not `Sync` and is implemented for `()`, `Vec<TurnFrame>`, closures `FnMut(TurnFrame) -> Result<(), Refused> + Send`, `Mutex<Vec<TurnFrame>>`, and `Arc<Mutex<Vec<TurnFrame>>>`.
 
 ```rust
 use agents_hub::{Refused, TurnFrame};
 
-let mut frames = Vec::new();
-let outcome = session
-    .turn(TurnRequest::Agentic { prompt: "Hello".to_owned() }, &mut frames)
-    .await?;
-
 let mut count = 0usize;
 let mut sink = |frame: TurnFrame| -> Result<(), Refused> {
-    let _ = frame;
     count += 1;
     Ok(())
 };
-let outcome2 = session
-    .turn(TurnRequest::Agentic { prompt: "Again".to_owned() }, &mut sink)
+let outcome = session
+    .turn(TurnRequest::Agentic { prompt: "Summarize the repository".to_owned() }, &mut sink)
     .await?;
-println!("{outcome:?} {outcome2:?} visited={count}");
+println!("stop={:?} visited={count}", outcome.stop);
 ```
 
-`TurnFrame` is `#[non_exhaustive]` and carries ordered `Text { delta }`,
-`Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output }`
-and `Status { message }` frames. Payload text, tool names and tool input/output pass
-through faithfully; the Native Shell boundary validates only opaque metadata and fixes
-the status vocabulary.
+`TurnFrame` is `#[non_exhaustive]` with `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output }`, and `Status { message }` variants. Model text and tool payloads pass through faithfully.
 
-`TurnOutcome` has `stop: StopReason` (`EndTurn`, `MaxTurns`, `Cancelled`) and
-`usage: Option<Usage>` (`input_tokens`, `output_tokens`). Failed turns use a single
-failure channel: `Err(Refused)` in Rust, never a special stop variant. `Refused` carries
-`code: Refusal`, sanitized `message` and optional `source`; use `error.code.as_str()`
-for stable `SCREAMING_SNAKE_CASE` handling (`HOST_AUTH_UNAVAILABLE`, `TIMEOUT`,
-`UNSUPPORTED`, `INVALID_INPUT`, `PROTOCOL_ERROR`, etc.). `Refusal::ALL`,
-`Refusal::parse` and `Refusal::as_str` expose the full vocabulary.
+`TurnOutcome` carries `stop` (`EndTurn`, `MaxTurns`, or `Cancelled`) and optional `usage` (`input_tokens`, `output_tokens`). Failed turns return `Err(Refused)` and never resolve with a refused stop variant. Read `error.code.as_str()` for stable codes such as `HOST_AUTH_UNAVAILABLE`, `TIMEOUT`, `UNSUPPORTED`, `INVALID_INPUT`, and `PROTOCOL_ERROR`. `Refusal::ALL` and `Refusal::parse` expose the full vocabulary.
 
-## Reclaim and early-return safety
+## Cancel and close sessions
 
-`session.cancel().await` requests cooperative cancellation during an active turn.
-`session.close().await` returns a `ReclaimProof` (`reason`, `leader_exit`, `tree_exit`,
-`abort`, `cleanup`, `class()`); inspect it instead of assuming cleanup succeeded.
-`ProcessTree` and `TreeGuard` also implement `Drop`, which sends `killpg(pgid,
-SIGKILL)` (or the platform equivalent) if a tree was not reclaimed, so early `?`
-returns, panics and cancellation do not leave orphaned process trees. `Drop` reports
-nothing and does not replace the explicit `ReclaimProof`; always await `close()` and
-handle a failed/unverified proof.
+Call `session.cancel().await` to request cooperative cancellation of an active turn. Always call `session.close().await` on every exit path and inspect the returned `ReclaimProof` (`reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()`).
 
-## Resume and MCP servers
+As a fallback, the kernel's process-tree `Drop` guard sends `killpg(pgid, SIGKILL)` or the platform equivalent if a tree was never reclaimed. That fallback covers early `?` returns and panics, but it does not return a `ReclaimProof`, so do not rely on it as your normal close path.
 
-An agentic session can resume a runtime-native session/thread and attach validated MCP
-servers:
+## Resume sessions and attach MCP servers
+
+Use `.with_resume(Some(token))` and `.with_mcp_servers(servers)` on an `agentic` session to continue a runtime thread and attach MCP tools.
 
 ```rust
-use agents_hub::{
-    McpServer, McpTransport, SessionOptions, SessionProfile, validate_mcp_server,
-};
+use agents_hub::{McpServer, McpTransport, SessionOptions, SessionProfile, validate_mcp_server};
 
 let files = McpServer::new(
     "files",
@@ -316,46 +172,24 @@ validate_mcp_server(&files)?;
 
 let options = SessionOptions::new(cwd)
     .with_profile(SessionProfile::Agentic)
-    .with_resume(Some("runtime-session-or-thread-id".to_owned()))
+    .with_resume(Some("runtime-session-id".to_owned()))
     .with_mcp_servers(vec![
         files,
         McpServer::new(
             "docs",
-            McpTransport::Http {
-                url: "http://127.0.0.1:8080/mcp".to_owned(),
-            },
+            McpTransport::Http { url: "http://127.0.0.1:8080/mcp".to_owned() },
         ),
     ]);
 ```
 
-- `SessionOptions.resume` is a caller-supplied runtime-native session or thread id
-  (1 to 512 ASCII graphic bytes, `0x21..=0x7e`), accepted only on `agentic` sessions.
-  A driver whose `support().resume` is not `Supported` returns `UNSUPPORTED` before
-  spawning (for example, DSH resume is `NotImplemented` and `omp-rpc`/`pi-rpc` are
-  sealed/unsupported; `acp`, `claude` and `codex` support resume).
-- `McpTransport` has three shapes: `Stdio { command, args, env_keys }`, `Http { url }`
-  and `Sse { url }`. `env_keys` holds caller-chosen environment variable names only
-  (never values); reserved loader, fixture and base host names are rejected while
-  credential-shaped names are allowed under the name-only contract. Values for listed
-  names are supplied to that MCP child at spawn from the hub process environment and
-  never appear in specs, Native Shell views, refusals, logs or child argv.
-- `validate_mcp_server(&server)` enforces the per-server rules with `INVALID_INPUT`:
-  at most 16 servers with unique names matching `[a-z0-9][a-z0-9-_]*` up to 64 bytes;
-  stdio `command` is a bare program name or a trust-chain-verified absolute path of at
-  most 256 bytes (not `.`/`..`, no NUL), `args` is at most 64 entries of at most 4096
-  bytes each without NUL, `env_keys` is at most 32 unique `[A-Z_][A-Z0-9_]*` names of
-  at most 128 bytes; `http`/`sse` URLs are 1 to 2048 bytes, `http` or `https`, have a
-  host and contain no whitespace, control characters, userinfo or fragment. Refusal
-  messages name the server and never echo a rejected token, program, argument, env key
-  or URL.
-- A driver whose `support().mcp_injection` or `support().resume` is not `Supported`
-  returns `UNSUPPORTED` before spawn; codex accepts stdio MCP only, DSH has no MCP
-  injection, and non-agentic profiles reject resume or MCP with `INVALID_INPUT`.
-  `McpServer::new(name, transport)` / `with_name` / `with_transport` are available.
+- `resume` takes 1 to 512 ASCII graphic bytes (`0x21..=0x7e`). It requires `support().resume == CapabilitySupport::Supported`, otherwise admission returns `UNSUPPORTED`. `acp`, `claude`, and `codex` support resume, while `dsh`, `omp-rpc`, and `pi-rpc` do not.
+- `McpTransport` is `Stdio { command, args, env_keys }`, `Http { url }`, or `Sse { url }`. `env_keys` lists environment variable names only, and values are read from the hub process for that MCP child at spawn.
+- `validate_mcp_server` enforces at most 16 unique lowercase server names matching `[a-z0-9][a-z0-9-_]*`, bounded `args` and `env_keys`, bare program names or trust-verified absolute paths, and `http` or `https` URLs without userinfo or fragments. Violations return `INVALID_INPUT`.
+- Non-empty `mcp_servers` requires `support().mcp_injection == CapabilitySupport::Supported`, or admission returns `UNSUPPORTED`. Codex accepts stdio MCP only, and `dsh` does not support MCP injection.
 
-## Custom ACP agent
+## Register a custom ACP agent
 
-Register a custom ACP agent instead of editing the built-in manifest:
+Register a custom ACP executable at runtime without editing `harnesses.json`.
 
 ```rust
 use agents_hub::discovery::ProbeEnv;
@@ -365,63 +199,16 @@ let handle = hub
     .register_acp_agent(
         AcpAgentSpec::new("my-agent", "my-agent")
             .with_argv(vec!["acp".to_owned()])
-            .with_client_info(Some(ClientInfo::new("my-app", "0.1.0"))),
+            .with_client_info(Some(ClientInfo::new("my-app", "1.0.0"))),
         &ProbeEnv::current(),
     )
     .await?;
 ```
 
-`AcpAgentSpec` has `id`, `program`, `argv` and optional `client_info`;
-`::new(id, program)`, `with_argv` and `with_client_info` build it.
-`register_acp_agent` validates the specification, resolves a bare program on the caller
-`PATH` (or accepts a trust-chain-verified absolute path), verifies executable trust,
-wraps the specification as one `ProfileBinding { id: "acp", profiles:
-[SessionProfile::Agentic], transport: Transport::Acp { args: spec.argv } }` with no
-catalog binding, and returns one opaque `RuntimeHandle`. The custom ACP child inherits
-the caller process environment like every other driver child.
+`AcpAgentSpec::new(id, program)` takes a bare program name on the caller `PATH` or a trust-chain-verified absolute path. It builds one `agentic` profile binding with `Transport::Acp` and returns an opaque `RuntimeHandle`. The child inherits the caller process environment like other driver children.
 
-## Custom drivers and extension points
+## Security and caller environment
 
-A third-party crate can implement `Driver` and register it with
-`AgentsHub::with_drivers` or `register_driver`, or use
-`VerifiedRuntime::verify(entry_id, bindings, catalog, path)` with
-`with_launch(client_info)` to register verified runtimes. `Driver::open` is the single
-validated open entry; implement it with the public `open_bounded(driver, options, raw)`
-helper to share admission and timeout enforcement. There is no public `open_raw`.
-Manifest types (`Manifest`, `Entry`, `ProfileBinding`, `CatalogBinding`, `Probe`) are
-constructible public data, and request types expose `::new()`/`with_*()` builders or
-plain fields.
+Driver children inherit your process environment unchanged, so control which variables your process holds before launch. The kernel never reads credential files or logs provider secrets. Recognized authentication failures return `HOST_AUTH_UNAVAILABLE` with a constant per-host message, and `hub.host_auth_status_for` reports `HostAuthStatus`. Read [credentials and process environment](concepts-and-security.md#credentials-and-process-environment) for the full policy and auth classification tiers.
 
-## Credentials and caller environment
-
-The kernel handles zero provider secrets: it never reads, parses, maps, selects,
-injects, forwards, accepts through views, or logs provider API keys or credential
-environment values. Production driver children inherit the caller process environment
-unchanged by default — no `env_clear()` or allowlist isolation — so callers own
-environment hygiene. Environment-key-only providers such as `pi` and
-`dsh deepseek-official` work when the caller environment supplies auth. Recognized
-authentication failures return sanitized `HOST_AUTH_UNAVAILABLE` with a constant
-per-host message and no child output copied into `Refused.message`. `acp` and `codex`
-classify only structured codes; `pi-rpc`, `dsh` and `omp-rpc` classify explicit
-auth-rejection RPC error frames, and `dsh`, `omp-rpc` and `omp-structured-shot` also
-classify bounded drained-stderr auth-failure diagnostics. `claude` has no auth-specific
-classifier yet. Installed `omp` ACP can remain `PROTOCOL_ERROR` and installed `codex`
-can remain `TIMEOUT`; these are host limitations, not passes. No driver inspects
-credential or host config files to guess auth, reclassifies `TIMEOUT`, or echoes child
-stderr, peer text, argv, environment values or host paths into `Refused.message`. Rust
-and Native Shell use `HostAuthStatus::{Unobserved, Ready, Unavailable}`, and Rust
-exposes `AgentsHub::host_auth_status_for`. This changes `0.1.0-alpha.0` behavior
-(`env_clear()` plus a non-secret allowlist). See
-[concepts and security](concepts-and-security.md#credentials-and-process-environment).
-
-## Run the repository example
-
-From the repository root:
-
-```sh
-cargo run -p agents-hub --example discover_and_run --features all-drivers
-```
-
-When no supported harness is installed, the example prints the empty-install state
-cleanly. See [supported harnesses](supported-harnesses.md) for the 26 built-in hosts,
-capability support levels and verification tiers.
+For the built-in host list and driver capability matrix, see [supported harnesses](supported-harnesses.md) and [hosts and platforms](hosts-and-platforms.md).
