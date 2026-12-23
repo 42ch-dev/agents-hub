@@ -159,6 +159,10 @@ fn parse_fixture(value: &str) -> FixtureKind {
         "claude" => FixtureKind::Claude,
         "dsh" => FixtureKind::Dsh,
         "omp-rpc" | "omp_rpc" | "omprpc" => FixtureKind::OmpRpc,
+        "pi-rpc" | "pi_rpc" | "pirpc" => FixtureKind::PiRpc,
+        "omp-structured-shot" | "omp_structured_shot" | "ompstructuredshot" => {
+            FixtureKind::OmpStructuredShot
+        }
         other => {
             eprintln!("unknown fixture: {other}");
             std::process::exit(2);
@@ -169,9 +173,13 @@ fn parse_fixture(value: &str) -> FixtureKind {
 fn parse_driver(value: &str) -> DriverId {
     match value.trim().to_ascii_lowercase().as_str() {
         "acp" => DriverId::Acp,
+        "claude" => DriverId::Claude,
         "codex" => DriverId::Codex,
         "dsh" => DriverId::Dsh,
         "omp-rpc" | "omp_rpc" | "omprpc" => DriverId::OmpRpc,
+        "omp-structured-shot" | "omp_structured_shot" | "ompstructuredshot" => {
+            DriverId::OmpStructuredShot
+        }
         "pi-rpc" | "pi_rpc" | "pirpc" => DriverId::PiRpc,
         other => {
             eprintln!("unknown driver: {other}");
@@ -196,7 +204,7 @@ fn parse_args(args: &[String]) -> ConformanceConfig {
         match flag {
             "--help" | "-h" => {
                 println!(
-                    "usage: agents-hub-conformance [--fixture acp|codex|claude|dsh|omp-rpc] [--driver acp|codex|dsh|omp-rpc|pi-rpc] [--stream-frames N] [--deadline-ms N]"
+                    "usage: agents-hub-conformance [--fixture acp|codex|claude|dsh|omp-rpc|pi-rpc|omp-structured-shot] [--driver acp|claude|codex|dsh|omp-rpc|omp-structured-shot|pi-rpc] [--stream-frames N] [--deadline-ms N]"
                 );
                 std::process::exit(0);
             }
@@ -204,10 +212,13 @@ fn parse_args(args: &[String]) -> ConformanceConfig {
                 config.fixture = parse_fixture(&next(&mut index, flag));
                 if !driver_explicit {
                     config.driver = match config.fixture {
+                        FixtureKind::Claude => DriverId::Claude,
                         FixtureKind::Codex => DriverId::Codex,
                         FixtureKind::Dsh => DriverId::Dsh,
                         FixtureKind::OmpRpc => DriverId::OmpRpc,
-                        _ => DriverId::Acp,
+                        FixtureKind::PiRpc => DriverId::PiRpc,
+                        FixtureKind::OmpStructuredShot => DriverId::OmpStructuredShot,
+                        FixtureKind::Acp => DriverId::Acp,
                     };
                 }
             }
@@ -264,8 +275,32 @@ fn main() {
         }
         return;
     }
+    if args
+        .windows(2)
+        .any(|pair| pair == ["--output-format", "stream-json"])
+        && args.iter().any(|arg| arg == "--print")
+    {
+        fixture_server::run(&["claude".to_owned()]);
+        return;
+    }
     if args.windows(2).any(|pair| pair == ["--mode", "rpc"]) {
-        fixture_server::run(&["omp-rpc".to_owned()]);
+        if args.iter().any(|arg| arg == "--no-tools") {
+            let mut fixture_args = Vec::with_capacity(args.len() + 1);
+            fixture_args.push("omp-rpc".to_owned());
+            fixture_args.extend(args);
+            fixture_server::run(&fixture_args);
+        } else {
+            fixture_server::run(&["pi-rpc".to_owned()]);
+        }
+        return;
+    }
+    if args.windows(2).any(|pair| pair == ["--mode", "json"])
+        || args.iter().any(|arg| arg == "--output-schema")
+    {
+        let mut fixture_args = Vec::with_capacity(args.len() + 1);
+        fixture_args.push("omp-structured-shot".to_owned());
+        fixture_args.extend(args);
+        fixture_server::run(&fixture_args);
         return;
     }
     let config = parse_args(&args);

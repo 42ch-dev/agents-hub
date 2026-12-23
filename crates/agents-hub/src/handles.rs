@@ -196,6 +196,7 @@ pub(crate) fn trusted_file_chain(path: &Path, uid: u32) -> Result<(PathBuf, File
     Err("shebang interpreter chain exceeds four files".to_owned())
 }
 
+#[cfg(unix)]
 fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     if !metadata.is_file() {
@@ -210,11 +211,32 @@ fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     validate_owner(metadata.uid(), uid)
 }
 
+#[cfg(not(unix))]
+fn validate_mode(metadata: &fs::Metadata, _uid: u32) -> Result<(), String> {
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    // Non-Unix owner and ACL trust is not implemented; fail closed instead.
+    Err("unsupported executable trust on non-Unix platforms".to_owned())
+}
+
+#[cfg(unix)]
 pub(crate) fn validate_owner(owner: u32, caller: u32) -> Result<(), String> {
     if owner != 0 && owner != caller {
         return Err("foreign owner".to_owned());
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn current_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+// Non-Unix platforms have no euid; validate_mode does not consult it.
+#[cfg(not(unix))]
+pub(crate) fn current_uid() -> u32 {
+    0
 }
 
 const SHEBANG_LINE_LIMIT: usize = 4096;
@@ -310,7 +332,7 @@ impl VerifiedRuntime {
                 })
             })
             .transpose()?;
-        let uid = rustix::process::geteuid().as_raw();
+        let uid = current_uid();
         let (canonical, file_id) =
             trusted_file_chain(path, uid).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
         Ok(Self {
@@ -411,7 +433,7 @@ impl RuntimeRegistry {
     /// canonical path or file identity no longer matches verification.
     pub fn revalidate(&self, handle: &RuntimeHandle) -> Result<(), Refused> {
         let runtime = self.resolve(handle)?;
-        let uid = rustix::process::geteuid().as_raw();
+        let uid = current_uid();
         let (canonical, file_id) = trusted_file_chain(&runtime.canonical, uid)
             .map_err(|_| Refused::from(Refusal::UntrustedFile))?;
         if canonical != runtime.canonical || file_id != runtime.file_id {
@@ -457,6 +479,7 @@ mod tests {
         }]
     }
 
+    #[cfg(unix)]
     #[test]
     fn registry_resolves_revalidates_and_invalidates_issued_handles() {
         use std::fs;
@@ -556,6 +579,24 @@ mod tests {
             )
             .expect_err("missing file")
             .code,
+            Refusal::UntrustedFile
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn verify_rejects_regular_files_where_trust_is_unsupported() {
+        use std::fs;
+
+        use super::{Refusal, VerifiedRuntime};
+
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let regular = directory.path().join("executable");
+        fs::write(&regular, b"#!/bin/sh\n").expect("write fixture");
+        assert_eq!(
+            VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &regular)
+                .expect_err("regular file trust is unsupported")
+                .code,
             Refusal::UntrustedFile
         );
     }

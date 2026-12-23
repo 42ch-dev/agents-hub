@@ -16,6 +16,8 @@ mod reclaim;
 mod request;
 mod spawn;
 mod tree;
+#[cfg(windows)]
+pub(crate) mod win32_job;
 
 #[cfg(any(feature = "acp", feature = "codex"))]
 pub(crate) use lifecycle::classify_reclaim;

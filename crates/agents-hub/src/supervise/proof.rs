@@ -159,8 +159,9 @@ impl ReclaimProof {
     }
 
     /// Classification order: reason (`Cancelled`, then `Timeout`), then tree state
-    /// (`Alive`, then `Unverified`), otherwise `Reclaimed`. Survivors stay in
-    /// `tree_exit` under every class.
+    /// (`Alive`, then `Unverified`). A `Shutdown` proof with `Gone` or `ZombiesOnly`
+    /// is `Reclaimed` only when cleanup is `Done`; failed or skipped cleanup is
+    /// `Unverified`. Survivors stay in `tree_exit` under every class.
     pub fn class(&self) -> ReclaimClass {
         match self.reason {
             ReclaimReason::Cancelled => ReclaimClass::Cancelled,
@@ -168,8 +169,67 @@ impl ReclaimProof {
             ReclaimReason::Shutdown => match &self.tree_exit {
                 TreeExit::Alive { .. } => ReclaimClass::DescendantsAlive,
                 TreeExit::Unverified => ReclaimClass::Unverified,
-                TreeExit::Gone | TreeExit::ZombiesOnly => ReclaimClass::Reclaimed,
+                TreeExit::Gone | TreeExit::ZombiesOnly => match self.cleanup {
+                    Cleanup::Done { .. } => ReclaimClass::Reclaimed,
+                    Cleanup::Failed { .. } | Cleanup::Skipped => ReclaimClass::Unverified,
+                },
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shutdown(tree_exit: TreeExit, cleanup: Cleanup) -> ReclaimProof {
+        ReclaimProof::new(
+            Some(4241),
+            ReclaimReason::Shutdown,
+            LeaderExit::Exited,
+            tree_exit,
+            AbortObservation::NotRequested,
+            cleanup,
+        )
+    }
+
+    #[test]
+    fn shutdown_cleanup_failed_or_skipped_is_unverified() {
+        for tree_exit in [TreeExit::Gone, TreeExit::ZombiesOnly] {
+            let failed = shutdown(
+                tree_exit.clone(),
+                Cleanup::Failed {
+                    detail: "cleanup failed".to_string(),
+                },
+            );
+            assert_eq!(failed.class(), ReclaimClass::Unverified);
+
+            let skipped = shutdown(tree_exit, Cleanup::Skipped);
+            assert_eq!(skipped.class(), ReclaimClass::Unverified);
+        }
+    }
+
+    #[test]
+    fn shutdown_cleanup_done_remains_reclaimed() {
+        let done = shutdown(
+            TreeExit::Gone,
+            Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        );
+        assert_eq!(done.class(), ReclaimClass::Reclaimed);
+    }
+
+    #[test]
+    fn shutdown_live_tree_remains_descendants_alive() {
+        let alive = shutdown(
+            TreeExit::Alive {
+                survivors: vec![Survivor::new(4242, 4241, "/bin/sleep")],
+            },
+            Cleanup::Failed {
+                detail: "live members remain".to_string(),
+            },
+        );
+        assert_eq!(alive.class(), ReclaimClass::DescendantsAlive);
     }
 }

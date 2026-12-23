@@ -1,7 +1,7 @@
 //! Minimal discover, capabilities, probe, session open and close example.
 //!
 //! Run with:
-//! `cargo run -p agents-hub --example discover_and_run --features all-drivers`
+//! `cargo run -p agents-hub --example discover_and_run`
 //!
 //! The example never sends a prompt or touches credentials: it discovers
 //! installed harnesses, prints the first verified runtime's declared
@@ -9,33 +9,14 @@
 //! session for its preferred supported profile and closes it with a reclaim
 //! proof.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::Duration;
-
-use agents_hub::discovery::{Discovered, ProbeEnv};
+use agents_hub::discovery::Discovered;
 use agents_hub::{AgentsHub, SessionOptions, SessionProfile};
-
-fn probe_env() -> ProbeEnv {
-    let shell = std::env::var_os("SHELL")
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| PathBuf::from("/bin/zsh"), PathBuf::from);
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map_or_else(std::env::temp_dir, PathBuf::from);
-    #[cfg(unix)]
-    let uid = rustix::process::geteuid().as_raw();
-    #[cfg(not(unix))]
-    let uid = 0;
-    ProbeEnv::new(shell, home, uid, Duration::from_secs(5), HashMap::new())
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     let hub = AgentsHub::new().with_cwd(cwd.clone());
-    let env = probe_env();
-    let report = hub.discover(&env).await?;
+    let report = hub.discover_default().await?;
 
     let mut verified = 0usize;
     let mut not_installed = 0usize;
@@ -106,8 +87,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match hub.probe_for(handle, profile).await {
         Ok(probe) => println!(
-            "{name}: probe ok (profile={:?}, driver={:?}, handshake={:?})",
-            probe.profile, probe.driver, probe.handshake
+            "{name}: probe ok (profile={:?}, driver={:?}, host_auth={:?}, handshake={:?})",
+            probe.profile, probe.driver, probe.host_auth, probe.handshake
         ),
         Err(error) => println!(
             "{name}: probe refused ({}: {})",

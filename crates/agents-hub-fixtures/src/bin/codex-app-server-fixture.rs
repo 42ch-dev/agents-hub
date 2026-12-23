@@ -22,6 +22,12 @@ use codex_codes::{
     TurnStartResponse, TurnStartedNotification, TurnStatus,
 };
 
+const SENTINEL_EMAIL: &str = "sentinel-email-value";
+const SENTINEL_USER: &str = "sentinel-user-id-7f3a";
+const SENTINEL_ACCOUNT: &str = "sentinel-account-id-91c2";
+const SENTINEL_TOKEN: &str = "sentinel-codex-token";
+const SENTINEL_PATH: &str = "/Users/sentinel-private/.codex/auth.json";
+
 fn main() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -208,6 +214,51 @@ async fn run() {
                 )
                 .expect("config/read response");
                 respond(&writer, &request.id, &response).await;
+            }
+            methods::ACCOUNT_READ => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                match plan.as_str() {
+                    "account-ready" => {
+                        let response = codex_codes::GetAccountResponse {
+                            account: Some(codex_codes::Account::Chatgpt {
+                                email: Some(SENTINEL_EMAIL.to_owned()),
+                                plan_type: codex_codes::PlanType::Plus,
+                                workspace_name: Some(SENTINEL_ACCOUNT.to_owned()),
+                            }),
+                            requires_openai_auth: true,
+                            user_id: Some(SENTINEL_USER.to_owned()),
+                        };
+                        respond(&writer, &request.id, &response).await;
+                    }
+                    "account-unavailable" => {
+                        let response = codex_codes::GetAccountResponse {
+                            account: None,
+                            requires_openai_auth: true,
+                            user_id: Some(SENTINEL_USER.to_owned()),
+                        };
+                        respond(&writer, &request.id, &response).await;
+                    }
+                    "account-custom" => {
+                        let response = codex_codes::GetAccountResponse {
+                            account: None,
+                            requires_openai_auth: false,
+                            user_id: Some(SENTINEL_USER.to_owned()),
+                        };
+                        respond(&writer, &request.id, &response).await;
+                    }
+                    "account-unsupported" => {
+                        error_response(
+                            &writer,
+                            &request.id,
+                            -32601,
+                            &format!(
+                                "method not supported for {SENTINEL_EMAIL} token={SENTINEL_TOKEN} path={SENTINEL_PATH}"
+                            ),
+                        )
+                        .await;
+                    }
+                    _ => error_response(&writer, &request.id, -32601, "method not supported").await,
+                }
             }
             methods::MODEL_LIST => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);

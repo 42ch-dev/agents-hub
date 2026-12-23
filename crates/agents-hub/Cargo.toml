@@ -32,6 +32,9 @@ deepseek-harness-sdk = { version = "0.2.5", default-features = false, optional =
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1"
+
 [features]
 default = ["all-drivers"]
 acp = ["dep:agent-client-protocol", "dep:tokio-util"]

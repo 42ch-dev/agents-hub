@@ -139,7 +139,7 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
     let proof = DevSession::close(session)
         .await
         .expect("close fixture session");
-    assert_eq!(proof.class, "reclaimed");
+    assert_eq!(proof.class, "unverified");
     DevAgentsHub::close(hub).await.expect("close dev hub");
     HubFake.install();
 }
@@ -253,7 +253,7 @@ async fn close_during_streaming_settles_the_turn_without_panicking() {
             let proof = DevSession::close(session)
                 .await
                 .expect("close during stream");
-            assert_eq!(proof.class, "reclaimed");
+            assert_eq!(proof.class, "unverified");
             let outcome = turn.await.expect("turn task").expect("turn settles");
             assert_eq!(outcome.stop.reason, "end_turn");
             DevAgentsHub::close(hub).await.expect("close hub");

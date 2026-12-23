@@ -1,5 +1,6 @@
 use std::process::Command;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use agents_hub::DriverId;
@@ -41,31 +42,30 @@ fn config(fixture: FixtureKind, driver: DriverId, stream_frames: u32) -> Conform
 async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
     use_built_binary();
-    for (fixture, driver, frames) in [
+    #[allow(unused_mut)]
+    let mut cases = vec![
         (FixtureKind::Acp, DriverId::Acp, 5),
         (FixtureKind::Codex, DriverId::Codex, 4),
         (FixtureKind::Dsh, DriverId::Dsh, 5),
         (FixtureKind::OmpRpc, DriverId::OmpRpc, 4),
-    ] {
+        (FixtureKind::PiRpc, DriverId::PiRpc, 4),
+        (
+            FixtureKind::OmpStructuredShot,
+            DriverId::OmpStructuredShot,
+            4,
+        ),
+    ];
+    #[cfg(feature = "claude")]
+    cases.push((FixtureKind::Claude, DriverId::Claude, 4));
+    for (fixture, driver, frames) in cases {
         let report = run(config(fixture, driver, frames)).await;
         let names: Vec<CheckName> = report.results.iter().map(|result| result.name).collect();
         assert_eq!(names, CheckName::ALL);
-        let timeout_applicable = matches!(fixture, FixtureKind::Dsh | FixtureKind::OmpRpc);
         for result in &report.results {
-            if result.name == CheckName::Timeout && !timeout_applicable {
-                assert!(
-                    matches!(
-                        &result.status,
-                        CheckStatus::Skip { reason } if reason == "driver has no configurable timeout"
-                    ),
-                    "{fixture:?} timeout should skip: {result:?}"
-                );
-            } else {
-                assert!(
-                    matches!(result.status, CheckStatus::Pass),
-                    "{fixture:?} check failed: {result:?}"
-                );
-            }
+            assert!(
+                matches!(result.status, CheckStatus::Pass),
+                "{fixture:?} check failed: {result:?}"
+            );
             assert!(!result.evidence.is_empty());
         }
         let result = |name| {
@@ -75,25 +75,23 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
                 .find(|result| result.name == name)
                 .expect("named check")
         };
-        if timeout_applicable {
-            let timeout_evidence = &result(CheckName::Timeout).evidence;
-            assert!(
-                timeout_evidence
-                    .iter()
-                    .any(|line| line == "timeout_code=TIMEOUT"),
-                "{fixture:?} timeout evidence: {timeout_evidence:?}"
-            );
-            assert!(
-                timeout_evidence
-                    .iter()
-                    .any(|line| line == "prompt_writes=1")
-            );
-            assert!(
-                timeout_evidence
-                    .iter()
-                    .any(|line| line == "outer_watchdog=not_expired")
-            );
-        }
+        let timeout_evidence = &result(CheckName::Timeout).evidence;
+        assert!(
+            timeout_evidence
+                .iter()
+                .any(|line| line == "timeout_code=TIMEOUT"),
+            "{fixture:?} timeout evidence: {timeout_evidence:?}"
+        );
+        assert!(
+            timeout_evidence
+                .iter()
+                .any(|line| line == "prompt_writes=1")
+        );
+        assert!(
+            timeout_evidence
+                .iter()
+                .any(|line| line == "outer_watchdog=not_expired")
+        );
         let force_kill_evidence = &result(CheckName::ForceKillZeroOrphan).evidence;
         assert!(
             force_kill_evidence
@@ -180,35 +178,131 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn omp_fixture_suite_keeps_process_tmpdir_unchanged_during_run() {
+    let _guard = CONFORMANCE_TEST_LOCK.lock().await;
+    use_built_binary();
+    let baseline = std::env::var_os("TMPDIR");
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler_stop = Arc::clone(&stop);
+    let sampler = tokio::spawn(async move {
+        let mut samples = 0usize;
+        let mut changed = 0usize;
+        while !sampler_stop.load(Ordering::Acquire) {
+            samples += 1;
+            if std::env::var_os("TMPDIR") != baseline {
+                changed += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        (samples, changed)
+    });
+    let mut cfg = config(FixtureKind::OmpRpc, DriverId::OmpRpc, 4);
+    cfg.deadline = Duration::from_millis(500);
+    let report = run(cfg).await;
+    stop.store(true, Ordering::Release);
+    let (samples, changed) = sampler.await.expect("tmpdir sampler");
+    assert!(
+        report
+            .results
+            .iter()
+            .all(|result| matches!(result.status, CheckStatus::Pass)),
+        "{report:?}"
+    );
+    assert!(samples > 0, "sampler did not observe the run");
+    assert_eq!(
+        changed, 0,
+        "TMPDIR changed while an in-process OMP fixture suite ran"
+    );
+}
+
 #[tokio::test]
 async fn disabled_feature_skips_and_invalid_mismatch_fails() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
-    let claude_results = run(config(FixtureKind::Claude, DriverId::Acp, 4)).await;
+    use_built_binary();
+    let claude_results = run(config(FixtureKind::Claude, DriverId::Claude, 4)).await;
     assert_eq!(claude_results.results.len(), 8);
     #[cfg(not(feature = "claude"))]
-    for result in &claude_results.results {
+    {
+        for result in &claude_results.results {
+            match &result.status {
+                CheckStatus::Skip { reason } => {
+                    assert_eq!(reason, "driver feature disabled: claude", "{reason}");
+                }
+                other => panic!("expected skip, got {other:?}"),
+            }
+        }
+        assert_eq!(claude_results.reclaim.class, ReclaimClass::Unverified);
+    }
+    #[cfg(feature = "claude")]
+    {
+        for result in &claude_results.results {
+            assert_eq!(result.status, CheckStatus::Pass, "{result:?}");
+        }
+        let timeout = claude_results
+            .results
+            .iter()
+            .find(|result| result.name == CheckName::Timeout)
+            .expect("timeout check");
+        assert!(
+            timeout
+                .evidence
+                .iter()
+                .any(|line| line == "timeout_code=TIMEOUT")
+        );
+        assert!(
+            timeout
+                .evidence
+                .iter()
+                .any(|line| line == "prompt_writes=1")
+        );
+        assert!(
+            timeout
+                .evidence
+                .iter()
+                .any(|line| line == "outer_watchdog=not_expired")
+        );
+    }
+
+    #[cfg(not(feature = "pi-rpc"))]
+    for result in &run(config(FixtureKind::PiRpc, DriverId::PiRpc, 4))
+        .await
+        .results
+    {
         match &result.status {
             CheckStatus::Skip { reason } => {
-                assert!(reason.contains("feature disabled: claude"), "{reason}");
+                assert_eq!(reason, "driver feature disabled: pi-rpc", "{reason}");
             }
             other => panic!("expected skip, got {other:?}"),
         }
     }
-    #[cfg(feature = "claude")]
-    for result in &claude_results.results {
-        assert_eq!(
-            result.status,
-            CheckStatus::Fail {
-                code: agents_hub::Refusal::Unsupported
+
+    #[cfg(not(feature = "omp-structured-shot"))]
+    for result in &run(config(
+        FixtureKind::OmpStructuredShot,
+        DriverId::OmpStructuredShot,
+        4,
+    ))
+    .await
+    .results
+    {
+        match &result.status {
+            CheckStatus::Skip { reason } => {
+                assert_eq!(
+                    reason, "driver feature disabled: omp-structured-shot",
+                    "{reason}"
+                );
             }
-        );
+            other => panic!("expected skip, got {other:?}"),
+        }
     }
-    assert_eq!(claude_results.reclaim.class, ReclaimClass::Unverified);
 
     for (fixture, driver) in [
         (FixtureKind::Acp, DriverId::Codex),
+        (FixtureKind::Claude, DriverId::Acp),
         (FixtureKind::Dsh, DriverId::Acp),
         (FixtureKind::OmpRpc, DriverId::Dsh),
+        (FixtureKind::OmpStructuredShot, DriverId::OmpRpc),
     ] {
         let invalid = run(config(fixture, driver, 4)).await;
         for result in &invalid.results {
@@ -225,6 +319,7 @@ async fn disabled_feature_skips_and_invalid_mismatch_fails() {
 #[cfg(feature = "real-binaries")]
 #[tokio::test]
 async fn real_reports_classify_skips_failures_and_redact_host_data() {
+    let _guard = CONFORMANCE_TEST_LOCK.lock().await;
     let skipped = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "agents-hub-conformance-missing-entry".to_owned(),
         tier: ConformanceTier::Tier1,
@@ -334,6 +429,7 @@ fn real_binary_exits_nonzero_for_enabled_tier2_request() {
 #[cfg(feature = "real-binaries")]
 #[tokio::test]
 async fn local_acp_process_probe_and_reclaim_pass() {
+    let _guard = CONFORMANCE_TEST_LOCK.lock().await;
     use std::collections::HashMap;
     use std::os::unix::fs::{MetadataExt, symlink};
     use std::path::PathBuf;
@@ -377,6 +473,7 @@ async fn local_acp_process_probe_and_reclaim_pass() {
 #[cfg(all(unix, feature = "real-binaries"))]
 #[tokio::test]
 async fn real_open_timeout_reports_unverified_reclaim_evidence_after_probe_success() {
+    let _guard = CONFORMANCE_TEST_LOCK.lock().await;
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
@@ -531,7 +628,7 @@ fn binary_prints_one_json_report_and_exits_nonzero_on_failure() {
     assert_eq!(results[0]["code"], "INVALID_INPUT");
 
     let claude = Command::new(binary)
-        .args(["--fixture", "claude", "--driver", "acp"])
+        .args(["--fixture", "claude", "--driver", "claude"])
         .output()
         .expect("run claude binary");
     let stdout = String::from_utf8(claude.stdout).expect("utf8 stdout");
@@ -543,13 +640,7 @@ fn binary_prints_one_json_report_and_exits_nonzero_on_failure() {
         #[cfg(not(feature = "claude"))]
         assert_eq!(result["status"], "skip");
         #[cfg(feature = "claude")]
-        {
-            assert_eq!(result["status"], "fail");
-            assert_eq!(result["code"], "UNSUPPORTED");
-        }
+        assert_eq!(result["status"], "pass");
     }
-    #[cfg(not(feature = "claude"))]
     assert!(claude.status.success());
-    #[cfg(feature = "claude")]
-    assert!(!claude.status.success());
 }

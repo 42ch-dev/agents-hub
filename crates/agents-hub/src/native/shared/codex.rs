@@ -27,9 +27,10 @@ use async_trait::async_trait;
 #[cfg(feature = "codex")]
 use codex_codes::{
     AppServerBuilder, AsyncClient, ClientInfo, ConfigReadParams, ConfigReadResponse,
-    InitializeParams, ModelListParams, ModelListResponse, ModelProviderListParams,
-    ModelProviderListResponse, Notification, ServerMessage, ThreadResumeParams, ThreadStartParams,
-    TurnInterruptParams, TurnStartParams, TurnStatus, UserInput,
+    GetAccountParams, GetAccountResponse, InitializeParams, ModelListParams, ModelListResponse,
+    ModelProviderListParams, ModelProviderListResponse, Notification, ServerMessage,
+    ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStatus,
+    UserInput,
 };
 #[cfg(feature = "codex")]
 use serde_json::json;
@@ -119,12 +120,31 @@ fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, 
     })))
 }
 
+fn is_http_auth_status(info: &codex_codes::CodexErrorInfo) -> bool {
+    matches!(
+        info,
+        codex_codes::CodexErrorInfo::HttpConnectionFailed {
+            http_status_code: Some(401 | 403)
+        } | codex_codes::CodexErrorInfo::ResponseStreamConnectionFailed {
+            http_status_code: Some(401 | 403)
+        }
+    )
+}
+
+fn is_auth_error_info(info: &codex_codes::CodexErrorInfo) -> bool {
+    matches!(info, codex_codes::CodexErrorInfo::Unauthorized) || is_http_auth_status(info)
+}
+
 fn is_unauthorized_error(error: &codex_codes::Error) -> bool {
     matches!(
         error,
         codex_codes::Error::JsonRpc { data: Some(data), .. }
-            if data.get("codexErrorInfo").and_then(serde_json::Value::as_str)
-                == Some("unauthorized")
+            if data
+                .get("codexErrorInfo")
+                .and_then(|value| {
+                    serde_json::from_value::<codex_codes::CodexErrorInfo>(value.clone()).ok()
+                })
+                .is_some_and(|info| is_auth_error_info(&info))
     )
 }
 
@@ -256,11 +276,11 @@ impl Driver for CodexDriver {
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?
             .map_err(sdk_error)?;
-            Ok::<_, Refused>(())
+            read_host_auth(&mut client).await
         })
         .await;
         match result {
-            Ok(Ok(())) => {
+            Ok(Ok(host_auth)) => {
                 let proof = tree
                     .reclaim(ReclaimRequest {
                         reason: ReclaimReason::Shutdown,
@@ -285,7 +305,7 @@ impl Driver for CodexDriver {
                     supported_profiles: self.supported_profiles(),
                     pure_reasoning_support: self.pure_reasoning_support(),
                     structured_shot_support: self.structured_shot_support(),
-                    host_auth: HostAuthStatus::Unobserved,
+                    host_auth,
                     handshake: started.elapsed(),
                 })
             }
@@ -454,6 +474,8 @@ pub(crate) async fn spawn_connected(
         .await
         .map_err(|_| Refused::from(Refusal::Timeout))?
         .map_err(sdk_error)?;
+
+        read_host_auth(&mut client).await?;
 
         tokio::time::timeout(
             HANDSHAKE_REQUEST_BUDGET,
@@ -1163,11 +1185,52 @@ fn host_auth_unavailable() -> Refused {
     }
 }
 
-fn is_unauthorized_turn_error(error: &codex_codes::TurnError) -> bool {
-    matches!(
-        &error.codex_error_info,
-        Some(codex_codes::CodexErrorInfo::Unauthorized)
+fn classify_account_state(account_present: bool, requires_openai_auth: bool) -> HostAuthStatus {
+    if account_present {
+        HostAuthStatus::Ready
+    } else if requires_openai_auth {
+        HostAuthStatus::Unavailable
+    } else {
+        HostAuthStatus::Unobserved
+    }
+}
+
+fn classify_account_read(
+    result: Result<GetAccountResponse, codex_codes::Error>,
+) -> Result<HostAuthStatus, Refused> {
+    let response = match result {
+        Ok(response) => response,
+        Err(codex_codes::Error::JsonRpc { code: -32601, .. }) => {
+            return Ok(HostAuthStatus::Unobserved);
+        }
+        Err(error) => return Err(sdk_error(error)),
+    };
+    // Read only presence and the OpenAI-auth requirement; never retain identity fields.
+    let status = classify_account_state(response.account.is_some(), response.requires_openai_auth);
+    if status == HostAuthStatus::Unavailable {
+        Err(host_auth_unavailable())
+    } else {
+        Ok(status)
+    }
+}
+
+async fn read_host_auth(client: &mut AsyncClient) -> Result<HostAuthStatus, Refused> {
+    let result = tokio::time::timeout(
+        HANDSHAKE_REQUEST_BUDGET,
+        client.account_read(&GetAccountParams {
+            refresh_token: Some(false),
+        }),
     )
+    .await
+    .map_err(|_| Refused::from(Refusal::Timeout))?;
+    classify_account_read(result)
+}
+
+fn is_unauthorized_turn_error(error: &codex_codes::TurnError) -> bool {
+    error
+        .codex_error_info
+        .as_ref()
+        .is_some_and(is_auth_error_info)
 }
 
 fn turn_error(error: &codex_codes::TurnError) -> Refused {
@@ -1179,7 +1242,12 @@ fn turn_error(error: &codex_codes::TurnError) -> Refused {
 }
 
 fn error_notification_refusal(error: &codex_codes::ErrorNotification) -> Option<Refused> {
-    if !error.will_retry && is_unauthorized_turn_error(&error.error) {
+    let http_auth = error
+        .error
+        .codex_error_info
+        .as_ref()
+        .is_some_and(is_http_auth_status);
+    if http_auth || (!error.will_retry && is_unauthorized_turn_error(&error.error)) {
         Some(host_auth_unavailable())
     } else {
         None
@@ -1316,6 +1384,258 @@ mod tests {
         );
         notification.will_retry = true;
         assert!(error_notification_refusal(&notification).is_none());
+    }
+
+    #[test]
+    fn structured_http_401_403_turn_errors_and_notifications_are_sanitized() {
+        const SENTINEL_EMAIL: &str = "sentinel-email-value";
+        const SENTINEL_USER: &str = "sentinel-user-id-7f3a";
+        const SENTINEL_TOKEN: &str = "sentinel-codex-token";
+        const SENTINEL_PATH: &str = "/Users/sentinel-private/.codex/auth.json";
+        let forbidden = [
+            SENTINEL_EMAIL,
+            SENTINEL_USER,
+            SENTINEL_TOKEN,
+            "sentinel-codex-key",
+            SENTINEL_PATH,
+        ];
+        let message = format!(
+            "POST failed for {SENTINEL_EMAIL} user={SENTINEL_USER} token={SENTINEL_TOKEN} API_KEY=sentinel-codex-key path={SENTINEL_PATH}"
+        );
+        for info in [
+            codex_codes::CodexErrorInfo::HttpConnectionFailed {
+                http_status_code: Some(401),
+            },
+            codex_codes::CodexErrorInfo::HttpConnectionFailed {
+                http_status_code: Some(403),
+            },
+            codex_codes::CodexErrorInfo::ResponseStreamConnectionFailed {
+                http_status_code: Some(401),
+            },
+            codex_codes::CodexErrorInfo::ResponseStreamConnectionFailed {
+                http_status_code: Some(403),
+            },
+        ] {
+            let error = codex_codes::TurnError {
+                message: message.clone(),
+                codex_error_info: Some(info.clone()),
+                ..codex_codes::TurnError::default()
+            };
+            let refusal = turn_error(&error);
+            assert_eq!(refusal.code, Refusal::HostAuthUnavailable, "{info:?}");
+            assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE, "{info:?}");
+            assert!(refusal.source.is_none(), "{info:?} retained a source");
+            for secret in forbidden {
+                assert!(
+                    !refusal.message.contains(secret),
+                    "{info:?} leaked a forbidden sentinel"
+                );
+            }
+            for will_retry in [false, true] {
+                let notification = codex_codes::ErrorNotification {
+                    error: error.clone(),
+                    thread_id: String::new(),
+                    turn_id: String::new(),
+                    will_retry,
+                };
+                let refusal = error_notification_refusal(&notification).unwrap_or_else(|| {
+                    panic!("{info:?} will_retry={will_retry} was not classified")
+                });
+                assert_eq!(
+                    refusal.code,
+                    Refusal::HostAuthUnavailable,
+                    "{info:?} will_retry={will_retry}"
+                );
+                assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+                assert!(refusal.source.is_none());
+                for secret in forbidden {
+                    assert!(!refusal.message.contains(secret));
+                }
+            }
+        }
+
+        for error_info in [
+            serde_json::json!({"httpConnectionFailed": {"httpStatusCode": 401}}),
+            serde_json::json!({"httpConnectionFailed": {"httpStatusCode": 403}}),
+            serde_json::json!({"responseStreamConnectionFailed": {"httpStatusCode": 401}}),
+            serde_json::json!({"responseStreamConnectionFailed": {"httpStatusCode": 403}}),
+        ] {
+            let refusal = sdk_error(codex_codes::Error::JsonRpc {
+                code: -32603,
+                message: message.clone(),
+                data: Some(serde_json::json!({
+                    "codexErrorInfo": error_info,
+                    "token": SENTINEL_TOKEN
+                })),
+            });
+            assert_eq!(refusal.code, Refusal::HostAuthUnavailable, "{error_info}");
+            assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+            assert!(refusal.source.is_none());
+            for secret in forbidden {
+                assert!(!refusal.message.contains(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn non_auth_http_statuses_and_text_stay_protocol_errors() {
+        for info in [
+            codex_codes::CodexErrorInfo::HttpConnectionFailed {
+                http_status_code: Some(500),
+            },
+            codex_codes::CodexErrorInfo::HttpConnectionFailed {
+                http_status_code: None,
+            },
+            codex_codes::CodexErrorInfo::ResponseStreamConnectionFailed {
+                http_status_code: Some(404),
+            },
+            codex_codes::CodexErrorInfo::ResponseStreamConnectionFailed {
+                http_status_code: Some(502),
+            },
+        ] {
+            let error = codex_codes::TurnError {
+                message: "Authorization: sentinel-auth-header".to_owned(),
+                codex_error_info: Some(info.clone()),
+                ..codex_codes::TurnError::default()
+            };
+            assert_eq!(turn_error(&error).code, Refusal::ProtocolError, "{info:?}");
+            let notification = codex_codes::ErrorNotification {
+                error: error.clone(),
+                thread_id: String::new(),
+                turn_id: String::new(),
+                will_retry: false,
+            };
+            assert!(
+                error_notification_refusal(&notification).is_none(),
+                "{info:?}"
+            );
+        }
+        for error_info in [
+            serde_json::json!({"httpConnectionFailed": {"httpStatusCode": 500}}),
+            serde_json::json!({"responseStreamConnectionFailed": {"httpStatusCode": null}}),
+        ] {
+            let refusal = sdk_error(codex_codes::Error::JsonRpc {
+                code: -32603,
+                message: "Authorization: sentinel-auth-header".to_owned(),
+                data: Some(serde_json::json!({"codexErrorInfo": error_info})),
+            });
+            assert_eq!(refusal.code, Refusal::ProtocolError, "{error_info}");
+        }
+    }
+
+    #[test]
+    fn account_read_classification_covers_all_branches_without_identity_leakage() {
+        const SENTINEL_EMAIL: &str = "sentinel-email-value";
+        const SENTINEL_USER: &str = "sentinel-user-id-7f3a";
+        const SENTINEL_ACCOUNT: &str = "sentinel-account-id-91c2";
+        const SENTINEL_TOKEN: &str = "sentinel-codex-token";
+        const SENTINEL_PATH: &str = "/Users/sentinel-private/.codex/auth.json";
+        let forbidden = [
+            SENTINEL_EMAIL,
+            SENTINEL_USER,
+            SENTINEL_ACCOUNT,
+            SENTINEL_TOKEN,
+            SENTINEL_PATH,
+        ];
+        let response =
+            |account_present: bool, requires_openai_auth: bool| codex_codes::GetAccountResponse {
+                account: account_present.then(|| codex_codes::Account::Chatgpt {
+                    email: Some(SENTINEL_EMAIL.to_owned()),
+                    plan_type: codex_codes::PlanType::Plus,
+                    workspace_name: Some(SENTINEL_ACCOUNT.to_owned()),
+                }),
+                requires_openai_auth,
+                user_id: Some(SENTINEL_USER.to_owned()),
+            };
+        let assert_sanitized = |refusal: &Refused| {
+            assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+            assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+            assert!(refusal.source.is_none());
+            for secret in forbidden {
+                assert!(
+                    !refusal.message.contains(secret),
+                    "leaked a forbidden sentinel"
+                );
+            }
+        };
+
+        let cases = [
+            (
+                "account-ready",
+                true,
+                true,
+                Ok(HostAuthStatus::Ready),
+                HostAuthStatus::Ready,
+            ),
+            (
+                "account-ready-no-openai-auth",
+                true,
+                false,
+                Ok(HostAuthStatus::Ready),
+                HostAuthStatus::Ready,
+            ),
+            (
+                "openai-auth-unavailable",
+                false,
+                true,
+                Err(Refusal::HostAuthUnavailable),
+                HostAuthStatus::Unavailable,
+            ),
+            (
+                "custom-provider-unobserved",
+                false,
+                false,
+                Ok(HostAuthStatus::Unobserved),
+                HostAuthStatus::Unobserved,
+            ),
+        ];
+        for (name, account_present, requires_openai_auth, expected, expected_status) in cases {
+            let outcome =
+                classify_account_read(Ok(response(account_present, requires_openai_auth)));
+            match expected {
+                Ok(status) => assert_eq!(outcome.expect(name), status, "{name}"),
+                Err(code) => {
+                    let refusal = outcome.expect_err(name);
+                    assert_eq!(refusal.code, code, "{name}");
+                    assert_sanitized(&refusal);
+                }
+            }
+            assert_eq!(
+                classify_account_state(account_present, requires_openai_auth),
+                expected_status,
+                "{name}"
+            );
+        }
+
+        let unsupported = classify_account_read(Err(codex_codes::Error::JsonRpc {
+            code: -32601,
+            message: format!("method not supported for {SENTINEL_EMAIL} path={SENTINEL_PATH}"),
+            data: Some(serde_json::json!({
+                "token": SENTINEL_TOKEN,
+                "accountId": SENTINEL_ACCOUNT
+            })),
+        }));
+        assert_eq!(
+            unsupported.expect("unsupported account/read"),
+            HostAuthStatus::Unobserved
+        );
+
+        let failure = classify_account_read(Err(codex_codes::Error::JsonRpc {
+            code: -32603,
+            message: format!(
+                "peer echoed {SENTINEL_EMAIL} token={SENTINEL_TOKEN} path={SENTINEL_PATH}"
+            ),
+            data: None,
+        }))
+        .expect_err("generic account/read failure");
+        assert_eq!(failure.code, Refusal::ProtocolError);
+        assert!(failure.source.is_none());
+        for secret in forbidden {
+            assert!(
+                !failure.message.contains(secret),
+                "leaked a forbidden sentinel"
+            );
+        }
     }
 
     #[test]

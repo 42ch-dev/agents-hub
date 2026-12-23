@@ -122,6 +122,7 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
   try {
     const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted" && runtime.entry !== "fixture-latency-process");
     const probes = [];
+    const pureReasoningRefusals: string[] = [];
     for (const runtime of real) {
       let capabilities = null;
       let capabilityCode = null;
@@ -165,13 +166,17 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
         opened = await hub.openSession(runtime, { profile: "pure_reasoning" });
       } catch (error) {
         pureCode = AgentsHub.parseRefusal(error)?.code;
+        pureReasoningRefusals.push(runtime.entry);
       }
       if (runtime.entry === "omp") {
         if (opened === null) throw new Error(`omp session refused: ${pureCode}`);
         const proof = await opened.close();
-        expect(proof.class).toBe("reclaimed");
+        // Opening without spawning skips cleanup, which G3 classifies as unverified.
+        expect(proof.class).toBe("unverified");
+        expect(pureReasoningRefusals).not.toContain(runtime.entry);
       } else {
         expect(pureCode).toBe("UNSUPPORTED");
+        expect(pureReasoningRefusals).toContain(runtime.entry);
       }
       if (capabilities && !capabilities.permissionPolicy && supportedProfiles?.includes("agentic")) {
         let policyCode = null;
@@ -191,8 +196,11 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
         probes.push({ entry: runtime.entry, refusal: AgentsHub.parseRefusal(error)?.code });
       }
     }
+    expect(pureReasoningRefusals).toEqual(
+      real.filter((runtime) => runtime.entry !== "omp").map((runtime) => runtime.entry),
+    );
     console.log(`REAL_FOREMAN_PROBES ${JSON.stringify(probes)}`);
-    console.log(`REAL_FOREMAN_REFUSALS ${JSON.stringify({ pureReasoning: real.length })}`);
+    console.log(`REAL_FOREMAN_REFUSALS ${JSON.stringify({ pureReasoning: pureReasoningRefusals.length })}`);
   } finally {
     await hub.close();
   }

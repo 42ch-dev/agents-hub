@@ -6,6 +6,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use super::reclaim;
 use super::spawn;
+#[cfg(windows)]
+use super::win32_job::Win32Job;
 use super::{ReclaimProof, ReclaimRequest};
 use crate::refusal::{Refusal, Refused};
 
@@ -19,10 +21,80 @@ pub struct TreeId {
     pub pgid: u32,
 }
 
+/// Owns the platform containment for one spawned tree.
+///
+/// Windows retains a kill-on-close Job Object containing the leader and
+/// descendants created after assignment; closing it terminates those survivors
+/// even after the leader is reaped. Unix containment is the process group, so no
+/// extra state is stored.
+pub(crate) struct TreeJob {
+    #[cfg(windows)]
+    job: Option<Win32Job>,
+}
+
+impl TreeJob {
+    /// Creates a Job Object for a new Windows tree.
+    #[cfg(windows)]
+    fn create() -> Result<Self, Refused> {
+        Win32Job::create()
+            .map(|job| Self { job: Some(job) })
+            .map_err(|error| Refused {
+                code: Refusal::SpawnFailed,
+                message: format!("failed to create job object: {error}"),
+                source: None,
+            })
+    }
+
+    /// Builds the non-Windows containment slot.
+    #[cfg(not(windows))]
+    fn create() -> Result<Self, Refused> {
+        Ok(Self {})
+    }
+
+    /// Binds an already spawned child to the retained Job Object.
+    ///
+    /// Only the child itself is assigned; its pipes stay owned by Tokio or the SDK
+    /// and descendants it creates after assignment join the job through normal
+    /// inheritance.
+    #[cfg(windows)]
+    fn assign(&self, child: &Child) -> Result<(), Refused> {
+        let job = self.job.as_ref().ok_or_else(|| Refused {
+            code: Refusal::SpawnFailed,
+            message: "job object was not created".to_owned(),
+            source: None,
+        })?;
+        let handle = child.raw_handle().ok_or_else(|| Refused {
+            code: Refusal::SpawnFailed,
+            message: "spawned process has no handle".to_owned(),
+            source: None,
+        })?;
+        job.assign(handle).map_err(|error| Refused {
+            code: Refusal::SpawnFailed,
+            message: format!("failed to assign process to job object: {error}"),
+            source: None,
+        })
+    }
+
+    /// Terminates every process still belonging to the job or group.
+    ///
+    /// Closing the kill-on-close job handle terminates descendants created after
+    /// assignment even when the leader was already reaped. Without a job the
+    /// platform fallback (`taskkill` on Windows, group signal on Unix) still runs.
+    pub(crate) fn terminate(&mut self, id: TreeId) -> Result<(), String> {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.close();
+            return Ok(());
+        }
+        reclaim::kill_now(id)
+    }
+}
+
 /// A freshly spawned tree whose leader is still owned by the supervisor.
 pub struct SpawnedTree {
     leader: Child,
     id: TreeId,
+    job: TreeJob,
 }
 
 /// Pipes handed to a driver that owns the protocol streams.
@@ -42,6 +114,7 @@ pub struct ProcessTree {
     reclaimed: bool,
     #[cfg(unix)]
     observed_exit: Option<ExitStatus>,
+    job: TreeJob,
 }
 
 /// The SDK keeps the leader while the supervisor keeps the identity.
@@ -55,6 +128,7 @@ pub struct ProcessTree {
 pub struct TreeGuard {
     id: TreeId,
     reclaimed: bool,
+    job: TreeJob,
 }
 
 /// Observation of the leader process.
@@ -108,7 +182,7 @@ impl Supervisor {
         {
             use tokio::io::AsyncReadExt;
 
-            let (mut child, id) = Self::spawn_child(spec, isolated)?;
+            let (mut child, id, job) = Self::spawn_child(spec, isolated).await?;
             if let Some(mut stderr) = child.stderr.take() {
                 tokio::spawn(async move {
                     let mut buffer = [0u8; 4096];
@@ -120,7 +194,11 @@ impl Supervisor {
                     }
                 });
             }
-            Ok(SpawnedTree { leader: child, id })
+            Ok(SpawnedTree {
+                leader: child,
+                id,
+                job,
+            })
         }
     }
 
@@ -164,18 +242,28 @@ impl Supervisor {
                     source: None,
                 });
             }
-            let (mut child, id) = Self::spawn_child(spec, isolated)?;
+            let (mut child, id, job) = Self::spawn_child(spec, isolated).await?;
             let stderr = child.stderr.take().ok_or_else(|| Refused {
                 code: Refusal::SpawnFailed,
                 message: "spawned process has no stderr pipe".to_owned(),
                 source: None,
             })?;
-            Ok((SpawnedTree { leader: child, id }, stderr))
+            Ok((
+                SpawnedTree {
+                    leader: child,
+                    id,
+                    job,
+                },
+                stderr,
+            ))
         }
     }
 
     #[cfg(any(unix, windows))]
-    fn spawn_child(spec: spawn::SpawnSpec<'_>, isolated: bool) -> Result<(Child, TreeId), Refused> {
+    async fn spawn_child(
+        spec: spawn::SpawnSpec<'_>,
+        isolated: bool,
+    ) -> Result<(Child, TreeId, TreeJob), Refused> {
         fn stdio(mode: spawn::StdioMode) -> std::process::Stdio {
             match mode {
                 spawn::StdioMode::Piped => std::process::Stdio::piped(),
@@ -197,6 +285,7 @@ impl Supervisor {
             .stdout(stdio(spec.stdout))
             .stderr(stdio(spec.stderr));
 
+        let job = TreeJob::create()?;
         let child = tokio::process::Command::from(command)
             .spawn()
             .map_err(|error| Refused {
@@ -204,8 +293,15 @@ impl Supervisor {
                 message: format!("failed to spawn process: {error}"),
                 source: Some(Box::new(error)),
             })?;
+        #[cfg(windows)]
+        if let Err(error) = job.assign(&child) {
+            let mut child = child;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(error);
+        }
         let pid = child.id().ok_or(Refusal::SpawnFailed)?;
-        Ok((child, TreeId { pid, pgid: pid }))
+        Ok((child, TreeId { pid, pgid: pid }, job))
     }
 
     /// Spawns an SDK-configured command without replacing its stdio wiring.
@@ -218,16 +314,25 @@ impl Supervisor {
     ) -> Result<SpawnedTree, Refused> {
         let mut command = command;
         spawn::apply_detached_hygiene(command.as_std_mut());
+        let job = TreeJob::create()?;
         let child = command.spawn().map_err(|error| Refused {
             code: Refusal::SpawnFailed,
             message: format!("failed to spawn process: {error}"),
             source: Some(Box::new(error)),
         })?;
+        #[cfg(windows)]
+        if let Err(error) = job.assign(&child) {
+            let mut child = child;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(error);
+        }
         let pid = child.id().ok_or(Refusal::SpawnFailed)?;
 
         Ok(SpawnedTree {
             leader: child,
             id: TreeId { pid, pgid: pid },
+            job,
         })
     }
 }
@@ -254,6 +359,7 @@ impl SpawnedTree {
                 reclaimed: false,
                 #[cfg(unix)]
                 observed_exit: None,
+                job: self.job,
             },
             TreeStdio { stdin, stdout },
         )
@@ -267,6 +373,7 @@ impl SpawnedTree {
             TreeGuard {
                 id: self.id,
                 reclaimed: false,
+                job: self.job,
             },
         )
     }
@@ -366,6 +473,7 @@ impl ProcessTree {
             leader_reaped,
             leader_observation_failed,
             request,
+            &mut self.job,
         )
         .await;
         self.reclaimed = true;
@@ -401,7 +509,7 @@ fn unix_leader_reaped(pid: u32) -> bool {
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         if drop_should_kill(self.reclaimed, self.leader_reaped, cfg!(unix)) {
-            reclaim::kill_now(self.id);
+            let _ = self.job.terminate(self.id);
         }
     }
 }
@@ -416,7 +524,7 @@ impl TreeGuard {
     /// Reclaims the whole process group while the SDK owns the leader handle.
     #[cfg(any(feature = "acp", feature = "claude", feature = "codex", test))]
     pub async fn reclaim(mut self, request: ReclaimRequest) -> ReclaimProof {
-        let proof = reclaim::run(self.id, None, false, false, request).await;
+        let proof = reclaim::run(self.id, None, false, false, request, &mut self.job).await;
         self.reclaimed = true;
         proof
     }
@@ -434,7 +542,7 @@ impl Drop for TreeGuard {
             reaped
         };
         if drop_should_kill(self.reclaimed, leader_reaped, cfg!(unix)) {
-            reclaim::kill_now(self.id);
+            let _ = self.job.terminate(self.id);
         }
     }
 }
@@ -468,104 +576,126 @@ mod drop_tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test]
-    async fn drop_kills_descendant_after_leader_is_reaped() {
+    mod windows_fixture {
         use std::ffi::OsString;
         use std::fs;
         use std::path::{Path, PathBuf};
         use std::process::Command;
         use std::time::{Duration, Instant};
 
-        use super::spawn::{SpawnSpec, StdioMode};
-        use super::{LeaderState, Supervisor};
+        use super::super::spawn::{SpawnSpec, StdioMode};
+        use super::super::{LeaderState, ProcessTree, Supervisor};
 
-        let dir = tempfile::tempdir().unwrap();
-        let system_root =
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
-        let powershell = system_root
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        let tasklist = system_root.join("System32").join("tasklist.exe");
-        assert!(powershell.exists(), "missing {}", powershell.display());
+        pub(super) struct ReapedLeaderTree {
+            pub(super) _dir: tempfile::TempDir,
+            pub(super) tree: ProcessTree,
+            pub(super) descendant_pid: u32,
+            pub(super) tasklist: PathBuf,
+            pub(super) taskkill: PathBuf,
+        }
 
-        let pid_path = dir.path().join("child.pid");
-        let child_script = dir.path().join("child.ps1");
-        let quoted_pid_path = pid_path.display().to_string().replace('\'', "''");
-        fs::write(
-            &child_script,
-            format!(
-                "Set-Content -LiteralPath '{quoted_pid_path}' -Value $PID\nStart-Sleep -Seconds 10\n"
-            ),
-        )
-        .unwrap();
+        pub(super) async fn spawn_reaped_leader_with_sleeping_descendant() -> ReapedLeaderTree {
+            let dir = tempfile::tempdir().unwrap();
+            let system_root = PathBuf::from(
+                std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+            );
+            let powershell = system_root
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            let tasklist = system_root.join("System32").join("tasklist.exe");
+            let taskkill = system_root.join("System32").join("taskkill.exe");
+            assert!(powershell.exists(), "missing {}", powershell.display());
 
-        let quoted_powershell = powershell.display().to_string().replace('\'', "''");
-        let quoted_child_script = child_script.display().to_string().replace('\'', "''");
-        let leader_script = dir.path().join("leader.ps1");
-        fs::write(
-            &leader_script,
-            format!(
-                "$startInfo = New-Object System.Diagnostics.ProcessStartInfo\n$startInfo.FileName = '{quoted_powershell}'\n$startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{quoted_child_script}\"'\n$startInfo.UseShellExecute = $false\n[void][System.Diagnostics.Process]::Start($startInfo)\n"
-            ),
-        )
-        .unwrap();
-
-        let args = vec![
-            OsString::from("-NoProfile"),
-            OsString::from("-NonInteractive"),
-            OsString::from("-ExecutionPolicy"),
-            OsString::from("Bypass"),
-            OsString::from("-File"),
-            leader_script.into_os_string(),
-        ];
-        let env = [("SystemRoot".to_owned(), system_root.into_os_string())];
-        let spawned = Supervisor::new()
-            .spawn_isolated(SpawnSpec {
-                program: Path::new(&powershell),
-                args: &args,
-                cwd: dir.path(),
-                env: &env,
-                stdin: StdioMode::Piped,
-                stdout: StdioMode::Piped,
-                stderr: StdioMode::Null,
-            })
-            .await
+            let pid_path = dir.path().join("child.pid");
+            let child_script = dir.path().join("child.ps1");
+            let quoted_pid_path = pid_path.display().to_string().replace('\'', "''");
+            fs::write(
+                &child_script,
+                format!(
+                    "Set-Content -LiteralPath '{quoted_pid_path}' -Value $PID\nStart-Sleep -Seconds 30\n"
+                ),
+            )
             .unwrap();
-        let (mut tree, _stdio) = spawned.into_parts();
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let child_pid = loop {
-            if let Ok(text) = fs::read_to_string(&pid_path)
-                && let Ok(pid) = text.trim().parse::<u32>()
-            {
-                break pid;
+            let quoted_powershell = powershell.display().to_string().replace('\'', "''");
+            let quoted_child_script = child_script.display().to_string().replace('\'', "''");
+            let leader_script = dir.path().join("leader.ps1");
+            fs::write(
+                &leader_script,
+                format!(
+                    "$startInfo = New-Object System.Diagnostics.ProcessStartInfo\n$startInfo.FileName = '{quoted_powershell}'\n$startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{quoted_child_script}\"'\n$startInfo.UseShellExecute = $false\n[void][System.Diagnostics.Process]::Start($startInfo)\n"
+                ),
+            )
+            .unwrap();
+
+            let args = vec![
+                OsString::from("-NoProfile"),
+                OsString::from("-NonInteractive"),
+                OsString::from("-ExecutionPolicy"),
+                OsString::from("Bypass"),
+                OsString::from("-File"),
+                leader_script.into_os_string(),
+            ];
+            let env = [("SystemRoot".to_owned(), system_root.into_os_string())];
+            let spawned = Supervisor::new()
+                .spawn_isolated(SpawnSpec {
+                    program: Path::new(&powershell),
+                    args: &args,
+                    cwd: dir.path(),
+                    env: &env,
+                    stdin: StdioMode::Piped,
+                    stdout: StdioMode::Piped,
+                    stderr: StdioMode::Null,
+                })
+                .await
+                .unwrap();
+            let (mut tree, _stdio) = spawned.into_parts();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let descendant_pid = loop {
+                if let Ok(text) = fs::read_to_string(&pid_path)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "descendant did not report its pid"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match tree.leader() {
+                    LeaderState::Exited(status) => {
+                        assert!(status.success(), "leader failed: {status}");
+                        break;
+                    }
+                    LeaderState::Alive => {}
+                    other => panic!("unexpected leader state: {other:?}"),
+                }
+                assert!(Instant::now() < deadline, "leader did not exit");
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert!(
-                Instant::now() < deadline,
-                "descendant did not report its pid"
+                tree.leader_reaped,
+                "leader was not reaped before reclaim/drop"
             );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match tree.leader() {
-                LeaderState::Exited(status) => {
-                    assert!(status.success(), "leader failed: {status}");
-                    break;
-                }
-                LeaderState::Alive => {}
-                other => panic!("unexpected leader state: {other:?}"),
+            ReapedLeaderTree {
+                _dir: dir,
+                tree,
+                descendant_pid,
+                tasklist,
+                taskkill,
             }
-            assert!(Instant::now() < deadline, "leader did not exit");
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(tree.leader_reaped, "leader was not reaped before drop");
 
-        let running = |pid: u32| {
-            let output = Command::new(&tasklist)
+        pub(super) fn running(tasklist: &Path, pid: u32) -> bool {
+            let output = Command::new(tasklist)
                 .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
                 .output()
                 .unwrap();
@@ -576,24 +706,76 @@ mod drop_tests {
                     .and_then(|field| field.trim_matches('"').parse::<u32>().ok())
                     == Some(pid)
             })
+        }
+
+        pub(super) async fn assert_terminated(tasklist: &Path, taskkill: &Path, pid: u32) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while running(tasklist, pid) {
+                if Instant::now() >= deadline {
+                    let _ = Command::new(taskkill)
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .status();
+                    panic!("descendant {pid} survived tree termination");
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn drop_kills_descendant_after_leader_is_reaped() {
+        use self::windows_fixture::{
+            assert_terminated, running, spawn_reaped_leader_with_sleeping_descendant,
         };
+
+        let fixture = spawn_reaped_leader_with_sleeping_descendant().await;
+        let pid = fixture.descendant_pid;
         assert!(
-            running(child_pid),
-            "descendant {child_pid} was not live before drop"
+            running(&fixture.tasklist, pid),
+            "descendant {pid} was not live before drop"
         );
 
-        drop(tree);
+        drop(fixture.tree);
+        assert_terminated(&fixture.tasklist, &fixture.taskkill, pid).await;
+    }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while running(child_pid) {
-            if Instant::now() >= deadline {
-                let _ = Command::new(&tasklist)
-                    .args(["/PID", &child_pid.to_string(), "/T", "/F"])
-                    .status();
-                panic!("drop left descendant {child_pid} alive");
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn reclaim_kills_descendant_after_leader_is_reaped() {
+        use self::windows_fixture::{
+            assert_terminated, running, spawn_reaped_leader_with_sleeping_descendant,
+        };
+        use super::super::{
+            AbortObservation, Cleanup, ReclaimBudget, ReclaimClass, ReclaimReason, ReclaimRequest,
+            TreeExit,
+        };
+
+        let fixture = spawn_reaped_leader_with_sleeping_descendant().await;
+        let pid = fixture.descendant_pid;
+        assert!(
+            running(&fixture.tasklist, pid),
+            "descendant {pid} was not live before reclaim"
+        );
+
+        let proof = fixture
+            .tree
+            .reclaim(ReclaimRequest {
+                reason: ReclaimReason::Shutdown,
+                abort: AbortObservation::NotRequested,
+                budget: ReclaimBudget::default(),
+            })
+            .await;
+
+        assert_eq!(proof.tree_exit, TreeExit::Unverified);
+        assert_eq!(proof.class(), ReclaimClass::Unverified);
+        assert_eq!(
+            proof.cleanup,
+            Cleanup::Done {
+                escalated_to_kill: true
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        );
+        assert_terminated(&fixture.tasklist, &fixture.taskkill, pid).await;
     }
 }
 

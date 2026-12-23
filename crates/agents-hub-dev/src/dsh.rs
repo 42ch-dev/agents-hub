@@ -140,11 +140,19 @@ fn render_dump_config(config: &DshModelConfig) -> String {
     )
 }
 
-fn dsh_wrapper_script(real: &std::path::Path, profile: &str, dump_config: &str) -> String {
+const PRIVATE_HOME_DIR: &str = "dsh-home";
+
+fn dsh_wrapper_script(
+    real: &std::path::Path,
+    root: &std::path::Path,
+    profile: &str,
+    dump_config: &str,
+) -> String {
     let real = shell_quote(&real.to_string_lossy());
+    let dir = shell_quote(&root.join(PRIVATE_HOME_DIR).to_string_lossy());
     let dump_config = shell_quote(dump_config);
     format!(
-        "#!/bin/sh\nset -e\npath=\"$PATH\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--dump-config\" ]; then\n    printf '%s\\n' {dump_config}\n    exit 0\n  fi\n  if [ \"$arg\" = \"--version\" ] || [ \"$arg\" = \"-v\" ]; then\n    exec {real} \"$@\"\n  fi\ndone\ndir=\"$DSH_ATTEMPT_DIR\"\nattempt_id=\"$DSH_ATTEMPT_ID\"\nmkdir -p \"$dir/profiles/sdk\"\nchmod 700 \"$dir/profiles\" \"$dir/profiles/sdk\" 2>/dev/null || true\numask 077\ncat > \"$dir/profiles/sdk/cordis.patch.yml\" <<'__AGENTS_HUB_DEV_PROFILE_EOF__'\n{profile}\n__AGENTS_HUB_DEV_PROFILE_EOF__\nchmod 600 \"$dir/profiles/sdk/cordis.patch.yml\" 2>/dev/null || true\nexec /usr/bin/env -i HOME=\"$dir\" DSH_HOME=\"$dir\" PATH=\"$path\" DSH_ATTEMPT_DIR=\"$dir\" DSH_ATTEMPT_ID=\"$attempt_id\" {real} \"$@\"\n"
+        "#!/bin/sh\nset -e\npath=\"$PATH\"\ndir={dir}\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--dump-config\" ]; then\n    printf '%s\\n' {dump_config}\n    exit 0\n  fi\n  if [ \"$arg\" = \"--version\" ] || [ \"$arg\" = \"-v\" ]; then\n    exec /usr/bin/env -i HOME=\"$dir\" DSH_HOME=\"$dir\" PATH=\"$path\" {real} \"$@\"\n  fi\ndone\numask 077\nmkdir -p \"$dir/profiles/sdk\"\nchmod 700 \"$dir\" \"$dir/profiles\" \"$dir/profiles/sdk\"\ncat > \"$dir/profiles/sdk/cordis.patch.yml\" <<'__AGENTS_HUB_DEV_PROFILE_EOF__'\n{profile}\n__AGENTS_HUB_DEV_PROFILE_EOF__\nchmod 600 \"$dir/profiles/sdk/cordis.patch.yml\"\nexec /usr/bin/env -i HOME=\"$dir\" DSH_HOME=\"$dir\" PATH=\"$path\" {real} \"$@\"\n"
     )
 }
 
@@ -229,6 +237,7 @@ impl Driver for DshLoopbackDriver {
         let dir = tempfile::tempdir().map_err(|_| refused("DSH wrapper directory failed"))?;
         let script = dsh_wrapper_script(
             &original.canonical,
+            dir.path(),
             &render_profile(&self.config),
             &render_dump_config(&self.config),
         );
@@ -247,6 +256,7 @@ impl Driver for DshLoopbackDriver {
         let dir = tempfile::tempdir().map_err(|_| refused("DSH wrapper directory failed"))?;
         let script = dsh_wrapper_script(
             &original.canonical,
+            dir.path(),
             &render_profile(&self.config),
             &render_dump_config(&self.config),
         );
@@ -335,5 +345,94 @@ mod tests {
         for forbidden in ["apikey", "apikeyenv", "credential", "fallback", "deepseek"] {
             assert!(!lower.contains(forbidden), "profile contains {forbidden}");
         }
+    }
+
+    #[test]
+    fn generated_wrapper_uses_approved_private_home_without_attempt_env() {
+        let root = tempfile::tempdir().expect("wrapper root");
+        let real = std::path::Path::new("/opt/agents-hub/bin/dsh");
+        let script = dsh_wrapper_script(real, root.path(), "profile-body", "dump-body");
+        for forbidden in ["DSH_ATTEMPT_DIR", "DSH_ATTEMPT_ID"] {
+            assert!(!script.contains(forbidden), "wrapper contains {forbidden}");
+        }
+        let home = shell_quote(&root.path().join("dsh-home").to_string_lossy());
+        assert!(script.contains(&format!("dir={home}")));
+        assert!(script.contains("umask 077"));
+        assert!(script.contains("mkdir -p \"$dir/profiles/sdk\""));
+        assert!(script.contains("chmod 700 \"$dir\" \"$dir/profiles\" \"$dir/profiles/sdk\""));
+        assert!(script.contains("chmod 600 \"$dir/profiles/sdk/cordis.patch.yml\""));
+        assert!(script.contains(
+            "exec /usr/bin/env -i HOME=\"$dir\" DSH_HOME=\"$dir\" PATH=\"$path\" '/opt/agents-hub/bin/dsh' \"$@\""
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_wrapper_writes_private_profile_and_scrubs_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let root = tempfile::tempdir().expect("wrapper root");
+        let config = loopback_config("http://127.0.0.1:8080/v1");
+        let profile = render_profile(&config);
+        let dump_config = render_dump_config(&config);
+        let script = dsh_wrapper_script(
+            std::path::Path::new("/usr/bin/env"),
+            root.path(),
+            &profile,
+            &dump_config,
+        );
+        let program = write_wrapper(root.path(), &script).expect("wrapper program");
+        let output = Command::new(&program)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("DSH_ATTEMPT_DIR", "/tmp/forbidden-attempt")
+            .env("DSH_ATTEMPT_ID", "forbidden-attempt-id")
+            .output()
+            .expect("run wrapper");
+        assert!(
+            output.status.success(),
+            "wrapper failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let home = root.path().join("dsh-home");
+        assert_eq!(
+            std::fs::metadata(&home)
+                .expect("private home")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let profile_path = home.join("profiles/sdk/cordis.patch.yml");
+        assert_eq!(
+            std::fs::metadata(&profile_path)
+                .expect("profile")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&profile_path).expect("profile text"),
+            format!("{profile}\n")
+        );
+        let env: std::collections::BTreeMap<String, String> = String::from_utf8(output.stdout)
+            .expect("utf8 env")
+            .lines()
+            .filter_map(|line| {
+                line.split_once('=')
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            })
+            .collect();
+        let home_text = home.to_string_lossy().into_owned();
+        assert_eq!(
+            env,
+            std::collections::BTreeMap::from([
+                ("HOME".to_owned(), home_text.clone()),
+                ("DSH_HOME".to_owned(), home_text),
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ])
+        );
     }
 }

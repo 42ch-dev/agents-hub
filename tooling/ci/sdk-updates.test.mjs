@@ -38,7 +38,7 @@ test('compareSemver orders numerically across segments', () => {
   assert.equal(compareSemver('2.1.9', '2.1.10'), -1);
   assert.equal(compareSemver('2.3.4', '2.3.5'), -1);
   assert.equal(compareSemver('3.4.5', '3.4.5'), 0);
-  assert.equal(compareSemver('5.10.0', '5.9.99'), 1);
+  assert.equal(compareSemver('99.10.0', '99.9.99'), 1);
   assert.throws(() => compareSemver('1.0.0-alpha.1', '1.0.0'));
 });
 

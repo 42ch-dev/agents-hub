@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs;
 use std::future::Future;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -13,11 +12,11 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    Attestation, Capabilities, CapabilitySupport, Destination, Driver, DriverId, FrameSink,
-    McpServer, McpTransport, PermissionMode, ProbeReport, ProfileBinding, PureReasoning,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, VerifiedRuntime,
+    Capabilities, CapabilitySupport, Destination, Driver, DriverId, FrameSink, McpServer,
+    McpTransport, PermissionMode, ProbeReport, ProfileBinding, PureReasoning, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile,
+    StopReason, StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,
@@ -25,7 +24,7 @@ use agents_hub_dev::supervise::{
 };
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::sync::{MutexGuard, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -127,6 +126,8 @@ fn fixture_protocol(fixture: FixtureKind) -> &'static str {
         FixtureKind::Claude => "claude",
         FixtureKind::Dsh => "dsh",
         FixtureKind::OmpRpc => "omp-rpc",
+        FixtureKind::PiRpc => "pi-rpc",
+        FixtureKind::OmpStructuredShot => "omp-structured-shot",
     }
 }
 
@@ -150,12 +151,15 @@ fn fixture_name(fixture: FixtureKind) -> &'static str {
         FixtureKind::Claude => "claude",
         FixtureKind::Dsh => "dsh",
         FixtureKind::OmpRpc => "omp-rpc",
+        FixtureKind::PiRpc => "pi-rpc",
+        FixtureKind::OmpStructuredShot => "omp-structured-shot",
     }
 }
 
 fn fixture_profile(fixture: FixtureKind) -> SessionProfile {
     match fixture {
         FixtureKind::OmpRpc => SessionProfile::PureReasoning,
+        FixtureKind::OmpStructuredShot => SessionProfile::StructuredShot,
         _ => SessionProfile::Agentic,
     }
 }
@@ -170,10 +174,13 @@ fn sub_suite(
         config: ConformanceConfig {
             fixture,
             driver: match fixture {
+                FixtureKind::Acp => DriverId::Acp,
                 FixtureKind::Codex => DriverId::Codex,
+                FixtureKind::Claude => DriverId::Claude,
                 FixtureKind::Dsh => DriverId::Dsh,
                 FixtureKind::OmpRpc => DriverId::OmpRpc,
-                _ => DriverId::Acp,
+                FixtureKind::PiRpc => DriverId::PiRpc,
+                FixtureKind::OmpStructuredShot => DriverId::OmpStructuredShot,
             },
             stream_frames: suite.config.stream_frames,
             deadline,
@@ -189,16 +196,18 @@ fn build_runtime(
     temp: &TempDir,
     extra: &[(&str, &str)],
 ) -> Result<(RuntimeHandle, RuntimeRegistry), Refusal> {
+    let prompt_count = temp
+        .path()
+        .join("prompt-count")
+        .to_string_lossy()
+        .into_owned();
     let mut args = vec![
         "--internal-fixture".to_owned(),
         fixture_protocol(suite.config.fixture).to_owned(),
         "--plan".to_owned(),
         plan.to_owned(),
         "--prompt-count-file".to_owned(),
-        temp.path()
-            .join("prompt-count")
-            .to_string_lossy()
-            .into_owned(),
+        prompt_count.clone(),
     ];
     for (flag, value) in extra {
         args.push((*flag).to_owned());
@@ -211,15 +220,42 @@ fn build_runtime(
             sdk: Sdk::Codex,
             args: args.clone(),
         },
+        FixtureKind::Claude => Transport::NativeSdk {
+            sdk: Sdk::Claude,
+            args: Vec::new(),
+        },
         FixtureKind::Dsh => Transport::NativeSdk {
             sdk: Sdk::Dsh,
             args: Vec::new(),
         },
-        FixtureKind::OmpRpc => Transport::Rpc {
-            protocol: "omp-rpc".to_owned(),
+        FixtureKind::OmpRpc => {
+            let scenario = fs::read_to_string(temp.path().join("fixture-scenario"))
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| match plan {
+                    "cancel" => "cancel".to_owned(),
+                    "hang" | "timeout" => "timeout-result".to_owned(),
+                    _ => "positive".to_owned(),
+                });
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: vec![
+                    "--plan".to_owned(),
+                    scenario,
+                    "--prompt-count-file".to_owned(),
+                    prompt_count,
+                ],
+            }
+        }
+        FixtureKind::PiRpc => Transport::Rpc {
+            protocol: "pi-rpc".to_owned(),
             args: Vec::new(),
         },
-        FixtureKind::Claude => return Err(Refusal::Unsupported),
+        FixtureKind::OmpStructuredShot => Transport::Headless {
+            protocol: "omp-headless".to_owned(),
+            args: Vec::new(),
+        },
     };
     let verified = VerifiedRuntime::verify(
         format!("conformance-{}", fixture_protocol(suite.config.fixture)),
@@ -243,16 +279,17 @@ fn write_fixture_scenario(
     temp: &TempDir,
     extra: &[(&str, &str)],
 ) -> Result<(), Refusal> {
+    let stream_scenario = || {
+        let frames = extra
+            .iter()
+            .find_map(|(flag, value)| (*flag == "--frames").then_some(*value))
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(4);
+        format!("stream-{frames}")
+    };
     let scenario = match fixture {
         FixtureKind::Dsh => match plan {
-            "stream" => {
-                let frames = extra
-                    .iter()
-                    .find_map(|(flag, value)| (*flag == "--frames").then_some(*value))
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(4);
-                format!("stream-{frames}")
-            }
+            "stream" => stream_scenario(),
             "cancel" => "cancel".to_owned(),
             "hang" | "timeout" => "silent-after-receipt".to_owned(),
             "basic" => "positive".to_owned(),
@@ -264,7 +301,20 @@ fn write_fixture_scenario(
             "hang" | "timeout" => "timeout-result".to_owned(),
             _ => return Err(Refusal::InvalidInput),
         },
-        _ => return Ok(()),
+        FixtureKind::Claude | FixtureKind::PiRpc => match plan {
+            "stream" => stream_scenario(),
+            "cancel" => "cancel".to_owned(),
+            "hang" | "timeout" => "timeout".to_owned(),
+            "basic" => "basic".to_owned(),
+            _ => return Err(Refusal::InvalidInput),
+        },
+        FixtureKind::OmpStructuredShot => match plan {
+            "stream" | "basic" => "success".to_owned(),
+            "cancel" => "cancel".to_owned(),
+            "hang" | "timeout" => "hang".to_owned(),
+            _ => return Err(Refusal::InvalidInput),
+        },
+        FixtureKind::Acp | FixtureKind::Codex => return Ok(()),
     };
     fs::write(temp.path().join("fixture-scenario"), scenario).map_err(|_| Refusal::Internal)
 }
@@ -290,148 +340,13 @@ async fn open_scenario(
     open_driver(suite, &runtime, &registry, temp).await
 }
 
-static OMP_TMPDIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct TmpdirBridge {
-    saved: Option<OsString>,
-    active: bool,
-    _lock: Option<MutexGuard<'static, ()>>,
-}
-
-impl TmpdirBridge {
-    fn restore(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        // SAFETY: every TMPDIR mutation for OmpRpc fixtures holds OMP_TMPDIR_LOCK;
-        // this guard restores the value before releasing that lock.
-        unsafe {
-            match self.saved.take() {
-                Some(value) => std::env::set_var("TMPDIR", value),
-                None => std::env::remove_var("TMPDIR"),
-            }
-        }
-        self._lock.take();
-    }
-}
-
-impl Drop for TmpdirBridge {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
-async fn enter_omp_tmpdir(dir: &Path) -> TmpdirBridge {
-    let lock = OMP_TMPDIR_LOCK.lock().await;
-    let saved = std::env::var_os("TMPDIR");
-    // SAFETY: OMP_TMPDIR_LOCK is held for the whole bridged session, so no
-    // concurrent TMPDIR mutation can race this write.
-    unsafe {
-        std::env::set_var("TMPDIR", dir);
-    }
-    TmpdirBridge {
-        saved,
-        active: true,
-        _lock: Some(lock),
-    }
-}
-
-struct TmpdirSession {
-    inner: Box<dyn Session>,
-    bridge: Mutex<Option<TmpdirBridge>>,
-}
-
-impl TmpdirSession {
-    fn release(&self) {
-        let mut bridge = self
-            .bridge
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        bridge.take();
-    }
-}
-
-impl Drop for TmpdirSession {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-impl Session for TmpdirSession {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self.inner.as_any()
-    }
-
-    fn id(&self) -> SessionHandle {
-        self.inner.id()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
-    }
-
-    fn attest<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<Attestation, Refused>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.inner.attest().await })
-    }
-
-    fn turn<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        request: TurnRequest,
-        sink: &'life1 mut dyn FrameSink,
-    ) -> Pin<Box<dyn Future<Output = Result<TurnOutcome, Refused>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.inner.turn(request, sink).await })
-    }
-
-    fn cancel<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), Refused>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.inner.cancel().await })
-    }
-
-    fn close<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Result<ReclaimProof, Refused>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let result = self.inner.close().await;
-            self.release();
-            result
-        })
-    }
-}
-
 async fn open_driver(
     suite: &Suite,
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     temp: &TempDir,
 ) -> Result<Box<dyn Session>, Refusal> {
-    let is_omp = suite.config.driver == DriverId::OmpRpc;
-    let bridge = if is_omp {
-        Some(enter_omp_tmpdir(temp.path()).await)
-    } else {
-        None
-    };
-    let opened = suite
+    suite
         .driver
         .open(
             runtime,
@@ -442,17 +357,7 @@ async fn open_driver(
                 .with_timeout(Some(suite.config.deadline)),
         )
         .await
-        .map_err(|error| error.code);
-    match opened {
-        Ok(session) => Ok(match bridge {
-            Some(bridge) => Box::new(TmpdirSession {
-                inner: session,
-                bridge: Mutex::new(Some(bridge)),
-            }),
-            None => session,
-        }),
-        Err(code) => Err(code),
-    }
+        .map_err(|error| error.code)
 }
 
 fn turn_request(fixture: FixtureKind, prompt: &str) -> Result<TurnRequest, Refusal> {
@@ -465,6 +370,10 @@ fn turn_request(fixture: FixtureKind, prompt: &str) -> Result<TurnRequest, Refus
                     .map_err(|error| error.code)?;
             Ok(TurnRequest::PureReasoning(pure))
         }
+        FixtureKind::OmpStructuredShot => Ok(TurnRequest::StructuredShot(StructuredShotTask::new(
+            prompt.to_owned(),
+            json!({"type": "object"}),
+        ))),
         _ => Ok(TurnRequest::Agentic {
             prompt: prompt.to_owned(),
         }),
@@ -756,7 +665,11 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
 async fn check_streaming(suite: &Suite) -> CheckOutcome {
     let name = CheckName::Streaming;
     let frames = suite.config.stream_frames;
-    if suite.config.fixture != FixtureKind::OmpRpc && !(4..=4096).contains(&frames) {
+    if !matches!(
+        suite.config.fixture,
+        FixtureKind::OmpRpc | FixtureKind::OmpStructuredShot
+    ) && !(4..=4096).contains(&frames)
+    {
         return CheckOutcome::fail(
             name,
             Refusal::InvalidInput,
@@ -798,10 +711,19 @@ async fn stream_pipeline(
         return Err(Refusal::ProtocolError);
     }
     let observed = sink.frames();
-    if suite.config.fixture == FixtureKind::OmpRpc {
-        if observed.len() != 1
-            || !matches!(&observed[0], TurnFrame::Text { delta } if delta == "assistant-ok")
-        {
+    if matches!(
+        suite.config.fixture,
+        FixtureKind::OmpRpc | FixtureKind::OmpStructuredShot
+    ) {
+        let expected_frame = match (&suite.config.fixture, observed.as_slice()) {
+            (FixtureKind::OmpRpc, [TurnFrame::Text { delta }]) => delta == "assistant-ok",
+            (FixtureKind::OmpStructuredShot, [TurnFrame::Text { delta }]) => {
+                serde_json::from_str::<serde_json::Value>(delta)
+                    .is_ok_and(|value| value == json!({"answer": "structured-ok"}))
+            }
+            _ => false,
+        };
+        if !expected_frame {
             return Err(Refusal::ProtocolError);
         }
         let serialized = serde_json::to_string(&observed).map_err(|_| Refusal::Internal)?;
@@ -859,9 +781,11 @@ async fn stream_pipeline(
 fn expected_stream_kinds(fixture: FixtureKind, frames: usize) -> Vec<&'static str> {
     let cycle: &[&str] = match fixture {
         FixtureKind::Acp => &["text", "thought", "tool_call", "status"],
+        FixtureKind::PiRpc => &["text", "thought"],
         FixtureKind::Codex | FixtureKind::Claude | FixtureKind::Dsh | FixtureKind::OmpRpc => {
             &["text", "thought", "tool_call", "tool_call_update"]
         }
+        FixtureKind::OmpStructuredShot => &["text"],
     };
     (0..frames)
         .map(|index| cycle[index % cycle.len()])
@@ -906,8 +830,11 @@ async fn check_cancel(suite: &Suite) -> CheckOutcome {
             return CheckOutcome::fail(name, code, vec![format!("open={}", code.as_str())]);
         }
     };
-    if suite.config.fixture == FixtureKind::OmpRpc {
-        return cancel_omp(suite, name, session, &temp).await;
+    if matches!(
+        suite.config.fixture,
+        FixtureKind::OmpRpc | FixtureKind::OmpStructuredShot
+    ) {
+        return cancel_quiet_fixture(suite, name, session, &temp).await;
     }
     let request = match turn_request(suite.config.fixture, "cancel") {
         Ok(request) => request,
@@ -964,13 +891,14 @@ async fn check_cancel(suite: &Suite) -> CheckOutcome {
     combine_after_close(name, pipeline, close)
 }
 
-async fn cancel_omp(
+async fn cancel_quiet_fixture(
     suite: &Suite,
     name: CheckName,
     session: Arc<dyn Session>,
     temp: &TempDir,
 ) -> CheckOutcome {
-    let request = match turn_request(FixtureKind::OmpRpc, "cancel") {
+    let fixture = suite.config.fixture;
+    let request = match turn_request(fixture, "cancel") {
         Ok(request) => request,
         Err(code) => {
             let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
@@ -1010,9 +938,11 @@ async fn cancel_omp(
             .await
             .map_err(|_| Refusal::Timeout)?
             .map_err(|_| Refusal::Internal)?;
-        let error = joined.expect_err("cancelled omp turn refuses with CANCELLED");
-        if error.code != Refusal::Cancelled {
-            return Err(Refusal::ProtocolError);
+        match (fixture, joined) {
+            (FixtureKind::OmpRpc, Err(error)) if error.code == Refusal::Cancelled => {}
+            (FixtureKind::OmpStructuredShot, Ok(outcome))
+                if outcome.stop == StopReason::Cancelled => {}
+            _ => return Err(Refusal::ProtocolError),
         }
         let prompts = prompt_count(temp);
         if prompts != 1 {
@@ -1113,6 +1043,51 @@ fn judge_timeout(
 fn timeout_target(suite: &Suite) -> Result<Suite, &'static str> {
     let deadline = suite.config.deadline;
     match suite.config.fixture {
+        FixtureKind::Acp => {
+            #[cfg(feature = "acp")]
+            {
+                Ok(sub_suite(
+                    suite,
+                    FixtureKind::Acp,
+                    ActiveDriver::Acp(agents_hub::AcpDriver::new()),
+                    deadline,
+                ))
+            }
+            #[cfg(not(feature = "acp"))]
+            {
+                Err("driver feature disabled: acp")
+            }
+        }
+        FixtureKind::Codex => {
+            #[cfg(feature = "codex")]
+            {
+                Ok(sub_suite(
+                    suite,
+                    FixtureKind::Codex,
+                    ActiveDriver::Codex(agents_hub::CodexDriver),
+                    deadline,
+                ))
+            }
+            #[cfg(not(feature = "codex"))]
+            {
+                Err("driver feature disabled: codex")
+            }
+        }
+        FixtureKind::Claude => {
+            #[cfg(feature = "claude")]
+            {
+                Ok(sub_suite(
+                    suite,
+                    FixtureKind::Claude,
+                    ActiveDriver::Claude(agents_hub::ClaudeDriver),
+                    deadline,
+                ))
+            }
+            #[cfg(not(feature = "claude"))]
+            {
+                Err("driver feature disabled: claude")
+            }
+        }
         FixtureKind::Dsh => {
             #[cfg(feature = "dsh")]
             {
@@ -1150,8 +1125,35 @@ fn timeout_target(suite: &Suite) -> Result<Suite, &'static str> {
                 Err("driver feature disabled: omp-rpc")
             }
         }
-        FixtureKind::Acp | FixtureKind::Codex | FixtureKind::Claude => {
-            Err("driver has no configurable timeout")
+        FixtureKind::PiRpc => {
+            #[cfg(feature = "pi-rpc")]
+            {
+                Ok(sub_suite(
+                    suite,
+                    FixtureKind::PiRpc,
+                    ActiveDriver::PiRpc(agents_hub::PiRpcDriver::new()),
+                    deadline,
+                ))
+            }
+            #[cfg(not(feature = "pi-rpc"))]
+            {
+                Err("driver feature disabled: pi-rpc")
+            }
+        }
+        FixtureKind::OmpStructuredShot => {
+            #[cfg(feature = "omp-structured-shot")]
+            {
+                Ok(sub_suite(
+                    suite,
+                    FixtureKind::OmpStructuredShot,
+                    ActiveDriver::OmpStructuredShot(agents_hub::OmpStructuredShotDriver::new()),
+                    deadline,
+                ))
+            }
+            #[cfg(not(feature = "omp-structured-shot"))]
+            {
+                Err("driver feature disabled: omp-structured-shot")
+            }
         }
     }
 }

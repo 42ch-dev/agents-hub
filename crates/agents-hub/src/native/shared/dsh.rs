@@ -49,7 +49,6 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     kill_grace: Duration::from_millis(500),
     poll: Duration::from_millis(10),
 };
-const SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
 const SERVER_IDENTITY: &str = "deepseek-harness-sdk-runtime";
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 
@@ -59,6 +58,27 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
         message: message.into(),
         source: None,
     }
+}
+
+fn mint_session_id() -> Result<String, Refused> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| {
+        refused(
+            Refusal::Internal,
+            "DSH session identity could not be generated",
+        )
+    })?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut id = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        use std::fmt::Write as _;
+        write!(id, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    Ok(id)
 }
 
 fn protocol_error(message: impl Into<String>) -> Refused {
@@ -163,13 +183,21 @@ impl Default for Timeouts {
 }
 
 fn create_run_dir() -> Result<PathBuf, Refused> {
-    use std::os::unix::fs::DirBuilderExt;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let base = std::env::temp_dir();
     for _ in 0..100 {
         let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = base.join(format!("dsh-attempt-{}-{nonce}", std::process::id()));
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => break,
@@ -922,7 +950,6 @@ impl Drop for AttemptDir {
 struct Connected {
     client: Client,
     tree: ProcessTree,
-    attempt_dir: AttemptDir,
 }
 
 fn initialize_params(cwd: &Path, provider: &str, model: &str) -> InitializeParams {
@@ -935,34 +962,21 @@ fn initialize_params(cwd: &Path, provider: &str, model: &str) -> InitializeParam
     }
 }
 
-fn build_spawn_env(attempt_dir: &Path, attempt_id: &str) -> Vec<(String, OsString)> {
-    vec![
-        (
-            "DSH_ATTEMPT_DIR".to_owned(),
-            attempt_dir.as_os_str().to_owned(),
-        ),
-        ("DSH_ATTEMPT_ID".to_owned(), OsString::from(attempt_id)),
-    ]
-}
-
 async fn spawn_connected(
     verified: &VerifiedRuntime,
     cwd: &Path,
-    attempt_id: &str,
     session_id: impl Into<String>,
     timeouts: ClientTimeouts,
     resolved: (&str, &str),
     launch_args: &[String],
 ) -> Result<Connected, Refused> {
     let (resolved_provider, resolved_model) = resolved;
-    let attempt_dir = AttemptDir::new()?;
     let args: Vec<OsString> = launch_args.iter().map(OsString::from).collect();
-    let env = build_spawn_env(attempt_dir.path(), attempt_id);
     let spec = SpawnSpec {
         program: verified.canonical.as_path(),
         args: &args,
         cwd,
-        env: &env,
+        env: &[],
         stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: StdioMode::Piped,
@@ -990,7 +1004,6 @@ async fn spawn_connected(
             resolved_model,
         ),
         tree,
-        attempt_dir,
     })
 }
 
@@ -1097,29 +1110,23 @@ impl Driver for DshDriver {
             ExtraArgPolicy::Refuse,
         )?;
         let cwd = std::env::temp_dir();
-        let attempt_id = SessionHandle::mint();
+        let session_id = mint_session_id()?;
         let (resolved_provider, resolved_model) = resolve_model(&verified, None).await?;
         let connected = spawn_connected(
             &verified,
             &cwd,
-            attempt_id.as_str(),
-            SESSION_ID,
+            session_id,
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
             &launch_args,
         )
         .await?;
-        let Connected {
-            mut client,
-            tree,
-            attempt_dir,
-        } = connected;
+        let Connected { mut client, tree } = connected;
         let result = client.initialize(&cwd).await;
         let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
         client.stop_stderr().await;
         drop(client);
         let reclaim = ensure_reclaimed(&proof);
-        drop(attempt_dir);
         reclaim?;
         result?;
         let support = support_levels().narrowed(&Capabilities {
@@ -1136,7 +1143,7 @@ impl Driver for DshDriver {
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
-            host_auth: HostAuthStatus::Ready,
+            host_auth: HostAuthStatus::Unobserved,
             handshake: started.elapsed(),
         })
     }
@@ -1206,28 +1213,23 @@ impl DshDriver {
             ));
         }
         let handle = SessionHandle::mint();
+        let session_id = mint_session_id()?;
         let (resolved_provider, resolved_model) =
             resolve_model(&verified, options.model.as_ref()).await?;
         let connected = spawn_connected(
             &verified,
             &cwd,
-            handle.as_str(),
-            SESSION_ID,
+            session_id,
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
             &launch_args,
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
-        let Connected {
-            client,
-            tree,
-            attempt_dir,
-        } = connected;
+        let Connected { client, tree } = connected;
         Ok(DshSession {
             client: AsyncMutex::new(client),
             tree: AsyncMutex::new(Some(tree)),
-            attempt_dir: std::sync::Mutex::new(Some(attempt_dir)),
             cwd,
             initialized: AtomicBool::new(false),
             handle,
@@ -1430,7 +1432,6 @@ async fn run_turn(
 pub struct DshSession {
     client: AsyncMutex<Client>,
     tree: AsyncMutex<Option<ProcessTree>>,
-    attempt_dir: std::sync::Mutex<Option<AttemptDir>>,
     cwd: PathBuf,
     initialized: AtomicBool,
     handle: SessionHandle,
@@ -1449,12 +1450,6 @@ impl DshSession {
     /// Returns the final reclaim proof after cancellation, a failed turn, or close.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
         self.close_proof.lock().await.clone()
-    }
-
-    fn clear_attempt_dir(&self) {
-        if let Ok(mut guard) = self.attempt_dir.lock() {
-            *guard = None;
-        }
     }
 
     async fn run_turn_locked(
@@ -1538,7 +1533,6 @@ impl Session for DshSession {
                 self.client.lock().await.stop_stderr().await;
                 *self.close_proof.lock().await = Some(proof.clone());
                 let reclaim = ensure_reclaimed(&proof);
-                self.clear_attempt_dir();
                 if let Err(error) = reclaim {
                     turn_result = Err(error);
                 }
@@ -1617,7 +1611,6 @@ impl Session for DshSession {
         self.client.lock().await.stop_stderr().await;
         *self.close_proof.lock().await = Some(proof.clone());
         let reclaim = ensure_reclaimed(&proof);
-        self.clear_attempt_dir();
         reclaim?;
         Ok(proof)
     }
@@ -1627,13 +1620,16 @@ impl Session for DshSession {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn verified_script(dir: &Path, name: &str, body: &str) -> VerifiedRuntime {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = dir.join(name);
         std::fs::write(&path, body).expect("write script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod script");
+        }
         VerifiedRuntime::verify(
             "dsh".to_owned(),
             vec![crate::ProfileBinding {
@@ -1769,6 +1765,7 @@ other:
         assert_eq!(parse_dsh_default_model("id: unrelated\n"), None);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resolve_model_uses_caller_pair_without_dump_config() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1786,6 +1783,7 @@ other:
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resolve_model_falls_back_to_dump_config_and_merges_partial_selection() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1824,6 +1822,7 @@ EOF
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resolve_model_returns_sanitized_probe_failed_on_dump_config_errors() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1856,13 +1855,114 @@ EOF
         assert!(error.message.contains("timed out"));
     }
 
-    #[test]
-    fn spawn_env_contains_only_attempt_variables() {
+    #[cfg(unix)]
+    const UUID_V4_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+if "--dump-config" in sys.argv:
+    print("- id: agent-default-model")
+    print("  name: '@deepseek-ai/dsh-agent-default-model'")
+    print("  config:")
+    print("    provider: fixture-provider")
+    print("    model: fixture-model")
+    sys.exit(0)
+log = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session-ids.log")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        request = json.loads(line)
+    except ValueError:
+        continue
+    method = request.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": request.get("id"), "result": {"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "fixture"}}}), flush=True)
+    elif method == "session/prompt":
+        session_id = request.get("params", {}).get("sessionId", "")
+        with open(log, "a") as handle:
+            handle.write(session_id + "\n")
+        print(json.dumps({"jsonrpc": "2.0", "id": request.get("id"), "result": {"messageId": "msg-1"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {"sessionId": session_id, "event": {"type": "agent/inbox/spliced", "data": {"inserted": [{"id": "msg-1"}]}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session.status", "params": {"sessionId": session_id, "status": "idle"}}), flush=True)
+"#;
+
+    #[cfg(unix)]
+    fn assert_uuid_v4(value: &str) {
+        assert_eq!(value.len(), 36, "{value}");
+        let bytes = value.as_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                assert_eq!(*byte, b'-', "{value}");
+            } else {
+                assert!(
+                    matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+                    "canonical lowercase hex: {value}"
+                );
+            }
+        }
+        assert_eq!(bytes[14], b'4', "version nibble: {value}");
+        assert!(
+            matches!(bytes[19], b'8' | b'9' | b'a' | b'b'),
+            "variant nibble: {value}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_reports_unobserved_host_auth() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let env = build_spawn_env(dir.path(), "attempt-1");
-        let mut keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
-        keys.sort_unstable();
-        assert_eq!(keys, ["DSH_ATTEMPT_DIR", "DSH_ATTEMPT_ID"]);
+        let verified = verified_script(dir.path(), "dsh-probe", UUID_V4_SCRIPT);
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let report = DshDriver::new()
+            .probe(&runtime, &registry, SessionProfile::Agentic)
+            .await
+            .expect("probe");
+        assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn consecutive_session_opens_mint_distinct_uuid_v4_ids() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(dir.path(), "dsh-session", UUID_V4_SCRIPT);
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = DshDriver::new();
+        let model =
+            ModelSelection::new("fixture-model").with_provider(Some("fixture-provider".to_owned()));
+        for index in 0..2 {
+            let cwd = dir.path().join(format!("run-{index}"));
+            std::fs::create_dir_all(&cwd).expect("cwd");
+            let session = driver
+                .open_session(
+                    &runtime,
+                    &registry,
+                    SessionOptions::new(cwd).with_model(Some(model.clone())),
+                )
+                .await
+                .expect("open session");
+            let mut frames = Vec::new();
+            let outcome = session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "hello".to_owned(),
+                    },
+                    &mut frames,
+                )
+                .await
+                .expect("turn");
+            assert_eq!(outcome.stop, StopReason::EndTurn);
+            session.close().await.expect("close session");
+        }
+        let log =
+            std::fs::read_to_string(dir.path().join("session-ids.log")).expect("session id log");
+        let ids: Vec<&str> = log.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_ne!(ids[0], ids[1]);
+        for id in ids {
+            assert_uuid_v4(id);
+        }
     }
 
     #[tokio::test]
@@ -1895,7 +1995,7 @@ EOF
             client_child.stdin.take().expect("client stdin"),
             stderr_task,
             client_timeouts(Timeouts::default()),
-            SESSION_ID,
+            mint_session_id().expect("session id"),
             "loopback",
             "loopback-model",
         );
@@ -1919,7 +2019,6 @@ EOF
         let session = DshSession {
             client: AsyncMutex::new(client),
             tree: AsyncMutex::new(None),
-            attempt_dir: std::sync::Mutex::new(None),
             cwd: PathBuf::new(),
             initialized: AtomicBool::new(false),
             handle: SessionHandle::mint(),
