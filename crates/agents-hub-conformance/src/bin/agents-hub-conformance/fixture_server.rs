@@ -800,27 +800,27 @@ fn run_dsh_runtime(args: &[String]) {
     let client_path = attempt_dir.join("dsh-ready.json");
     match scenario.as_str() {
         "missing-receipts" => {
-            publish_dsh_receipt(&server_path, &dsh_receipt(&attempt_id, launch_ns, 0));
+            publish_dsh_receipt(&server_path, &dsh_receipt(attempt_id, launch_ns, 0));
         }
         "foreign-receipts" => {
             publish_dsh_receipt(&server_path, &dsh_receipt("foreign", launch_ns, 0));
             publish_dsh_receipt(&client_path, &dsh_receipt("foreign", launch_ns, 0));
         }
         "closed-receipts" => {
-            publish_dsh_receipt(&server_path, &dsh_receipt(&attempt_id, launch_ns, 0));
-            publish_dsh_receipt(&client_path, &dsh_receipt(&attempt_id, launch_ns, 0));
+            publish_dsh_receipt(&server_path, &dsh_receipt(attempt_id, launch_ns, 0));
+            publish_dsh_receipt(&client_path, &dsh_receipt(attempt_id, launch_ns, 0));
             let _ = fs::write(attempt_dir.join("dsh-closed.json"), "{}");
         }
         "late-receipts" => {
             publish_dsh_receipt(
                 &server_path,
-                &dsh_receipt(&attempt_id, launch_ns, 16_000_000_000),
+                &dsh_receipt(attempt_id, launch_ns, 16_000_000_000),
             );
-            publish_dsh_receipt(&client_path, &dsh_receipt(&attempt_id, launch_ns, 0));
+            publish_dsh_receipt(&client_path, &dsh_receipt(attempt_id, launch_ns, 0));
         }
         _ => {
-            publish_dsh_receipt(&server_path, &dsh_receipt(&attempt_id, launch_ns, 0));
-            publish_dsh_receipt(&client_path, &dsh_receipt(&attempt_id, launch_ns, 0));
+            publish_dsh_receipt(&server_path, &dsh_receipt(attempt_id, launch_ns, 0));
+            publish_dsh_receipt(&client_path, &dsh_receipt(attempt_id, launch_ns, 0));
         }
     }
     let stdin = std::io::stdin();
