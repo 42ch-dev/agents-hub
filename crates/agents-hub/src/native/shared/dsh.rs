@@ -51,6 +51,8 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
 };
 const SERVER_IDENTITY: &str = "deepseek-harness-sdk-runtime";
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
+const MAX_RETAINED_NOTIFICATIONS: usize = 1024;
+const MAX_RETAINED_NOTIFICATION_BYTES: usize = 4 * 1024 * 1024;
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
@@ -708,7 +710,8 @@ struct Client {
     stderr_task: Option<JoinHandle<()>>,
     timeouts: ClientTimeouts,
     next_id: u64,
-    notifications: std::collections::VecDeque<deepseek_harness_sdk::Notification>,
+    notifications: std::collections::VecDeque<(deepseek_harness_sdk::Notification, usize)>,
+    retained_notification_bytes: usize,
     session_id: String,
     provider: String,
     model: String,
@@ -753,6 +756,7 @@ impl Client {
             timeouts,
             next_id: 0,
             notifications: std::collections::VecDeque::new(),
+            retained_notification_bytes: 0,
             session_id: session_id.into(),
             provider: provider.into(),
             model: model.into(),
@@ -815,6 +819,13 @@ impl Client {
             loop {
                 match self.incoming.recv().await {
                     Some(Incoming::Frame(frame)) => {
+                        let frame_bytes = if capture_notifications {
+                            serde_json::to_vec(&frame)
+                                .map_err(|_| protocol_error("DSH notification frame size failed"))?
+                                .len()
+                        } else {
+                            0
+                        };
                         if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
                             return Err(protocol_error("invalid JSON-RPC version"));
                         }
@@ -837,7 +848,22 @@ impl Client {
                             }
                             IncomingFrame::Notification(notification) => {
                                 if capture_notifications {
-                                    self.notifications.push_back(notification);
+                                    if self.notifications.len() >= MAX_RETAINED_NOTIFICATIONS {
+                                        return Err(protocol_error(
+                                            "DSH pre-response notification count limit exceeded",
+                                        ));
+                                    }
+                                    if self
+                                        .retained_notification_bytes
+                                        .saturating_add(frame_bytes)
+                                        > MAX_RETAINED_NOTIFICATION_BYTES
+                                    {
+                                        return Err(protocol_error(
+                                            "DSH pre-response notification byte limit exceeded",
+                                        ));
+                                    }
+                                    self.retained_notification_bytes += frame_bytes;
+                                    self.notifications.push_back((notification, frame_bytes));
                                 }
                             }
                         }
@@ -883,7 +909,9 @@ impl Client {
     }
 
     async fn next_event(&mut self) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
-        if let Some(notification) = self.notifications.pop_front() {
+        if let Some((notification, bytes)) = self.notifications.pop_front() {
+            self.retained_notification_bytes =
+                self.retained_notification_bytes.saturating_sub(bytes);
             return Ok(Some(notification));
         }
         match self.incoming.recv().await {
@@ -2091,5 +2119,92 @@ for line in sys.stdin:
             assert_eq!(session.reclaim_proof().await, Some(failed.clone()));
         }
         let _ = client_child;
+    }
+
+    #[cfg(unix)]
+    async fn notification_test_client(
+        capacity: usize,
+    ) -> (
+        Client,
+        tokio::sync::mpsc::Sender<Incoming>,
+        tokio::process::Child,
+    ) {
+        let mut child = tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("cat fixture");
+        let stdin = child.stdin.take().expect("cat stdin");
+        let _stdout = child.stdout.take();
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+        let client = Client {
+            writer: JsonRpcLineTransport::new(tokio::io::empty(), stdin),
+            incoming: rx,
+            reader: tokio::spawn(async {}),
+            stderr_task: None,
+            timeouts: client_timeouts(Timeouts::default()),
+            next_id: 0,
+            notifications: std::collections::VecDeque::new(),
+            retained_notification_bytes: 0,
+            session_id: "test-session".to_owned(),
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+        };
+        (client, tx, child)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn await_response_bounds_retained_notifications_by_count_and_bytes() {
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "session.status",
+            "params": {"sessionId": "s", "status": "busy"}
+        });
+        let (mut client, tx, _child) =
+            notification_test_client(MAX_RETAINED_NOTIFICATIONS + 4).await;
+        for _ in 0..=MAX_RETAINED_NOTIFICATIONS {
+            tx.send(Incoming::Frame(notification.clone()))
+                .await
+                .expect("send notification");
+        }
+        tx.send(Incoming::Frame(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ))
+        .await
+        .expect("send response");
+        let error = client
+            .await_response(JsonRpcId::Number(1), true)
+            .await
+            .expect_err("notification count cap must fail closed");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(error.message.contains("notification"));
+        assert_eq!(client.notifications.len(), MAX_RETAINED_NOTIFICATIONS);
+        assert!(client.retained_notification_bytes <= MAX_RETAINED_NOTIFICATION_BYTES);
+
+        let (mut client, tx, _child) = notification_test_client(2).await;
+        let oversized = "x".repeat(MAX_RETAINED_NOTIFICATION_BYTES + 1);
+        tx.send(Incoming::Frame(json!({
+            "jsonrpc": "2.0",
+            "method": "session.event",
+            "params": {"sessionId": "s", "blob": oversized}
+        })))
+        .await
+        .expect("send oversized notification");
+        tx.send(Incoming::Frame(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ))
+        .await
+        .expect("send response");
+        let error = client
+            .await_response(JsonRpcId::Number(1), true)
+            .await
+            .expect_err("notification byte cap must fail closed");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(error.message.contains("notification"));
+        assert!(client.notifications.is_empty());
+        assert_eq!(client.retained_notification_bytes, 0);
     }
 }

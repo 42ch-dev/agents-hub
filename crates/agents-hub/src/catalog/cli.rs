@@ -15,6 +15,7 @@ use crate::supervise::{
 use crate::{ModelInfo, ProviderInfo, Refusal, Refused, VerifiedRuntime};
 
 const CLI_BUDGET: Duration = Duration::from_secs(10);
+const CLI_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const MAX_CLI_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OPENCODE_LINES: usize = 4096;
 
@@ -31,6 +32,17 @@ fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
         reason,
         abort: AbortObservation::NotRequested,
         budget: ReclaimBudget::default(),
+    }
+}
+
+async fn wait_child_bounded(
+    child: &mut tokio::process::Child,
+    budget: Duration,
+) -> Result<std::process::ExitStatus, Refused> {
+    match tokio::time::timeout(budget, child.wait()).await {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(_)) => Err(protocol_error("catalog CLI process wait failed")),
+        Err(_) => Err(protocol_error("catalog CLI process wait timed out")),
     }
 }
 
@@ -58,7 +70,7 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
         let proof = guard
             .reclaim(reclaim_request(ReclaimReason::Shutdown))
             .await;
-        let _ = child.wait().await;
+        let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
         return Err(classify_reclaim(
             proof,
             Refused {
@@ -86,14 +98,9 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
             let proof = guard
                 .reclaim(reclaim_request(ReclaimReason::Shutdown))
                 .await;
-            let status = match child.wait().await {
+            let status = match wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await {
                 Ok(status) => status,
-                Err(_) => {
-                    return Err(classify_reclaim(
-                        proof,
-                        protocol_error("catalog CLI process wait failed"),
-                    ));
-                }
+                Err(error) => return Err(classify_reclaim(proof, error)),
             };
             if !status.success() {
                 return Err(classify_reclaim(
@@ -108,12 +115,12 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
             let proof = guard
                 .reclaim(reclaim_request(ReclaimReason::Shutdown))
                 .await;
-            let _ = child.wait().await;
+            let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
             Err(classify_reclaim(proof, error))
         }
         Err(_) => {
             let proof = guard.reclaim(reclaim_request(ReclaimReason::Timeout)).await;
-            let _ = child.wait().await;
+            let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
             Err(classify_reclaim(
                 proof,
                 Refused {
@@ -370,6 +377,31 @@ exit 0
             std::fs::read_to_string(&marker).expect("reclaim ordering marker"),
             "unreaped\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_child_bounded_times_out_deterministically() {
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+        let error = wait_child_bounded(&mut child, Duration::from_millis(50))
+            .await
+            .expect_err("wait must be bounded");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.message, "catalog CLI process wait timed out");
+        let _ = child.kill().await;
+
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn sh");
+        let status = wait_child_bounded(&mut child, Duration::from_secs(2))
+            .await
+            .expect("child exits");
+        assert!(status.success());
     }
 
     #[test]

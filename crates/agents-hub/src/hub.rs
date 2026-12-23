@@ -643,8 +643,10 @@ impl AgentsHub {
 
     /// Opens a session, runs one turn, and always closes the session.
     ///
-    /// Returns the turn error if the turn fails (after still closing the session),
-    /// the close error if the turn succeeds and closing fails, or `(outcome, proof)`.
+    /// Returns the turn error if the turn fails and closing succeeds, the close
+    /// error if the turn succeeds and closing fails, or `(outcome, proof)`. If
+    /// both the turn and close fail, the close error is returned with the turn
+    /// error retained as message context and source.
     ///
     /// # Errors
     /// Returns any refusal from opening the session, running the turn, or closing it.
