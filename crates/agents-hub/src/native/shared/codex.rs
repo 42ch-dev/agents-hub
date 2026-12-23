@@ -1552,7 +1552,10 @@ mod tests {
             assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
             assert!(refusal.source.is_none());
             for secret in forbidden {
-                assert!(!refusal.message.contains(secret), "leaked {secret}");
+                assert!(
+                    !refusal.message.contains(secret),
+                    "leaked a forbidden sentinel"
+                );
             }
         };
 
@@ -1628,7 +1631,10 @@ mod tests {
         assert_eq!(failure.code, Refusal::ProtocolError);
         assert!(failure.source.is_none());
         for secret in forbidden {
-            assert!(!failure.message.contains(secret), "leaked {secret}");
+            assert!(
+                !failure.message.contains(secret),
+                "leaked a forbidden sentinel"
+            );
         }
     }
 
