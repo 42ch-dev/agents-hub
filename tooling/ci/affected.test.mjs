@@ -895,7 +895,8 @@ test('PR CI has no macOS job or gate and the macOS workflow runs only on main, s
   assert.ok(macos.includes('permissions:\n  contents: read\n'));
   assert.match(macos, /^concurrency:\n {2}group: [^\n]+\n {2}cancel-in-progress: false$/m);
   assert.match(macos, /^ {4}runs-on: macos-latest$/m);
-  assert.ok(macos.includes('cargo test --locked -p agents-hub --lib'));
+  assert.ok(macos.includes('cargo test --locked -p agents-hub -p agents-hub-fixtures --lib'));
+  assert.doesNotMatch(macos, /cargo test --locked -p agents-hub --lib/);
   assert.ok(macos.includes('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'));
   assert.ok(macos.includes('dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca'));
   assert.ok(macos.includes('Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'));
@@ -905,4 +906,57 @@ test('PR CI has no macOS job or gate and the macOS workflow runs only on main, s
   for (const line of macos.split('\n').filter((l) => l.trim().startsWith('uses:'))) {
     assert.match(line, /uses: [A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40} /, line);
   }
+});
+test('the Windows workflow runs the all-targets check and library tests strictly off PRs', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/windows.yml'), 'utf8');
+  assert.match(workflow, /^on:\n {2}push:\n {4}branches: \[main\]\n {2}schedule:\n {4}- cron: '[0-9 ]+ \* \* \*'\n {2}workflow_dispatch:$/m);
+  assert.doesNotMatch(workflow, /pull_request|merge_group/);
+  assert.ok(workflow.includes('permissions:\n  contents: read\n'));
+  assert.match(workflow, /^concurrency:\n {2}group: windows-\$\{\{ github\.ref \}\}\n {2}cancel-in-progress: false$/m);
+  assert.match(workflow, /^ {4}runs-on: windows-latest$/m);
+  assert.ok(workflow.includes('cargo check --locked -p agents-hub --all-targets --all-features'));
+  assert.ok(workflow.includes('cargo test --locked -p agents-hub --lib'));
+  for (const action of [
+    'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+    'dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca',
+    'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
+  ]) {
+    assert.ok(workflow.includes(action), action);
+  }
+  for (const line of workflow.split('\n').filter((l) => l.trim().startsWith('uses:'))) {
+    assert.match(line, /uses: [A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40} /, line);
+  }
+});
+
+test('the Nix workflow validates the locked flake and can generate a lock artifact strictly off PRs', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/nix.yml'), 'utf8');
+  assert.match(workflow, /^on:\n {2}push:\n {4}branches: \[main\]\n {2}schedule:\n {4}- cron: '[0-9 ]+ \* \* \*'\n {2}workflow_dispatch:\n {4}inputs:/m);
+  assert.doesNotMatch(workflow, /pull_request|merge_group/);
+  assert.ok(workflow.includes('permissions:\n  contents: read\n'));
+  assert.match(workflow, /^concurrency:\n {2}group: nix-\$\{\{ github\.ref \}\}\n {2}cancel-in-progress: false$/m);
+  assert.match(workflow, /^ {4}runs-on: ubuntu-latest$/m);
+  assert.ok(workflow.includes('update_lock:'));
+  assert.match(workflow, /type: boolean\n\s+default: false/);
+  assert.ok(workflow.includes('nix flake lock'));
+  assert.ok(workflow.includes('nix flake metadata --locked --json'));
+  assert.ok(workflow.includes('nix flake check --no-build'));
+  assert.ok(workflow.includes("nix develop --command sh -c 'rustc --version && node --version'"));
+  assert.ok(workflow.includes('path: flake.lock'));
+  for (const action of [
+    'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+    'DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa',
+    'DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7',
+    'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9',
+  ]) {
+    assert.ok(workflow.includes(action), action);
+  }
+  for (const line of workflow.split('\n').filter((l) => l.trim().startsWith('uses:'))) {
+    assert.match(line, /uses: [A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40} /, line);
+  }
+});
+test('the Nix flake selects Node 24 from the pinned nixpkgs input', () => {
+  const flake = readFileSync(join(ROOT, 'flake.nix'), 'utf8');
+  assert.ok(flake.includes('inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05"'));
+  assert.ok(flake.includes('nodejs_24'));
+  assert.doesNotMatch(flake, /nodejs_22/);
 });
