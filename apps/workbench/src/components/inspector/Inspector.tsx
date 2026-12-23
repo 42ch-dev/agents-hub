@@ -12,6 +12,7 @@ import type {
 import {
   adaptationCopy,
   bindingForProfile,
+  bindingsForProfile,
   capabilitySummary,
   capabilityTableRows,
   capabilityTasks,
@@ -168,8 +169,14 @@ export function Inspector(props: { store: WorkbenchStore }) {
   };
   const activeProfile = (): Profile =>
     resolveInspectorProfile(store.profileFilter(), selectedProfiles(), selectedAdaptationRow());
-  const activeBinding = (): ProfileBindingView | null =>
-    bindingForProfile(selectedAdaptationRow(), activeProfile(), store.selectedBinding());
+  const activeBinding = (): ProfileBindingView | null => {
+    const adaptation = selectedAdaptationRow();
+    const profile = activeProfile();
+    const candidates = bindingsForProfile(adaptation, profile);
+    const selected = store.selectedBinding();
+    const bindingId = candidates.some((row) => row.binding === selected) ? selected : null;
+    return bindingForProfile(adaptation, profile, bindingId);
+  };
   function bindingHostAuth(row: ProfileBindingView): ProfileBindingView["hostAuth"] {
     const result = store.probe();
     if (

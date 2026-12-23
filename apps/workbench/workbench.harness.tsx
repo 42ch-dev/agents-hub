@@ -787,7 +787,7 @@ function createScenarioHub(): AgentsHub {
           untrusted: [],
           adaptations: [
             makeAdaptation("codex", {
-              supportedProfiles: ["agentic"],
+              supportedProfiles: ["agentic", "pure_reasoning"],
               profileBindings: [
                 makeBinding("codex", "agentic", {
                   binding: "alpha",
@@ -801,6 +801,11 @@ function createScenarioHub(): AgentsHub {
                   driver: "codex",
                   supportsModelSelection: true,
                   supportsModelProvider: true,
+                  hostAuth: "ready",
+                }),
+                makeBinding("codex", "pure_reasoning", {
+                  binding: "gamma",
+                  driver: "omp_rpc",
                   hostAuth: "ready",
                 }),
               ],

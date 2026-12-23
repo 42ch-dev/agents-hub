@@ -4375,6 +4375,14 @@ test("Inspector binding metadata follows the Console binding selector", async ()
       "binding: beta · profile: agentic · driver: codex",
     { timeout: 5_000 },
   );
+  // Switching the Inspector profile filter must not reuse a Console binding id from another profile.
+  await app.press("id:profile-filter-pure_reasoning");
+  await app.waitUntil(
+    () =>
+      app.accessibility("id:inspector-binding-meta")?.name ===
+      "binding: gamma · profile: pure_reasoning · driver: omp_rpc",
+    { timeout: 5_000 },
+  );
 });
 
 test("ProbeResult renders probe hostAuth and supersedes stale discovery hostAuth guidance", async () => {
