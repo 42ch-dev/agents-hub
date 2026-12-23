@@ -47,10 +47,8 @@ jobs:
 # The judgement comes from tooling/ci/docs-only-gate.sh running the classifier
 # the BASE commit carries, never the head's copy, and it fails closed: an empty
 # change, a missing or invalid SHA, a git failure, a missing or failing base
-# classifier, or any other path is not pure documentation. While the gate itself
-# is being rolled out the base does not carry it yet; the job then applies the
-# same allowlist from this workflow definition, never from a file in the head's
-# tree. Each code lane skips only when the detector's job succeeded and its
+# classifier, or any other path is not pure documentation. Each code lane skips
+# only when the detector's job succeeded and its
 # output is exactly `true`; a failed, cancelled or skipped detector, or a missing
 # output, runs it. `rust` keeps the required check name and is an aggregate: it
 # needs every lane and succeeds solely when every code lane succeeded, or when

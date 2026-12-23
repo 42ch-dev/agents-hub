@@ -74,6 +74,8 @@ Omitting `permissionMode` in `openSession` defaults to `"denyAll"`. Replace `/pa
 
 Optional `ContractView.binding` selects a named binding when more than one binding owns `profile`; a blank, unknown, or wrong-profile id throws `INVALID_INPUT`, and omitting it uses the first runnable binding in manifest order. `session.turn` resolves with `TurnOutcomeView` (`{ stop: { reason }, usage? }`), where the optional `UsageView` reports `inputTokens` and `outputTokens`.
 
+Optional `instructions` on a `pure_reasoning` turn request (Rust `PureReasoning::with_instructions(Option<String>)`, Native Shell `TurnRequestView.instructions`) sends an empty wire string when omitted or `null`. Supplying it on `agentic` or `structured_shot` throws `INVALID_INPUT`. The eight-step prelude seal is unchanged.
+
 ## Permission modes
 
 `permissionMode` in `ContractView` is `"denyAll"` (default when omitted), `"allowAll"`, or `"default"`:
