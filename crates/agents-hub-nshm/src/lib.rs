@@ -458,8 +458,9 @@ impl AgentsHub {
 
     /// Opens a session, runs one turn streaming sanitized frames, and always closes the session.
     ///
-    /// Returns the turn error if the turn fails (after still closing the session),
-    /// the close error if the turn succeeds and closing fails, or `{ outcome, proof }`.
+    /// Returns the turn error when the turn fails and the session closes, the close
+    /// error when closing fails (retaining a failed turn error as context), or
+    /// `{ outcome, proof }`.
     ///
     /// # Errors
     /// Returns any deterministic refusal from opening, running the turn, or closing.
@@ -479,11 +480,15 @@ impl AgentsHub {
         let request = match Session::prepare_turn(&session, profile_name, request).await {
             Ok(request) => request,
             Err(error) => {
-                let _ = session.close().await;
-                return Err(error);
+                return match session.close().await {
+                    Ok(_) => Err(error),
+                    Err(close_error) => {
+                        Err(merge_close_error(close_error, &error, "prepare error"))
+                    }
+                };
             }
         };
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (sender, mut receiver) = mpsc::channel(64);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -514,15 +519,17 @@ impl AgentsHub {
                 }
             }
         };
-        let close_result = session
-            .close()
-            .await
-            .map(ReclaimProofView::from)
-            .map_err(refusal_to_js_error);
+        let close_result = session.close().await;
         match (turn_result, close_result) {
-            (Ok(outcome), Ok(proof)) => Ok(RunOnceResultView { outcome, proof }),
-            (Err(turn_error), _) => Err(turn_error),
-            (Ok(_), Err(close_error)) => Err(close_error),
+            (Ok(outcome), Ok(proof)) => Ok(RunOnceResultView {
+                outcome,
+                proof: ReclaimProofView::from(proof),
+            }),
+            (Err(turn_error), Ok(_)) => Err(turn_error),
+            (Ok(_), Err(close_error)) => Err(refusal_to_js_error(close_error)),
+            (Err(turn_error), Err(close_error)) => {
+                Err(merge_close_error(close_error, &turn_error, "turn error"))
+            }
         }
     }
 
@@ -597,6 +604,18 @@ async fn open_core_session(
     .await
     .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
     .map_err(refusal_to_js_error)
+}
+
+fn merge_close_error(close_error: Refused, context: &JsError, label: &str) -> JsError {
+    let context_message = match context.code() {
+        Some(code) => format!("{code}: {}", context.message()),
+        None => context.message().to_owned(),
+    };
+    JsError::Error(format!(
+        "{}; {label}: {context_message}",
+        close_error.message
+    ))
+    .with_code(close_error.code.as_str())
 }
 
 fn adaptation_view(adaptation: Adaptation) -> AdaptationView {
@@ -1183,6 +1202,8 @@ mod tests {
             closes: AtomicUsize::new(0),
             hang: AtomicBool::new(false),
             cancelled: AtomicUsize::new(0),
+            turn_error: None,
+            close_error: None,
         });
         let mut drivers: Vec<Arc<dyn Driver>> = Vec::new();
         let mut seen: Vec<Transport> = Vec::new();
@@ -1573,7 +1594,7 @@ mod tests {
 
     #[test]
     fn sink_maps_every_frame_without_dropping_events() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1635,7 +1656,7 @@ mod tests {
 
     #[test]
     fn concurrent_producers_publish_in_sequence_order() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
         let sink = Arc::new(std::sync::Mutex::new(JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1648,7 +1669,7 @@ mod tests {
             let barrier = barrier.clone();
             threads.push(std::thread::spawn(move || {
                 barrier.wait();
-                for _ in 0..16 {
+                for _ in 0..8 {
                     sink.lock()
                         .expect("sink lock")
                         .push(TurnFrame::Text {
@@ -1666,26 +1687,28 @@ mod tests {
         while let Ok(frame) = receiver.try_recv() {
             sequences.push(frame.seq());
         }
-        assert_eq!(sequences, (1..=128).collect::<Vec<_>>());
+        assert_eq!(sequences, (1..=64).collect::<Vec<_>>());
     }
 
     #[test]
     fn sink_delivers_burst_and_closure_refusal() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
         };
-        for _ in 0..128 {
-            sink.push(TurnFrame::Text {
-                delta: "burst".to_owned(),
-            })
-            .expect("burst frame");
-        }
         let mut sequences = Vec::new();
-        while let Ok(frame) = receiver.try_recv() {
-            sequences.push(frame.seq());
+        for _ in 0..2 {
+            for _ in 0..64 {
+                sink.push(TurnFrame::Text {
+                    delta: "burst".to_owned(),
+                })
+                .expect("burst frame");
+            }
+            while let Ok(frame) = receiver.try_recv() {
+                sequences.push(frame.seq());
+            }
         }
         assert_eq!(sequences, (1..=128).collect::<Vec<_>>());
         drop(receiver);
@@ -1701,7 +1724,7 @@ mod tests {
 
     #[test]
     fn sink_refuses_turn_budget_overflow() {
-        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1712,6 +1735,7 @@ mod tests {
                 delta: String::new(),
             })
             .expect("within frame budget");
+            receiver.try_recv().expect("frame drained");
         }
         assert_eq!(
             sink.push(TurnFrame::Text {
@@ -1721,6 +1745,41 @@ mod tests {
             .code,
             Refusal::ProtocolError
         );
+    }
+
+    #[test]
+    fn sink_reports_full_and_closed_refusals() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+        let mut sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
+        };
+        for _ in 0..64 {
+            sink.push(TurnFrame::Text {
+                delta: "fill".to_owned(),
+            })
+            .expect("frame within channel capacity");
+        }
+        let error = sink
+            .push(TurnFrame::Text {
+                delta: "overflow".to_owned(),
+            })
+            .expect_err("full channel must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(
+            error.message.contains("full"),
+            "unexpected message: {}",
+            error.message
+        );
+        receiver.try_recv().expect("drain one frame");
+        drop(receiver);
+        let error = sink
+            .push(TurnFrame::Text {
+                delta: "closed".to_owned(),
+            })
+            .expect_err("closed channel must refuse");
+        assert_eq!(error.code, Refusal::Cancelled);
     }
 
     #[test]
@@ -1828,6 +1887,8 @@ mod tests {
         closes: AtomicUsize,
         hang: AtomicBool,
         cancelled: AtomicUsize,
+        turn_error: Option<Refusal>,
+        close_error: Option<Refusal>,
     }
 
     struct BoundaryDriver {
@@ -1901,6 +1962,8 @@ mod tests {
             closes: AtomicUsize::new(0),
             hang: AtomicBool::new(false),
             cancelled: AtomicUsize::new(0),
+            turn_error: None,
+            close_error: None,
         });
         let hub = AgentsHub::with_extra_drivers(
             vec![Arc::new(BoundaryDriver {
@@ -1944,7 +2007,7 @@ mod tests {
             if self.state.hang.load(Ordering::SeqCst) {
                 std::future::pending::<Result<TurnOutcome, Refused>>().await
             } else {
-                Err(Refusal::Unsupported.into())
+                Err(self.state.turn_error.unwrap_or(Refusal::Unsupported).into())
             }
         }
         async fn cancel(&self) -> Result<(), Refused> {
@@ -1953,6 +2016,9 @@ mod tests {
         }
         async fn close(&self) -> Result<ReclaimProof, Refused> {
             self.state.closes.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = self.state.close_error {
+                return Err(error.into());
+            }
             Ok(ReclaimProof::new(
                 None,
                 ReclaimReason::Shutdown,
@@ -1969,6 +2035,16 @@ mod tests {
         protocol: &str,
         permission_policy: bool,
     ) -> (RuntimeView, Arc<BoundaryState>, tempfile::TempDir) {
+        register_boundary_driver_with(hub, protocol, permission_policy, None, None)
+    }
+
+    fn register_boundary_driver_with(
+        hub: &AgentsHub,
+        protocol: &str,
+        permission_policy: bool,
+        turn_error: Option<Refusal>,
+        close_error: Option<Refusal>,
+    ) -> (RuntimeView, Arc<BoundaryState>, tempfile::TempDir) {
         let state = Arc::new(BoundaryState {
             opened: AtomicUsize::new(0),
             permission_policy,
@@ -1976,6 +2052,8 @@ mod tests {
             closes: AtomicUsize::new(0),
             hang: AtomicBool::new(false),
             cancelled: AtomicUsize::new(0),
+            turn_error,
+            close_error,
         });
         let transport = Transport::Rpc {
             protocol: protocol.to_owned(),
@@ -2011,6 +2089,93 @@ mod tests {
             state,
             dir,
         )
+    }
+
+    fn agentic_contract() -> ContractView {
+        ContractView {
+            profile: SessionProfileView::Agentic,
+            binding: None,
+            permission_mode: None,
+            cwd: None,
+            timeout_ms: None,
+            model: None,
+            resume: None,
+            mcp_servers: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_once_preserves_close_error_when_turn_and_close_fail() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, _state, _dir) = register_boundary_driver_with(
+            &hub,
+            "run-once-double-failure",
+            true,
+            Some(Refusal::ProtocolError),
+            Some(Refusal::DescendantsAlive),
+        );
+        let error = AgentsHub::run_once(
+            Instance::new(hub),
+            runtime,
+            agentic_contract(),
+            TurnRequestView {
+                profile: None,
+                consent: None,
+                prompt: "hello".to_owned(),
+                output_schema: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("double failure must refuse");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+        assert!(
+            error.message().contains("turn error"),
+            "missing turn context: {}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("PROTOCOL_ERROR"),
+            "missing turn code: {}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_once_preserves_close_error_when_prepare_fails() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, _state, _dir) = register_boundary_driver_with(
+            &hub,
+            "run-once-prepare-failure",
+            true,
+            None,
+            Some(Refusal::DescendantsAlive),
+        );
+        let error = AgentsHub::run_once(
+            Instance::new(hub),
+            runtime,
+            agentic_contract(),
+            TurnRequestView {
+                profile: Some(SessionProfileView::PureReasoning),
+                consent: None,
+                prompt: "hello".to_owned(),
+                output_schema: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("prepare and close failure must refuse");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+        assert!(
+            error.message().contains("prepare error"),
+            "missing prepare context: {}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("INVALID_INPUT"),
+            "missing prepare code: {}",
+            error.message()
+        );
     }
 
     #[tokio::test]

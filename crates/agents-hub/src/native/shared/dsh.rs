@@ -703,7 +703,7 @@ async fn resolve_model(
 
 struct Client {
     writer: JsonRpcLineTransport<tokio::io::Empty, ChildStdin>,
-    incoming: mpsc::UnboundedReceiver<Incoming>,
+    incoming: mpsc::Receiver<Incoming>,
     reader: JoinHandle<()>,
     stderr_task: Option<JoinHandle<()>>,
     timeouts: ClientTimeouts,
@@ -724,22 +724,22 @@ impl Client {
         provider: impl Into<String>,
         model: impl Into<String>,
     ) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(64);
         let reader = tokio::spawn(async move {
             let mut transport = JsonRpcLineTransport::new(stdout, tokio::io::sink());
             loop {
                 match transport.read_frame().await {
                     Ok(Some(frame)) => {
-                        if tx.send(Incoming::Frame(frame)).is_err() {
+                        if tx.send(Incoming::Frame(frame)).await.is_err() {
                             break;
                         }
                     }
                     Ok(None) => {
-                        let _ = tx.send(Incoming::Closed);
+                        let _ = tx.send(Incoming::Closed).await;
                         break;
                     }
                     Err(error) => {
-                        let _ = tx.send(Incoming::Failed(sdk_error(error)));
+                        let _ = tx.send(Incoming::Failed(sdk_error(error))).await;
                         break;
                     }
                 }
@@ -1168,36 +1168,10 @@ impl Driver for DshDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Result<Box<dyn Session>, Refused> = async {
-            let verified = registry.resolve(runtime)?;
-            registry.revalidate(runtime)?;
-            let binding = verified
-                .binding_matching(
-                    options.profile,
-                    options.binding.as_deref(),
-                    &self.transport(),
-                )
-                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-            validate_transport(&binding.transport)?;
-            compose_launch_args(
-                SEALED_ARGS,
-                SEALED_OPTIONS,
-                binding.transport.args(),
-                ExtraArgPolicy::Refuse,
-            )?;
-            let cwd = std::fs::canonicalize(&options.cwd)
-                .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
-            if !cwd.is_dir() {
-                return Err(refused(
-                    Refusal::InvalidInput,
-                    "DSH working directory is not a directory",
-                ));
-            }
-            self.open_session(runtime, registry, options)
-                .await
-                .map(|session| Box::new(session) as Box<dyn Session>)
-        }
-        .await;
+        let session = self
+            .open_session(runtime, registry, options)
+            .await
+            .map(|session| Box::new(session) as Box<dyn Session>);
         Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
@@ -1936,6 +1910,49 @@ for line in sys.stdin:
             matches!(bytes[19], b'8' | b'9' | b'a' | b'b'),
             "variant nibble: {value}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_preserves_validation_error_order_and_codes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(dir.path(), "dsh-open", "#!/bin/sh\nexit 0\n");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = DshDriver::new();
+
+        let error = driver
+            .open(
+                &RuntimeHandle::mint(),
+                &registry,
+                SessionOptions::new(dir.path()),
+            )
+            .await
+            .err()
+            .expect("unknown runtime must refuse before cwd validation");
+        assert_eq!(error.code, Refusal::UnknownRuntime);
+
+        let error = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path().join("missing")),
+            )
+            .await
+            .err()
+            .expect("missing cwd must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.message, "DSH working directory is missing");
+
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, "not a directory").expect("file");
+        let error = driver
+            .open(&runtime, &registry, SessionOptions::new(file))
+            .await
+            .err()
+            .expect("file cwd must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.message, "DSH working directory is not a directory");
     }
 
     #[cfg(unix)]

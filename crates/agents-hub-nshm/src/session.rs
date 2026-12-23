@@ -36,7 +36,6 @@ pub struct Session {
     pub(crate) session: Arc<dyn DriverSession>,
     profile: SessionProfileView,
     cancel: Arc<AsyncMutex<Option<CancelState>>>,
-    late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
 }
 
 impl Session {
@@ -45,7 +44,6 @@ impl Session {
             session: Arc::from(session),
             profile,
             cancel: Arc::new(AsyncMutex::new(None)),
-            late_cancel_error: Arc::new(AsyncMutex::new(None)),
         }
     }
 
@@ -130,7 +128,7 @@ impl Session {
         }
         let (session, profile) = this.with(|value| (value.session.clone(), value.profile));
         let request = Self::prepare_turn(&session, profile, request).await?;
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (sender, mut receiver) = mpsc::channel(64);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -223,14 +221,12 @@ impl Session {
         }
         let session = this.with(|value| value.session.clone());
         let cancel = this.with(|value| value.cancel.clone());
-        let late_cancel_error = this.with(|value| value.late_cancel_error.clone());
-        let mut pending = cancel.lock().await.take();
-        let stored_cancel_error = late_cancel_error.lock().await.take();
+        let pending = cancel.lock().await.take();
         let close = session.close();
         tokio::pin!(close);
         let mut proof = None;
         let mut cancel_error = None;
-        if let Some(mut state) = pending.take() {
+        if let Some(mut state) = pending {
             let mut consumed = false;
             if state.handle.is_finished() {
                 cancel_error = match (&mut state.handle).await {
@@ -261,32 +257,16 @@ impl Session {
                     Ok(result) => result.err(),
                     Err(_) => Some(Refused::from(Refusal::Internal)),
                 };
-                consumed = true;
-            }
-            if !consumed {
-                pending = Some(state);
             }
         }
         let proof = match proof {
             Some(proof) => proof,
             None => close.await,
         };
-        if let Some(CancelState { handle }) = pending {
-            let late_cancel_error = late_cancel_error.clone();
-            tokio::spawn(async move {
-                let error = match handle.await {
-                    Ok(Err(error)) => Some(error),
-                    Ok(Ok(())) | Err(_) => None,
-                };
-                if let Some(error) = error {
-                    *late_cancel_error.lock().await = Some(error);
-                }
-            });
-        }
         let proof = proof
             .map(ReclaimProofView::from)
             .map_err(refusal_to_js_error)?;
-        if let Some(error) = cancel_error.or(stored_cancel_error) {
+        if let Some(error) = cancel_error {
             return Err(refusal_to_js_error(error));
         }
         this.dispose();
@@ -301,7 +281,7 @@ pub(crate) struct FrameBudget {
 }
 
 pub(crate) struct JsFrameSink {
-    pub(crate) sender: mpsc::UnboundedSender<FrameView>,
+    pub(crate) sender: mpsc::Sender<FrameView>,
     pub(crate) mapper: Mutex<EventMapper>,
     pub(crate) budget: Mutex<FrameBudget>,
 }
@@ -320,9 +300,15 @@ impl FrameSink for JsFrameSink {
         budget.frames = frames;
         budget.bytes = total_bytes;
         drop(budget);
-        self.sender
-            .send(frame)
-            .map_err(|_| Refusal::Cancelled.into())
+        match self.sender.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Refusal::Cancelled.into()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(Refused {
+                code: Refusal::ProtocolError,
+                message: "frame channel is full".to_owned(),
+                source: None,
+            }),
+        }
     }
 }
 
