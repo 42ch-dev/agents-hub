@@ -877,6 +877,21 @@ test('the workflow pins its triggers, permissions and actions', () => {
   }
 });
 
+test('the release preflight pins Node before the SemVer API diff', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+  const preflight = workflow.slice(
+    workflow.indexOf('\n  preflight:'),
+    workflow.indexOf('\n  publish-agents-hub:'),
+  );
+  const setup = preflight.indexOf(
+    'uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7',
+  );
+  const semver = preflight.indexOf('node tooling/semver/check.mjs --blocking');
+  assert.ok(setup > 0 && semver > setup, 'setup-node precedes the SemVer API diff');
+  assert.match(preflight, /^ {10}node-version: 24\.18\.1$/m);
+  assert.match(preflight, /^ {10}package-manager-cache: false$/m);
+});
+
 test('the SDK update workflow uses only github.token and documents its CI trigger note', () => {
   const workflow = readFileSync(join(ROOT, '.github/workflows/sdk-updates.yml'), 'utf8');
   assert.doesNotMatch(workflow, /SDK_UPDATE_TOKEN|HAS_CUSTOM_TOKEN|CUSTOM_TOKEN|secrets\./);

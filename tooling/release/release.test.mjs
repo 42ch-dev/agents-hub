@@ -1737,6 +1737,111 @@ Curated release notes.
     assert.equal(rendered.match(/^- Fix authentication$/gm), null);
   });
 
+  it("folds the curated Unreleased body into a preserved authored section", () => {
+    const existing = `# Changelog
+
+## [Unreleased]
+
+Curated migration note.
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+`;
+    const rendered = renderRelease(existing, "0.2.0", {
+      section:
+        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n### Fixed\n\n- Late fix.",
+      body: "Curated migration note.",
+      date: "2026-12-06",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+
+Curated migration note.
+`,
+    );
+    assert.ok(!rendered.includes("Late fix"));
+  });
+
+  it("folds the prepared core notes into a preserved prerelease section", () => {
+    const existing = `# Changelog
+
+## [0.2.0-alpha.1] - 2026-12-05
+
+Prerelease curated note.
+
+## [0.2.0] - 2026-12-04
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+`;
+    const rendered = renderRelease(existing, "0.2.0-alpha.1", {
+      section: "## [0.2.0-alpha.1] - 2026-12-06\n\n### Fixed\n\n- Late fix.",
+      body: null,
+      date: "2026-12-06",
+      header: "# Changelog",
+      core: "0.2.0",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0-alpha.1] - 2026-12-05
+
+Prerelease curated note.
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+
+## [0.2.0] - 2026-12-04
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+`,
+    );
+    assert.ok(!rendered.includes("Late fix"));
+  });
+
+  it("regenerates a preserved placeholder section instead of treating it as authored", () => {
+    assert.equal(
+      withCuratedBody(
+        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Late change.",
+        "0.2.0",
+        {
+          body: null,
+          date: "2026-12-06",
+          keep: "## [0.2.0] - 2026-12-05\n\n_No user-visible changes._\n",
+        },
+      ),
+      "## [0.2.0] - 2026-12-05\n\n### Added\n\n- Late change.\n",
+    );
+  });
+
   it("injects the curated body under the new heading, before generated groups", () => {
     const section = "## [0.2.0] - 2026-01-03\n\n### Added\n\n- Thing.\n";
     const rendered = withCuratedBody(section, "0.2.0", {
@@ -1895,7 +2000,39 @@ Hand-written curated body.
 
 - Initial.
 `,
+     );
+   });
+
+  it("runs git-cliff when --preserve matches only a placeholder section", () => {
+    const root = createFixture();
+    writeFileSync(
+      join(root, "CHANGELOG.md"),
+      `# Changelog
+
+## [Unreleased]
+
+## [0.1.1] - 2026-01-02
+
+_No user-visible changes._
+
+## [0.1.0] - 2026-01-01
+
+### Added
+
+- Initial.
+`,
     );
+    const result = spawnSync(
+      process.execPath,
+      [join(SCRIPT_DIR, "render-changelog.mjs"), "0.1.1", "--preserve"],
+      {
+        cwd: root,
+        env: { ...process.env, AGENTS_HUB_REPO_ROOT: root, PATH: "" },
+        encoding: "utf8",
+      },
+    );
+    assert.notEqual(result.status, 0, "placeholder must not skip git-cliff");
+    assert.match(result.stderr, /git-cliff failed/);
   });
 
   it("leaves no scratch directory behind when git-cliff fails", () => {
