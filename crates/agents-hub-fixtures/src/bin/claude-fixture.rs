@@ -37,6 +37,12 @@ fn main() {
         let config: Value = serde_json::from_str(&contents).expect("parse mcp config file");
         write_json(&cwd.join("fixture-mcp-config.json"), &config);
     }
+    if let Some(index) = args.iter().position(|arg| arg == "--json-schema")
+        && let Some(raw) = args.get(index + 1)
+    {
+        let schema: Value = serde_json::from_str(raw).expect("parse json schema arg");
+        write_json(&cwd.join("fixture-json-schema.json"), &schema);
+    }
     let mut env_map = Map::new();
     for (key, value) in std::env::vars_os() {
         env_map.insert(
@@ -144,6 +150,77 @@ fn main() {
                         let _ = out.flush();
                         hang();
                     }
+                    "permission-check" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "control_request",
+                                "request_id": "perm-1",
+                                "request": {
+                                    "subtype": "can_use_tool",
+                                    "tool_name": "Bash",
+                                    "input": {"command": "echo ok"}
+                                }
+                            }),
+                        );
+                        wait_for_permission_response(&mut lines, &cwd);
+                        send_text_result(&mut out, "perm-done");
+                    }
+                    "structured-shot" => {
+                        send_line(&mut out, &assistant_text("ignored prose"));
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "result",
+                                "subtype": "success",
+                                "is_error": false,
+                                "duration_ms": 1,
+                                "duration_api_ms": 1,
+                                "num_turns": 1,
+                                "session_id": SESSION_ID,
+                                "total_cost_usd": 0.0,
+                                "usage": {"input_tokens": 3, "output_tokens": 4},
+                                "structured_output": {"answer": 42}
+                            }),
+                        );
+                    }
+                    "auth-api-error" => send_line(
+                        &mut out,
+                        &json!({
+                            "type": "error",
+                            "error": {
+                                "type": "authentication_error",
+                                "message": "sentinel-auth-secret /private/key"
+                            }
+                        }),
+                    ),
+                    "auth-assistant-error" => send_line(
+                        &mut out,
+                        &json!({
+                            "type": "assistant",
+                            "error": "authentication_failed",
+                            "message": {
+                                "id": "msg_auth",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": "fixture-model",
+                                "content": [{"type": "text", "text": "sentinel-auth-secret"}]
+                            },
+                            "session_id": SESSION_ID
+                        }),
+                    ),
+                    "auth-status-error" => send_line(
+                        &mut out,
+                        &json!({
+                            "type": "auth_status",
+                            "isAuthenticating": false,
+                            "output": ["sentinel-auth-secret"],
+                            "error": "sentinel-auth-secret /private/token",
+                            "uuid": "00000000-0000-0000-0000-000000000002",
+                            "session_id": SESSION_ID
+                        }),
+                    ),
+                    "stream-events" => stream_events_turn(&mut out),
                     "eof" => {
                         unsafe extern "C" {
                             fn close(fd: i32) -> i32;
@@ -155,6 +232,28 @@ fn main() {
                     }
                     _ => send_text_result(&mut out, "reply"),
                 }
+            }
+            "control_request"
+                if parsed
+                    .get("request")
+                    .and_then(|value| value.get("subtype"))
+                    .and_then(Value::as_str)
+                    == Some("initialize") =>
+            {
+                let request_id = parsed
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("init");
+                send_line(
+                    &mut out,
+                    &json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": request_id
+                        }
+                    }),
+                );
             }
             "control_request"
                 if parsed
@@ -183,6 +282,113 @@ fn main() {
             _ => {}
         }
     }
+}
+
+fn wait_for_permission_response(lines: &mut io::Lines<io::StdinLock<'_>>, cwd: &std::path::Path) {
+    loop {
+        let line = match lines.next() {
+            Some(Ok(line)) => line,
+            _ => hang(),
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if parsed.get("type").and_then(Value::as_str) == Some("control_response")
+            && parsed
+                .get("response")
+                .and_then(|value| value.get("request_id"))
+                .and_then(Value::as_str)
+                == Some("perm-1")
+        {
+            append_line(&cwd.join("fixture-permissions.log"), &line);
+            return;
+        }
+    }
+}
+
+fn stream_events_turn(out: &mut impl Write) {
+    let wrap = |event: Value| {
+        json!({
+            "type": "stream_event",
+            "event": event,
+            "parent_tool_use_id": Value::Null,
+            "uuid": "00000000-0000-0000-0000-000000000003",
+            "session_id": SESSION_ID
+        })
+    };
+    send_line(
+        out,
+        &wrap(json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_stream_1",
+                "model": "fixture-model",
+                "role": "assistant"
+            }
+        })),
+    );
+    send_line(
+        out,
+        &wrap(json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "step "}
+        })),
+    );
+    send_line(
+        out,
+        &wrap(json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "one"}
+        })),
+    );
+    send_line(
+        out,
+        &wrap(json!({
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "hel"}
+        })),
+    );
+    send_line(
+        out,
+        &wrap(json!({
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "lo"}
+        })),
+    );
+    send_line(
+        out,
+        &assistant(
+            vec![
+                json!({"type": "thinking", "thinking": "step one", "signature": "sig"}),
+                json!({"type": "text", "text": "hello"}),
+                json!({
+                    "type": "tool_use",
+                    "id": "toolu_s1",
+                    "name": "Read",
+                    "input": {"path": "README.md"}
+                }),
+            ],
+            None,
+        ),
+    );
+    send_line(
+        out,
+        &json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 1,
+            "duration_api_ms": 1,
+            "num_turns": 1,
+            "session_id": SESSION_ID,
+            "total_cost_usd": 0.0,
+            "usage": {"input_tokens": 4, "output_tokens": 6}
+        }),
+    );
 }
 
 fn wait_for_interrupt_eof(lines: &mut io::Lines<io::StdinLock<'_>>, cwd: &std::path::Path) -> ! {

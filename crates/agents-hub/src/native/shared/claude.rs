@@ -2,8 +2,9 @@
 //!
 //! The command is built by `ClaudeCliBuilder::build_command`, spawned by the
 //! kernel supervisor with the inherited caller environment, and handed to `AsyncClient`.
-//! Capabilities stay limited to what the fixture proves: streaming and
-//! interrupt cancellation.
+//! Capabilities stay limited to what the fixture proves: streaming,
+//! interrupt cancellation, permission policy routing, MCP injection, resume,
+//! and schema-constrained `StructuredShot` output.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,16 +20,18 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, HostAuthStatus, McpServer, McpTransport, ProbeReport, PureReasoningSupport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, Usage, VerifiedRuntime,
+    FrameSink, HostAuthStatus, McpServer, McpTransport, PermissionMode, ProbeReport,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, Usage,
 };
 use async_trait::async_trait;
-use claude_codes::client_async::ResponseStream;
-use claude_codes::io::ResultSubtype;
+use claude_codes::io::{
+    AssistantErrorKind, ContentDelta, ControlRequestPayload, ControlResponse, ResultSubtype,
+    StreamEvent, ToolPermissionRequest,
+};
 use claude_codes::{
-    AsyncClient, ClaudeCliBuilder, ClaudeOutput, ContentBlock, Error as ClaudeError,
+    AsyncClient, ClaudeCliBuilder, ClaudeOutput, CliFlag, ContentBlock, Error as ClaudeError,
     ToolResultContent,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -50,7 +53,11 @@ const SEALED_OPTIONS: &[&str] = &[
     "--resume",
     "--model",
     "--session-id",
+    "--permission-prompt-tool",
+    "--include-partial-messages",
+    "--json-schema",
 ];
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
@@ -59,6 +66,7 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     kill_grace: Duration::from_millis(500),
     poll: Duration::from_millis(10),
 };
+const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "claude host authentication is unavailable; log in with claude or configure credentials in claude's own host configuration or the caller environment";
 
 /// Driver for the supervised Claude Code CLI stream protocol.
 #[derive(Debug, Default, Clone, Copy)]
@@ -68,7 +76,7 @@ fn declared_capabilities() -> Capabilities {
     Capabilities {
         streaming: true,
         cancel: true,
-        permission_policy: false,
+        permission_policy: true,
         mcp_injection: true,
         resume: true,
     }
@@ -78,9 +86,17 @@ fn support_levels() -> CapabilitySupportSet {
     CapabilitySupportSet {
         streaming: CapabilitySupport::Supported,
         cancel: CapabilitySupport::Supported,
-        permission_policy: CapabilitySupport::NotImplemented,
+        permission_policy: CapabilitySupport::Supported,
         mcp_injection: CapabilitySupport::Supported,
         resume: CapabilitySupport::Supported,
+    }
+}
+
+fn host_auth_unavailable() -> Refused {
+    Refused {
+        code: Refusal::HostAuthUnavailable,
+        message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
+        source: None,
     }
 }
 
@@ -272,30 +288,48 @@ struct Connected {
     mcp_config_guard: Option<McpConfigGuard>,
 }
 
-async fn spawn_connected(
-    verified: &VerifiedRuntime,
-    cwd: &Path,
-    resume: Option<&str>,
-    model: Option<&str>,
+struct LaunchConfig<'a> {
+    executable: &'a Path,
+    cwd: &'a Path,
+    resume: Option<&'a str>,
+    model: Option<&'a str>,
     mcp_config_path: Option<String>,
     mcp_config_guard: Option<McpConfigGuard>,
-) -> Result<Connected, Refused> {
+    json_schema: Option<&'a str>,
+    enable_permission_routing: bool,
+    enable_partial_messages: bool,
+}
+
+async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused> {
     let builder = ClaudeCliBuilder::new()
-        .command(verified.canonical.clone())
-        .working_directory(cwd);
-    let builder = match resume {
+        .command(config.executable.to_path_buf())
+        .working_directory(config.cwd);
+    let builder = match config.resume {
         Some(token) => builder.resume(Some(token)),
         None => builder,
     };
-    let builder = match model {
+    let builder = match config.model {
         Some(model_id) => builder.model(model_id),
         None => builder,
     };
-    let builder = match mcp_config_path {
+    let builder = match config.mcp_config_path {
         Some(path) => builder.mcp_config(vec![path]),
         None => builder,
     };
+    let builder = if config.enable_partial_messages {
+        builder.include_partial_messages(true)
+    } else {
+        builder
+    };
+    let builder = if config.enable_permission_routing {
+        builder.permission_prompt_tool("stdio")
+    } else {
+        builder
+    };
     let mut command = builder.build_command().map_err(sdk_error)?;
+    if let Some(schema_json) = config.json_schema {
+        command.args(CliFlag::JsonSchema(schema_json.to_owned()).to_args());
+    }
     // The SDK stores piped stderr without draining it.
     command.stderr(Stdio::null());
 
@@ -308,7 +342,7 @@ async fn spawn_connected(
             source: Some(Box::new(error)),
         })?;
     let (child, tree) = spawned.hand_over();
-    let client = match AsyncClient::new(child) {
+    let mut client = match AsyncClient::new(child) {
         Ok(client) => client,
         Err(error) => {
             let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
@@ -322,10 +356,34 @@ async fn spawn_connected(
             });
         }
     };
+    if config.enable_permission_routing {
+        let initialized =
+            tokio::time::timeout(HANDSHAKE_BUDGET, client.enable_tool_approval()).await;
+        let init_error = match initialized {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(sdk_error(error)),
+            Err(_) => Some(Refused {
+                code: Refusal::Timeout,
+                message: "claude tool approval handshake timed out".to_owned(),
+                source: None,
+            }),
+        };
+        if let Some(primary) = init_error {
+            let proof = reclaim_tree(tree, reclaim_reason_for(&primary)).await;
+            drop(client);
+            return Err(match ensure_reclaimed(proof) {
+                Ok(()) => primary,
+                Err(reclaim) => Refused {
+                    source: Some(Box::new(primary)),
+                    ..reclaim
+                },
+            });
+        }
+    }
     Ok(Connected {
         client,
         tree,
-        mcp_config_guard,
+        mcp_config_guard: config.mcp_config_guard,
     })
 }
 
@@ -365,7 +423,7 @@ impl Driver for ClaudeDriver {
     }
 
     fn supported_profiles(&self) -> Vec<SessionProfile> {
-        vec![SessionProfile::Agentic]
+        vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
     }
 
     fn supports_model_selection(&self) -> bool {
@@ -377,7 +435,7 @@ impl Driver for ClaudeDriver {
     }
 
     fn structured_shot_support(&self) -> StructuredShotSupport {
-        StructuredShotSupport::all(CapabilitySupport::NotImplemented)
+        StructuredShotSupport::new(CapabilitySupport::Supported)
     }
 
     async fn probe(
@@ -394,8 +452,19 @@ impl Driver for ClaudeDriver {
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         validate_binding_args(&binding.transport)?;
-        let mut connected =
-            spawn_connected(&verified, &std::env::temp_dir(), None, None, None, None).await?;
+        let temp_dir = std::env::temp_dir();
+        let mut connected = spawn_connected(LaunchConfig {
+            executable: &verified.canonical,
+            cwd: &temp_dir,
+            resume: None,
+            model: None,
+            mcp_config_path: None,
+            mcp_config_guard: None,
+            json_schema: None,
+            enable_permission_routing: false,
+            enable_partial_messages: false,
+        })
+        .await?;
         let evidence = tokio::time::timeout(
             Duration::from_secs(2),
             probe_protocol_evidence(&mut connected.client),
@@ -453,25 +522,44 @@ impl Driver for ClaudeDriver {
                 return Err(Refusal::InvalidInput.into());
             }
             let model = match options.model.as_ref() {
-                Some(selection) => Some(validate_model_id(&selection.model_id)?),
+                Some(selection) => Some(validate_model_id(&selection.model_id)?.to_owned()),
                 None => None,
             };
-            let mcp_config_path = mcp_config_guard
-                .as_ref()
-                .map(|guard| guard.cli_path.clone());
-            let connected = spawn_connected(
-                &verified,
-                &cwd,
-                options.resume.as_deref(),
-                model,
-                mcp_config_path,
-                mcp_config_guard,
-            )
-            .await?;
+            let (client, tree, mcp_config_guard) = match options.profile {
+                SessionProfile::Agentic => {
+                    let mcp_config_path = mcp_config_guard
+                        .as_ref()
+                        .map(|guard| guard.cli_path.clone());
+                    let connected = spawn_connected(LaunchConfig {
+                        executable: &verified.canonical,
+                        cwd: &cwd,
+                        resume: options.resume.as_deref(),
+                        model: model.as_deref(),
+                        mcp_config_path,
+                        mcp_config_guard,
+                        json_schema: None,
+                        enable_permission_routing: true,
+                        enable_partial_messages: true,
+                    })
+                    .await?;
+                    (
+                        Some(connected.client),
+                        Some(connected.tree),
+                        connected.mcp_config_guard,
+                    )
+                }
+                SessionProfile::StructuredShot => (None, None, mcp_config_guard),
+                SessionProfile::PureReasoning => return Err(Refusal::Unsupported.into()),
+            };
             Ok(Box::new(ClaudeSession {
-                client: AsyncMutex::new(connected.client),
-                tree: AsyncMutex::new(Some(connected.tree)),
-                mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
+                client: AsyncMutex::new(client),
+                tree: AsyncMutex::new(tree),
+                mcp_config_guard: AsyncMutex::new(mcp_config_guard),
+                profile: options.profile,
+                permission_mode: options.permission_mode,
+                executable: verified.canonical.clone(),
+                cwd,
+                model,
                 handle: SessionHandle::mint(),
                 capabilities: self.declared(),
                 closed: AtomicBool::new(false),
@@ -495,6 +583,20 @@ enum StreamPhase {
     Closed,
 }
 
+#[derive(Default)]
+struct TurnState {
+    usage: Option<Usage>,
+    saw_stream_text: bool,
+    saw_stream_thought: bool,
+    is_structured_shot: bool,
+}
+
+enum ProcessAction {
+    Continue,
+    Done(TurnOutcome),
+    RespondControl(ControlResponse),
+}
+
 fn cancelled_outcome() -> TurnOutcome {
     TurnOutcome {
         stop: StopReason::Cancelled,
@@ -502,27 +604,98 @@ fn cancelled_outcome() -> TurnOutcome {
     }
 }
 
+fn permission_response(
+    request: &ToolPermissionRequest,
+    request_id: &str,
+    mode: PermissionMode,
+) -> ControlResponse {
+    match mode {
+        PermissionMode::AllowAll => request.allow(request_id),
+        PermissionMode::DenyAll | PermissionMode::Default => {
+            request.deny("denied by session permission policy", request_id)
+        }
+    }
+}
+
+fn is_result_auth_error(result: &claude_codes::io::ResultMessage) -> bool {
+    result.api_error_status == Some(401)
+        || result.api_error_type.as_deref() == Some("authentication_error")
+        || result.api_error.as_deref() == Some("authentication_failed")
+}
+
 fn process_output(
     output: ClaudeOutput,
+    permission_mode: PermissionMode,
     sink: &mut dyn FrameSink,
-    usage: &mut Option<Usage>,
-) -> Result<Option<TurnOutcome>, Refused> {
+    state: &mut TurnState,
+) -> Result<ProcessAction, Refused> {
     match output {
+        ClaudeOutput::StreamEvent(frame) => {
+            match &frame.event {
+                StreamEvent::MessageStart(_) => {
+                    state.saw_stream_text = false;
+                    state.saw_stream_thought = false;
+                }
+                StreamEvent::ContentBlockDelta(event) => match &event.delta {
+                    ContentDelta::Text(delta) if !delta.text.is_empty() => {
+                        state.saw_stream_text = true;
+                        if !state.is_structured_shot {
+                            sink.push(TurnFrame::Text {
+                                delta: delta.text.clone(),
+                            })?;
+                        }
+                    }
+                    ContentDelta::Thinking(delta) if !delta.thinking.is_empty() => {
+                        state.saw_stream_thought = true;
+                        sink.push(TurnFrame::Thought {
+                            delta: delta.thinking.clone(),
+                        })?;
+                    }
+                    _ => {}
+                },
+                StreamEvent::Error(err) => {
+                    if err.error.get("type").and_then(serde_json::Value::as_str)
+                        == Some("authentication_error")
+                    {
+                        return Err(host_auth_unavailable());
+                    }
+                    return Err(Refused {
+                        code: Refusal::ProtocolError,
+                        message: "claude protocol failed".to_owned(),
+                        source: None,
+                    });
+                }
+                _ => {}
+            }
+            Ok(ProcessAction::Continue)
+        }
         ClaudeOutput::Assistant(message) => {
+            if matches!(
+                message.error,
+                Some(AssistantErrorKind::AuthenticationFailed)
+            ) {
+                return Err(host_auth_unavailable());
+            }
             if let Some(reported) = &message.message.usage {
-                *usage = Some(Usage {
+                state.usage = Some(Usage {
                     input_tokens: u64::from(reported.input_tokens),
                     output_tokens: u64::from(reported.output_tokens),
                 });
             }
             for block in &message.message.content {
                 match block {
-                    ContentBlock::Text(text) if !text.text.is_empty() => {
+                    ContentBlock::Text(text)
+                        if !text.text.is_empty()
+                            && !state.saw_stream_text
+                            && !state.is_structured_shot =>
+                    {
                         sink.push(TurnFrame::Text {
                             delta: text.text.clone(),
                         })?;
                     }
-                    ContentBlock::Thinking(thinking) if !thinking.thinking.is_empty() => {
+                    ContentBlock::Thinking(thinking)
+                        if !thinking.thinking.is_empty() && !state.saw_stream_thought =>
+                    {
                         sink.push(TurnFrame::Thought {
                             delta: thinking.thinking.clone(),
                         })?;
@@ -540,7 +713,7 @@ fn process_output(
                     _ => {}
                 }
             }
-            Ok(None)
+            Ok(ProcessAction::Continue)
         }
         ClaudeOutput::User(message) => {
             for block in &message.message.content {
@@ -558,43 +731,102 @@ fn process_output(
                     })?;
                 }
             }
-            Ok(None)
+            Ok(ProcessAction::Continue)
+        }
+        ClaudeOutput::ControlRequest(req) => match req.request {
+            ControlRequestPayload::CanUseTool(perm_req) => {
+                if perm_req.non_blocking == Some(true) {
+                    return Ok(ProcessAction::Continue);
+                }
+                Ok(ProcessAction::RespondControl(permission_response(
+                    &perm_req,
+                    &req.request_id,
+                    permission_mode,
+                )))
+            }
+            _ => Ok(ProcessAction::Continue),
+        },
+        ClaudeOutput::AuthStatus(status) => {
+            if status.error.is_some() {
+                Err(host_auth_unavailable())
+            } else {
+                Ok(ProcessAction::Continue)
+            }
         }
         ClaudeOutput::Result(result) => {
             if let Some(reported) = &result.usage {
-                *usage = Some(Usage {
+                state.usage = Some(Usage {
                     input_tokens: u64::from(reported.input_tokens),
                     output_tokens: u64::from(reported.output_tokens),
                 });
             }
             if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
-                Ok(Some(TurnOutcome {
+                if state.is_structured_shot {
+                    let Some(value) = result.structured_output else {
+                        return Err(Refused {
+                            code: Refusal::ProtocolError,
+                            message: "claude structured output missing".to_owned(),
+                            source: None,
+                        });
+                    };
+                    sink.push(TurnFrame::Text {
+                        delta: value.to_string(),
+                    })?;
+                }
+                Ok(ProcessAction::Done(TurnOutcome {
                     stop: StopReason::EndTurn,
-                    usage: *usage,
+                    usage: state.usage,
                 }))
             } else if matches!(result.subtype, ResultSubtype::ErrorMaxTurns) {
-                Ok(Some(TurnOutcome {
+                Ok(ProcessAction::Done(TurnOutcome {
                     stop: StopReason::MaxTurns,
-                    usage: *usage,
+                    usage: state.usage,
                 }))
+            } else if is_result_auth_error(&result) {
+                Err(host_auth_unavailable())
+            } else if matches!(
+                result.subtype,
+                ResultSubtype::ErrorMaxStructuredOutputRetries
+            ) {
+                Err(Refused {
+                    code: Refusal::ProtocolError,
+                    message: "claude structured output retry limit exceeded".to_owned(),
+                    source: None,
+                })
             } else {
                 Err(Refusal::ProtocolError.into())
             }
         }
-        ClaudeOutput::Error(_) => Err(Refusal::ProtocolError.into()),
-        _ => Ok(None),
+        ClaudeOutput::Error(error) => {
+            if error.is_authentication_error() {
+                Err(host_auth_unavailable())
+            } else {
+                Err(Refusal::ProtocolError.into())
+            }
+        }
+        _ => Ok(ProcessAction::Continue),
     }
 }
 
+#[derive(Clone, Copy)]
+struct TurnConfig {
+    permission_mode: PermissionMode,
+    is_structured_shot: bool,
+}
+
 async fn drain_stream(
-    stream: &mut ResponseStream<'_>,
+    client: &mut AsyncClient,
+    config: TurnConfig,
     sink: &mut dyn FrameSink,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     closed: &AtomicBool,
     close_notify: &Notify,
 ) -> StreamPhase {
-    let mut usage = None;
+    let mut state = TurnState {
+        is_structured_shot: config.is_structured_shot,
+        ..TurnState::default()
+    };
     loop {
         if closed.load(Ordering::Acquire) {
             return StreamPhase::Closed;
@@ -620,16 +852,20 @@ async fn drain_stream(
                     }
                 }
             } => return StreamPhase::Cancelled,
-            next = stream.next() => next,
+            next = client.receive() => next,
         };
         match next {
-            Some(Ok(output)) => match process_output(output, sink, &mut usage) {
-                Ok(Some(outcome)) => return StreamPhase::Done(Ok(outcome)),
-                Ok(None) => {}
+            Ok(output) => match process_output(output, config.permission_mode, sink, &mut state) {
+                Ok(ProcessAction::Done(outcome)) => return StreamPhase::Done(Ok(outcome)),
+                Ok(ProcessAction::Continue) => {}
+                Ok(ProcessAction::RespondControl(response)) => {
+                    if let Err(error) = client.send_control_response(response).await {
+                        return StreamPhase::Done(Err(sdk_error(error)));
+                    }
+                }
                 Err(error) => return StreamPhase::Done(Err(error)),
             },
-            Some(Err(error)) => return StreamPhase::Done(Err(sdk_error(error))),
-            None => return StreamPhase::Done(Err(Refusal::ProtocolError.into())),
+            Err(error) => return StreamPhase::Done(Err(sdk_error(error))),
         }
     }
 }
@@ -682,6 +918,20 @@ async fn probe_protocol_evidence(client: &mut AsyncClient) -> Result<(), Refused
     loop {
         match client.receive().await {
             Ok(ClaudeOutput::System(message)) if message.is_init() => return Ok(()),
+            Ok(ClaudeOutput::AuthStatus(status)) if status.error.is_some() => {
+                return Err(host_auth_unavailable());
+            }
+            Ok(ClaudeOutput::Error(error)) if error.is_authentication_error() => {
+                return Err(host_auth_unavailable());
+            }
+            Ok(ClaudeOutput::Assistant(message))
+                if matches!(
+                    message.error,
+                    Some(AssistantErrorKind::AuthenticationFailed)
+                ) =>
+            {
+                return Err(host_auth_unavailable());
+            }
             Ok(_) => {}
             Err(ClaudeError::ConnectionClosed) => {
                 return Err(Refused::from(Refusal::CapabilityUnproven));
@@ -711,9 +961,14 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
 /// A resident supervised Claude CLI session.
 #[non_exhaustive]
 pub struct ClaudeSession {
-    client: AsyncMutex<AsyncClient>,
+    client: AsyncMutex<Option<AsyncClient>>,
     tree: AsyncMutex<Option<TreeGuard>>,
     mcp_config_guard: AsyncMutex<Option<McpConfigGuard>>,
+    profile: SessionProfile,
+    permission_mode: PermissionMode,
+    executable: PathBuf,
+    cwd: PathBuf,
+    model: Option<String>,
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
@@ -735,12 +990,20 @@ impl ClaudeSession {
     async fn run_turn(
         &self,
         prompt: &str,
+        is_structured_shot: bool,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        let mut client = self.client.lock().await;
-        let mut stream = client.query_stream(prompt).await.map_err(sdk_error)?;
+        let mut client_guard = self.client.lock().await;
+        let Some(client) = client_guard.as_mut() else {
+            return Err(Refusal::HandleClosed.into());
+        };
+        let _ = client.query_stream(prompt).await.map_err(sdk_error)?;
         let phase = drain_stream(
-            &mut stream,
+            client,
+            TurnConfig {
+                permission_mode: self.permission_mode,
+                is_structured_shot,
+            },
             sink,
             &self.cancel_requested,
             &self.cancel_notify,
@@ -757,7 +1020,7 @@ impl ClaudeSession {
                 }
                 let interrupted = tokio::time::timeout(CANCEL_DRAIN_BUDGET, async {
                     client.interrupt().await.map_err(sdk_error)?;
-                    drain_until_result(&mut client).await
+                    drain_until_result(client).await
                 })
                 .await;
                 match interrupted {
@@ -765,12 +1028,25 @@ impl ClaudeSession {
                     Err(_) => {
                         self.closed.store(true, Ordering::Release);
                         self.close_notify.notify_one();
-                        Err(Refused::from(Refusal::Timeout))
+                        Err(Refusal::Timeout.into())
                     }
                     Ok(Err(error)) => Err(error),
                 }
             }
         }
+    }
+
+    async fn reclaim_active(&self, reason: ReclaimReason) -> Option<ReclaimProof> {
+        let tree = self.tree.lock().await.take();
+        let proof = match tree {
+            Some(tree) => Some(reclaim_tree(tree, reason).await),
+            None => None,
+        };
+        let _ = self.client.lock().await.take();
+        if let Some(proof) = &proof {
+            *self.close_proof.lock().await = Some(proof.clone());
+        }
+        proof
     }
 }
 
@@ -803,19 +1079,54 @@ impl Session for ClaudeSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let prompt = match request {
-            TurnRequest::Agentic { prompt } => prompt,
-            TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
-            TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
+        let (prompt, schema_json) = match (self.profile, request) {
+            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (prompt, None),
+            (SessionProfile::StructuredShot, TurnRequest::StructuredShot(task)) => {
+                let schema_json =
+                    serde_json::to_string(&task.output_schema).map_err(|_| Refused {
+                        code: Refusal::InvalidInput,
+                        message: "claude output schema must be valid JSON".to_owned(),
+                        source: None,
+                    })?;
+                (task.prompt, Some(schema_json))
+            }
+            _ => return Err(Refusal::Unsupported.into()),
         };
+        let is_structured_shot = schema_json.is_some();
+        if let Some(schema_json) = schema_json.as_deref() {
+            let connected = spawn_connected(LaunchConfig {
+                executable: &self.executable,
+                cwd: &self.cwd,
+                resume: None,
+                model: self.model.as_deref(),
+                mcp_config_path: None,
+                mcp_config_guard: None,
+                json_schema: Some(schema_json),
+                enable_permission_routing: true,
+                enable_partial_messages: true,
+            })
+            .await?;
+            *self.client.lock().await = Some(connected.client);
+            *self.tree.lock().await = Some(connected.tree);
+        }
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
-        let result = self.run_turn(&prompt, sink).await;
+        let result = self.run_turn(&prompt, is_structured_shot, sink).await;
         let was_cancelled = self.cancel_requested.load(Ordering::Acquire);
         match result {
             Ok(outcome) => {
-                let cancel_result = if was_cancelled && outcome.stop != StopReason::Cancelled {
+                let reclaim_result = if is_structured_shot {
+                    match self.reclaim_active(ReclaimReason::Shutdown).await {
+                        Some(proof) => ensure_reclaimed(proof),
+                        None => Ok(()),
+                    }
+                } else {
+                    Ok(())
+                };
+                let cancel_result = if let Err(reclaim) = &reclaim_result {
+                    Err(reclaim.code)
+                } else if was_cancelled && outcome.stop != StopReason::Cancelled {
                     Err(Refusal::InvalidInput)
                 } else {
                     Ok(())
@@ -823,25 +1134,18 @@ impl Session for ClaudeSession {
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                reclaim_result?;
                 Ok(outcome)
             }
             Err(error) => {
                 self.closed.store(true, Ordering::Release);
                 self.close_notify.notify_one();
-                let tree = self.tree.lock().await.take();
-                let proof = match tree {
-                    Some(tree) => reclaim_tree(tree, reclaim_reason_for(&error)).await,
-                    None => {
-                        *self.cancel_complete.lock().await = Some(Err(error.code));
-                        self.active_turn.store(false, Ordering::Release);
-                        self.cancel_requested.store(false, Ordering::Release);
-                        let _ = self.mcp_config_guard.lock().await.take();
-                        return Err(error);
-                    }
-                };
-                *self.close_proof.lock().await = Some(proof.clone());
+                let proof = self.reclaim_active(reclaim_reason_for(&error)).await;
                 let _ = self.mcp_config_guard.lock().await.take();
-                let result = ensure_reclaimed(proof);
+                let result = match proof {
+                    Some(proof) => ensure_reclaimed(proof),
+                    None => Ok(()),
+                };
                 let cancel_result = match &result {
                     Ok(()) => Err(error.code),
                     Err(reclaim) => Err(reclaim.code),
@@ -921,6 +1225,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::VerifiedRuntime;
 
     #[cfg(unix)]
     #[tokio::test]
@@ -952,14 +1257,17 @@ mod tests {
         let guard = write_private_mcp_config(r#"{"mcpServers":{}}"#).expect("private config");
         let config_dir = guard.dir.clone();
         let config_path = guard.cli_path.clone();
-        let error = match spawn_connected(
-            &verified,
-            root.path(),
-            None,
-            None,
-            Some(config_path),
-            Some(guard),
-        )
+        let error = match spawn_connected(LaunchConfig {
+            executable: &verified.canonical,
+            cwd: root.path(),
+            resume: None,
+            model: None,
+            mcp_config_path: Some(config_path),
+            mcp_config_guard: Some(guard),
+            json_schema: None,
+            enable_permission_routing: true,
+            enable_partial_messages: true,
+        })
         .await
         {
             Ok(_) => panic!("missing executable must fail spawn"),
@@ -1040,7 +1348,7 @@ mod tests {
     fn supports_model_selection_and_wires_cli_model_flag() {
         assert!(ClaudeDriver.supports_model_selection());
         let command = ClaudeCliBuilder::new()
-            .command("/bin/echo")
+            .command(std::env::current_exe().expect("current exe"))
             .model("claude-sonnet-4-20250514")
             .build_command()
             .expect("build command with model");
@@ -1104,22 +1412,23 @@ mod tests {
     #[test]
     fn max_turns_result_returns_max_turns_stop_with_usage() {
         let mut sink = RecordingSink;
-        let mut usage = None;
+        let mut state = TurnState::default();
         let outcome = process_output(
             result_output("error_max_turns", true, 11, 7),
+            PermissionMode::DenyAll,
             &mut sink,
-            &mut usage,
+            &mut state,
         )
         .expect("max turns is a completed outcome, not a refusal");
-        assert_eq!(
+        assert!(matches!(
             outcome,
-            Some(TurnOutcome {
+            ProcessAction::Done(TurnOutcome {
                 stop: StopReason::MaxTurns,
                 usage: Some(Usage {
                     input_tokens: 11,
                     output_tokens: 7,
                 }),
             })
-        );
+        ));
     }
 }
