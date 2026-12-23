@@ -99,6 +99,9 @@ pub struct ProfileBindingAdaptation {
     /// Whether the registered driver accepts a per-session model override.
     /// Defaults to `false` when no driver is registered.
     pub supports_model_selection: bool,
+    /// Whether the registered driver accepts a per-session provider override alongside a model.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_model_provider: bool,
     /// PureReasoning-scoped support, or all `Unobserved` when no driver is registered.
     pub pure_reasoning_support: PureReasoningSupport,
     /// StructuredShot-scoped support, or all `Unobserved` when no driver is registered.
@@ -142,6 +145,7 @@ impl ProfileBindingAdaptation {
         driver: Option<DriverId>,
         support: CapabilitySupportSet,
         supports_model_selection: bool,
+        supports_model_provider: bool,
         pure_reasoning_support: PureReasoningSupport,
         structured_shot_support: StructuredShotSupport,
         host_auth: HostAuthStatus,
@@ -154,6 +158,7 @@ impl ProfileBindingAdaptation {
             driver,
             support,
             supports_model_selection,
+            supports_model_provider,
             pure_reasoning_support,
             structured_shot_support,
             host_auth,
@@ -256,6 +261,9 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
         let supports_model_selection = driver
             .as_ref()
             .is_some_and(|driver| driver.supports_model_selection());
+        let supports_model_provider = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_model_provider());
         let pure_reasoning_support = driver.as_ref().map_or_else(
             || PureReasoningSupport::all(CapabilitySupport::Unobserved),
             |driver| driver.pure_reasoning_support(),
@@ -288,6 +296,7 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
                 driver: driver_id,
                 support,
                 supports_model_selection,
+                supports_model_provider,
                 pure_reasoning_support,
                 structured_shot_support,
                 host_auth,
@@ -411,6 +420,7 @@ mod tests {
     struct StubDriver {
         transport: Transport,
         supported_profiles: Vec<SessionProfile>,
+        supports_model_provider: bool,
     }
 
     #[async_trait::async_trait]
@@ -429,6 +439,10 @@ mod tests {
 
         fn supported_profiles(&self) -> Vec<SessionProfile> {
             self.supported_profiles.clone()
+        }
+
+        fn supports_model_provider(&self) -> bool {
+            self.supports_model_provider
         }
 
         fn supports_catalog(&self, source: CatalogSource) -> bool {
@@ -536,6 +550,7 @@ mod tests {
             vec![Arc::new(StubDriver {
                 transport: Transport::Acp { args: Vec::new() },
                 supported_profiles: vec![SessionProfile::Agentic],
+                supports_model_provider: true,
             })],
             std::env::temp_dir(),
         );
@@ -554,6 +569,7 @@ mod tests {
         assert_eq!(ready.status, AdaptationStatus::Ready);
         assert_eq!(ready.reason, AdaptationReason::None);
         assert_eq!(ready.driver, Some(DriverId::Acp));
+        assert!(ready.supports_model_provider);
         assert_eq!(
             ready.support,
             CapabilitySupportSet::all(CapabilitySupport::NotImplemented)
@@ -564,6 +580,7 @@ mod tests {
         assert_eq!(unregistered.status, AdaptationStatus::Unadapted);
         assert_eq!(unregistered.reason, AdaptationReason::DriverNotRegistered);
         assert_eq!(unregistered.driver, None);
+        assert!(!unregistered.supports_model_provider);
         assert_eq!(
             unregistered.support,
             CapabilitySupportSet::all(CapabilitySupport::Unobserved)
@@ -587,6 +604,7 @@ mod tests {
                 Arc::new(StubDriver {
                     transport: Transport::Acp { args: Vec::new() },
                     supported_profiles: vec![SessionProfile::Agentic],
+                    supports_model_provider: false,
                 }),
                 Arc::new(StubDriver {
                     transport: Transport::Rpc {
@@ -594,6 +612,7 @@ mod tests {
                         args: Vec::new(),
                     },
                     supported_profiles: vec![SessionProfile::PureReasoning],
+                    supports_model_provider: false,
                 }),
             ],
             std::env::temp_dir(),
@@ -654,6 +673,7 @@ mod tests {
             vec![Arc::new(StubDriver {
                 transport: Transport::Acp { args: Vec::new() },
                 supported_profiles: Vec::new(),
+                supports_model_provider: false,
             })],
             std::env::temp_dir(),
         );

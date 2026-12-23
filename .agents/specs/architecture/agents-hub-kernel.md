@@ -40,9 +40,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   order and stable snake_case literals `agentic`, `pure_reasoning` and
   `structured_shot`. `ModelSelection` carries an optional exact catalog `provider`
   id and `model_id`; `None` uses the runtime default. `SessionOptions` carries
-  `profile`, `permission_mode`, `cwd`, `timeout`, `model`, `resume` and
+  `profile`, `binding`, `permission_mode`, `cwd`, `timeout`, `model`, `resume` and
   `mcp_servers`; `SessionOptions::new(cwd)` defaults to Agentic/DenyAll with no
-  timeout, model, resume token or MCP servers and complete `with_*()` builders.
+  explicit binding, timeout, model, resume token or MCP servers and complete
+  `with_*()` builders (including `with_binding`).
   `SessionOptions.timeout` is the sole overall turn deadline.
   `StructuredShotTask { prompt, output_schema }` is carried by
   `TurnRequest::StructuredShot`; no per-task deadline field exists.
@@ -63,9 +64,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `bindings: Vec<ProfileBinding>`, optional host-level `catalog`, and
   `Transport::{Acp, NativeSdk, Rpc, Headless}`. `Headless { protocol, args }`
   compares identity by protocol while ignoring launch args. The built-in manifest
-  declares 26 hosts and 28 execution-profile bindings: 22 ACP, 3 native SDK, 2 RPC
-  and 1 headless. `omp` has three bindings on one verified handle: ACP `agentic`,
-  `omp-rpc` `pure_reasoning`, and `omp-headless` `structured_shot`. Driver-owned
+  declares 26 hosts and 29 execution-profile bindings: 23 ACP, 3 native SDK, 2 RPC
+  and 1 headless. `dsh` declares ordered multi-binding routing with a primary
+  `native_sdk` (`dsh`) binding and an `acp` fallback (`--profile acp`). `omp` has
+  three bindings on one verified handle: ACP `agentic`, `omp-rpc` `pure_reasoning`,
+  and `omp-headless` `structured_shot`. Driver-owned
   sealed flags are not carried in manifest bindings; binding `args` are extra
   arguments appended after sealed args. Discovery spawns no login shell by default:
   it scans the caller process `PATH` — or `ProbeEnv.env["PATH"]` when supplied — in
@@ -77,12 +80,18 @@ fixture test plans and raw measurement logs live with the code or local evidence
   environment. When an opt-in probe batch exceeds `ProbeEnv.deadline`, `run_batch`
   captures the `ReclaimProof` from process reclaim and records its cleanup/proof
   class in `ProbeFailure.detail`.
-- **Routing, supervision and launch composition.** `AgentsHub::profile_driver(runtime,
-  profile)` resolves the verified binding owning the profile, the registered driver
-  matching that binding transport through `same_transport`, and then requires
+- **Routing, supervision and launch composition.** `AgentsHub::resolve_profile_binding(runtime,
+  profile, binding_id)` resolves the verified binding owning the profile (filtered
+  to `binding_id` when explicitly selected on `SessionOptions.binding` /
+  `ContractView.binding`), matches the registered driver for that binding transport
+  through `same_transport`, and then requires
   `driver.supported_profiles().contains(&profile)`. Missing binding, driver or
   admission returns `UNSUPPORTED` without spawning; a missing-driver refusal names
-  the Cargo feature that supplies one. `supported_profiles(runtime)` reports only
+  the Cargo feature that supplies one. `inspect_profile(runtime, profile)` and
+  `inspect_profile_binding(runtime, binding_id, profile)` return one unified
+  `ProfileBindingAdaptation` row (NSHM `inspectProfile` delegates directly to Rust).
+  `run_once` (NSHM `runOnce`, returning `RunOnceResultView { outcome, proof }`)
+  opens a session, runs one turn, and always closes it. `supported_profiles(runtime)` reports only
   verified binding profiles admitted by registered drivers in `SessionProfile::ALL`
   order. `list_models(runtime)` resolves only the host catalog binding and never
   the active execution profile. `open_session` defaults an empty working directory
@@ -105,16 +114,16 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `codex`, `dsh`, `omp-rpc`, `omp-structured-shot` and `pi-rpc`; `all-drivers`
   enables all seven and `default = ["all-drivers"]` enables every built-in driver
   out of the box, while `default-features = false` stays the slim core build.
-  Built-in profile overrides are `[Agentic]` for ACP, Claude, DSH and PiRPC;
-  `[Agentic, StructuredShot]` for Codex; `[PureReasoning]` for omp RPC; and
-  `[StructuredShot]` for omp StructuredShot. `supports_model_selection()` is
-  `true` for `codex`, `omp-structured-shot`, `dsh` and `claude`, and `false` for
-  `acp`, `omp-rpc` and `pi-rpc` (ACP `configOptions` selection for `opencode` and
-  `kimi` is deferred). `supports_model_provider()` is `true` for `codex`, `dsh`
-  and `omp-structured-shot`; a driver that cannot carry a provider override
-  refuses `provider: Some(_)` with `UNSUPPORTED` instead of ignoring it. Each
-  `ProfileBindingAdaptation` carries `supports_model_selection` and `host_auth`;
-  NSHM projects them as `ProfileBindingView.supportsModelSelection` and
+  Built-in profile overrides are `[Agentic]` for ACP, DSH and PiRPC;
+  `[Agentic, StructuredShot]` for Claude and Codex; `[PureReasoning]` for omp RPC;
+  and `[StructuredShot]` for omp StructuredShot. `supports_model_selection()` is
+  `true` for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot` and `pi-rpc`,
+  and `false` for `omp-rpc`. `supports_model_provider()` is `true` for `codex`,
+  `dsh`, `omp-structured-shot` and `pi-rpc`; a driver that cannot carry a provider
+  override refuses `provider: Some(_)` with `UNSUPPORTED` instead of ignoring it.
+  Each `ProfileBindingAdaptation` carries `supports_model_selection`,
+  `supports_model_provider` and `host_auth`; NSHM projects them as
+  `ProfileBindingView.supportsModelSelection`, `supportsModelProvider` and
   `hostAuth` (dedicated `HostAuthStatus`). Unregistered-driver rows report `false`
   for model selection and `Unobserved` for support/auth metadata, and rows retain
   manifest binding/profile order. `omp-structured-shot` is **Experimental** and
@@ -137,7 +146,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   handshake or turn outcome. Rust `ProbeReport.host_auth` and
   `ProfileBindingAdaptation.host_auth`, and the Native Shell projection, use
   `HostAuthStatus::{Unobserved, Ready, Unavailable}`. Rust exposes
-  `AgentsHub::host_auth_status_for(runtime, profile)`. Authentication unavailability
+  `AgentsHub::host_auth_status_for(runtime, profile)` and
+  `AgentsHub::host_auth_status_for_binding(runtime, binding_id, profile)`. Authentication unavailability
   is never `CapabilitySupport::ProtocolUnsupported`. A classified authentication
   failure returns `Refusal::HostAuthUnavailable` (wire `HOST_AUTH_UNAVAILABLE`) with
   a constant per-host message naming host login or the caller environment and zero
@@ -149,7 +159,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `omp-structured-shot`) map explicit auth-rejection RPC error frames (`pi-rpc`,
   `dsh`, `omp-rpc`) and bounded drained-stderr auth-failure diagnostics (`dsh`,
   `omp-rpc`, `omp-structured-shot`) to sanitized `HOST_AUTH_UNAVAILABLE`. `claude`
-  has no auth-specific classifier yet and can surface `PROTOCOL_ERROR` or `TIMEOUT`.
+  classifies structured authentication errors (`authentication_error`,
+  `AuthenticationFailed`, and `AuthStatus.error`) to sanitized
+  `HOST_AUTH_UNAVAILABLE` and supports `permission_policy`, `structured_shot`, and
+  `StreamEvent` partial streaming (fixture-verified; `claude` CLI absent on the local
+  verification host).
   Installed `omp` ACP can remain generic `PROTOCOL_ERROR` in about 2 ms with no
   `-32000`, and installed `codex` can remain `TIMEOUT` after 80–90 s with no
   `unauthorized` event; these are host limitations, not passes. Installed `pi`
@@ -204,8 +218,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   ambient host `HOME`, writes the prompt only to stdin and closes stdin. It never
   rewrites `HOME`, never forwards a provider key and never uses `--max-time`.
   Structured output is supported (`StructuredShotSupport.output_schema = Supported`)
-  on Codex and omp StructuredShot, `NotImplemented` for Claude, and
-  `ProtocolUnsupported` for the other built-in drivers. Bounded NDJSON parsing
+  on Claude, Codex and omp StructuredShot, and `ProtocolUnsupported` for the other
+  built-in drivers. Bounded NDJSON parsing
   supports multi-`agent_end` retry recovery and considers only `tool_execution_end`
   records whose `toolName` is `yield` and `isError` is `false`. Discrimination is
   only on the explicit outer `details.status` of the `yield` result: only terminal
@@ -239,10 +253,13 @@ fixture test plans and raw measurement logs live with the code or local evidence
   opaque DTOs. `SessionProfileView` is `agentic | pure_reasoning |
   structured_shot`; `StructuredShotSupportView` has only `outputSchema`.
   `ProfileBindingView` exposes `binding`, `profile`, `status`, `reason`, `driver`,
-  `capabilities`, `supportsModelSelection`, `support`, `pureReasoningSupport`,
-  `structuredShotSupport` and `hostAuth`; `ProbeView` exposes `hostAuth` as well.
-  `hub.inspectProfile(runtime, profile)` returns one unified binding row and is the
-  single inspection source; separate capability query methods are removed.
+  `capabilities`, `supportsModelSelection`, `supportsModelProvider`, `support`,
+  `pureReasoningSupport`, `structuredShotSupport` and `hostAuth`; `ProbeView`
+  exposes `hostAuth` as well. `ContractView` adds optional `binding` for explicit
+  multi-binding selection. `hub.inspectProfile(runtime, profile)` delegates directly
+  to Rust `AgentsHub::inspect_profile` and returns one unified binding row;
+  `hub.runOnce(runtime, contract, request, onFrame?)` returns `RunOnceResultView
+  { outcome, proof }` and always closes the session.
   `hub.supportedProfiles` is not a method: `DiscoveryView.adaptations` carries
   `supportedProfiles`, `profileBindings`, `catalogAvailable` and `catalogSource`.
   `PermissionMode` is `denyAll | allowAll | default`. `TurnRequestView` accepts
@@ -299,7 +316,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `host_auth`/`HostAuthStatus` after probe, handshake or turn evidence.
   `HOST_AUTH_UNAVAILABLE` classification has two tiers: strictly structured-code-only
   `acp`/`codex`, and sanitized error-frame / drained-stderr `pi-rpc`/`dsh`/`omp-rpc`/
-  `omp-structured-shot`. `claude` has no auth-specific classifier yet. Observed hosts
+  `omp-structured-shot`. `claude` classifies structured auth errors to sanitized
+  `HOST_AUTH_UNAVAILABLE` (fixture-verified; CLI absent locally). Observed hosts
   that return generic `PROTOCOL_ERROR` (`omp` ACP, about 2 ms), `TIMEOUT` (`codex`,
   80–90 s), or deterministic `HOST_AUTH_UNAVAILABLE` (`pi`), plus `dsh` probing
   `HostAuthStatus::Ready` while an agentic turn returns `PROTOCOL_ERROR` with 0 frames,
@@ -338,16 +356,20 @@ fixture test plans and raw measurement logs live with the code or local evidence
   that could echo tokens or MCP config. MCP specs and NSHM views carry key names
   only: values are read from the hub process environment at spawn for those keys,
   missing keys are skipped, and values never enter NSHM, errors or logs. Final
-  five-capability support levels are: `acp` resume/MCP `Supported` (probe narrows
-  only resume from `loadSession` to `Supported`/`ProtocolUnsupported` and keeps
+  five-capability support levels are: `acp` resume/MCP/permission_policy
+  `Supported` (probe narrows only resume from `loadSession` or
+  `sessionCapabilities.resume` to `Supported`/`ProtocolUnsupported` and keeps
   `mcp_injection` `Supported` from the stdio baseline; `mcpCapabilities` gates only
-  HTTP/SSE transport at session mapping); `claude` resume/MCP `Supported` from
-  fixture argv/JSON evidence; `codex` resume and stdio MCP config `Supported`
-  (http/sse refused `UNSUPPORTED`); `dsh` resume `NotImplemented` (attempt-scoped
-  private attempt state, no driver resume support) and MCP `ProtocolUnsupported`
-  (no SDK JSON-RPC MCP field); `omp-rpc` resume/MCP `NotImplemented` by its sealed
-  PureReasoning driver profile; `omp-structured-shot` resume/MCP
-  `ProtocolUnsupported`; `pi-rpc` `ProtocolUnsupported`.
+  HTTP/SSE transport at session mapping; `configOptions` supports model selection);
+  `claude` permission_policy/resume/MCP/structured_shot `Supported` from fixture
+  evidence (`StreamEvent` partial streaming + structured auth refusal; CLI absent
+  locally); `codex` resume and stdio MCP config `Supported` (http/sse refused
+  `UNSUPPORTED`); `dsh` resume `Supported` (`permission_policy` `NotImplemented`,
+  no SDK approval API; `mcp_injection` `ProtocolUnsupported`, no SDK JSON-RPC MCP
+  field; ordered `acp` fallback binding `--profile acp`); `omp-rpc` resume/MCP
+  `NotImplemented` by its sealed PureReasoning driver profile; `omp-structured-shot`
+  resume/MCP `ProtocolUnsupported`; `pi-rpc` resume `Supported`, model/provider
+  selection `Supported`, permission_policy/MCP `ProtocolUnsupported`.
 - **Seal and prelude refusal.** PureReasoning requires an empty system prompt,
   empty tool surface, empty history, one readable pinned model, and a sealed
   destination matching the consumer's consent; `PureReasoning::new` accepts plain
@@ -511,10 +533,19 @@ fixture test plans and raw measurement logs live with the code or local evidence
   precedence while retaining the primary refusal as its cause.
 - Shared convenience APIs include `ProbeEnv::current()`, `discover_default()`,
   `Destination::from_model_info`, `FrameSink` implementations for closures, `()`,
-  `Vec`, `Mutex<Vec<_>>` and `Arc<Mutex<Vec<_>>>`, optional `onFrame` and
-  `profile` on NSHM turn requests, `TurnOutcomeView.usage`,
-  `AgentsHub::host_auth_status_for`, and `PermissionMode::Default` enforced by every
-  driver.
+  `Vec`, `Mutex<Vec<_>>` and `Arc<Mutex<Vec<_>>>`, optional `onFrame`, `binding`,
+  and `profile` on NSHM turn/open requests, `TurnOutcomeView.usage`,
+  `AgentsHub::inspect_profile`, `AgentsHub::inspect_profile_binding`,
+  `AgentsHub::run_once` / NSHM `runOnce`, `AgentsHub::host_auth_status_for`,
+  `AgentsHub::host_auth_status_for_binding`, and `PermissionMode::Default` enforced
+  by every driver.
+- **Release changelog and CI hygiene.** `cliff.toml` and
+  `tooling/release/render-changelog.mjs` emit PR-linked (`/pull/`) changelogs with
+  normalized spacing, filtered internal/test-exception noise, and preserved SDK
+  dependency bumps. `.github/workflows/ci.yml` keeps Native Shell
+  build caches warm across runs and runs `apps/workbench` `nsh test` in debug mode
+  (`CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0`) to keep CI jobs
+  fast.
 
 ## Where it lives
 

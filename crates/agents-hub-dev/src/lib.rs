@@ -15,8 +15,8 @@ use agents_hub::{
 use agents_hub_nshm::{
     AcpAgentSpecView, AdaptationView, AgentsHub, ContractView, DiscoveryView, FrameView,
     ModelCatalogView, OpenOptions, ProbeView, ProfileBindingView, RefusalCode, RefusalProbe,
-    RefusalView, RuntimeView, Session, SessionProfileView, TurnOutcomeView, TurnRequestView,
-    refusal_to_js_error,
+    RefusalView, RunOnceResultView, RuntimeView, Session, SessionProfileView, TurnOutcomeView,
+    TurnRequestView, refusal_to_js_error,
 };
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
 
@@ -35,7 +35,7 @@ mod refusal {
 
 pub use codex::CodexCatalogDriver;
 pub use dsh::{DshApi, DshLoopbackDriver, DshModelConfig};
-pub use fixture::{HubFake, ScriptedDriver};
+pub use fixture::{HubFake, ScriptedDriver, ScriptedFallbackDriver};
 pub use fixture_process::{LatencyDriver, PROTOCOL as LATENCY_PROTOCOL};
 pub use latency::{FrameMeasurement, LatencyFrameView, LatencyState, LatencyTurnView};
 pub use omp_rpc::{OmpRpcCatalogDriver, OmpRpcLoopbackConfig, OmpRpcLoopbackDriver};
@@ -46,11 +46,18 @@ fn scripted_entry() -> Entry {
         None,
         None,
         Vec::new(),
-        vec![ProfileBinding::new(
-            "fixture".to_owned(),
-            ScriptedDriver.supported_profiles(),
-            ScriptedDriver.transport(),
-        )],
+        vec![
+            ProfileBinding::new(
+                "fixture".to_owned(),
+                ScriptedDriver.supported_profiles(),
+                ScriptedDriver.transport(),
+            ),
+            ProfileBinding::new(
+                "fixture-fallback".to_owned(),
+                ScriptedFallbackDriver.supported_profiles(),
+                ScriptedFallbackDriver.transport(),
+            ),
+        ],
         None,
         None,
     )
@@ -99,7 +106,8 @@ fn build_nshm_hub(
     let latency_entry = latency_entry();
     let explicit_fixture = latency_fixture.is_some();
     let helper = latency_fixture.or_else(|| fixture_process::fixture_path(executable));
-    let mut drivers: Vec<Arc<dyn Driver>> = vec![Arc::new(ScriptedDriver)];
+    let mut drivers: Vec<Arc<dyn Driver>> =
+        vec![Arc::new(ScriptedDriver), Arc::new(ScriptedFallbackDriver)];
     let mut runtimes = vec![
         agents_hub_nshm::ExtraRuntime::new(scripted_entry, scripted_runtime)
             .with_catalog_source(Some("fixture".to_owned())),
@@ -312,6 +320,21 @@ impl DevAgentsHub {
         let hub = this.with(|value| value.hub.clone());
         let session = AgentsHub::open_session(hub, runtime, contract).await?;
         Ok(DevSession::new(session))
+    }
+
+    /// Opens a development session, runs one turn, and always closes the session.
+    pub async fn run_once(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+        contract: ContractView,
+        request: TurnRequestView,
+        #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
+    ) -> Result<RunOnceResultView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
+        }
+        let hub = this.with(|value| value.hub.clone());
+        AgentsHub::run_once(hub, runtime, contract, request, on_frame).await
     }
 
     /// Releases this development hub boundary.

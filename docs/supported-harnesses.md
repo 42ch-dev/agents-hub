@@ -1,8 +1,8 @@
 # Supported harnesses
 
 The built-in manifest `crates/agents-hub/harnesses.json` (schema version 2) declares
-26 hosts and 28 execution-profile bindings across `acp`, `native_sdk`, `rpc`, and
-`headless` transports. Twenty-two bindings use `acp`, three use `native_sdk`
+26 hosts and 29 execution-profile bindings across `acp`, `native_sdk`, `rpc`, and
+`headless` transports. Twenty-three bindings use `acp`, three use `native_sdk`
 (`claude`, `codex`, and `dsh`), two use `rpc` (`omp-rpc` and `pi-rpc`), and one uses
 `headless` (`omp-structured-shot`, **Experimental**).
 
@@ -108,7 +108,7 @@ fields, and `Destination`, `ModelSelection`, `StructuredShotTask`, `AcpAgentSpec
 
 - **Manifest model.** `AgentsHub::manifest()` returns `Manifest { version: 2, entries: Vec<Entry> }`. Each `Entry` has `id`, optional `display_name`, optional `command`, `aliases`, ordered `bindings`, optional `catalog`, and optional `probe`. `Entry::over` layers `display_name` and `command` when set, replaces non-empty `aliases` and `bindings`, and inherits absent `bindings`, `catalog`, and `probe` fields when IDs match.
 - **Verified runtime.** `VerifiedRuntime` exposes `binding_for_profile(profile)` and `catalog_binding()`, and provides `verify(entry_id, bindings, catalog, path)` and `with_launch(client_info)` for a custom ACP client identity.
-- **Rust hub methods.** `AgentsHub` provides `discover`, `discover_default`, `register_acp_agent`, `capabilities_for`, `capability_support_for`, `supported_profiles`, `pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for`, `host_auth_status_for`, `list_models`, and `open_session`. Custom drivers can be supplied with `with_drivers` or `register_driver`.
+- **Rust hub methods.** `AgentsHub` provides `discover`, `discover_default`, `register_acp_agent`, `inspect_profile`, `inspect_profile_binding`, `capabilities_for`, `capability_support_for`, `supported_profiles`, `pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for`, `host_auth_status_for`, `host_auth_status_for_binding`, `list_models`, `open_session`, and `run_once`. Custom drivers can be supplied with `with_drivers` or `register_driver`.
 - **Profile resolution.** A profile-scoped query or `open_session` resolves the verified binding owning that profile (in manifest order when omitted; `UNSUPPORTED` when absent). An explicit `binding` that is blank, unknown, or does not own the profile returns `INVALID_INPUT`. It then resolves a registered driver for the binding transport by `same_transport` (`UNSUPPORTED` with a feature hint when unregistered) and checks `driver.supported_profiles()` (`UNSUPPORTED` when not admitted).
 - **Probe and support queries.** `probe_for` returns `ProbeReport` with `host_auth` and records observed host-auth evidence per binding. `supported_profiles(runtime)` returns driver-admitted profiles in `SessionProfile::ALL` order. `open_session` defaults an empty `cwd` to `hub.cwd()` and runs shared admission before `driver.open`.
 - **Catalog resolution.** `list_models(runtime)` resolves only the host catalog binding. A missing catalog binding, missing driver, or unsupported `CatalogSource` returns `UNSUPPORTED` without spawning.
@@ -121,8 +121,8 @@ decide what to offer in a UI.
 
 Each `profileBindings` entry is a `ProfileBindingView` with `binding`, `profile`,
 `status` (`ready`, `unadapted`, or `probe_failed`), `reason`, `driver`,
-`capabilities`, `supportsModelSelection`, `support`, `pureReasoningSupport`,
-`structuredShotSupport`, and `hostAuth`.
+`capabilities`, `supportsModelSelection`, `supportsModelProvider`, `support`,
+`pureReasoningSupport`, `structuredShotSupport`, and `hostAuth`.
 
 - When no driver is registered for a binding transport, `support` reports `unobserved` for all five core levels and profile-scoped levels stay unobserved.
 - `supportedProfiles` is the deduplicated union of driver-admitted binding profiles in `SessionProfile::ALL` order.
@@ -317,7 +317,7 @@ drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 - ACP stable v1 (`agent-client-protocol 5.10.0`) `UsageUpdate` lacks turn token counts without `unstable_token_usage`.
 - `pi-rpc` lacks a `PureReasoning` 8-step seal (`protocol_unsupported`) and a `CatalogSource` variant for `available_models()`.
 - `codex-codes 0.169.45` (`codex`) lacks typed HTTP MCP configuration (`stdio` MCP only).
-- `claude` CLI was absent locally; Wave 2 parity is fixture-verified only.
+- `claude` CLI was absent locally; this parity is fixture-verified only.
 - `omp-structured-shot` keeps the **Experimental** label: a single live `omp/19.8.11` turn returned valid schema output (`usage=None`, `Reclaimed` on post-turn close), while idle session close returned `ReclaimClass::Unverified` (`leader_exit=NotObserved`) and no multi-turn/retry/error-path live soak has been run.
 
 ## Verification tiers

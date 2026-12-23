@@ -18,6 +18,9 @@ import {
   categoryLabel,
   categoryTextStyle,
   categoryToneStyle,
+  hostAuthLabel,
+  hostAuthTextStyle,
+  hostAuthToneStyle,
   probeMode,
   resolveInspectorProfile,
   selectionAdaptationFor,
@@ -362,6 +365,49 @@ export function Inspector(props: { store: WorkbenchStore }) {
                         profile: binding().profile,
                       })}
                 </Text>
+              )}
+            </If>
+            <If when={(selectedAdaptationRow()?.profileBindings.length ?? 0) > 0}>
+              {() => (
+                <View testID="inspector-binding-list" style={styles.entryRow}>
+                  <Each
+                    of={selectedAdaptationRow()?.profileBindings ?? []}
+                    key={(row, index) => `${row.binding}-${row.profile}-${String(index)}`}
+                  >
+                    {(row) => (
+                      <View
+                        testID={`inspector-binding-row-${row().binding}-${row().profile}`}
+                        style={styles.entryRow}
+                      >
+                        <View style={styles.row}>
+                          <Text style={styles.muted}>
+                            {`${row().binding} · ${row().profile}`}
+                          </Text>
+                          <View
+                            testID={`inspector-host-auth-${row().binding}-${row().profile}`}
+                            style={[styles.tag, hostAuthToneStyle(row().hostAuth)]}
+                          >
+                            <Text
+                              style={[styles.tagText, hostAuthTextStyle(row().hostAuth)]}
+                            >
+                              {`${t("inspector.hostAuth.label")}: ${hostAuthLabel(row().hostAuth)}`}
+                            </Text>
+                          </View>
+                        </View>
+                        <If when={row().hostAuth === "unavailable"}>
+                          {() => (
+                            <Text
+                              testID={`inspector-host-auth-guidance-${row().binding}-${row().profile}`}
+                              style={styles.warningText}
+                            >
+                              {t("inspector.hostAuth.unavailableCopy")}
+                            </Text>
+                          )}
+                        </If>
+                      </View>
+                    )}
+                  </Each>
+                </View>
               )}
             </If>
             <Text testID="selected-adaptation-copy" style={styles.body}>

@@ -23,11 +23,9 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::path::PathBuf;
-use std::sync::Arc;
-#[cfg(test)]
-use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -47,26 +45,23 @@ use agents_hub::{
 };
 #[cfg(test)]
 use async_trait::async_trait;
-use nsh_core::element::{Instance, JsError, Registry, class, native_module};
+use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
+use tokio::sync::mpsc;
 
 mod events;
 mod session;
 mod views;
-#[cfg(test)]
 use events::EventMapper;
 pub use events::{FrameView, StatusMessage};
-#[cfg(test)]
-use session::FrameBudget;
-#[cfg(test)]
-use session::JsFrameSink;
 pub use session::Session;
+use session::{FrameBudget, JsFrameSink};
 pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
     ClientInfoView, ContractView, DestinationView, DiscoveryView, HostAuthStatus, McpServerView,
     McpTransportView, ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode,
     ProbeView, ProfileBindingView, ProviderView, PureReasoningSupportView, ReclaimProofView,
-    RefusalCode, RefusalProbe, RefusalView, RuntimeView, SessionProfileView, SpellingView,
-    StopView, StructuredShotSupportView, TurnOutcomeView, TurnRequestView, UsageView,
+    RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView, SessionProfileView,
+    SpellingView, StopView, StructuredShotSupportView, TurnOutcomeView, TurnRequestView, UsageView,
     parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
@@ -346,35 +341,9 @@ impl AgentsHub {
         let handle = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let verified = hub
-            .registry()
-            .resolve(&handle)
-            .map_err(refusal_to_js_error)?;
-        let entry = agents_hub::manifest::Entry::new(
-            verified.entry_id.clone(),
-            None,
-            None,
-            Vec::new(),
-            verified
-                .bindings
-                .iter()
-                .map(|binding| {
-                    agents_hub::ProfileBinding::new(
-                        binding.id.clone(),
-                        binding.profiles.clone(),
-                        binding.transport.clone(),
-                    )
-                })
-                .collect(),
-            None,
-            None,
-        );
-        let adaptation = agents_hub::classify(&entry, &Discovered::Verified(handle), &hub);
-        adaptation_view(adaptation)
-            .profile_bindings
-            .into_iter()
-            .find(|row| row.profile == profile)
-            .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::Unsupported)))
+        hub.inspect_profile(&handle, profile.into())
+            .map(ProfileBindingView::from)
+            .map_err(refusal_to_js_error)
     }
 
     /// Performs a handshake for one profile without sending a model prompt.
@@ -482,57 +451,79 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
-        let (hub, hub_cwd) = this.with(|value| (value.hub.clone(), value.hub.cwd().to_path_buf()));
-        let cwd_input = contract.cwd.clone().map_or_else(|| hub_cwd, PathBuf::from);
-        let cwd = nsh_core::element::blocking(move || agents_hub::canonical_cwd(&cwd_input))
-            .await
-            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-            .map_err(refusal_to_js_error)?;
-        let runtime = hub
-            .runtime_handle(&runtime.handle)
-            .map_err(refusal_to_js_error)?;
-        let invalid = || refusal_to_js_error(Refused::from(Refusal::InvalidInput));
-        let profile: agents_hub::SessionProfile = contract.profile.into();
-        let timeout = contract.timeout_ms.map(Duration::from_millis);
-        let permission_mode = contract
-            .permission_mode
-            .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
-        let resume = contract.resume;
-        let mcp_servers: Vec<agents_hub::McpServer> = contract
-            .mcp_servers
-            .map(|servers| servers.into_iter().map(Into::into).collect())
-            .unwrap_or_default();
-        if profile != agents_hub::SessionProfile::Agentic
-            && (permission_mode == agents_hub::PermissionMode::AllowAll
-                || resume.is_some()
-                || !mcp_servers.is_empty())
-        {
-            return Err(invalid());
-        }
-        if profile == agents_hub::SessionProfile::PureReasoning && contract.model.is_some() {
-            return Err(invalid());
-        }
-        let model = contract.model.map(Into::into);
-        let binding = contract.binding;
         let profile_name = contract.profile;
-        let session = nsh_core::element::background(async move {
-            hub.open_session(
-                &runtime,
-                SessionOptions::new(cwd)
-                    .with_profile(profile)
-                    .with_binding(binding)
-                    .with_permission_mode(permission_mode)
-                    .with_timeout(timeout)
-                    .with_model(model)
-                    .with_resume(resume)
-                    .with_mcp_servers(mcp_servers),
-            )
-            .await
-        })
-        .await
-        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-        .map_err(refusal_to_js_error)?;
+        let session = open_core_session(&this, runtime, contract).await?;
         Ok(Session::new(session, profile_name))
+    }
+
+    /// Opens a session, runs one turn streaming sanitized frames, and always closes the session.
+    ///
+    /// Returns the turn error if the turn fails (after still closing the session),
+    /// the close error if the turn succeeds and closing fails, or `{ outcome, proof }`.
+    ///
+    /// # Errors
+    /// Returns any deterministic refusal from opening, running the turn, or closing.
+    pub async fn run_once(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+        contract: ContractView,
+        request: TurnRequestView,
+        #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
+    ) -> Result<RunOnceResultView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let profile_name = contract.profile;
+        let session: Arc<dyn agents_hub::Session> =
+            Arc::from(open_core_session(&this, runtime, contract).await?);
+        let request = match Session::prepare_turn(&session, profile_name, request).await {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = session.close().await;
+                return Err(error);
+            }
+        };
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let mut sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
+        };
+        let turn_result = {
+            let turn = session.turn(request, &mut sink);
+            tokio::pin!(turn);
+            loop {
+                tokio::select! {
+                    result = &mut turn => {
+                        receiver.close();
+                        while let Ok(frame) = receiver.try_recv() {
+                            if let Some(on_frame) = &on_frame {
+                                on_frame.post(frame);
+                            }
+                        }
+                        break result.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
+                    }
+                    frame = receiver.recv() => {
+                        let Some(frame) = frame else {
+                            break turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
+                        };
+                        if let Some(on_frame) = &on_frame {
+                            on_frame.post(frame);
+                        }
+                    }
+                }
+            }
+        };
+        let close_result = session
+            .close()
+            .await
+            .map(ReclaimProofView::from)
+            .map_err(refusal_to_js_error);
+        match (turn_result, close_result) {
+            (Ok(outcome), Ok(proof)) => Ok(RunOnceResultView { outcome, proof }),
+            (Err(turn_error), _) => Err(turn_error),
+            (Ok(_), Err(close_error)) => Err(close_error),
+        }
     }
 
     /// Releases this hub boundary.
@@ -546,6 +537,66 @@ impl AgentsHub {
         this.dispose();
         Ok(())
     }
+}
+
+async fn open_core_session(
+    this: &Instance<AgentsHub>,
+    runtime: RuntimeView,
+    contract: ContractView,
+) -> Result<Box<dyn agents_hub::Session>, JsError> {
+    let (hub, hub_cwd) = this.with(|value| (value.hub.clone(), value.hub.cwd().to_path_buf()));
+    let cwd_input = contract
+        .cwd
+        .clone()
+        .filter(|cwd| !cwd.is_empty())
+        .map_or_else(|| hub_cwd, PathBuf::from);
+    let cwd = nsh_core::element::blocking(move || agents_hub::canonical_cwd(&cwd_input))
+        .await
+        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+        .map_err(refusal_to_js_error)?;
+    let runtime = hub
+        .runtime_handle(&runtime.handle)
+        .map_err(refusal_to_js_error)?;
+    let invalid = || refusal_to_js_error(Refused::from(Refusal::InvalidInput));
+    let profile: agents_hub::SessionProfile = contract.profile.into();
+    let timeout = contract.timeout_ms.map(Duration::from_millis);
+    let permission_mode = contract
+        .permission_mode
+        .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
+    let resume = contract.resume;
+    let mcp_servers: Vec<agents_hub::McpServer> = contract
+        .mcp_servers
+        .map(|servers| servers.into_iter().map(Into::into).collect())
+        .unwrap_or_default();
+    if profile != agents_hub::SessionProfile::Agentic
+        && (permission_mode == agents_hub::PermissionMode::AllowAll
+            || resume.is_some()
+            || !mcp_servers.is_empty())
+    {
+        return Err(invalid());
+    }
+    if profile == agents_hub::SessionProfile::PureReasoning && contract.model.is_some() {
+        return Err(invalid());
+    }
+    let model = contract.model.map(Into::into);
+    let binding = contract.binding;
+    nsh_core::element::background(async move {
+        hub.open_session(
+            &runtime,
+            SessionOptions::new(cwd)
+                .with_profile(profile)
+                .with_binding(binding)
+                .with_permission_mode(permission_mode)
+                .with_timeout(timeout)
+                .with_model(model)
+                .with_resume(resume)
+                .with_mcp_servers(mcp_servers),
+        )
+        .await
+    })
+    .await
+    .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+    .map_err(refusal_to_js_error)
 }
 
 fn adaptation_view(adaptation: Adaptation) -> AdaptationView {
@@ -1188,6 +1239,7 @@ mod tests {
                 Some(DriverId::Acp),
                 agents_hub::CapabilitySupportSet::all(agents_hub::CapabilitySupport::Unobserved),
                 true,
+                false,
                 agents_hub::PureReasoningSupport::all(agents_hub::CapabilitySupport::Unobserved),
                 agents_hub::StructuredShotSupport::all(agents_hub::CapabilitySupport::Unobserved),
                 agents_hub::HostAuthStatus::Unobserved,
@@ -1451,6 +1503,7 @@ mod tests {
                         "resume": false,
                     },
                     "supportsModelSelection": false,
+                    "supportsModelProvider": false,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",
@@ -1495,6 +1548,7 @@ mod tests {
                         "resume": false,
                     },
                     "supportsModelSelection": false,
+                    "supportsModelProvider": false,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",

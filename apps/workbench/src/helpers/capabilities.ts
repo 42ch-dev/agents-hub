@@ -3,6 +3,7 @@ import type {
   CapabilitySupport,
   CapabilitySupportView,
   DiscoveryView,
+  HostAuthStatus,
   ProfileBindingView,
   PureReasoningSupportView,
   StructuredShotSupportView,
@@ -146,12 +147,57 @@ export function unobservedStructuredShotSupport(): StructuredShotSupportView {
   };
 }
 
+export function bindingsForProfile(
+  adaptation: AdaptationView | null,
+  profile: Profile,
+): ProfileBindingView[] {
+  if (!adaptation) return [];
+  return adaptation.profileBindings.filter((row) => row.profile === profile);
+}
+
+export function defaultBindingIdForProfile(
+  adaptation: AdaptationView | null,
+  profile: Profile,
+): string | null {
+  const candidates = bindingsForProfile(adaptation, profile);
+  if (candidates.length === 0) return null;
+  return candidates.find((row) => row.status === "ready")?.binding ?? candidates[0].binding;
+}
+
 export function bindingForProfile(
   adaptation: AdaptationView | null,
   profile: Profile,
+  bindingId?: string | null,
 ): ProfileBindingView | null {
-  if (!adaptation) return null;
-  return adaptation.profileBindings.find((row) => row.profile === profile) ?? null;
+  const candidates = bindingsForProfile(adaptation, profile);
+  if (candidates.length === 0) return null;
+  if (bindingId) {
+    return candidates.find((row) => row.binding === bindingId) ?? null;
+  }
+  return candidates.find((row) => row.status === "ready") ?? candidates[0];
+}
+
+export function hostAuthLabel(status: HostAuthStatus): string {
+  switch (status) {
+    case "ready":
+      return t("inspector.hostAuth.ready");
+    case "unavailable":
+      return t("inspector.hostAuth.unavailable");
+    default:
+      return t("inspector.hostAuth.unobserved");
+  }
+}
+
+export function hostAuthToneStyle(status: HostAuthStatus) {
+  if (status === "ready") return styles.tagGood;
+  if (status === "unavailable") return styles.tagWarn;
+  return styles.tagNeutral;
+}
+
+export function hostAuthTextStyle(status: HostAuthStatus) {
+  if (status === "ready") return styles.tagTextGood;
+  if (status === "unavailable") return styles.tagTextWarn;
+  return styles.tagTextNeutral;
 }
 
 export function resolveInspectorProfile(

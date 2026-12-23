@@ -123,6 +123,8 @@ pub struct ProfileBindingView {
     pub capabilities: CapabilityView,
     /// Whether the binding driver accepts a per-session model override.
     pub supports_model_selection: bool,
+    /// Whether the binding driver accepts a per-session provider override alongside a model.
+    pub supports_model_provider: bool,
     /// Per-capability support levels for the binding driver.
     pub support: CapabilitySupportView,
     /// PureReasoning-scoped seal and attestation support levels.
@@ -177,6 +179,7 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
             driver: adaptation.driver.map(driver_name).map(str::to_owned),
             capabilities: adaptation.support.to_capabilities().into(),
             supports_model_selection: adaptation.supports_model_selection,
+            supports_model_provider: adaptation.supports_model_provider,
             support: adaptation.support.into(),
             pure_reasoning_support: adaptation.pure_reasoning_support.into(),
             structured_shot_support: adaptation.structured_shot_support.into(),
@@ -833,6 +836,17 @@ pub struct TurnOutcomeView {
     pub stop: StopView,
     /// Token usage when the transport reported it.
     pub usage: Option<UsageView>,
+}
+
+/// Outcome and reclaim proof returned by `runOnce`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct RunOnceResultView {
+    /// Final turn outcome.
+    pub outcome: TurnOutcomeView,
+    /// Reclaim proof from closing the session after the turn.
+    pub proof: ReclaimProofView,
 }
 
 impl From<TurnOutcome> for TurnOutcomeView {

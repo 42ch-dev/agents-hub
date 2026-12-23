@@ -553,9 +553,9 @@ jobs:
       # entry), the debug-zero cache schema, the bytes this job proved (version and
       # archive digest), the Rust compiler that will build the nshm, the fixture's
       # manifest and lock, and the workspace lock — never Rust sources, which Cargo
-      # fingerprints itself. Restore uses only the exact primary key: a prefix
-      # restore across lock changes would seed this run's target with an older
-      # lock's artifacts, which the main save below would then persist again.
+      # fingerprints itself. A lock-only change still finds the previous entry
+      # through the prefix restore below, keeping gpui/nsh warm while Cargo
+      # fingerprints the lock delta incrementally.
       - name: Restore Native Shell Cargo cache
         id: nsh-cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -574,6 +574,13 @@ jobs:
             fixtures/agents-hub-consumer/target
             ~/.cache/nsh
           key: ${{ runner.os }}-nsh2-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('fixtures/agents-hub-consumer/nsh.json', 'fixtures/agents-hub-consumer/nsh.lock', 'Cargo.lock') }}
+          # The prefix ends after the same mode, schema, version, digest and
+          # compiler segments the primary key carries, so the `test` leg can
+          # never restore what `check` saved, and a stable upgrade still starts
+          # cold rather than restoring artefacts another compiler produced. Only
+          # the manifest/lock segment may differ.
+          restore-keys: |
+            ${{ runner.os }}-nsh2-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
       # Each leg executes only the command it is named for. On a fresh runner
       # `nsh test` initializes the target workspace first, so the `test` leg runs
       # one test that initializes it, then builds the `required-features` latency
@@ -718,15 +725,24 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      # Workbench runs its release suite; the examples only type-check. One
-      # command per consumer avoids paying for a second full build.
+      # Workbench runs its headless debug suite (CARGO_PROFILE_DEV_DEBUG=0 and
+      # CARGO_PROFILE_TEST_DEBUG=0); none of its UI/contract tests assert
+      # release-only behavior, and avoiding --release trims cold/incremental
+      # compile overhead. The examples only type-check. One command per consumer
+      # avoids paying for a second full build.
       matrix:
         include:
           - consumer: apps/workbench
-            command: nsh test --release
+            slug: workbench
+            mode: test
+            command: nsh test
           - consumer: examples/mind-viewer-pure-reasoning
+            slug: mind-viewer-pure-reasoning
+            mode: check
             command: nsh check
           - consumer: examples/mstar-factory-desktop
+            slug: mstar-factory-desktop
+            mode: check
             command: nsh check
     env:
       CARGO_INCREMENTAL: "0"
@@ -742,19 +758,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-      - name: Install mold
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
-        with:
-          tool: mold
-      - name: Restore Native Shell Cargo cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-nsh-cargo-
+      # Bind the consumer build cache key to the exact compiler identity so a
+      # stable toolchain upgrade starts cold instead of reusing incompatible
+      # artefacts.
+      - name: Record the Rust compiler identity
+        run: |
+          set -euo pipefail
+          identity="$(rustc -vV | sed -n 's/^release: //p; s/^commit-hash: //p' | paste -sd-)"
+          printf 'NSH_RUSTC=%s\n' "$identity" >> "$GITHUB_ENV"
+          printf 'rustc identity %s\n' "$identity"
       - name: Install Native Shell CLI
         run: |
           set -euo pipefail
@@ -771,9 +783,47 @@ jobs:
           read -r _ actual _ <<< "$version"
           [ "$actual" = "${NSH_VERSION#v}" ] ||
             { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
+      - name: Install mold
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: mold
+      - name: Restore Native Shell Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
+      # Cache each consumer's target directory and ~/.cache/nsh so gpui/nsh stay
+      # warm across runs and lock bumps. Cargo.lock sits in the final segment so
+      # a dependency or version bump falls back to the previous cache entry and
+      # rebuilds only changed crates.
+      - name: Restore Native Shell consumer build cache
+        id: nsh-consumer-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ matrix.consumer }}/target
+            ~/.cache/nsh
+          key: ${{ runner.os }}-nsh-consumer-${{ matrix.slug }}-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles(format('{0}/nsh.json', matrix.consumer), format('{0}/nsh.lock', matrix.consumer)) }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-consumer-${{ matrix.slug }}-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles(format('{0}/nsh.json', matrix.consumer), format('{0}/nsh.lock', matrix.consumer)) }}-
+            ${{ runner.os }}-nsh-consumer-${{ matrix.slug }}-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
       - name: Run consumer
         working-directory: ${{ matrix.consumer }}
         run: ${{ matrix.command }}
+      # Only main writes, and only over a restore miss: pull requests restore
+      # from main without evicting main's entries.
+      - name: Save Native Shell consumer build cache
+        if: github.ref == 'refs/heads/main' && steps.nsh-consumer-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ matrix.consumer }}/target
+            ~/.cache/nsh
+          key: ${{ steps.nsh-consumer-cache.outputs.cache-primary-key }}
 
   docs:
     needs: docs-only

@@ -943,8 +943,9 @@ pub struct SessionOptions {
 }
 
 impl Default for SessionOptions {
+    /// Creates default agentic options with an empty `cwd`, inheriting [`AgentsHub::cwd`](crate::AgentsHub::cwd) on open.
     fn default() -> Self {
-        Self::new(PathBuf::new())
+        Self::default_cwd()
     }
 }
 
@@ -962,6 +963,12 @@ impl SessionOptions {
             resume: None,
             mcp_servers: Vec::new(),
         }
+    }
+
+    /// Creates default agentic options with an empty `cwd` so [`AgentsHub::open_session`](crate::AgentsHub::open_session) inherits [`AgentsHub::cwd`](crate::AgentsHub::cwd).
+    #[must_use]
+    pub fn default_cwd() -> Self {
+        Self::new(PathBuf::new())
     }
 
     /// Replaces the execution profile admitted when the session opens.

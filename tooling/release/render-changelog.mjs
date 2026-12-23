@@ -168,11 +168,32 @@ function groupEntries(body) {
 }
 
 /**
+ * Join group entries tightly (`\n`) between consecutive bullet items and with a
+ * blank line (`\n\n`) around non-bullet prose.
+ *
+ * @param {string[]} entries
+ * @returns {string}
+ */
+function joinEntries(entries) {
+  let out = "";
+  for (let index = 0; index < entries.length; index += 1) {
+    if (index > 0) {
+      const sep =
+        entries[index - 1].startsWith("- ") && entries[index].startsWith("- ") ? "\n" : "\n\n";
+      out += sep;
+    }
+    out += entries[index];
+  }
+  return out;
+}
+
+/**
  * Merge generated entries into the curated body: an entry already present in the
  * same group — compared as the complete trimmed text, so one bullet never
- * suppresses another that merely shares a prefix — is not repeated, a new entry
- * joins its own group instead of opening a second heading, and a group the
- * curated body lacks is appended.
+ * suppresses another that merely shares a prefix — is not repeated, duplicate
+ * generated entries and empty generated groups are dropped, a new entry joins
+ * its own group tightly instead of opening a second heading or adding blank
+ * lines between bullets, and a group the curated body lacks is appended.
  *
  * @param {string} curated
  * @param {string} generated
@@ -183,7 +204,7 @@ function mergeGenerated(curated, generated) {
   if (groups.length === 0) {
     const text = generated.trim();
     if (text.length === 0) {
-      return curated;
+      return curated.replace(/\n{3,}/g, "\n\n");
     }
     const plain = new Set(
       curated
@@ -192,28 +213,49 @@ function mergeGenerated(curated, generated) {
         .filter((part) => part.length > 0),
     );
     if (plain.has(text)) {
-      return curated;
+      return curated.replace(/\n{3,}/g, "\n\n");
     }
-    return curated.length > 0 ? `${curated}\n\n${text}` : text;
+    return (curated.length > 0 ? `${curated}\n\n${text}` : text).replace(/\n{3,}/g, "\n\n");
   }
   const known = new Map(
-    splitGroups(curated).map(({ heading, body }) => [heading, new Set(groupEntries(body))]),
+    splitGroups(curated).map(({ heading, body }) => {
+      const entries = groupEntries(body);
+      return [
+        heading,
+        {
+          entries: new Set(entries),
+          lastIsBullet: entries.length > 0 && entries[entries.length - 1].startsWith("- "),
+        },
+      ];
+    }),
   );
   let merged = curated;
   for (const { heading, body } of groups) {
-    const existing = known.get(heading);
-    const fresh = groupEntries(body).filter((entry) => !existing?.has(entry));
+    const state = known.get(heading);
+    const fresh = [];
+    const seen = new Set();
+    for (const entry of groupEntries(body)) {
+      if (state?.entries.has(entry) || seen.has(entry)) {
+        continue;
+      }
+      seen.add(entry);
+      fresh.push(entry);
+    }
     if (fresh.length === 0) {
       continue;
     }
     const lines = merged.split("\n");
     const start = lines.indexOf(heading);
+    const formatted = joinEntries(fresh);
     if (start === -1) {
       merged =
         merged.length > 0
-          ? `${merged}\n\n${heading}\n\n${fresh.join("\n\n")}`
-          : `${heading}\n\n${fresh.join("\n\n")}`;
-      known.set(heading, new Set(fresh));
+          ? `${merged}\n\n${heading}\n\n${formatted}`
+          : `${heading}\n\n${formatted}`;
+      known.set(heading, {
+        entries: new Set(fresh),
+        lastIsBullet: fresh[fresh.length - 1].startsWith("- "),
+      });
       continue;
     }
     let insert = lines.findIndex((line, index) => index > start && line.startsWith("### "));
@@ -223,13 +265,18 @@ function mergeGenerated(curated, generated) {
     while (insert > start + 1 && lines[insert - 1].trim() === "") {
       insert -= 1;
     }
-    lines.splice(insert, 0, "", ...fresh.join("\n\n").split("\n"));
+    const tight = insert > start + 1 && Boolean(state?.lastIsBullet) && fresh[0].startsWith("- ");
+    const insertedLines = tight ? formatted.split("\n") : ["", ...formatted.split("\n")];
+    lines.splice(insert, 0, ...insertedLines);
     merged = lines.join("\n");
     for (const entry of fresh) {
-      existing?.add(entry);
+      state?.entries.add(entry);
+    }
+    if (state) {
+      state.lastIsBullet = fresh[fresh.length - 1].startsWith("- ");
     }
   }
-  return merged;
+  return merged.replace(/\n{3,}/g, "\n\n");
 }
 
 /**

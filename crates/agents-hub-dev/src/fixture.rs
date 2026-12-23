@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use agents_hub::{
     AbortObservation, Attestation, Capabilities, CapabilitySupport, CatalogSource, Cleanup,
-    Destination, Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ProbeReport,
-    PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session, SessionHandle,
+    Destination, Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, PermissionMode,
+    ProbeReport, PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session, SessionHandle,
     SessionOptions, SessionProfile, SessionSeal, StopReason, StructuredShotSupport, Transport,
-    TurnFrame, TurnOutcome, TurnRequest,
+    TurnFrame, TurnOutcome, TurnRequest, Usage,
 };
 use async_trait::async_trait;
 use nsh_core::fake::Fake;
@@ -34,6 +34,11 @@ enum Plan {
         customizable: bool,
     },
     CatalogUnsupported,
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+    HostAuthUnavailable,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +56,9 @@ enum AttestField {
 
 struct State {
     plan: Mutex<Option<Plan>>,
+    host_auth: Mutex<HostAuthStatus>,
+    last_permission_mode: Mutex<Option<&'static str>>,
+    last_binding: Mutex<Option<&'static str>>,
     prompt_count: AtomicU64,
     cancel_count: AtomicU64,
     cancel_latency: Mutex<Vec<f64>>,
@@ -60,6 +68,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             plan: Mutex::new(None),
+            host_auth: Mutex::new(HostAuthStatus::Unobserved),
+            last_permission_mode: Mutex::new(None),
+            last_binding: Mutex::new(None),
             prompt_count: AtomicU64::new(0),
             cancel_count: AtomicU64::new(0),
             cancel_latency: Mutex::new(Vec::new()),
@@ -76,6 +87,13 @@ pub struct HubFake;
 impl Fake for HubFake {
     fn install(&self) {
         STATE.plan.lock().expect("script plan").take();
+        *STATE.host_auth.lock().expect("host auth") = HostAuthStatus::Unobserved;
+        STATE
+            .last_permission_mode
+            .lock()
+            .expect("last permission mode")
+            .take();
+        STATE.last_binding.lock().expect("last binding").take();
         STATE.prompt_count.store(0, Ordering::SeqCst);
         STATE.cancel_count.store(0, Ordering::SeqCst);
         STATE.cancel_latency.lock().expect("cancel samples").clear();
@@ -118,6 +136,11 @@ impl Fake for HubFake {
                     },
                     ["catalog", "customizable"] => Plan::Catalog { customizable: true },
                     ["catalog", "unsupported"] => Plan::CatalogUnsupported,
+                    ["usage", input, output] => Plan::Usage {
+                        input_tokens: input.parse().map_err(|_| "invalid input_tokens")?,
+                        output_tokens: output.parse().map_err(|_| "invalid output_tokens")?,
+                    },
+                    ["host-auth-unavailable"] => Plan::HostAuthUnavailable,
                     _ => return Err("unknown script".to_owned()),
                 };
                 *STATE.plan.lock().expect("script plan") = Some(plan);
@@ -125,6 +148,27 @@ impl Fake for HubFake {
                 STATE.cancel_latency.lock().expect("cancel samples").clear();
                 Ok(Value::Null)
             }
+            "host_auth" => {
+                let status = match args.first().and_then(Value::as_str) {
+                    Some("unobserved") => HostAuthStatus::Unobserved,
+                    Some("ready") => HostAuthStatus::Ready,
+                    Some("unavailable") => HostAuthStatus::Unavailable,
+                    _ => {
+                        return Err(
+                            "host_auth must be unobserved, ready, or unavailable".to_owned()
+                        );
+                    }
+                };
+                *STATE.host_auth.lock().expect("host auth") = status;
+                Ok(Value::Null)
+            }
+            "last_permission_mode" => Ok(json!(
+                *STATE
+                    .last_permission_mode
+                    .lock()
+                    .expect("last permission mode")
+            )),
+            "last_binding" => Ok(json!(*STATE.last_binding.lock().expect("last binding"))),
             "prompt_count" => Ok(json!(STATE.prompt_count.load(Ordering::SeqCst))),
             "cancel_count" => Ok(json!(STATE.cancel_count.load(Ordering::SeqCst))),
             "cancel_report" => {
@@ -230,6 +274,7 @@ impl Driver for ScriptedDriver {
         _registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        let host_auth = *STATE.host_auth.lock().expect("host auth");
         Ok(ProbeReport::new(
             runtime.clone(),
             DriverId::Acp,
@@ -239,7 +284,7 @@ impl Driver for ScriptedDriver {
             self.supported_profiles(),
             self.pure_reasoning_support(),
             self.structured_shot_support(),
-            HostAuthStatus::Unobserved,
+            host_auth,
             Duration::ZERO,
         ))
     }
@@ -256,6 +301,86 @@ impl Driver for ScriptedDriver {
                 cancel: Arc::new(Notify::new()),
                 cancel_started: Mutex::new(None),
                 mode: options.permission_mode,
+                binding: "fixture",
+                declared: self.declared(),
+            }) as Box<dyn Session>)
+        })
+        .await
+    }
+}
+
+/// Secondary fallback scripted driver bound after [`ScriptedDriver`] on `fixture-scripted`.
+pub struct ScriptedFallbackDriver;
+
+#[async_trait]
+impl Driver for ScriptedFallbackDriver {
+    fn id(&self) -> DriverId {
+        DriverId::PiRpc
+    }
+
+    fn transport(&self) -> Transport {
+        Transport::Rpc {
+            protocol: "agents-hub-fixture-fallback".to_owned(),
+            args: Vec::new(),
+        }
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::Agentic]
+    }
+
+    fn supports_model_selection(&self) -> bool {
+        true
+    }
+
+    fn supports_model_provider(&self) -> bool {
+        true
+    }
+
+    async fn probe(
+        &self,
+        runtime: &agents_hub::RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        let host_auth = *STATE.host_auth.lock().expect("host auth");
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            DriverId::PiRpc,
+            profile,
+            self.declared(),
+            self.support(),
+            self.supported_profiles(),
+            self.pure_reasoning_support(),
+            self.structured_shot_support(),
+            host_auth,
+            Duration::ZERO,
+        ))
+    }
+
+    async fn open(
+        &self,
+        _runtime: &agents_hub::RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        agents_hub::open_bounded(self, options, |options| async move {
+            Ok(Box::new(ScriptedSession {
+                handle: SessionHandle::mint(),
+                cancel: Arc::new(Notify::new()),
+                cancel_started: Mutex::new(None),
+                mode: options.permission_mode,
+                binding: "fixture-fallback",
+                declared: self.declared(),
             }) as Box<dyn Session>)
         })
         .await
@@ -266,7 +391,9 @@ struct ScriptedSession {
     handle: SessionHandle,
     cancel: Arc<Notify>,
     cancel_started: Mutex<Option<Instant>>,
-    mode: agents_hub::PermissionMode,
+    mode: PermissionMode,
+    binding: &'static str,
+    declared: Capabilities,
 }
 
 #[async_trait]
@@ -276,7 +403,7 @@ impl Session for ScriptedSession {
     }
 
     fn capabilities(&self) -> Capabilities {
-        ScriptedDriver.declared()
+        self.declared
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -353,7 +480,36 @@ impl Session for ScriptedSession {
         request: TurnRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
+        *STATE.last_binding.lock().expect("last binding") = Some(self.binding);
+        *STATE
+            .last_permission_mode
+            .lock()
+            .expect("last permission mode") = Some(match self.mode {
+            PermissionMode::AllowAll => "allow_all",
+            PermissionMode::DenyAll => "deny_all",
+            PermissionMode::Default => "default",
+            _ => "default",
+        });
         let plan = STATE.plan.lock().expect("script plan").clone();
+        if matches!(plan, Some(Plan::HostAuthUnavailable)) {
+            return Err(Refusal::HostAuthUnavailable.into());
+        }
+        if let Some(Plan::Usage {
+            input_tokens,
+            output_tokens,
+        }) = plan
+        {
+            sink.push(TurnFrame::Text {
+                delta: format!("{}:usage", self.binding),
+            })?;
+            return Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage: Some(Usage {
+                    input_tokens,
+                    output_tokens,
+                }),
+            });
+        }
         if let TurnRequest::StructuredShot(_) = &request {
             STATE.prompt_count.fetch_add(1, Ordering::SeqCst);
             match plan {
@@ -434,14 +590,25 @@ impl Session for ScriptedSession {
             return Err(Refusal::Internal.into());
         }
         let TurnRequest::PureReasoning(pure) = request else {
-            return Ok(TurnOutcome {
-                stop: if self.mode == agents_hub::PermissionMode::AllowAll {
-                    StopReason::EndTurn
-                } else {
-                    StopReason::Cancelled
-                },
-                usage: None,
-            });
+            return match self.mode {
+                PermissionMode::AllowAll => Ok(TurnOutcome {
+                    stop: StopReason::EndTurn,
+                    usage: None,
+                }),
+                PermissionMode::Default => {
+                    sink.push(TurnFrame::Text {
+                        delta: format!("{}:permission:default", self.binding),
+                    })?;
+                    Ok(TurnOutcome {
+                        stop: StopReason::EndTurn,
+                        usage: None,
+                    })
+                }
+                _ => Ok(TurnOutcome {
+                    stop: StopReason::Cancelled,
+                    usage: None,
+                }),
+            };
         };
         self.attest().await?.check_prelude(&pure.destination)?;
         STATE.prompt_count.fetch_add(1, Ordering::SeqCst);

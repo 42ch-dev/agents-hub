@@ -1,6 +1,7 @@
 import { AgentsHub } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
 import type {
+  AdaptationView,
   CapabilitySupportView,
   CapabilityView,
   ContractView,
@@ -10,6 +11,7 @@ import type {
   ModelCatalogView,
   PermissionMode,
   ProbeView,
+  ProfileBindingView,
   PureReasoningSupportView,
   ReclaimProofView,
   RefusalView,
@@ -26,7 +28,9 @@ import {
   adaptationControls,
   adaptationFor,
   bindingForProfile,
+  bindingsForProfile,
   canonicalBucketRows,
+  defaultBindingIdForProfile,
   probeMode,
   resolveInspectorProfile,
   resolveSpelling,
@@ -71,6 +75,7 @@ export interface WorkbenchStore {
   probeRefusal: Signal<RefusalView | null>;
   profile: Signal<Profile>;
   profileFilter: Signal<ProfileFilter>;
+  selectedBinding: Signal<string | null>;
   policyChoice: Signal<PolicyChoice>;
   consent: Signal<DestinationView>;
   override: Signal<DestinationView | null>;
@@ -96,10 +101,12 @@ export interface WorkbenchStore {
   customizeError: () => string | null;
   selected: () => Selection | null;
   selectedRuntime: () => RuntimeView | null;
+  availableBindings: () => ProfileBindingView[];
   selectRuntime: (runtime: RuntimeView | null, nextMode: ExecutionMode) => void;
   selectInspection: (spelling: string) => void;
   setProfileFilter: (next: ProfileFilter) => void;
   setProfile: (next: Profile) => void;
+  setBinding: (next: string | null) => void;
   toggleCustomize: () => void;
   editDestination: (field: keyof DestinationView, value: string) => void;
   chooseMode: (next: ExecutionMode) => void;
@@ -150,7 +157,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const probeRefusal = signal<RefusalView | null>(null);
   const profile = signal<Profile>("agentic");
   const profileFilter = signal<ProfileFilter>("all");
-  const policyChoice = signal<PolicyChoice>("none");
+  const selectedBinding = signal<string | null>(null);
+  const policyChoice = signal<PolicyChoice>("denyAll");
   const consent = signal<DestinationView>(realDefaults());
   const override = signal<DestinationView | null>(null);
   const catalog = signal<ModelCatalogView | null>(null);
@@ -239,6 +247,19 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     return current.runtimes.find((runtime) => runtime.handle === handle) ?? null;
   }
 
+  function availableBindings(): ProfileBindingView[] {
+    const runtime = selectedRuntime();
+    if (!runtime) return [];
+    return bindingsForProfile(adaptationFor(discovery(), runtime.entry), profile());
+  }
+
+  function syncSelectedBinding(adaptation: AdaptationView | null, nextProfile: Profile) {
+    const candidates = bindingsForProfile(adaptation, nextProfile);
+    selectedBinding.set(
+      candidates.length > 1 ? defaultBindingIdForProfile(adaptation, nextProfile) : null,
+    );
+  }
+
   function resetTarget(nextMode: ExecutionMode) {
     catalogToken += 1;
     probeToken += 1;
@@ -277,7 +298,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       if (controls.session && entry === "fixture-scripted") setConsent(fixtureConsent());
       else if (!controls.session) setConsent(realDefaults());
     }
-    policyChoice.set("none");
+    policyChoice.set("denyAll");
+    selectedBinding.set(null);
   }
 
   function loadInspectorCapabilities(runtime: RuntimeView, filter: ProfileFilter) {
@@ -305,18 +327,30 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   function loadConsoleCapabilities(runtime: RuntimeView | null, nextProfile: Profile) {
     if (!hub || !runtime) {
       setConsoleCapabilities(null);
-      if (policyChoice() === "allowAll") policyChoice.set("none");
+      if (policyChoice() === "allowAll") policyChoice.set("denyAll");
       return;
+    }
+    const adaptation = adaptationFor(discovery(), runtime.entry);
+    const candidates = bindingsForProfile(adaptation, nextProfile);
+    if (candidates.length > 1) {
+      const active = bindingForProfile(adaptation, nextProfile, selectedBinding());
+      if (active) {
+        setConsoleCapabilities(active.capabilities);
+        if (!active.capabilities.permissionPolicy && policyChoice() === "allowAll") {
+          policyChoice.set("denyAll");
+        }
+        return;
+      }
     }
     try {
       const next = hub.inspectProfile(runtime, nextProfile).capabilities;
       setConsoleCapabilities(next);
       if (!next.permissionPolicy && policyChoice() === "allowAll") {
-        policyChoice.set("none");
+        policyChoice.set("denyAll");
       }
     } catch {
       setConsoleCapabilities(null);
-      if (policyChoice() === "allowAll") policyChoice.set("none");
+      if (policyChoice() === "allowAll") policyChoice.set("denyAll");
     }
   }
 
@@ -331,7 +365,27 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   function setProfile(next: Profile) {
     if (sessionOpen() || opening() || closing()) return;
     profile.set(next);
-    loadConsoleCapabilities(selectedRuntime(), next);
+    const runtime = selectedRuntime();
+    syncSelectedBinding(runtime ? adaptationFor(discovery(), runtime.entry) : null, next);
+    loadConsoleCapabilities(runtime, next);
+  }
+
+  function setBinding(next: string | null) {
+    if (sessionOpen() || opening() || closing()) return;
+    selectedBinding.set(next);
+    const runtime = selectedRuntime();
+    if (!runtime) return;
+    const binding = bindingForProfile(
+      adaptationFor(discovery(), runtime.entry),
+      profile(),
+      next,
+    );
+    if (binding) {
+      setConsoleCapabilities(binding.capabilities);
+      if (!binding.capabilities.permissionPolicy && policyChoice() === "allowAll") {
+        policyChoice.set("denyAll");
+      }
+    }
   }
 
   function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
@@ -356,10 +410,12 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     }
     if (!runtime) {
       setSelection(null);
-      policyChoice.set("none");
+      selectedBinding.set(null);
+      policyChoice.set("denyAll");
       return;
     }
     setSelection({ entry: runtime.entry, spelling: runtime.entry, handle: runtime.handle });
+    syncSelectedBinding(adaptationFor(discovery(), runtime.entry), profile());
     if (nextMode === "loopback") {
       if (runtime.entry === "fixture-scripted") {
         setConsent(fixtureConsent());
@@ -371,7 +427,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       loadInspectorCapabilities(runtime, profileFilter());
       loadConsoleCapabilities(runtime, profile());
     } else if (policyChoice() === "allowAll") {
-      policyChoice.set("none");
+      policyChoice.set("denyAll");
     }
     if (hub) void loadCatalog(runtime, nextMode);
   }
@@ -619,24 +675,30 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setReclaim(null);
     setFrames([]);
     const requestedProfile = profile();
+    const adaptation = adaptationFor(discovery(), runtime.entry);
+    const bindingCandidates = bindingsForProfile(adaptation, requestedProfile);
+    const effectiveBindingId =
+      bindingCandidates.length > 1
+        ? (selectedBinding() ?? defaultBindingIdForProfile(adaptation, requestedProfile))
+        : null;
     const requestedPolicy = requestedProfile === "agentic" ? policyChoice() : "none";
     const requestedMode: PermissionMode | null =
-      requestedProfile !== "agentic"
-        ? null
-        : requestedPolicy === "allowAll"
-          ? "allowAll"
-          : "denyAll";
+      requestedProfile !== "agentic" || requestedPolicy === "none" ? null : requestedPolicy;
     const contract: ContractView = { profile: requestedProfile, timeoutMs: 30_000 };
-    if (requestedProfile === "agentic" && requestedPolicy !== "none") {
-      contract.permissionMode = requestedMode ?? "denyAll";
+    if (effectiveBindingId) {
+      contract.binding = effectiveBindingId;
     }
-    if (requestedProfile === "structured_shot" && mode() === "real") {
-      const binding = bindingForProfile(adaptationFor(discovery(), runtime.entry), requestedProfile);
+    if (requestedProfile === "agentic" && requestedMode !== null) {
+      contract.permissionMode = requestedMode;
+    }
+    if ((requestedProfile === "structured_shot" || requestedProfile === "agentic") && mode() === "real") {
+      const binding = bindingForProfile(adaptation, requestedProfile, effectiveBindingId);
       const effective = effectiveConsent();
       const modelId = effective.modelId.trim();
       const provider = effective.provider.trim();
       if (binding?.supportsModelSelection && modelId !== "") {
-        contract.model = provider !== "" ? { provider, modelId } : { modelId };
+        contract.model =
+          binding.supportsModelProvider && provider !== "" ? { provider, modelId } : { modelId };
       }
     }
     try {
@@ -650,6 +712,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         entry: runtime.entry,
         handle: runtime.handle,
         profile: requestedProfile,
+        binding: effectiveBindingId,
         mode: requestedMode,
       });
       setSessionOpen(true);
@@ -800,6 +863,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     probeRefusal,
     profile,
     profileFilter,
+    selectedBinding,
     policyChoice,
     consent,
     override,
@@ -825,10 +889,12 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     customizeError,
     selected,
     selectedRuntime,
+    availableBindings,
     selectRuntime,
     selectInspection,
     setProfileFilter,
     setProfile,
+    setBinding,
     toggleCustomize,
     editDestination,
     chooseMode,

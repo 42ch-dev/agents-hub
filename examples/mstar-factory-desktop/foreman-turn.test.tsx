@@ -2,7 +2,15 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { AgentsHub } from "agents-hub";
 import type { RuntimeView } from "agents-hub";
-import { allowAll, denyAll, openForemanHub, runForemanTurn } from "./src/foreman-turn";
+import {
+  EXAMPLE_MCP_SERVERS,
+  McpInjectionRefusal,
+  allowAll,
+  denyAll,
+  injectMcp,
+  openForemanHub,
+  runForemanTurn,
+} from "./src/foreman-turn";
 
 async function scripted(app: App) {
   const flow = await openForemanHub();
@@ -29,7 +37,7 @@ test("scripted permission modes decide the turn and close returns proof", async 
       abort: "not_requested",
       cleanup: "skipped",
       escalatedToKill: false,
-      class: "reclaimed",
+      class: "unverified",
     });
     expect(Object.keys(allowed.proof).sort()).toEqual([
       "abort", "class", "cleanup", "escalatedToKill", "leaderExit", "reason", "survivors", "treeExit",
@@ -37,7 +45,7 @@ test("scripted permission modes decide the turn and close returns proof", async 
 
     const denied = await runForemanTurn(hub, runtime, denyAll, "run", () => {});
     expect(denied.outcome.stop.reason).toBe("cancelled");
-    expect(denied.proof.class).toBe("reclaimed");
+    expect(denied.proof.class).toBe("unverified");
     console.log(`SCRIPTED_FOREMAN ${JSON.stringify({ allowed, denied, allowedFrames })}`);
   } finally {
     await hub.close();
@@ -114,6 +122,64 @@ test("rejected turn keeps close failure observable on the turn error", async () 
   expect(caught).toBe(turnError);
   expect((caught as Error).message).toBe("turn refused");
   expect((caught as Error & { closeError?: unknown }).closeError).toBe(closeError);
+});
+
+test("mcpServers are validated, wired into ContractView, and gated on mcpInjection capability", async () => {
+  expect(EXAMPLE_MCP_SERVERS.length).toBe(1);
+  const server = EXAMPLE_MCP_SERVERS[0];
+  expect(server).toEqual({
+    name: "mstar-tools",
+    transport: "stdio",
+    program: "npx",
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
+    envKeys: [],
+  });
+  expect(server.program?.includes("/")).toBe(false);
+
+  const runtime = { handle: "rt_0000000000000000000000", entry: "codex" } as unknown as RuntimeView;
+  let capturedContract: Record<string, unknown> | null = null;
+  const supportedHub = {
+    inspectProfile: () => ({ capabilities: { mcpInjection: true } }),
+    probeFor: async () => ({
+      runtime,
+      driver: "codex",
+      profile: "agentic",
+      negotiated: {},
+      structuredShotSupport: { outputSchema: "protocol_unsupported" },
+      handshakeMs: 0,
+    }),
+    openSession: async (_runtime: RuntimeView, contract: Record<string, unknown>) => {
+      capturedContract = contract;
+      return {
+        turn: async () => ({ stop: { reason: "end_turn" }, usage: null }),
+        close: async () => ({ class: "reclaimed" }),
+      };
+    },
+  } as unknown as AgentsHub;
+
+  const contract = injectMcp(supportedHub, runtime);
+  expect(contract).toEqual({
+    profile: "agentic",
+    mcpServers: [...EXAMPLE_MCP_SERVERS],
+  });
+  await runForemanTurn(supportedHub, runtime, denyAll, "check-mcp", () => {}, contract.mcpServers);
+  expect(capturedContract).toEqual({
+    profile: "agentic",
+    permissionMode: "denyAll",
+    mcpServers: [...EXAMPLE_MCP_SERVERS],
+  });
+
+  const unsupportedHub = {
+    inspectProfile: () => ({ capabilities: { mcpInjection: false } }),
+  } as unknown as AgentsHub;
+  let refusal: unknown;
+  try {
+    injectMcp(unsupportedHub, runtime);
+  } catch (error) {
+    refusal = error;
+  }
+  expect(refusal instanceof McpInjectionRefusal).toBe(true);
+  expect((refusal as McpInjectionRefusal).code).toBe("UNSUPPORTED");
 });
 
 test("discovered real drivers report honest MCP and PureReasoning support and refuse unadmitted profiles", async () => {

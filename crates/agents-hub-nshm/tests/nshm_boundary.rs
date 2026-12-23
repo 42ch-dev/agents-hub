@@ -74,6 +74,7 @@ fn declarations_are_opaque_and_forbid_host_control() {
         "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
         "supportsModelSelection: boolean;",
+        "supportsModelProvider: boolean;",
     ] {
         assert!(
             set.declarations.contains(signature),
@@ -147,6 +148,7 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
                     "resume": false,
                 },
                 "supportsModelSelection": false,
+                "supportsModelProvider": false,
                 "support": {
                     "streaming": "unobserved",
                     "cancel": "unobserved",
@@ -186,12 +188,14 @@ fn binding_view_projects_model_selection_capability() {
             None,
             CapabilitySupportSet::all(CapabilitySupport::Unobserved),
             supported,
+            !supported,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
             CoreHostAuthStatus::Unobserved,
         );
         let json = to_json(&agents_hub_nshm::ProfileBindingView::from(adaptation));
         assert_eq!(json["supportsModelSelection"], supported);
+        assert_eq!(json["supportsModelProvider"], !supported);
     }
 }
 

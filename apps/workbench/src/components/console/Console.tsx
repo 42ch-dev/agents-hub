@@ -5,6 +5,7 @@ import { t } from "nsh/i18n";
 import {
   adaptationControls,
   adaptationCopy,
+  bindingForProfile,
   selectionAdaptationFor,
 } from "../../helpers/capabilities";
 import { entryProfiles, frameDetail, isFixtureEntry, zeroCostBlock } from "../../helpers/format";
@@ -27,6 +28,29 @@ export function Console(props: { store: WorkbenchStore }) {
     selectedRuntime() !== null && selectedControls().session;
   const consoleDisabled = () => !sessionTargetAvailable();
   const profilesForEntry = (entry: string | null) => entryProfiles(store.discovery(), entry);
+  const availableBindings = () => store.availableBindings();
+  const activeModelBinding = () =>
+    bindingForProfile(
+      selectedAdaptationRow(),
+      store.profile(),
+      availableBindings().length > 1 ? store.selectedBinding() : null,
+    );
+
+  function modelOverrideNote(): string | null {
+    const profile = store.profile();
+    if (currentMode() !== "real" || (profile !== "agentic" && profile !== "structured_shot")) {
+      return null;
+    }
+    const binding = activeModelBinding();
+    if (!binding) return null;
+    if (!binding.supportsModelSelection) return t("console.modelOverrideUnsupported");
+    const effective = store.effectiveConsent();
+    const modelId = effective.modelId.trim();
+    if (!modelId) return t("console.modelOverrideNone");
+    const provider = binding.supportsModelProvider ? effective.provider.trim() : "";
+    const model = provider ? `${provider}/${modelId}` : modelId;
+    return t("console.modelOverride", { model });
+  }
 
   function selectedAdaptationText(): string {
     const adaptation = selectedAdaptationRow();
@@ -158,6 +182,38 @@ export function Console(props: { store: WorkbenchStore }) {
           />
         </View>
       </View>
+
+      <If when={availableBindings().length > 1}>
+        {() => (
+          <View testID="binding-selector" style={styles.row}>
+            <Text style={styles.label}>{t("console.binding")}</Text>
+            <Each of={availableBindings()} key={(row) => row.binding}>
+              {(row) => (
+                <ToggleButton
+                  testID={`binding-${row().binding}`}
+                  label={`${row().binding} (${row().status})`}
+                  selected={store.selectedBinding() === row().binding}
+                  disabled={
+                    consoleDisabled() ||
+                    store.sessionOpen() ||
+                    store.opening() ||
+                    store.closing()
+                  }
+                  onPress={() => store.setBinding(row().binding)}
+                />
+              )}
+            </Each>
+          </View>
+        )}
+      </If>
+
+      <If when={modelOverrideNote()}>
+        {(note) => (
+          <Text testID="model-override-note" style={styles.muted}>
+            {note()}
+          </Text>
+        )}
+      </If>
 
       <If
         when={
@@ -352,7 +408,21 @@ export function Console(props: { store: WorkbenchStore }) {
       <If when={store.outcome()}>
         {(result) => (
           <View testID="turn-outcome" style={styles.infoBox}>
-            <Text style={styles.sectionTitle}>TurnOutcomeView</Text>
+            <View style={styles.headerRow}>
+              <Text style={styles.sectionTitle}>TurnOutcomeView</Text>
+              <If when={result().usage}>
+                {(usage) => (
+                  <View testID="outcome-usage" style={[styles.tag, styles.tagNeutral]}>
+                    <Text testID="outcome-usage-text" style={[styles.tagText, styles.tagTextNeutral]}>
+                      {t("console.usageSummary", {
+                        inputTokens: usage().inputTokens,
+                        outputTokens: usage().outputTokens,
+                      })}
+                    </Text>
+                  </View>
+                )}
+              </If>
+            </View>
             <Text testID="outcome-reason" style={styles.body}>
               {t("console.stopReason", { reason: result().stop.reason })}
             </Text>
