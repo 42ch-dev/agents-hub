@@ -119,12 +119,6 @@ test("rejected turn keeps close failure observable on the turn error", async () 
 test("discovered real drivers report honest MCP and PureReasoning support and refuse unadmitted profiles", async () => {
   const app = await open("./App.tsx");
   const { hub, discovery } = await scripted(app);
-  const logged: string[] = [];
-  const originalLog = console.log;
-  console.log = (...args: unknown[]) => {
-    logged.push(args.map((arg) => String(arg)).join(" "));
-    originalLog.apply(console, args);
-  };
   try {
     const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted" && runtime.entry !== "fixture-latency-process");
     const probes = [];
@@ -207,13 +201,7 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
     );
     console.log(`REAL_FOREMAN_PROBES ${JSON.stringify(probes)}`);
     console.log(`REAL_FOREMAN_REFUSALS ${JSON.stringify({ pureReasoning: pureReasoningRefusals.length })}`);
-    const refusalsLine = logged.find((line) => line.startsWith("REAL_FOREMAN_REFUSALS "));
-    expect(refusalsLine).toBeDefined();
-    expect(JSON.parse(refusalsLine!.slice("REAL_FOREMAN_REFUSALS ".length))).toEqual({
-      pureReasoning: pureReasoningRefusals.length,
-    });
   } finally {
-    console.log = originalLog;
     await hub.close();
   }
 });

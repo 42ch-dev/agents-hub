@@ -1428,7 +1428,7 @@ mod tests {
             for secret in forbidden {
                 assert!(
                     !refusal.message.contains(secret),
-                    "{info:?} leaked {secret}"
+                    "{info:?} leaked a forbidden sentinel"
                 );
             }
             for will_retry in [false, true] {

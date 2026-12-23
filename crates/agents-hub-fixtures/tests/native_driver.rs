@@ -1402,7 +1402,7 @@ async fn codex_account_read_branches_are_honest_through_probe() {
                 assert_no_account_sentinels(&format!("{report:?}"), plan);
             }
             Err(code) => {
-                let refusal = result.err().expect(plan);
+                let refusal = result.expect_err(plan);
                 assert_eq!(refusal.code, code, "{plan}");
                 assert_account_refusal_sanitized(&refusal, plan);
             }
@@ -1445,7 +1445,10 @@ async fn codex_account_read_branches_are_honest_through_open() {
                 session.close().await.expect("close");
             }
             Err(code) => {
-                let refusal = result.err().expect(plan);
+                let refusal = match result {
+                    Ok(_) => panic!("{plan}: expected refusal"),
+                    Err(refusal) => refusal,
+                };
                 assert_eq!(refusal.code, code, "{plan}");
                 assert_account_refusal_sanitized(&refusal, plan);
                 assert!(

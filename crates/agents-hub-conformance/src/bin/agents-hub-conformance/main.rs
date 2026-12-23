@@ -297,7 +297,10 @@ fn main() {
     if args.windows(2).any(|pair| pair == ["--mode", "json"])
         || args.iter().any(|arg| arg == "--output-schema")
     {
-        fixture_server::run(&["omp-structured-shot".to_owned()]);
+        let mut fixture_args = Vec::with_capacity(args.len() + 1);
+        fixture_args.push("omp-structured-shot".to_owned());
+        fixture_args.extend(args);
+        fixture_server::run(&fixture_args);
         return;
     }
     let config = parse_args(&args);
