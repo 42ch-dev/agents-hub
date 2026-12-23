@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-23
+
+### agents-hub
+
+- **drivers:** Wave 2 Layer 1 — off-PR fixes, multi-binding, and driver/ACP v1 parity ([#67](https://github.com/42ch-dev/agents-hub/pull/67))
+
 ## [0.1.1] - 2026-12-23
 
 Patch release covering driver auth and session fixes, Windows compilation and
