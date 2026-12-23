@@ -78,18 +78,23 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
         if output.len() > MAX_CLI_STDOUT_BYTES {
             return Err(protocol_error("catalog CLI output exceeded byte cap"));
         }
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| protocol_error("catalog CLI process wait failed"))?;
-        Ok((output, status))
+        Ok(output)
     };
     let outcome = tokio::time::timeout(CLI_BUDGET, read).await;
     match outcome {
-        Ok(Ok((output, status))) => {
+        Ok(Ok(output)) => {
             let proof = guard
                 .reclaim(reclaim_request(ReclaimReason::Shutdown))
                 .await;
+            let status = match child.wait().await {
+                Ok(status) => status,
+                Err(_) => {
+                    return Err(classify_reclaim(
+                        proof,
+                        protocol_error("catalog CLI process wait failed"),
+                    ));
+                }
+            };
             if !status.success() {
                 return Err(classify_reclaim(
                     proof,
@@ -305,6 +310,66 @@ mod tests {
                 Some(cause)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normal_path_reclaims_before_reaping_the_leader() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{ProfileBinding, SessionProfile, Transport, VerifiedRuntime};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("reclaim-order");
+        let script = dir.path().join("catalog-cli");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+marker="$1"
+leader_pid=$$
+observe_term() {
+    if kill -0 "$leader_pid" 2>/dev/null; then
+        printf 'unreaped\n' > "$marker"
+    else
+        printf 'reaped\n' > "$marker"
+    fi
+    exit 0
+}
+trap 'exit 0' TERM
+(
+    trap 'observe_term' TERM
+    exec >/dev/null 2>&1
+    while :; do sleep 1; done
+) &
+exec 1>&-
+sleep 1
+exit 0
+"#,
+        )
+        .expect("write fixture");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture");
+        let runtime = VerifiedRuntime::verify(
+            "fixture".to_owned(),
+            vec![ProfileBinding::new(
+                "acp".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp { args: Vec::new() },
+            )],
+            None,
+            &script,
+        )
+        .expect("verify fixture");
+
+        let output = run_cli(&runtime, &[marker.to_str().expect("utf-8 marker path")])
+            .await
+            .expect("normal path succeeds");
+        assert!(output.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("reclaim ordering marker"),
+            "unreaped\n"
+        );
     }
 
     #[test]
