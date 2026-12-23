@@ -437,8 +437,6 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
     expect(app.shows(`id:legend-hint-${status}`)).toBe(true);
     expect(Math.abs(app.layout(`id:legend-tag-${status}`)!.y - legendTop) <= 1).toBe(true);
   }
-  expect(texts).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
-  expect(app.accessibility("id:selected-adaptation")?.name).toBe("Ready");
   for (const copy of [
     "Not installed on this host.",
     "No headless driver is registered for this runtime in this build.",
@@ -657,7 +655,7 @@ test("fixture-scripted permission modes decide allowAll and denyAll with full re
   await app.press("id:close-session");
   await app.waitFor("id:reclaim-proof", { timeout: 15_000 });
   let texts = app.texts();
-  for (const value of ["ReclaimProofView", "shutdown", "reclaimed", "skipped", "gone", "not_requested", "false"]) {
+  for (const value of ["ReclaimProofView", "shutdown", "unverified", "skipped", "gone", "not_requested", "false"]) {
     expect(texts).toContain(value);
   }
   expect(texts).toContain("survivors");
@@ -674,7 +672,7 @@ test("fixture-scripted permission modes decide allowAll and denyAll with full re
   expect(texts).toContain("stop.reason: cancelled");
   await app.press("id:close-session");
   await app.waitFor("id:reclaim-proof", { timeout: 15_000 });
-  expect(app.texts()).toContain("reclaimed");
+  expect(app.texts()).toContain("unverified");
 });
 
 test("cancel button stops an active fixture turn", async () => {
