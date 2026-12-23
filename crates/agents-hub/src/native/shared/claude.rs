@@ -1257,10 +1257,16 @@ impl Session for ClaudeSession {
         }
         let tree = self.tree.lock().await.take();
         let proof = match tree {
-            Some(tree) => Some(reclaim_tree(tree, ReclaimReason::Shutdown).await),
+            Some(tree) => {
+                let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+                // Only drop the SDK client once this close path owns the tree
+                // reclaim; an in-flight turn that already took the tree drops
+                // the client after its own reclaim_tree completes.
+                let _ = self.client.lock().await.take();
+                Some(proof)
+            }
             None => self.close_proof.lock().await.clone(),
         };
-        let _ = self.client.lock().await.take();
         let _ = self.mcp_config_guard.lock().await.take();
         let Some(proof) = proof else {
             // A turn still holding `turning` may be inside a structured-shot
@@ -1472,6 +1478,55 @@ mod tests {
             "usage": {"input_tokens": input, "output_tokens": output}
         }))
         .expect("claude result output")
+    }
+
+    #[cfg(unix)]
+    fn fixture_client() -> AsyncClient {
+        let child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep client");
+        AsyncClient::new(child).expect("claude fixture client")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn close_leaves_client_drop_to_in_flight_turn_when_tree_is_owned() {
+        let session = ClaudeSession {
+            client: AsyncMutex::new(Some(fixture_client())),
+            tree: AsyncMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            permission_mode: PermissionMode::DenyAll,
+            executable: PathBuf::from("/bin/true"),
+            cwd: PathBuf::from("/"),
+            model: None,
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        };
+        let in_flight = session.turning.lock().await;
+        let error = session
+            .close()
+            .await
+            .expect_err("close must refuse while an in-flight turn owns the tree");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(
+            session.client.lock().await.is_some(),
+            "close must not drop the SDK client while the in-flight turn reclaims its tree"
+        );
+        drop(in_flight);
     }
 
     #[test]

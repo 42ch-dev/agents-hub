@@ -437,6 +437,7 @@ impl Driver for PiRpcDriver {
             cancel_complete: AsyncMutex::new(None),
             pending_abort: AsyncMutex::new(Vec::new()),
             turning: AsyncMutex::new(()),
+            close_notify: Notify::new(),
             next_id: AtomicU64::new(0),
             stdin: AsyncMutex::new(Some(stdin)),
             process: AsyncMutex::new(Some(process)),
@@ -536,6 +537,7 @@ impl Driver for PiRpcDriver {
                 cancel_complete: AsyncMutex::new(None),
                 pending_abort: AsyncMutex::new(Vec::new()),
                 turning: AsyncMutex::new(()),
+                close_notify: Notify::new(),
                 next_id: AtomicU64::new(0),
                 stdin: AsyncMutex::new(Some(stdin)),
                 process: AsyncMutex::new(Some(process)),
@@ -1113,6 +1115,7 @@ pub struct PiRpcSession {
     cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
     pending_abort: AsyncMutex<Vec<String>>,
     turning: AsyncMutex<()>,
+    close_notify: Notify,
     next_id: AtomicU64,
     stdin: AsyncMutex<Option<ChildStdin>>,
     process: AsyncMutex<Option<Process>>,
@@ -1318,16 +1321,18 @@ impl PiRpcSession {
         let Some(process) = guard.as_mut() else {
             return Err(protocol_error("pi RPC process is not running"));
         };
-        send_prompt(
-            &self.stdin,
-            process,
-            &self.pending_abort,
-            &id,
-            &prompt,
-            sink,
-            self.timeouts,
-        )
-        .await
+        tokio::select! {
+            result = send_prompt(
+                &self.stdin,
+                process,
+                &self.pending_abort,
+                &id,
+                &prompt,
+                sink,
+                self.timeouts,
+            ) => result,
+            () = self.close_notify.notified() => Err(Refusal::HandleClosed.into()),
+        }
     }
 
     async fn reclaim_after_failure(&self, error: &Refused) {
@@ -1475,14 +1480,25 @@ impl Session for PiRpcSession {
             return Self::validate_close_proof(proof);
         }
         self.closed.store(true, Ordering::Release);
-        let _ = self.stdin.lock().await.take();
+        self.close_notify.notify_one();
+        {
+            let mut stdin = match tokio::time::timeout(CLOSE_LOCK_BUDGET, self.stdin.lock()).await {
+                Ok(stdin) => stdin,
+                Err(_) => return Err(Refusal::Timeout.into()),
+            };
+            let _ = stdin.take();
+        }
         let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
             .ok();
         if let Some(proof) = self.close_shared.proof() {
             return Self::validate_close_proof(proof);
         }
-        let mut process_guard = self.process.lock().await;
+        let mut process_guard =
+            match tokio::time::timeout(CLOSE_LOCK_BUDGET, self.process.lock()).await {
+                Ok(guard) => guard,
+                Err(_) => return Err(Refusal::Timeout.into()),
+            };
         if let Some(proof) = self.close_shared.proof() {
             return Self::validate_close_proof(proof);
         }
@@ -1666,6 +1682,7 @@ done
             cancel_complete: AsyncMutex::new(None),
             pending_abort: AsyncMutex::new(Vec::new()),
             turning: AsyncMutex::new(()),
+            close_notify: Notify::new(),
             next_id: AtomicU64::new(0),
             stdin: AsyncMutex::new(None),
             process: AsyncMutex::new(None),
@@ -1727,5 +1744,101 @@ done
             .expect("close must reclaim after turning timeout");
         assert_clean_proof(&proof);
         assert!(proof.pgid.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_reclaims_non_responding_turn_within_budget() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct NullSink;
+
+        impl FrameSink for NullSink {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let marker = dir.path().join("prompt-received");
+        let program = dir.path().join("pi");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"prompt"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{{"type":"response","id":"%s","command":"prompt","success":true,"data":{{"disposition":"started"}}}}\n' "$id"
+      : > '{}'
+      exec sleep 30
+      ;;
+  esac
+done
+"#,
+            marker.display()
+        );
+        std::fs::write(&program, script).expect("write fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture mode");
+        let verified = VerifiedRuntime::verify(
+            "pi".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: PiRpcDriver::new().transport(),
+            }],
+            None,
+            &program,
+        )
+        .expect("verify fixture");
+        let args = vec![
+            "--mode".to_owned(),
+            "rpc".to_owned(),
+            "--no-session".to_owned(),
+        ];
+        let (stdin, process) = spawn_process(&verified, &args, dir.path())
+            .await
+            .expect("spawn fixture");
+        let session = test_session();
+        *session.stdin.lock().await = Some(stdin);
+        *session.process.lock().await = Some(process);
+        let session = Arc::new(session);
+        let turn_session = Arc::clone(&session);
+        let turn = tokio::spawn(async move {
+            let mut sink = NullSink;
+            turn_session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "hello".to_owned(),
+                    },
+                    &mut sink,
+                )
+                .await
+        });
+        for _ in 0..1000 {
+            if marker.exists() && session.active.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(marker.exists(), "fixture did not receive the prompt");
+
+        let started = Instant::now();
+        let proof = tokio::time::timeout(Duration::from_secs(8), session.close())
+            .await
+            .expect("close must settle within the budget")
+            .expect("close must reclaim the non-responding turn");
+        assert!(
+            started.elapsed() < CLOSE_LOCK_BUDGET,
+            "close took {:?}",
+            started.elapsed()
+        );
+        assert_clean_proof(&proof);
+        let error = tokio::time::timeout(Duration::from_secs(2), turn)
+            .await
+            .expect("turn join")
+            .expect("turn task")
+            .expect_err("closed turn must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
     }
 }
