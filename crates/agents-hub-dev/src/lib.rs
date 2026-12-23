@@ -396,17 +396,26 @@ impl DevSession {
 
     /// Starts a development-only monotonic clock for the next turn.
     pub fn begin_latency_turn(this: Instance<Self>) -> Result<u64, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("DevSession is disposed".to_owned()));
+        }
         this.with(|value| value.latency.begin())
             .map_err(refusal_to_js_error)
     }
 
     /// Records a JavaScript acknowledgement on the active development clock.
     pub fn ack_latency_frame(this: Instance<Self>, seq: u64) {
+        if this.is_disposed() {
+            return;
+        }
         this.with(|value| value.latency.ack(seq));
     }
 
     /// Takes the completed development latency report.
     pub fn take_latency_report(this: Instance<Self>) -> Option<LatencyTurnView> {
+        if this.is_disposed() {
+            return None;
+        }
         this.with(|value| value.latency.take())
     }
 

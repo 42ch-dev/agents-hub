@@ -12,6 +12,7 @@ import type {
 import {
   adaptationCopy,
   bindingForProfile,
+  bindingsForProfile,
   capabilitySummary,
   capabilityTableRows,
   capabilityTasks,
@@ -138,6 +139,9 @@ function ProbeResult(props: { probe: ProbeView }) {
       <Text testID="probe-profile" style={styles.body}>
         {t("inspector.probeProfile", { profile: props.probe.profile })}
       </Text>
+      <Text testID="probe-host-auth" style={styles.body}>
+        {`${t("inspector.hostAuth.label")}: ${hostAuthLabel(props.probe.hostAuth)}`}
+      </Text>
       <Text style={styles.body}>
         {t("inspector.probeHandshake", { ms: props.probe.handshakeMs.toFixed(1) })}
       </Text>
@@ -158,12 +162,33 @@ export function Inspector(props: { store: WorkbenchStore }) {
   const selected = () => store.selected();
   const selectedRuntime = () => store.selectedRuntime();
   const selectedAdaptationRow = () => selectionAdaptationFor(store.discovery(), store.selected());
-  const selectedProfiles = (): readonly Profile[] | null =>
-    store.supportedProfiles() ?? selectedAdaptationRow()?.supportedProfiles ?? null;
+  const selectedProfiles = (): readonly Profile[] | null => {
+    const profiles =
+      store.supportedProfiles() ?? selectedAdaptationRow()?.supportedProfiles ?? null;
+    return profiles && profiles.length > 0 ? profiles : null;
+  };
   const activeProfile = (): Profile =>
     resolveInspectorProfile(store.profileFilter(), selectedProfiles(), selectedAdaptationRow());
-  const activeBinding = (): ProfileBindingView | null =>
-    bindingForProfile(selectedAdaptationRow(), activeProfile());
+  const activeBinding = (): ProfileBindingView | null => {
+    const adaptation = selectedAdaptationRow();
+    const profile = activeProfile();
+    const candidates = bindingsForProfile(adaptation, profile);
+    const selected = store.selectedBinding();
+    const bindingId = candidates.some((row) => row.binding === selected) ? selected : null;
+    return bindingForProfile(adaptation, profile, bindingId);
+  };
+  function bindingHostAuth(row: ProfileBindingView): ProfileBindingView["hostAuth"] {
+    const result = store.probe();
+    if (
+      result &&
+      result.runtime.handle === store.selected()?.handle &&
+      result.profile === row.profile &&
+      result.driver === row.driver
+    ) {
+      return result.hostAuth;
+    }
+    return row.hostAuth;
+  }
 
   function effectiveAdaptationStatus(): string | null {
     if (!selectedRuntime()) return selectedAdaptationRow()?.status ?? null;
@@ -194,8 +219,7 @@ export function Inspector(props: { store: WorkbenchStore }) {
     const status = effectiveAdaptationStatus();
     const reason = effectiveAdaptationReason();
     if (!status) return null;
-    if (selectedRuntime() && status === "ready") return null;
-    if (!selectedRuntime() && status === "ready") return null;
+    if (status === "ready") return null;
     if (status === "probe_failed") return "failed";
     if (status === "unadapted") {
       if (reason === "not_installed") return "not-installed";
@@ -287,7 +311,7 @@ export function Inspector(props: { store: WorkbenchStore }) {
               </Text>
             )}
           </If>
-          <If when={selectedProfiles() && selectedProfiles()!.length > 0 ? selectedProfiles() : null}>
+          <If when={selectedProfiles()}>
             {(profiles) => (
               <View
                 testID="inspector-profile-badges"
@@ -385,16 +409,19 @@ export function Inspector(props: { store: WorkbenchStore }) {
                           </Text>
                           <View
                             testID={`inspector-host-auth-${row().binding}-${row().profile}`}
-                            style={[styles.tag, hostAuthToneStyle(row().hostAuth)]}
+                            style={[styles.tag, hostAuthToneStyle(bindingHostAuth(row()))]}
                           >
                             <Text
-                              style={[styles.tagText, hostAuthTextStyle(row().hostAuth)]}
+                              style={[
+                                styles.tagText,
+                                hostAuthTextStyle(bindingHostAuth(row())),
+                              ]}
                             >
-                              {`${t("inspector.hostAuth.label")}: ${hostAuthLabel(row().hostAuth)}`}
+                              {`${t("inspector.hostAuth.label")}: ${hostAuthLabel(bindingHostAuth(row()))}`}
                             </Text>
                           </View>
                         </View>
-                        <If when={row().hostAuth === "unavailable"}>
+                        <If when={bindingHostAuth(row()) === "unavailable"}>
                           {() => (
                             <Text
                               testID={`inspector-host-auth-guidance-${row().binding}-${row().profile}`}

@@ -65,14 +65,6 @@ export function realDefaults(): DestinationView {
   };
 }
 
-export const CATALOG_UNSUPPORTED_COPY =
-  "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; sessions may still be available.";
-
-export const NOT_PROVIDED_DESTINATION = "Not provided / runtime-managed";
-
-export const ZERO_COST_GUARD_COPY =
-  "Zero-cost mode runs fixture-scripted agentic, pure_reasoning, and structured_shot demos, plus local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for non-fixture structured_shot or real agentic sessions.";
-
 export function destinationDisplay(value: string, editable: boolean): string {
   if (!editable && value === "") return t("catalog.notProvided");
   return value;

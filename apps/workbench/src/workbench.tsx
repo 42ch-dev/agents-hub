@@ -73,9 +73,6 @@ export {
 } from "./helpers/capabilities";
 export type { UserTaskRow } from "./helpers/capabilities";
 export {
-  CATALOG_UNSUPPORTED_COPY,
-  NOT_PROVIDED_DESTINATION,
-  ZERO_COST_GUARD_COPY,
   catalogDestinations,
   catalogProviderCount,
   catalogReadonlyCopy,

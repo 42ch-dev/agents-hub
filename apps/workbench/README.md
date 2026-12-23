@@ -10,11 +10,14 @@ refusals, and reclaim proofs.
 ```sh
 cd apps/workbench
 nsh check
-nsh test --release
+nsh test            # CI runs this debug suite
+nsh test --release  # optional local release run
 nsh dev
 ```
 
-`nsh dev` launches the native desktop host with hot reload on macOS and Linux.
+CI runs the debug `nsh test` suite; locally you can run `nsh test --release` to use
+the release profile. `nsh dev` launches the native desktop host with hot reload on
+macOS and Linux.
 
 ## Design and theme
 
@@ -78,10 +81,14 @@ provider IDs through `modelProvider/list` and paginated `model/list`, with a `-3
 fallback to `config/read`. The workbench forwards the selected catalog provider and
 model without inventing a synthetic `codex` provider.
 
-In **Real (default)** mode, opening a `structured_shot` session forwards the selected
-catalog `model` when `ProfileBindingView.supportsModelSelection` is `true` and you
-selected a model ID. StructuredShot sessions pass `timeoutMs: 30_000`, and turns have
-no separate request-level deadline field.
+In **Real (default)** mode, opening an `agentic` or `structured_shot` session forwards
+the selected catalog `model` when `ProfileBindingView.supportsModelSelection` is `true`
+and you selected a model ID. For `agentic` sessions, the catalog `provider` is included
+only when `ProfileBindingView.supportsModelProvider` is `true`; otherwise only
+`modelId` is sent. Until you explicitly choose a catalog model, the model stays unset
+so the runtime default applies, and `loadCatalog()` does not silently pick catalog
+entry #0. StructuredShot sessions pass `timeoutMs: 30_000`, and turns have no separate
+request-level deadline field.
 
 ## How the UI works
 
@@ -167,23 +174,35 @@ catalog-available host. Read-only catalogs show `catalog-readonly` instead.
 
 ### Permission modes and session console
 
-For `agentic` sessions, `none`, `allowAll`, and `denyAll` map to
+For `agentic` sessions, `none`, `denyAll`, `allowAll`, and `default` map to
 `ContractView.permissionMode`. Choosing `none` omits the field so the kernel applies
-its default `DenyAll` policy. Read the [permission mode
-rules](../../docs/concepts-and-security.md#permission-modes) for driver behavior.
+its default `DenyAll` policy; the other choices send `"denyAll"`, `"allowAll"`, or
+`"default"`. `default` is accepted by every driver, never widens permissions, and
+falls back to the driver family's default behavior (for example, ACP prefers
+`reject_once`, while drivers without permission routing keep the host or SDK default).
+Read the [permission mode rules](../../docs/concepts-and-security.md#permission-modes)
+for driver behavior.
 
 `allowAll` is enabled only when the Console profile is `agentic` and
 `consoleCapabilities.permissionPolicy` from `hub.inspectProfile` is `true`. Switching
 the Console profile through `store.setProfile(next)` reloads `consoleCapabilities`
-and resets `allowAll` to `none` if the new profile lacks `permissionPolicy`.
+and resets `allowAll` to `denyAll` if the new profile lacks `permissionPolicy`.
+
+When a runtime exposes more than one binding for the active profile, the Console shows
+a binding selector (`id:binding-selector`) and the Inspector and Console both follow
+`store.selectedBinding()`. The Inspector renders each binding's `hostAuth` state
+(`ready`, `unavailable`, or `unobserved`); after a Probe, `ProbeResult` reports the
+probed `hostAuth` and the matching binding row reflects it.
 
 The Interactive Session Console provides a profile selector, Open and Close Session
 buttons, prompt input, Send, Cancel, a frame feed, and refusal cards. The feed inside
 `id:event-feed-scroll` preserves frame order and retains up to `MAX_FRAMES = 500`
 frames. The console displays the `TurnOutcomeView` stop reason, the full
 `ReclaimProofView` on close, and localized `RefusalView` cards. The open-session badge
-shows the opened profile and effective permission mode. `structured_shot` turns send
-`outputSchema` and use the session `timeoutMs: 30_000` deadline.
+shows the opened profile and effective permission mode. When a turn outcome includes
+`usage`, `id:outcome-usage` shows the localized input and output token summary.
+`structured_shot` turns send `outputSchema` and use the session `timeoutMs: 30_000`
+deadline.
 
 ## Localization
 
@@ -223,12 +242,15 @@ real `omp` and `pure_reasoning`.
 
 ## Tests
 
-`workbench.test.tsx` runs under `nsh test --release` and covers:
+`workbench.test.tsx` runs under `nsh test` (CI runs debug; locally you can use
+`nsh test --release`) and covers:
 
 - theme switching, token colors, locale switching, and untranslated test IDs.
 - profile filtering, grouping, collapsed buckets, and adaptation tags.
 - sidebar states, Retry behavior, disabled controls, and destination validation.
-- `allowAll` and `denyAll` permission demos, `permissionPolicy` gating, and reclaim proofs.
+- `none`, `denyAll`, `allowAll`, and `default` permission demos, `permissionPolicy`
+  gating, multi-binding selection, `hostAuth` badges, outcome `usage`, and reclaim
+  proofs.
 - structured streaming frames, the 500-frame window, and `PRELUDE_STATE_MISSING` refusals.
 - catalog selection, global search, Customize inputs, read-only and unsupported states, and 381-model fixtures.
 - support-level category mapping, inspector badges and rows, and probe result parity.
