@@ -556,8 +556,8 @@ describe("release workflow", () => {
     assert.doesNotMatch(preflight, /id-token:/);
     assert.doesNotMatch(preflight, /secrets\.|CARGO_REGISTRY_TOKEN/);
     assert.deepEqual(jobRunCommands(preflight), [
-      "./tooling/release/preflight-publish.sh",
       "node tooling/semver/check.mjs --blocking",
+      "./tooling/release/preflight-publish.sh",
     ]);
     assert.match(
       preflight,

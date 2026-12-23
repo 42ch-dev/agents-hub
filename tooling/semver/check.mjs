@@ -471,7 +471,17 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, st
       // never ran, so it fails in every mode instead of passing as a warning.
       const result = spawnSync(
         'cargo',
-        ['semver-checks', 'check-release', '-p', crate, '--baseline-rev', tag, mode],
+        [
+          'semver-checks',
+          'check-release',
+          '--manifest-path',
+          'Cargo.toml',
+          '-p',
+          crate,
+          '--baseline-rev',
+          tag,
+          mode,
+        ],
         { cwd: rootDir, encoding: 'utf8' },
       );
       if (result.stdout) process.stdout.write(result.stdout);

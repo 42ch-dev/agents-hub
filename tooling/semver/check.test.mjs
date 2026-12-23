@@ -653,7 +653,7 @@ test('checks default features separately when they differ from all features', ()
     const lines = readFileSync(log, 'utf8').trim().split('\n');
     assert.ok(
       lines.includes(
-        'semver-checks check-release -p agents-hub --baseline-rev v0.1.0 --all-features',
+        'semver-checks check-release --manifest-path Cargo.toml -p agents-hub --baseline-rev v0.1.0 --all-features',
       ),
       lines.join('\n'),
     );
@@ -666,13 +666,13 @@ test('checks default features separately when they differ from all features', ()
     );
     assert.ok(
       lines.includes(
-        'semver-checks check-release -p agents-hub-nshm --baseline-rev v0.1.0 --all-features',
+        'semver-checks check-release --manifest-path Cargo.toml -p agents-hub-nshm --baseline-rev v0.1.0 --all-features',
       ),
       lines.join('\n'),
     );
     assert.ok(
       lines.includes(
-        'semver-checks check-release -p agents-hub-nshm --baseline-rev v0.1.0 --default-features',
+        'semver-checks check-release --manifest-path Cargo.toml -p agents-hub-nshm --baseline-rev v0.1.0 --default-features',
       ),
       lines.join('\n'),
     );
