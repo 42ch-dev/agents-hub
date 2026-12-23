@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "agents-hub"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "agents-hub-conformance"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agents-hub",
  "agents-hub-dev",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "agents-hub-dev"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agents-hub",
  "agents-hub-nshm",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "agents-hub-fixtures"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "agents-hub",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "agents-hub-loopback"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agents-hub",
  "agents-hub-dev",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "agents-hub-nshm"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agents-hub",
  "agents-hub-dev",

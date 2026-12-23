@@ -5,6 +5,138 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-23
+
+Minor release shipping Wave 2 (PRs [#67](https://github.com/42ch-dev/agents-hub/pull/67)
+and [#69](https://github.com/42ch-dev/agents-hub/pull/69)): ordered multi-binding
+manifest v2 support, driver and ACP v1 parity, adopter inspection and
+single-call ergonomics, Workbench and example updates, CI caching
+improvements, and one breaking constructor signature change
+(`ProfileBindingAdaptation::new`, 10 -> 11 parameters).
+
+### Breaking
+
+- **`ProfileBindingAdaptation::new` parameter list expanded from 10 to 11
+  ([#69](https://github.com/42ch-dev/agents-hub/pull/69)).**
+  `agents_hub::ProfileBindingAdaptation::new` now inserts
+  `supports_model_provider: bool` immediately after
+  `supports_model_selection: bool`. Direct callers must pass the new argument.
+  `ProfileBindingAdaptation`, `ProfileBindingView`, `SessionOptions`, and
+  `ContractView` remain `#[non_exhaustive]`, and
+  `Driver::supports_model_provider` provides a default implementation returning
+  `false` so existing custom drivers continue to compile without change.
+
+### agents-hub
+
+#### Added
+
+- **Ordered multi-binding manifest v2 and binding-scoped auth isolation
+  ([#67](https://github.com/42ch-dev/agents-hub/pull/67)).**
+  Validates profile uniqueness per binding instead of across an entire host,
+  adds a dual binding for `dsh` (`native_sdk` default plus `acp` with
+  `["--profile", "acp"]` fallback), and introduces `SessionOptions.binding` /
+  `with_binding`, `VerifiedRuntime::bindings_for_profile`,
+  `VerifiedRuntime::binding_matching` across all 7 drivers, binding-scoped
+  profile resolution in `AgentsHub`, and
+  `AgentsHub::host_auth_status_for_binding`.
+- **Adopter UX and inspection APIs
+  ([#69](https://github.com/42ch-dev/agents-hub/pull/69)).**
+  Exposes `supports_model_provider` on `Driver` and `ProfileBindingAdaptation`,
+  adds `AgentsHub::inspect_profile`, `AgentsHub::inspect_profile_binding`, and
+  `AgentsHub::run_once`, and adds `SessionOptions::default_cwd` to inherit
+  `AgentsHub::cwd` when opening a session.
+
+#### Changed
+
+- **Driver and ACP v1 parity
+  ([#67](https://github.com/42ch-dev/agents-hub/pull/67)).**
+  Adds `dsh` resume; ACP v1 config-option model selection and resume; Claude
+  `permission_policy` and `structured_shot` support; `pi-rpc` model/provider
+  selection, resume, tool frames, and usage reporting; Codex non-shell tool
+  frames; and `omp-rpc` streaming deltas and usage reporting.
+  `omp-structured-shot` remains **Experimental**.
+
+#### Fixed
+
+- **Claude authentication and event deduplication
+  ([#67](https://github.com/42ch-dev/agents-hub/pull/67)).**
+  Maps Claude authentication failures to sanitized `HOST_AUTH_UNAVAILABLE` and
+  deduplicates `StreamEvent` output.
+- **Honest probe narrowing
+  ([#67](https://github.com/42ch-dev/agents-hub/pull/67)).**
+  Narrows unconfirmed capability observations during probing instead of
+  overstating driver support.
+
+#### Dependencies
+
+- **SDK floor pins and `Cargo.lock` updates
+  ([#67](https://github.com/42ch-dev/agents-hub/pull/67)).**
+  In `crates/agents-hub/Cargo.toml`, floor pins update
+  `agent-client-protocol` from `5.9.0` to `5.10.0` (zero `unstable` features),
+  `claude-codes` from `2.1.353` to `2.1.357`, and `deepseek-harness-sdk` from
+  `0.2.5` to `0.2.6`; `codex-codes` remains pinned at `0.169`. In `Cargo.lock`
+  relative to `v0.1.1`, `claude-codes` moves from `2.1.355` to `2.1.357` and
+  `codex-codes` moves from `0.169.44` to `0.169.45` (`agent-client-protocol`
+  `5.10.0` and `deepseek-harness-sdk` `0.2.6` were already locked at those
+  versions in `v0.1.1`).
+
+### agents-hub-nshm
+
+- **Binding selection on contracts
+  ([#67](https://github.com/42ch-dev/agents-hub/pull/67)).**
+  Adds optional `binding` (`binding?: string | null` in JS) and `with_binding`
+  to `ContractView`.
+- **Provider capability, inspection delegation, and `runOnce`
+  ([#69](https://github.com/42ch-dev/agents-hub/pull/69)).**
+  Adds `supports_model_provider` (`supportsModelProvider` in JS) to
+  `ProfileBindingView`, delegates `inspect_profile` (`inspectProfile`) to core
+  `agents_hub::AgentsHub::inspect_profile` (with `inspect_profile_binding`
+  remaining a Rust core helper), and adds `run_once` (`runOnce`) returning
+  `#[non_exhaustive]` `RunOnceResultView` (`outcome` and `proof`).
+
+### Workbench, examples, and development tooling
+
+- **Local-only `agents-hub-dev` (`publish = false`)
+  ([#69](https://github.com/42ch-dev/agents-hub/pull/69)).**
+  Updates fixtures and seam tests for multi-binding, usage reporting,
+  `hostAuth`, `PermissionMode::Default`, and `run_once` coverage.
+- **Workbench UI updates
+  ([#69](https://github.com/42ch-dev/agents-hub/pull/69)).**
+  Updates `apps/workbench` with `hostAuth` badges, `PermissionMode::Default`
+  (`denyAll` default), agentic model selection, a multi-binding selector, and a
+  compact usage chip.
+- **Example MCP wiring
+  ([#69](https://github.com/42ch-dev/agents-hub/pull/69)).**
+  Wires `EXAMPLE_MCP_SERVERS` into `examples/mstar-factory-desktop` with no
+  secrets.
+
+### CI, release, and documentation
+
+- **Off-PR checks and test fixes
+  ([#67](https://github.com/42ch-dev/agents-hub/pull/67)).**
+  Switches `.github/workflows/nix.yml` metadata verification to the
+  Determinate-Nix-compatible `--no-update-lock-file --no-write-lock-file` form
+  with `git diff --exit-code flake.lock`, fixes four Windows `--lib` tests
+  (`cfg(unix)` shebang test, `current_exe` in the Claude test, and minimal
+  Windows environment plus `WriteAllText` in process supervision), and hardens
+  `V5` checks in `tooling/ci/version-literals.mjs`.
+- **Changelog generation upgrades
+  ([#69](https://github.com/42ch-dev/agents-hub/pull/69)).**
+  Updates `cliff.toml` and `tooling/release/render-changelog.mjs` for
+  higher-signal release notes with `/pull/` links and clean grouping/spacing.
+  Note: multi-scope commits mixing product and `ci` scopes still match the `ci`
+  skip rule in `cliff.toml` and require a follow-up fix.
+- **CI caching optimizations
+  ([#69](https://github.com/42ch-dev/agents-hub/pull/69)).**
+  Updates `.github/workflows/ci.yml` with prefix `restore-keys` for Native
+  Shell builds, per-consumer target/`~/.cache/nsh` caching across lock-only
+  changes, and `debug0` headless `nsh test` runs for `apps/workbench`.
+- **Documentation synchronization
+  ([#67](https://github.com/42ch-dev/agents-hub/pull/67),
+  [#69](https://github.com/42ch-dev/agents-hub/pull/69)).**
+  Synchronizes `README.md`, `README.zh-CN.md`, `docs/`, and tracked
+  architecture and Workbench specifications.
+
 ## [0.1.1] - 2026-12-23
 
 Patch release covering driver auth and session fixes, Windows compilation and
