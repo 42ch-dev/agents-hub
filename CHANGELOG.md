@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-23
+
+### Documentation
+
+- Align platform, spec, knowledge and matrix claims
+
+- Clarify Windows CI coverage and runtime limits
+
+### Workbench and examples
+
+- **workbench:** Apply owner-approved host-dependent test exception
+
+### agents-hub
+
+- Resolve Wave 1 driver and Windows issues ([#62](https://github.com/42ch-dev/agents-hub/issues/62))
+
 ## [0.1.0] - 2026-12-22
 
 Release notes prepared 2026-12-22 for the `0.1.0` release. Notes are organized by
