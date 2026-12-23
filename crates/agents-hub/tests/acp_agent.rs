@@ -70,7 +70,7 @@ fn baseline_spec(program: &str) -> AcpAgentSpec {
         .with_argv(vec!["acp".to_owned()])
         .with_client_info(Some(ClientInfo::new(
             "test-client".to_owned(),
-            "1.0".to_owned(),
+            "0.0.0-fixture".to_owned(),
         )))
 }
 
@@ -643,7 +643,7 @@ async fn registered_runtime_forwards_client_info_and_inherits_caller_env() {
         .with_argv(vec![capture_path.clone()])
         .with_client_info(Some(ClientInfo::new(
             "capture-client".to_owned(),
-            "9.9".to_owned(),
+            "0.0.0-fixture".to_owned(),
         )));
     let hub = AgentsHub::with_drivers(vec![Arc::new(AcpDriver::new())], fixture.cwd.clone());
     let registered = hub
@@ -688,7 +688,7 @@ async fn registered_runtime_forwards_client_info_and_inherits_caller_env() {
         verified.client_info,
         Some(ClientInfo::new(
             "capture-client".to_owned(),
-            "9.9".to_owned(),
+            "0.0.0-fixture".to_owned(),
         ))
     );
 }

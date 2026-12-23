@@ -1376,13 +1376,13 @@ mod tests {
         assert!(initialize_request(None).client_info.is_none());
         let info = ClientInfo {
             name: "custom-client".to_owned(),
-            version: "2.5.1".to_owned(),
+            version: "0.0.0-fixture".to_owned(),
         };
         let sent = initialize_request(Some(&info))
             .client_info
             .expect("client info is sent");
         assert_eq!(sent.name, "custom-client");
-        assert_eq!(sent.version, "2.5.1");
+        assert_eq!(sent.version, "0.0.0-fixture");
         assert!(sent.title.is_none());
     }
 

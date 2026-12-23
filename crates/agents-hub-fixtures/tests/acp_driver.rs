@@ -2027,7 +2027,7 @@ async fn register_acp_fixture_round_trip_leaves_no_orphans() {
     .with_argv(Vec::new())
     .with_client_info(Some(ClientInfo::new(
         "fixture-client".to_owned(),
-        "1.2.3".to_owned(),
+        "0.0.0-fixture".to_owned(),
     )));
     let handle = hub
         .register_acp_agent(spec.clone(), &probe_env)
@@ -2111,7 +2111,7 @@ async fn register_acp_fixture_delivers_client_info_to_the_handshake() {
         .expect("verify fixture")
         .with_launch(Some(ClientInfo::new(
             "fixture-client".to_owned(),
-            "2.5.1".to_owned(),
+            "0.0.0-fixture".to_owned(),
         )));
     let hub = AgentsHub::new().with_cwd(root.path());
     let handle = hub.registry().issue(verified);
@@ -2125,7 +2125,7 @@ async fn register_acp_fixture_delivers_client_info_to_the_handshake() {
     let pids = fs::read_to_string(&pid_file).expect("pid file");
     assert!(
         pids.lines()
-            .any(|line| line == "client_info=fixture-client@2.5.1"),
+            .any(|line| line == "client_info=fixture-client@0.0.0-fixture"),
         "client_info missing from pid file:\n{pids}"
     );
 }

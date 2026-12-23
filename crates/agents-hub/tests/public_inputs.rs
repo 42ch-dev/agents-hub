@@ -110,7 +110,7 @@ fn external_crates_construct_public_inputs_manifests_and_drivers() {
         "external task".to_owned(),
         serde_json::json!({"type": "object"}),
     );
-    let client = ClientInfo::new("external-client".to_owned(), "1.0.0".to_owned());
+    let client = ClientInfo::new("external-client".to_owned(), "0.0.0-fixture".to_owned());
     let spec = AcpAgentSpec::new("external-agent".to_owned(), "external-agent".to_owned())
         .with_argv(vec!["--acp".to_owned()])
         .with_client_info(Some(client));
