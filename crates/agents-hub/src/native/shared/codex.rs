@@ -1468,11 +1468,7 @@ mod tests {
                     "token": SENTINEL_TOKEN
                 })),
             });
-            assert_eq!(
-                refusal.code,
-                Refusal::HostAuthUnavailable,
-                "{error_info}"
-            );
+            assert_eq!(refusal.code, Refusal::HostAuthUnavailable, "{error_info}");
             assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
             assert!(refusal.source.is_none());
             for secret in forbidden {
@@ -1541,8 +1537,8 @@ mod tests {
             SENTINEL_TOKEN,
             SENTINEL_PATH,
         ];
-        let response = |account_present: bool, requires_openai_auth: bool| {
-            codex_codes::GetAccountResponse {
+        let response =
+            |account_present: bool, requires_openai_auth: bool| codex_codes::GetAccountResponse {
                 account: account_present.then(|| codex_codes::Account::Chatgpt {
                     email: Some(SENTINEL_EMAIL.to_owned()),
                     plan_type: codex_codes::PlanType::Plus,
@@ -1550,8 +1546,7 @@ mod tests {
                 }),
                 requires_openai_auth,
                 user_id: Some(SENTINEL_USER.to_owned()),
-            }
-        };
+            };
         let assert_sanitized = |refusal: &Refused| {
             assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
             assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
@@ -1611,9 +1606,7 @@ mod tests {
 
         let unsupported = classify_account_read(Err(codex_codes::Error::JsonRpc {
             code: -32601,
-            message: format!(
-                "method not supported for {SENTINEL_EMAIL} path={SENTINEL_PATH}"
-            ),
+            message: format!("method not supported for {SENTINEL_EMAIL} path={SENTINEL_PATH}"),
             data: Some(serde_json::json!({
                 "token": SENTINEL_TOKEN,
                 "accountId": SENTINEL_ACCOUNT

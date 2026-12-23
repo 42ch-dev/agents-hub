@@ -1929,8 +1929,8 @@ for line in sys.stdin:
         let registry = RuntimeRegistry::new();
         let runtime = registry.issue(verified);
         let driver = DshDriver::new();
-        let model = ModelSelection::new("fixture-model")
-            .with_provider(Some("fixture-provider".to_owned()));
+        let model =
+            ModelSelection::new("fixture-model").with_provider(Some("fixture-provider".to_owned()));
         for index in 0..2 {
             let cwd = dir.path().join(format!("run-{index}"));
             std::fs::create_dir_all(&cwd).expect("cwd");

@@ -1365,7 +1365,12 @@ fn recorded_request_methods(fixture: &Fixture) -> Vec<String> {
     fs::read_to_string(fixture.home.join("requests"))
         .expect("fixture requests")
         .lines()
-        .map(|line| line.split_whitespace().next().expect("request method").to_owned())
+        .map(|line| {
+            line.split_whitespace()
+                .next()
+                .expect("request method")
+                .to_owned()
+        })
         .collect()
 }
 

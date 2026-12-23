@@ -417,15 +417,14 @@ mod tests {
             std::fs::read_to_string(&profile_path).expect("profile text"),
             format!("{profile}\n")
         );
-        let env: std::collections::BTreeMap<String, String> =
-            String::from_utf8(output.stdout)
-                .expect("utf8 env")
-                .lines()
-                .filter_map(|line| {
-                    line.split_once('=')
-                        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                })
-                .collect();
+        let env: std::collections::BTreeMap<String, String> = String::from_utf8(output.stdout)
+            .expect("utf8 env")
+            .lines()
+            .filter_map(|line| {
+                line.split_once('=')
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            })
+            .collect();
         let home_text = home.to_string_lossy().into_owned();
         assert_eq!(
             env,

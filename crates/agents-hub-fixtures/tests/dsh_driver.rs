@@ -476,10 +476,7 @@ async fn default_fixture_does_not_write_a_loopback_profile() {
     assert_no_caller_attempt_dirs(&dir);
     let env = fixture_env(&dir).await;
     assert_no_attempt_env(&env);
-    assert_eq!(
-        env["HOME"].as_str(),
-        std::env::var("HOME").ok().as_deref()
-    );
+    assert_eq!(env["HOME"].as_str(), std::env::var("HOME").ok().as_deref());
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
     assert_eq!(

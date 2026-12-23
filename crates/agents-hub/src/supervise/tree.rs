@@ -743,12 +743,12 @@ mod drop_tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn reclaim_kills_descendant_after_leader_is_reaped() {
+        use self::windows_fixture::{
+            assert_terminated, running, spawn_reaped_leader_with_sleeping_descendant,
+        };
         use super::super::{
             AbortObservation, Cleanup, ReclaimBudget, ReclaimClass, ReclaimReason, ReclaimRequest,
             TreeExit,
-        };
-        use self::windows_fixture::{
-            assert_terminated, running, spawn_reaped_leader_with_sleeping_descendant,
         };
 
         let fixture = spawn_reaped_leader_with_sleeping_descendant().await;
