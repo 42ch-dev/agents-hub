@@ -92,8 +92,7 @@ impl Driver for CodexCatalogDriver {
             use crate::launcher::{shell_quote, wrapper_registry, write_wrapper};
 
             let original = registry.resolve(runtime)?;
-            let dir =
-                tempfile::tempdir().map_err(|_| refused("Codex wrapper directory failed"))?;
+            let dir = tempfile::tempdir().map_err(|_| refused("Codex wrapper directory failed"))?;
             let real = shell_quote(&original.canonical.to_string_lossy());
             let home = shell_quote(&self.catalog_home.to_string_lossy());
             let script = format!(
