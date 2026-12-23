@@ -95,11 +95,11 @@ jobs:
         with:
           tool: cargo-semver-checks
 
-      - name: Preflight workspace publish
-        run: ./tooling/release/preflight-publish.sh
-
       - name: SemVer API diff
         run: node tooling/semver/check.mjs --blocking
+
+      - name: Preflight workspace publish
+        run: ./tooling/release/preflight-publish.sh
 
   publish-agents-hub:
     name: publish-agents-hub
