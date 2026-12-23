@@ -1248,7 +1248,7 @@ impl Session for ClaudeSession {
             ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
-        let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
+        let turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
             .ok();
         if let Some(proof) = self.close_proof.lock().await.clone() {
@@ -1258,11 +1258,18 @@ impl Session for ClaudeSession {
         let tree = self.tree.lock().await.take();
         let proof = match tree {
             Some(tree) => Some(reclaim_tree(tree, ReclaimReason::Shutdown).await),
-            None => None,
+            None => self.close_proof.lock().await.clone(),
         };
         let _ = self.client.lock().await.take();
         let _ = self.mcp_config_guard.lock().await.take();
         let Some(proof) = proof else {
+            // A turn still holding `turning` may be inside a structured-shot
+            // spawn that has not published its tree yet. Returning a synthetic
+            // success here would hide a live process; fail honestly and let a
+            // repeat close return the proof that turn caches after it wakes.
+            if turning.is_none() {
+                return Err(Refusal::Timeout.into());
+            }
             return Ok(ReclaimProof {
                 pgid: None,
                 reason: ReclaimReason::Shutdown,
@@ -1734,5 +1741,56 @@ exec sleep 15
         assert_eq!(error.code, Refusal::HandleClosed);
         assert!(session.client.lock().await.is_none());
         assert!(session.tree.lock().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_refuses_synthetic_proof_while_turn_is_in_flight() {
+        let session = ClaudeSession {
+            client: AsyncMutex::new(None),
+            tree: AsyncMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            permission_mode: PermissionMode::DenyAll,
+            executable: PathBuf::from("/bin/true"),
+            cwd: PathBuf::from("/"),
+            model: None,
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        };
+        let in_flight = session.turning.lock().await;
+        let error = session
+            .close()
+            .await
+            .expect_err("close must not report synthetic success while a turn is in flight");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert_eq!(session.reclaim_proof().await, None);
+        drop(in_flight);
+
+        let real = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        };
+        // The in-flight turn woke on `closed`, reclaimed its tree, and cached
+        // the real proof.
+        *session.close_proof.lock().await = Some(real.clone());
+        let proof = session
+            .close()
+            .await
+            .expect("repeat close must return the real cached proof");
+        assert_eq!(proof, real);
     }
 }
