@@ -544,18 +544,18 @@ jobs:
         with:
           tool: mold
       # A path dependency is never a shared build: `nsh check`/`nsh test` build the
-      # fixture's workspace into `fixtures/agents-hub-consumer/target` (CI runners
-      # land at fixtures/agents-hub-consumer/target/debug/nsh-app-agents-hub-nshm-*),
-      # so that directory — not `~/.nsh/builds`, which only registry and nightly
-      # nshms use — is where the minutes go. The target directory and `~/.cache/nsh`
+      # fixture's workspace into `fixtures/agents-hub-consumer/target`, so that
+      # directory — not `~/.nsh/builds`, which only registry and nightly nshms
+      # use — is where the minutes go. The target directory and `~/.cache/nsh`
       # stay mode-keyed; Cargo registry/git use one mode-less entry because both
       # commands resolve the same locked dependencies. The
       # build key binds the mode (the two legs only ever restore their own command's
       # entry), the debug-zero cache schema, the bytes this job proved (version and
       # archive digest), the Rust compiler that will build the nshm, the fixture's
       # manifest and lock, and the workspace lock — never Rust sources, which Cargo
-      # fingerprints itself. A lock-only change still finds the previous entry
-      # through the prefix restore below, which stops before that last segment.
+      # fingerprints itself. Restore uses only the exact primary key: a prefix
+      # restore across lock changes would seed this run's target with an older
+      # lock's artifacts, which the main save below would then persist again.
       - name: Restore Native Shell Cargo cache
         id: nsh-cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -574,13 +574,13 @@ jobs:
             fixtures/agents-hub-consumer/target
             ~/.cache/nsh
           key: ${{ runner.os }}-nsh2-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('fixtures/agents-hub-consumer/nsh.json', 'fixtures/agents-hub-consumer/nsh.lock', 'Cargo.lock') }}
-          # The prefix ends after the same mode, schema, version, digest and
-          # compiler segments the primary key carries, so the `test` leg can
-          # never restore what `check` saved, and a stable upgrade still starts
-          # cold rather than restoring artefacts another compiler produced. Only
-          # the manifest/lock segment may differ.
-          restore-keys: |
-            ${{ runner.os }}-nsh2-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
+      # Files restored from a cache entry keep their archive mtime; anything this
+      # run compiles is newer. The marker lets the prune step drop stale restored
+      # target artefacts without touching this run's output.
+      - name: Record Native Shell build start
+        run: |
+          set -euo pipefail
+          touch "$RUNNER_TEMP/nsh-build-start"
       # Each leg executes only the command it is named for. On a fresh runner
       # `nsh test` initializes the target workspace first, so the `test` leg runs
       # one test that initializes it, then builds the `required-features` latency
@@ -608,26 +608,23 @@ jobs:
                 printf 'nshm helper installed: %s\n' \
                   "$PWD/fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture"
               fi
-              runners=()
-              while IFS= read -r -d '' runner; do
-                runners+=("$runner")
-              done < <(find fixtures/agents-hub-consumer -type f \
-                -name 'nsh-app-agents-hub-nshm-*' -perm -100 -print0)
-              printf 'nshm runners found: %d\n' "${#runners[@]}"
-              for runner in "${runners[@]}"; do
-                runner_dir=$(dirname "$runner")
-                dest="$PWD/$runner_dir/nshm-latency-fixture"
-                if [ "$dest" != "$helper" ]; then
-                  install -m 755 "$helper" "$dest"
-                fi
-                printf 'nshm runner: %s\n' "$runner"
-                printf 'nshm helper installed: %s\n' "$dest"
-              done
               cd fixtures/agents-hub-consumer
               nsh test
               ;;
             *) echo "::error::unexpected nshm mode $MODE"; exit 1 ;;
           esac
+      # Drop target artefacts older than this run's build start before saving the
+      # main entry, so a reused target cannot carry stale lock artifacts forward.
+      - name: Prune stale Native Shell target artifacts
+        if: github.ref == 'refs/heads/main' && steps.nsh-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          target=fixtures/agents-hub-consumer/target
+          if [ -d "$target" ]; then
+            find "$target" -mindepth 1 -type f \
+              ! -newer "$RUNNER_TEMP/nsh-build-start" -delete
+            find "$target" -mindepth 1 -type d -empty -delete
+          fi
       - name: Report Native Shell cache sizes
         if: matrix.mode == 'test'
         run: |
@@ -740,8 +737,16 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      # Workbench runs its release suite; the examples only type-check. One
+      # command per consumer avoids paying for a second full build.
       matrix:
-        consumer: [apps/workbench, examples/mind-viewer-pure-reasoning, examples/mstar-factory-desktop]
+        include:
+          - consumer: apps/workbench
+            command: nsh test --release
+          - consumer: examples/mind-viewer-pure-reasoning
+            command: nsh check
+          - consumer: examples/mstar-factory-desktop
+            command: nsh check
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -785,9 +790,9 @@ jobs:
           read -r _ actual _ <<< "$version"
           [ "$actual" = "${NSH_VERSION#v}" ] ||
             { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
-      - name: Check consumer
+      - name: Run consumer
         working-directory: ${{ matrix.consumer }}
-        run: nsh check
+        run: ${{ matrix.command }}
 
   docs:
     needs: docs-only

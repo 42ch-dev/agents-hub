@@ -463,7 +463,7 @@ test('the tests lane selects from the base copy and shards every event', () => {
   );
 });
 
-test('the nshm lane runs check and test as isolated cached legs', () => {
+test('PR CI nshm lane runs check and test as isolated cached legs', () => {
   const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
   const start = workflow.indexOf('\n  nshm:');
   const end = workflow.indexOf('\n  msrv:');
@@ -523,23 +523,9 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
     restore,
     /^ {10}key: \$\{\{ runner\.os \}\}-nsh2-\$\{\{ matrix\.mode \}\}-debug0-\$\{\{ env\.NSH_VERSION \}\}-\$\{\{ env\.NSH_ARCHIVE_SHA256 \}\}-\$\{\{ env\.NSH_RUSTC \}\}-\$\{\{ hashFiles\('fixtures\/agents-hub-consumer\/nsh\.json', 'fixtures\/agents-hub-consumer\/nsh\.lock', 'Cargo\.lock'\) \}\}$/m,
   );
-  // And of every restore prefix: one line without it would bridge the two
-  // namespaces, letting `test` restore the target `check` saved.
-  const prefixAt = restore.indexOf('restore-keys:');
-  assert.notEqual(prefixAt, -1, 'restore prefixes present');
-  const prefixLines = restore
-    .slice(prefixAt)
-    .split('\n')
-    .slice(1)
-    .filter((line) => line.trim() !== '');
-  assert.ok(prefixLines.length > 0, 'at least one restore prefix');
-  for (const line of prefixLines) {
-    assert.match(
-      line,
-      /^ {12}\$\{\{ runner\.os \}\}-nsh2-\$\{\{ matrix\.mode \}\}-debug0-\$\{\{ env\.NSH_VERSION \}\}-\$\{\{ env\.NSH_ARCHIVE_SHA256 \}\}-\$\{\{ env\.NSH_RUSTC \}\}-$/,
-      line,
-    );
-  }
+  // The build cache restores only its exact lock-keyed entry: a prefix restore
+  // would stack an older lock's target tree into the next main save.
+  assert.doesNotMatch(restore, /restore-keys:/);
   // Slim debug-zero mold builds: the envs, the linker flag, and mold installed
   // before any cache restore.
   assert.ok(job.includes('CARGO_PROFILE_DEV_DEBUG: "0"'));
@@ -620,13 +606,31 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   assert.ok(initial > 0 && build > initial, 'fresh target initialized before helper build');
   assert.ok(install > build, 'helper built before legacy install');
   // The helper builds into the cached fixture target (never the workspace
-  // root target) and is installed into every discovered runner directory.
+  // root target) and is installed into the legacy runner directory.
   assert.ok(!run.includes('target/debug/nshm-latency-fixture \\\n'), 'no root-target build');
-  assert.ok(run.includes('install -m 755 "$helper" "$dest"'));
-  assert.ok(run.includes("-name 'nsh-app-agents-hub-nshm-*'"));
-  assert.ok(full > run.indexOf('for runner in "${runners[@]}"'), 'full suite after runner install');
+  assert.ok(full > install, 'full suite after legacy helper install');
   assert.equal(run.match(/nsh test/g).length, 2);
+  assert.doesNotMatch(run, /nsh-app-agents-hub-nshm|for runner in/, 'dead runner discovery removed');
   assert.ok(!job.includes('Build the latency fixture helper'), 'no separate helper step');
+  const startMarker = step('Record Native Shell build start');
+  const prune = step('Prune stale Native Shell target artifacts');
+  assert.ok(startMarker.includes('touch "$RUNNER_TEMP/nsh-build-start"'));
+  assert.ok(prune.includes('target=fixtures/agents-hub-consumer/target'));
+  assert.ok(
+    prune.includes('! -newer "$RUNNER_TEMP/nsh-build-start" -delete'),
+    'prune drops target artifacts older than this run',
+  );
+  assert.ok(
+    prune.includes('find "$target" -mindepth 1 -type d -empty -delete'),
+    'prune removes empty stale directories',
+  );
+  assert.ok(
+    prune.includes("if: github.ref == 'refs/heads/main' && steps.nsh-cache.outputs.cache-hit != 'true'\n"),
+    'prune runs only before a main cache save',
+  );
+  assert.ok(job.indexOf(restoreStep) < job.indexOf(startMarker), 'start marker follows cache restore');
+  assert.ok(job.indexOf(startMarker) < job.indexOf(run), 'start marker precedes consumer build');
+  assert.ok(job.indexOf(run) < job.indexOf(prune), 'consumer build precedes prune');
   const diagnostic = step('Report Native Shell cache sizes');
   assert.ok(
     diagnostic.includes('du -sh fixtures/agents-hub-consumer/target ~/.cache/nsh 2>/dev/null || true'),
@@ -636,10 +640,13 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
 
   assert.ok(
     job.indexOf(cargoRestoreStep) < job.indexOf(restoreStep) &&
-      job.indexOf(restoreStep) < job.indexOf(run) &&
-      job.indexOf(run) < job.indexOf(saveStep) &&
+      job.indexOf(restoreStep) < job.indexOf(startMarker) &&
+      job.indexOf(startMarker) < job.indexOf(run) &&
+      job.indexOf(run) < job.indexOf(prune) &&
+      job.indexOf(prune) < job.indexOf(diagnostic) &&
+      job.indexOf(diagnostic) < job.indexOf(saveStep) &&
       job.indexOf(saveStep) < job.indexOf(cargoSaveStep),
-    'Cargo restore, build restore, consumer, build save, Cargo save',
+    'Cargo restore, build restore, marker, consumer, prune, diagnostic, build save, Cargo save',
   );
 
   // The required check keeps its name and depends on every matrix and code
@@ -672,7 +679,7 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   assert.ok(rust.includes('if [ "$CORPUS_RESULT" = success ]; then'));
 });
 
-test('the expanded Rust lanes keep the docs-only guard and exact commands', () => {
+test('PR CI expanded Rust lanes keep the docs-only guard and exact commands', () => {
   const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
   const guard =
     "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')";
@@ -723,7 +730,8 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
         'https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset',
         "printf '%s  %s\\n' \"$NSH_ARCHIVE_SHA256\" \"$archive\" | sha256sum -c -",
         '[ "$actual" = "${NSH_VERSION#v}" ]',
-        '- name: Check consumer\n        working-directory: ${{ matrix.consumer }}\n        run: nsh check',
+        '- name: Run consumer\n        working-directory: ${{ matrix.consumer }}\n        run: ${{ matrix.command }}',
+        '- consumer: apps/workbench\n            command: nsh test --release',
       ],
     },
     {
@@ -779,16 +787,22 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
   const digest = nsh.indexOf('sha256sum -c -');
   const extract = nsh.indexOf('tar -xzf "$archive"');
   const version = nsh.indexOf('"$HOME/.nsh/bin/nsh" --version');
-  const check = nsh.indexOf('run: nsh check');
+  const run = nsh.indexOf('run: ${{ matrix.command }}');
   assert.ok(
-    digest > 0 && extract > digest && version > extract && check > version,
+    digest > 0 && extract > digest && version > extract && run > version,
     'nsh bytes are verified before extraction, then the installed version, then consumers',
   );
-  // Three parallel consumers with one matrix-driven check step and a read-only
-  // restore of the shared Cargo dependency cache.
-  assert.match(nsh, /strategy:\n\s+fail-fast: false\n\s+matrix:\n\s+consumer: \[apps\/workbench, examples\/mind-viewer-pure-reasoning, examples\/mstar-factory-desktop\]/);
-  assert.equal(nsh.match(/run: nsh check/g).length, 1, 'one matrix-driven nsh check step');
+  // Three parallel consumers with one matrix-driven command step and a read-only
+  // restore of the shared Cargo dependency cache. Workbench runs its release
+  // suite; the two examples type-check, one command per consumer so no entry
+  // pays for a second full build.
+  assert.match(
+    nsh,
+    /strategy:\n\s+fail-fast: false\n(?:\s+#.*\n)*\s+matrix:\n\s+include:\n\s+- consumer: apps\/workbench\n\s+command: nsh test --release\n\s+- consumer: examples\/mind-viewer-pure-reasoning\n\s+command: nsh check\n\s+- consumer: examples\/mstar-factory-desktop\n\s+command: nsh check/,
+  );
+  assert.equal(nsh.match(/run: \$\{\{ matrix\.command \}\}/g).length, 1, 'one matrix-driven consumer step');
   assert.ok(nsh.includes('working-directory: ${{ matrix.consumer }}'));
+  assert.ok(!nsh.includes('run: nsh check'), 'commands come from the matrix');
   assert.match(
     nsh,
     /key: \$\{\{ runner\.os \}\}-nsh-cargo-\$\{\{ hashFiles\('Cargo\.lock'\) \}\}/,
@@ -796,7 +810,7 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
   assert.ok(nsh.includes('${{ runner.os }}-nsh-cargo-'), 'shared restore prefix');
   assert.ok(!nsh.includes('actions/cache/save@'), 'consumer cache is read-only');
   assert.ok(!nsh.includes('nsh-consumers-cache'), 'no consumer cache save key');
-  assert.ok(nsh.indexOf('~/.cargo/registry') < check, 'cache restores before consumers');
+  assert.ok(nsh.indexOf('~/.cargo/registry') < run, 'cache restores before consumers');
   const rust = workflow.slice(workflow.indexOf('\n  rust:'));
   assert.ok(!rust.includes('EVENT_NAME'), 'unused aggregate env removed');
 });
