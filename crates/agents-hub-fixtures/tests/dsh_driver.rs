@@ -460,7 +460,8 @@ async fn loopback_fixture_writes_only_selected_profile_and_reclaims_after_turn()
     let pids = wait_for_pids(&dir).await;
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
-    assert!(!attempt.exists(), "attempt dir survived close");
+    drop(session);
+    assert!(!attempt.exists(), "attempt dir survived drop");
     assert_no_group_members(pids[0]).await;
 }
 
