@@ -201,6 +201,13 @@ fn checked_thread(
     Ok(thread_id)
 }
 
+fn codex_transport() -> Transport {
+    Transport::NativeSdk {
+        sdk: crate::Sdk::Codex,
+        args: Vec::new(),
+    }
+}
+
 #[async_trait]
 impl Driver for CodexDriver {
     fn id(&self) -> DriverId {
@@ -208,10 +215,7 @@ impl Driver for CodexDriver {
     }
 
     fn transport(&self) -> Transport {
-        Transport::NativeSdk {
-            sdk: crate::Sdk::Codex,
-            args: Vec::new(),
-        }
+        codex_transport()
     }
 
     fn declared(&self) -> Capabilities {
@@ -259,8 +263,14 @@ impl Driver for CodexDriver {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
-        let (mut client, tree) =
-            spawn_app_client(runtime, registry, &std::env::temp_dir(), Some(profile)).await?;
+        let (mut client, tree) = spawn_app_client(
+            runtime,
+            registry,
+            &std::env::temp_dir(),
+            Some(profile),
+            None,
+        )
+        .await?;
         let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
             tokio::time::timeout(
                 HANDSHAKE_REQUEST_BUDGET,
@@ -345,6 +355,7 @@ impl Driver for CodexDriver {
                 options.resume.as_deref(),
                 mcp_config,
                 options.profile,
+                options.binding.as_deref(),
             )
             .await?;
             Ok(Box::new(CodexSession {
@@ -398,13 +409,14 @@ async fn spawn_app_client(
     registry: &RuntimeRegistry,
     cwd: &Path,
     profile: Option<SessionProfile>,
+    binding_id: Option<&str>,
 ) -> Result<(AsyncClient, TreeGuard), Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
     let transport = match profile {
         Some(profile) => {
             &verified
-                .binding_for_profile(profile)
+                .binding_matching(profile, binding_id, &codex_transport())
                 .ok_or_else(|| Refused::from(Refusal::Unsupported))?
                 .transport
         }
@@ -456,8 +468,10 @@ pub(crate) async fn spawn_connected(
     resume: Option<&str>,
     mcp_config: Option<serde_json::Value>,
     profile: SessionProfile,
+    binding_id: Option<&str>,
 ) -> Result<Connected, Refused> {
-    let (mut client, tree) = spawn_app_client(runtime, registry, cwd, Some(profile)).await?;
+    let (mut client, tree) =
+        spawn_app_client(runtime, registry, cwd, Some(profile), binding_id).await?;
 
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
         tokio::time::timeout(
@@ -565,7 +579,7 @@ async fn list_codex_models(
     registry: &RuntimeRegistry,
 ) -> Result<ModelCatalog, Refused> {
     let cwd = CatalogCwd::new()?;
-    let (mut client, tree) = spawn_app_client(runtime, registry, cwd.path(), None).await?;
+    let (mut client, tree) = spawn_app_client(runtime, registry, cwd.path(), None, None).await?;
     let deadline = Instant::now() + DEFAULT_CATALOG_BUDGET;
     let result = tokio::time::timeout(DEFAULT_CATALOG_BUDGET, async {
         tokio::time::timeout(
@@ -1152,6 +1166,13 @@ fn notification_frame(notification: &Notification) -> Option<TurnFrame> {
     }
 }
 
+fn json_status_str<T: serde::Serialize>(status: &T) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame> {
     match &item.payload {
         codex_codes::ThreadItemPayload::CommandExecution {
@@ -1170,6 +1191,168 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
                     output: aggregated_output.clone().unwrap_or_default(),
+                })
+            }
+        }
+        codex_codes::ThreadItemPayload::McpToolCall {
+            id,
+            server,
+            tool,
+            arguments,
+            result,
+            error,
+            ..
+        } => {
+            if started {
+                Some(TurnFrame::ToolCall {
+                    id: id.clone(),
+                    name: "mcpToolCall".to_owned(),
+                    input: json!({
+                        "server": server,
+                        "tool": tool,
+                        "arguments": arguments,
+                    }),
+                })
+            } else {
+                let output = if let Some(error) = error {
+                    error.message.clone()
+                } else if let Some(result) = result {
+                    if !result.content.is_empty() {
+                        let texts: Vec<&str> = result
+                            .content
+                            .iter()
+                            .filter_map(|block| {
+                                let object = block.as_object()?;
+                                (object.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("text"))
+                                .then(|| object.get("text").and_then(serde_json::Value::as_str))
+                                .flatten()
+                            })
+                            .collect();
+                        if !texts.is_empty() {
+                            texts.join("\n")
+                        } else {
+                            serde_json::to_string(&result.content).unwrap_or_default()
+                        }
+                    } else if let Some(structured) = &result.structured_content {
+                        structured.to_string()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                Some(TurnFrame::ToolCallUpdate {
+                    id: id.clone(),
+                    output,
+                })
+            }
+        }
+        codex_codes::ThreadItemPayload::FileChange {
+            id,
+            changes,
+            status,
+        } => {
+            if started {
+                let entries: Vec<serde_json::Value> = changes
+                    .iter()
+                    .map(|change| {
+                        json!({
+                            "path": change.path,
+                            "kind": change.kind,
+                            "diff": change.diff,
+                        })
+                    })
+                    .collect();
+                Some(TurnFrame::ToolCall {
+                    id: id.clone(),
+                    name: "fileChange".to_owned(),
+                    input: json!({ "changes": entries }),
+                })
+            } else {
+                Some(TurnFrame::ToolCallUpdate {
+                    id: id.clone(),
+                    output: json_status_str(status),
+                })
+            }
+        }
+        codex_codes::ThreadItemPayload::DynamicToolCall {
+            id,
+            namespace,
+            tool,
+            arguments,
+            content_items,
+            status,
+            ..
+        } => {
+            if started {
+                let mut input = serde_json::Map::new();
+                if let Some(namespace) = namespace {
+                    input.insert("namespace".to_owned(), json!(namespace));
+                }
+                input.insert("tool".to_owned(), json!(tool));
+                input.insert("arguments".to_owned(), arguments.clone());
+                Some(TurnFrame::ToolCall {
+                    id: id.clone(),
+                    name: "dynamicToolCall".to_owned(),
+                    input: serde_json::Value::Object(input),
+                })
+            } else {
+                let output = content_items
+                    .as_ref()
+                    .filter(|items| !items.is_empty())
+                    .map(|items| {
+                        let texts: Vec<&str> = items
+                            .iter()
+                            .filter_map(|item| match item {
+                                codex_codes::DynamicToolCallOutputContentItem::InputText {
+                                    text,
+                                } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        if !texts.is_empty() {
+                            texts.join("\n")
+                        } else {
+                            serde_json::to_string(items).unwrap_or_default()
+                        }
+                    })
+                    .unwrap_or_else(|| json_status_str(status));
+                Some(TurnFrame::ToolCallUpdate {
+                    id: id.clone(),
+                    output,
+                })
+            }
+        }
+        codex_codes::ThreadItemPayload::WebSearch {
+            id,
+            query,
+            action,
+            results,
+        } => {
+            if started {
+                let mut input = serde_json::Map::new();
+                input.insert("query".to_owned(), json!(query));
+                if let Some(action) = action {
+                    input.insert(
+                        "action".to_owned(),
+                        serde_json::to_value(action).unwrap_or(serde_json::Value::Null),
+                    );
+                }
+                Some(TurnFrame::ToolCall {
+                    id: id.clone(),
+                    name: "webSearch".to_owned(),
+                    input: serde_json::Value::Object(input),
+                })
+            } else {
+                let output = results
+                    .as_ref()
+                    .filter(|items| !items.is_empty())
+                    .and_then(|items| serde_json::to_string(items).ok())
+                    .unwrap_or_default();
+                Some(TurnFrame::ToolCallUpdate {
+                    id: id.clone(),
+                    output,
                 })
             }
         }
@@ -1786,5 +1969,166 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn non_shell_items_emit_tool_call_and_update_frames() {
+        let mcp = codex_codes::ThreadItemPayload::McpToolCall {
+            app_context: None,
+            arguments: json!({"path": "README.md"}),
+            duration_ms: None,
+            environment_id: None,
+            error: None,
+            id: "mcp-1".to_owned(),
+            mcp_app_resource_uri: None,
+            mcp_app_ui: None,
+            plugin_id: None,
+            read_only_hint: Some(true),
+            result: Some(codex_codes::McpToolCallResult {
+                _meta: None,
+                content: vec![json!({"type": "text", "text": "ok"})],
+                structured_content: None,
+            }),
+            server: "docs".to_owned(),
+            status: codex_codes::McpToolCallStatus::Completed,
+            tool: "read".to_owned(),
+        }
+        .into();
+        assert_eq!(
+            item_frame(&mcp, true),
+            Some(TurnFrame::ToolCall {
+                id: "mcp-1".to_owned(),
+                name: "mcpToolCall".to_owned(),
+                input: json!({
+                    "server": "docs",
+                    "tool": "read",
+                    "arguments": {"path": "README.md"},
+                }),
+            })
+        );
+        assert_eq!(
+            item_frame(&mcp, false),
+            Some(TurnFrame::ToolCallUpdate {
+                id: "mcp-1".to_owned(),
+                output: "ok".to_owned(),
+            })
+        );
+
+        let file_change = codex_codes::ThreadItemPayload::FileChange {
+            changes: vec![codex_codes::FileUpdateChange {
+                diff: "+line".to_owned(),
+                kind: codex_codes::PatchChangeKind::Add,
+                path: "src/lib.rs".to_owned(),
+                path_uri: None,
+            }],
+            id: "fc-1".to_owned(),
+            status: codex_codes::PatchApplyStatus::Completed,
+        }
+        .into();
+        assert_eq!(
+            item_frame(&file_change, true),
+            Some(TurnFrame::ToolCall {
+                id: "fc-1".to_owned(),
+                name: "fileChange".to_owned(),
+                input: json!({
+                    "changes": [{"path": "src/lib.rs", "kind": {"type": "add"}, "diff": "+line"}],
+                }),
+            })
+        );
+        assert_eq!(
+            item_frame(&file_change, false),
+            Some(TurnFrame::ToolCallUpdate {
+                id: "fc-1".to_owned(),
+                output: "completed".to_owned(),
+            })
+        );
+
+        let dynamic = codex_codes::ThreadItemPayload::DynamicToolCall {
+            arguments: json!({"q": "x"}),
+            content_items: Some(vec![
+                codex_codes::DynamicToolCallOutputContentItem::InputText {
+                    text: "dyn-ok".to_owned(),
+                },
+            ]),
+            duration_ms: None,
+            id: "dyn-1".to_owned(),
+            namespace: Some("ns".to_owned()),
+            status: codex_codes::DynamicToolCallStatus::Completed,
+            success: Some(true),
+            tool: "lookup".to_owned(),
+        }
+        .into();
+        assert_eq!(
+            item_frame(&dynamic, true),
+            Some(TurnFrame::ToolCall {
+                id: "dyn-1".to_owned(),
+                name: "dynamicToolCall".to_owned(),
+                input: json!({"namespace": "ns", "tool": "lookup", "arguments": {"q": "x"}}),
+            })
+        );
+        assert_eq!(
+            item_frame(&dynamic, false),
+            Some(TurnFrame::ToolCallUpdate {
+                id: "dyn-1".to_owned(),
+                output: "dyn-ok".to_owned(),
+            })
+        );
+
+        let search = codex_codes::ThreadItemPayload::WebSearch {
+            action: Some(codex_codes::WebSearchAction::Search {
+                queries: None,
+                query: Some("rust".to_owned()),
+            }),
+            id: "ws-1".to_owned(),
+            query: "rust".to_owned(),
+            results: Some(vec![json!({"title": "Rust"})]),
+        }
+        .into();
+        assert_eq!(
+            item_frame(&search, true),
+            Some(TurnFrame::ToolCall {
+                id: "ws-1".to_owned(),
+                name: "webSearch".to_owned(),
+                input: json!({"query": "rust", "action": {"type": "search", "query": "rust"}}),
+            })
+        );
+        assert_eq!(
+            item_frame(&search, false),
+            Some(TurnFrame::ToolCallUpdate {
+                id: "ws-1".to_owned(),
+                output: r#"[{"title":"Rust"}]"#.to_owned(),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_rejects_mismatched_explicit_binding_before_spawn() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = crate::VerifiedRuntime::verify(
+            "codex".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "primary".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: codex_transport(),
+            }],
+            None,
+            Path::new("/bin/sh"),
+        )
+        .expect("verified sh");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let error = CodexDriver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path())
+                    .with_profile(SessionProfile::Agentic)
+                    .with_binding(Some("missing".to_owned())),
+            )
+            .await
+            .err()
+            .expect("mismatched binding must refuse");
+        assert_eq!(error.code, Refusal::Unsupported);
     }
 }

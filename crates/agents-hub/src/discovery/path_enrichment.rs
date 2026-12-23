@@ -171,17 +171,20 @@ mod tests {
     fn nvm_compares_numeric_versions_and_resolves_alias_hops() {
         let temp = tempfile::tempdir().expect("temporary directory");
         let nvm = temp.path().join("nvm");
-        for version in ["v9.0.0", "v10.0.0"] {
+        for version in ["v1009.0.0", "v10010.0.0"] {
             fs::create_dir_all(nvm.join("versions/node").join(version).join("bin"))
                 .expect("node bin directory");
         }
-        assert_eq!(nvm_node_bin(&nvm), nvm.join("versions/node/v10.0.0/bin"));
+        assert_eq!(nvm_node_bin(&nvm), nvm.join("versions/node/v10010.0.0/bin"));
 
-        let target = nvm.join("versions/node/v10.0.0");
+        let target = nvm.join("versions/node/v10010.0.0");
         fs::create_dir_all(nvm.join("alias")).expect("alias directory");
         fs::write(nvm.join("alias/default"), "default-hop\n").expect("first alias");
-        fs::write(nvm.join("alias/default-hop"), "../versions/node/v10.0.0\n")
-            .expect("second alias");
+        fs::write(
+            nvm.join("alias/default-hop"),
+            "../versions/node/v10010.0.0\n",
+        )
+        .expect("second alias");
         assert_eq!(nvm_node_bin(&nvm), target.join("bin"));
     }
 

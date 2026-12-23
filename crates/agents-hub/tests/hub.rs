@@ -2752,3 +2752,143 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     assert_eq!(rpc_counters.catalog_calls.load(Ordering::SeqCst), 1);
     assert_eq!(acp_counters.catalog_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn multi_binding_selection_fallback_and_auth_isolation() {
+    let primary_transport = Transport::NativeSdk {
+        sdk: Sdk::Dsh,
+        args: Vec::new(),
+    };
+    let secondary_transport = Transport::Acp {
+        args: vec!["--profile".to_owned(), "acp".to_owned()],
+    };
+    let multi_bindings = || {
+        vec![
+            binding(
+                "agentic",
+                &[SessionProfile::Agentic],
+                primary_transport.clone(),
+            ),
+            binding(
+                "acp",
+                &[SessionProfile::Agentic],
+                secondary_transport.clone(),
+            ),
+        ]
+    };
+
+    // (a) Default picks first runnable binding and (e) host_auth does not bleed across bindings.
+    let (primary_driver, primary_counters) = routing_driver(
+        DriverId::Dsh,
+        primary_transport.clone(),
+        vec![SessionProfile::Agentic],
+        Capabilities::default(),
+        PureReasoningSupport::all(CapabilitySupport::Unobserved),
+        StructuredShotSupport::all(CapabilitySupport::Unobserved),
+        Vec::new(),
+        Refusal::HostAuthUnavailable,
+    );
+    let (secondary_driver, secondary_counters) = routing_driver(
+        DriverId::Acp,
+        secondary_transport.clone(),
+        vec![SessionProfile::Agentic],
+        Capabilities::default(),
+        PureReasoningSupport::all(CapabilitySupport::Unobserved),
+        StructuredShotSupport::all(CapabilitySupport::Unobserved),
+        Vec::new(),
+        Refusal::ProtocolError,
+    );
+    let hub = AgentsHub::with_drivers(vec![primary_driver, secondary_driver], std::env::temp_dir());
+    let runtime = issued_runtime(&hub, multi_bindings(), None);
+
+    let err = hub
+        .open_session(&runtime, SessionOptions::new(std::env::temp_dir()))
+        .await
+        .err()
+        .expect("primary driver auth refusal");
+    assert_eq!(err.code, Refusal::HostAuthUnavailable);
+    assert_eq!(
+        primary_counters.opened_profiles.lock().unwrap().len(),
+        1,
+        "default must pick first runnable binding"
+    );
+    assert_eq!(secondary_counters.opened_profiles.lock().unwrap().len(), 0);
+    assert_eq!(
+        hub.host_auth_status_for_binding(&runtime, "agentic", SessionProfile::Agentic)
+            .expect("primary binding auth"),
+        HostAuthStatus::Unavailable
+    );
+    assert_eq!(
+        hub.host_auth_status_for_binding(&runtime, "acp", SessionProfile::Agentic)
+            .expect("secondary binding auth"),
+        HostAuthStatus::Unobserved,
+        "host_auth must not bleed from primary to secondary binding"
+    );
+
+    // (c) Explicit Some("acp") selects secondary binding.
+    let err = hub
+        .open_session(
+            &runtime,
+            SessionOptions::new(std::env::temp_dir()).with_binding(Some("acp".to_owned())),
+        )
+        .await
+        .err()
+        .expect("secondary driver sentinel error");
+    assert_eq!(err.code, Refusal::ProtocolError);
+    assert_eq!(secondary_counters.opened_profiles.lock().unwrap().len(), 1);
+
+    // (d) Blank, unknown, or wrong-profile binding returns INVALID_INPUT.
+    for bad in [" ", "missing"] {
+        let err = hub
+            .open_session(
+                &runtime,
+                SessionOptions::new(std::env::temp_dir()).with_binding(Some(bad.to_owned())),
+            )
+            .await
+            .err()
+            .expect("bad binding must fail");
+        assert_eq!(err.code, Refusal::InvalidInput, "binding `{bad}`");
+    }
+    let err = hub
+        .open_session(
+            &runtime,
+            SessionOptions::new(std::env::temp_dir())
+                .with_profile(SessionProfile::StructuredShot)
+                .with_binding(Some("acp".to_owned())),
+        )
+        .await
+        .err()
+        .expect("wrong-profile binding must fail");
+    assert_eq!(err.code, Refusal::InvalidInput);
+
+    // (b) Omitting primary driver falls back to secondary acp binding.
+    let (fallback_driver, fallback_counters) = routing_driver(
+        DriverId::Acp,
+        secondary_transport.clone(),
+        vec![SessionProfile::Agentic],
+        Capabilities::default(),
+        PureReasoningSupport::all(CapabilitySupport::Unobserved),
+        StructuredShotSupport::all(CapabilitySupport::Unobserved),
+        Vec::new(),
+        Refusal::ProtocolError,
+    );
+    let fallback_hub = AgentsHub::with_drivers(vec![fallback_driver], std::env::temp_dir());
+    let fallback_runtime = issued_runtime(&fallback_hub, multi_bindings(), None);
+    let err = fallback_hub
+        .open_session(&fallback_runtime, SessionOptions::new(std::env::temp_dir()))
+        .await
+        .err()
+        .expect("fallback driver sentinel error");
+    assert_eq!(err.code, Refusal::ProtocolError);
+    assert_eq!(fallback_counters.opened_profiles.lock().unwrap().len(), 1);
+    let explicit_err = fallback_hub
+        .open_session(
+            &fallback_runtime,
+            SessionOptions::new(std::env::temp_dir()).with_binding(Some("agentic".to_owned())),
+        )
+        .await
+        .err()
+        .expect("explicit missing primary driver");
+    assert_eq!(explicit_err.code, Refusal::Unsupported);
+    assert!(explicit_err.message.contains("dsh"));
+}

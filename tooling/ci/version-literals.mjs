@@ -68,20 +68,27 @@ function loadLiveVersions(root) {
 
 function isCommentLine(line) {
   const trimmed = line.trim();
-  return trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('*');
+  if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*/')) {
+    return true;
+  }
+  if (trimmed === '*' || trimmed.startsWith('* ')) {
+    return true;
+  }
+  if (trimmed.startsWith('#')) {
+    return !trimmed.startsWith('#[') && !trimmed.startsWith('#![');
+  }
+  return false;
 }
 
 function stripInlineV5Exemptions(line) {
   return line
     // Escaped or unescaped JSON-RPC envelope field: "jsonrpc": "2.0"
-    .replace(/\\*["']jsonrpc\\*["']\s*:\s*\\*["']2\.0\\*["']/g, '')
+    .replace(/(?<!\\)(\\*)(["'])jsonrpc\1\2\s*:\s*\1\2(?:2\.0)\1\2/g, '')
     // Explicit JSON-RPC protocol check expression: .get("jsonrpc")... ==/!= Some("2.0")
     .replace(
       /\.get\(\s*["']jsonrpc["']\s*\)(?:\.and_then\([^)]*\))?\s*(?:!=|==)\s*Some\(\s*["']2\.0["']\s*\)/g,
       '',
-    )
-    // Quoted ISO dates (YYYY-MM-DD)
-    .replace(/(\\*)(["'])\d{4}-\d{2}-\d{2}\1\2/g, '');
+    );
 }
 
 function isReservedSyntheticVersion(major, minor, patch) {
@@ -91,7 +98,7 @@ function isReservedSyntheticVersion(major, minor, patch) {
   return true;
 }
 
-const V5_LITERAL_RE = /(\\*)(["'])([=^~]?)(\d+)\.(\d+)(?:\.(\d+))?\1\2/g;
+const V5_LITERAL_RE = /(\\*)(["'`])((?:(?:>=|<=|==|>|<|=|\^|~)\s*|v)?)(\d+)\.(\d+)(?:\.(\d+))?\1\2/g;
 
 function checkV5Line(line, rel, lineNumber, violations) {
   const scrubbed = stripInlineV5Exemptions(line);
@@ -100,6 +107,7 @@ function checkV5Line(line, rel, lineNumber, violations) {
     const major = Number(match[4]);
     const minor = Number(match[5]);
     const patch = match[6] !== undefined ? Number(match[6]) : null;
+    if (prefix === 'v' && patch === null) continue;
     if (isReservedSyntheticVersion(major, minor, patch)) continue;
     const raw = `${prefix}${match[4]}.${match[5]}${match[6] !== undefined ? `.${match[6]}` : ''}`;
     violations.push(

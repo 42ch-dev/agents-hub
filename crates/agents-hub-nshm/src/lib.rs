@@ -513,12 +513,14 @@ impl AgentsHub {
             return Err(invalid());
         }
         let model = contract.model.map(Into::into);
+        let binding = contract.binding;
         let profile_name = contract.profile;
         let session = nsh_core::element::background(async move {
             hub.open_session(
                 &runtime,
                 SessionOptions::new(cwd)
                     .with_profile(profile)
+                    .with_binding(binding)
                     .with_permission_mode(permission_mode)
                     .with_timeout(timeout)
                     .with_model(model)
@@ -1266,15 +1268,32 @@ mod tests {
             );
         }
         // Row 4: not installed with a registered driver.
-        for id in ["opencode", "claude"] {
-            check(
-                id,
-                entry(id),
-                &Discovered::NotInstalled,
-                &hub,
-                ("unadapted", "not_installed"),
-            );
-        }
+        check(
+            "opencode",
+            entry("opencode"),
+            &Discovered::NotInstalled,
+            &hub,
+            ("unadapted", "not_installed"),
+        );
+        // claude is dual-profile (agentic + structured_shot) like codex;
+        // BoundaryDriver admits only agentic, so row 0 is not_installed while
+        // the structured_shot row reports driver_not_registered.
+        let claude_view = adaptation_view(entry("claude"), &Discovered::NotInstalled, &hub);
+        assert_eq!(claude_view.profile_bindings.len(), 2);
+        assert_eq!(
+            (
+                claude_view.profile_bindings[0].status.as_str(),
+                claude_view.profile_bindings[0].reason.as_str()
+            ),
+            ("unadapted", "not_installed")
+        );
+        assert_eq!(
+            (
+                claude_view.profile_bindings[1].status.as_str(),
+                claude_view.profile_bindings[1].reason.as_str()
+            ),
+            ("unadapted", "driver_not_registered")
+        );
         // Row 5: drivers that route permission requests are ready.
         check(
             "codex",
@@ -1966,6 +1985,7 @@ mod tests {
             runtime.clone(),
             ContractView {
                 profile: SessionProfileView::Agentic,
+                binding: None,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
@@ -1989,6 +2009,7 @@ mod tests {
             runtime,
             ContractView {
                 profile: SessionProfileView::Agentic,
+                binding: None,
                 permission_mode: Some(PermissionMode::AllowAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2020,6 +2041,7 @@ mod tests {
             runtime.clone(),
             ContractView {
                 profile: SessionProfileView::Agentic,
+                binding: None,
                 permission_mode: Some(PermissionMode::AllowAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2041,6 +2063,7 @@ mod tests {
             runtime,
             ContractView {
                 profile: SessionProfileView::PureReasoning,
+                binding: None,
                 permission_mode: Some(PermissionMode::DenyAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2090,6 +2113,7 @@ mod tests {
             runtime,
             ContractView {
                 profile: SessionProfileView::Agentic,
+                binding: None,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
@@ -2183,6 +2207,7 @@ mod tests {
             runtime.clone(),
             ContractView {
                 profile: SessionProfileView::PureReasoning,
+                binding: None,
                 permission_mode: Some(PermissionMode::AllowAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2202,6 +2227,7 @@ mod tests {
             runtime.clone(),
             ContractView {
                 profile: SessionProfileView::PureReasoning,
+                binding: None,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
@@ -2245,6 +2271,7 @@ mod tests {
             runtime,
             ContractView {
                 profile: SessionProfileView::Agentic,
+                binding: None,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: Some(20),
@@ -2316,6 +2343,7 @@ mod tests {
         let instance = Instance::new(hub);
         let contract = |cwd: std::path::PathBuf| ContractView {
             profile: SessionProfileView::Agentic,
+            binding: None,
             permission_mode: None,
             cwd: Some(cwd.display().to_string()),
             timeout_ms: None,
@@ -2518,6 +2546,7 @@ mod tests {
                 },
                 ContractView {
                     profile: SessionProfileView::Agentic,
+                    binding: None,
                     permission_mode: None,
                     cwd: None,
                     timeout_ms: None,
@@ -2666,6 +2695,7 @@ done
             },
             ContractView {
                 profile: SessionProfileView::PureReasoning,
+                binding: None,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,

@@ -174,10 +174,10 @@ test('A1 fails when manifest v2 bindings or catalog references are invalid', asy
       },
     },
     {
-      name: 'duplicate profile across host bindings',
+      name: 'duplicate profile within a single binding',
       transform: (manifest) => {
         const omp = manifest.entries.find((entry) => entry.id === 'omp');
-        omp.bindings[1].profiles.push('agentic');
+        omp.bindings[1].profiles.push('pure_reasoning');
       },
     },
   ];
@@ -194,14 +194,28 @@ test('A1 fails when manifest v2 bindings or catalog references are invalid', asy
       });
     }),
   );
+  await t.test('cross-binding duplicate profile passes A1 when docs match', (subtest) => {
+    const root = makeFixture(subtest);
+    mutate(root, 'crates/agents-hub/harnesses.json', (text) => {
+      const manifest = JSON.parse(text);
+      const dsh = manifest.entries.find((entry) => entry.id === 'dsh');
+      dsh.bindings = [
+        { id: 'agentic', profiles: ['agentic'], transport: { native_sdk: { sdk: 'dsh' } } },
+        { id: 'acp', profiles: ['agentic'], transport: { acp: { args: ['--profile', 'acp'] } } },
+      ];
+      return `${JSON.stringify(manifest, null, 2)}\n`;
+    });
+    const result = runDrift(root);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  });
 });
 
 test('A2 fails when a capability-matrix cell drifts', (t) => {
   const root = makeFixture(t);
   mutate(root, 'docs/supported-harnesses.md', (text) =>
     text.replace(
-      '| `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | yes |',
-      '| `claude` | `native_sdk` | no | yes | no | yes | yes | yes | no | no | no | yes |',
+      '| `claude` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | no | yes |',
+      '| `claude` | `native_sdk` | no | yes | yes | yes | yes | yes | no | yes | no | yes |',
     ),
   );
   assertFailsOn(runDrift(root), 'A2');
@@ -211,8 +225,8 @@ test('A2 fails when a driver declaration drifts from the matrix', (t) => {
   const root = makeFixture(t);
   mutate(root, 'crates/agents-hub/src/native/shared/claude.rs', (text) =>
     text.replace(
-      'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        permission_policy: false,',
       'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        permission_policy: true,',
+      'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        permission_policy: false,',
     ),
   );
   assertFailsOn(runDrift(root), 'A2');
@@ -319,16 +333,16 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
       name: 'supported_profiles admission gated to Agentic only',
       transform: (text) =>
         text.replace(
-          '        if !driver.supported_profiles().contains(&profile) {\n            return Err(Refusal::Unsupported.into());\n        }',
-          '        if profile == SessionProfile::Agentic {\n            if !driver.supported_profiles().contains(&profile) {\n                return Err(Refusal::Unsupported.into());\n            }\n        }',
+          '            if !driver.supported_profiles().contains(&profile) {\n                return Err(Refusal::Unsupported.into());\n            }',
+          '            if profile == SessionProfile::Agentic {\n                if !driver.supported_profiles().contains(&profile) {\n                    return Err(Refusal::Unsupported.into());\n                }\n            }',
         ),
     },
     {
       name: 'binding lookup changed',
       transform: (text) =>
         text.replace(
-          'let binding = verified\n            .binding_for_profile(profile)\n            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;',
-          'let binding = verified.bindings.first();',
+          'for binding in verified.bindings_for_profile(profile)',
+          'for binding in &verified.bindings',
         ),
     },
     {
@@ -369,8 +383,8 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
         text
           .replace('        crate::contracts::validate_admission(&*driver, &options)?;\n', '')
           .replace(
-            '        let binding = self\n',
-            '        crate::contracts::validate_admission(&*driver, &options)?;\n        let binding = self\n',
+            '        Ok(Box::new(BoundedSession::new(session, None).with_auth(',
+            '        crate::contracts::validate_admission(&*driver, &options)?;\n        Ok(Box::new(BoundedSession::new(session, None).with_auth(',
           ),
     },
     {
@@ -393,8 +407,8 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
       name: 'profile match reintroduced',
       transform: (text) =>
         text.replace(
-          'let driver = self.profile_driver(runtime, options.profile)?;',
-          'match options.profile { _ => {} }\n        let driver = self.profile_driver(runtime, options.profile)?;',
+          'let (binding, driver) =\n            self.resolve_profile_binding(runtime, options.profile, options.binding.as_deref())?;',
+          'match options.profile { _ => {} }\n        let (binding, driver) =\n            self.resolve_profile_binding(runtime, options.profile, options.binding.as_deref())?;',
         ),
     },
   ];
@@ -446,7 +460,7 @@ test('A2 fails on present but unrecognized structured_shot_support or supports_*
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
         text.replace(
-          '    fn structured_shot_support(&self) -> StructuredShotSupport {\n        StructuredShotSupport::all(CapabilitySupport::NotImplemented)\n    }',
+          '    fn structured_shot_support(&self) -> StructuredShotSupport {\n        StructuredShotSupport::all(CapabilitySupport::Supported)\n    }',
           '    fn structured_shot_support(&self) -> StructuredShotSupport {\n        self.declared().streaming\n    }',
         ),
       pattern: /unrecognized structured_shot_support/,
@@ -649,13 +663,13 @@ test('A2 fails when profile metadata, StructuredShot or PureReasoning tables dri
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
         text.replace(
-          'vec![SessionProfile::Agentic]',
+          'vec![SessionProfile::Agentic, SessionProfile::StructuredShot]',
           'vec![SessionProfile::Agentic, SessionProfile::PureReasoning]',
         ),
     },
     {
       name: 'supported_profiles includes unsupported StructuredShot',
-      file: 'crates/agents-hub/src/native/shared/claude.rs',
+      file: 'crates/agents-hub/src/native/shared/dsh.rs',
       transform: (text) =>
         text.replace(
           'vec![SessionProfile::Agentic]',
@@ -675,7 +689,10 @@ test('A2 fails when profile metadata, StructuredShot or PureReasoning tables dri
       name: 'unrecognized supported_profiles override',
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
-        text.replace('vec![SessionProfile::Agentic]', 'self.profile_list()'),
+        text.replace(
+          'vec![SessionProfile::Agentic, SessionProfile::StructuredShot]',
+          'self.profile_list()',
+        ),
     },
     {
       name: 'pure_reasoning_support helper drift',

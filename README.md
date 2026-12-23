@@ -133,7 +133,6 @@ Read the full [credentials and process environment policy](docs/concepts-and-sec
 - No PTY, terminal UI, or interactive TUI transport layer.
 - No hosted service, credential vault, or provider proxy. Harnesses own and store their credentials.
 - No permission callbacks in the Native Shell boundary. Permission policy is a closed static mode.
-- No supported Windows runtime sessions or PowerShell/`cmd` discovery probe. Windows ACL executable trust and runtime discovery remain fail-closed (`UNTRUSTED_FILE`).
 
 ## Dual hosts: Rust and Native Shell
 
@@ -182,7 +181,7 @@ CI does not execute real harness binaries. Dated live verification results belon
 ## Known limitations
 
 - Windows compile and supervision are covered off-PR, but Windows runtime sessions remain unsupported because executable ACL trust and discovery fail closed (`UNTRUSTED_FILE`). There is no PTY or TUI transport.
-- A standalone `agents-hub-nshm-testing` crate for Native Shell apps without a Rust entry point is planned for a future release and is not published yet.
+- Native Shell testing helpers live only in the non-published workspace crate `crates/agents-hub-dev` (`publish = false`); no standalone testing crate is published to crates.io.
 - `flake.nix` pins a fenix Rust `1.97.0` toolchain source and commits a `flake.lock`; the dedicated off-PR `nix.yml` workflow validates locked metadata, flake checks, and the dev shell on Ubuntu Linux. `nix develop` remains optional tooling outside PR CI.
 
 ## Documentation

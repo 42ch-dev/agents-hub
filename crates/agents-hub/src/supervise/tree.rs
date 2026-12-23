@@ -614,7 +614,7 @@ mod drop_tests {
             fs::write(
                 &child_script,
                 format!(
-                    "Set-Content -LiteralPath '{quoted_pid_path}' -Value $PID\nStart-Sleep -Seconds 30\n"
+                    "[System.IO.File]::WriteAllText('{quoted_pid_path}', [string]$PID)\nStart-Sleep -Seconds 30\n"
                 ),
             )
             .unwrap();
@@ -638,7 +638,24 @@ mod drop_tests {
                 OsString::from("-File"),
                 leader_script.into_os_string(),
             ];
-            let env = [("SystemRoot".to_owned(), system_root.into_os_string())];
+            let mut env = vec![("SystemRoot".to_owned(), system_root.into_os_string())];
+            for key in [
+                "SystemDrive",
+                "WINDIR",
+                "PATH",
+                "PATHEXT",
+                "COMSPEC",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "PSModulePath",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    env.push((key.to_owned(), value));
+                }
+            }
             let spawned = Supervisor::new()
                 .spawn_isolated(SpawnSpec {
                     program: Path::new(&powershell),

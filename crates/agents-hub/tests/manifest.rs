@@ -325,7 +325,6 @@ fn manifest_v2_rejects_invalid_binding_routes_and_catalog_references() {
         r#"[{"id":"agentic","profiles":[],"transport":{"acp":{"args":[]}}}]"#,
         r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["structured_shot"],"transport":{"acp":{"args":[]}}}]"#,
         r#"[{"id":"a","profiles":["agentic","agentic"],"transport":{"acp":{"args":[]}}}]"#,
-        r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"b","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
         r#"[{"id":" ","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
     ] {
         assert!(
@@ -333,6 +332,16 @@ fn manifest_v2_rejects_invalid_binding_routes_and_catalog_references() {
             "bindings {bindings} must fail"
         );
     }
+    let multi = Manifest::parse(&entry_json(
+        r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"b","profiles":["agentic"],"transport":{"acp":{"args":["--profile","acp"]}}}]"#,
+    ))
+    .expect("cross-binding duplicate profile parses in order");
+    let ids: Vec<&str> = multi.entries[0]
+        .bindings
+        .iter()
+        .map(|binding| binding.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["a", "b"]);
     let empty = Manifest::parse(&entry_json("[]")).expect_err("empty bindings");
     assert!(matches!(empty, ManifestError::EmptyBindings(id) if id == "host"));
     let duplicate = Manifest::parse(&entry_json(
@@ -346,9 +355,9 @@ fn manifest_v2_rejects_invalid_binding_routes_and_catalog_references() {
     .expect_err("empty profiles");
     assert!(matches!(empty_profiles, ManifestError::EmptyBindingProfiles(id) if id == "a"));
     let duplicate_profile = Manifest::parse(&entry_json(
-        r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"b","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
+        r#"[{"id":"a","profiles":["agentic","agentic"],"transport":{"acp":{"args":[]}}}]"#,
     ))
-    .expect_err("duplicate profile ownership");
+    .expect_err("intra-binding duplicate profile ownership");
     assert!(
         matches!(duplicate_profile, ManifestError::DuplicateProfile(profile) if profile == "agentic")
     );
@@ -530,8 +539,21 @@ fn builtin_executable_anchors_match_pinned_recipes() {
                     expected_transport("headless", "omp-headless", &[]),
                 ),
             ]
+        } else if id == "dsh" {
+            vec![
+                ProfileBinding::new(
+                    "agentic".to_owned(),
+                    vec![SessionProfile::Agentic],
+                    expected_transport("native_sdk", "dsh", &[]),
+                ),
+                ProfileBinding::new(
+                    "acp".to_owned(),
+                    vec![SessionProfile::Agentic],
+                    expected_transport("acp", "acp", &["--profile", "acp"]),
+                ),
+            ]
         } else {
-            let profiles = if id == "codex" {
+            let profiles = if matches!(id, "claude" | "codex") {
                 vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
             } else {
                 vec![SessionProfile::Agentic]

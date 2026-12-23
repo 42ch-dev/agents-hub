@@ -354,6 +354,30 @@ impl VerifiedRuntime {
             .find(|binding| binding.profiles.contains(&profile))
     }
 
+    /// Returns all verified bindings owning `profile` in manifest order.
+    #[must_use]
+    pub fn bindings_for_profile(&self, profile: SessionProfile) -> Vec<&VerifiedBinding> {
+        self.bindings
+            .iter()
+            .filter(|binding| binding.profiles.contains(&profile))
+            .collect()
+    }
+
+    /// Returns the first verified binding matching `profile`, optional `binding_id` and `transport`.
+    #[must_use]
+    pub fn binding_matching(
+        &self,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+        transport: &Transport,
+    ) -> Option<&VerifiedBinding> {
+        self.bindings.iter().find(|binding| {
+            binding.profiles.contains(&profile)
+                && binding_id.is_none_or(|id| binding.id == id)
+                && crate::same_transport(&binding.transport, transport)
+        })
+    }
+
     /// Returns the verified host-level catalog binding, when declared.
     #[must_use]
     pub fn catalog_binding(&self) -> Option<&VerifiedCatalogBinding> {
@@ -630,6 +654,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn shebang_parses_only_the_bounded_first_line() {
         use std::fs;

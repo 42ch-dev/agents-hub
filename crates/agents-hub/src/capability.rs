@@ -493,10 +493,10 @@ mod tests {
             ),
             (
                 "claude",
-                row(s, s, n, s, s),
-                vec![SessionProfile::Agentic],
+                row(s, s, s, s, s),
+                vec![SessionProfile::Agentic, SessionProfile::StructuredShot],
                 none,
-                StructuredShotSupport::all(n),
+                yes_shot,
                 Vec::new(),
                 &claude,
             ),
@@ -511,7 +511,7 @@ mod tests {
             ),
             (
                 "dsh",
-                row(s, s, n, p, n),
+                row(s, s, n, p, s),
                 vec![SessionProfile::Agentic],
                 none,
                 no_shot,
@@ -529,7 +529,7 @@ mod tests {
             ),
             (
                 "pi-rpc",
-                row(s, s, p, p, p),
+                row(s, s, p, p, s),
                 vec![SessionProfile::Agentic],
                 none,
                 no_shot,

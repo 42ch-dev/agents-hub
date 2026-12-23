@@ -367,6 +367,52 @@ fn run() {
                                     }),
                                 );
                             }
+                            "streaming-usage" => {
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &json!({
+                                        "type": "message_update",
+                                        "assistantMessageEvent": {
+                                            "type": "thinking_delta",
+                                            "delta": "plan-"
+                                        }
+                                    }),
+                                );
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &json!({
+                                        "type": "message_update",
+                                        "assistantMessageEvent": {
+                                            "type": "text_delta",
+                                            "delta": "hel"
+                                        }
+                                    }),
+                                );
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &json!({
+                                        "type": "message_update",
+                                        "assistantMessageEvent": {
+                                            "type": "text_delta",
+                                            "delta": "lo"
+                                        }
+                                    }),
+                                );
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &message_end_with_usage(
+                                        &consent.provider,
+                                        &consent.model_id,
+                                        7,
+                                        13,
+                                    ),
+                                );
+                                send_prompt_result(&mut out, &scenario, &id, true);
+                            }
                             _ => {
                                 send_frame(
                                     &mut out,
@@ -421,6 +467,18 @@ fn send_prompt_result(out: &mut impl Write, scenario: &str, id: &Value, settled:
             "sessionSettled": settled
         }),
     );
+}
+
+fn message_end_with_usage(provider: &str, model: &str, input: u64, output: u64) -> Value {
+    json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "provider": provider,
+            "model": model,
+            "usage": {"input": input, "output": output}
+        }
+    })
 }
 
 fn message_end(

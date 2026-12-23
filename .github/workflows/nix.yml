@@ -52,7 +52,9 @@ jobs:
           fi
       - name: Inspect locked flake metadata
         if: steps.lock.outputs.present == 'true'
-        run: nix flake metadata --locked --json
+        run: |
+          nix flake metadata --no-update-lock-file --no-write-lock-file --json
+          git diff --exit-code flake.lock
       - name: Check locked flake
         if: steps.lock.outputs.present == 'true'
         run: nix flake check --no-build

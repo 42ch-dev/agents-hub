@@ -662,6 +662,8 @@ impl From<agents_hub::PermissionMode> for PermissionMode {
 pub struct ContractView {
     /// Requested profile.
     pub profile: SessionProfileView,
+    /// Optional manifest binding id selecting one binding for `profile`.
+    pub binding: Option<String>,
     /// Optional permission mode for an agentic session; absent means deny all.
     pub permission_mode: Option<PermissionMode>,
     /// Working directory override for this session.
@@ -682,6 +684,7 @@ impl ContractView {
     pub fn new(profile: SessionProfileView) -> Self {
         Self {
             profile,
+            binding: None,
             permission_mode: None,
             cwd: None,
             timeout_ms: None,
@@ -695,6 +698,13 @@ impl ContractView {
     #[must_use]
     pub fn with_profile(mut self, profile: SessionProfileView) -> Self {
         self.profile = profile;
+        self
+    }
+
+    /// Replaces the optional manifest binding id.
+    #[must_use]
+    pub fn with_binding(mut self, binding: Option<String>) -> Self {
+        self.binding = binding;
         self
     }
 

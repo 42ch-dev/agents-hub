@@ -256,7 +256,6 @@ fn validate_routes_with(
         return Err(ManifestError::EmptyBindings(entry_id.to_owned()));
     }
     let mut binding_ids = BTreeMap::new();
-    let mut profiles: Vec<SessionProfile> = Vec::new();
     for binding in bindings {
         if binding.id.trim().is_empty() {
             return Err(ManifestError::Parse(serde_json::Error::custom(format!(
@@ -269,6 +268,7 @@ fn validate_routes_with(
         if binding.profiles.is_empty() {
             return Err(ManifestError::EmptyBindingProfiles(binding.id.clone()));
         }
+        let mut profiles: Vec<SessionProfile> = Vec::new();
         for profile in &binding.profiles {
             if profiles.contains(profile) {
                 return Err(ManifestError::DuplicateProfile(profile.to_string()));
@@ -707,7 +707,6 @@ mod tests {
             r#"[{"id":"agentic","profiles":[],"transport":{"acp":{"args":[]}}}]"#,
             r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["structured_shot"],"transport":{"acp":{"args":[]}}}]"#,
             r#"[{"id":"a","profiles":["agentic","agentic"],"transport":{"acp":{"args":[]}}}]"#,
-            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"b","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
             r#"[{"id":" ","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
         ] {
             assert!(
@@ -719,6 +718,16 @@ mod tests {
             r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
         ))
         .expect("valid bindings");
+        let multi = Manifest::parse(&entry_json(
+            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"b","profiles":["agentic"],"transport":{"acp":{"args":["--profile","acp"]}}}]"#,
+        ))
+        .expect("cross-binding duplicate profile parses in order");
+        let ids: Vec<&str> = multi.entries[0]
+            .bindings
+            .iter()
+            .map(|binding| binding.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["a", "b"]);
         let empty = Manifest::parse(&entry_json("[]")).expect_err("empty bindings");
         assert!(matches!(empty, ManifestError::EmptyBindings(id) if id == "host"));
         let duplicate = Manifest::parse(&entry_json(
@@ -732,9 +741,9 @@ mod tests {
         .expect_err("empty profiles");
         assert!(matches!(empty_profiles, ManifestError::EmptyBindingProfiles(id) if id == "a"));
         let duplicate_profile = Manifest::parse(&entry_json(
-            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"b","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
+            r#"[{"id":"a","profiles":["agentic","agentic"],"transport":{"acp":{"args":[]}}}]"#,
         ))
-        .expect_err("duplicate profile ownership");
+        .expect_err("intra-binding duplicate profile ownership");
         assert!(
             matches!(duplicate_profile, ManifestError::DuplicateProfile(profile) if profile == "agentic")
         );

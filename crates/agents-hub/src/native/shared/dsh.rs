@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use deepseek_harness_sdk::{
     ClientTimeouts, ContentBlock, Error as DshError, IncomingFrame, InitializeParams,
     InitializeResult, JsonRpcId, JsonRpcLineTransport, JsonRpcResponse, SessionPromptParams,
-    SessionPromptResult,
+    SessionPromptResult, SessionResumeParams,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -248,7 +248,7 @@ fn declared_capabilities() -> Capabilities {
         cancel: true,
         permission_policy: false,
         mcp_injection: false,
-        resume: false,
+        resume: true,
     }
 }
 
@@ -258,7 +258,7 @@ fn support_levels() -> CapabilitySupportSet {
         cancel: CapabilitySupport::Supported,
         permission_policy: CapabilitySupport::NotImplemented,
         mcp_injection: CapabilitySupport::ProtocolUnsupported,
-        resume: CapabilitySupport::NotImplemented,
+        resume: CapabilitySupport::Supported,
     }
 }
 
@@ -869,6 +869,19 @@ impl Client {
         Ok(result)
     }
 
+    async fn resume_session(&mut self) -> Result<(), Refused> {
+        let params = SessionResumeParams {
+            session_id: self.session_id.clone(),
+        };
+        self.request(
+            "session/resume",
+            serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?,
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn next_event(&mut self) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
         if let Some(notification) = self.notifications.pop_front() {
             return Ok(Some(notification));
@@ -1100,7 +1113,7 @@ impl Driver for DshDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_for_profile(profile)
+            .binding_matching(profile, None, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
@@ -1159,7 +1172,11 @@ impl Driver for DshDriver {
             let verified = registry.resolve(runtime)?;
             registry.revalidate(runtime)?;
             let binding = verified
-                .binding_for_profile(options.profile)
+                .binding_matching(
+                    options.profile,
+                    options.binding.as_deref(),
+                    &self.transport(),
+                )
                 .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
             validate_transport(&binding.transport)?;
             compose_launch_args(
@@ -1195,7 +1212,11 @@ impl DshDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_for_profile(options.profile)
+            .binding_matching(
+                options.profile,
+                options.binding.as_deref(),
+                &self.transport(),
+            )
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
@@ -1213,7 +1234,11 @@ impl DshDriver {
             ));
         }
         let handle = SessionHandle::mint();
-        let session_id = mint_session_id()?;
+        let resume_pending = options.resume.is_some();
+        let session_id = match options.resume {
+            Some(token) => token,
+            None => mint_session_id()?,
+        };
         let (resolved_provider, resolved_model) =
             resolve_model(&verified, options.model.as_ref()).await?;
         let connected = spawn_connected(
@@ -1232,6 +1257,7 @@ impl DshDriver {
             tree: AsyncMutex::new(Some(tree)),
             cwd,
             initialized: AtomicBool::new(false),
+            resume_pending: AtomicBool::new(resume_pending),
             handle,
             capabilities: declared_capabilities(),
             closed: AtomicBool::new(false),
@@ -1434,6 +1460,7 @@ pub struct DshSession {
     tree: AsyncMutex<Option<ProcessTree>>,
     cwd: PathBuf,
     initialized: AtomicBool,
+    resume_pending: AtomicBool,
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
@@ -1469,6 +1496,10 @@ impl DshSession {
                 if !self.initialized.load(Ordering::Acquire) {
                     client.initialize(&self.cwd).await?;
                     self.initialized.store(true, Ordering::Release);
+                }
+                if self.resume_pending.load(Ordering::Acquire) {
+                    client.resume_session().await?;
+                    self.resume_pending.store(false, Ordering::Release);
                 }
                 run_turn(client, prompt, sink).await
             } => result,
@@ -2021,6 +2052,7 @@ for line in sys.stdin:
             tree: AsyncMutex::new(None),
             cwd: PathBuf::new(),
             initialized: AtomicBool::new(false),
+            resume_pending: AtomicBool::new(false),
             handle: SessionHandle::mint(),
             capabilities: Capabilities::default(),
             closed: AtomicBool::new(false),

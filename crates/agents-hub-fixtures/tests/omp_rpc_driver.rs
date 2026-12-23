@@ -2937,3 +2937,42 @@ done
     );
     assert_clean_proof(&proof);
 }
+
+#[tokio::test]
+async fn streaming_message_update_deltas_and_usage_are_reported_without_duplicate_text() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "streaming-usage").await;
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"stream":true}"#, json!({}))),
+            &mut recorder,
+        )
+        .await
+        .expect("streaming usage turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        outcome.usage,
+        Some(agents_hub::Usage {
+            input_tokens: 7,
+            output_tokens: 13,
+        })
+    );
+    assert_eq!(
+        recorder.frames(),
+        vec![
+            TurnFrame::Thought {
+                delta: "plan-".to_owned(),
+            },
+            TurnFrame::Text {
+                delta: "hel".to_owned(),
+            },
+            TurnFrame::Text {
+                delta: "lo".to_owned(),
+            },
+        ]
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}

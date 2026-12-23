@@ -12,9 +12,10 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
-    FrameSink, HostAuthStatus, McpServer, McpTransport, PermissionMode, ProfileBinding,
-    PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    FrameSink, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
+    ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
+    TurnRequest, Usage,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
 use agents_hub_dev::supervise::{Cleanup, ReclaimClass, TreeExit};
@@ -373,9 +374,11 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
             cancel: true,
             permission_policy: false,
             mcp_injection: false,
-            resume: false,
+            resume: true,
         }
     );
+    assert!(driver.supports_model_selection());
+    assert!(driver.supports_model_provider());
     assert_eq!(driver.supported_profiles(), vec![SessionProfile::Agentic]);
     assert_eq!(
         driver.pure_reasoning_support(),
@@ -393,14 +396,18 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
             cancel: CapabilitySupport::Supported,
             permission_policy: CapabilitySupport::ProtocolUnsupported,
             mcp_injection: CapabilitySupport::ProtocolUnsupported,
-            resume: CapabilitySupport::ProtocolUnsupported,
+            resume: CapabilitySupport::Supported,
         }
     );
     assert_eq!(report.driver, DriverId::PiRpc);
     assert_eq!(report.runtime, runtime);
     assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
-    assert_eq!(report.negotiated, driver.declared());
-    assert_eq!(report.support, driver.support());
+    let expected_support = CapabilitySupportSet {
+        resume: CapabilitySupport::Unobserved,
+        ..driver.support()
+    };
+    assert_eq!(report.negotiated, expected_support.to_capabilities());
+    assert_eq!(report.support, expected_support);
     assert_eq!(report.supported_profiles, driver.supported_profiles());
     assert_eq!(
         report.pure_reasoning_support,
@@ -440,18 +447,6 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
         },
     );
     let dir = fixture.run_dir("positive");
-    let error = PiRpcDriver::new()
-        .open(
-            &runtime,
-            &registry,
-            SessionOptions::new(dir.clone()).with_resume(Some("resume-token".to_owned())),
-        )
-        .await
-        .map(|_| ())
-        .expect_err("resume");
-    assert_eq!(error.code, Refusal::Unsupported);
-    assert!(error.message.contains("resume"));
-    assert!(!dir.join("fixture-args.json").exists());
     let error = PiRpcDriver::new()
         .open(
             &runtime,
@@ -1225,6 +1220,111 @@ async fn interrupted_close_retains_inflight_proof_across_retry() {
         "stdin EOF was not observed"
     );
     assert_no_private_home(&dir);
+}
+
+#[tokio::test]
+async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("tools-and-usage");
+    let session = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_resume(Some("resume-token".to_owned()))
+                .with_model(Some(
+                    ModelSelection::new("custom-model").with_provider(Some("custom".to_owned())),
+                )),
+        )
+        .await
+        .expect("open pi session with resume and model");
+    let args = read_args(&dir);
+    assert_eq!(
+        &args[1..],
+        &[
+            "--mode",
+            "rpc",
+            "--session",
+            "resume-token",
+            "--model",
+            "custom-model",
+            "--provider",
+            "custom",
+        ]
+    );
+
+    let pi = session
+        .as_any()
+        .downcast_ref::<agents_hub::PiRpcSession>()
+        .expect("pi rpc session");
+    let providers = pi.available_models().await.expect("available models");
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0].id, "fixture");
+    assert_eq!(providers[0].models.len(), 1);
+    assert_eq!(providers[0].models[0].model_id, "fixture-model");
+    assert_eq!(providers[1].id, "other");
+
+    pi.set_model(&ModelSelection::new("next-model").with_provider(Some("other".to_owned())))
+        .await
+        .expect("set_model");
+    assert_eq!(
+        pi.set_model(&ModelSelection::new("next-model"))
+            .await
+            .expect_err("missing provider")
+            .code,
+        Refusal::InvalidInput
+    );
+    pi.switch_session("next-session")
+        .await
+        .expect("switch_session");
+    assert_eq!(
+        pi.switch_session("cancel-switch")
+            .await
+            .expect_err("cancelled switch_session")
+            .code,
+        Refusal::Cancelled
+    );
+
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "use tool".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("tools and usage turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 10,
+            output_tokens: 20,
+        })
+    );
+    assert_eq!(
+        recorder.frames(),
+        vec![
+            TurnFrame::ToolCall {
+                id: "call-1".to_owned(),
+                name: "read".to_owned(),
+                input: json!({"path": "README.md"}),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "call-1".to_owned(),
+                output: "part".to_owned(),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "call-1".to_owned(),
+                output: "done".to_owned(),
+            },
+        ]
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
 }
 
 const LIVE_PROBE_BUDGET: Duration = Duration::from_secs(20);

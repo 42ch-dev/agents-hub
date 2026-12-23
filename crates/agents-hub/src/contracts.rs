@@ -926,6 +926,8 @@ impl ProbeReport {
 pub struct SessionOptions {
     /// Execution profile admitted when the session opens.
     pub profile: SessionProfile,
+    /// Optional manifest binding id selecting one binding for `profile`.
+    pub binding: Option<String>,
     /// Static permission mode; agentic profiles only.
     pub permission_mode: PermissionMode,
     /// Working directory owned by the caller.
@@ -952,6 +954,7 @@ impl SessionOptions {
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
         Self {
             profile: SessionProfile::Agentic,
+            binding: None,
             permission_mode: PermissionMode::DenyAll,
             cwd: cwd.into(),
             timeout: None,
@@ -965,6 +968,13 @@ impl SessionOptions {
     #[must_use]
     pub fn with_profile(mut self, profile: SessionProfile) -> Self {
         self.profile = profile;
+        self
+    }
+
+    /// Replaces the optional manifest binding id.
+    #[must_use]
+    pub fn with_binding(mut self, binding: Option<String>) -> Self {
+        self.binding = binding;
         self
     }
 
@@ -1016,6 +1026,7 @@ impl std::fmt::Debug for SessionOptions {
         formatter
             .debug_struct("SessionOptions")
             .field("profile", &self.profile)
+            .field("binding", &self.binding)
             .field("permission_mode", &self.permission_mode)
             .field("cwd", &self.cwd)
             .field("timeout", &self.timeout)

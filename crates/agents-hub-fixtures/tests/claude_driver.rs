@@ -333,7 +333,7 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
     let expected = Capabilities {
         streaming: true,
         cancel: true,
-        permission_policy: false,
+        permission_policy: true,
         mcp_injection: true,
         resume: true,
     };
@@ -341,15 +341,22 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
     let support = CapabilitySupportSet {
         streaming: CapabilitySupport::Supported,
         cancel: CapabilitySupport::Supported,
-        permission_policy: CapabilitySupport::NotImplemented,
+        permission_policy: CapabilitySupport::Supported,
         mcp_injection: CapabilitySupport::Supported,
         resume: CapabilitySupport::Supported,
     };
     assert_eq!(driver.support(), support);
-    assert_eq!(driver.supported_profiles(), vec![SessionProfile::Agentic]);
+    assert_eq!(
+        driver.supported_profiles(),
+        vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
+    );
     assert_eq!(
         driver.pure_reasoning_support(),
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
+    assert_eq!(
+        driver.structured_shot_support(),
+        agents_hub::StructuredShotSupport::new(CapabilitySupport::Supported)
     );
     let report = driver
         .probe(&runtime, &registry, SessionProfile::Agentic)
@@ -360,6 +367,7 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
     assert_eq!(
         report.support,
         CapabilitySupportSet {
+            permission_policy: CapabilitySupport::Unobserved,
             mcp_injection: CapabilitySupport::Unobserved,
             resume: CapabilitySupport::Unobserved,
             ..support
@@ -380,6 +388,10 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
     assert_eq!(
         report.pure_reasoning_support,
         driver.pure_reasoning_support()
+    );
+    assert_eq!(
+        report.structured_shot_support,
+        driver.structured_shot_support()
     );
     assert_eq!(report.runtime, runtime);
 }
@@ -463,6 +475,9 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         "--output-format",
         "stream-json",
         "--input-format",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
         "--session-id",
     ] {
         assert!(text_args.contains(&flag), "missing {flag}: {text_args:?}");
@@ -1371,5 +1386,204 @@ async fn sentinel_malformed_peer_error_exposes_only_safe_message() {
     assert_eq!(error.code, Refusal::ProtocolError);
     assert_eq!(error.message, "claude protocol failed");
     assert_error_chain_redacted(&error, &["sentinel-secret-token", "/private/host"]);
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn permission_policy_routes_can_use_tool_by_mode() {
+    let _lock = lock_env();
+    for (mode, expected_behavior) in [
+        (PermissionMode::DenyAll, "deny"),
+        (PermissionMode::Default, "deny"),
+        (PermissionMode::AllowAll, "allow"),
+    ] {
+        let fixture = Fixture::new();
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let dir = fixture.run_dir("permission-check");
+        let session = ClaudeDriver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.clone()).with_permission_mode(mode),
+            )
+            .await
+            .expect("open session");
+        let mut recorder = Recorder::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "run tool".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect("permission turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn, "{mode:?}");
+        let log = fs::read_to_string(dir.join("fixture-permissions.log")).expect("perm log");
+        let line: Value = serde_json::from_str(log.trim()).expect("perm response json");
+        assert_eq!(
+            line["response"]["response"]["behavior"].as_str(),
+            Some(expected_behavior),
+            "{mode:?}: {line}"
+        );
+        assert_clean_proof(&session.close().await.expect("close"));
+    }
+}
+
+#[tokio::test]
+async fn structured_shot_passes_json_schema_and_emits_structured_output() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let manifest = Manifest::parse(
+        r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"main","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
+    )
+    .expect("manifest");
+    let report = Discovery::run(&manifest, &fixture.env(), &registry).await;
+    let runtime = report
+        .candidates
+        .into_iter()
+        .map(|(_, verdict)| match verdict {
+            Discovered::Verified(handle) => handle,
+            other => panic!("discovery failed: {other:?}"),
+        })
+        .next()
+        .expect("verified runtime");
+    let dir = fixture.run_dir("structured-shot");
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"]
+    });
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::StructuredShot)
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open structured shot session");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "compute answer".to_owned(),
+                schema.clone(),
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect("structured shot turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 3,
+            output_tokens: 4,
+        })
+    );
+    let recorded_schema = wait_for_json_file(&dir.join("fixture-json-schema.json")).await;
+    assert_eq!(recorded_schema, schema);
+    assert_eq!(
+        recorder.frames(),
+        vec![TurnFrame::Text {
+            delta: r#"{"answer":42}"#.to_owned()
+        }]
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+    let err = session
+        .turn(
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "after close".to_owned(),
+                schema,
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect_err("turn after close must refuse");
+    assert_eq!(err.code, Refusal::HandleClosed);
+}
+
+#[tokio::test]
+async fn auth_errors_refuse_sanitized_host_auth_unavailable() {
+    let _lock = lock_env();
+    for scenario in [
+        "auth-api-error",
+        "auth-assistant-error",
+        "auth-status-error",
+    ] {
+        let fixture = Fixture::new();
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let (session, _dir) = fixture.open(&registry, &runtime, scenario).await;
+        let mut recorder = Recorder::default();
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "trigger auth".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect_err(scenario);
+        assert_eq!(error.code, Refusal::HostAuthUnavailable, "{scenario}");
+        assert_error_chain_redacted(
+            &error,
+            &["sentinel-auth-secret", "/private/key", "/private/token"],
+        );
+        assert_clean_proof(&session.close().await.expect("close"));
+    }
+}
+
+#[tokio::test]
+async fn stream_event_deltas_emit_without_duplicating_assistant_blocks() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "stream-events").await;
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "stream".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("stream turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 4,
+            output_tokens: 6,
+        })
+    );
+    assert_eq!(
+        recorder.frames(),
+        vec![
+            TurnFrame::Thought {
+                delta: "step ".to_owned()
+            },
+            TurnFrame::Thought {
+                delta: "one".to_owned()
+            },
+            TurnFrame::Text {
+                delta: "hel".to_owned()
+            },
+            TurnFrame::Text {
+                delta: "lo".to_owned()
+            },
+            TurnFrame::ToolCall {
+                id: "toolu_s1".to_owned(),
+                name: "Read".to_owned(),
+                input: json!({"path": "README.md"}),
+            },
+        ]
+    );
     assert_clean_proof(&session.close().await.expect("close"));
 }

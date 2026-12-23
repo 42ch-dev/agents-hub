@@ -68,6 +68,11 @@ fn main() {
     }
 
     let stdin = io::stdin();
+    let mut active_model =
+        flag_value(&args, "--model").unwrap_or_else(|| "fixture-model".to_owned());
+    let mut active_provider =
+        flag_value(&args, "--provider").unwrap_or_else(|| "fixture".to_owned());
+    let mut active_session = flag_value(&args, "--session").unwrap_or_else(|| "fixture".to_owned());
     let mut cancel_mode = false;
     let mut wrong_abort_mode = false;
     let mut duplicate_abort_mode = false;
@@ -145,10 +150,106 @@ fn main() {
                         "id": id,
                         "command": "get_state",
                         "success": true,
-                        "data": {"sessionId": "fixture", "isStreaming": false}
+                        "data": {
+                            "sessionId": active_session,
+                            "isStreaming": false,
+                            "model": {
+                                "id": active_model,
+                                "provider": active_provider
+                            }
+                        }
                     }),
                 ),
             },
+            "get_available_models" => send_line(
+                &mut out,
+                &json!({
+                    "type": "response",
+                    "id": id,
+                    "command": "get_available_models",
+                    "success": true,
+                    "data": {
+                        "models": [
+                            {
+                                "provider": "fixture",
+                                "id": "fixture-model",
+                                "api": "openai-completions",
+                                "baseUrl": "http://127.0.0.1:43117/v1"
+                            },
+                            {
+                                "provider": "fixture",
+                                "id": "bad-url",
+                                "api": "openai-completions",
+                                "baseUrl": "https://user:pass@example.invalid/v1"
+                            },
+                            {
+                                "provider": "other",
+                                "id": "other-model"
+                            }
+                        ]
+                    }
+                }),
+            ),
+            "set_model" => {
+                let provider = object.get("provider").and_then(Value::as_str);
+                let model_id = object.get("modelId").and_then(Value::as_str);
+                match (provider, model_id) {
+                    (Some(provider), Some(model_id)) if model_id != "missing" => {
+                        active_provider = provider.to_owned();
+                        active_model = model_id.to_owned();
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "set_model",
+                                "success": true,
+                                "data": {"provider": active_provider, "id": active_model}
+                            }),
+                        );
+                    }
+                    _ => send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "set_model",
+                            "success": false,
+                            "error": "Model not found"
+                        }),
+                    ),
+                }
+            }
+            "switch_session" => {
+                let path = object
+                    .get("sessionPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if path == "cancel-switch" {
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "switch_session",
+                            "success": true,
+                            "data": {"cancelled": true}
+                        }),
+                    );
+                } else {
+                    active_session = path.to_owned();
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "switch_session",
+                            "success": true,
+                            "data": {"cancelled": false}
+                        }),
+                    );
+                }
+            }
             "prompt" => {
                 let message = object.get("message").and_then(Value::as_str).unwrap_or("");
                 append_line(
@@ -417,6 +518,64 @@ fn main() {
                         );
                         wrong_abort_mode = true;
                     }
+                    "tools-and-usage" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "tool_execution_start",
+                                "toolCallId": "call-1",
+                                "toolName": "read",
+                                "args": {"path": "README.md"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "tool_execution_update",
+                                "toolCallId": "call-1",
+                                "toolName": "read",
+                                "partialResult": {"content": [{"type": "text", "text": "part"}]}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "tool_execution_end",
+                                "toolCallId": "call-1",
+                                "toolName": "read",
+                                "isError": false,
+                                "result": {"content": [{"type": "text", "text": "done"}]}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_end",
+                                "message": {
+                                    "role": "assistant",
+                                    "usage": {"input": 10, "output": 20}
+                                }
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_settled", "aborted": false}),
+                        );
+                    }
                     _ => {
                         send_line(
                             &mut out,
@@ -526,6 +685,13 @@ fn main() {
     }
     let _ = child;
     hang();
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|arg| arg == flag)
+        .and_then(|index| args.get(index + 1))
+        .cloned()
 }
 
 fn close_stdout() {

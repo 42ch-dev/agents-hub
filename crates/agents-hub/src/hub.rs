@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
 use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
-use crate::handles::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
+use crate::handles::{RuntimeHandle, RuntimeRegistry, VerifiedBinding, VerifiedRuntime};
 use crate::manifest::{Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
 use crate::{
@@ -287,20 +287,52 @@ impl AgentsHub {
         Ok(handle)
     }
 
+    fn resolve_profile_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<(VerifiedBinding, Arc<dyn Driver>), Refused> {
+        let verified = self.registry.resolve(runtime)?;
+        if let Some(id) = binding_id {
+            if id.trim().is_empty() {
+                return Err(Refusal::InvalidInput.into());
+            }
+            let binding = verified
+                .bindings
+                .iter()
+                .find(|binding| binding.id == id && binding.profiles.contains(&profile))
+                .ok_or_else(|| Refused::from(Refusal::InvalidInput))?;
+            let driver = self.driver(&binding.transport)?;
+            if !driver.supported_profiles().contains(&profile) {
+                return Err(Refusal::Unsupported.into());
+            }
+            return Ok((binding.clone(), driver));
+        }
+        let mut first_error = None;
+        for binding in verified.bindings_for_profile(profile) {
+            match self.driver(&binding.transport) {
+                Ok(driver) if driver.supported_profiles().contains(&profile) => {
+                    return Ok((binding.clone(), driver));
+                }
+                Ok(_) => {
+                    first_error.get_or_insert_with(|| Refused::from(Refusal::Unsupported));
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| Refused::from(Refusal::Unsupported)))
+    }
+
     fn profile_driver(
         &self,
         runtime: &RuntimeHandle,
         profile: SessionProfile,
     ) -> Result<Arc<dyn Driver>, Refused> {
-        let verified = self.registry.resolve(runtime)?;
-        let binding = verified
-            .binding_for_profile(profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        let driver = self.driver(&binding.transport)?;
-        if !driver.supported_profiles().contains(&profile) {
-            return Err(Refusal::Unsupported.into());
-        }
-        Ok(driver)
+        self.resolve_profile_binding(runtime, profile, None)
+            .map(|(_, driver)| driver)
     }
 
     /// Returns the declared capabilities of the driver bound to `profile`.
@@ -392,26 +424,19 @@ impl AgentsHub {
         runtime: &RuntimeHandle,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        let driver = self.profile_driver(runtime, profile)?;
-        let binding = self
-            .registry
-            .resolve(runtime)?
-            .binding_for_profile(profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?
-            .id
-            .clone();
+        let (binding, driver) = self.resolve_profile_binding(runtime, profile, None)?;
         let result = driver.probe(runtime, &self.registry, profile).await;
         match &result {
-            Ok(report) => self.record_host_auth(runtime, &binding, report.host_auth),
+            Ok(report) => self.record_host_auth(runtime, &binding.id, report.host_auth),
             Err(error) if error.code == Refusal::HostAuthUnavailable => {
-                self.record_host_auth(runtime, &binding, HostAuthStatus::Unavailable);
+                self.record_host_auth(runtime, &binding.id, HostAuthStatus::Unavailable);
             }
             Err(_) => {}
         }
         result
     }
 
-    /// Returns the host authentication observed for the binding owning `profile`.
+    /// Returns the host authentication observed for the first runnable binding owning `profile`.
     ///
     /// # Errors
     /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without
@@ -421,16 +446,34 @@ impl AgentsHub {
         runtime: &RuntimeHandle,
         profile: SessionProfile,
     ) -> Result<HostAuthStatus, Refused> {
-        self.profile_driver(runtime, profile)?;
-        let verified = self.registry.resolve(runtime)?;
-        let binding = verified
-            .binding_for_profile(profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        let (binding, _) = self.resolve_profile_binding(runtime, profile, None)?;
         Ok(self
             .host_auth
             .lock()
             .expect("host auth registry poisoned")
-            .get(&(runtime.clone(), binding.id.clone()))
+            .get(&(runtime.clone(), binding.id))
+            .copied()
+            .unwrap_or(HostAuthStatus::Unobserved))
+    }
+
+    /// Returns the host authentication observed for the named binding owning `profile`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token, `INVALID_INPUT` for a
+    /// blank, unknown or wrong-profile binding id, or `UNSUPPORTED` without a driver
+    /// admitting the profile.
+    pub fn host_auth_status_for_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        binding_id: &str,
+        profile: SessionProfile,
+    ) -> Result<HostAuthStatus, Refused> {
+        let (binding, _) = self.resolve_profile_binding(runtime, profile, Some(binding_id))?;
+        Ok(self
+            .host_auth
+            .lock()
+            .expect("host auth registry poisoned")
+            .get(&(runtime.clone(), binding.id))
             .copied()
             .unwrap_or(HostAuthStatus::Unobserved))
     }
@@ -445,20 +488,11 @@ impl AgentsHub {
             .insert((runtime.clone(), binding.to_owned()), status);
     }
 
-    fn record_open_auth_failure(
-        &self,
-        runtime: &RuntimeHandle,
-        profile: SessionProfile,
-        error: &Refused,
-    ) {
+    fn record_open_auth_failure(&self, runtime: &RuntimeHandle, binding_id: &str, error: &Refused) {
         if error.code != Refusal::HostAuthUnavailable {
             return;
         }
-        if let Ok(verified) = self.registry.resolve(runtime)
-            && let Some(binding) = verified.binding_for_profile(profile)
-        {
-            self.record_host_auth(runtime, &binding.id, HostAuthStatus::Unavailable);
-        }
+        self.record_host_auth(runtime, binding_id, HostAuthStatus::Unavailable);
     }
 
     /// Reads the model catalog through the verified host catalog binding only.
@@ -495,27 +529,21 @@ impl AgentsHub {
             options.cwd = self.cwd.clone();
         }
         let cwd = canonical_cwd(&options.cwd)?;
-        let driver = self.profile_driver(runtime, options.profile)?;
+        let (binding, driver) =
+            self.resolve_profile_binding(runtime, options.profile, options.binding.as_deref())?;
         options.cwd = cwd;
-        let profile = options.profile;
+        let binding_id = binding.id;
         crate::contracts::validate_admission(&*driver, &options)?;
         let session = driver
             .open(runtime, &self.registry, options)
             .await
             .inspect_err(|error| {
-                self.record_open_auth_failure(runtime, profile, error);
+                self.record_open_auth_failure(runtime, &binding_id, error);
             })?;
-        let binding = self
-            .registry
-            .resolve(runtime)?
-            .binding_for_profile(profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?
-            .id
-            .clone();
         Ok(Box::new(BoundedSession::new(session, None).with_auth(
             Arc::clone(&self.host_auth),
             runtime.clone(),
-            binding,
+            binding_id,
         )))
     }
 }
