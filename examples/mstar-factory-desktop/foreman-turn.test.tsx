@@ -52,65 +52,29 @@ test("scripted permission modes decide the turn and close returns proof", async 
   }
 });
 
-test("rejected turn closes the opened session before rethrowing", async () => {
-  let closes = 0;
-  const runtime = { handle: "rt_0000000000000000000000", entry: "fixture-scripted" } as unknown as RuntimeView;
-  const hub = {
-    probeFor: async () => ({
-      runtime,
-      driver: "acp",
-      profile: "agentic",
-      negotiated: {},
-      structuredShotSupport: {
-        outputSchema: "protocol_unsupported",
-      },
-      handshakeMs: 0,
-    }),
-    openSession: async () => ({
-      turn: async () => {
-        throw new Error("turn refused");
-      },
-      close: async () => {
-        closes += 1;
-        return { class: "reclaimed" };
-      },
-    }),
-  } as unknown as AgentsHub;
-  let message = "";
-  try {
-    await runForemanTurn(hub, runtime, allowAll, "fail", () => {});
-  } catch (error) {
-    message = error instanceof Error ? error.message : String(error);
-  }
-  expect(message).toBe("turn refused");
-  expect(closes).toBe(1);
-});
-
-test("rejected turn keeps close failure observable on the turn error", async () => {
-  let closes = 0;
+test("rejected runOnce turn rethrows the turn error after the probe", async () => {
   const turnError = new Error("turn refused");
-  const closeError = new Error("reclaim failed");
   const runtime = { handle: "rt_0000000000000000000000", entry: "fixture-scripted" } as unknown as RuntimeView;
+  let probes = 0;
+  let runOnceCalls = 0;
   const hub = {
-    probeFor: async () => ({
-      runtime,
-      driver: "acp",
-      profile: "agentic",
-      negotiated: {},
-      structuredShotSupport: {
-        outputSchema: "protocol_unsupported",
-      },
-      handshakeMs: 0,
-    }),
-    openSession: async () => ({
-      turn: async () => {
-        throw turnError;
-      },
-      close: async () => {
-        closes += 1;
-        throw closeError;
-      },
-    }),
+    probeFor: async () => {
+      probes += 1;
+      return {
+        runtime,
+        driver: "acp",
+        profile: "agentic",
+        negotiated: {},
+        structuredShotSupport: {
+          outputSchema: "protocol_unsupported",
+        },
+        handshakeMs: 0,
+      };
+    },
+    runOnce: async () => {
+      runOnceCalls += 1;
+      throw turnError;
+    },
   } as unknown as AgentsHub;
   let caught: unknown;
   try {
@@ -118,10 +82,10 @@ test("rejected turn keeps close failure observable on the turn error", async () 
   } catch (error) {
     caught = error;
   }
-  expect(closes).toBe(1);
+  expect(probes).toBe(1);
+  expect(runOnceCalls).toBe(1);
   expect(caught).toBe(turnError);
   expect((caught as Error).message).toBe("turn refused");
-  expect((caught as Error & { closeError?: unknown }).closeError).toBe(closeError);
 });
 
 test("mcpServers are validated, wired into ContractView, and gated on mcpInjection capability", async () => {
@@ -148,11 +112,11 @@ test("mcpServers are validated, wired into ContractView, and gated on mcpInjecti
       structuredShotSupport: { outputSchema: "protocol_unsupported" },
       handshakeMs: 0,
     }),
-    openSession: async (_runtime: RuntimeView, contract: Record<string, unknown>) => {
+    runOnce: async (_runtime: RuntimeView, contract: Record<string, unknown>) => {
       capturedContract = contract;
       return {
-        turn: async () => ({ stop: { reason: "end_turn" }, usage: null }),
-        close: async () => ({ class: "reclaimed" }),
+        outcome: { stop: { reason: "end_turn" }, usage: null },
+        proof: { class: "reclaimed" },
       };
     },
   } as unknown as AgentsHub;

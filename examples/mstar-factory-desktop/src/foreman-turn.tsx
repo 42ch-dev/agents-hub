@@ -27,7 +27,7 @@ export const EXAMPLE_MCP_SERVERS: readonly McpServerView[] = [
 export async function openForemanHub() {
   const hub = await DevAgentsHub.open();
   const discovery = await hub.discover();
-  return { hub: hub as unknown as AgentsHub, discovery };
+  return { hub, discovery };
 }
 
 export async function runForemanTurn(
@@ -42,19 +42,12 @@ export async function runForemanTurn(
   const contract: ContractView = { profile: "agentic" };
   if (mode) contract.permissionMode = mode;
   if (mcpServers && mcpServers.length > 0) contract.mcpServers = [...mcpServers];
-  const session = await hub.openSession(runtime, contract);
-  let outcome: TurnOutcomeView;
-  try {
-    outcome = await session.turn({ profile: "agentic", prompt }, onFrame);
-  } catch (error) {
-    try {
-      await session.close();
-    } catch (closeError) {
-      (error as Error & { closeError?: unknown }).closeError = closeError;
-    }
-    throw error;
-  }
-  const proof = await session.close();
+  const { outcome, proof } = await hub.runOnce(
+    runtime,
+    contract,
+    { profile: "agentic", prompt },
+    onFrame,
+  );
   return { probe, outcome, proof };
 }
 

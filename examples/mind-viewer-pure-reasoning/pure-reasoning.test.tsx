@@ -1,5 +1,4 @@
 import { expect, open, test } from "nsh/test";
-import { AgentsHub } from "agents-hub";
 import type { FrameView } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
 import { loopbackConsent, openPureReasoning, pureRefusal, scriptedConsent, syntheticConsent, turnPureReasoning } from "./src/pure-reasoning";
@@ -42,7 +41,7 @@ function ompRuntimeOrExplicitSkip(discovery: DiscoverySnapshot, label: string) {
 async function discovered() {
   const hub = await DevAgentsHub.open();
   const discovery = await hub.discover();
-  return { hub: hub as unknown as AgentsHub, discovery };
+  return { hub, discovery };
 }
 
 test("discovered drivers refuse PureReasoning instead of downgrading", async () => {

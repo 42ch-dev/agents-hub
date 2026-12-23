@@ -126,7 +126,7 @@ const LOOPBACK_PROFILE_PREFERENCE: Profile[] = ["pure_reasoning", "agentic", "st
 
 async function openWorkbenchHub(): Promise<AgentsHub> {
   if (appInfo().development || host.params.devBackend === true) {
-    return (await DevAgentsHub.open()) as unknown as AgentsHub;
+    return DevAgentsHub.open();
   }
   return AgentsHub.open();
 }

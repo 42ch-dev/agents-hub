@@ -7,7 +7,7 @@ use agents_hub::{
 };
 use async_trait::async_trait;
 
-use crate::launcher::{refused, shell_quote, wrapper_registry, write_wrapper};
+use crate::launcher::refused;
 
 /// Development Codex driver whose catalog read isolates `HOME` to a fixture directory.
 #[derive(Debug, Clone)]
@@ -87,15 +87,27 @@ impl Driver for CodexCatalogDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        let original = registry.resolve(runtime)?;
-        let dir = tempfile::tempdir().map_err(|_| refused("Codex wrapper directory failed"))?;
-        let real = shell_quote(&original.canonical.to_string_lossy());
-        let home = shell_quote(&self.catalog_home.to_string_lossy());
-        let script =
-            format!("#!/bin/sh\nexec /usr/bin/env -i HOME={home} PATH=\"$PATH\" {real} \"$@\"\n");
-        let program = write_wrapper(dir.path(), &script)?;
-        let (wrapped, handle) = wrapper_registry(&original, &program)?;
-        agents_hub::CodexDriver.list_models(&handle, &wrapped).await
+        #[cfg(unix)]
+        {
+            use crate::launcher::{shell_quote, wrapper_registry, write_wrapper};
+
+            let original = registry.resolve(runtime)?;
+            let dir =
+                tempfile::tempdir().map_err(|_| refused("Codex wrapper directory failed"))?;
+            let real = shell_quote(&original.canonical.to_string_lossy());
+            let home = shell_quote(&self.catalog_home.to_string_lossy());
+            let script = format!(
+                "#!/bin/sh\nexec /usr/bin/env -i HOME={home} PATH=\"$PATH\" {real} \"$@\"\n"
+            );
+            let program = write_wrapper(dir.path(), &script)?;
+            let (wrapped, handle) = wrapper_registry(&original, &program)?;
+            agents_hub::CodexDriver.list_models(&handle, &wrapped).await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (runtime, registry);
+            Err(refused("Codex catalog isolation requires a Unix shell"))
+        }
     }
 
     async fn open(
