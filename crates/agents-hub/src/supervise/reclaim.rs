@@ -815,8 +815,8 @@ pub(crate) async fn run(
     use std::time::{Duration, Instant};
 
     let poll = request.budget.poll.max(Duration::from_millis(1));
-    // Closing the kill-on-close job terminates the leader and every descendant,
-    // including survivors left behind after the leader was reaped.
+    // Closing the kill-on-close job terminates the leader and descendants created
+    // after assignment, including survivors left behind after the leader was reaped.
     let cleanup = match job.terminate(id) {
         Ok(()) => Cleanup::Done {
             escalated_to_kill: true,

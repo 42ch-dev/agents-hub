@@ -23,9 +23,10 @@ pub struct TreeId {
 
 /// Owns the platform containment for one spawned tree.
 ///
-/// Windows retains a kill-on-close Job Object containing the leader and every
-/// descendant; closing it terminates survivors even after the leader is reaped.
-/// Unix containment is the process group, so no extra state is stored.
+/// Windows retains a kill-on-close Job Object containing the leader and
+/// descendants created after assignment; closing it terminates those survivors
+/// even after the leader is reaped. Unix containment is the process group, so no
+/// extra state is stored.
 pub(crate) struct TreeJob {
     #[cfg(windows)]
     job: Option<Win32Job>,
@@ -53,7 +54,8 @@ impl TreeJob {
     /// Binds an already spawned child to the retained Job Object.
     ///
     /// Only the child itself is assigned; its pipes stay owned by Tokio or the SDK
-    /// and descendants join the job through normal inheritance.
+    /// and descendants it creates after assignment join the job through normal
+    /// inheritance.
     #[cfg(windows)]
     fn assign(&self, child: &Child) -> Result<(), Refused> {
         let job = self.job.as_ref().ok_or_else(|| Refused {
@@ -73,11 +75,11 @@ impl TreeJob {
         })
     }
 
-    /// Terminates every process still belonging to the tree.
+    /// Terminates every process still belonging to the job or group.
     ///
-    /// Closing the kill-on-close job handle terminates assigned descendants even
-    /// when the leader was already reaped. Without a job the platform fallback
-    /// (`taskkill` on Windows, group signal on Unix) still runs.
+    /// Closing the kill-on-close job handle terminates descendants created after
+    /// assignment even when the leader was already reaped. Without a job the
+    /// platform fallback (`taskkill` on Windows, group signal on Unix) still runs.
     pub(crate) fn terminate(&mut self, id: TreeId) -> Result<(), String> {
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
