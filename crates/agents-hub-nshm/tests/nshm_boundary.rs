@@ -441,7 +441,7 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
         ])
         .with_client_info(Some(ClientInfoView::new(
             "nshm-client-marker".to_owned(),
-            "9.9.9".to_owned(),
+            "0.0.0-fixture".to_owned(),
         )));
     let view = AgentsHub::register_acp_agent(instance.clone(), spec.clone())
         .await
@@ -470,7 +470,7 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
         "--nshm-argv-marker",
         "arg-value-marker",
         "nshm-client-marker",
-        "9.9.9",
+        "0.0.0-fixture",
         root.path().to_string_lossy().as_ref(),
     ] {
         assert!(
@@ -518,7 +518,7 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
         .with_argv(vec!["--secret-argv-marker".to_owned()])
         .with_client_info(Some(ClientInfoView::new(
             "client-marker".to_owned(),
-            "1.0".to_owned(),
+            "0.0.0-fixture".to_owned(),
         )));
     let mut cases = Vec::new();
     let mut push = |label: &'static str, mutate: fn(&mut AcpAgentSpecView)| {
@@ -629,7 +629,7 @@ async fn register_acp_agent_refuses_missing_and_failed_probes() {
             .with_argv(vec![argv.to_owned()])
             .with_client_info(Some(ClientInfoView::new(
                 "client-marker".to_owned(),
-                "1.0".to_owned(),
+                "0.0.0-fixture".to_owned(),
             )))
     };
     let error = AgentsHub::register_acp_agent(
@@ -738,7 +738,7 @@ async fn register_acp_agent_fixture_round_trip() {
     .with_argv(Vec::new())
     .with_client_info(Some(ClientInfoView::new(
         "nshm-client-marker".to_owned(),
-        "1.0.0".to_owned(),
+        "0.0.0-fixture".to_owned(),
     )));
     let registered = AgentsHub::register_acp_agent(instance.clone(), spec.clone()).await;
     // SAFETY: restore the process environment under the same lock.
@@ -767,7 +767,7 @@ async fn register_acp_agent_fixture_round_trip() {
     for value in [
         "acp-peer-fixture",
         "nshm-client-marker",
-        "1.0.0",
+        "0.0.0-fixture",
         root.path().to_string_lossy().as_ref(),
     ] {
         assert!(

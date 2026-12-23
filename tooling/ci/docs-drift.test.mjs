@@ -712,7 +712,7 @@ test('A3 fails when MSRV, features or nsh-core drift', async (t) => {
     {
       name: 'MSRV',
       file: 'Cargo.toml',
-      transform: (text) => text.replace('rust-version = "1.97"', 'rust-version = "1.98"'),
+      transform: (text) => text.replace(/rust-version\s*=\s*"[^"]+"/, 'rust-version = "1098.0"'),
     },
     {
       name: 'agents-hub features',
@@ -722,7 +722,7 @@ test('A3 fails when MSRV, features or nsh-core drift', async (t) => {
     {
       name: 'nsh-core version',
       file: 'crates/agents-hub-nshm/Cargo.toml',
-      transform: (text) => text.replace(/nsh-core\s*=\s*"[^"]+"/, 'nsh-core = "99.0"'),
+      transform: (text) => text.replace(/nsh-core\s*=\s*"[^"]+"/, 'nsh-core = "1099.0"'),
     },
   ];
   await Promise.all(
@@ -738,14 +738,17 @@ test('A3 fails when MSRV, features or nsh-core drift', async (t) => {
 
 test('A3 requires explicit MSRV rows when crate manifests diverge', (t) => {
   const root = makeFixture(t);
+  const workspaceMsrv = readFileSync(join(root, 'Cargo.toml'), 'utf8').match(
+    /rust-version\s*=\s*"([^"]+)"/,
+  )[1];
   mutate(root, 'docs/hosts-and-platforms.md', (text) =>
     text.replace(
       /^\| agents-hub MSRV \(rust-version\) \|.*\n\| agents-hub-nshm MSRV \(rust-version\) \|.*$/m,
-      '| MSRV (rust-version) | `1.97` |',
+      `| MSRV (rust-version) | \`${workspaceMsrv}\` |`,
     ),
   );
   mutate(root, 'crates/agents-hub/Cargo.toml', (text) =>
-    text.replace('rust-version = "1.89"', 'rust-version = "9.9"'),
+    text.replace(/rust-version\s*=\s*"[^"]+"/, 'rust-version = "1099.9"'),
   );
   const undocumented = runDrift(root);
   assertFailsOn(undocumented, 'A3');
@@ -753,8 +756,8 @@ test('A3 requires explicit MSRV rows when crate manifests diverge', (t) => {
 
   mutate(root, 'docs/hosts-and-platforms.md', (text) =>
     text.replace(
-      /^\| MSRV \(rust-version\) \| `1\.97` \|$/m,
-      '| agents-hub MSRV (rust-version) | `9.9` |\n| agents-hub-nshm MSRV (rust-version) | `1.97` |',
+      /^\| MSRV \(rust-version\) \| `[^`]+` \|$/m,
+      `| agents-hub MSRV (rust-version) | \`1099.9\` |\n| agents-hub-nshm MSRV (rust-version) | \`${workspaceMsrv}\` |`,
     ),
   );
   const documented = runDrift(root);

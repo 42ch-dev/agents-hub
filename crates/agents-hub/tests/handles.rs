@@ -128,7 +128,7 @@ fn revalidate_rejects_a_tampered_shebang_interpreter() {
 fn with_launch_attaches_client_info() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let program = shebang_chain(directory.path(), 0o755);
-    let info = ClientInfo::new("custom-client".to_owned(), "1.0.0".to_owned());
+    let info = ClientInfo::new("custom-client".to_owned(), "0.0.0-fixture".to_owned());
     let verified = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
         .expect("trusted shebang chain verifies")
         .with_launch(Some(info.clone()));
