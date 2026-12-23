@@ -5,8 +5,9 @@
  * `[workspace.dependencies]` path-dependency requirement in the root manifest, and
  * every inline `version = "..."` requirement on a path dependency between members.
  *
- * Every `nsh.json` that depends on `agents-hub-nshm` and every `nsh.lock` that
- * locks it carry the same version so `nsh check` accepts the workspace version.
+ * Every `nsh.json` that depends on `agents-hub-nshm` or `agents-hub-dev` and
+ * every `nsh.lock` that locks either carries the same version so `nsh check`
+ * accepts the workspace version.
  *
  * Member manifests take their own version from `version.workspace = true`, but a
  * path dependency (`{ path = "crates/agents-hub", version = "0.1.0" }` in the
@@ -188,8 +189,74 @@ export function canonicalVersion(text) {
   return parsed.prerelease === null ? core : `${core}-${parsed.prerelease.join(".")}`;
 }
 
-const NSH_DEPENDENCY = "agents-hub-nshm";
+const NSH_DEPENDENCIES = ["agents-hub-nshm", "agents-hub-dev"];
 const NSH_SKIP_DIRS = new Set([".git", "target", ".nsh", "node_modules", ".mstar"]);
+
+/**
+ * Read the top-level members of the JSON object at `open` without reformatting
+ * the source, so version edits leave compact arrays and indentation untouched.
+ *
+ * @param {string} text
+ * @param {number} open Index of the opening brace.
+ * @returns {{ close: number; members: Map<string, { valueStart: number; valueEnd: number }> }}
+ */
+function objectMembers(text, open) {
+  const members = new Map();
+  const skipSpace = (index) => {
+    while (index < text.length && /\s/.test(text[index])) index += 1;
+    return index;
+  };
+  const stringEnd = (index) => {
+    for (index += 1; index < text.length; index += 1) {
+      if (text[index] === "\\") index += 1;
+      else if (text[index] === '"') return index + 1;
+    }
+    return text.length;
+  };
+  const valueEnd = (index) => {
+    if (text[index] === '"') return stringEnd(index);
+    if (text[index] === "{" || text[index] === "[") {
+      let depth = 0;
+      for (let cursor = index; cursor < text.length; cursor += 1) {
+        if (text[cursor] === '"') {
+          cursor = stringEnd(cursor) - 1;
+        } else if (text[cursor] === "{" || text[cursor] === "[") {
+          depth += 1;
+        } else if (text[cursor] === "}" || text[cursor] === "]") {
+          depth -= 1;
+          if (depth === 0) return cursor + 1;
+        }
+      }
+      return text.length;
+    }
+    let cursor = index;
+    while (cursor < text.length && !/[\s,}\]]/.test(text[cursor])) cursor += 1;
+    return cursor;
+  };
+  let index = open + 1;
+  let close = text.length;
+  while (index < text.length) {
+    index = skipSpace(index);
+    if (text[index] === "}") {
+      close = index;
+      break;
+    }
+    if (text[index] === ",") {
+      index += 1;
+      continue;
+    }
+    if (text[index] !== '"') break;
+    const keyEnd = stringEnd(index);
+    const key = JSON.parse(text.slice(index, keyEnd));
+    index = skipSpace(keyEnd);
+    if (text[index] !== ":") break;
+    index = skipSpace(index + 1);
+    const end = valueEnd(index);
+    members.set(key, { valueStart: index, valueEnd: end });
+    index = end;
+  }
+  return { close, members };
+}
 
 /**
  * Collect every `nsh.json` and `nsh.lock` under `root`, skipping build and VCS trees.
@@ -212,8 +279,10 @@ function listNshFiles(dir, found = []) {
 }
 
 /**
- * Rewrite the `agents-hub-nshm` dependency version in an `nsh.json` document.
- * Files without that dependency are left untouched.
+ * Rewrite the `agents-hub-nshm` and `agents-hub-dev` dependency versions in an
+ * `nsh.json` document, editing only each version value so compact arrays and
+ * surrounding formatting survive. Files without those dependencies are left
+ * untouched.
  *
  * @param {string} contents
  * @param {string} path
@@ -227,23 +296,68 @@ export function replaceNshJsonVersion(contents, path, version) {
   } catch (error) {
     throw new Error(`${path}: invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const dependency = data?.dependencies?.[NSH_DEPENDENCY];
-  if (dependency === undefined) {
+  const dependencies = data?.dependencies;
+  if (
+    dependencies === undefined ||
+    dependencies === null ||
+    typeof dependencies !== "object" ||
+    Array.isArray(dependencies)
+  ) {
     return contents;
   }
-  if (typeof dependency !== "object" || dependency === null || Array.isArray(dependency)) {
-    throw new Error(`${path}: dependencies.${NSH_DEPENDENCY} must be an object`);
+  const root = objectMembers(contents, contents.indexOf("{"));
+  const depsSpan = root.members.get("dependencies");
+  const deps = depsSpan ? objectMembers(contents, depsSpan.valueStart) : null;
+  const updates = [];
+  for (const name of NSH_DEPENDENCIES) {
+    const dependency = dependencies[name];
+    if (dependency === undefined) continue;
+    if (typeof dependency !== "object" || dependency === null || Array.isArray(dependency)) {
+      throw new Error(`${path}: dependencies.${name} must be an object`);
+    }
+    if (dependency.version === version) continue;
+    const depSpan = deps?.members.get(name);
+    if (!depSpan) continue;
+    const { close, members } = objectMembers(contents, depSpan.valueStart);
+    const versionSpan = members.get("version");
+    if (versionSpan) {
+      updates.push({
+        start: versionSpan.valueStart,
+        end: versionSpan.valueEnd,
+        text: JSON.stringify(version),
+      });
+      continue;
+    }
+    const outerLineStart = contents.lastIndexOf("\n", depSpan.valueStart) + 1;
+    const outerIndent = /^[ \t]*/.exec(contents.slice(outerLineStart))[0];
+    const innerIndent = `${outerIndent}  `;
+    const afterOpen = depSpan.valueStart + 1 + /^\s*/.exec(contents.slice(depSpan.valueStart + 1))[0].length;
+    if (contents.slice(depSpan.valueStart + 1, close).trim() === "") {
+      updates.push({
+        start: depSpan.valueStart + 1,
+        end: close,
+        text: `\n${innerIndent}"version": ${JSON.stringify(version)}\n${outerIndent}`,
+      });
+    } else {
+      updates.push({
+        start: depSpan.valueStart + 1,
+        end: afterOpen,
+        text: `\n${innerIndent}"version": ${JSON.stringify(version)},\n${innerIndent}`,
+      });
+    }
   }
-  if (dependency.version === version) {
-    return contents;
+  if (updates.length === 0) return contents;
+  updates.sort((left, right) => right.start - left.start);
+  let updated = contents;
+  for (const update of updates) {
+    updated = updated.slice(0, update.start) + update.text + updated.slice(update.end);
   }
-  dependency.version = version;
-  return `${JSON.stringify(data, null, 2)}\n`;
+  return updated;
 }
 
 /**
- * Rewrite every `agents-hub-nshm` package version in an `nsh.lock` document.
- * Locks without that package are left untouched.
+ * Rewrite every `agents-hub-nshm` and `agents-hub-dev` package version in an
+ * `nsh.lock` document. Locks without those packages are left untouched.
  *
  * @param {string} contents
  * @param {string} path
@@ -263,7 +377,7 @@ export function replaceNshLockVersion(contents, path, version) {
   if (!Array.isArray(data.packages)) {
     throw new Error(`${path}: packages must be an array`);
   }
-  const packages = data.packages.filter((entry) => entry?.name === NSH_DEPENDENCY);
+  const packages = data.packages.filter((entry) => NSH_DEPENDENCIES.includes(entry?.name));
   if (packages.length === 0 || packages.every((entry) => entry.version === version)) {
     return contents;
   }

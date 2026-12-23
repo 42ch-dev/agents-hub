@@ -192,7 +192,7 @@ jobs:
           # so the string below is this lane's complete namespace, and it is the
           # distinct prefix (`lint-` versus `tests-`) that isolates the lanes.
           shared-key: lint-${{ hashFiles('Cargo.lock') }}
-          # Both lanes type-check all five workspace crates; without this only
+          # Both lanes type-check all six workspace crates; without this only
           # dependent crates are cached and those artefacts are rebuilt every run.
           cache-workspace-crates: true
           # Only main writes: a pull request's cache lands under refs/pull/<N>/merge,
@@ -212,13 +212,13 @@ jobs:
       - name: Release preflight real-Cargo regression
         run: node --test --test-name-pattern="checks and lists a dependent workspace package with real Cargo offline" tooling/release/release.test.mjs
       # Static manifest rules only: the API diff builds rustdoc JSON for the
-      # current and the baseline tree of every published crate, costs minutes
-      # per crate on a cold cache, and is non-blocking off a release tag. It
-      # blocks in the release workflow before the tag exists.
+      # current and the baseline tree of every published crate, which costs
+      # minutes per crate on a cold cache. PR CI keeps this check fast; the
+      # release workflow's preflight runs the live blocking API diff.
       - name: SemVer policy check
         run: node tooling/semver/check.mjs --static
-      # The published `agents-hub` default build is core-only: no driver SDK may
-      # resolve unless its feature is explicitly enabled.
+      # `agents-hub` enables `default = ["all-drivers"]`; its core-only
+      # (`--no-default-features`) build must still resolve no driver SDK.
       - name: Core-only dependency gate
         run: |
           set -euo pipefail

@@ -351,6 +351,29 @@ export function checkManifests(rootDir) {
   return errors;
 }
 
+// Feature arrays are single-line TOML the parser keeps as raw source text.
+function featureNames(raw) {
+  if (typeof raw !== 'string') return [];
+  return [...raw.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+}
+
+// A separate default-feature run is needed only when `default` does not enable
+// every feature the all-features run covers.
+function defaultFeaturesDiffer(features) {
+  if (!features || typeof features !== 'object') return false;
+  const all = Object.keys(features).filter((name) => name !== 'default');
+  if (all.length === 0) return false;
+  const reached = new Set();
+  const stack = featureNames(features.default ?? '[]');
+  while (stack.length) {
+    const name = stack.pop();
+    if (name === 'default' || reached.has(name) || !(name in features)) continue;
+    reached.add(name);
+    stack.push(...featureNames(features[name]));
+  }
+  return all.some((name) => !reached.has(name));
+}
+
 function hasSemverChecks(cwd) {
   try {
     execFileSync('cargo', ['semver-checks', '--version'], { cwd, stdio: 'ignore' });
@@ -436,29 +459,38 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, st
       console.log(`${crate} was not published at ${tag}; its API diff is skipped until the first upload`);
       continue;
     }
-    // Exit status decides what happened: cargo-semver-checks exits 100 for a
-    // completed check with violations; any other failure — a build error, an
-    // invalid lint table, a signal or a spawn failure — means the API diff
-    // never ran, so it fails in every mode instead of passing as a warning.
-    const result = spawnSync(
-      'cargo',
-      ['semver-checks', 'check-release', '-p', crate, '--baseline-rev', tag],
-      { cwd: rootDir, encoding: 'utf8' },
+    const manifest = parseToml(
+      readFileSync(join(rootDir, 'crates', crate, 'Cargo.toml'), 'utf8'),
     );
-    if (result.stdout) process.stdout.write(result.stdout);
-    if (result.stderr) process.stderr.write(result.stderr);
-    if (result.status === 0) continue;
-    if (result.status !== 100) {
-      console.error(
-        `error: the API diff for ${crate} vs ${tag} could not run (cargo semver-checks tool failure)`,
+    const modes = ['--all-features'];
+    if (defaultFeaturesDiffer(manifest.features)) modes.push('--default-features');
+    for (const mode of modes) {
+      // Exit status decides what happened: cargo-semver-checks exits 100 for a
+      // completed check with violations; any other failure — a build error, an
+      // invalid lint table, a signal or a spawn failure — means the API diff
+      // never ran, so it fails in every mode instead of passing as a warning.
+      const result = spawnSync(
+        'cargo',
+        ['semver-checks', 'check-release', '-p', crate, '--baseline-rev', tag, mode],
+        { cwd: rootDir, encoding: 'utf8' },
       );
-      return 1;
+      if (result.stdout) process.stdout.write(result.stdout);
+      if (result.stderr) process.stderr.write(result.stderr);
+      if (result.status === 0) continue;
+      if (result.status !== 100) {
+        console.error(
+          `error: the API diff for ${crate} vs ${tag} (${mode}) could not run (cargo semver-checks tool failure)`,
+        );
+        return 1;
+      }
+      if (blocking) {
+        console.error(`error: cargo semver-checks reported violations in ${crate} vs ${tag} (${mode})`);
+        return 1;
+      }
+      console.error(
+        `warning: cargo semver-checks reported violations in ${crate} vs ${tag} (${mode}, non-blocking)`,
+      );
     }
-    if (blocking) {
-      console.error(`error: cargo semver-checks reported violations in ${crate} vs ${tag}`);
-      return 1;
-    }
-    console.error(`warning: cargo semver-checks reported violations in ${crate} vs ${tag} (non-blocking)`);
   }
   return 0;
 }

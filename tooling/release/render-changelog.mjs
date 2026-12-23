@@ -220,6 +220,11 @@ function mergeGenerated(curated, generated) {
  * @returns {string}
  */
 export function withCuratedBody(section, version, { body, date, keep = null, core = null }) {
+  // An existing non-empty section is the release's authored note: keep it
+  // verbatim and never merge generated entries into it.
+  if (sectionBody(keep).length > 0) {
+    return `${headingLine(keep)}\n\n${sectionBody(keep)}\n`;
+  }
   const curated = [body, sectionBody(keep), sectionBody(core)]
     .map((part) => part?.trim() ?? "")
     .filter((part) => part.length > 0)
@@ -340,28 +345,36 @@ function main(argv) {
     return;
   }
   const curated = unreleasedBody(existing);
+  const existingSection = splitSections(existing).sections.find(
+    (entry) => sectionLabel(entry) === version,
+  );
+  const preserved =
+    preserve && existingSection !== undefined && sectionBody(existingSection).length > 0;
 
   // Failure paths set exitCode and return so the scratch dir still goes away.
-  const scratch = mkdtempSync(join(tmpdir(), "agents-hub-cliff-"));
-  const renderPath = join(scratch, "section.md");
+  const scratch = preserved ? null : mkdtempSync(join(tmpdir(), "agents-hub-cliff-"));
+  const renderPath = scratch === null ? null : join(scratch, "section.md");
   try {
-    const cliff = spawnSync(
-      "git-cliff",
-      ["--tag", `v${version}`, "--unreleased", "-o", renderPath],
-      { cwd: root, encoding: "utf8", stdio: ["ignore", "inherit", "inherit"] },
-    );
-    if (cliff.error) {
-      console.error(`render-changelog: git-cliff failed: ${cliff.error.message}`);
-      process.exitCode = 1;
-      return;
+    let header = null;
+    let section = null;
+    if (!preserved) {
+      const cliff = spawnSync(
+        "git-cliff",
+        ["--tag", `v${version}`, "--unreleased", "-o", renderPath],
+        { cwd: root, encoding: "utf8", stdio: ["ignore", "inherit", "inherit"] },
+      );
+      if (cliff.error) {
+        console.error(`render-changelog: git-cliff failed: ${cliff.error.message}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (cliff.status !== 0) {
+        console.error(`render-changelog: git-cliff exited ${cliff.status}`);
+        process.exitCode = cliff.status ?? 1;
+        return;
+      }
+      ({ header, section } = cliffParts(readFileSync(renderPath, "utf8")));
     }
-    if (cliff.status !== 0) {
-      console.error(`render-changelog: git-cliff exited ${cliff.status}`);
-      process.exitCode = cliff.status ?? 1;
-      return;
-    }
-
-    const { header, section } = cliffParts(readFileSync(renderPath, "utf8"));
     writeFileSync(
       changelogPath,
       renderRelease(existing, version, {
@@ -375,12 +388,14 @@ function main(argv) {
       "utf8",
     );
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    if (scratch !== null) rmSync(scratch, { recursive: true, force: true });
   }
 
   console.log(
-    `Rendered ${CHANGELOG} for v${version}${curated ? " with the curated Unreleased body" : ""}` +
-      `${core ? ` from the prepared ${core} section` : ""}.`,
+    preserved
+      ? `Preserved existing ${CHANGELOG} section for v${version}.`
+      : `Rendered ${CHANGELOG} for v${version}${curated ? " with the curated Unreleased body" : ""}` +
+          `${core ? ` from the prepared ${core} section` : ""}.`,
   );
 }
 

@@ -56,20 +56,20 @@ commit_parsers = [
   # Non-published Workbench, example, fixture, loopback and conformance noise
   { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(workbench|examples?|fixtures?|conformance|loopback|dev|consumers)\\b[^)]*\\)", group = "Workbench and examples" },
   # Test-only and style-only changes are kept out of consumer crate notes
-  { message = "^(test|style)(\\(|:)", group = "Internal" },
+  { message = "^(test|style)(\\(|:)", skip = true },
   # Release, CI, tooling and dependency-maintenance scopes
-  { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(release|ci|tooling|clippy|tests?|deps)\\b[^)]*\\)", group = "Internal" },
-  # Public documentation changes; internal ADR/knowledge/design/spec notes stay Internal
-  { message = "^docs\\((adr|knowledge|design|specs?)\\)", group = "Internal" },
+  { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(release|ci|tooling|clippy|tests?|deps)\\b[^)]*\\)", skip = true },
+  # Public documentation changes; internal ADR/knowledge/design/spec notes are skipped
+  { message = "^docs\\((adr|knowledge|design|specs?)\\)", skip = true },
   { message = "^[A-Za-z0-9_-]+\\(docs?\\)", group = "Documentation" },
   { message = "^docs?(\\(|:)", group = "Documentation" },
   # Native Shell boundary changes
   { message = "^[A-Za-z0-9_-]+\\([^)]*\\bnshm\\b[^)]*\\)", group = "agents-hub-nshm" },
   # Remaining product commits belong to the published Rust kernel crate
   { message = "^(feat|fix|perf|revert|refactor)(\\(|:)", group = "agents-hub" },
-  { message = "^(ci|chore|build)(\\(|:)", group = "Internal" },
+  { message = "^(ci|chore|build)(\\(|:)", skip = true },
   # Catch-all: nothing renders under an empty heading.
-  { message = ".*", group = "Internal" },
+  { message = ".*", skip = true },
 ]
 filter_commits = false
 fail_on_unmatched_commit = false
