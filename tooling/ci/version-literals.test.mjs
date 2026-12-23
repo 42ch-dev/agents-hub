@@ -248,3 +248,38 @@ test('V5 enforces reserved synthetic boundaries, catches attributes/derefs, and 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('comment detection keeps derefs and JS private fields in scope while skipping trailing comments', () => {
+  const dir = makeFixtureRepo();
+  try {
+    writeFileSync(
+      join(dir, 'crates/agents-hub/src/comments.rs'),
+      [
+        `// "${ver(1, 1, 1)}" line comment`,
+        `# "${ver(1, 1, 2)}" hash comment`,
+        `* "${ver(1, 1, 3)}" block comment`,
+        `let ok1 = "${ver(0, 0, 0)}"; // "${ver(1, 1, 4)}" trailing line comment`,
+        `let ok2 = "${ver(0, 0, 0)}"; /* "${ver(1, 1, 5)}" trailing block comment */`,
+        `* target = "${ver(1, 2, 3)}";`,
+        `* ptr = "${ver(1, 2, 4)}";`,
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(dir, 'tooling/ci/private-field.mjs'),
+      [
+        '#!/usr/bin/env node',
+        `#value = "${ver(2, 3, 4)}";`,
+        `const ok = '${ver(0, 0, 0)}'; // "${ver(2, 3, 5)}" trailing comment`,
+        '',
+      ].join('\n'),
+    );
+    const v5 = checkVersionLiterals(dir).filter((v) => v.startsWith('V5:'));
+    assert.equal(v5.length, 3, v5.join('\n'));
+    assert.ok(v5.some((v) => v.includes('comments.rs:6:') && v.includes(ver(1, 2, 3))));
+    assert.ok(v5.some((v) => v.includes('comments.rs:7:') && v.includes(ver(1, 2, 4))));
+    assert.ok(v5.some((v) => v.includes('private-field.mjs:2:') && v.includes(ver(2, 3, 4))));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

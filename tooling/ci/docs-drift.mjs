@@ -7,7 +7,7 @@
 // `FAIL <check>: <detail>` lines on drift, exit 2 on usage errors.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -1072,6 +1072,7 @@ function checkCapabilityMatrix(root) {
     );
   }
   const catalogSupportByFeature = new Map();
+  const declaredModelProviders = [];
 
   for (let index = 0; index < driverSpecs.length; index += 1) {
     const spec = driverSpecs[index];
@@ -1167,6 +1168,20 @@ function checkCapabilityMatrix(root) {
       errors.push(modelSelectionSupport.error);
       continue;
     }
+    const modelProviderSupport = parseSupports(
+      impl.block,
+      'supports_model_provider',
+      `${spec.feature} ${spec.file}`,
+    );
+    if (modelProviderSupport.error) {
+      errors.push(modelProviderSupport.error);
+      continue;
+    }
+    if (modelProviderSupport.value && !modelSelectionSupport.value) {
+      errors.push(`${spec.feature}: supports_model_provider requires supports_model_selection`);
+      continue;
+    }
+    if (modelProviderSupport.value) declaredModelProviders.push(spec.feature);
     const listModels =
       /fn\s+list_models\s*\(/.test(impl.block) && catalogSupport.sources.length > 0;
     const transportKind = transportKindFor(spec, entries);
@@ -1335,23 +1350,45 @@ function checkCapabilityMatrix(root) {
       );
     }
   }
+  if (errors.length === 0) {
+    const documented = /supports_model_provider\(\)`?\s*\(([^)]*)\)/.exec(doc);
+    const documentedProviders = documented
+      ? [...documented[1].matchAll(/`([^`]+)`/g)].map((match) => match[1])
+      : null;
+    if (!documentedProviders) {
+      errors.push('docs/supported-harnesses.md: missing supports_model_provider driver list');
+    } else if (documentedProviders.join(',') !== declaredModelProviders.join(',')) {
+      errors.push(
+        `docs/supported-harnesses.md: supports_model_provider list expected ${JSON.stringify(declaredModelProviders)}, got ${JSON.stringify(documentedProviders)}`,
+      );
+    }
+  }
   return errors;
+}
+
+export function stripTomlComment(line) {
+  let quote = null;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (quote === '"') {
+      if (char === '\\') index += 1;
+      else if (char === '"') quote = null;
+    } else if (quote === "'") {
+      if (char === "'") quote = null;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === '#') {
+      return line.slice(0, index);
+    }
+  }
+  return line;
 }
 
 function parseTomlSections(text) {
   const sections = new Map();
   let current = '';
-  const stripComment = (line) => {
-    let inString = false;
-    for (let index = 0; index < line.length; index += 1) {
-      const char = line[index];
-      if (char === '"' && line[index - 1] !== '\\') inString = !inString;
-      if (char === '#' && !inString) return line.slice(0, index);
-    }
-    return line;
-  };
   for (const rawLine of text.split(/\r?\n/)) {
-    const line = stripComment(rawLine).trim();
+    const line = stripTomlComment(rawLine).trim();
     if (line === '') continue;
     const header = /^\[([^\]]+)\]$/.exec(line);
     if (header) {
@@ -1664,17 +1701,24 @@ function markdownLinkTargets(text) {
   const lines = text.split(/\r?\n/);
   const masked = [];
   let fenced = false;
-  let fenceMarker = '';
+  let fenceChar = '';
+  let fenceLength = 0;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
-    const fence = /^\s*(```|~~~)/.exec(line);
+    const fence = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
       if (!fenced) {
         fenced = true;
-        fenceMarker = fence[1][0];
-      } else if (fence[1][0] === fenceMarker) {
+        fenceChar = fence[1][0];
+        fenceLength = fence[1].length;
+      } else if (
+        fence[1][0] === fenceChar &&
+        fence[1].length >= fenceLength &&
+        fence[2].trim() === ''
+      ) {
         fenced = false;
-        fenceMarker = '';
+        fenceChar = '';
+        fenceLength = 0;
       }
       masked.push(' '.repeat(line.length));
       continue;
@@ -1691,11 +1735,26 @@ function markdownLinkTargets(text) {
       if (raw !== '') targets.push({ target: raw, line: index + 1 });
     }
   }
-  const body = masked.join('\n');
-  const inline = /!?\[[^\]]*\]\(([^)]+)\)/g;
+  const body = masked
+    .join('\n')
+    .replace(/(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g, (span) => span.replace(/[^\n]/g, ' '));
+  const opener = /!?\[[^\]]*\]\(/g;
   let match;
-  while ((match = inline.exec(body)) !== null) {
-    let raw = match[1].trim();
+  while ((match = opener.exec(body)) !== null) {
+    const start = match.index + match[0].length;
+    let depth = 1;
+    let index = start;
+    while (index < body.length && depth > 0) {
+      const char = body[index];
+      if (char === '\\') index += 2;
+      else {
+        if (char === '(') depth += 1;
+        else if (char === ')') depth -= 1;
+        index += 1;
+      }
+    }
+    if (depth !== 0) continue;
+    let raw = body.slice(start, index - 1).trim();
     if (raw.startsWith('<')) {
       const end = raw.indexOf('>');
       if (end !== -1) raw = raw.slice(1, end);
@@ -1706,6 +1765,7 @@ function markdownLinkTargets(text) {
       const line = body.slice(0, match.index).split('\n').length;
       targets.push({ target: raw, line });
     }
+    opener.lastIndex = index;
   }
   return targets;
 }
@@ -1786,9 +1846,11 @@ function checkPublicHygiene(root) {
   } else {
     const escaped = escapeRegExp(version);
     pattern.lastIndex = 0;
+    const before = '(?<![0-9A-Za-z.-])';
+    const after = '(?![0-9A-Za-z-]|\\.[0-9])';
     const versionPatterns = [
-      new RegExp(`(?<![0-9A-Za-z-])${escaped}(?![0-9A-Za-z-])`, 'g'),
-      new RegExp(`(?<![0-9A-Za-z-])v${escaped}(?![0-9A-Za-z-])`, 'g'),
+      new RegExp(`${before}${escaped}${after}`, 'g'),
+      new RegExp(`${before}v${escaped}${after}`, 'g'),
     ];
     for (const file of publicDocFiles(root)) {
       let text;
@@ -1872,4 +1934,6 @@ function main(argv) {
   return 0;
 }
 
-process.exitCode = main(process.argv.slice(2));
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = main(process.argv.slice(2));
+}

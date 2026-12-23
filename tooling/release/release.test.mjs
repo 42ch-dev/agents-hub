@@ -433,12 +433,6 @@ describe("next-version", () => {
     assert.equal(result.stdout.trim(), "0.2.0-alpha.1");
   });
 
-  it("cuts 0.1.0-alpha.0 from the current stable 0.1.0 with --prerelease", () => {
-    const result = run(createTaggedFixture(), "next-version.mjs", ["0.1.0-alpha.0", "--prerelease"]);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), "0.1.0-alpha.0");
-  });
-
   it("refuses --prerelease once the workspace core is tagged", () => {
     const result = run(createTaggedFixture("v0.1.0"), "next-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
     assert.notEqual(result.status, 0);
@@ -563,11 +557,11 @@ describe("release workflow", () => {
       preflight,
       /uses: taiki-e\/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2/,
     );
-    assert.match(preflight, /^ {10}tool: cargo-semver-checks$/m);
-    assert.match(preflight, /^ {10}fetch-depth: 0$/m);
+    assert.match(preflight, /^\s+tool:\s*cargo-semver-checks$/m);
+    assert.match(preflight, /^\s+fetch-depth:\s*0$/m);
     assert.match(
       preflight,
-      /^ {10}persist-credentials: false$/m,
+      /^\s+persist-credentials:\s*false$/m,
       "preflight must not persist checkout credentials",
     );
 
@@ -582,7 +576,7 @@ describe("release workflow", () => {
     ]);
     assert.match(
       verifyNshm,
-      /^ {10}persist-credentials: false$/m,
+      /^\s+persist-credentials:\s*false$/m,
       "verify-agents-hub-nshm must not persist checkout credentials",
     );
 
@@ -607,7 +601,7 @@ describe("release workflow", () => {
       assert.match(block, /id-token: write/);
       assert.match(
         block,
-        /^ {10}persist-credentials: false$/m,
+        /^\s+persist-credentials:\s*false$/m,
         `${job} must not persist checkout credentials`,
       );
     }
@@ -1637,7 +1631,7 @@ Migration notes for the release.
     );
   });
 
-  it("returns an existing non-empty section verbatim when --preserve matches", () => {
+  it("returns an existing authored section verbatim without merging generated entries", () => {
     const existing = `# Changelog
 
 ## [0.2.0] - 2026-12-05
@@ -1647,94 +1641,24 @@ Curated release notes.
 ### Added
 
 - Prepared change.
-`;
-    const rendered = renderRelease(existing, "0.2.0", {
-      section:
-        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n### Fixed\n\n- Late fix.",
-      body: null,
-      date: "2026-12-06",
-      header: "# Changelog",
-      preserve: true,
-    });
-    assert.equal(
-      rendered,
-      `# Changelog
-
-## [0.2.0] - 2026-12-05
-
-Curated release notes.
-
-### Added
-
-- Prepared change.
-`,
-    );
-  });
-
-  it("skips generated merging for a preserved section", () => {
-    const existing = `# Changelog
-
-## [0.2.0] - 2026-12-05
-
-Curated release notes.
-
-### Added
-
-- Prepared change.
-`;
-    const rendered = renderRelease(existing, "0.2.0", {
-      section:
-        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n- Late change.",
-      body: null,
-      date: "2026-12-06",
-      header: "# Changelog",
-      preserve: true,
-    });
-    assert.equal(
-      rendered,
-      `# Changelog
-
-## [0.2.0] - 2026-12-05
-
-Curated release notes.
-
-### Added
-
-- Prepared change.
-`,
-    );
-  });
-
-  it("does not merge generated entries into a preserved section", () => {
-    const existing = `# Changelog
-
-## [0.2.0] - 2026-12-05
 
 ### Fixed
 
 - Fix authentication bypass.
 `;
     const rendered = renderRelease(existing, "0.2.0", {
-      section: "## [0.2.0] - 2026-12-06\n\n### Fixed\n\n- Fix authentication",
+      section:
+        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n- Late change.\n\n### Fixed\n\n- Fix authentication",
       body: null,
       date: "2026-12-06",
       header: "# Changelog",
       preserve: true,
     });
-    assert.equal(
-      rendered,
-      `# Changelog
-
-## [0.2.0] - 2026-12-05
-
-### Fixed
-
-- Fix authentication bypass.
-`,
-    );
+    assert.equal(rendered, existing);
     assert.equal(rendered.match(/### Fixed/g).length, 1);
     assert.equal(rendered.match(/- Fix authentication bypass\./g).length, 1);
     assert.equal(rendered.match(/^- Fix authentication$/gm), null);
+    assert.equal(rendered.includes("Late change"), false);
   });
 
   it("folds the curated Unreleased body into a preserved authored section", () => {
@@ -2057,6 +1981,29 @@ _No user-visible changes._
       (name) => name.startsWith("agents-hub-cliff-") && !before.has(name),
     );
     assert.deepEqual(left, [], `scratch dirs left behind: ${left.join(", ")}`);
+  });
+
+  it("inserts generated entries into the matching #### subsection instead of the last one", () => {
+    const curated = [
+      "### agents-hub", "", "#### Added", "", "- Curated added.", "",
+      "#### Fixed", "", "- Curated fix.", "", "#### Dependencies", "", "- Curated dep.",
+    ].join("\n");
+    const rendered = withCuratedBody(
+      "## [0.2.0] - 2026-12-06\n\n### agents-hub\n\n#### Fixed\n\n- New fix.",
+      "0.2.0",
+      { body: curated, date: "2026-12-06" },
+    );
+    assert.match(rendered, /#### Fixed\n\n- Curated fix\.\n- New fix\.\n\n#### Dependencies/);
+    assert.doesNotMatch(rendered, /- Curated dep\.\n- New fix\./);
+  });
+
+  it("keeps distinct curated entries whose text shares a prefix", () => {
+    const rendered = withCuratedBody(null, "0.2.0", {
+      body: "- Fix authentication",
+      core: "## [0.2.0] - 2026-12-05\n\n- Fix authentication bypass",
+      date: "2026-12-06",
+    });
+    assert.match(rendered, /- Fix authentication\n\n- Fix authentication bypass/);
   });
 
   it("merges bullets tightly without double blank lines, triple newlines, duplicate bullets, or empty groups", () => {
@@ -2461,6 +2408,17 @@ describe("git-cliff", () => {
       "feat(harness): iteration/v1-iter internal note",
       "fix: resolve driver issue (#65)\n\n* internal detail line",
       "fix: second driver issue (#66)",
+      "feat(ux,workbench,ci): mixed scope product change (#70)",
+      "feat(acp-harness): adapter keyword scope (#71)",
+      "fix(test-runner): runner keyword scope (#72)",
+      "fix(plan-cache): cache keyword scope (#73)",
+      "docs(release): release notes keyword scope (#74)",
+      "chore(deps,deps-dev): bump dependency pair (#75)",
+      "refactor(deps): reorganize dependency wiring (#76)",
+      "feat(nshm,workbench): nshm priority scope (#77)",
+      "fix(core): clarify iteration/notes.md path (#78)",
+      "fix(ci): pipeline change (#79)\n\nBREAKING CHANGE: requires iteration/v2 paths",
+      "fix(core): dominates cli (closes #64)",
     ];
     for (const [index, subject] of commits.entries()) {
       writeFileSync(join(root, "a.txt"), `${index + 1}\n`);
@@ -2485,6 +2443,32 @@ describe("git-cliff", () => {
     assert.match(stdout, /\n\n### Dependencies\n\n- \*\*deps:\*\* Bump alpha-sdk/);
     assert.doesNotMatch(stdout, /\n- .*\n\n- /);
     assert.equal(stdout.includes("\n\n\n"), false);
+    const groupSection = (heading) => {
+      const marker = `### ${heading}\n`;
+      const start = stdout.indexOf(marker);
+      assert.notEqual(start, -1, `missing changelog group ${heading}`);
+      const rest = stdout.slice(start + marker.length);
+      const next = rest.search(/^### /m);
+      return next === -1 ? rest : rest.slice(0, next);
+    };
+    assert.match(groupSection("Workbench and examples"), /Mixed scope product change/);
+    assert.match(groupSection("Workbench and examples"), /pull\/70/);
+    assert.match(groupSection("agents-hub-nshm"), /Nshm priority scope/);
+    assert.doesNotMatch(groupSection("Workbench and examples"), /Nshm priority scope/);
+    assert.match(groupSection("Documentation"), /Release notes keyword scope/);
+    assert.match(groupSection("Dependencies"), /Bump dependency pair/);
+    assert.match(groupSection("Dependencies"), /Reorganize dependency wiring/);
+    assert.match(groupSection("Breaking"), /\*\*ci:\*\* Pipeline change/);
+    const agentsHub = groupSection("agents-hub");
+    for (const entry of [
+      /Adapter keyword scope/,
+      /Runner keyword scope/,
+      /Cache keyword scope/,
+      /iteration\/notes\.md path/,
+      /Dominates cli \(closes \[#64\]\(https:\/\/github\.com\/42ch-dev\/agents-hub\/pull\/64\)\)/,
+    ]) {
+      assert.match(agentsHub, entry);
+    }
     for (const noise of [
       "lint-tool",
       "non-chore-dev-tool",

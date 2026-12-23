@@ -257,6 +257,17 @@ test('parseToml descends dotted headers into nested tables', () => {
   assert.deepEqual(toml.target['cfg(unix)'].dependencies.foo, '{ path = "../foo" }');
 });
 
+test('parseToml strips comments only outside quoted strings', () => {
+  const toml = parseToml(
+    'escaped = "a\\"#b" # real comment\n' +
+      'backslash = "C:\\\\" # real comment\n' +
+      "literal = 'a#b' # real comment\n",
+  );
+  assert.equal(toml.escaped, 'a\\"#b');
+  assert.equal(toml.backslash, 'C:\\\\');
+  assert.equal(toml.literal, 'a#b');
+});
+
 test('rejects a fixture feature on agents-hub', () => {
   const root = fixture(cleanFixture);
   crateToml(root, 'agents-hub', { features: 'fixture = []\n' });
@@ -347,6 +358,20 @@ test('accepts annotated enums and structs, opaque structs and closed data shapes
     const TEXT: &str = "pub enum Text { One }";
   `);
   assert.deepEqual(checkPublicApiEvolution(root), []);
+});
+
+test('masks Rust char literals before string masking', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'contracts.rs', [
+    "const QUOTE: char = '\"';",
+    'pub enum Evolving { One }',
+    "const END: char = '\"';",
+    '',
+  ].join('\n'));
+  assert.match(
+    checkPublicApiEvolution(root)[0],
+    /public enum Evolving must be #\[non_exhaustive\]/,
+  );
 });
 
 test('leaves a private crate unchecked, including its versionless path dependencies', () => {
@@ -653,7 +678,7 @@ test('checks default features separately when they differ from all features', ()
     const lines = readFileSync(log, 'utf8').trim().split('\n');
     assert.ok(
       lines.includes(
-        'semver-checks check-release --manifest-path Cargo.toml -p agents-hub --baseline-rev v0.1.0 --all-features',
+        '--locked semver-checks check-release --manifest-path Cargo.toml -p agents-hub --baseline-rev v0.1.0 --all-features',
       ),
       lines.join('\n'),
     );
@@ -666,13 +691,13 @@ test('checks default features separately when they differ from all features', ()
     );
     assert.ok(
       lines.includes(
-        'semver-checks check-release --manifest-path Cargo.toml -p agents-hub-nshm --baseline-rev v0.1.0 --all-features',
+        '--locked semver-checks check-release --manifest-path Cargo.toml -p agents-hub-nshm --baseline-rev v0.1.0 --all-features',
       ),
       lines.join('\n'),
     );
     assert.ok(
       lines.includes(
-        'semver-checks check-release --manifest-path Cargo.toml -p agents-hub-nshm --baseline-rev v0.1.0 --default-features',
+        '--locked semver-checks check-release --manifest-path Cargo.toml -p agents-hub-nshm --baseline-rev v0.1.0 --default-features',
       ),
       lines.join('\n'),
     );
