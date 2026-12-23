@@ -306,12 +306,25 @@ async fn fixture_env(dir: &Path) -> Value {
     panic!("fixture never wrote fixture-env.json");
 }
 
-fn attempt_dir(env: &Value) -> PathBuf {
-    PathBuf::from(
-        env.get("DSH_ATTEMPT_DIR")
-            .and_then(Value::as_str)
-            .expect("attempt directory env"),
-    )
+fn private_home(env: &Value) -> PathBuf {
+    let home = env
+        .get("DSH_HOME")
+        .and_then(Value::as_str)
+        .expect("fixture DSH_HOME");
+    assert_eq!(env.get("HOME").and_then(Value::as_str), Some(home));
+    PathBuf::from(home)
+}
+
+fn assert_no_attempt_env(env: &Value) {
+    let env_object = env.as_object().expect("env object");
+    assert!(
+        !env_object.contains_key("DSH_ATTEMPT_DIR"),
+        "removed DSH_ATTEMPT_DIR must be absent"
+    );
+    assert!(
+        !env_object.contains_key("DSH_ATTEMPT_ID"),
+        "removed DSH_ATTEMPT_ID must be absent"
+    );
 }
 
 fn assert_no_caller_attempt_dirs(caller: &Path) {
@@ -379,10 +392,11 @@ async fn loopback_fixture_writes_only_selected_profile_and_reclaims_after_turn()
         .await;
     assert_no_caller_attempt_dirs(&dir);
     let env = fixture_env(&dir).await;
-    let attempt = attempt_dir(&env);
+    assert_no_attempt_env(&env);
+    let attempt = private_home(&env);
     assert!(
         attempt.starts_with(std::env::temp_dir()),
-        "attempt dir must live under temp_dir: {}",
+        "private home must live under temp_dir: {}",
         attempt.display()
     );
     assert_eq!(env["HOME"].as_str(), attempt.to_str());
@@ -456,16 +470,22 @@ async fn default_fixture_does_not_write_a_loopback_profile() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
+    let before = temp_attempt_dirs();
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
     assert_no_caller_attempt_dirs(&dir);
     let env = fixture_env(&dir).await;
-    let attempt = attempt_dir(&env);
-    assert!(attempt.starts_with(std::env::temp_dir()));
-    assert_ne!(env["HOME"].as_str(), attempt.to_str());
-    assert!(!attempt.join("profiles/sdk/cordis.patch.yml").exists());
+    assert_no_attempt_env(&env);
+    assert_eq!(
+        env["HOME"].as_str(),
+        std::env::var("HOME").ok().as_deref()
+    );
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
-    assert!(!attempt.exists(), "attempt dir survived close");
+    assert_eq!(
+        temp_attempt_dirs(),
+        before,
+        "native session left an attempt directory"
+    );
 }
 
 #[tokio::test]
@@ -627,7 +647,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         }
     );
     assert_eq!(report.support, support);
-    assert_eq!(report.host_auth, HostAuthStatus::Ready);
+    assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
     assert_eq!(report.supported_profiles, driver.supported_profiles());
     assert_eq!(
         report.pure_reasoning_support,
@@ -717,15 +737,16 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
     assert_eq!(init["model"], "loopback-model");
     let env: Value = serde_json::from_str(&fs::read_to_string(&env_file).expect("fixture env"))
         .expect("fixture env json");
-    let attempt = attempt_dir(&env);
+    assert_no_attempt_env(&env);
+    let attempt = private_home(&env);
     assert!(
         attempt.starts_with(&temp),
-        "attempt dir must live under the owned temp root: {}",
+        "private home must live under the owned temp root: {}",
         attempt.display()
     );
     assert!(
         attempt.exists(),
-        "observed attempt dir must exist before abort"
+        "observed private home must exist before abort"
     );
     probe_task.abort();
     match probe_task.await {
@@ -733,10 +754,7 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
         Err(error) => panic!("probe join failed: {error}"),
         Ok(result) => panic!("aborted probe unexpectedly completed: {result:?}"),
     }
-    assert!(
-        !attempt.exists(),
-        "abandoned probe leaked its attempt directory"
-    );
+    assert!(!attempt.exists(), "abandoned probe leaked its private home");
     assert!(
         temp_attempt_dirs().is_empty(),
         "abandoned probe left attempt directories: {:?}",
@@ -765,6 +783,7 @@ async fn positive_turn_streams_mapped_frames_with_inherited_caller_env() {
     ]);
     let _host_env = HostEnv::set(&vars);
     let fixture = Fixture::new();
+    let attempt_dirs_before = temp_attempt_dirs();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
@@ -794,8 +813,7 @@ async fn positive_turn_streams_mapped_frames_with_inherited_caller_env() {
             .and_then(Value::as_str),
         Some("arbitrary-caller-value")
     );
-    assert!(env_object.contains_key("DSH_ATTEMPT_DIR"));
-    assert!(env_object.contains_key("DSH_ATTEMPT_ID"));
+    assert_no_attempt_env(&env);
     assert!(!env_object.contains_key("DSH_LAUNCH_MONO_NS"));
     for (name, value) in SECRET_ENV {
         assert_eq!(
@@ -826,14 +844,15 @@ async fn positive_turn_streams_mapped_frames_with_inherited_caller_env() {
         env_object.get("SSL_CERT_FILE").and_then(Value::as_str),
         Some("/tmp/agents-hub-cert.pem")
     );
-    let attempt = attempt_dir(&env);
-    assert!(attempt.starts_with(std::env::temp_dir()));
-    assert_ne!(env["HOME"].as_str(), attempt.to_str());
     let pids = wait_for_pids(&dir).await;
     assert_eq!(pids.len(), 1);
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
-    assert!(!attempt.exists(), "attempt dir survived close");
+    assert_eq!(
+        temp_attempt_dirs(),
+        attempt_dirs_before,
+        "native session left an attempt directory"
+    );
     assert_no_group_members(pids[0]).await;
 }
 
@@ -900,15 +919,15 @@ async fn authenticated_proxy_values_are_inherited_for_dsh_spawn() {
 async fn turn_succeeds_without_receipt_files_and_removes_temp_attempt_dir() {
     let _lock = lock_env();
     let fixture = Fixture::new();
+    let attempt_dirs_before = temp_attempt_dirs();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
     let env = fixture_env(&dir).await;
-    let attempt = attempt_dir(&env);
-    assert!(attempt.starts_with(std::env::temp_dir()));
-    assert!(!attempt.join("mcp-ready.json").exists());
-    assert!(!attempt.join("dsh-ready.json").exists());
-    assert!(!attempt.join("dsh-closed.json").exists());
+    assert_no_attempt_env(&env);
+    assert!(!dir.join("mcp-ready.json").exists());
+    assert!(!dir.join("dsh-ready.json").exists());
+    assert!(!dir.join("dsh-closed.json").exists());
     let mut recorder = Recorder::default();
     let outcome = session
         .turn(
@@ -924,7 +943,11 @@ async fn turn_succeeds_without_receipt_files_and_removes_temp_attempt_dir() {
     assert!(!recorder.frames().is_empty());
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
-    assert!(!attempt.exists(), "attempt dir survived close");
+    assert_eq!(
+        temp_attempt_dirs(),
+        attempt_dirs_before,
+        "native session left an attempt directory"
+    );
     assert_no_caller_attempt_dirs(&dir);
 }
 
@@ -1068,6 +1091,7 @@ async fn repeated_turns_succeed_without_runtime_receipt_files_even_with_short_ad
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
+    let attempt_dirs_before = temp_attempt_dirs();
     let dir = fixture.run_dir("positive");
     let session = short_driver(Duration::from_millis(1))
         .open(
@@ -1078,7 +1102,7 @@ async fn repeated_turns_succeed_without_runtime_receipt_files_even_with_short_ad
         .await
         .expect("open");
     let env = fixture_env(&dir).await;
-    let attempt = attempt_dir(&env);
+    assert_no_attempt_env(&env);
     tokio::time::sleep(Duration::from_millis(50)).await;
     for turn_index in 0..2 {
         let mut recorder = Recorder::default();
@@ -1097,7 +1121,11 @@ async fn repeated_turns_succeed_without_runtime_receipt_files_even_with_short_ad
     assert_eq!(prompt_lines(&dir).len(), 2);
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
-    assert!(!attempt.exists(), "attempt dir survived close");
+    assert_eq!(
+        temp_attempt_dirs(),
+        attempt_dirs_before,
+        "native session left an attempt directory"
+    );
 }
 
 #[tokio::test]

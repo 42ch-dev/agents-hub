@@ -40,8 +40,6 @@ fn main() {
         return;
     };
     let scenario = scenario_text.trim().to_owned();
-    let _attempt_dir = std::env::var("DSH_ATTEMPT_DIR").expect("attempt directory");
-    let _attempt_id = std::env::var("DSH_ATTEMPT_ID").expect("attempt id");
     write_json(&cwd.join("fixture-args.json"), &json!(args));
     let mut env = serde_json::Map::new();
     for (key, value) in std::env::vars_os() {

@@ -942,7 +942,6 @@ impl Drop for AttemptDir {
 struct Connected {
     client: Client,
     tree: ProcessTree,
-    attempt_dir: AttemptDir,
 }
 
 fn initialize_params(cwd: &Path, provider: &str, model: &str) -> InitializeParams {
@@ -955,28 +954,21 @@ fn initialize_params(cwd: &Path, provider: &str, model: &str) -> InitializeParam
     }
 }
 
-fn build_spawn_env(_attempt_dir: &Path, _attempt_id: &str) -> Vec<(String, OsString)> {
-    Vec::new()
-}
-
 async fn spawn_connected(
     verified: &VerifiedRuntime,
     cwd: &Path,
-    attempt_id: &str,
     session_id: impl Into<String>,
     timeouts: ClientTimeouts,
     resolved: (&str, &str),
     launch_args: &[String],
 ) -> Result<Connected, Refused> {
     let (resolved_provider, resolved_model) = resolved;
-    let attempt_dir = AttemptDir::new()?;
     let args: Vec<OsString> = launch_args.iter().map(OsString::from).collect();
-    let env = build_spawn_env(attempt_dir.path(), attempt_id);
     let spec = SpawnSpec {
         program: verified.canonical.as_path(),
         args: &args,
         cwd,
-        env: &env,
+        env: &[],
         stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: StdioMode::Piped,
@@ -1004,7 +996,6 @@ async fn spawn_connected(
             resolved_model,
         ),
         tree,
-        attempt_dir,
     })
 }
 
@@ -1111,30 +1102,23 @@ impl Driver for DshDriver {
             ExtraArgPolicy::Refuse,
         )?;
         let cwd = std::env::temp_dir();
-        let attempt_id = SessionHandle::mint();
         let session_id = mint_session_id()?;
         let (resolved_provider, resolved_model) = resolve_model(&verified, None).await?;
         let connected = spawn_connected(
             &verified,
             &cwd,
-            attempt_id.as_str(),
             session_id,
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
             &launch_args,
         )
         .await?;
-        let Connected {
-            mut client,
-            tree,
-            attempt_dir,
-        } = connected;
+        let Connected { mut client, tree } = connected;
         let result = client.initialize(&cwd).await;
         let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
         client.stop_stderr().await;
         drop(client);
         let reclaim = ensure_reclaimed(&proof);
-        drop(attempt_dir);
         reclaim?;
         result?;
         let support = support_levels().narrowed(&Capabilities {
@@ -1227,7 +1211,6 @@ impl DshDriver {
         let connected = spawn_connected(
             &verified,
             &cwd,
-            handle.as_str(),
             session_id,
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
@@ -1235,15 +1218,10 @@ impl DshDriver {
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
-        let Connected {
-            client,
-            tree,
-            attempt_dir,
-        } = connected;
+        let Connected { client, tree } = connected;
         Ok(DshSession {
             client: AsyncMutex::new(client),
             tree: AsyncMutex::new(Some(tree)),
-            attempt_dir: std::sync::Mutex::new(Some(attempt_dir)),
             cwd,
             initialized: AtomicBool::new(false),
             handle,
@@ -1446,7 +1424,6 @@ async fn run_turn(
 pub struct DshSession {
     client: AsyncMutex<Client>,
     tree: AsyncMutex<Option<ProcessTree>>,
-    attempt_dir: std::sync::Mutex<Option<AttemptDir>>,
     cwd: PathBuf,
     initialized: AtomicBool,
     handle: SessionHandle,
@@ -1465,12 +1442,6 @@ impl DshSession {
     /// Returns the final reclaim proof after cancellation, a failed turn, or close.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
         self.close_proof.lock().await.clone()
-    }
-
-    fn clear_attempt_dir(&self) {
-        if let Ok(mut guard) = self.attempt_dir.lock() {
-            *guard = None;
-        }
     }
 
     async fn run_turn_locked(
@@ -1554,7 +1525,6 @@ impl Session for DshSession {
                 self.client.lock().await.stop_stderr().await;
                 *self.close_proof.lock().await = Some(proof.clone());
                 let reclaim = ensure_reclaimed(&proof);
-                self.clear_attempt_dir();
                 if let Err(error) = reclaim {
                     turn_result = Err(error);
                 }
@@ -1633,7 +1603,6 @@ impl Session for DshSession {
         self.client.lock().await.stop_stderr().await;
         *self.close_proof.lock().await = Some(proof.clone());
         let reclaim = ensure_reclaimed(&proof);
-        self.clear_attempt_dir();
         reclaim?;
         Ok(proof)
     }
@@ -1922,16 +1891,6 @@ for line in sys.stdin:
         );
     }
 
-    #[test]
-    fn spawn_env_contains_no_attempt_variables() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let env = build_spawn_env(dir.path(), "attempt-1");
-        let keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
-        assert!(!keys.contains(&"DSH_ATTEMPT_DIR"), "{keys:?}");
-        assert!(!keys.contains(&"DSH_ATTEMPT_ID"), "{keys:?}");
-        assert!(keys.is_empty(), "{keys:?}");
-    }
-
     #[tokio::test]
     async fn probe_reports_unobserved_host_auth() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2042,7 +2001,6 @@ for line in sys.stdin:
         let session = DshSession {
             client: AsyncMutex::new(client),
             tree: AsyncMutex::new(None),
-            attempt_dir: std::sync::Mutex::new(None),
             cwd: PathBuf::new(),
             initialized: AtomicBool::new(false),
             handle: SessionHandle::mint(),

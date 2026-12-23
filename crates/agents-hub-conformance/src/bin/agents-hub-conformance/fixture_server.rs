@@ -604,8 +604,6 @@ fn codex_turn(
     }
 }
 
-const DSH_SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
-
 fn fixture_hang() -> ! {
     loop {
         std::thread::sleep(Duration::from_millis(100));
@@ -690,17 +688,18 @@ fn publish_dsh_receipt(path: &Path, value: &Value) {
     let _ = fs::rename(&temporary, path);
 }
 
-fn dsh_event(out: &mut impl Write, event: Value) {
+fn dsh_event(out: &mut impl Write, session_id: &str, event: Value) {
     jsonrpc_notify(
         out,
         "session.event",
-        json!({"sessionId": DSH_SESSION_ID, "event": event}),
+        json!({"sessionId": session_id, "event": event}),
     );
 }
 
-fn dsh_inbox_receipt(out: &mut impl Write) {
+fn dsh_inbox_receipt(out: &mut impl Write, session_id: &str) {
     dsh_event(
         out,
+        session_id,
         json!({"type": "agent/inbox/spliced", "data": {"inserted": [{"id": "msg-1"}]}}),
     );
 }
@@ -761,10 +760,12 @@ fn run_dsh_runtime(args: &[String]) {
         return;
     };
     let scenario = scenario_text.trim().to_owned();
-    let attempt_dir = std::env::var("DSH_ATTEMPT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| cwd.join(".dsh-attempt-fixture"));
-    let attempt_id = std::env::var("DSH_ATTEMPT_ID").unwrap_or_else(|_| "fixture".to_owned());
+    let private_dir = tempfile::Builder::new()
+        .prefix("dsh-attempt-fixture-")
+        .tempdir_in(&cwd)
+        .expect("fixture private directory");
+    let attempt_dir = private_dir.path();
+    let attempt_id = "fixture";
     let launch_ns = std::env::var("DSH_LAUNCH_MONO_NS")
         .ok()
         .and_then(|value| value.parse::<i128>().ok())
@@ -821,15 +822,20 @@ fn run_dsh_runtime(args: &[String]) {
             ),
             "session/prompt" => {
                 increment_prompt(Some(&cwd.join("prompt-count")));
+                let session_id = request
+                    .pointer("/params/sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("fixture-session");
                 // Scenario names such as `missing-receipts` describe MCP readiness
                 // files, not DSH no-receipt negatives. Every prompt emits the
                 // durable inbox receipt required by the DSH driver.
                 match scenario.as_str() {
                     "cancel" => {
                         jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
-                        dsh_inbox_receipt(&mut out);
+                        dsh_inbox_receipt(&mut out, session_id);
                         dsh_event(
                             &mut out,
+                            session_id,
                             json!({
                                 "type": "assistant/message",
                                 "data": {"message": {"content": [{"type": "text", "text": "cancel-ready"}]}}
@@ -838,11 +844,11 @@ fn run_dsh_runtime(args: &[String]) {
                     }
                     "silent-after-receipt" => {
                         jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
-                        dsh_inbox_receipt(&mut out);
+                        dsh_inbox_receipt(&mut out, session_id);
                     }
                     other => {
                         jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
-                        dsh_inbox_receipt(&mut out);
+                        dsh_inbox_receipt(&mut out, session_id);
                         let content = if other.starts_with("stream-") {
                             let frames = other
                                 .strip_prefix("stream-")
@@ -854,6 +860,7 @@ fn run_dsh_runtime(args: &[String]) {
                         };
                         dsh_event(
                             &mut out,
+                            session_id,
                             json!({
                                 "type": "assistant/message",
                                 "data": {"message": {"content": content}}
@@ -861,6 +868,7 @@ fn run_dsh_runtime(args: &[String]) {
                         );
                         dsh_event(
                             &mut out,
+                            session_id,
                             json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}}),
                         );
                     }
