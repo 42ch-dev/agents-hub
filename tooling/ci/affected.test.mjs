@@ -895,8 +895,10 @@ test('PR CI has no macOS job or gate and the macOS workflow runs only on main, s
   assert.ok(macos.includes('permissions:\n  contents: read\n'));
   assert.match(macos, /^concurrency:\n {2}group: [^\n]+\n {2}cancel-in-progress: false$/m);
   assert.match(macos, /^ {4}runs-on: macos-latest$/m);
-  assert.ok(macos.includes('cargo test --locked -p agents-hub -p agents-hub-fixtures --lib'));
-  assert.doesNotMatch(macos, /cargo test --locked -p agents-hub --lib/);
+  assert.match(macos, /^\s*- run: cargo test --locked -p agents-hub -p agents-hub-fixtures$/m);
+  for (const line of macos.split('\n').filter((l) => l.includes('cargo test'))) {
+    assert.doesNotMatch(line, /--lib/, line);
+  }
   assert.ok(macos.includes('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'));
   assert.ok(macos.includes('dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca'));
   assert.ok(macos.includes('Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'));
