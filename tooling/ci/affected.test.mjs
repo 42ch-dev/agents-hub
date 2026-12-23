@@ -612,25 +612,7 @@ test('PR CI nshm lane runs check and test as isolated cached legs', () => {
   assert.equal(run.match(/nsh test/g).length, 2);
   assert.doesNotMatch(run, /nsh-app-agents-hub-nshm|for runner in/, 'dead runner discovery removed');
   assert.ok(!job.includes('Build the latency fixture helper'), 'no separate helper step');
-  const startMarker = step('Record Native Shell build start');
-  const prune = step('Prune stale Native Shell target artifacts');
-  assert.ok(startMarker.includes('touch "$RUNNER_TEMP/nsh-build-start"'));
-  assert.ok(prune.includes('target=fixtures/agents-hub-consumer/target'));
-  assert.ok(
-    prune.includes('! -newer "$RUNNER_TEMP/nsh-build-start" -delete'),
-    'prune drops target artifacts older than this run',
-  );
-  assert.ok(
-    prune.includes('find "$target" -mindepth 1 -type d -empty -delete'),
-    'prune removes empty stale directories',
-  );
-  assert.ok(
-    prune.includes("if: github.ref == 'refs/heads/main' && steps.nsh-cache.outputs.cache-hit != 'true'\n"),
-    'prune runs only before a main cache save',
-  );
-  assert.ok(job.indexOf(restoreStep) < job.indexOf(startMarker), 'start marker follows cache restore');
-  assert.ok(job.indexOf(startMarker) < job.indexOf(run), 'start marker precedes consumer build');
-  assert.ok(job.indexOf(run) < job.indexOf(prune), 'consumer build precedes prune');
+  assert.doesNotMatch(job, /Record Native Shell build start|Prune stale Native Shell target artifacts/);
   const diagnostic = step('Report Native Shell cache sizes');
   assert.ok(
     diagnostic.includes('du -sh fixtures/agents-hub-consumer/target ~/.cache/nsh 2>/dev/null || true'),
@@ -640,13 +622,11 @@ test('PR CI nshm lane runs check and test as isolated cached legs', () => {
 
   assert.ok(
     job.indexOf(cargoRestoreStep) < job.indexOf(restoreStep) &&
-      job.indexOf(restoreStep) < job.indexOf(startMarker) &&
-      job.indexOf(startMarker) < job.indexOf(run) &&
-      job.indexOf(run) < job.indexOf(prune) &&
-      job.indexOf(prune) < job.indexOf(diagnostic) &&
+      job.indexOf(restoreStep) < job.indexOf(run) &&
+      job.indexOf(run) < job.indexOf(diagnostic) &&
       job.indexOf(diagnostic) < job.indexOf(saveStep) &&
       job.indexOf(saveStep) < job.indexOf(cargoSaveStep),
-    'Cargo restore, build restore, marker, consumer, prune, diagnostic, build save, Cargo save',
+    'Cargo restore, build restore, consumer, diagnostic, build save, Cargo save',
   );
 
   // The required check keeps its name and depends on every matrix and code

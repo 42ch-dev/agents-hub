@@ -574,13 +574,6 @@ jobs:
             fixtures/agents-hub-consumer/target
             ~/.cache/nsh
           key: ${{ runner.os }}-nsh2-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('fixtures/agents-hub-consumer/nsh.json', 'fixtures/agents-hub-consumer/nsh.lock', 'Cargo.lock') }}
-      # Files restored from a cache entry keep their archive mtime; anything this
-      # run compiles is newer. The marker lets the prune step drop stale restored
-      # target artefacts without touching this run's output.
-      - name: Record Native Shell build start
-        run: |
-          set -euo pipefail
-          touch "$RUNNER_TEMP/nsh-build-start"
       # Each leg executes only the command it is named for. On a fresh runner
       # `nsh test` initializes the target workspace first, so the `test` leg runs
       # one test that initializes it, then builds the `required-features` latency
@@ -613,18 +606,6 @@ jobs:
               ;;
             *) echo "::error::unexpected nshm mode $MODE"; exit 1 ;;
           esac
-      # Drop target artefacts older than this run's build start before saving the
-      # main entry, so a reused target cannot carry stale lock artifacts forward.
-      - name: Prune stale Native Shell target artifacts
-        if: github.ref == 'refs/heads/main' && steps.nsh-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          target=fixtures/agents-hub-consumer/target
-          if [ -d "$target" ]; then
-            find "$target" -mindepth 1 -type f \
-              ! -newer "$RUNNER_TEMP/nsh-build-start" -delete
-            find "$target" -mindepth 1 -type d -empty -delete
-          fi
       - name: Report Native Shell cache sizes
         if: matrix.mode == 'test'
         run: |
