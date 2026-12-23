@@ -38,7 +38,9 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
 - **`PermissionMode::Default`.** The closed `PermissionMode` enum adds `Default`
   (Native Shell `"default"`), accepted by every driver and never promising to widen
   permissions. ACP fails closed by selecting a reject option, or cancelling when no
-  reject option is offered; native drivers preserve host/SDK default behavior.
+  reject option is offered; Codex declines or denies approval requests under Default
+  just like DenyAll; drivers without permission routing (claude, dsh, omp-rpc,
+  omp-structured-shot, pi-rpc) preserve host or SDK default behavior.
   `DenyAll` remains the default. `AllowAll` on an `agentic` session requires the
   driver's `permission_policy` capability (`acp`, `codex`) and otherwise refuses
   `UNSUPPORTED` before spawn. On non-agentic profiles `AllowAll`, `resume` and MCP
