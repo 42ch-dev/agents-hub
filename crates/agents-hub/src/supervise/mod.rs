@@ -16,9 +16,7 @@ mod reclaim;
 mod request;
 mod spawn;
 mod tree;
-// Wired into Windows tree ownership once the spawn/reclaim integration lands.
 #[cfg(windows)]
-#[allow(dead_code)]
 pub(crate) mod win32_job;
 
 #[cfg(any(feature = "acp", feature = "codex"))]

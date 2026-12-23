@@ -1,8 +1,9 @@
 //! Reclaim proof facts and the platform reclaim ladder.
 
+use super::tree::TreeJob;
 use super::{Cleanup, LeaderExit, ReclaimProof, ReclaimRequest, Survivor, TreeExit};
 
-pub(crate) fn kill_now(id: crate::supervise::TreeId) {
+pub(crate) fn kill_now(id: crate::supervise::TreeId) -> Result<(), String> {
     #[cfg(unix)]
     {
         if let Some(pgid) = i32::try_from(id.pgid).ok().filter(|pgid| *pgid > 0)
@@ -10,14 +11,16 @@ pub(crate) fn kill_now(id: crate::supervise::TreeId) {
         {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
+        Ok(())
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = id;
+        Ok(())
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new(taskkill_path())
+        let status = std::process::Command::new(taskkill_path())
             .arg("/PID")
             .arg(id.pid.to_string())
             .args(["/T", "/F"])
@@ -25,6 +28,11 @@ pub(crate) fn kill_now(id: crate::supervise::TreeId) {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
+        match status {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("taskkill exited with {status}")),
+            Err(error) => Err(format!("taskkill failed: {error}")),
+        }
     }
 }
 
@@ -236,6 +244,7 @@ mod unix {
         leader_reaped: bool,
         leader_observation_failed: bool,
         request: ReclaimRequest,
+        _job: &mut super::TreeJob,
     ) -> ReclaimProof {
         let poll = request.budget.poll.max(Duration::from_millis(1));
         let leader_was_owned = leader.is_some();
@@ -797,35 +806,27 @@ pub(crate) use unix::run;
 #[cfg(windows)]
 pub(crate) async fn run(
     id: crate::supervise::TreeId,
-    leader: Option<&mut tokio::process::Child>,
+    mut leader: Option<&mut tokio::process::Child>,
     leader_reaped: bool,
     _leader_observation_failed: bool,
     request: ReclaimRequest,
+    job: &mut TreeJob,
 ) -> ReclaimProof {
     use std::time::{Duration, Instant};
 
     let poll = request.budget.poll.max(Duration::from_millis(1));
-    let cleanup = match tokio::process::Command::new(taskkill_path())
-        .arg("/PID")
-        .arg(id.pid.to_string())
-        .args(["/T", "/F"])
-        .output()
-        .await
-    {
-        Ok(output) if output.status.success() => Cleanup::Done {
+    // Closing the kill-on-close job terminates the leader and every descendant,
+    // including survivors left behind after the leader was reaped.
+    let cleanup = match job.terminate(id) {
+        Ok(()) => Cleanup::Done {
             escalated_to_kill: true,
         },
-        Ok(output) => Cleanup::Failed {
-            detail: format!("taskkill exited with {}", output.status),
-        },
-        Err(error) => Cleanup::Failed {
-            detail: format!("taskkill failed: {error}"),
-        },
+        Err(detail) => Cleanup::Failed { detail },
     };
 
     let leader_exit = if leader_reaped {
         LeaderExit::Gone
-    } else if let Some(child) = leader {
+    } else if let Some(child) = leader.as_deref_mut() {
         let start = Instant::now();
         let mut observed = LeaderExit::NotObserved;
         loop {
@@ -878,6 +879,7 @@ pub(crate) async fn run(
     leader_reaped: bool,
     leader_observation_failed: bool,
     request: ReclaimRequest,
+    _job: &mut TreeJob,
 ) -> ReclaimProof {
     let _ = (leader, leader_reaped, leader_observation_failed);
     ReclaimProof {
