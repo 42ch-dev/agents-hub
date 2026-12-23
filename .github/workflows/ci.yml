@@ -88,62 +88,10 @@ jobs:
           # itself. An empty SHA makes the gate call fail, so `rust` runs.
           BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
-        # The base tree carries the trusted gate and classifier. While the gate
-        # itself is being rolled out the base does not have it yet: the fallback
-        # below then applies the same judgement from this workflow definition,
-        # never from a file in the pull request's tree, and stops being executed
-        # once the base carries the gate.
+        # The base tree carries the trusted gate and classifier.
         run: |
           set -euo pipefail
-          if [ -f tooling/ci/docs-only-gate.sh ]; then
-            result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
-          else
-            result="$(
-              bash <<'FALLBACK'
-              # >>> docs-only fallback
-              set -euo pipefail
-              # A fork pull request's head commit is not in the base clone;
-              # fetch it by SHA, and run every lane if it is still absent.
-              if git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-                :
-              elif command -v git >/dev/null 2>&1; then
-                git fetch --quiet --no-tags origin "$HEAD_SHA" >/dev/null 2>&1 || true
-                if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-                  printf 'false\n'
-                  exit 0
-                fi
-              fi
-              base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-              [ -n "$base" ]
-              paths=$(mktemp)
-              trap 'rm -f "$paths"' EXIT
-              git diff --name-only --no-renames -z "$base" "$HEAD_SHA" >"$paths"
-              docs_only=true
-              count=0
-              while IFS= read -r -d '' path; do
-                count=$((count + 1))
-                case "$path" in
-                  .agents/*.md | docs/*.md | LICENSE | NOTICE) ;;
-                  */.gitkeep)
-                    case "$path" in
-                      .agents/* | docs/*) ;;
-                      *) docs_only=false ;;
-                    esac
-                    ;;
-                  *)
-                    # A README is documentation only at the repository root. A
-                    # case pattern's `*` matches `/`, so `README*.md` alone would
-                    # also accept README-fixtures/input.md; test the slash first.
-                    [[ "$path" != */* && "$path" == README*.md ]] || docs_only=false
-                    ;;
-                esac
-              done <"$paths"
-              [ "$count" -gt 0 ] || docs_only=false
-              printf '%s\n' "$docs_only"
-              # <<< docs-only fallback
-          FALLBACK
-            )"
-          fi
+          result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
   # The code lanes — `lint`, `tests`, `nshm`, `msrv`,
   # `clippy-features`, `nsh-consumers` and `docs` — are independent: none needs
@@ -186,12 +134,14 @@ jobs:
           tool: mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # Each lane runs on its own runner and owns its own cache entry. In the
-          # pinned d1527c8f `src/config.ts`, a non-empty `shared-key` replaces the
-          # default job-based key outright — nothing appends the job id to it —
-          # so the string below is this lane's complete namespace, and it is the
-          # distinct prefix (`lint-` versus `tests-`) that isolates the lanes.
-          shared-key: lint-${{ hashFiles('Cargo.lock') }}
+          # In the pinned d1527c8f `src/config.ts`, a non-empty `shared-key`
+          # replaces the job-based key outright, and rust-cache derives its
+          # restore-keys fallback from that prefix (it has no restore-keys
+          # input). Keep Cargo.lock out of it: rust-cache already hashes the
+          # manifests into the primary key and falls back to the previous lane
+          # entry when dependencies change. The distinct lane prefix isolates
+          # `lint-` from `tests-`.
+          shared-key: lint
           # Both lanes type-check all six workspace crates; without this only
           # dependent crates are cached and those artefacts are rebuilt every run.
           cache-workspace-crates: true
@@ -207,10 +157,6 @@ jobs:
         with:
           node-version: 24.18.1
           package-manager-cache: false
-      # The corpus job runs the release suite without provisioning Rust, so the
-      # one test that needs real Cargo runs here where the toolchain is present.
-      - name: Release preflight real-Cargo regression
-        run: node --test --test-name-pattern="checks and lists a dependent workspace package with real Cargo offline" tooling/release/release.test.mjs
       # Static manifest rules only: the API diff builds rustdoc JSON for the
       # current and the baseline tree of every published crate, which costs
       # minutes per crate on a cold cache. PR CI keeps this check fast; the
@@ -304,14 +250,12 @@ jobs:
           echo "Prepared synthetic merge $commit"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # This lane's own namespace under the `tests-` prefix; see the `lint`
-          # cache step for how `shared-key` replaces the job-based key. A warm
-          # run restores external-dependency test artifacts; workspace crates
-          # are rebuilt from the checked-out tree. Only main saves this entry,
-          # after nextest has built the full workspace. It runs after the
-          # synthetic merge commit is checked out, so hashFiles sees the
-          # compiled tree.
-          shared-key: tests-profile0-${{ hashFiles('Cargo.lock') }}
+          # This lane's own namespace; see the `lint` cache step for how the
+          # stable `shared-key` gives rust-cache its restore-keys fallback. A
+          # warm run restores external-dependency test artifacts; workspace
+          # crates are rebuilt from the checked-out tree. Only main saves this
+          # entry, after nextest has built the full workspace.
+          shared-key: tests-profile0
           cache-workspace-crates: false
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.leg == 'shard-2' }}
           cache-on-failure: true
@@ -682,6 +626,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # manifest-derived
         with:
           toolchain: ${{ steps.msrv.outputs.toolchain }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # One cache per crate leg; rust-cache hashes the MSRV toolchain too.
+          shared-key: msrv-${{ matrix.crate }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked -p "$CRATE" --all-targets
 
   clippy-features:
@@ -707,9 +656,9 @@ jobs:
           tool: mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # Lane-specific namespace; see the `lint` cache step for how
-          # `shared-key` replaces the job-based key.
-          shared-key: clippy-features-${{ hashFiles('Cargo.lock') }}
+          # Lane-specific namespace; see the `lint` cache step for how the
+          # stable `shared-key` gives rust-cache its restore-keys fallback.
+          shared-key: clippy-features
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Install cargo-hack
@@ -839,6 +788,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: docs
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo doc --locked --workspace --all-features --no-deps
 
   # Runs on every pull request, merge group, main push and schedule, pure

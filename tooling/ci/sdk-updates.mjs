@@ -49,7 +49,7 @@ export const TARGET_SDKS = [
     manifests: ['crates/agents-hub/Cargo.toml'],
     feature: 'dsh',
     notes: [
-      'Check hardcoded runtime version strings in `crates/agents-hub-fixtures/src/bin/dsh-fixture.rs` and `crates/agents-hub-conformance/src/bin/agents-hub-conformance/fixture_server.rs`.',
+      'Keep DSH fixture `serverInfo.version` values as `"fixture"`; `tooling/ci/version-literals.mjs` guards `crates/agents-hub-fixtures/src/bin/dsh-fixture.rs` and `crates/agents-hub-conformance/src/bin/agents-hub-conformance/fixture_server.rs`.',
     ],
   },
   {

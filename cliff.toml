@@ -38,38 +38,38 @@ require_conventional = false
 tag_pattern = "v[0-9].*"
 sort_commits = "oldest"
 commit_preprocessors = [
-  { pattern = '\((\w+\s)?#([0-9]+)\)', replace = "([#${2}](<REPO>/pull/${2}))" },
+  { pattern = '\((\w+\s)?#([0-9]+)\)', replace = "(${1}[#${2}](<REPO>/pull/${2}))" },
 ]
 commit_parsers = [
+  # Breaking changes in any scope must never be dropped by scope or housekeeping skips
+  { footer = "BREAKING[ -]CHANGE:", group = "Breaking" },
+  { message = "^[A-Za-z0-9_-]+(\\([^)]*\\))?!:", group = "Breaking" },
   # Morning Star harness process ids — omit from consumer-facing release notes
   { message = "(?i)v[0-9]+-iter", skip = true },
-  { message = "(?i)iteration/", skip = true },
+  { message = "(?i)\\biteration/v[0-9]+", skip = true },
   # Plan merge-only integration lines and merge commits (no standalone delta)
   { message = "(?i)merge\\(plan\\)", skip = true },
   { message = "^[Mm]erge(\\(|:|\\s)", skip = true },
   # Owner-approved host-dependent test exception bookkeeping
   { message = "(?i)host-dependent test exception", skip = true },
-  # Breaking changes in any scope must never be dropped by scope skips
-  { footer = "BREAKING[ -]CHANGE:", group = "Breaking" },
-  { message = "^[A-Za-z0-9_-]+(\\([^)]*\\))?!:", group = "Breaking" },
-  # Release, plan, harness, dev-dep, CI, test and style housekeeping carry no consumer change
-  { message = "^chore\\((release|plan|harness|mstar|deps-dev)\\)", skip = true },
-  { message = "^(test|style|ci)(\\(|:)", skip = true },
-  { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(release|ci|tooling|clippy|tests?|plan|harness|mstar)\\b[^)]*\\)", skip = true },
-  { message = "^[A-Za-z0-9_-]+\\([^)]*\\bdeps-dev\\b[^)]*\\)", skip = true },
   # Meaningful dependency and SDK bumps stay visible in consumer release notes
-  { message = "^(chore|fix|feat|build|perf|revert)\\((?:[^)]*[^A-Za-z0-9_-])?(deps|dependencies)(?:[^A-Za-z0-9_-][^)]*)?\\)", group = "Dependencies" },
+  { message = "^(feat|fix|perf|revert|refactor|chore|build)\\((?:[^)]*[^A-Za-z0-9_-])?(deps|dependencies)(?:[^A-Za-z0-9_-][^)]*)?\\)", group = "Dependencies" },
   # Public documentation changes; internal ADR/knowledge/design/spec notes are skipped
   { message = "^docs\\((adr|knowledge|design|specs?)\\)", skip = true },
   { message = "^[A-Za-z0-9_-]+\\(docs?\\)", group = "Documentation" },
   { message = "^docs?(\\(|:)", group = "Documentation" },
+  # Housekeeping commit types and exact scopes carry no consumer change; exact-scope
+  # matching keeps composite scopes and keyword-bearing scopes visible.
+  { message = "^(ci|chore|build)(\\(|:)", skip = true },
+  { message = "^(test|style)(\\(|:)", skip = true },
+  { message = "^[A-Za-z0-9_-]+\\((release|plan|harness|mstar|deps-dev)\\)", skip = true },
+  { message = "^[A-Za-z0-9_-]+\\((ci|tooling|clippy|tests?)\\)", skip = true },
+  # Native Shell boundary changes take priority over workbench/dev composites
+  { message = "^[A-Za-z0-9_-]+\\([^)]*\\bnshm\\b[^)]*\\)", group = "agents-hub-nshm" },
   # Non-published Workbench, example, fixture, loopback and conformance changes
   { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(workbench|examples?|fixtures?|conformance|loopback|dev|consumers)\\b[^)]*\\)", group = "Workbench and examples" },
-  # Native Shell boundary changes
-  { message = "^[A-Za-z0-9_-]+\\([^)]*\\bnshm\\b[^)]*\\)", group = "agents-hub-nshm" },
   # Remaining product commits belong to the published Rust kernel crate
   { message = "^(feat|fix|perf|revert|refactor)(\\(|:)", group = "agents-hub" },
-  { message = "^(ci|chore|build)(\\(|:)", skip = true },
   # Catch-all: nothing renders under an empty heading.
   { message = ".*", skip = true },
 ]

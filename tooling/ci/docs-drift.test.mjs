@@ -19,6 +19,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
+import { stripTomlComment } from './docs-drift.mjs';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..');
 const SCRIPT = join(HERE, 'docs-drift.mjs');
@@ -104,6 +106,13 @@ test('the repository checkout passes from any working directory', () => {
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /^docs-drift: ok /);
   assert.equal(result.stdout.trim().split('\n').length, 1);
+});
+
+test('stripTomlComment handles escaped quotes, backslashes, and single-quoted strings', () => {
+  assert.equal(stripTomlComment('a = "x\\"#y" # real'), 'a = "x\\"#y" ');
+  assert.equal(stripTomlComment('a = "C:\\\\" # real'), 'a = "C:\\\\" ');
+  assert.equal(stripTomlComment("a = 'x#y' # real"), "a = 'x#y' ");
+  assert.equal(stripTomlComment('# whole line'), '');
 });
 
 test('usage errors exit 2 without a summary', () => {
@@ -446,6 +455,16 @@ test('A2 fails on present but unrecognized structured_shot_support or supports_*
       pattern: /unrecognized supports_model_selection/,
     },
     {
+      name: 'non-literal supports_model_provider override',
+      file: 'crates/agents-hub/src/native/shared/codex.rs',
+      transform: (text) =>
+        text.replace(
+          'fn supports_model_provider(&self) -> bool {\n        true\n    }',
+          'fn supports_model_provider(&self) -> bool {\n        cfg!(feature = "codex")\n    }',
+        ),
+      pattern: /unrecognized supports_model_provider/,
+    },
+    {
       name: 'malformed supports_catalog override on a driver with the default',
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
@@ -464,6 +483,52 @@ test('A2 fails on present but unrecognized structured_shot_support or supports_*
           '    fn structured_shot_support(&self) -> StructuredShotSupport {\n        self.declared().streaming\n    }',
         ),
       pattern: /unrecognized structured_shot_support/,
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, file, transform, pattern }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, file, transform);
+        const result = runDrift(root);
+        assertFailsOn(result, 'A2');
+        assert.match(result.stdout, pattern);
+      });
+    }),
+  );
+});
+
+test('A2 fails when supports_model_provider declarations drift from docs', async (t) => {
+  const cases = [
+    {
+      name: 'documented provider list drops a driver',
+      file: 'docs/supported-harnesses.md',
+      transform: (text) =>
+        text.replace(
+          'supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`)',
+          'supports_model_provider()` (`codex`, `dsh`, and `pi-rpc`)',
+        ),
+      pattern: /supports_model_provider list expected/,
+    },
+    {
+      name: 'driver stops supporting model providers',
+      file: 'crates/agents-hub/src/native/shared/pi_rpc.rs',
+      transform: (text) =>
+        text.replace(
+          'fn supports_model_provider(&self) -> bool {\n        true\n    }',
+          'fn supports_model_provider(&self) -> bool {\n        false\n    }',
+        ),
+      pattern: /supports_model_provider list expected/,
+    },
+    {
+      name: 'provider support without model selection',
+      file: 'crates/agents-hub/src/native/shared/codex.rs',
+      transform: (text) =>
+        text.replace(
+          'fn supports_model_selection(&self) -> bool {\n        true\n    }',
+          'fn supports_model_selection(&self) -> bool {\n        false\n    }',
+        ),
+      pattern: /supports_model_provider requires supports_model_selection/,
     },
   ];
   await Promise.all(
@@ -839,7 +904,11 @@ test('A2 follows manifest driver features and rejects a missing declared row', a
       text
         .split('\n')
         .filter((line) => !line.startsWith('| `omp-structured-shot` |'))
-        .join('\n'),
+        .join('\n')
+        .replace(
+          'supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`)',
+          'supports_model_provider()` (`codex`, `dsh`, and `pi-rpc`)',
+        ),
     );
     const result = runDrift(root);
     assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -917,6 +986,12 @@ test('A5 fails on broken, forbidden, escaping or crate-relative links', async (t
       pattern: /relative Markdown link not allowed in crate README/,
     },
     {
+      name: 'relative NSHM crate README link',
+      file: 'crates/agents-hub-nshm/README.md',
+      suffix: '\n[quickstart](docs/quickstart-nshm.md)\n',
+      pattern: /relative Markdown link not allowed in crate README/,
+    },
+    {
       name: 'broken link in example README',
       file: 'examples/mind-viewer-pure-reasoning/README.md',
       suffix: '\n[missing](missing.md)\n',
@@ -973,6 +1048,30 @@ test('A5 parses multiline Markdown links with source line numbers', async (t) =>
   );
 });
 
+test('A5 ignores inline code spans, longer fences, and accepts parenthesized URLs', (t) => {
+  const root = makeFixture(t);
+  const existing = 'docs/local(1).md';
+  writeFileSync(join(root, existing), '# local\n');
+  mutate(root, 'README.md', (text) =>
+    [
+      text,
+      '',
+      '`[inline code](docs/missing.md)`',
+      '',
+      '````md',
+      '```',
+      '[fenced code](docs/missing.md)',
+      '```',
+      '````',
+      '',
+      '[parenthesized](docs/local(1).md)',
+      '',
+    ].join('\n'),
+  );
+  const result = runDrift(root);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test('A6 rejects the workspace version literal and v-prefixed form in public docs', async (t) => {
   const cases = [
     {
@@ -993,6 +1092,16 @@ test('A6 rejects the workspace version literal and v-prefixed form in public doc
     {
       name: 'crate README v-prefixed literal',
       file: 'crates/agents-hub/README.md',
+      suffix: (version) => `\nTag v${version}.\n`,
+    },
+    {
+      name: 'NSHM crate README exact literal',
+      file: 'crates/agents-hub-nshm/README.md',
+      suffix: (version) => `\nRelease ${version}.\n`,
+    },
+    {
+      name: 'NSHM crate README v-prefixed literal',
+      file: 'crates/agents-hub-nshm/README.md',
       suffix: (version) => `\nTag v${version}.\n`,
     },
     {
@@ -1018,6 +1127,16 @@ test('A6 rejects the workspace version literal and v-prefixed form in public doc
       });
     }),
   );
+});
+
+test('A6 ignores dotted extensions around the workspace version', (t) => {
+  const root = makeFixture(t);
+  const version = readFileSync(join(root, 'Cargo.toml'), 'utf8').match(
+    /\[workspace\.package\][\s\S]*?^version = "([^"]+)"/m,
+  )[1];
+  mutate(root, 'README.md', (text) => `${text}\nBuild 1.${version}.\nPatch ${version}.1.\n`);
+  const result = runDrift(root);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
 test('A6 fails on internal-path or issue-id references in public docs', async (t) => {

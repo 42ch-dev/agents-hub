@@ -30,7 +30,6 @@ MAX_ATTEMPTS="${CARGO_PUBLISH_MAX_ATTEMPTS:-5}"
 SLEEP_SECS="${CARGO_PUBLISH_RETRY_SLEEP_SECS:-30}"
 INDEX_ATTEMPTS="${CARGO_INDEX_WAIT_ATTEMPTS:-30}"
 INDEX_SLEEP_SECS="${CARGO_INDEX_WAIT_SLEEP_SECS:-10}"
-USER_AGENT="${CARGO_PUBLISH_USER_AGENT:-agents-hub-release/0.1 (github.com/42ch-dev/agents-hub)}"
 
 # `set -e` would abort the script on a failed probe before the guard below runs,
 # so the substitution is allowed to fail and the guard reports it.
@@ -53,6 +52,7 @@ if [[ -z "${VERSION}" ]]; then
   echo "failed to read workspace version for ${PKG}" >&2
   exit 1
 fi
+USER_AGENT="${CARGO_PUBLISH_USER_AGENT:-agents-hub-release/${VERSION} (github.com/42ch-dev/agents-hub)}"
 
 SOURCE_VERIFY_ATTEMPTS="${CARGO_PUBLISH_SOURCE_VERIFY_ATTEMPTS:-5}"
 SOURCE_VERIFY_SLEEP_SECS="${CARGO_PUBLISH_SOURCE_VERIFY_SLEEP_SECS:-10}"

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fail-closed "this change is documentation only" classifier shared by
-// .github/workflows/ci.yml and .github/workflows/codeql.yml.
+// .github/workflows/ci.yml.
 //
 //   node tooling/ci/docs-only.mjs BASE_SHA HEAD_SHA
 //

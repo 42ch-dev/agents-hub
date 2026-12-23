@@ -120,8 +120,36 @@ function hasAuthoredBody(section) {
 }
 
 /**
- * Fold curated parts into one body, dropping a part already contained in the
- * accumulated text.
+ * Whether the non-empty lines of `needle` appear consecutively in `haystack`.
+ *
+ * @param {string} haystack
+ * @param {string} needle
+ * @returns {boolean}
+ */
+function containsLines(haystack, needle) {
+  const lines = haystack
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const target = needle
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (target.length === 0) {
+    return true;
+  }
+  for (let start = 0; start + target.length <= lines.length; start += 1) {
+    if (target.every((line, index) => lines[start + index] === line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Fold curated parts into one body, dropping a part whose complete lines are
+ * already present in the accumulated text. Line-level containment avoids
+ * dropping a distinct entry that merely shares a text prefix.
  *
  * @param {(string | null | undefined)[]} parts
  * @returns {string}
@@ -131,8 +159,8 @@ function combineCurated(parts) {
     .map((part) => part?.trim() ?? "")
     .filter((part) => part.length > 0)
     .reduce((combined, part) => {
-      if (combined.includes(part)) return combined;
-      if (part.includes(combined)) return part;
+      if (containsLines(combined, part)) return combined;
+      if (containsLines(part, combined)) return part;
       return combined.length > 0 ? `${combined}\n\n${part}` : part;
     }, "");
 }
@@ -188,12 +216,81 @@ function joinEntries(entries) {
 }
 
 /**
+ * A `###` group body split into its preamble text and `####` subsections.
+ *
+ * @param {string} body
+ * @returns {{ preamble: string; subsections: { heading: string; body: string }[] }}
+ */
+function splitSubsections(body) {
+  let preamble = "";
+  const subsections = [];
+  for (const part of (body ?? "").split(/^(?=#### )/m)) {
+    const text = part.trim();
+    if (text.length === 0) {
+      continue;
+    }
+    if (text.startsWith("#### ")) {
+      const [heading, ...rest] = text.split("\n");
+      subsections.push({ heading: heading.trim(), body: rest.join("\n").trim() });
+    } else {
+      preamble = preamble.length > 0 ? `${preamble}\n\n${text}` : text;
+    }
+  }
+  return { preamble, subsections };
+}
+
+/**
+ * Entries of a generated block that are neither already present nor repeated.
+ *
+ * @param {string} body
+ * @param {Set<string>} known
+ * @returns {string[]}
+ */
+function freshEntries(body, known) {
+  const fresh = [];
+  for (const entry of groupEntries(body)) {
+    if (known.has(entry)) {
+      continue;
+    }
+    known.add(entry);
+    fresh.push(entry);
+  }
+  return fresh;
+}
+
+/**
+ * Insert fresh entries at the end of a section region, keeping bullets tight.
+ * Mutates `lines` and returns it.
+ *
+ * @param {string[]} lines
+ * @param {number} headingIndex
+ * @param {number} regionEnd
+ * @param {string[]} fresh
+ * @returns {string[]}
+ */
+function insertEntries(lines, headingIndex, regionEnd, fresh) {
+  let insert = regionEnd;
+  while (insert > headingIndex + 1 && lines[insert - 1].trim() === "") {
+    insert -= 1;
+  }
+  const existing = groupEntries(lines.slice(headingIndex + 1, insert).join("\n").trim());
+  const lastIsBullet =
+    existing.length > 0 && existing[existing.length - 1].startsWith("- ");
+  const formatted = joinEntries(fresh);
+  const tight = insert > headingIndex + 1 && lastIsBullet && fresh[0].startsWith("- ");
+  const insertedLines = tight ? formatted.split("\n") : ["", ...formatted.split("\n")];
+  lines.splice(insert, 0, ...insertedLines);
+  return lines;
+}
+
+/**
  * Merge generated entries into the curated body: an entry already present in the
- * same group — compared as the complete trimmed text, so one bullet never
- * suppresses another that merely shares a prefix — is not repeated, duplicate
- * generated entries and empty generated groups are dropped, a new entry joins
- * its own group tightly instead of opening a second heading or adding blank
- * lines between bullets, and a group the curated body lacks is appended.
+ * same group or `####` subsection — compared as the complete trimmed text, so one
+ * bullet never suppresses another that merely shares a prefix — is not repeated,
+ * duplicate generated entries and empty generated groups are dropped, a new entry
+ * joins its matching subsection (or its own group tightly) instead of opening a
+ * second heading or adding blank lines between bullets, and a group the curated
+ * body lacks is appended.
  *
  * @param {string} curated
  * @param {string} generated
@@ -217,64 +314,110 @@ function mergeGenerated(curated, generated) {
     }
     return (curated.length > 0 ? `${curated}\n\n${text}` : text).replace(/\n{3,}/g, "\n\n");
   }
-  const known = new Map(
-    splitGroups(curated).map(({ heading, body }) => {
-      const entries = groupEntries(body);
-      return [
-        heading,
-        {
-          entries: new Set(entries),
-          lastIsBullet: entries.length > 0 && entries[entries.length - 1].startsWith("- "),
-        },
-      ];
-    }),
-  );
   let merged = curated;
   for (const { heading, body } of groups) {
-    const state = known.get(heading);
-    const fresh = [];
-    const seen = new Set();
-    for (const entry of groupEntries(body)) {
-      if (state?.entries.has(entry) || seen.has(entry)) {
+    const { preamble, subsections } = splitSubsections(body);
+    let lines = merged.split("\n");
+    const groupStart = lines.indexOf(heading);
+    if (groupStart === -1) {
+      // A generated `### Added` group can target a curated `#### Added`
+      // subsection under a crate heading.
+      const subsectionHeading = heading.replace(/^### /, "#### ");
+      const subsectionStart = lines.indexOf(subsectionHeading);
+      if (subsectionStart !== -1) {
+        const subsectionEnd =
+          lines.findIndex(
+            (line, index) =>
+              index > subsectionStart &&
+              (line.startsWith("#### ") || line.startsWith("### ")),
+          ) ?? lines.length;
+        const end = subsectionEnd === -1 ? lines.length : subsectionEnd;
+        const known = new Set(
+          groupEntries(lines.slice(subsectionStart + 1, end).join("\n").trim()),
+        );
+        const fresh = freshEntries(body, known);
+        if (fresh.length > 0) {
+          lines = insertEntries(lines, subsectionStart, end, fresh);
+          merged = lines.join("\n");
+        }
         continue;
       }
-      seen.add(entry);
-      fresh.push(entry);
-    }
-    if (fresh.length === 0) {
+      const rendered = [];
+      const preambleFresh = freshEntries(preamble, new Set());
+      if (preambleFresh.length > 0) {
+        rendered.push(joinEntries(preambleFresh));
+      }
+      for (const subsection of subsections) {
+        const fresh = freshEntries(subsection.body, new Set());
+        if (fresh.length > 0) {
+          rendered.push(`${subsection.heading}\n\n${joinEntries(fresh)}`);
+        }
+      }
+      if (rendered.length > 0) {
+        const block = `${heading}\n\n${rendered.join("\n\n")}`;
+        merged = merged.length > 0 ? `${merged}\n\n${block}` : block;
+      }
       continue;
     }
-    const lines = merged.split("\n");
-    const start = lines.indexOf(heading);
-    const formatted = joinEntries(fresh);
-    if (start === -1) {
-      merged =
-        merged.length > 0
-          ? `${merged}\n\n${heading}\n\n${formatted}`
-          : `${heading}\n\n${formatted}`;
-      known.set(heading, {
-        entries: new Set(fresh),
-        lastIsBullet: fresh[fresh.length - 1].startsWith("- "),
-      });
-      continue;
+    const groupEnd = () => {
+      const next = lines.findIndex(
+        (line, index) => index > groupStart && line.startsWith("### "),
+      );
+      return next === -1 ? lines.length : next;
+    };
+    const firstSubsection = () => {
+      const end = groupEnd();
+      const next = lines.findIndex(
+        (line, index) => index > groupStart && index < end && line.startsWith("#### "),
+      );
+      return next === -1 ? end : next;
+    };
+    if (preamble.length > 0) {
+      const end = firstSubsection();
+      const known = new Set(groupEntries(lines.slice(groupStart + 1, end).join("\n").trim()));
+      const fresh = freshEntries(preamble, known);
+      if (fresh.length > 0) {
+        lines = insertEntries(lines, groupStart, end, fresh);
+      }
     }
-    let insert = lines.findIndex((line, index) => index > start && line.startsWith("### "));
-    if (insert === -1) {
-      insert = lines.length;
+    for (const subsection of subsections) {
+      const currentEnd = groupEnd();
+      const start = lines.findIndex(
+        (line, index) =>
+          index > groupStart && index < currentEnd && line === subsection.heading,
+      );
+      if (start !== -1) {
+        const next = lines.findIndex(
+          (line, index) =>
+            index > start &&
+            index < currentEnd &&
+            (line.startsWith("#### ") || line.startsWith("### ")),
+        );
+        const end = next === -1 ? currentEnd : next;
+        const known = new Set(groupEntries(lines.slice(start + 1, end).join("\n").trim()));
+        const fresh = freshEntries(subsection.body, known);
+        if (fresh.length > 0) {
+          lines = insertEntries(lines, start, end, fresh);
+        }
+        continue;
+      }
+      const fresh = freshEntries(subsection.body, new Set());
+      if (fresh.length === 0) {
+        continue;
+      }
+      const end = groupEnd();
+      const before = lines.slice(0, end);
+      while (before.length > 0 && before[before.length - 1].trim() === "") {
+        before.pop();
+      }
+      const after = lines.slice(end);
+      const block = ["", subsection.heading, "", ...joinEntries(fresh).split("\n")];
+      if (after.length > 0) {
+        block.push("");
+      }
+      lines = [...before, ...block, ...after];
     }
-    while (insert > start + 1 && lines[insert - 1].trim() === "") {
-      insert -= 1;
-    }
-    const tight = insert > start + 1 && Boolean(state?.lastIsBullet) && fresh[0].startsWith("- ");
-    const insertedLines = tight ? formatted.split("\n") : ["", ...formatted.split("\n")];
-    lines.splice(insert, 0, ...insertedLines);
     merged = lines.join("\n");
-    for (const entry of fresh) {
-      state?.entries.add(entry);
-    }
-    if (state) {
-      state.lastIsBullet = fresh[fresh.length - 1].startsWith("- ");
-    }
   }
   return merged.replace(/\n{3,}/g, "\n\n");
 }

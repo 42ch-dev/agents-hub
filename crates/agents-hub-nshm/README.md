@@ -62,21 +62,25 @@ Omitting `permissionMode` in `openSession` defaults to `"denyAll"`. Replace `/pa
 ## Capabilities and views
 
 - `await hub.discover()` returns `DiscoveryView` with opaque `runtimes` plus `notInstalled`, `untrusted`, `probeFailed`, `adaptations`, and `spellings`.
-- `hub.inspectProfile(runtime, profile)` is synchronous and returns one `ProfileBindingView` with capability booleans, support levels, `supportsModelSelection`, and `hostAuth`.
+- `hub.inspectProfile(runtime, profile)` is synchronous and returns one `ProfileBindingView` with capability booleans, support levels, `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`.
 - `await hub.probeFor(runtime, profile)` runs a driver handshake for that profile without sending a model prompt.
+- `await hub.runOnce(runtime, contract, request, onFrame?)` opens a session, runs one turn streaming sanitized frames, and always closes it, returning `RunOnceResultView` (`{ outcome, proof }`).
 - `await hub.listModels(runtime)` returns the host's read-only `ModelCatalogView` independently of the active profile.
+- `await hub.registerAcpAgent(spec)` registers a custom ACP executable without editing `harnesses.json` and returns an opaque `RuntimeView`.
 
 `hostAuth` is one of `"unobserved"`, `"ready"`, or `"unavailable"`. Capability support levels (`"supported"`, `"not_implemented"`, `"protocol_unsupported"`, and `"unobserved"`) are separate from `hostAuth`. Use `AgentsHub.parseRefusal(error)` to decode a rejected Promise into `{ code, message }` or `null` without throwing on non-refusal values.
 
-`model` in `ContractView` is admitted on `agentic` and `structured_shot` sessions when `supportsModelSelection` is true. It is rejected with `INVALID_INPUT` on `pure_reasoning`. `timeoutMs` sets the only overall turn deadline and must be positive. A `structured_shot` turn requires `outputSchema` in `session.turn`.
+`model` in `ContractView` is admitted on `agentic` and `structured_shot` sessions when `supportsModelSelection` is true. A supplied `provider` requires `supportsModelProvider` on the binding row (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`) and an exact catalog provider ID. It is rejected with `INVALID_INPUT` on `pure_reasoning`. `timeoutMs` sets the only overall turn deadline and must be positive. A `structured_shot` turn requires `outputSchema` in `session.turn`.
+
+Optional `ContractView.binding` selects a named binding when more than one binding owns `profile`; a blank, unknown, or wrong-profile id throws `INVALID_INPUT`, and omitting it uses the first runnable binding in manifest order. `session.turn` resolves with `TurnOutcomeView` (`{ stop: { reason }, usage? }`), where the optional `UsageView` reports `inputTokens` and `outputTokens`.
 
 ## Permission modes
 
 `permissionMode` in `ContractView` is `"denyAll"` (default when omitted), `"allowAll"`, or `"default"`:
 
 - `"denyAll"` rejects every permission request the driver routes.
-- `"allowAll"` on an `agentic` session requires the driver's `permissionPolicy` capability (`acp` or `codex`) and otherwise throws `UNSUPPORTED` before spawn.
-- `"default"` fails closed on ACP by selecting a reject option, or cancelling when no reject option is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `"denyAll"` and `"default"`. Only `"allowAll"` accepts Codex permission requests. Drivers without permission routing (`claude`, `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults.
+- `"allowAll"` on an `agentic` session requires the driver's `permissionPolicy` capability (`acp`, `claude`, or `codex`) and otherwise throws `UNSUPPORTED` before spawn.
+- `"default"` fails closed on ACP by selecting a reject option, or cancelling when no reject option is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `"denyAll"` and `"default"`. Claude declines permission requests under both `"denyAll"` and `"default"`. Only `"allowAll"` accepts Codex or Claude permission requests. Drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults.
 
 On non-agentic profiles, `"allowAll"`, `resume`, and `mcpServers` throw `INVALID_INPUT`. There are no JavaScript permission callbacks. Read the [permission mode rules](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#permission-modes) for the full policy.
 

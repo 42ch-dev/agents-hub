@@ -131,10 +131,19 @@ export function parseToml(text) {
 }
 
 function stripComment(line) {
-  let inString = false;
+  let quote = null;
   for (let i = 0; i < line.length; i++) {
-    if (line[i] === '"') inString = !inString;
-    else if (line[i] === '#' && !inString) return line.slice(0, i);
+    const ch = line[i];
+    if (quote === '"') {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
   }
   return line;
 }
@@ -232,6 +241,9 @@ function maskNonCode(source) {
   return source
     .replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, ' '))
     .replace(/\/\/[^\n]*/g, (comment) => ' '.repeat(comment.length))
+    .replace(/'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'/g, (literal) =>
+      literal.replace(/[^\n]/g, ' '),
+    )
     .replace(/r(#+)?"[\s\S]*?"\1/g, (literal) => literal.replace(/[^\n]/g, ' '))
     .replace(/"(?:\\.|[^"\\])*"/g, (literal) => literal.replace(/[^\n]/g, ' '));
 }
@@ -480,6 +492,7 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, st
         const result = spawnSync(
           'cargo',
           [
+            '--locked',
             'semver-checks',
             'check-release',
             '--manifest-path',

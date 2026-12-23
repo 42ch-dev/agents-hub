@@ -71,13 +71,55 @@ function isCommentLine(line) {
   if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*/')) {
     return true;
   }
-  if (trimmed === '*' || trimmed.startsWith('* ')) {
-    return true;
+  if (trimmed === '*') return true;
+  if (trimmed.startsWith('* ')) {
+    // Block-comment continuation, unless it is a Rust deref statement.
+    return !/[;=(]/.test(trimmed);
   }
   if (trimmed.startsWith('#')) {
-    return !trimmed.startsWith('#[') && !trimmed.startsWith('#![');
+    if (trimmed.startsWith('#[') || trimmed.startsWith('#![')) return false;
+    if (trimmed.startsWith('#!')) return true;
+    // `# ` starts a hash comment; `#field` is a JS private field.
+    return trimmed === '#' || /^#\s/.test(trimmed);
   }
   return false;
+}
+
+// Blank out trailing comments while keeping string literals intact for V5.
+function stripTrailingComment(line, isJs) {
+  let quote = null;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (quote) {
+      if (char === '\\') {
+        index += 1;
+        continue;
+      }
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || (isJs && (char === "'" || char === '`'))) {
+      quote = char;
+      continue;
+    }
+    if (!isJs && char === "'") {
+      if (line[index + 1] === '\\') {
+        const end = line.indexOf("'", index + 3);
+        if (end !== -1 && end - index <= 8) index = end;
+      } else if (line[index + 2] === "'") {
+        index += 2;
+      }
+      continue;
+    }
+    if (char === '/' && line[index + 1] === '/') return line.slice(0, index);
+    if (char === '/' && line[index + 1] === '*') {
+      const end = line.indexOf('*/', index + 2);
+      if (end === -1) return line.slice(0, index);
+      line = line.slice(0, index) + ' '.repeat(end + 2 - index) + line.slice(end + 2);
+      index = end + 1;
+    }
+  }
+  return line;
 }
 
 function stripInlineV5Exemptions(line) {
@@ -138,9 +180,10 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
       if (isCommentLine(line)) continue;
+      const code = stripTrailingComment(line, false);
 
       // V1: DSH fixture serverInfo must never hardcode a numeric runtime version.
-      if (dshNumericServerInfoRe.test(line)) {
+      if (dshNumericServerInfoRe.test(code)) {
         violations.push(
           `V1: ${rel}:${i + 1}: hardcoded numeric serverInfo.version for deepseek-harness-sdk-runtime (use "fixture")`,
         );
@@ -150,25 +193,25 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
       // or a hardcoded nsh-core minimum-version tuple/message.
       for (const [ver, crate] of sdkVersions) {
         const quotedRe = new RegExp(`"${escapeRegExp(ver)}"`);
-        if (quotedRe.test(line)) {
+        if (quotedRe.test(code)) {
           violations.push(
             `V2: ${rel}:${i + 1}: hardcoded live ${crate} version literal "${ver}" (derive from Cargo metadata or use a non-version placeholder)`,
           );
         }
       }
-      if (nshTupleRe && nshTupleRe.test(line)) {
+      if (nshTupleRe && nshTupleRe.test(code)) {
         violations.push(
           `V2: ${rel}:${i + 1}: hardcoded nsh-core version tuple for ${nshCore} (read crates/agents-hub-nshm/Cargo.toml)`,
         );
       }
-      if (nshCompareRe && nshCompareRe.test(line)) {
+      if (nshCompareRe && nshCompareRe.test(code)) {
         violations.push(
           `V2: ${rel}:${i + 1}: hardcoded nsh-core version string ">= ${nshCore}" (read crates/agents-hub-nshm/Cargo.toml)`,
         );
       }
 
       // V5: reject any quoted realistic-range numeric SemVer literal.
-      checkV5Line(line, rel, i + 1, violations);
+      checkV5Line(code, rel, i + 1, violations);
     }
   }
 
@@ -180,9 +223,10 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
       if (isCommentLine(line)) continue;
+      const code = stripTrailingComment(line, true);
       for (const [ver, crate] of sdkVersions) {
         const litRe = new RegExp(`["']=?${escapeRegExp(ver)}["']`);
-        if (litRe.test(line)) {
+        if (litRe.test(code)) {
           violations.push(
             `V3: ${rel}:${i + 1}: hardcoded live ${crate} version literal "${ver}" (use synthetic test versions or read Cargo.toml/Cargo.lock)`,
           );
@@ -190,7 +234,7 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
       }
       if (nshCore) {
         const nshAssignRe = new RegExp(`nsh-core\\s*=\\s*\\\\?"${escapeRegExp(nshCore)}\\\\?"`);
-        if (nshAssignRe.test(line)) {
+        if (nshAssignRe.test(code)) {
           violations.push(
             `V3: ${rel}:${i + 1}: hardcoded nsh-core pin "${nshCore}" (use a regex instead of a literal version)`,
           );
@@ -198,7 +242,7 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
       }
 
       // V5: reject any quoted realistic-range numeric SemVer literal.
-      checkV5Line(line, rel, i + 1, violations);
+      checkV5Line(code, rel, i + 1, violations);
     }
   }
 

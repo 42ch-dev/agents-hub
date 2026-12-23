@@ -59,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `pi-rpc` | Pi JSONL RPC. |
 | `all-drivers` | Enables all seven drivers above. |
 
-The embedded `harnesses.json` manifest uses schema version 2 and declares 26 hosts with 28 execution-profile bindings. Opening a profile whose driver feature is disabled returns `UNSUPPORTED`, and the refusal names the Cargo feature that supplies the driver.
+The embedded `harnesses.json` manifest uses schema version 2 and declares 26 hosts with 29 execution-profile bindings. Opening a profile whose driver feature is disabled returns `UNSUPPORTED`, and the refusal names the Cargo feature that supplies the driver.
 
 ## Session profiles and options
 
@@ -67,9 +67,11 @@ Sessions run under one of three profiles:
 
 - `agentic`: multi-turn tool sessions on `acp`, `claude`, `codex`, `dsh`, and `pi-rpc`. Requests use `TurnRequest::Agentic { prompt }`.
 - `pure_reasoning`: sealed single-turn reasoning on `omp-rpc`. Requests use `TurnRequest::PureReasoning(PureReasoning)` with an explicit consent `Destination` and output schema. A prelude seal checks the destination and session state before sending any prompt.
-- `structured_shot`: structured-output tasks on `codex` and `omp-structured-shot` (Experimental). Requests use `TurnRequest::StructuredShot(StructuredShotTask::new(prompt, output_schema))`.
+- `structured_shot`: structured-output tasks on `claude`, `codex`, and `omp-structured-shot` (Experimental). Requests use `TurnRequest::StructuredShot(StructuredShotTask::new(prompt, output_schema))`.
 
-`SessionOptions.timeout` is the only overall turn deadline. Zero or unrepresentable values return `INVALID_INPUT`, and any positive `Duration` is accepted with no fixed upper cap. `SessionOptions.model` is admitted on `agentic` and `structured_shot` when the driver supports model selection, and is rejected with `INVALID_INPUT` on `pure_reasoning`.
+`SessionOptions.timeout` is the only overall turn deadline. Zero or unrepresentable values return `INVALID_INPUT`, and any positive `Duration` is accepted with no fixed upper cap. `SessionOptions.model` is admitted on `agentic` and `structured_shot` when the driver supports model selection, and is rejected with `INVALID_INPUT` on `pure_reasoning`. A `Some(provider)` model override additionally requires `supports_model_provider` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`), returning `UNSUPPORTED` otherwise, and an exact catalog provider ID, returning `INVALID_INPUT` otherwise. `SessionOptions.binding` selects one named manifest binding when more than one binding owns the profile; a blank, unknown, or wrong-profile id returns `INVALID_INPUT`, and omitting it uses the first runnable binding in manifest order.
+
+`AgentsHub::inspect_profile` and `AgentsHub::inspect_profile_binding` return one unified `ProfileBindingAdaptation` row for a verified runtime without spawning a driver, including `supports_model_provider`. `inspect_profile_binding` selects a named binding and returns `INVALID_INPUT` for a blank, unknown, or wrong-profile id. `AgentsHub::run_once` opens a session, runs one turn through the supplied `FrameSink`, and always closes the session, returning the turn outcome and reclaim proof.
 
 `Session::turn` accepts any `FrameSink`, including `()`, `Vec<TurnFrame>`, closures `FnMut(TurnFrame) -> Result<(), Refused> + Send`, and mutex-wrapped frame vectors. Failed turns return `Err(Refused)` and never use a special stop variant. Always await `session.close()` and inspect its `ReclaimProof`. If an unreclaimed process tree is dropped, the kernel's `Drop` guard kills the process group as a fallback.
 
@@ -78,8 +80,8 @@ Sessions run under one of three profiles:
 `PermissionMode` is closed to three values:
 
 - `DenyAll` (default) rejects every permission request the driver routes.
-- `AllowAll` accepts permission requests the driver routes. On an `agentic` session, `AllowAll` requires `permission_policy` support (`acp` or `codex`) and otherwise returns `UNSUPPORTED` before spawn.
-- `Default` fails closed on ACP by selecting a reject option, or cancelling when no reject option is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `DenyAll` and `Default`. Only `AllowAll` accepts Codex permission requests. Drivers without permission routing (`claude`, `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults.
+- `AllowAll` accepts permission requests the driver routes. On an `agentic` session, `AllowAll` requires `permission_policy` support (`acp`, `claude`, or `codex`) and otherwise returns `UNSUPPORTED` before spawn.
+- `Default` fails closed on ACP by selecting a reject option, or cancelling when no reject option is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `DenyAll` and `Default`; Claude declines permission requests under both `DenyAll` and `Default`. Only `AllowAll` accepts Codex or Claude permission requests. Drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults.
 
 On non-agentic profiles, `AllowAll`, `resume`, and MCP servers return `INVALID_INPUT`. Read the [permission mode rules](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#permission-modes) for the full policy.
 
@@ -87,7 +89,7 @@ On non-agentic profiles, `AllowAll`, `resume`, and MCP servers return `INVALID_I
 
 - The kernel never reads, maps, injects, or logs provider credentials or credential files.
 - Driver children inherit the caller process environment unchanged. You own environment hygiene before launching your process.
-- Hosts own authentication through their stored login or inherited environment. Recognized authentication failures return `HOST_AUTH_UNAVAILABLE` with a constant per-host message and no child output in `Refused.message`. `AgentsHub::host_auth_status_for` reports the recorded `HostAuthStatus`.
+- Hosts own authentication through their stored login or inherited environment. Recognized authentication failures return `HOST_AUTH_UNAVAILABLE` with a constant per-host message and no child output in `Refused.message`. `AgentsHub::host_auth_status_for` reports the recorded `HostAuthStatus` for the first runnable binding owning the profile, and `AgentsHub::host_auth_status_for_binding` reports it for a named binding.
 
 Read [credentials and process environment](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#credentials-and-process-environment) for the authoritative security policy.
 

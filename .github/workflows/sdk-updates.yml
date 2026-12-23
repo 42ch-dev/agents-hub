@@ -155,11 +155,14 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         if: steps.existing.outputs.skip != 'true'
+        with:
+          toolchain: stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.existing.outputs.skip != 'true'
         with:
           prefix-key: sdk-update-${{ matrix.sdk.crate }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Apply manifest bump and refresh Cargo.lock
         id: apply
@@ -167,7 +170,6 @@ jobs:
         env:
           CRATE: ${{ matrix.sdk.crate }}
           LATEST: ${{ matrix.sdk.latest }}
-          MANIFESTS_JSON: ${{ toJson(matrix.sdk.manifests) }}
         run: |
           set -euo pipefail
           BRANCH="deps/sdk-${CRATE}-${LATEST}"
@@ -175,8 +177,17 @@ jobs:
           node tooling/ci/sdk-updates.mjs apply --crate "$CRATE" --version "$LATEST"
 
           set +e
-          cargo update --package "$CRATE" > "${RUNNER_TEMP}/cargo-update.log" 2>&1
-          STATUS=$?
+          # The crates.io API can advertise a version before the sparse index
+          # serves it; retry before reporting the lock refresh as failed.
+          for attempt in 1 2 3 4 5; do
+            cargo update --package "$CRATE" > "${RUNNER_TEMP}/cargo-update.log" 2>&1
+            STATUS=$?
+            if [ "$STATUS" -eq 0 ]; then break; fi
+            if [ "$attempt" -lt 5 ]; then
+              echo "cargo update failed (attempt ${attempt}/5); waiting for the sparse index" >&2
+              sleep 15
+            fi
+          done
           set -e
           cat "${RUNNER_TEMP}/cargo-update.log"
           if [ "$STATUS" -ne 0 ]; then
@@ -278,7 +289,6 @@ jobs:
           LATEST: ${{ matrix.sdk.latest }}
           FEATURE: ${{ matrix.sdk.feature }}
           REPOSITORY: ${{ matrix.sdk.repository }}
-          MANIFESTS_JSON: ${{ toJson(matrix.sdk.manifests) }}
           NOTES_JSON: ${{ toJson(matrix.sdk.notes) }}
           LOCK_OK: ${{ steps.apply.outputs.lock_ok }}
           CHECK_OK: ${{ steps.verify.outputs.check_ok }}
@@ -441,7 +451,9 @@ jobs:
             TARGET_PR="$(printf '%s' "$PR_URL" | sed -E 's#.*/([0-9]+)$#\1#')"
           fi
 
-          if [ -n "$SUPERSEDED" ]; then
+          # A failed update opens a draft for manual fixes; keep the old ready
+          # PR open until an update passes verification and supersedes it.
+          if [ "$ALL_OK" = "true" ] && [ -n "$SUPERSEDED" ]; then
             IFS=',' read -ra OLD_PRS <<< "$SUPERSEDED"
             for old_pr in "${OLD_PRS[@]}"; do
               if [ -n "$old_pr" ] && [ "$old_pr" != "$TARGET_PR" ]; then
