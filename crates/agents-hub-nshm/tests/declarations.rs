@@ -255,6 +255,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             "ContractView",
             &[
                 "profile: SessionProfileView;",
+                "binding?: string | null;",
                 "permissionMode?: PermissionMode | null;",
                 "cwd?: string | null;",
                 "timeoutMs?: number | null;",

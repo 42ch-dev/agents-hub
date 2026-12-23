@@ -62,7 +62,7 @@ conformance.
 |---|---|---|---|---|
 | `claude` | `claude` | `claude-code` | `agentic`: `agentic` → `native_sdk` (`claude`) | — |
 | `codex` | `codex` | — | `agentic`: `agentic`, `structured_shot` → `native_sdk` (`codex`) | `agentic` → `codex_model_list` |
-| `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`) | — |
+| `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`); `acp`: `agentic` → `acp` args `--profile acp` | — |
 | `omp` | `omp` | `oh-my-pi` | `acp`: `agentic` → `acp` args `--mode acp`; `pure_reasoning`: `pure_reasoning` → `rpc` (`omp-rpc`); `structured_shot`: `structured_shot` → `headless` (`omp-headless`) | `pure_reasoning` → `omp_rpc_available_models` |
 | `hermes` | `hermes` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `devin` | `devin` | — | `agentic`: `agentic` → `acp` args `acp` | — |

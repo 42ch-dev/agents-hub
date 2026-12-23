@@ -421,9 +421,9 @@ dependencies = [
 
 [[package]]
 name = "claude-codes"
-version = "2.1.355"
+version = "2.1.357"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4d4dabeed4f8709ba425f6e9ba25c2b55fccc03acdb662d821dd7427cb41a65"
+checksum = "84dfa94b7757aa954ca783c53770125bdc5cb42f8f430dfa78201d32fda1382b"
 dependencies = [
  "chrono",
  "log",
@@ -437,9 +437,9 @@ dependencies = [
 
 [[package]]
 name = "codex-codes"
-version = "0.169.44"
+version = "0.169.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "260bd80e07b6d9e66e1884a8fed6da971b160ec80f5f837cbcd5d0f7394a368e"
+checksum = "3eb47bdb2899f78bab803faf83b04b75e23e44a925985ed9509afb450b202fed"
 dependencies = [
  "log",
  "serde",
@@ -2103,7 +2103,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

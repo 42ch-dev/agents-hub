@@ -513,12 +513,14 @@ impl AgentsHub {
             return Err(invalid());
         }
         let model = contract.model.map(Into::into);
+        let binding = contract.binding;
         let profile_name = contract.profile;
         let session = nsh_core::element::background(async move {
             hub.open_session(
                 &runtime,
                 SessionOptions::new(cwd)
                     .with_profile(profile)
+                    .with_binding(binding)
                     .with_permission_mode(permission_mode)
                     .with_timeout(timeout)
                     .with_model(model)
@@ -1966,6 +1968,7 @@ mod tests {
             runtime.clone(),
             ContractView {
                 profile: SessionProfileView::Agentic,
+                binding: None,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
@@ -1989,6 +1992,7 @@ mod tests {
             runtime,
             ContractView {
                 profile: SessionProfileView::Agentic,
+                binding: None,
                 permission_mode: Some(PermissionMode::AllowAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2020,6 +2024,7 @@ mod tests {
             runtime.clone(),
             ContractView {
                 profile: SessionProfileView::Agentic,
+                binding: None,
                 permission_mode: Some(PermissionMode::AllowAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2041,6 +2046,7 @@ mod tests {
             runtime,
             ContractView {
                 profile: SessionProfileView::PureReasoning,
+                binding: None,
                 permission_mode: Some(PermissionMode::DenyAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2090,6 +2096,7 @@ mod tests {
             runtime,
             ContractView {
                 profile: SessionProfileView::Agentic,
+                binding: None,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
@@ -2183,6 +2190,7 @@ mod tests {
             runtime.clone(),
             ContractView {
                 profile: SessionProfileView::PureReasoning,
+                binding: None,
                 permission_mode: Some(PermissionMode::AllowAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2202,6 +2210,7 @@ mod tests {
             runtime.clone(),
             ContractView {
                 profile: SessionProfileView::PureReasoning,
+                binding: None,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
@@ -2245,6 +2254,7 @@ mod tests {
             runtime,
             ContractView {
                 profile: SessionProfileView::Agentic,
+                binding: None,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: Some(20),
@@ -2316,6 +2326,7 @@ mod tests {
         let instance = Instance::new(hub);
         let contract = |cwd: std::path::PathBuf| ContractView {
             profile: SessionProfileView::Agentic,
+            binding: None,
             permission_mode: None,
             cwd: Some(cwd.display().to_string()),
             timeout_ms: None,
@@ -2518,6 +2529,7 @@ mod tests {
                 },
                 ContractView {
                     profile: SessionProfileView::Agentic,
+                    binding: None,
                     permission_mode: None,
                     cwd: None,
                     timeout_ms: None,
@@ -2666,6 +2678,7 @@ done
             },
             ContractView {
                 profile: SessionProfileView::PureReasoning,
+                binding: None,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,

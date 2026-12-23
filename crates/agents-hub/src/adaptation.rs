@@ -271,7 +271,7 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
         for profile in &binding.profiles {
             let host_auth = match discovered {
                 Discovered::Verified(runtime) => hub
-                    .host_auth_status_for(runtime, *profile)
+                    .host_auth_status_for_binding(runtime, &binding.id, *profile)
                     .unwrap_or(HostAuthStatus::Unobserved),
                 _ => HostAuthStatus::Unobserved,
             };

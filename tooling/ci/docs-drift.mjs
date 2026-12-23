@@ -110,7 +110,6 @@ function validateManifestRoutes(manifest) {
       continue;
     }
     const bindingIds = new Set();
-    const profiles = new Set();
     for (const binding of entry.bindings) {
       if (typeof binding.id !== 'string' || binding.id.trim() === '') {
         errors.push(`harness ${entry.id}: binding id must be non-empty`);
@@ -124,6 +123,7 @@ function validateManifestRoutes(manifest) {
         errors.push(`harness ${entry.id}: binding ${binding.id} has no profiles`);
         continue;
       }
+      const profiles = new Set();
       for (const profile of binding.profiles) {
         if (profiles.has(profile)) {
           errors.push(`harness ${entry.id}: duplicate profile ${JSON.stringify(profile)}`);
@@ -765,50 +765,104 @@ function parseAdmissionRules(source) {
   const code = stripRustComments(source);
   const banned =
     /\bDriverId::|\brequired_capabilities\b|\bsupports_[a-z_]+\b|\bmatch\s+options\.profile\b/;
-  const profileDriver = extractBlock(
+  const resolveBinding = extractBlock(
     code,
-    /fn\s+profile_driver\b[^{]*\{/,
-    'AgentsHub::profile_driver',
+    /fn\s+resolve_profile_binding\b[^{]*\{/,
+    'AgentsHub::resolve_profile_binding',
   );
-  if (profileDriver.error) return { error: profileDriver.error };
-  const profileCode = compactRustBlock(profileDriver.block);
-  const profileRules = [
+  if (resolveBinding.error) return { error: resolveBinding.error };
+  const resolveCode = compactRustBlock(resolveBinding.block);
+  const explicitHeader = findTopLevelRule(
+    resolveCode,
+    /if let Some\(id\) = binding_id \{/,
+    'resolve_profile_binding',
+    'explicit binding branch',
+  );
+  if (explicitHeader.error) return { error: explicitHeader.error };
+  const orderedHeader = findTopLevelRule(
+    resolveCode,
+    /for binding in verified\.bindings_for_profile\(profile\) \{/,
+    'resolve_profile_binding',
+    'ordered binding lookup',
+  );
+  if (orderedHeader.error) return { error: orderedHeader.error };
+  if (explicitHeader.index >= orderedHeader.index) {
+    return {
+      error:
+        'resolve_profile_binding: explicit binding branch must run before ordered binding lookup',
+    };
+  }
+  const explicitBlock = extractBlock(
+    resolveBinding.block,
+    /if\s+let\s+Some\(id\)\s*=\s*binding_id\s*\{/,
+    'resolve_profile_binding explicit branch',
+  );
+  if (explicitBlock.error) return { error: explicitBlock.error };
+  const explicitCode = compactRustBlock(explicitBlock.block);
+  const explicitRules = [
     [
-      'binding lookup',
-      /let binding = verified\.binding_for_profile\(profile\)\.ok_or_else\(\|\| Refused::from\(Refusal::Unsupported\)\)\?;/,
+      'explicit binding lookup',
+      /let binding = verified\.bindings\.iter\(\)\.find\(\|binding\| binding\.id == id && binding\.profiles\.contains\(&profile\)\)\.ok_or_else\(\|\| Refused::from\(Refusal::InvalidInput\)\)\?;/,
     ],
-    ['driver lookup by binding transport', /let driver = self\.driver\(&binding\.transport\)\?;/],
     [
-      'supported_profiles admission',
+      'explicit driver lookup by binding transport',
+      /let driver = self\.driver\(&binding\.transport\)\?;/,
+    ],
+    [
+      'explicit supported_profiles admission',
       /if !driver\.supported_profiles\(\)\.contains\(&profile\) \{ return Err\(Refusal::Unsupported\.into\(\)\); \}/,
     ],
   ];
-  const profilePositions = {};
-  for (const [name, pattern] of profileRules) {
-    const found = findTopLevelRule(profileCode, pattern, 'profile_driver', name);
+  const explicitPositions = {};
+  for (const [name, pattern] of explicitRules) {
+    const found = findTopLevelRule(explicitCode, pattern, 'resolve_profile_binding', name);
     if (found.error) return { error: found.error };
-    profilePositions[name] = found.index;
+    explicitPositions[name] = found.index;
   }
   if (
     !(
-      profilePositions['binding lookup'] < profilePositions['driver lookup by binding transport'] &&
-      profilePositions['driver lookup by binding transport'] <
-        profilePositions['supported_profiles admission']
+      explicitPositions['explicit binding lookup'] <
+        explicitPositions['explicit driver lookup by binding transport'] &&
+      explicitPositions['explicit driver lookup by binding transport'] <
+        explicitPositions['explicit supported_profiles admission']
     )
   ) {
-    return { error: 'profile_driver: expected binding lookup, driver lookup, then supported_profiles admission' };
-  }
-  const profileRejects = (
-    profileCode.match(/return Err\(Refusal::Unsupported\.into\(\)\);/g) || []
-  ).length;
-  if (profileRejects !== 1) {
     return {
-      error: `profile_driver: unrecognized Unsupported admission rule(s): ${profileRejects}`,
+      error:
+        'resolve_profile_binding: expected explicit binding lookup, driver lookup, then supported_profiles admission',
     };
   }
-  if (banned.test(profileCode)) {
+  const orderedBlock = extractBlock(
+    resolveBinding.block,
+    /for\s+binding\s+in\s+verified\.bindings_for_profile\(profile\)\s*\{/,
+    'resolve_profile_binding ordered loop',
+  );
+  if (orderedBlock.error) return { error: orderedBlock.error };
+  const orderedCode = compactRustBlock(orderedBlock.block);
+  const orderedDriver = findTopLevelRule(
+    orderedCode,
+    /match self\.driver\(&binding\.transport\) \{/,
+    'resolve_profile_binding',
+    'ordered driver lookup by binding transport',
+  );
+  if (orderedDriver.error) return { error: orderedDriver.error };
+  if (!/Ok\(driver\) if driver\.supported_profiles\(\)\.contains\(&profile\)/.test(orderedCode)) {
     return {
-      error: `profile_driver: unrecognized admission rule outside binding lookup and supported_profiles`,
+      error: 'resolve_profile_binding: expected ordered supported_profiles admission',
+    };
+  }
+  const resolveRejects = (
+    resolveCode.match(/return Err\(Refusal::Unsupported\.into\(\)\);/g) || []
+  ).length;
+  if (resolveRejects !== 1) {
+    return {
+      error: `resolve_profile_binding: unrecognized Unsupported admission rule(s): ${resolveRejects}`,
+    };
+  }
+  if (banned.test(resolveCode)) {
+    return {
+      error:
+        'resolve_profile_binding: unrecognized admission rule outside binding lookup and supported_profiles',
     };
   }
 
@@ -821,8 +875,8 @@ function parseAdmissionRules(source) {
   const openCode = compactRustBlock(open.block);
   const rules = [
     [
-      'profile_driver binding lookup',
-      /let driver = self\.profile_driver\(runtime, options\.profile\)\?;/,
+      'resolve_profile_binding lookup',
+      /let \(binding, driver\) = self\.resolve_profile_binding\(runtime, options\.profile, options\.binding\.as_deref\(\)\)\?;/,
     ],
     [
       'shared admission validation',
@@ -842,7 +896,7 @@ function parseAdmissionRules(source) {
     remainder = remainder.replace(new RegExp(pattern.source, 'g'), ' ');
   }
   const order = [
-    ['profile_driver binding lookup', 'shared admission validation'],
+    ['resolve_profile_binding lookup', 'shared admission validation'],
     ['shared admission validation', 'driver.open call'],
   ];
   for (const [before, after] of order) {

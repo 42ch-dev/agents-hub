@@ -174,10 +174,10 @@ test('A1 fails when manifest v2 bindings or catalog references are invalid', asy
       },
     },
     {
-      name: 'duplicate profile across host bindings',
+      name: 'duplicate profile within a single binding',
       transform: (manifest) => {
         const omp = manifest.entries.find((entry) => entry.id === 'omp');
-        omp.bindings[1].profiles.push('agentic');
+        omp.bindings[1].profiles.push('pure_reasoning');
       },
     },
   ];
@@ -194,6 +194,20 @@ test('A1 fails when manifest v2 bindings or catalog references are invalid', asy
       });
     }),
   );
+  await t.test('cross-binding duplicate profile passes A1 when docs match', (subtest) => {
+    const root = makeFixture(subtest);
+    mutate(root, 'crates/agents-hub/harnesses.json', (text) => {
+      const manifest = JSON.parse(text);
+      const dsh = manifest.entries.find((entry) => entry.id === 'dsh');
+      dsh.bindings = [
+        { id: 'agentic', profiles: ['agentic'], transport: { native_sdk: { sdk: 'dsh' } } },
+        { id: 'acp', profiles: ['agentic'], transport: { acp: { args: ['--profile', 'acp'] } } },
+      ];
+      return `${JSON.stringify(manifest, null, 2)}\n`;
+    });
+    const result = runDrift(root);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  });
 });
 
 test('A2 fails when a capability-matrix cell drifts', (t) => {
@@ -319,16 +333,16 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
       name: 'supported_profiles admission gated to Agentic only',
       transform: (text) =>
         text.replace(
-          '        if !driver.supported_profiles().contains(&profile) {\n            return Err(Refusal::Unsupported.into());\n        }',
-          '        if profile == SessionProfile::Agentic {\n            if !driver.supported_profiles().contains(&profile) {\n                return Err(Refusal::Unsupported.into());\n            }\n        }',
+          '            if !driver.supported_profiles().contains(&profile) {\n                return Err(Refusal::Unsupported.into());\n            }',
+          '            if profile == SessionProfile::Agentic {\n                if !driver.supported_profiles().contains(&profile) {\n                    return Err(Refusal::Unsupported.into());\n                }\n            }',
         ),
     },
     {
       name: 'binding lookup changed',
       transform: (text) =>
         text.replace(
-          'let binding = verified\n            .binding_for_profile(profile)\n            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;',
-          'let binding = verified.bindings.first();',
+          'for binding in verified.bindings_for_profile(profile)',
+          'for binding in &verified.bindings',
         ),
     },
     {
@@ -369,8 +383,8 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
         text
           .replace('        crate::contracts::validate_admission(&*driver, &options)?;\n', '')
           .replace(
-            '        let binding = self\n',
-            '        crate::contracts::validate_admission(&*driver, &options)?;\n        let binding = self\n',
+            '        Ok(Box::new(BoundedSession::new(session, None).with_auth(',
+            '        crate::contracts::validate_admission(&*driver, &options)?;\n        Ok(Box::new(BoundedSession::new(session, None).with_auth(',
           ),
     },
     {
@@ -393,8 +407,8 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
       name: 'profile match reintroduced',
       transform: (text) =>
         text.replace(
-          'let driver = self.profile_driver(runtime, options.profile)?;',
-          'match options.profile { _ => {} }\n        let driver = self.profile_driver(runtime, options.profile)?;',
+          'let (binding, driver) =\n            self.resolve_profile_binding(runtime, options.profile, options.binding.as_deref())?;',
+          'match options.profile { _ => {} }\n        let (binding, driver) =\n            self.resolve_profile_binding(runtime, options.profile, options.binding.as_deref())?;',
         ),
     },
   ];

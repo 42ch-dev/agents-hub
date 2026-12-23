@@ -212,10 +212,11 @@ fn verify_rejects_invalid_routes_as_invalid_input() {
             None,
         ),
         (
-            vec![
-                ProfileBinding::new("a".to_owned(), vec![SessionProfile::Agentic], rpc()),
-                ProfileBinding::new("b".to_owned(), vec![SessionProfile::Agentic], rpc()),
-            ],
+            vec![ProfileBinding::new(
+                "a".to_owned(),
+                vec![SessionProfile::Agentic, SessionProfile::Agentic],
+                rpc(),
+            )],
             None,
         ),
     ];
@@ -224,4 +225,59 @@ fn verify_rejects_invalid_routes_as_invalid_input() {
             .expect_err("invalid route must fail before trust checks");
         assert_eq!(error.code, Refusal::InvalidInput);
     }
+}
+
+#[test]
+fn verified_runtime_supports_ordered_multi_binding_lookup() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let program = shebang_chain(directory.path(), 0o755);
+    let primary = Transport::NativeSdk {
+        sdk: agents_hub::Sdk::Dsh,
+        args: Vec::new(),
+    };
+    let secondary = Transport::Acp {
+        args: vec!["--profile".to_owned(), "acp".to_owned()],
+    };
+    let bindings = vec![
+        ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            primary.clone(),
+        ),
+        ProfileBinding::new(
+            "acp".to_owned(),
+            vec![SessionProfile::Agentic],
+            secondary.clone(),
+        ),
+    ];
+    let verified = VerifiedRuntime::verify("dsh".to_owned(), bindings, None, &program)
+        .expect("multi-binding host verifies");
+    let ordered: Vec<&str> = verified
+        .bindings_for_profile(SessionProfile::Agentic)
+        .into_iter()
+        .map(|binding| binding.id.as_str())
+        .collect();
+    assert_eq!(ordered, vec!["agentic", "acp"]);
+    assert_eq!(
+        verified
+            .binding_matching(SessionProfile::Agentic, None, &secondary)
+            .map(|binding| binding.id.as_str()),
+        Some("acp")
+    );
+    assert_eq!(
+        verified
+            .binding_matching(SessionProfile::Agentic, Some("acp"), &secondary)
+            .map(|binding| binding.id.as_str()),
+        Some("acp")
+    );
+    assert!(
+        verified
+            .binding_matching(SessionProfile::Agentic, Some("agentic"), &secondary)
+            .is_none()
+    );
+    assert!(
+        verified
+            .binding_matching(SessionProfile::StructuredShot, Some("acp"), &secondary)
+            .is_none()
+    );
 }
