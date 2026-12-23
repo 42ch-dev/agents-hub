@@ -359,7 +359,7 @@ impl Driver for CodexDriver {
             )
             .await?;
             Ok(Box::new(CodexSession {
-                client: AsyncMutex::new(connected.client),
+                client: AsyncMutex::new(Some(connected.client)),
                 thread_id: connected.thread_id,
                 tree: AsyncMutex::new(Some(connected.tree)),
                 mode: connected.mode,
@@ -785,7 +785,7 @@ async fn reclaim_handshake_failure(
 /// A resident Codex thread.
 #[non_exhaustive]
 pub struct CodexSession {
-    client: AsyncMutex<AsyncClient>,
+    client: AsyncMutex<Option<AsyncClient>>,
     thread_id: String,
     tree: AsyncMutex<Option<TreeGuard>>,
     mode: PermissionMode,
@@ -883,7 +883,10 @@ impl Session for CodexSession {
         self.cancel_requested.store(false, Ordering::Release);
         self.interrupt_expired.store(false, Ordering::Release);
         *self.cancel_outcome.lock().await = None;
-        let mut client = self.client.lock().await;
+        let mut client_guard = self.client.lock().await;
+        let Some(client) = client_guard.as_mut() else {
+            return Err(Refusal::HandleClosed.into());
+        };
         enum Startup {
             Done(Result<String, Refused>),
             Close,
@@ -950,7 +953,7 @@ impl Session for CodexSession {
                     let _active = self.active_turn.lock().await;
                     self.startup.store(false, Ordering::Release);
                 }
-                drop(client);
+                drop(client_guard);
                 return Ok(cancelled_outcome());
             }
             Startup::Cancel => {
@@ -958,7 +961,7 @@ impl Session for CodexSession {
                     let _active = self.active_turn.lock().await;
                     self.startup.store(false, Ordering::Release);
                 }
-                drop(client);
+                drop(client_guard);
                 self.closed.store(true, Ordering::Release);
                 let cancel_result = match self.reclaim_tree().await {
                     Ok(_) => Ok(()),
@@ -980,7 +983,7 @@ impl Session for CodexSession {
                 Close,
             }
             let phase = tokio::select! {
-                result = stream_turn(&mut client, self.mode, sink) => Phase::Done(result),
+                result = stream_turn(client, self.mode, sink) => Phase::Done(result),
                 () = self.close_notify.notified() => Phase::Close,
                 () = async {
                     loop {
@@ -1007,7 +1010,7 @@ impl Session for CodexSession {
                                 })
                                 .await
                                 .map_err(sdk_error)?;
-                            stream_turn(&mut client, self.mode, sink).await
+                            stream_turn(client, self.mode, sink).await
                         };
                         tokio::select! {
                             result = tokio::time::timeout(CANCEL_DRAIN_BUDGET, interrupt) => {
@@ -1068,6 +1071,7 @@ impl Session for CodexSession {
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         if let Some(proof) = self.close_proof.lock().await.clone() {
+            ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
         self.closed.store(true, Ordering::Release);
@@ -1075,8 +1079,9 @@ impl Session for CodexSession {
         self.close_notify.notify_one();
         let _turning = tokio::time::timeout(Duration::from_secs(2), self.turning.lock())
             .await
-            .map_err(|_| Refusal::Timeout)?;
+            .ok();
         if let Some(proof) = self.close_proof.lock().await.clone() {
+            ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
         self.close_notify.notify_waiters();
@@ -1085,7 +1090,10 @@ impl Session for CodexSession {
         *self.cancel_outcome.lock().await = Some(Ok(()));
         self.cancel_done.notify_one();
         let proof = self.reclaim_tree().await?;
-        drop(self.client.lock().await);
+        if let Ok(mut client) = self.client.try_lock() {
+            let _ = client.take();
+        }
+        ensure_reclaimed(&proof)?;
         Ok(proof)
     }
 }
@@ -2130,5 +2138,71 @@ mod tests {
             .err()
             .expect("mismatched binding must refuse");
         assert_eq!(error.code, Refusal::Unsupported);
+    }
+
+    fn test_session(tree: Option<TreeGuard>, proof: Option<ReclaimProof>) -> CodexSession {
+        CodexSession {
+            client: AsyncMutex::new(None),
+            thread_id: "thread-fixture".to_owned(),
+            tree: AsyncMutex::new(tree),
+            mode: PermissionMode::DenyAll,
+            handle: SessionHandle::mint(),
+            capabilities: CodexDriver.declared(),
+            closed: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            startup: AtomicBool::new(false),
+            active_turn: AsyncMutex::new(None),
+            cancel_done: Arc::new(Notify::new()),
+            cancel_outcome: AsyncMutex::new(None),
+            interrupt_expired: AtomicBool::new(false),
+            turning: AsyncMutex::new(()),
+            close_notify: Arc::new(Notify::new()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(proof),
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_close_validates_cached_proof() {
+        let invalid = ReclaimProof {
+            pgid: Some(1),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: crate::supervise::LeaderExit::NotObserved,
+            tree_exit: crate::supervise::TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: crate::supervise::Cleanup::Failed {
+                detail: "fixture".to_owned(),
+            },
+        };
+        let session = test_session(None, Some(invalid));
+        let error = session
+            .close()
+            .await
+            .expect_err("repeated close must validate the cached proof");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_reclaims_without_waiting_on_a_held_client_lock() {
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let spawned = Supervisor::new()
+            .spawn_command(command)
+            .await
+            .expect("spawn sleep tree");
+        let (child, tree) = spawned.hand_over();
+        drop(child);
+        let session = test_session(Some(tree), None);
+        let _client_guard = session.client.lock().await;
+        let proof = tokio::time::timeout(Duration::from_secs(5), session.close())
+            .await
+            .expect("close must not block on a held client lock")
+            .expect("close must reclaim the tree");
+        assert!(ensure_reclaimed(proof).is_ok());
     }
 }

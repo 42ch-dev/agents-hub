@@ -1447,6 +1447,7 @@ impl Session for PiRpcSession {
             write_command(&self.stdin, &Value::Object(fields), self.timeouts.command).await
         {
             self.pending_abort.lock().await.retain(|value| value != &id);
+            self.cancel_requested.store(false, Ordering::Release);
             return Err(error);
         }
         let deadline = Instant::now() + CANCEL_WAIT_BUDGET;
@@ -1477,7 +1478,7 @@ impl Session for PiRpcSession {
         let _ = self.stdin.lock().await.take();
         let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?;
+            .ok();
         if let Some(proof) = self.close_shared.proof() {
             return Self::validate_close_proof(proof);
         }
@@ -1652,5 +1653,79 @@ done
         assert!(!error.message.contains("stderr-canary"));
         assert!(!error.message.contains("No API key"));
         assert_clean_proof(&session.close().await.expect("close refused session"));
+    }
+
+    fn test_session() -> PiRpcSession {
+        PiRpcSession {
+            handle: SessionHandle::mint(),
+            capabilities: declared_capabilities(),
+            timeouts: Timeouts::default(),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            pending_abort: AsyncMutex::new(Vec::new()),
+            turning: AsyncMutex::new(()),
+            next_id: AtomicU64::new(0),
+            stdin: AsyncMutex::new(None),
+            process: AsyncMutex::new(None),
+            close_shared: Arc::new(CloseShared::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_write_failure_resets_cancel_flag() {
+        let session = test_session();
+        session.active.store(true, Ordering::Release);
+        let first = session.cancel().await.expect_err("closed stdin must fail");
+        assert_eq!(first.code, Refusal::ProtocolError);
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        assert!(session.pending_abort.lock().await.is_empty());
+        let second = session
+            .cancel()
+            .await
+            .expect_err("retry after write failure must attempt the write again");
+        assert_eq!(second.code, Refusal::ProtocolError);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_reclaims_process_after_turning_lock_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let program = dir.path().join("pi");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").expect("write fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture mode");
+        let verified = VerifiedRuntime::verify(
+            "pi".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: PiRpcDriver::new().transport(),
+            }],
+            None,
+            &program,
+        )
+        .expect("verify fixture");
+        let args = vec![
+            "--mode".to_owned(),
+            "rpc".to_owned(),
+            "--no-session".to_owned(),
+        ];
+        let (stdin, process) = spawn_process(&verified, &args, dir.path())
+            .await
+            .expect("spawn fixture");
+        let session = test_session();
+        *session.stdin.lock().await = Some(stdin);
+        *session.process.lock().await = Some(process);
+        let _held = session.turning.lock().await;
+        let proof = tokio::time::timeout(Duration::from_secs(10), session.close())
+            .await
+            .expect("close must settle after turning timeout")
+            .expect("close must reclaim after turning timeout");
+        assert_clean_proof(&proof);
+        assert!(proof.pgid.is_some());
     }
 }
