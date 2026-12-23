@@ -45,21 +45,29 @@ mod tests {
 
     use super::Win32Job;
 
-    fn ping() -> PathBuf {
+    fn powershell() -> PathBuf {
         let root = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        root.join("System32").join("ping.exe")
+        root.join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe")
     }
 
     fn spawn_long_running() -> Child {
-        Command::new(ping())
-            .args(["-n", "30", "127.0.0.1"])
+        Command::new(powershell())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("ping.exe must spawn")
+            .expect("powershell.exe must spawn")
     }
 
     fn assert_terminated(child: &mut Child) {
@@ -77,6 +85,13 @@ mod tests {
         }
     }
 
+    fn assert_current_process_alive() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(()).is_ok());
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("current process must survive job close");
+    }
+
     #[test]
     fn assign_rejects_invalid_handle_and_job_keeps_ownership() {
         let job = Win32Job::create().expect("job creation must succeed");
@@ -90,6 +105,7 @@ mod tests {
             .expect("job must remain usable after a failed assignment");
         drop(job);
         assert_terminated(&mut child);
+        assert_current_process_alive();
     }
 
     #[test]
@@ -100,5 +116,6 @@ mod tests {
             .expect("child assignment must succeed");
         job.close();
         assert_terminated(&mut child);
+        assert_current_process_alive();
     }
 }
