@@ -48,31 +48,42 @@ authoritative credential, environment, and host-auth policy.
 | Platform | Status | Details |
 |---|---|---|
 | Linux (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. Pull-request CI runs Linux jobs on `ubuntu-latest`. |
-| macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. A dedicated macOS workflow runs on `macos-latest` for main pushes, the daily schedule, and manual dispatch. |
-| Windows | Not supported, does not compile today | Process identity and process-group reclaim paths are Unix-only. There is no Windows CI lane or shell probe. |
+| macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. A dedicated off-PR macOS workflow runs on `macos-latest` for main pushes, the daily schedule, and manual dispatch. |
+| Windows | Compile and supervision verified off-PR; runtime unsupported | `.github/workflows/windows.yml` verifies `agents-hub` compilation and Win32 Job Object supervision/`Drop` reclaim on `windows-latest`. Windows ACL executable trust and runtime discovery remain fail-closed (`UNTRUSTED_FILE`); there is no PowerShell or `cmd` probe. |
 
-The dedicated `.github/workflows/macos.yml` workflow runs on pushes to `main`, on
-the daily `schedule`, and on `workflow_dispatch`. Pull-request CI runs on Ubuntu
-Linux and does not run the macOS lane.
+Pull-request CI runs on Ubuntu Linux only. The dedicated `.github/workflows/macos.yml`,
+`.github/workflows/windows.yml`, and `.github/workflows/nix.yml` workflows run off PR
+on pushes to `main`, the daily `schedule`, and `workflow_dispatch`: macOS tests
+`agents-hub` and `agents-hub-fixtures` on `macos-latest`, Windows checks all targets
+and features and runs library tests on `windows-latest`, and Nix validates the locked
+flake and dev shell on `ubuntu-latest`. The Windows lane proves compilation and
+Win32 Job Object supervision/`Drop` reclaim only. Windows ACL executable trust and
+runtime discovery remain fail-closed (`UNTRUSTED_FILE`) and are a future follow-up,
+so Windows runtime sessions are not supported yet.
 
 Discovery scans the merged caller `PATH` (or an explicit `ProbeEnv` `PATH` override)
 in pure Rust and applies cross-platform `PathEnrichment`. Login-shell probing through
 `Discovery::run_with_login_shell` is an explicit opt-in. It probes `zsh`, `bash`, and
 `fish` with `/bin/sh` fallback in an isolated temporary `HOME`. Discovery runs no
-login shell by default and has no PowerShell or `cmd` probe.
+login shell by default and has no PowerShell or `cmd` probe. On Windows,
+executable ACL trust is not implemented, so verification refuses with
+`UNTRUSTED_FILE` rather than accepting an untrusted runtime.
 
 ### Optional Nix container-mode tooling
 
-`flake.nix` pins a fenix Rust `1.97.0` toolchain source, but there is no committed
-`flake.lock`, and `nix develop` is unvalidated. This optional tooling is deferred to a
-future release and is not a crate-publish dependency. The `container` mode of the
-real-binary matrix depends on it and is also deferred.
+`flake.nix` pins a fenix Rust `1.97.0` toolchain source and commits a `flake.lock`
+that locks its inputs. The dedicated off-PR `.github/workflows/nix.yml` workflow runs
+on pushes to `main`, the daily `schedule`, and `workflow_dispatch`; on `ubuntu-latest`
+it validates `nix flake metadata --locked --json`, `nix flake check --no-build`, and
+the locked `nix develop` shell. The `container` mode of the real-binary matrix uses
+`nix develop` and remains optional tooling outside PR CI.
 
 ## Verification evidence
 
 Dated installed-host and workspace verification records are kept in
-[CHANGELOG.md](../CHANGELOG.md). CI verifies formatting, clippy across feature sets,
-tests, MSRVs, rustdoc, Native Shell consumers, and docs on every run. Driver behavior
+[CHANGELOG.md](../CHANGELOG.md). PR CI verifies formatting, clippy across feature sets,
+tests, MSRVs, rustdoc, Native Shell consumers, and docs on every Ubuntu Linux run; the
+dedicated off-PR workflows cover macOS, Windows, and Nix. Driver behavior
 in the support matrix is backed by deterministic fixture tests, not by assuming every
 built-in host binary is installed. For two-tier host-auth classification and
 installed-host auth limits, see [Host-owned authentication and sanitized
@@ -139,6 +150,7 @@ types, and `VerifiedRuntime::verify`.
 ## Known limitations and roadmap
 
 - **Standalone testing crate:** a published `agents-hub-nshm-testing` crate for pure-TypeScript Native Shell apps without a Rust entry point is planned for a future release and is not published yet.
-- **Optional Nix container tooling:** the `flake.lock` commit and `nix develop` validation are deferred to a future release. This deferral does not affect crate publishing.
+- **Optional Nix container tooling:** `flake.lock` is committed and the off-PR `nix.yml` workflow validates it; `nix develop` remains optional tooling outside PR CI. This does not affect crate publishing.
+- **Windows runtime:** compilation and Win32 Job Object supervision/`Drop` reclaim are verified off-PR, but runtime sessions remain unsupported because ACL executable trust and discovery fail closed with `UNTRUSTED_FILE`.
 - **Dated verification:** installed-host observations and limits are recorded per date in [CHANGELOG.md](../CHANGELOG.md) rather than generalized as current guarantees.
-- **Windows and terminal UI:** Windows is unsupported. There is no PTY or TUI transport.
+- **Terminal UI:** There is no PTY or TUI transport.

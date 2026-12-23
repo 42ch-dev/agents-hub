@@ -1,5 +1,5 @@
 ---
-module: agents-hub-core discovery
+module: agents-hub discovery
 date: 2026-12-16
 problem_type: best_practice
 category: best-practices

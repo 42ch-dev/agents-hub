@@ -15,7 +15,7 @@
         default = pkgs.mkShell {
           name = "agents-hub-real-conformance";
           packages = (with pkgs; [
-            bash jq nodejs_22 pkg-config openssl
+            bash jq nodejs_24 pkg-config openssl
             coreutils gnugrep findutils curl gnutar gzip xz
           ]) ++ [
             (fenix.packages.${system}.toolchainOf {

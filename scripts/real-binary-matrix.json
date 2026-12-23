@@ -15,11 +15,11 @@
     {
       "entry": "claude",
       "command": "claude",
-      "version": "2.1.348",
+      "version": "2.1.354",
       "tier": "tier1",
       "required": false,
       "platforms": ["x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin"],
-      "nix_package": "npm:@anthropic-ai/claude-code@2.1.348",
+      "nix_package": "npm:@anthropic-ai/claude-code@2.1.354",
       "probe_args": ["--version"],
       "env_allowlist": ["PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "DSH_HOME"]
     },
@@ -59,22 +59,22 @@
     {
       "entry": "omp",
       "command": "omp",
-      "version": "19.8.2",
+      "version": "19.8.11",
       "tier": "tier2",
       "required": false,
       "platforms": ["x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin"],
-      "nix_package": "npm:omp@19.8.2",
+      "nix_package": "npm:omp@19.8.11",
       "probe_args": ["--version"],
       "env_allowlist": ["PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "DSH_HOME"]
     },
     {
       "entry": "codex",
       "command": "codex",
-      "version": "0.177.4",
+      "version": "0.179.0",
       "tier": "tier2",
       "required": false,
       "platforms": ["x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin"],
-      "nix_package": "npm:@openai/codex@0.177.4",
+      "nix_package": "npm:@openai/codex@0.179.0",
       "probe_args": ["--version"],
       "env_allowlist": ["PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "DSH_HOME"]
     },
@@ -114,11 +114,11 @@
     {
       "entry": "opencode",
       "command": "opencode",
-      "version": "2.3.2",
+      "version": "2.6.6",
       "tier": "tier2",
       "required": false,
       "platforms": ["x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin"],
-      "nix_package": "npm:opencode-ai@2.3.2",
+      "nix_package": "npm:opencode-ai@2.6.6",
       "probe_args": ["--version"],
       "env_allowlist": ["PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "DSH_HOME"]
     },
@@ -235,11 +235,11 @@
     {
       "entry": "agy",
       "command": "agy",
-      "version": "1.6.0",
+      "version": "1.6.3",
       "tier": "tier1",
       "required": false,
       "platforms": ["x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin"],
-      "nix_package": "npm:agy@1.6.0",
+      "nix_package": "npm:agy@1.6.3",
       "probe_args": ["--version"],
       "env_allowlist": ["PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "DSH_HOME"]
     },

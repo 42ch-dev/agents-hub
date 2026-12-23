@@ -108,6 +108,36 @@ function sectionBody(section) {
 }
 
 /**
+ * Whether a section carries authored content rather than being empty or only
+ * the generated placeholder.
+ *
+ * @param {string | null} section
+ * @returns {boolean}
+ */
+function hasAuthoredBody(section) {
+  const body = sectionBody(section);
+  return body.length > 0 && body !== PLACEHOLDER;
+}
+
+/**
+ * Fold curated parts into one body, dropping a part already contained in the
+ * accumulated text.
+ *
+ * @param {(string | null | undefined)[]} parts
+ * @returns {string}
+ */
+function combineCurated(parts) {
+  return parts
+    .map((part) => part?.trim() ?? "")
+    .filter((part) => part.length > 0)
+    .reduce((combined, part) => {
+      if (combined.includes(part)) return combined;
+      if (part.includes(combined)) return part;
+      return combined.length > 0 ? `${combined}\n\n${part}` : part;
+    }, "");
+}
+
+/**
  * `### <heading>` groups of a body, in order.
  *
  * @param {string} body
@@ -220,14 +250,13 @@ function mergeGenerated(curated, generated) {
  * @returns {string}
  */
 export function withCuratedBody(section, version, { body, date, keep = null, core = null }) {
-  const curated = [body, sectionBody(keep), sectionBody(core)]
-    .map((part) => part?.trim() ?? "")
-    .filter((part) => part.length > 0)
-    .reduce((combined, part) => {
-      if (combined.includes(part)) return combined;
-      if (part.includes(combined)) return part;
-      return combined.length > 0 ? `${combined}\n\n${part}` : part;
-    }, "");
+  // An existing authored section is the release's note: keep it as the base
+  // and never merge generated entries into it, but still fold curated content.
+  if (hasAuthoredBody(keep)) {
+    const combined = combineCurated([sectionBody(keep), body, sectionBody(core)]);
+    return `${headingLine(keep)}\n\n${combined}\n`;
+  }
+  const curated = combineCurated([body, sectionBody(core)]);
   const below = mergeGenerated(curated, sectionBody(section));
   const generated = sectionLabel(section ?? "") === version ? headingLine(section) : null;
   const heading = headingLine(keep) ?? generated ?? `## [${version}] - ${date}`;
@@ -340,28 +369,36 @@ function main(argv) {
     return;
   }
   const curated = unreleasedBody(existing);
+  const existingSection = splitSections(existing).sections.find(
+    (entry) => sectionLabel(entry) === version,
+  );
+  const preserved =
+    preserve && existingSection !== undefined && hasAuthoredBody(existingSection);
 
   // Failure paths set exitCode and return so the scratch dir still goes away.
-  const scratch = mkdtempSync(join(tmpdir(), "agents-hub-cliff-"));
-  const renderPath = join(scratch, "section.md");
+  const scratch = preserved ? null : mkdtempSync(join(tmpdir(), "agents-hub-cliff-"));
+  const renderPath = scratch === null ? null : join(scratch, "section.md");
   try {
-    const cliff = spawnSync(
-      "git-cliff",
-      ["--tag", `v${version}`, "--unreleased", "-o", renderPath],
-      { cwd: root, encoding: "utf8", stdio: ["ignore", "inherit", "inherit"] },
-    );
-    if (cliff.error) {
-      console.error(`render-changelog: git-cliff failed: ${cliff.error.message}`);
-      process.exitCode = 1;
-      return;
+    let header = null;
+    let section = null;
+    if (!preserved) {
+      const cliff = spawnSync(
+        "git-cliff",
+        ["--tag", `v${version}`, "--unreleased", "-o", renderPath],
+        { cwd: root, encoding: "utf8", stdio: ["ignore", "inherit", "inherit"] },
+      );
+      if (cliff.error) {
+        console.error(`render-changelog: git-cliff failed: ${cliff.error.message}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (cliff.status !== 0) {
+        console.error(`render-changelog: git-cliff exited ${cliff.status}`);
+        process.exitCode = cliff.status ?? 1;
+        return;
+      }
+      ({ header, section } = cliffParts(readFileSync(renderPath, "utf8")));
     }
-    if (cliff.status !== 0) {
-      console.error(`render-changelog: git-cliff exited ${cliff.status}`);
-      process.exitCode = cliff.status ?? 1;
-      return;
-    }
-
-    const { header, section } = cliffParts(readFileSync(renderPath, "utf8"));
     writeFileSync(
       changelogPath,
       renderRelease(existing, version, {
@@ -375,12 +412,14 @@ function main(argv) {
       "utf8",
     );
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    if (scratch !== null) rmSync(scratch, { recursive: true, force: true });
   }
 
   console.log(
-    `Rendered ${CHANGELOG} for v${version}${curated ? " with the curated Unreleased body" : ""}` +
-      `${core ? ` from the prepared ${core} section` : ""}.`,
+    preserved
+      ? `Preserved existing ${CHANGELOG} section for v${version}.`
+      : `Rendered ${CHANGELOG} for v${version}${curated ? " with the curated Unreleased body" : ""}` +
+          `${core ? ` from the prepared ${core} section` : ""}.`,
   );
 }
 

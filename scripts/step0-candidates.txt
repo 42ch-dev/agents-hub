@@ -2,7 +2,7 @@
 claude	claude	claude-code	native_sdk	../nexus/crates/nexus-agent-host/src/providers/native_cli/claude.rs
 codex	codex	-	native_sdk	../nexus/crates/nexus-agent-host/src/providers/native_cli/codex.rs
 dsh	dsh	-	native_sdk	../nexus/crates/nexus-agent-host/src/providers/native_cli/dsh.rs
-omp	omp	oh-my-pi	rpc	crates/agents-hub-native/src/shared/omp_rpc.rs
+omp	omp	oh-my-pi	rpc	crates/agents-hub/src/native/shared/omp_rpc.rs
 hermes	hermes	-	acp	https://hermes-agent.nousresearch.com/docs/user-guide/features/acp
 vela	vela	-	detection-only	../nexus/crates/nexus-agent-host/src/discovery/path_scan.rs
 devin	devin	-	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
@@ -26,14 +26,14 @@ reasonix	reasonix	-	detection-only	../nexus/crates/nexus-agent-host/src/discover
 codebuddy	codebuddy	codebuddy-code	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 mimo	mimo	-	detection-only	../nexus/crates/nexus-agent-host/src/discovery/path_scan.rs
 atomcode	atomcode	-	detection-only	../nexus/crates/nexus-agent-host/src/discovery/path_scan.rs
-pi	pi	-	detection-only	https://github.com/herdrdev/herdr-app/blob/3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885/defaults/programs.json
+pi	pi	-	rpc	crates/agents-hub/src/native/shared/pi_rpc.rs
 pig	pig	-	detection-only	https://github.com/herdrdev/herdr-app/blob/3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885/defaults/programs.json
 goose	goose	-	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 crush	crush	-	detection-only	https://github.com/herdrdev/herdr-app/blob/3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885/defaults/programs.json
 gemini	gemini	-	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
-mastracode	mastracode	-	missing	https://github.com/herdrdev/herdr-app/blob/3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885/defaults/programs.json
+mastracode	mastracode	-	acp	crates/agents-hub/harnesses.json
 muse	muse	muse-code	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
-command-code	command-code	-	missing	https://github.com/herdrdev/herdr-app/blob/3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885/defaults/programs.json
-prime-agent	prime-agent	prime	missing	https://github.com/herdrdev/herdr-app/blob/3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885/defaults/programs.json
+command-code	command-code	cmdc,commandcode	acp	crates/agents-hub/harnesses.json
+prime-agent	prime-agent	prime	acp	crates/agents-hub/harnesses.json
 ollama	ollama	-	detection-only	https://github.com/herdrdev/herdr-app/blob/3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885/defaults/programs.json
 dsh-tui	dsh-tui	-	detection-only	https://github.com/herdrdev/herdr-app/blob/3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885/defaults/programs.json

@@ -192,7 +192,7 @@ jobs:
           # so the string below is this lane's complete namespace, and it is the
           # distinct prefix (`lint-` versus `tests-`) that isolates the lanes.
           shared-key: lint-${{ hashFiles('Cargo.lock') }}
-          # Both lanes type-check all five workspace crates; without this only
+          # Both lanes type-check all six workspace crates; without this only
           # dependent crates are cached and those artefacts are rebuilt every run.
           cache-workspace-crates: true
           # Only main writes: a pull request's cache lands under refs/pull/<N>/merge,
@@ -212,13 +212,13 @@ jobs:
       - name: Release preflight real-Cargo regression
         run: node --test --test-name-pattern="checks and lists a dependent workspace package with real Cargo offline" tooling/release/release.test.mjs
       # Static manifest rules only: the API diff builds rustdoc JSON for the
-      # current and the baseline tree of every published crate, costs minutes
-      # per crate on a cold cache, and is non-blocking off a release tag. It
-      # blocks in the release workflow before the tag exists.
+      # current and the baseline tree of every published crate, which costs
+      # minutes per crate on a cold cache. PR CI keeps this check fast; the
+      # release workflow's preflight runs the live blocking API diff.
       - name: SemVer policy check
         run: node tooling/semver/check.mjs --static
-      # The published `agents-hub` default build is core-only: no driver SDK may
-      # resolve unless its feature is explicitly enabled.
+      # `agents-hub` enables `default = ["all-drivers"]`; its core-only
+      # (`--no-default-features`) build must still resolve no driver SDK.
       - name: Core-only dependency gate
         run: |
           set -euo pipefail
@@ -544,18 +544,18 @@ jobs:
         with:
           tool: mold
       # A path dependency is never a shared build: `nsh check`/`nsh test` build the
-      # fixture's workspace into `fixtures/agents-hub-consumer/target` (CI runners
-      # land at fixtures/agents-hub-consumer/target/debug/nsh-app-agents-hub-nshm-*),
-      # so that directory — not `~/.nsh/builds`, which only registry and nightly
-      # nshms use — is where the minutes go. The target directory and `~/.cache/nsh`
+      # fixture's workspace into `fixtures/agents-hub-consumer/target`, so that
+      # directory — not `~/.nsh/builds`, which only registry and nightly nshms
+      # use — is where the minutes go. The target directory and `~/.cache/nsh`
       # stay mode-keyed; Cargo registry/git use one mode-less entry because both
       # commands resolve the same locked dependencies. The
       # build key binds the mode (the two legs only ever restore their own command's
       # entry), the debug-zero cache schema, the bytes this job proved (version and
       # archive digest), the Rust compiler that will build the nshm, the fixture's
       # manifest and lock, and the workspace lock — never Rust sources, which Cargo
-      # fingerprints itself. A lock-only change still finds the previous entry
-      # through the prefix restore below, which stops before that last segment.
+      # fingerprints itself. Restore uses only the exact primary key: a prefix
+      # restore across lock changes would seed this run's target with an older
+      # lock's artifacts, which the main save below would then persist again.
       - name: Restore Native Shell Cargo cache
         id: nsh-cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -574,13 +574,6 @@ jobs:
             fixtures/agents-hub-consumer/target
             ~/.cache/nsh
           key: ${{ runner.os }}-nsh2-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('fixtures/agents-hub-consumer/nsh.json', 'fixtures/agents-hub-consumer/nsh.lock', 'Cargo.lock') }}
-          # The prefix ends after the same mode, schema, version, digest and
-          # compiler segments the primary key carries, so the `test` leg can
-          # never restore what `check` saved, and a stable upgrade still starts
-          # cold rather than restoring artefacts another compiler produced. Only
-          # the manifest/lock segment may differ.
-          restore-keys: |
-            ${{ runner.os }}-nsh2-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
       # Each leg executes only the command it is named for. On a fresh runner
       # `nsh test` initializes the target workspace first, so the `test` leg runs
       # one test that initializes it, then builds the `required-features` latency
@@ -608,21 +601,6 @@ jobs:
                 printf 'nshm helper installed: %s\n' \
                   "$PWD/fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture"
               fi
-              runners=()
-              while IFS= read -r -d '' runner; do
-                runners+=("$runner")
-              done < <(find fixtures/agents-hub-consumer -type f \
-                -name 'nsh-app-agents-hub-nshm-*' -perm -100 -print0)
-              printf 'nshm runners found: %d\n' "${#runners[@]}"
-              for runner in "${runners[@]}"; do
-                runner_dir=$(dirname "$runner")
-                dest="$PWD/$runner_dir/nshm-latency-fixture"
-                if [ "$dest" != "$helper" ]; then
-                  install -m 755 "$helper" "$dest"
-                fi
-                printf 'nshm runner: %s\n' "$runner"
-                printf 'nshm helper installed: %s\n' "$dest"
-              done
               cd fixtures/agents-hub-consumer
               nsh test
               ;;
@@ -740,8 +718,16 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      # Workbench runs its release suite; the examples only type-check. One
+      # command per consumer avoids paying for a second full build.
       matrix:
-        consumer: [apps/workbench, examples/mind-viewer-pure-reasoning, examples/mstar-factory-desktop]
+        include:
+          - consumer: apps/workbench
+            command: nsh test --release
+          - consumer: examples/mind-viewer-pure-reasoning
+            command: nsh check
+          - consumer: examples/mstar-factory-desktop
+            command: nsh check
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -785,9 +771,9 @@ jobs:
           read -r _ actual _ <<< "$version"
           [ "$actual" = "${NSH_VERSION#v}" ] ||
             { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
-      - name: Check consumer
+      - name: Run consumer
         working-directory: ${{ matrix.consumer }}
-        run: nsh check
+        run: ${{ matrix.command }}
 
   docs:
     needs: docs-only

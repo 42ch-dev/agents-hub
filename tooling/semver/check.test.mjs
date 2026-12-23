@@ -605,10 +605,76 @@ test('diffs the crates the baseline tag shipped and skips the names it did not p
 
     const diffs = readFileSync(log, 'utf8');
     assert.ok(diffs.includes('-p agents-hub'), 'agents-hub shipped at v0.1.0 and must be diffed');
+    assert.ok(diffs.includes('--all-features'), 'the API diff must cover every feature');
     assert.ok(!diffs.includes('-p agents-hub-nshm'), 'agents-hub-nshm was not published at v0.1.0');
     assert.ok(
       run.stdout.includes('agents-hub-nshm was not published at v0.1.0'),
       run.stdout,
+    );
+  });
+});
+
+test('checks default features separately when they differ from all features', () => {
+  gitRepo(({ root, git, commit }) => {
+    workspace(root);
+    crateToml(root, 'agents-hub', {
+      deps: '',
+      features: 'default = ["all-drivers"]\nacp = []\nall-drivers = ["acp"]',
+    });
+    crateToml(root, 'agents-hub-nshm', {
+      deps: 'agents-hub = { path = "../agents-hub", version = "0.2.0" }\n',
+      features: 'default = []\nacp = ["agents-hub/acp"]',
+    });
+    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
+    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
+    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
+    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+    git('add', '--all');
+    git('commit', '--quiet', '-m', 'release 0.1.0');
+    git('tag', 'v0.1.0');
+    commit('next');
+
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const log = join(root, 'cargo-args.log');
+    writeFileSync(
+      join(bin, 'cargo'),
+      `#!/bin/sh\n[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "$@" >> "${log}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+
+    const run = spawnSync(process.execPath, ['tooling/semver/check.mjs'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    });
+    assert.equal(run.status, 0, run.stderr);
+
+    const lines = readFileSync(log, 'utf8').trim().split('\n');
+    assert.ok(
+      lines.includes(
+        'semver-checks check-release -p agents-hub --baseline-rev v0.1.0 --all-features',
+      ),
+      lines.join('\n'),
+    );
+    assert.equal(
+      lines.some(
+        (line) => line.includes('-p agents-hub ') && line.includes('--default-features'),
+      ),
+      false,
+      'agents-hub default features cover all features; no separate default run',
+    );
+    assert.ok(
+      lines.includes(
+        'semver-checks check-release -p agents-hub-nshm --baseline-rev v0.1.0 --all-features',
+      ),
+      lines.join('\n'),
+    );
+    assert.ok(
+      lines.includes(
+        'semver-checks check-release -p agents-hub-nshm --baseline-rev v0.1.0 --default-features',
+      ),
+      lines.join('\n'),
     );
   });
 });

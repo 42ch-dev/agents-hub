@@ -133,7 +133,7 @@ try {
 - 不提供 PTY、终端 UI 或交互式 TUI 传输层。
 - 不提供托管服务、凭据保管库或 provider 代理；harness 自行持有和保存凭据。
 - Native Shell 边界不提供权限回调，权限策略是封闭的静态模式。
-- 不支持 Windows，也不探测 PowerShell 或 `cmd`。
+- 不支持 Windows 运行时会话，也不探测 PowerShell 或 `cmd`。Windows ACL 可执行文件信任和运行时发现仍 fail-closed（`UNTRUSTED_FILE`）。
 
 ## 双宿主：Rust 与 Native Shell
 
@@ -171,8 +171,8 @@ CI 不执行真实 harness 二进制。带日期的实机验证结果记录在�
 
 ## 操作系统、shell 与 CI
 
-- 代码支持 Linux 和 macOS（`cfg(unix)`）。CI 在 Linux 上运行，并包含 `macos-latest` 任务以覆盖 Unix 进程组与回收路径。当前 CI 触发条件见[宿主与平台](docs/hosts-and-platforms.md)。
-- Windows 目前无法编译，因为进程身份与回收路径依赖 Unix 实现。
+- Linux 和 macOS 支持运行时会话。PR CI 在 Ubuntu Linux（`ubuntu-latest`）上运行；macOS、Windows 与 Nix 通过独立的非 PR 工作流（`macos.yml`、`windows.yml` 和 `nix.yml`）覆盖，触发条件为向 `main` 推送、每日定时任务和手动触发。当前 CI 触发条件见[宿主与平台](docs/hosts-and-platforms.md)。
+- `.github/workflows/windows.yml` 验证 `agents-hub` 在 `windows-latest` 上可编译，并验证 Win32 Job Object 监督与 `Drop` 回收。Windows ACL 可执行文件信任和运行时发现仍 fail-closed（`UNTRUSTED_FILE`），尚未支持。
 - 默认发现流程用纯 Rust 扫描调用方 `PATH`。可选的登录 shell 探测覆盖 `zsh`、`bash` 和 `fish`，并以 `/bin/sh` 作为回退。
 
 ## 桌面 workbench
@@ -181,9 +181,9 @@ CI 不执行真实 harness 二进制。带日期的实机验证结果记录在�
 
 ## 已知限制
 
-- 不支持 Windows，也不提供 PTY 或 TUI 传输。
+- Windows 编译与监督已由非 PR 工作流覆盖，但 Windows 运行时会话仍不受支持，因为可执行文件 ACL 信任和发现会 fail-closed（`UNTRUSTED_FILE`）。不提供 PTY 或 TUI 传输。
 - 面向无 Rust 入口的 Native Shell 应用的独立 `agents-hub-nshm-testing` crate 计划在未来版本发布，目前尚未发布。
-- `flake.nix` 固定了 fenix Rust `1.97.0` 工具链源，但未提交 `flake.lock`，`nix develop` 仍是未经验证的可选工具。
+- `flake.nix` 固定了 fenix Rust `1.97.0` 工具链源并提交了 `flake.lock`；独立的非 PR `nix.yml` 工作流在 Ubuntu Linux 上校验锁定元数据、flake 检查和开发 shell。`nix develop` 仍是 PR CI 之外的可选工具。
 
 ## 文档
 

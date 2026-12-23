@@ -397,7 +397,7 @@ library crates; they are listed apart from the published crate notes.
 
 - The desktop Workbench (`apps/workbench`, Native Shell 0.10 app
   `dev.42ch.agents-hub.workbench`) uses unified `hub.inspectProfile(runtime, profile)`,
-  `HostAuthStatus`, capability-driven model selection and the removed
+  capability-driven model selection and the removed
   `ack`/`deadlineMs` contracts; it opens `StructuredShot` sessions with explicit
   `timeoutMs: 30_000` so structured tasks do not become unbounded when `deadlineMs` is
   removed.

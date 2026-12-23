@@ -213,10 +213,22 @@ function createNshFixture() {
   mkdirSync(join(root, "apps/workbench"), { recursive: true });
   writeFileSync(
     join(root, "apps/workbench/nsh.json"),
-    nshJson("agents-hub-nshm", {
-      path: "../../crates/b",
-      features: ["fixture"],
-    }),
+    `{
+  "name": "fixture-app",
+  "version": "1.0.0",
+  "locales": ["en", "zh-CN"],
+  "dependencies": {
+    "agents-hub-nshm": {
+      "path": "../../crates/b",
+      "features": ["fixture"]
+    },
+    "agents-hub-dev": {
+      "path": "../../crates/a",
+      "version": "0.1.0"
+    }
+  }
+}
+`,
   );
   writeFileSync(
     join(root, "apps/workbench/nsh.lock"),
@@ -226,6 +238,12 @@ function createNshFixture() {
         version: "0.1.0",
         path: "../../crates/b",
         module: "fixture",
+      },
+      {
+        name: "agents-hub-dev",
+        version: "0.1.0",
+        path: "../../crates/a",
+        module: "fixture-dev",
       },
     ]),
   );
@@ -539,7 +557,14 @@ describe("release workflow", () => {
     assert.doesNotMatch(preflight, /secrets\.|CARGO_REGISTRY_TOKEN/);
     assert.deepEqual(jobRunCommands(preflight), [
       "./tooling/release/preflight-publish.sh",
+      "node tooling/semver/check.mjs --blocking",
     ]);
+    assert.match(
+      preflight,
+      /uses: taiki-e\/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2/,
+    );
+    assert.match(preflight, /^ {10}tool: cargo-semver-checks$/m);
+    assert.match(preflight, /^ {10}fetch-depth: 0$/m);
     assert.match(
       preflight,
       /^ {10}persist-credentials: false$/m,
@@ -1384,7 +1409,7 @@ describe("bump-version", () => {
     assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before);
   });
 
-  it("rewrites nsh.json dependency and nsh.lock package versions", () => {
+  it("rewrites both nsh dependencies while preserving compact nsh.json arrays", () => {
     const root = createNshFixture();
     const unrelatedJson = readFileSync(join(root, "examples/other/nsh.json"), "utf8");
     const unrelatedLock = readFileSync(join(root, "examples/other/nsh.lock"), "utf8");
@@ -1397,14 +1422,24 @@ describe("bump-version", () => {
       version: "0.2.0",
       features: ["fixture"],
     });
-    assert.equal(nshJson, `${JSON.stringify(JSON.parse(nshJson), null, 2)}\n`);
+    assert.deepEqual(JSON.parse(nshJson).dependencies["agents-hub-dev"], {
+      path: "../../crates/a",
+      version: "0.2.0",
+    });
+    assert.match(nshJson, /^  "locales": \["en", "zh-CN"\],$/m);
+    assert.match(nshJson, /^      "features": \["fixture"\]$/m);
+    assert.equal(nshJson.includes('"0.1.0"'), false);
 
-    const nshLock = JSON.parse(readFileSync(join(root, "apps/workbench/nsh.lock"), "utf8"));
-    assert.equal(nshLock.packages[0].version, "0.2.0");
-    assert.equal(
-      readFileSync(join(root, "apps/workbench/nsh.lock"), "utf8"),
-      `${JSON.stringify(nshLock, null, 2)}\n`,
+    const nshLockText = readFileSync(join(root, "apps/workbench/nsh.lock"), "utf8");
+    const nshLock = JSON.parse(nshLockText);
+    assert.deepEqual(
+      nshLock.packages.map((entry) => [entry.name, entry.version]),
+      [
+        ["agents-hub-nshm", "0.2.0"],
+        ["agents-hub-dev", "0.2.0"],
+      ],
     );
+    assert.equal(nshLockText, `${JSON.stringify(nshLock, null, 2)}\n`);
 
     assert.equal(readFileSync(join(root, "examples/other/nsh.json"), "utf8"), unrelatedJson);
     assert.equal(readFileSync(join(root, "examples/other/nsh.lock"), "utf8"), unrelatedLock);
@@ -1602,7 +1637,7 @@ Migration notes for the release.
     );
   });
 
-  it("preserves an existing stable section instead of replacing its curated body", () => {
+  it("returns an existing non-empty section verbatim when --preserve matches", () => {
     const existing = `# Changelog
 
 ## [0.2.0] - 2026-12-05
@@ -1632,15 +1667,11 @@ Curated release notes.
 ### Added
 
 - Prepared change.
-
-### Fixed
-
-- Late fix.
 `,
     );
   });
 
-  it("adds only the new entries inside an existing generated group", () => {
+  it("skips generated merging for a preserved section", () => {
     const existing = `# Changelog
 
 ## [0.2.0] - 2026-12-05
@@ -1670,13 +1701,11 @@ Curated release notes.
 ### Added
 
 - Prepared change.
-
-- Late change.
 `,
     );
   });
 
-  it("does not treat a prefix-sharing entry as already present", () => {
+  it("does not merge generated entries into a preserved section", () => {
     const existing = `# Changelog
 
 ## [0.2.0] - 2026-12-05
@@ -1701,13 +1730,116 @@ Curated release notes.
 ### Fixed
 
 - Fix authentication bypass.
-
-- Fix authentication
 `,
     );
     assert.equal(rendered.match(/### Fixed/g).length, 1);
     assert.equal(rendered.match(/- Fix authentication bypass\./g).length, 1);
-    assert.equal(rendered.match(/^- Fix authentication$/gm).length, 1);
+    assert.equal(rendered.match(/^- Fix authentication$/gm), null);
+  });
+
+  it("folds the curated Unreleased body into a preserved authored section", () => {
+    const existing = `# Changelog
+
+## [Unreleased]
+
+Curated migration note.
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+`;
+    const rendered = renderRelease(existing, "0.2.0", {
+      section:
+        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n### Fixed\n\n- Late fix.",
+      body: "Curated migration note.",
+      date: "2026-12-06",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+
+Curated migration note.
+`,
+    );
+    assert.ok(!rendered.includes("Late fix"));
+  });
+
+  it("folds the prepared core notes into a preserved prerelease section", () => {
+    const existing = `# Changelog
+
+## [0.2.0-alpha.1] - 2026-12-05
+
+Prerelease curated note.
+
+## [0.2.0] - 2026-12-04
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+`;
+    const rendered = renderRelease(existing, "0.2.0-alpha.1", {
+      section: "## [0.2.0-alpha.1] - 2026-12-06\n\n### Fixed\n\n- Late fix.",
+      body: null,
+      date: "2026-12-06",
+      header: "# Changelog",
+      core: "0.2.0",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0-alpha.1] - 2026-12-05
+
+Prerelease curated note.
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+
+## [0.2.0] - 2026-12-04
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+`,
+    );
+    assert.ok(!rendered.includes("Late fix"));
+  });
+
+  it("regenerates a preserved placeholder section instead of treating it as authored", () => {
+    assert.equal(
+      withCuratedBody(
+        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Late change.",
+        "0.2.0",
+        {
+          body: null,
+          date: "2026-12-06",
+          keep: "## [0.2.0] - 2026-12-05\n\n_No user-visible changes._\n",
+        },
+      ),
+      "## [0.2.0] - 2026-12-05\n\n### Added\n\n- Late change.\n",
+    );
   });
 
   it("injects the curated body under the new heading, before generated groups", () => {
@@ -1838,6 +1970,69 @@ Hand-written curated body.
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /no prepared "## \[0\.2\.0\]" section/);
     assert.equal(readFileSync(join(root, "CHANGELOG.md"), "utf8"), before);
+  });
+
+  it("skips git-cliff when --preserve finds a non-empty section", () => {
+    const root = createFixture();
+    const result = spawnSync(
+      process.execPath,
+      [join(SCRIPT_DIR, "render-changelog.mjs"), "0.1.1", "--preserve"],
+      {
+        cwd: root,
+        env: { ...process.env, AGENTS_HUB_REPO_ROOT: root, PATH: "" },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(
+      readFileSync(join(root, "CHANGELOG.md"), "utf8"),
+      `# Changelog
+
+## [0.1.1] - 2026-01-02
+
+### Fixed
+
+- Something.
+
+## [0.1.0] - 2026-01-01
+
+### Added
+
+- Initial.
+`,
+     );
+   });
+
+  it("runs git-cliff when --preserve matches only a placeholder section", () => {
+    const root = createFixture();
+    writeFileSync(
+      join(root, "CHANGELOG.md"),
+      `# Changelog
+
+## [Unreleased]
+
+## [0.1.1] - 2026-01-02
+
+_No user-visible changes._
+
+## [0.1.0] - 2026-01-01
+
+### Added
+
+- Initial.
+`,
+    );
+    const result = spawnSync(
+      process.execPath,
+      [join(SCRIPT_DIR, "render-changelog.mjs"), "0.1.1", "--preserve"],
+      {
+        cwd: root,
+        env: { ...process.env, AGENTS_HUB_REPO_ROOT: root, PATH: "" },
+        encoding: "utf8",
+      },
+    );
+    assert.notEqual(result.status, 0, "placeholder must not skip git-cliff");
+    assert.match(result.stderr, /git-cliff failed/);
   });
 
   it("leaves no scratch directory behind when git-cliff fails", () => {
@@ -2108,7 +2303,7 @@ describe("git-cliff", () => {
     assert.doesNotMatch(rendered.stdout, /Merge plan integration/);
   });
 
-  it("groups commits into published crates, docs, internal and workbench sections", { skip }, () => {
+  it("groups commits into published crates, docs and workbench sections and skips internal ones", { skip }, () => {
     assert.ok(
       available,
       "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed; install git-cliff@2",
@@ -2164,7 +2359,8 @@ describe("git-cliff", () => {
     assert.match(groupSection("agents-hub"), /Kernel capability/);
     assert.match(groupSection("agents-hub-nshm"), /Shell transport/);
     assert.match(groupSection("Documentation"), /Clarify quickstart/);
-    const internal = groupSection("Internal");
+    assert.match(groupSection("Workbench and examples"), /Desktop panel/);
+    assert.doesNotMatch(stdout, /^### Internal$/m);
     for (const subject of [
       "Record internal decision",
       "Capture lessons",
@@ -2172,8 +2368,7 @@ describe("git-cliff", () => {
       "Refine specification",
       "Add coverage",
     ]) {
-      assert.match(internal, new RegExp(subject));
+      assert.doesNotMatch(stdout, new RegExp(subject));
     }
-    assert.match(groupSection("Workbench and examples"), /Desktop panel/);
   });
 });

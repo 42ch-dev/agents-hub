@@ -32,7 +32,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `AllowAll` and `Default`; NSHM literals are `denyAll`, `allowAll` and `default`,
   with no JavaScript permission callback. `Default` is accepted by every driver:
   ACP fails closed by selecting a reject option, or cancelling when no reject option
-  is offered; native drivers preserve host/SDK default behavior. `SessionProfile` is
+  is offered; Codex sets `approval_policy: OnRequest` and declines or denies requests
+  under both `DenyAll` and `Default`; drivers without permission routing preserve
+  host/SDK default behavior. `SessionProfile` is
   closed to `Agentic`,
   `PureReasoning` and `StructuredShot`, with `SessionProfile::ALL` in that
   order and stable snake_case literals `agentic`, `pure_reasoning` and
@@ -328,8 +330,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `UNSUPPORTED` unless the driver's `support().resume` / `support().mcp_injection`
   is `Supported`; `PermissionMode::AllowAll` on an agentic session requires
   `permission_policy`, and `PermissionMode::Default` is accepted for every profile;
-  ACP fails closed by rejecting or cancelling, while native drivers preserve host/SDK
-  default behavior; requested servers live
+  ACP fails closed by rejecting or cancelling, Codex declines or denies requests under
+  both `DenyAll` and `Default`, and drivers without permission routing preserve
+  host/SDK default behavior; requested servers live
   only in `SessionOptions.mcp_servers`; there is no second session contract.
   Refusal messages and source chains never retain raw peer or SDK error values
   that could echo tokens or MCP config. MCP specs and NSHM views carry key names
