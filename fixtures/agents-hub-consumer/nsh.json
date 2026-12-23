@@ -6,7 +6,7 @@
   "dependencies": {
     "agents-hub-nshm": {
       "path": "../../crates/agents-hub-nshm",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "features": [
         "acp",
         "codex"
@@ -14,7 +14,7 @@
     },
     "agents-hub-dev": {
       "path": "../../crates/agents-hub-dev",
-      "version": "0.1.0"
+      "version": "0.1.1"
     }
   }
 }
