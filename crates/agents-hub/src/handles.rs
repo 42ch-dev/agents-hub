@@ -196,6 +196,7 @@ pub(crate) fn trusted_file_chain(path: &Path, uid: u32) -> Result<(PathBuf, File
     Err("shebang interpreter chain exceeds four files".to_owned())
 }
 
+#[cfg(unix)]
 fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     if !metadata.is_file() {
@@ -210,11 +211,31 @@ fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     validate_owner(metadata.uid(), uid)
 }
 
+#[cfg(not(unix))]
+fn validate_mode(metadata: &fs::Metadata, _uid: u32) -> Result<(), String> {
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub(crate) fn validate_owner(owner: u32, caller: u32) -> Result<(), String> {
     if owner != 0 && owner != caller {
         return Err("foreign owner".to_owned());
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn current_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+// Non-Unix platforms have no euid; validate_mode does not consult it.
+#[cfg(not(unix))]
+pub(crate) fn current_uid() -> u32 {
+    0
 }
 
 const SHEBANG_LINE_LIMIT: usize = 4096;
@@ -310,7 +331,7 @@ impl VerifiedRuntime {
                 })
             })
             .transpose()?;
-        let uid = rustix::process::geteuid().as_raw();
+        let uid = current_uid();
         let (canonical, file_id) =
             trusted_file_chain(path, uid).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
         Ok(Self {
@@ -411,7 +432,7 @@ impl RuntimeRegistry {
     /// canonical path or file identity no longer matches verification.
     pub fn revalidate(&self, handle: &RuntimeHandle) -> Result<(), Refused> {
         let runtime = self.resolve(handle)?;
-        let uid = rustix::process::geteuid().as_raw();
+        let uid = current_uid();
         let (canonical, file_id) = trusted_file_chain(&runtime.canonical, uid)
             .map_err(|_| Refused::from(Refusal::UntrustedFile))?;
         if canonical != runtime.canonical || file_id != runtime.file_id {

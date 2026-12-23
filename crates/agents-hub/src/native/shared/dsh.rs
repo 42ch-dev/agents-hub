@@ -183,13 +183,18 @@ impl Default for Timeouts {
 }
 
 fn create_run_dir() -> Result<PathBuf, Refused> {
-    use std::os::unix::fs::DirBuilderExt;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let base = std::env::temp_dir();
     for _ in 0..100 {
         let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = base.join(format!("dsh-attempt-{}-{nonce}", std::process::id()));
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => break,
@@ -1613,12 +1618,14 @@ mod tests {
     use super::*;
 
     fn verified_script(dir: &Path, name: &str, body: &str) -> VerifiedRuntime {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = dir.join(name);
         std::fs::write(&path, body).expect("write script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod script");
+        }
         VerifiedRuntime::verify(
             "dsh".to_owned(),
             vec![crate::ProfileBinding {

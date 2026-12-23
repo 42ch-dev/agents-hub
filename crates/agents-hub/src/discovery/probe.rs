@@ -116,7 +116,7 @@ impl ProbeEnv {
         Self {
             shell: PathBuf::from(shell),
             home,
-            uid: rustix::process::geteuid().as_raw(),
+            uid: crate::handles::current_uid(),
             deadline: Duration::from_secs(5),
             env,
         }
@@ -608,7 +608,9 @@ pub(crate) fn trusted_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), S
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
 
     use super::*;
@@ -624,6 +626,7 @@ mod tests {
         vec!["ke-shell".to_owned()]
     }
 
+    #[cfg(unix)]
     #[test]
     fn trusted_file_rejects_non_regular_non_executable_and_writable_files() {
         let temp = tempfile::tempdir().expect("temporary directory");
@@ -664,6 +667,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn ownership_predicate_accepts_root_and_rejects_foreign_nonroot() {
         use crate::handles::validate_owner;
@@ -679,6 +683,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn trusted_file_ownership_is_independent_of_the_runner() {
         use std::os::unix::fs::MetadataExt;
@@ -707,6 +712,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn trusted_file_parses_only_the_first_shebang_line() {
         let temp = tempfile::tempdir().expect("temporary directory");
@@ -734,6 +740,7 @@ mod tests {
         assert!(trusted_file(&non_utf8_body, current_uid()).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn trusted_file_rejects_shebang_chains_longer_than_four_files() {
         let temp = tempfile::tempdir().expect("temporary directory");
@@ -756,6 +763,7 @@ mod tests {
         assert!(error.contains("chain exceeds four files"), "{error}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn trusted_file_uses_the_retargeted_canonical_file() {
         use std::os::unix::fs::symlink;
@@ -781,10 +789,12 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn current_uid() -> u32 {
         ProbeEnv::current().uid
     }
 
+    #[cfg(unix)]
     #[test]
     fn finish_batch_accepts_cleanly_framed_output() {
         let frame = frame();
@@ -808,6 +818,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn finish_batch_fails_when_shell_exits_nonzero_after_begin() {
         let frame = frame();
@@ -905,6 +916,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn observe_descendant_alive(pid: u32) -> Result<bool, String> {
         let output = std::process::Command::new("/bin/ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -936,6 +948,7 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
     #[test]
     fn observe_descendant_alive_requires_ps_and_distinguishes_live_and_missing_pids() {
         assert!(
@@ -948,6 +961,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn finish_batch_fails_when_end_sentinel_is_missing() {
         let frame = frame();
@@ -969,6 +983,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn probe_env(home: &Path, deadline: Duration) -> ProbeEnv {
         ProbeEnv {
             shell: PathBuf::from("/bin/sh"),
@@ -1004,6 +1019,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_shell_searches_env_path_then_fixed_directories() {
         let dir = tempfile::tempdir().expect("temporary directory");
@@ -1035,6 +1051,7 @@ mod tests {
         assert_eq!(resolve_shell(ProbeShell::Sh, &env), Some(expected));
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_shell_skips_non_executable_and_untrusted_candidates() {
         let dir = tempfile::tempdir().expect("temporary directory");

@@ -1658,13 +1658,18 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
 }
 
 fn create_run_dir() -> Result<PathBuf, Refused> {
-    use std::os::unix::fs::DirBuilderExt;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let base = std::env::temp_dir();
     for _ in 0..100 {
         let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
         let run_dir = base.join(format!("omp-run-{}-{nonce}", std::process::id()));
-        match std::fs::DirBuilder::new().mode(0o700).create(&run_dir) {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&run_dir) {
             Ok(()) => return Ok(run_dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => break,

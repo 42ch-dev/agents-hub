@@ -159,7 +159,7 @@ fn trusted_absolute_program(program: &str) -> bool {
     if !std::path::Path::new(program).is_absolute() {
         return true;
     }
-    let uid = rustix::process::geteuid().as_raw();
+    let uid = crate::handles::current_uid();
     crate::handles::trusted_file_chain(std::path::Path::new(program), uid).is_ok()
 }
 

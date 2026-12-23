@@ -802,7 +802,7 @@ pub(crate) async fn run(
     _leader_observation_failed: bool,
     request: ReclaimRequest,
 ) -> ReclaimProof {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     let poll = request.budget.poll.max(Duration::from_millis(1));
     let cleanup = match tokio::process::Command::new(taskkill_path())

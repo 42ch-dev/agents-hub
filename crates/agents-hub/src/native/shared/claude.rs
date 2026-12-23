@@ -924,11 +924,13 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_failure_removes_private_mcp_config() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir().expect("temp root");
         let executable = root.path().join("claude-fixture");
         fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("write executable");
+        #[cfg(unix)]
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("executable mode");
         let verified = VerifiedRuntime::verify(
@@ -1006,6 +1008,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_utf8_temp_base_is_rejected_without_lossy_path() {
         use std::ffi::OsStr;
