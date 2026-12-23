@@ -54,7 +54,7 @@ mod views;
 use events::EventMapper;
 pub use events::{FrameView, StatusMessage};
 pub use session::Session;
-use session::{FrameBudget, JsFrameSink};
+use session::{FRAME_CHANNEL_CAPACITY, FrameBudget, JsFrameSink};
 pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
     ClientInfoView, ContractView, DestinationView, DiscoveryView, HostAuthStatus, McpServerView,
@@ -488,7 +488,7 @@ impl AgentsHub {
                 };
             }
         };
-        let (sender, mut receiver) = mpsc::channel(64);
+        let (sender, mut receiver) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1594,7 +1594,7 @@ mod tests {
 
     #[test]
     fn sink_maps_every_frame_without_dropping_events() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(FRAME_CHANNEL_CAPACITY);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1656,7 +1656,7 @@ mod tests {
 
     #[test]
     fn concurrent_producers_publish_in_sequence_order() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(FRAME_CHANNEL_CAPACITY);
         let sink = Arc::new(std::sync::Mutex::new(JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1669,7 +1669,7 @@ mod tests {
             let barrier = barrier.clone();
             threads.push(std::thread::spawn(move || {
                 barrier.wait();
-                for _ in 0..8 {
+                for _ in 0..16 {
                     sink.lock()
                         .expect("sink lock")
                         .push(TurnFrame::Text {
@@ -1687,28 +1687,26 @@ mod tests {
         while let Ok(frame) = receiver.try_recv() {
             sequences.push(frame.seq());
         }
-        assert_eq!(sequences, (1..=64).collect::<Vec<_>>());
+        assert_eq!(sequences, (1..=128).collect::<Vec<_>>());
     }
 
     #[test]
     fn sink_delivers_burst_and_closure_refusal() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(FRAME_CHANNEL_CAPACITY);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
         };
+        for _ in 0..128 {
+            sink.push(TurnFrame::Text {
+                delta: "burst".to_owned(),
+            })
+            .expect("burst frame");
+        }
         let mut sequences = Vec::new();
-        for _ in 0..2 {
-            for _ in 0..64 {
-                sink.push(TurnFrame::Text {
-                    delta: "burst".to_owned(),
-                })
-                .expect("burst frame");
-            }
-            while let Ok(frame) = receiver.try_recv() {
-                sequences.push(frame.seq());
-            }
+        while let Ok(frame) = receiver.try_recv() {
+            sequences.push(frame.seq());
         }
         assert_eq!(sequences, (1..=128).collect::<Vec<_>>());
         drop(receiver);
@@ -1724,7 +1722,7 @@ mod tests {
 
     #[test]
     fn sink_refuses_turn_budget_overflow() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+        let (sender, _receiver) = tokio::sync::mpsc::channel(FRAME_CHANNEL_CAPACITY);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1735,7 +1733,6 @@ mod tests {
                 delta: String::new(),
             })
             .expect("within frame budget");
-            receiver.try_recv().expect("frame drained");
         }
         assert_eq!(
             sink.push(TurnFrame::Text {
@@ -1745,41 +1742,6 @@ mod tests {
             .code,
             Refusal::ProtocolError
         );
-    }
-
-    #[test]
-    fn sink_reports_full_and_closed_refusals() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
-        let mut sink = JsFrameSink {
-            sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
-        };
-        for _ in 0..64 {
-            sink.push(TurnFrame::Text {
-                delta: "fill".to_owned(),
-            })
-            .expect("frame within channel capacity");
-        }
-        let error = sink
-            .push(TurnFrame::Text {
-                delta: "overflow".to_owned(),
-            })
-            .expect_err("full channel must refuse");
-        assert_eq!(error.code, Refusal::ProtocolError);
-        assert!(
-            error.message.contains("full"),
-            "unexpected message: {}",
-            error.message
-        );
-        receiver.try_recv().expect("drain one frame");
-        drop(receiver);
-        let error = sink
-            .push(TurnFrame::Text {
-                delta: "closed".to_owned(),
-            })
-            .expect_err("closed channel must refuse");
-        assert_eq!(error.code, Refusal::Cancelled);
     }
 
     #[test]

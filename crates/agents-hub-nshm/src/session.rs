@@ -132,7 +132,7 @@ impl Session {
         }
         let (session, profile) = this.with(|value| (value.session.clone(), value.profile));
         let request = Self::prepare_turn(&session, profile, request).await?;
-        let (sender, mut receiver) = mpsc::channel(64);
+        let (sender, mut receiver) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -278,6 +278,9 @@ impl Session {
     }
 }
 
+/// Bounded frame queue sized to the per-turn frame budget so no valid burst can fill it.
+pub(crate) const FRAME_CHANNEL_CAPACITY: usize = MAX_FRAMES_PER_TURN;
+
 #[derive(Default)]
 pub(crate) struct FrameBudget {
     frames: usize,
@@ -304,6 +307,8 @@ impl FrameSink for JsFrameSink {
         budget.frames = frames;
         budget.bytes = total_bytes;
         drop(budget);
+        // The channel accepts MAX_FRAMES_PER_TURN frames, so the budget above makes
+        // `Full` unreachable for one turn; keep it a deterministic protocol failure.
         match self.sender.try_send(frame) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(Refusal::Cancelled.into()),
