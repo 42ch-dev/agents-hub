@@ -3,7 +3,7 @@ import { AgentsHub } from "agents-hub";
 import type { FrameView, RuntimeView, Session } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
 async function openHub() {
-  return (await DevAgentsHub.open()) as unknown as AgentsHub;
+  return DevAgentsHub.open();
 }
 
 
@@ -49,7 +49,9 @@ test("opaque discovery and real-driver PureReasoning refusal", async () => {
   const app = await open("./App.tsx");
   const hub = await openHub();
   const discovery = await hub.discover();
-  const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted" && runtime.entry !== "fixture-latency-process").slice(0, 2);
+  const real = discovery.runtimes.filter(
+    (runtime) => runtime.entry !== "fixture-scripted" && runtime.entry !== "fixture-latency-process",
+  );
   const refusals = [];
   expect(Object.keys(discovery).sort()).toEqual(["adaptations", "notInstalled", "probeFailed", "runtimes", "spellings", "untrusted"]);
   for (const runtime of discovery.runtimes) {
@@ -57,16 +59,26 @@ test("opaque discovery and real-driver PureReasoning refusal", async () => {
   }
   if (real.length > 0) {
     for (const runtime of real) {
+      let pureReady = false;
       try {
-        await hub.openSession(runtime, { profile: "pure_reasoning" });
-      } catch (error) {
-        refusals.push(AgentsHub.parseRefusal(error));
+        pureReady = hub.inspectProfile(runtime, "pure_reasoning").status === "ready";
+      } catch {
+        pureReady = false;
       }
-    }
-    expect(refusals.length).toBe(real.length);
-    for (const refusal of refusals) {
+      if (pureReady) {
+        console.log(`REAL_PURE_REASONING_SUPPORTED entry=${runtime.entry}`);
+        continue;
+      }
+      let refusal = null;
+      try {
+        const session = await hub.openSession(runtime, { profile: "pure_reasoning" });
+        await session.close();
+      } catch (error) {
+        refusal = AgentsHub.parseRefusal(error);
+      }
       expect(Object.keys(refusal ?? {}).sort()).toEqual(["code", "message"]);
       expect(refusal?.code).toBe("UNSUPPORTED");
+      refusals.push(refusal);
     }
   } else {
     console.log("REAL_RUNTIME_SKIPPED reason=no-real-runtime-discovered");

@@ -109,17 +109,15 @@ test("real process driver stream/cancel latency", async () => {
     expect(outcome.stop.reason).toBe("cancelled");
     expect(report.cancelNs).toBeDefined();
     expect(report.cancelNs).not.toBeNull();
-    const delayed = await measuredTurn(session, JSON.stringify({ hang: true, cancel_delay_ms: 50 }), true);
-    expect(delayed.outcome.stop.reason).toBe("cancelled");
-    expect(delayed.report.cancelNs).toBeDefined();
-    expect(delayed.report.cancelNs).not.toBeNull();
-    expect(delayed.report.cancelNs!).toBeGreaterThanOrEqual(50_000_000);
-    expect(report.cancelNs).toBeDefined();
-    expect(report.cancelNs).not.toBeNull();
     cancel.push({ ns: [report.cancelNs!] });
     emit("cancel", index, 0, [report.cancelNs!]);
-
   }
+
+  const delayed = await measuredTurn(session, JSON.stringify({ hang: true, cancel_delay_ms: 50 }), true);
+  expect(delayed.outcome.stop.reason).toBe("cancelled");
+  expect(delayed.report.cancelNs).toBeDefined();
+  expect(delayed.report.cancelNs).not.toBeNull();
+  expect(delayed.report.cancelNs!).toBeGreaterThanOrEqual(50_000_000);
 
   const streamStats = summary(stream);
   const boundaryStats = summary(boundarySamples);

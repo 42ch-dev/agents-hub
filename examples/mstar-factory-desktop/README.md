@@ -33,8 +33,10 @@ The default prompt is `'{"frames":2}'`. If you omit `mode`, the contract omits
 `UNSUPPORTED` before spawning. When `mcpServers` is provided and non-empty, it is
 passed through on `ContractView.mcpServers`.
 
-If the turn fails, `runForemanTurn` still calls `session.close()`. A close failure is
-attached to the original error as `closeError`, and the turn error is rethrown.
+`runForemanTurn` delegates the session lifecycle to `hub.runOnce`, which opens the
+session, runs one turn, and always closes it. `runOnce` rejects with the turn error
+when the turn fails (after still closing the session), or with the close error when
+the turn succeeds and closing fails.
 
 ## MCP support and `injectMcp()`
 
@@ -59,7 +61,7 @@ checks `capabilities.mcpInjection`, throws `McpInjectionRefusal` with code
 
 `foreman-turn.test.tsx` runs with `nsh test --release` and covers:
 
-- scripted `allowAll` and `denyAll` decisions, turn errors, close-failure propagation, and reclaim proof fields.
+- scripted `allowAll` and `denyAll` decisions, turn errors, and reclaim proof fields.
 - discovered real runtimes reporting `mcpInjection` in parity with their declared support, refusing `allowAll` where `permissionPolicy` is `false`, and refusing unadmitted `pure_reasoning` profiles.
 - an installed Codex runtime completing probe, opening and closing an `allowAll` agentic session without sending a model prompt, and returning a `ReclaimProofView` with zero survivors.
 - logging `SKIPPED_NO_RUNTIME` when no installed Codex runtime is discovered.
