@@ -2123,6 +2123,7 @@ mod tests {
                 consent: None,
                 prompt: "hello".to_owned(),
                 output_schema: None,
+                instructions: None,
             },
             None,
         )
@@ -2160,6 +2161,7 @@ mod tests {
                 consent: None,
                 prompt: "hello".to_owned(),
                 output_schema: None,
+                instructions: None,
             },
             None,
         )
@@ -2359,6 +2361,7 @@ mod tests {
                 consent: None,
                 prompt: r#"{"task":true}"#.to_owned(),
                 output_schema: None,
+                instructions: None,
             },
         )
         .await
@@ -2372,6 +2375,7 @@ mod tests {
                 consent: None,
                 prompt: r#"{"task":true}"#.to_owned(),
                 output_schema: Some(json!({"type": "object"})),
+                instructions: None,
             },
         )
         .await
@@ -2396,6 +2400,7 @@ mod tests {
                 consent: None,
                 prompt: "{}".to_owned(),
                 output_schema: None,
+                instructions: None,
             },
         )
         .await
@@ -2409,6 +2414,7 @@ mod tests {
                 consent: None,
                 prompt: "hello".to_owned(),
                 output_schema: None,
+                instructions: None,
             },
         )
         .await
@@ -2510,6 +2516,7 @@ mod tests {
                 consent: None,
                 prompt: "hang".to_owned(),
                 output_schema: None,
+                instructions: None,
             },
         )
         .await
@@ -2936,6 +2943,7 @@ done
             consent,
             prompt: r#"{"hello":"world"}"#.to_owned(),
             output_schema: Some(serde_json::json!({"type": "object"})),
+            instructions: None,
         }
     }
 

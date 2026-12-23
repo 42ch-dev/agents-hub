@@ -65,7 +65,10 @@ impl Session {
         let invalid = || refusal_to_js_error(Refused::from(Refusal::InvalidInput));
         let request = match profile {
             SessionProfileView::Agentic => {
-                if request.consent.is_some() || request.output_schema.is_some() {
+                if request.consent.is_some()
+                    || request.output_schema.is_some()
+                    || request.instructions.is_some()
+                {
                     return Err(invalid());
                 }
                 TurnRequest::Agentic {
@@ -87,11 +90,12 @@ impl Session {
                         request.prompt,
                         request.output_schema.unwrap_or(Value::Null),
                     )
-                    .map_err(refusal_to_js_error)?,
+                    .map_err(refusal_to_js_error)?
+                    .with_instructions(request.instructions),
                 )
             }
             SessionProfileView::StructuredShot => {
-                if request.consent.is_some() {
+                if request.consent.is_some() || request.instructions.is_some() {
                     return Err(invalid());
                 }
                 let output_schema = request.output_schema.ok_or_else(invalid)?;
@@ -443,6 +447,7 @@ mod tests {
                 consent: None,
                 prompt: prompt.clone(),
                 output_schema: Some(output_schema.clone()),
+                instructions: None,
             },
         )
         .await
@@ -466,6 +471,7 @@ mod tests {
             }),
             prompt: "{}".to_owned(),
             output_schema: None,
+            instructions: None,
         };
         let driver = |support| {
             Arc::new(GatedDriver {
@@ -492,5 +498,54 @@ mod tests {
                 .await
                 .expect_err("unsupported PureReasoning session must attest");
         assert_eq!(error.code(), Some("UNSUPPORTED"));
+    }
+
+    #[tokio::test]
+    async fn prepare_turn_forwards_pure_instructions_and_rejects_other_profiles() {
+        let driver = || {
+            Arc::new(GatedDriver {
+                cancel_entered: Arc::new(Notify::new()),
+                close_entered: Arc::new(Notify::new()),
+                release_cancel: Arc::new(Notify::new()),
+                release_close: Arc::new(Notify::new()),
+                pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
+            }) as Arc<dyn DriverSession>
+        };
+        let pure = TurnRequestView {
+            profile: Some(SessionProfileView::PureReasoning),
+            consent: Some(crate::views::DestinationView {
+                provider: "test".to_owned(),
+                model_id: "test-model".to_owned(),
+                api: "test".to_owned(),
+                base_url: "https://test.invalid".to_owned(),
+            }),
+            prompt: "{}".to_owned(),
+            output_schema: None,
+            instructions: Some("caller @ instruction".to_owned()),
+        };
+        let prepared = Session::prepare_turn(&driver(), SessionProfileView::PureReasoning, pure)
+            .await
+            .expect("pure request with instructions prepares");
+        let TurnRequest::PureReasoning(pure) = prepared else {
+            panic!("expected PureReasoning request");
+        };
+        assert_eq!(pure.instructions.as_deref(), Some("caller @ instruction"));
+
+        for profile in [
+            SessionProfileView::Agentic,
+            SessionProfileView::StructuredShot,
+        ] {
+            let request = TurnRequestView {
+                profile: Some(profile),
+                consent: None,
+                prompt: r#"{"task":true}"#.to_owned(),
+                output_schema: Some(json!({"type": "object"})),
+                instructions: Some("nope".to_owned()),
+            };
+            let error = Session::prepare_turn(&driver(), profile, request)
+                .await
+                .expect_err("instructions are rejected outside PureReasoning");
+            assert_eq!(error.code(), Some("INVALID_INPUT"));
+        }
     }
 }

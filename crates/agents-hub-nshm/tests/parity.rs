@@ -1425,6 +1425,11 @@ const PAIRS: &[Pair] = &[
                 output_schema,
                 "outputSchema?: unknown | null"
             ),
+            field!(
+                agents_hub_nshm::TurnRequestView,
+                instructions,
+                "instructions?: string | null"
+            ),
         ],
     ),
     Pair::method(
@@ -2508,6 +2513,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<agents_hub_nshm::DestinationView> = &view.consent;
         let _: &String = &view.prompt;
         let _: &Option<serde_json::Value> = &view.output_schema;
+        let _: &Option<String> = &view.instructions;
     };
     let _ = |view: &agents_hub_nshm::OpenOptions| {
         let _: &Option<String> = &view.cwd;

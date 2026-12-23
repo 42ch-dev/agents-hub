@@ -273,6 +273,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "consent?: DestinationView | null;",
                 "prompt: string;",
                 "outputSchema?: unknown | null;",
+                "instructions?: string | null;",
             ],
         ),
         (

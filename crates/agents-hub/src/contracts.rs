@@ -185,6 +185,9 @@ pub struct PureReasoning {
     pub prompt: String,
     /// The JSON Schema required for the response.
     pub output_schema: serde_json::Value,
+    /// Optional caller-supplied instructions for the pure-reasoning frame;
+    /// `None` encodes as `""`.
+    pub instructions: Option<String>,
 }
 
 impl PureReasoning {
@@ -209,6 +212,7 @@ impl PureReasoning {
             destination,
             prompt,
             output_schema,
+            instructions: None,
         })
     }
 
@@ -230,6 +234,13 @@ impl PureReasoning {
     #[must_use]
     pub fn with_output_schema(mut self, output_schema: serde_json::Value) -> Self {
         self.output_schema = output_schema;
+        self
+    }
+
+    /// Replaces the caller-supplied instructions.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: Option<String>) -> Self {
+        self.instructions = instructions;
         self
     }
 
