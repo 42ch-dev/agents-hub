@@ -71,6 +71,43 @@ function isCommentLine(line) {
   return trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('*');
 }
 
+function stripInlineV5Exemptions(line) {
+  return line
+    // Escaped or unescaped JSON-RPC envelope field: "jsonrpc": "2.0"
+    .replace(/\\*["']jsonrpc\\*["']\s*:\s*\\*["']2\.0\\*["']/g, '')
+    // Explicit JSON-RPC protocol check expression: .get("jsonrpc")... ==/!= Some("2.0")
+    .replace(
+      /\.get\(\s*["']jsonrpc["']\s*\)(?:\.and_then\([^)]*\))?\s*(?:!=|==)\s*Some\(\s*["']2\.0["']\s*\)/g,
+      '',
+    )
+    // Quoted ISO dates (YYYY-MM-DD)
+    .replace(/(\\*)(["'])\d{4}-\d{2}-\d{2}\1\2/g, '');
+}
+
+function isReservedSyntheticVersion(major, minor, patch) {
+  if (major > 0) return major >= 1000;
+  if (minor > 0) return minor >= 9000;
+  if (patch !== null && patch > 0) return patch >= 9000;
+  return true;
+}
+
+const V5_LITERAL_RE = /(\\*)(["'])([=^~]?)(\d+)\.(\d+)(?:\.(\d+))?\1\2/g;
+
+function checkV5Line(line, rel, lineNumber, violations) {
+  const scrubbed = stripInlineV5Exemptions(line);
+  for (const match of scrubbed.matchAll(V5_LITERAL_RE)) {
+    const prefix = match[3];
+    const major = Number(match[4]);
+    const minor = Number(match[5]);
+    const patch = match[6] !== undefined ? Number(match[6]) : null;
+    if (isReservedSyntheticVersion(major, minor, patch)) continue;
+    const raw = `${prefix}${match[4]}.${match[5]}${match[6] !== undefined ? `.${match[6]}` : ''}`;
+    violations.push(
+      `V5: ${rel}:${lineNumber}: hardcoded realistic version literal "${raw}" (use reserved synthetic >= 1000.x.y / 0.9000+.y / 0.0.9000+ or "fixture"/"0.0.0-fixture")`,
+    );
+  }
+}
+
 export function checkVersionLiterals(root = DEFAULT_ROOT) {
   const violations = [];
   const { sdkVersions, nshCore } = loadLiveVersions(root);
@@ -121,6 +158,9 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
           `V2: ${rel}:${i + 1}: hardcoded nsh-core version string ">= ${nshCore}" (read crates/agents-hub-nshm/Cargo.toml)`,
         );
       }
+
+      // V5: reject any quoted realistic-range numeric SemVer literal.
+      checkV5Line(line, rel, i + 1, violations);
     }
   }
 
@@ -148,6 +188,9 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
           );
         }
       }
+
+      // V5: reject any quoted realistic-range numeric SemVer literal.
+      checkV5Line(line, rel, i + 1, violations);
     }
   }
 
@@ -199,7 +242,7 @@ function main(argv) {
     for (const v of violations) console.log(`FAIL ${v}`);
     return 1;
   }
-  console.log('version-literals: ok (V1-V4)');
+  console.log('version-literals: ok (V1-V5)');
   return 0;
 }
 
