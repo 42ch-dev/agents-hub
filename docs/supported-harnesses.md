@@ -39,7 +39,7 @@ Manifest validation requires:
 
 - `version == 2` and at least one binding per host.
 - Non-empty, unique binding IDs per host.
-- Non-empty profile lists with no duplicate profile within or across a host's bindings.
+- Non-empty profile lists with no duplicate profile within a single binding. Duplicate profiles across different bindings on the same host are allowed and resolved in manifest order.
 - A `catalog.binding` value that names a binding on the same host.
 
 Drivers compose launch arguments once as `sealed_args ++ binding_extra_args`.
@@ -109,7 +109,7 @@ fields, and `Destination`, `ModelSelection`, `StructuredShotTask`, `AcpAgentSpec
 - **Manifest model.** `AgentsHub::manifest()` returns `Manifest { version: 2, entries: Vec<Entry> }`. Each `Entry` has `id`, optional `display_name`, optional `command`, `aliases`, ordered `bindings`, optional `catalog`, and optional `probe`. `Entry::over` layers `display_name` and `command` when set, replaces non-empty `aliases` and `bindings`, and inherits absent `bindings`, `catalog`, and `probe` fields when IDs match.
 - **Verified runtime.** `VerifiedRuntime` exposes `binding_for_profile(profile)` and `catalog_binding()`, and provides `verify(entry_id, bindings, catalog, path)` and `with_launch(client_info)` for a custom ACP client identity.
 - **Rust hub methods.** `AgentsHub` provides `discover`, `discover_default`, `register_acp_agent`, `capabilities_for`, `capability_support_for`, `supported_profiles`, `pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for`, `host_auth_status_for`, `list_models`, and `open_session`. Custom drivers can be supplied with `with_drivers` or `register_driver`.
-- **Profile resolution.** A profile-scoped query or `open_session` first resolves the verified binding owning that profile (`UNSUPPORTED` when absent). It then resolves a registered driver for the binding transport by `same_transport` (`UNSUPPORTED` with a feature hint when unregistered) and checks `driver.supported_profiles()` (`UNSUPPORTED` when not admitted).
+- **Profile resolution.** A profile-scoped query or `open_session` resolves the verified binding owning that profile (in manifest order when omitted; `UNSUPPORTED` when absent). An explicit `binding` that is blank, unknown, or does not own the profile returns `INVALID_INPUT`. It then resolves a registered driver for the binding transport by `same_transport` (`UNSUPPORTED` with a feature hint when unregistered) and checks `driver.supported_profiles()` (`UNSUPPORTED` when not admitted).
 - **Probe and support queries.** `probe_for` returns `ProbeReport` with `host_auth` and records observed host-auth evidence per binding. `supported_profiles(runtime)` returns driver-admitted profiles in `SessionProfile::ALL` order. `open_session` defaults an empty `cwd` to `hub.cwd()` and runs shared admission before `driver.open`.
 - **Catalog resolution.** `list_models(runtime)` resolves only the host catalog binding. A missing catalog binding, missing driver, or unsupported `CatalogSource` returns `UNSUPPORTED` without spawning.
 
@@ -273,7 +273,9 @@ Profile admission checks the verified bindings owning the requested profile in
 manifest order (filtered to `binding` when explicitly selected), matches a driver
 transport by `same_transport` (variant plus `sdk` or `protocol`, ignoring launch
 `args`), and requires `driver.supported_profiles()` to contain the profile.
-Any failure returns `UNSUPPORTED` before spawning.
+A blank, unknown, or non-owning explicit `binding` returns `INVALID_INPUT`; a
+missing owning binding, unregistered driver, or non-admitting
+`supported_profiles()` returns `UNSUPPORTED` before spawning.
 
 Built-in `supported_profiles()` overrides are:
 

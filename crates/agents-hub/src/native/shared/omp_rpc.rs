@@ -349,8 +349,17 @@ impl OmpRpcDriver {
             ));
         }
         let binding = verified
-            .binding_for_profile(options.profile)
-            .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no binding for profile"))?;
+            .binding_matching(
+                options.profile,
+                options.binding.as_deref(),
+                &self.transport(),
+            )
+            .ok_or_else(|| {
+                refused(
+                    Refusal::Unsupported,
+                    "runtime has no matching binding for profile",
+                )
+            })?;
         if !matches!(&binding.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
         {
             return Err(refused(
@@ -591,7 +600,7 @@ async fn read_catalog(
             .clone()
     } else {
         verified
-            .binding_for_profile(SessionProfile::PureReasoning)
+            .binding_matching(SessionProfile::PureReasoning, None, &rpc_transport())
             .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no PureReasoning binding"))?
             .transport
             .clone()
@@ -747,6 +756,13 @@ fn pure_reasoning_support() -> PureReasoningSupport {
     PureReasoningSupport::all(CapabilitySupport::Supported)
 }
 
+fn rpc_transport() -> Transport {
+    Transport::Rpc {
+        protocol: RPC_PROTOCOL.to_owned(),
+        args: Vec::new(),
+    }
+}
+
 #[async_trait]
 impl Driver for OmpRpcDriver {
     fn id(&self) -> DriverId {
@@ -754,10 +770,7 @@ impl Driver for OmpRpcDriver {
     }
 
     fn transport(&self) -> Transport {
-        Transport::Rpc {
-            protocol: RPC_PROTOCOL.to_owned(),
-            args: Vec::new(),
-        }
+        rpc_transport()
     }
 
     fn declared(&self) -> Capabilities {
@@ -2959,5 +2972,56 @@ mod tests {
         assert!(decode_base64("A").is_err());
         assert!(decode_base64("****").is_err());
         assert!(decode_base64("AA=A").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_session_matches_explicit_binding_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = crate::VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![
+                crate::ProfileBinding {
+                    id: "primary".to_owned(),
+                    profiles: vec![crate::SessionProfile::PureReasoning],
+                    transport: crate::Transport::Rpc {
+                        protocol: super::RPC_PROTOCOL.to_owned(),
+                        args: vec!["--mode".to_owned(), "other".to_owned()],
+                    },
+                },
+                crate::ProfileBinding {
+                    id: "secondary".to_owned(),
+                    profiles: vec![crate::SessionProfile::PureReasoning],
+                    transport: super::rpc_transport(),
+                },
+            ],
+            None,
+            std::path::Path::new("/bin/sh"),
+        )
+        .expect("verified sh");
+        let registry = crate::RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = super::OmpRpcDriver::new();
+
+        let selected = driver.open_session(
+            &runtime,
+            &registry,
+            crate::SessionOptions::new(dir.path())
+                .with_profile(crate::SessionProfile::PureReasoning)
+                .with_binding(Some("secondary".to_owned())),
+        );
+        assert!(selected.is_ok(), "explicit secondary binding must succeed");
+
+        let mismatched = driver
+            .open_session(
+                &runtime,
+                &registry,
+                crate::SessionOptions::new(dir.path())
+                    .with_profile(crate::SessionProfile::PureReasoning)
+                    .with_binding(Some("missing".to_owned())),
+            )
+            .err()
+            .expect("mismatched binding must refuse");
+        assert_eq!(mismatched.code, crate::Refusal::Unsupported);
     }
 }

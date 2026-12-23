@@ -201,6 +201,13 @@ fn checked_thread(
     Ok(thread_id)
 }
 
+fn codex_transport() -> Transport {
+    Transport::NativeSdk {
+        sdk: crate::Sdk::Codex,
+        args: Vec::new(),
+    }
+}
+
 #[async_trait]
 impl Driver for CodexDriver {
     fn id(&self) -> DriverId {
@@ -208,10 +215,7 @@ impl Driver for CodexDriver {
     }
 
     fn transport(&self) -> Transport {
-        Transport::NativeSdk {
-            sdk: crate::Sdk::Codex,
-            args: Vec::new(),
-        }
+        codex_transport()
     }
 
     fn declared(&self) -> Capabilities {
@@ -259,8 +263,14 @@ impl Driver for CodexDriver {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
-        let (mut client, tree) =
-            spawn_app_client(runtime, registry, &std::env::temp_dir(), Some(profile)).await?;
+        let (mut client, tree) = spawn_app_client(
+            runtime,
+            registry,
+            &std::env::temp_dir(),
+            Some(profile),
+            None,
+        )
+        .await?;
         let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
             tokio::time::timeout(
                 HANDSHAKE_REQUEST_BUDGET,
@@ -345,6 +355,7 @@ impl Driver for CodexDriver {
                 options.resume.as_deref(),
                 mcp_config,
                 options.profile,
+                options.binding.as_deref(),
             )
             .await?;
             Ok(Box::new(CodexSession {
@@ -398,13 +409,14 @@ async fn spawn_app_client(
     registry: &RuntimeRegistry,
     cwd: &Path,
     profile: Option<SessionProfile>,
+    binding_id: Option<&str>,
 ) -> Result<(AsyncClient, TreeGuard), Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
     let transport = match profile {
         Some(profile) => {
             &verified
-                .binding_for_profile(profile)
+                .binding_matching(profile, binding_id, &codex_transport())
                 .ok_or_else(|| Refused::from(Refusal::Unsupported))?
                 .transport
         }
@@ -456,8 +468,10 @@ pub(crate) async fn spawn_connected(
     resume: Option<&str>,
     mcp_config: Option<serde_json::Value>,
     profile: SessionProfile,
+    binding_id: Option<&str>,
 ) -> Result<Connected, Refused> {
-    let (mut client, tree) = spawn_app_client(runtime, registry, cwd, Some(profile)).await?;
+    let (mut client, tree) =
+        spawn_app_client(runtime, registry, cwd, Some(profile), binding_id).await?;
 
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
         tokio::time::timeout(
@@ -565,7 +579,7 @@ async fn list_codex_models(
     registry: &RuntimeRegistry,
 ) -> Result<ModelCatalog, Refused> {
     let cwd = CatalogCwd::new()?;
-    let (mut client, tree) = spawn_app_client(runtime, registry, cwd.path(), None).await?;
+    let (mut client, tree) = spawn_app_client(runtime, registry, cwd.path(), None, None).await?;
     let deadline = Instant::now() + DEFAULT_CATALOG_BUDGET;
     let result = tokio::time::timeout(DEFAULT_CATALOG_BUDGET, async {
         tokio::time::timeout(
@@ -2085,5 +2099,36 @@ mod tests {
                 output: r#"[{"title":"Rust"}]"#.to_owned(),
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_rejects_mismatched_explicit_binding_before_spawn() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = crate::VerifiedRuntime::verify(
+            "codex".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "primary".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: codex_transport(),
+            }],
+            None,
+            Path::new("/bin/sh"),
+        )
+        .expect("verified sh");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let error = CodexDriver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path())
+                    .with_profile(SessionProfile::Agentic)
+                    .with_binding(Some("missing".to_owned())),
+            )
+            .await
+            .err()
+            .expect("mismatched binding must refuse");
+        assert_eq!(error.code, Refusal::Unsupported);
     }
 }

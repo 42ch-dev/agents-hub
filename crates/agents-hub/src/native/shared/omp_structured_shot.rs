@@ -790,7 +790,7 @@ impl Driver for OmpStructuredShotDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_for_profile(profile)
+            .binding_matching(profile, None, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
@@ -863,7 +863,11 @@ impl Driver for OmpStructuredShotDriver {
             let verified = registry.resolve(runtime)?;
             registry.revalidate(runtime)?;
             let binding = verified
-                .binding_for_profile(options.profile)
+                .binding_matching(
+                    options.profile,
+                    options.binding.as_deref(),
+                    &self.transport(),
+                )
                 .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
             validate_transport(&binding.transport)?;
             compose_launch_args(
