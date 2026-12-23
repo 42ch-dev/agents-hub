@@ -950,14 +950,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn observe_descendant_alive_requires_ps_and_distinguishes_live_and_missing_pids() {
+    fn observe_descendant_alive_observes_a_live_child_and_its_reaped_pid() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn live child");
+        let pid = child.id();
+        let live = observe_descendant_alive(pid);
+        child.kill().expect("kill live child");
+        child.wait().expect("reap live child");
+        let reaped = observe_descendant_alive(pid);
         assert!(
-            observe_descendant_alive(std::process::id())
-                .expect("/bin/ps must observe current test process")
+            live.expect("live child observation"),
+            "spawned child pid {pid} must be observed alive"
         );
         assert!(
-            !observe_descendant_alive(999_999)
-                .expect("/bin/ps must classify missing pid as absent")
+            !reaped.expect("reaped child observation"),
+            "reaped child pid {pid} must be observed missing"
         );
     }
 
