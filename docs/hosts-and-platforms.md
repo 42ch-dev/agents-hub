@@ -49,20 +49,25 @@ authoritative credential, environment, and host-auth policy.
 |---|---|---|
 | Linux (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. Pull-request CI runs Linux jobs on `ubuntu-latest`. |
 | macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. A dedicated off-PR macOS workflow runs on `macos-latest` for main pushes, the daily schedule, and manual dispatch. |
-| Windows | Supported in code | Win32 Job Object process-tree containment. Pure-Rust `PATH` discovery has no PowerShell or `cmd` probe. A dedicated off-PR Windows workflow runs on `windows-latest` for main pushes, the daily schedule, and manual dispatch. |
+| Windows | Compile and supervision verified off-PR; runtime unsupported | `.github/workflows/windows.yml` verifies `agents-hub` compilation and Win32 Job Object supervision/`Drop` reclaim on `windows-latest`. Windows ACL executable trust and runtime discovery remain fail-closed (`UNTRUSTED_FILE`); there is no PowerShell or `cmd` probe. |
 
 Pull-request CI runs on Ubuntu Linux only. The dedicated `.github/workflows/macos.yml`,
 `.github/workflows/windows.yml`, and `.github/workflows/nix.yml` workflows run off PR
 on pushes to `main`, the daily `schedule`, and `workflow_dispatch`: macOS tests
 `agents-hub` and `agents-hub-fixtures` on `macos-latest`, Windows checks all targets
 and features and runs library tests on `windows-latest`, and Nix validates the locked
-flake and dev shell on `ubuntu-latest`.
+flake and dev shell on `ubuntu-latest`. The Windows lane proves compilation and
+Win32 Job Object supervision/`Drop` reclaim only. Windows ACL executable trust and
+runtime discovery remain fail-closed (`UNTRUSTED_FILE`) and are a future follow-up,
+so Windows runtime sessions are not supported yet.
 
 Discovery scans the merged caller `PATH` (or an explicit `ProbeEnv` `PATH` override)
 in pure Rust and applies cross-platform `PathEnrichment`. Login-shell probing through
 `Discovery::run_with_login_shell` is an explicit opt-in. It probes `zsh`, `bash`, and
 `fish` with `/bin/sh` fallback in an isolated temporary `HOME`. Discovery runs no
-login shell by default and has no PowerShell or `cmd` probe.
+login shell by default and has no PowerShell or `cmd` probe. On Windows,
+executable ACL trust is not implemented, so verification refuses with
+`UNTRUSTED_FILE` rather than accepting an untrusted runtime.
 
 ### Optional Nix container-mode tooling
 
@@ -146,5 +151,6 @@ types, and `VerifiedRuntime::verify`.
 
 - **Standalone testing crate:** a published `agents-hub-nshm-testing` crate for pure-TypeScript Native Shell apps without a Rust entry point is planned for a future release and is not published yet.
 - **Optional Nix container tooling:** `flake.lock` is committed and the off-PR `nix.yml` workflow validates it; `nix develop` remains optional tooling outside PR CI. This does not affect crate publishing.
+- **Windows runtime:** compilation and Win32 Job Object supervision/`Drop` reclaim are verified off-PR, but runtime sessions remain unsupported because ACL executable trust and discovery fail closed with `UNTRUSTED_FILE`.
 - **Dated verification:** installed-host observations and limits are recorded per date in [CHANGELOG.md](../CHANGELOG.md) rather than generalized as current guarantees.
 - **Terminal UI:** There is no PTY or TUI transport.
