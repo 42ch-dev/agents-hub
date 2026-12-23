@@ -12,15 +12,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use crate::catalog::{safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name};
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::refusal::host_auth_unavailable;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, HostAuthStatus, ProbeReport, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    FrameSink, HostAuthStatus, ModelInfo, ModelSelection, ProbeReport, ProviderInfo,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Usage, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -30,12 +34,17 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::contracts::{ExtraArgPolicy, compose_launch_args};
-use crate::refusal::host_auth_unavailable;
+use crate::acp_agent::validate_resume;
 
 const PROTOCOL: &str = "pi-rpc";
 const RPC_ARGS: &[&str] = &["--mode", "rpc", "--no-session"];
-const RPC_SEALED_OPTIONS: &[&str] = &["--mode", "--no-session"];
+const RPC_SEALED_OPTIONS: &[&str] = &[
+    "--mode",
+    "--no-session",
+    "--session",
+    "--model",
+    "--provider",
+];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const COMMAND_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
@@ -179,13 +188,125 @@ impl PiRpcDriver {
     }
 }
 
+fn optional_catalog_field(
+    object: &Map<String, Value>,
+    key: &str,
+    safe: fn(&str) -> bool,
+) -> Result<Option<String>, ()> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.is_empty() => Ok(None),
+        Some(Value::String(value)) if safe(value) => Ok(Some(value.clone())),
+        _ => Err(()),
+    }
+}
+
+fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
+    let entries = data
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| protocol_error("pi RPC get_available_models response is missing models"))?;
+    let mut providers: Vec<ProviderInfo> = Vec::new();
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let provider = object
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let model_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
+        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
+            continue;
+        }
+        let Ok(api) = optional_catalog_field(object, "api", safe_catalog_name) else {
+            continue;
+        };
+        let Ok(base_url) = optional_catalog_field(object, "baseUrl", safe_catalog_base_url) else {
+            continue;
+        };
+        let model = ModelInfo {
+            model_id: model_id.to_owned(),
+            api,
+            base_url,
+        };
+        if let Some(existing) = providers
+            .iter_mut()
+            .find(|existing| existing.id == provider)
+        {
+            existing.models.push(model);
+        } else {
+            providers.push(ProviderInfo {
+                id: provider.to_owned(),
+                models: vec![model],
+            });
+        }
+    }
+    Ok(providers)
+}
+
+fn parse_usage(value: &Value) -> Option<Usage> {
+    let object = value.as_object()?;
+    let input = ["input", "inputTokens", "input_tokens"]
+        .into_iter()
+        .find_map(|key| object.get(key).and_then(Value::as_u64));
+    let output = ["output", "outputTokens", "output_tokens"]
+        .into_iter()
+        .find_map(|key| object.get(key).and_then(Value::as_u64));
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    Some(Usage {
+        input_tokens: input.unwrap_or(0),
+        output_tokens: output.unwrap_or(0),
+    })
+}
+
+fn add_usage(total: &mut Option<Usage>, delta: Usage) {
+    match total {
+        Some(existing) => {
+            existing.input_tokens = existing.input_tokens.saturating_add(delta.input_tokens);
+            existing.output_tokens = existing.output_tokens.saturating_add(delta.output_tokens);
+        }
+        None => *total = Some(delta),
+    }
+}
+
+fn extract_tool_output(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Object(object) => {
+            if let Some(blocks) = object.get("content").and_then(Value::as_array) {
+                let texts: Vec<&str> = blocks
+                    .iter()
+                    .filter_map(|block| {
+                        let block = block.as_object()?;
+                        (block.get("type").and_then(Value::as_str) == Some("text"))
+                            .then(|| block.get("text").and_then(Value::as_str))
+                            .flatten()
+                    })
+                    .collect();
+                if !texts.is_empty() {
+                    return texts.join("\n");
+                }
+            }
+            value.to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 fn declared_capabilities() -> Capabilities {
     Capabilities {
         streaming: true,
         cancel: true,
         permission_policy: false,
         mcp_injection: false,
-        resume: false,
+        resume: true,
     }
 }
 
@@ -195,8 +316,46 @@ fn support_levels() -> CapabilitySupportSet {
         cancel: CapabilitySupport::Supported,
         permission_policy: CapabilitySupport::ProtocolUnsupported,
         mcp_injection: CapabilitySupport::ProtocolUnsupported,
-        resume: CapabilitySupport::ProtocolUnsupported,
+        resume: CapabilitySupport::Supported,
     }
+}
+
+fn validate_model_selection(selection: &ModelSelection) -> Result<(), Refused> {
+    if !safe_catalog_model_id(&selection.model_id) || selection.model_id.starts_with('-') {
+        return Err(refused(Refusal::InvalidInput, "pi RPC model id is invalid"));
+    }
+    if let Some(provider) = selection.provider.as_deref()
+        && (!safe_catalog_name(provider) || provider.starts_with('-'))
+    {
+        return Err(refused(
+            Refusal::InvalidInput,
+            "pi RPC model provider is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn build_launch_args(
+    resume: Option<&str>,
+    model: Option<&ModelSelection>,
+) -> Result<Vec<String>, Refused> {
+    let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
+    if let Some(token) = resume {
+        args.push("--session".to_owned());
+        args.push(token.to_owned());
+    } else {
+        args.push("--no-session".to_owned());
+    }
+    if let Some(selection) = model {
+        validate_model_selection(selection)?;
+        args.push("--model".to_owned());
+        args.push(selection.model_id.clone());
+        if let Some(provider) = selection.provider.as_deref() {
+            args.push("--provider".to_owned());
+            args.push(provider.to_owned());
+        }
+    }
+    Ok(args)
 }
 
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
@@ -239,6 +398,14 @@ impl Driver for PiRpcDriver {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
 
+    fn supports_model_selection(&self) -> bool {
+        true
+    }
+
+    fn supports_model_provider(&self) -> bool {
+        true
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -275,7 +442,7 @@ impl Driver for PiRpcDriver {
             process: AsyncMutex::new(Some(process)),
             close_shared: Arc::new(CloseShared::new()),
         };
-        let handshake = session.handshake().await;
+        let handshake = session.handshake(None).await;
         let elapsed = started.elapsed();
         let _ = session.stdin.lock().await.take();
         let proof = match session.process.lock().await.take() {
@@ -295,6 +462,7 @@ impl Driver for PiRpcDriver {
                 let support = support_levels().narrowed(&Capabilities {
                     streaming: true,
                     cancel: true,
+                    resume: true,
                     ..Capabilities::default()
                 });
                 Ok(ProbeReport {
@@ -337,8 +505,10 @@ impl Driver for PiRpcDriver {
                 .binding_for_profile(options.profile)
                 .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
             validate_transport(&binding.transport)?;
+            let base_args = build_launch_args(options.resume.as_deref(), options.model.as_ref())?;
+            let base_refs: Vec<&str> = base_args.iter().map(String::as_str).collect();
             let launch_args = compose_launch_args(
-                RPC_ARGS,
+                &base_refs,
                 RPC_SEALED_OPTIONS,
                 binding.transport.args(),
                 ExtraArgPolicy::Append,
@@ -368,7 +538,7 @@ impl Driver for PiRpcDriver {
                 process: AsyncMutex::new(Some(process)),
                 close_shared: Arc::new(CloseShared::new()),
             };
-            if let Err(error) = session.handshake().await {
+            if let Err(error) = session.handshake(options.model.as_ref()).await {
                 let _ = session.stdin.lock().await.take();
                 if let Some(process) = session.process.lock().await.take() {
                     let proof = reclaim_process(
@@ -639,6 +809,8 @@ async fn send_prompt(
     write_command(stdin, &Value::Object(fields), timeouts.command).await?;
     let ack_deadline = Instant::now() + timeouts.command;
     let mut accepted = false;
+    let mut turn_usage: Option<Usage> = None;
+    let mut saw_message_end_usage = false;
     loop {
         let deadline = (!accepted).then_some(ack_deadline);
         let frame = next_frame(&mut process.frames, deadline).await?;
@@ -709,7 +881,82 @@ async fn send_prompt(
                 } else {
                     StopReason::EndTurn
                 };
-                return Ok(TurnOutcome { stop, usage: None });
+                let usage = frame.get("usage").and_then(parse_usage).or(turn_usage);
+                return Ok(TurnOutcome { stop, usage });
+            }
+            "message_end" => {
+                if let Some(message) = frame.get("message").and_then(Value::as_object)
+                    && message.get("role").and_then(Value::as_str) == Some("assistant")
+                    && let Some(usage) = message.get("usage").and_then(parse_usage)
+                {
+                    saw_message_end_usage = true;
+                    add_usage(&mut turn_usage, usage);
+                }
+            }
+            "agent_end" => {
+                if !saw_message_end_usage
+                    && let Some(messages) = frame.get("messages").and_then(Value::as_array)
+                {
+                    for message in messages {
+                        if let Some(object) = message.as_object()
+                            && object.get("role").and_then(Value::as_str) == Some("assistant")
+                            && let Some(usage) = object.get("usage").and_then(parse_usage)
+                        {
+                            add_usage(&mut turn_usage, usage);
+                        }
+                    }
+                }
+            }
+            "tool_execution_start" => {
+                let call_id = frame
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        protocol_error("pi RPC tool_execution_start is missing toolCallId")
+                    })?;
+                let name = frame
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        protocol_error("pi RPC tool_execution_start is missing toolName")
+                    })?;
+                let input = frame
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                sink.push(TurnFrame::ToolCall {
+                    id: call_id.to_owned(),
+                    name: name.to_owned(),
+                    input,
+                })?;
+            }
+            "tool_execution_update" => {
+                let call_id = frame
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        protocol_error("pi RPC tool_execution_update is missing toolCallId")
+                    })?;
+                sink.push(TurnFrame::ToolCallUpdate {
+                    id: call_id.to_owned(),
+                    output: extract_tool_output(frame.get("partialResult")),
+                })?;
+            }
+            "tool_execution_end" => {
+                let call_id = frame
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        protocol_error("pi RPC tool_execution_end is missing toolCallId")
+                    })?;
+                sink.push(TurnFrame::ToolCallUpdate {
+                    id: call_id.to_owned(),
+                    output: extract_tool_output(frame.get("result")),
+                })?;
             }
             "message_update" => {
                 let event = frame
@@ -885,7 +1132,7 @@ impl PiRpcSession {
         self.close_shared.proof()
     }
 
-    async fn handshake(&self) -> Result<(), Refused> {
+    async fn handshake(&self, expected_model: Option<&ModelSelection>) -> Result<(), Refused> {
         let id = self.next_id("state");
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
@@ -911,6 +1158,149 @@ impl PiRpcSession {
             Some(_) => {
                 return Err(protocol_error("pi RPC isStreaming state is not a boolean"));
             }
+        }
+        if let Some(selection) = expected_model {
+            let model = state
+                .get("model")
+                .and_then(Value::as_object)
+                .ok_or_else(|| Refused::from(Refusal::CapabilityUnproven))?;
+            let actual_id = model.get("id").and_then(Value::as_str).unwrap_or_default();
+            let actual_provider = model
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let provider_matches = selection
+                .provider
+                .as_deref()
+                .is_none_or(|provider| actual_provider == provider);
+            if actual_id != selection.model_id || !provider_matches {
+                return Err(Refusal::CapabilityUnproven.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Queries the session's available models via `get_available_models` and
+    /// returns sanitized provider/model entries.
+    ///
+    /// Note: `Driver::list_models` remains `UNSUPPORTED` because
+    /// `CatalogSource` does not yet define a Pi RPC source variant.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the session is closed, the command fails, or the
+    /// response omits `models`.
+    pub async fn available_models(&self) -> Result<Vec<ProviderInfo>, Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let id = self.next_id("models");
+        let mut guard = self.process.lock().await;
+        let Some(process) = guard.as_mut() else {
+            return Err(protocol_error("pi RPC process is not running"));
+        };
+        let data = request(
+            &self.stdin,
+            process,
+            &id,
+            "get_available_models",
+            Map::new(),
+            self.timeouts.command,
+        )
+        .await?;
+        parse_available_models(&data)
+    }
+
+    /// Switches the active session's model via the `set_model` RPC command.
+    ///
+    /// Pi requires both `provider` and `modelId` in `set_model`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_INPUT` when `provider` is missing or either field is
+    /// unsafe, or a protocol/auth refusal if the RPC command fails.
+    pub async fn set_model(&self, selection: &ModelSelection) -> Result<(), Refused> {
+        validate_model_selection(selection)?;
+        let provider = selection.provider.as_deref().ok_or_else(|| {
+            refused(
+                Refusal::InvalidInput,
+                "pi RPC set_model requires an explicit provider",
+            )
+        })?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let id = self.next_id("model");
+        let mut extra = Map::new();
+        extra.insert("provider".to_owned(), Value::String(provider.to_owned()));
+        extra.insert(
+            "modelId".to_owned(),
+            Value::String(selection.model_id.clone()),
+        );
+        let mut guard = self.process.lock().await;
+        let Some(process) = guard.as_mut() else {
+            return Err(protocol_error("pi RPC process is not running"));
+        };
+        request(
+            &self.stdin,
+            process,
+            &id,
+            "set_model",
+            extra,
+            self.timeouts.command,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Switches the active session to another saved session via
+    /// `switch_session`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_INPUT` for invalid tokens, `CANCELLED` if the peer
+    /// reports `cancelled: true`, or a protocol/auth refusal on failure.
+    pub async fn switch_session(&self, session_path: &str) -> Result<(), Refused> {
+        validate_resume(session_path)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let id = self.next_id("session");
+        let mut extra = Map::new();
+        extra.insert(
+            "sessionPath".to_owned(),
+            Value::String(session_path.to_owned()),
+        );
+        let mut guard = self.process.lock().await;
+        let Some(process) = guard.as_mut() else {
+            return Err(protocol_error("pi RPC process is not running"));
+        };
+        let data = request(
+            &self.stdin,
+            process,
+            &id,
+            "switch_session",
+            extra,
+            self.timeouts.command,
+        )
+        .await?;
+        if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
+            return Err(refused(
+                Refusal::Cancelled,
+                "pi RPC switch_session was cancelled",
+            ));
         }
         Ok(())
     }

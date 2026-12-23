@@ -25,7 +25,7 @@ use crate::{
     Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ProbeReport,
     ProviderInfo, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
     RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -143,6 +143,65 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
 
 fn protocol_error(message: impl Into<String>) -> Refused {
     refused(Refusal::ProtocolError, message)
+}
+
+fn parse_usage(value: &Value) -> Option<Usage> {
+    let object = value.as_object()?;
+    let input = ["input", "inputTokens", "input_tokens"]
+        .into_iter()
+        .find_map(|key| object.get(key).and_then(Value::as_u64));
+    let output = ["output", "outputTokens", "output_tokens"]
+        .into_iter()
+        .find_map(|key| object.get(key).and_then(Value::as_u64));
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    Some(Usage {
+        input_tokens: input.unwrap_or(0),
+        output_tokens: output.unwrap_or(0),
+    })
+}
+
+fn add_usage(total: &mut Option<Usage>, delta: Usage) {
+    match total {
+        Some(existing) => {
+            existing.input_tokens = existing.input_tokens.saturating_add(delta.input_tokens);
+            existing.output_tokens = existing.output_tokens.saturating_add(delta.output_tokens);
+        }
+        None => *total = Some(delta),
+    }
+}
+
+fn parse_message_update(frame: &Map<String, Value>) -> Result<Option<TurnFrame>, Refused> {
+    let event = frame
+        .get("assistantMessageEvent")
+        .and_then(Value::as_object)
+        .ok_or_else(|| protocol_error("omp RPC message_update is missing assistantMessageEvent"))?;
+    let event_type = event
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol_error("omp RPC assistant event type is invalid"))?;
+    match event_type {
+        "text_delta" => {
+            let delta = event
+                .get("delta")
+                .and_then(Value::as_str)
+                .ok_or_else(|| protocol_error("omp RPC text delta is missing"))?;
+            Ok(Some(TurnFrame::Text {
+                delta: delta.to_owned(),
+            }))
+        }
+        "thinking_delta" => {
+            let delta = event
+                .get("delta")
+                .and_then(Value::as_str)
+                .ok_or_else(|| protocol_error("omp RPC thinking delta is missing"))?;
+            Ok(Some(TurnFrame::Thought {
+                delta: delta.to_owned(),
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn optional_catalog_field(
@@ -598,6 +657,7 @@ async fn read_catalog(
         ready: false,
         inbox_failure: None,
         matched_assistant: false,
+        turn_usage: None,
         consent: consent.clone(),
     };
     let cancel_requested = AtomicBool::new(false);
@@ -1091,6 +1151,7 @@ struct Process {
     ready: bool,
     inbox_failure: Option<Refusal>,
     matched_assistant: bool,
+    turn_usage: Option<Usage>,
     consent: Destination,
 }
 
@@ -1158,6 +1219,9 @@ impl Process {
                     ));
                 }
                 self.matched_assistant = true;
+                if let Some(usage) = message.get("usage").and_then(parse_usage) {
+                    add_usage(&mut self.turn_usage, usage);
+                }
                 Ok(())
             }
             _ => Ok(()),
@@ -1171,6 +1235,20 @@ impl Process {
         cancel_notify: &Notify,
         consent: &Destination,
     ) -> Result<Map<String, Value>, Refused> {
+        self.next_frame_streaming(deadline, cancel_requested, cancel_notify, consent, None)
+            .await
+            .map(|(frame, _)| frame)
+    }
+
+    async fn next_frame_streaming(
+        &mut self,
+        deadline: Option<Instant>,
+        cancel_requested: &AtomicBool,
+        cancel_notify: &Notify,
+        consent: &Destination,
+        mut sink: Option<&mut dyn FrameSink>,
+    ) -> Result<(Map<String, Value>, bool), Refused> {
+        let mut streamed_text = false;
         loop {
             if let Some(code) = self.inbox_failure {
                 return Err(Refused::from(code));
@@ -1234,7 +1312,19 @@ impl Process {
             };
             self.observe(&frame, consent)?;
             match frame.get("type").and_then(Value::as_str) {
-                Some("response") | Some("prompt_result") | Some("ready") => return Ok(frame),
+                Some("response") | Some("prompt_result") | Some("ready") => {
+                    return Ok((frame, streamed_text));
+                }
+                Some("message_update") => {
+                    if let Some(sink) = sink.as_deref_mut()
+                        && let Some(turn_frame) = parse_message_update(&frame)?
+                    {
+                        if matches!(turn_frame, TurnFrame::Text { .. }) {
+                            streamed_text = true;
+                        }
+                        sink.push(turn_frame)?;
+                    }
+                }
                 _ => continue,
             }
         }
@@ -1476,6 +1566,7 @@ async fn send_prompt(
     sink: &mut dyn FrameSink,
 ) -> Result<TurnOutcome, Refused> {
     process.matched_assistant = false;
+    process.turn_usage = None;
     let wire_id = process.next_id("wire");
     let mut fields = Map::new();
     fields.insert("id".to_owned(), Value::String(wire_id.clone()));
@@ -1521,8 +1612,8 @@ async fn send_prompt(
     {
         return Err(protocol_error("omp RPC prompt did not invoke the agent"));
     }
-    let result = process
-        .next_frame(None, cancel_requested, cancel_notify, consent)
+    let (result, streamed_text) = process
+        .next_frame_streaming(None, cancel_requested, cancel_notify, consent, Some(sink))
         .await?;
     if result.get("type").and_then(Value::as_str) != Some("prompt_result") {
         return Err(protocol_error("omp RPC prompt result is missing"));
@@ -1539,27 +1630,33 @@ async fn send_prompt(
     if !process.matched_assistant {
         return Err(protocol_error("omp RPC assistant identity is missing"));
     }
-    let text_data = request(
-        process,
-        "text",
-        "get_last_assistant_text",
-        Map::new(),
-        timeouts.command,
-        cancel_requested,
-        cancel_notify,
-        consent,
-    )
-    .await?;
-    let text = text_data
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| protocol_error("omp RPC assistant text is missing"))?;
-    sink.push(TurnFrame::Text {
-        delta: text.to_owned(),
-    })?;
+    let usage = result
+        .get("usage")
+        .and_then(parse_usage)
+        .or(process.turn_usage);
+    if !streamed_text {
+        let text_data = request(
+            process,
+            "text",
+            "get_last_assistant_text",
+            Map::new(),
+            timeouts.command,
+            cancel_requested,
+            cancel_notify,
+            consent,
+        )
+        .await?;
+        let text = text_data
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| protocol_error("omp RPC assistant text is missing"))?;
+        sink.push(TurnFrame::Text {
+            delta: text.to_owned(),
+        })?;
+    }
     Ok(TurnOutcome {
         stop: StopReason::EndTurn,
-        usage: None,
+        usage,
     })
 }
 
@@ -1810,6 +1907,7 @@ impl OmpRpcSession {
             ready: false,
             inbox_failure: None,
             matched_assistant: false,
+            turn_usage: None,
             consent: consent.clone(),
         })
     }
@@ -2818,6 +2916,7 @@ mod tests {
             ready: false,
             inbox_failure: None,
             matched_assistant: false,
+            turn_usage: None,
             consent: crate::Destination {
                 provider: "loopback".to_owned(),
                 model_id: "m".to_owned(),
