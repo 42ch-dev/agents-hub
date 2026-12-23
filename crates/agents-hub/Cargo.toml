@@ -26,7 +26,7 @@ getrandom = "0.3"
 agent-client-protocol = { version = "5.10.0", default-features = false, optional = true }
 tokio-util = { version = "0.7", features = ["compat"], optional = true }
 claude-codes = { version = "2.1.357", default-features = false, features = ["async-client"], optional = true }
-codex-codes = { version = "0.169.45", default-features = false, features = ["async-client"], optional = true }
+codex-codes = { version = "0.169", default-features = false, features = ["async-client"], optional = true }
 deepseek-harness-sdk = { version = "0.2.6", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
