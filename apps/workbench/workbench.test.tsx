@@ -807,7 +807,7 @@ test("model catalog populates from hub.listModels with Refresh and gated Customi
   expect(destinationInfo()).toContain("model fixture-model");
   expect(destinationInfo()).toContain("API fixture");
   expect(destinationInfo()).toContain("Base URL https://fixture.invalid");
-  expect(app.texts()).toContain("Read-only: fixture_managed_destination");
+  expect(app.texts()).toContain("Read-only: Fixture-managed destination");
   expect(app.enabled("id:catalog-customize")).toBe(false);
   expect(app.shows("id:consent-provider")).toBe(false);
   expect(app.shows("id:consent-modelId")).toBe(false);
@@ -817,7 +817,7 @@ test("model catalog populates from hub.listModels with Refresh and gated Customi
   await app.fake("agents-hub", "script", ["catalog customizable"]);
   await app.press("id:catalog-refresh");
   await app.waitUntil(() => app.enabled("id:catalog-customize"), { timeout: 15_000 });
-  expect(app.texts()).not.toContain("Read-only: fixture_managed_destination");
+  expect(app.texts()).not.toContain("Read-only: Fixture-managed destination");
   expect(app.shows("id:consent-provider")).toBe(false);
 
   await app.press("id:catalog-customize");
@@ -881,7 +881,7 @@ test("loopback defaults and fixture-scripted flow stay zero-cost with read-only 
   const destinationInfo = app.accessibility("id:catalog-destination-info")?.name ?? "";
   expect(destinationInfo).toContain("provider fixture");
   expect(destinationInfo).toContain("model fixture-model");
-  expect(app.texts()).toContain("Read-only: fixture_managed_destination");
+  expect(app.texts()).toContain("Read-only: Fixture-managed destination");
   expect(app.enabled("id:catalog-customize")).toBe(false);
 
   await app.press("id:profile-pure_reasoning");
@@ -923,8 +923,8 @@ test("catalog destinations and readonly copy follow the pinned contract", () => 
     api: "",
     baseUrl: "",
   });
-  expect(catalogReadonlyCopy("fixture_managed_destination")).toBe("Read-only: fixture_managed_destination");
-  expect(catalogReadonlyCopy("runtime_managed_destination")).toBe("Read-only: runtime_managed_destination");
+  expect(catalogReadonlyCopy("fixture_managed_destination")).toBe("Read-only: Fixture-managed destination");
+  expect(catalogReadonlyCopy("runtime_managed_destination")).toBe("Read-only: Runtime-managed destination");
   expect(destinationDisplay("", false)).toBe(NOT_PROVIDED_DESTINATION);
   expect(destinationDisplay("", true)).toBe("");
   expect(destinationDisplay("https://a.invalid/v1", false)).toBe("https://a.invalid/v1");
@@ -3954,7 +3954,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     await app.press("id:runtime-fixture-scripted");
     await app.waitFor("id:catalog-source", { timeout: 15_000 });
     expect(app.texts()).toContain("agents-hub workbench");
-    expect(app.texts()).toContain("Read-only: fixture_managed_destination");
+    expect(app.texts()).toContain("Read-only: Fixture-managed destination");
     expect(app.texts()).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
     expect(app.texts()).toContain("Ready to chat · 3 of 5 capabilities");
     expect(app.texts()).toContain("Chat with streaming replies");
@@ -3985,7 +3985,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     expect(zhTexts).toContain(
       "目的地：提供方 fixture · 模型 fixture-model · API fixture · 基础 URL https://fixture.invalid",
     );
-    expect(zhTexts).not.toContain("Read-only: fixture_managed_destination");
+    expect(zhTexts).not.toContain("Read-only: Fixture-managed destination");
     expect(zhTexts).not.toContain("Selected: fixture / fixture-model");
     for (const id of [
       "discovery-panel",
@@ -4033,7 +4033,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     await app.waitUntil(
       () =>
         app.texts().includes("agents-hub workbench") &&
-        app.texts().includes("Read-only: fixture_managed_destination"),
+        app.texts().includes("Read-only: Fixture-managed destination"),
       { timeout: 5_000 },
     );
     const enTexts = app.texts();
@@ -4041,7 +4041,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     expect(enTexts).toContain("All");
     expect(enTexts).toContain("Structured Schema Shot");
     expect(enTexts).toContain("Pure Reasoning");
-    expect(enTexts).toContain("Read-only: fixture_managed_destination");
+    expect(enTexts).toContain("Read-only: Fixture-managed destination");
     expect(enTexts).toContain("Ready to chat · 3 of 5 capabilities");
     expect(enTexts).toContain("Chat with streaming replies");
     expect(enTexts).toContain("Not implemented yet (planned)");

@@ -59,14 +59,14 @@ mode:
   realCopy: "Real discovered runtimes only. PureReasoning needs consent; agentic uses the selected permission mode."
   loopbackCopy: "Zero-cost: built-in fixture-scripted plus local omp pure_reasoning with the 127.0.0.1 loopback SSE helper."
   loopbackHelper: "Loopback helper defaults: %{baseUrl} · model %{model} · start with: bun scripts/loopback-server.ts"
-  fixturePlanNote: 'fixture-scripted plans are installed by nsh test via app.fake("agents-hub", "script", [...]); nsh dev leaves the plan unset and shows an INTERNAL refusal. Use real omp + the loopback helper for interactive zero-cost turns.'
+  fixturePlanNote: 'fixture-scripted plans are installed by nsh test via app.fake("agents-hub", "script", [...]); nsh dev leaves the plan unset and shows an UNSUPPORTED refusal. Use real omp + the loopback helper for interactive zero-cost turns.'
 policy:
   title: "Permission mode"
   allowAllUnavailable: "allowAll unavailable"
   allowAllRequires: "allowAll requires a runtime whose driver routes permission decisions (permissionPolicy)."
   noteNone: "No permission mode is sent; the kernel uses DenyAll."
   noteAllowAll: "allowAll accepts every permission request the driver routes and requires the runtime's permissionPolicy capability."
-  noteDefault: "default uses the driver family's default permission behavior."
+  noteDefault: "default is accepted by every driver and never widens permissions: drivers that route permission requests fall back to their family default (for example, ACP prefers reject_once), and drivers without permission routing keep the host or SDK default behavior."
   noteDenyAll: "denyAll rejects every permission request the driver routes."
   selectRuntime: "Select a runtime to inspect adaptation status."
   zeroCostGuard: "Zero-cost mode runs fixture-scripted agentic, pure_reasoning, and structured_shot demos, plus local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for non-fixture structured_shot or real agentic sessions."
@@ -222,8 +222,8 @@ console:
   noFrames: "No frames yet."
   stopReason: "stop.reason: %{reason}"
 readonly_reason:
-  fixture_managed_destination: "fixture_managed_destination"
-  runtime_managed_destination: "runtime_managed_destination"
+  fixture_managed_destination: "Fixture-managed destination"
+  runtime_managed_destination: "Runtime-managed destination"
 refusal:
   NOT_INSTALLED: "The runtime is not installed on this host."
   PROBE_FAILED: "The runtime probe failed."

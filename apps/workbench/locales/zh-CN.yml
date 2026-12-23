@@ -59,14 +59,14 @@ mode:
   realCopy: "仅使用已发现的真实运行时。PureReasoning 需要目的地同意；agentic 使用选定的权限模式。"
   loopbackCopy: "零成本：内置 fixture-scripted，以及使用 127.0.0.1 回环 SSE 辅助服务的本地 omp pure_reasoning。"
   loopbackHelper: "回环辅助服务默认值：%{baseUrl} · 模型 %{model} · 启动命令：bun scripts/loopback-server.ts"
-  fixturePlanNote: 'fixture-scripted 脚本计划由 nsh test 通过 app.fake("agents-hub", "script", [...]) 安装；nsh dev 未设置计划时会显示 INTERNAL 拒绝。如需交互式零成本会话，请使用真实 omp 加回环辅助服务。'
+  fixturePlanNote: 'fixture-scripted 脚本计划由 nsh test 通过 app.fake("agents-hub", "script", [...]) 安装；nsh dev 未设置计划时会显示 UNSUPPORTED 拒绝。如需交互式零成本会话，请使用真实 omp 加回环辅助服务。'
 policy:
   title: "权限模式"
   allowAllUnavailable: "allowAll 不可用"
   allowAllRequires: "allowAll 需要驱动可路由权限决策（permissionPolicy）的运行时。"
   noteNone: "不发送权限模式；内核使用 DenyAll。"
   noteAllowAll: "allowAll 接受驱动路由的所有权限请求，并要求运行时具备 permissionPolicy 能力。"
-  noteDefault: "default 使用对应驱动的默认权限行为。"
+  noteDefault: "default 为所有驱动所接受且绝不会放宽权限：会路由权限请求的驱动按对应驱动族的默认行为处理（例如 ACP 优先 reject_once），不路由权限请求的驱动保留宿主或 SDK 的默认行为。"
   noteDenyAll: "denyAll 拒绝驱动路由的所有权限请求。"
   selectRuntime: "选择一个运行时以查看适配状态。"
   zeroCostGuard: "零成本模式可运行 fixture-scripted 的 agentic、pure_reasoning 和 structured_shot 演示，以及使用 127.0.0.1/localhost 回环目的地的本地 omp pure_reasoning。非 fixture 的 structured_shot 或真实 agentic 会话请切换到真实（默认）模式。"
@@ -196,7 +196,7 @@ console:
   sessionOpen: "会话已打开 · %{entry} · %{profile} · 模式 %{mode}"
   sessionOpenNoMode: "会话已打开 · %{entry} · %{profile}"
   binding: "绑定"
-  usageSummary: "in %{inputTokens} · out %{outputTokens}"
+  usageSummary: "输入 %{inputTokens} · 输出 %{outputTokens}"
   modelOverride: "模型覆盖：%{model}"
   modelOverrideNone: "模型覆盖：未设置（运行时默认）"
   modelOverrideUnsupported: "模型覆盖：此绑定不支持"

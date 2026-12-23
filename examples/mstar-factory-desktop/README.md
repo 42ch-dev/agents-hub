@@ -12,6 +12,9 @@ nsh check
 nsh test --release
 ```
 
+CI runs `nsh check` for this example; run `nsh test --release` locally to execute
+the test suite.
+
 The `nsh.json` manifest declares `agents-hub-nshm` by local path with `all-drivers`
 and uses the non-published `agents-hub-dev` module for scripted test runtimes.
 
