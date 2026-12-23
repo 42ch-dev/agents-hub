@@ -13,7 +13,8 @@
 // warning. The release gate is where the diff has to block.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -447,60 +448,70 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, st
     console.log(`API diff against ${tag} is non-blocking until a release tag lands`);
   }
 
-  for (const crate of PUBLISHABLE) {
-    let publishable;
-    try {
-      publishable = publishableAtBaseline(rootDir, tag, crate);
-    } catch (error) {
-      console.error(`error: ${error.message}; the API diff needs a readable baseline`);
-      return 1;
-    }
-    if (!publishable) {
-      console.log(`${crate} was not published at ${tag}; its API diff is skipped until the first upload`);
-      continue;
-    }
-    const manifest = parseToml(
-      readFileSync(join(rootDir, 'crates', crate, 'Cargo.toml'), 'utf8'),
-    );
-    const modes = ['--all-features'];
-    if (defaultFeaturesDiffer(manifest.features)) modes.push('--default-features');
-    for (const mode of modes) {
-      // Exit status decides what happened: cargo-semver-checks exits 100 for a
-      // completed check with violations; any other failure — a build error, an
-      // invalid lint table, a signal or a spawn failure — means the API diff
-      // never ran, so it fails in every mode instead of passing as a warning.
-      const result = spawnSync(
-        'cargo',
-        [
-          'semver-checks',
-          'check-release',
-          '--manifest-path',
-          'Cargo.toml',
-          '-p',
-          crate,
-          '--baseline-rev',
-          tag,
-          mode,
-        ],
-        { cwd: rootDir, encoding: 'utf8' },
+  // Clear any stale in-tree baseline clone and run cargo-semver-checks with a
+  // temporary CARGO_TARGET_DIR outside rootDir so its baseline clone cannot
+  // collide with itself or the workspace manifests.
+  rmSync(join(rootDir, 'target', 'semver-checks'), { recursive: true, force: true });
+  const targetDir = mkdtempSync(join(tmpdir(), 'agents-hub-semver-'));
+
+  try {
+    for (const crate of PUBLISHABLE) {
+      let publishable;
+      try {
+        publishable = publishableAtBaseline(rootDir, tag, crate);
+      } catch (error) {
+        console.error(`error: ${error.message}; the API diff needs a readable baseline`);
+        return 1;
+      }
+      if (!publishable) {
+        console.log(`${crate} was not published at ${tag}; its API diff is skipped until the first upload`);
+        continue;
+      }
+      const manifest = parseToml(
+        readFileSync(join(rootDir, 'crates', crate, 'Cargo.toml'), 'utf8'),
       );
-      if (result.stdout) process.stdout.write(result.stdout);
-      if (result.stderr) process.stderr.write(result.stderr);
-      if (result.status === 0) continue;
-      if (result.status !== 100) {
-        console.error(
-          `error: the API diff for ${crate} vs ${tag} (${mode}) could not run (cargo semver-checks tool failure)`,
+      const modes = ['--all-features'];
+      if (defaultFeaturesDiffer(manifest.features)) modes.push('--default-features');
+      for (const mode of modes) {
+        // Exit status decides what happened: cargo-semver-checks exits 100 for a
+        // completed check with violations; any other failure — a build error, an
+        // invalid lint table, a signal or a spawn failure — means the API diff
+        // never ran, so it fails in every mode instead of passing as a warning.
+        const result = spawnSync(
+          'cargo',
+          [
+            'semver-checks',
+            'check-release',
+            '--manifest-path',
+            'Cargo.toml',
+            '-p',
+            crate,
+            '--baseline-rev',
+            tag,
+            mode,
+          ],
+          { cwd: rootDir, env: { ...process.env, CARGO_TARGET_DIR: targetDir }, encoding: 'utf8' },
         );
-        return 1;
+        if (result.stdout) process.stdout.write(result.stdout);
+        if (result.stderr) process.stderr.write(result.stderr);
+        if (result.status === 0) continue;
+        if (result.status !== 100) {
+          console.error(
+            `error: the API diff for ${crate} vs ${tag} (${mode}) could not run (cargo semver-checks tool failure)`,
+          );
+          return 1;
+        }
+        if (blocking) {
+          console.error(`error: cargo semver-checks reported violations in ${crate} vs ${tag} (${mode})`);
+          return 1;
+        }
+        console.error(
+          `warning: cargo semver-checks reported violations in ${crate} vs ${tag} (${mode}, non-blocking)`,
+        );
       }
-      if (blocking) {
-        console.error(`error: cargo semver-checks reported violations in ${crate} vs ${tag} (${mode})`);
-        return 1;
-      }
-      console.error(
-        `warning: cargo semver-checks reported violations in ${crate} vs ${tag} (${mode}, non-blocking)`,
-      );
     }
+  } finally {
+    rmSync(targetDir, { recursive: true, force: true });
   }
   return 0;
 }
