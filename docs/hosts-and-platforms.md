@@ -99,12 +99,15 @@ PureReasoning, and StructuredShot sessions with streaming frames, refusal views,
 reclaim proofs. Its manifest enables `agents-hub-nshm` with `all-drivers` and includes
 the non-published `agents-hub-dev` crate for development Mock and fixture behavior.
 
-In **Real (default)** mode, the workbench forwards the selected catalog `model` to a
-StructuredShot session only when the matched `ProfileBindingView.supportsModelSelection`
-is `true`. StructuredShot sessions pass an explicit `timeoutMs` of `30_000` and have
-no request-level deadline field. Inspection uses `hub.inspectProfile(runtime, profile)`
-for capabilities, support levels, and model-selection support. The workbench does not
-display per-host authentication status.
+In **Real (default)** mode, the workbench forwards the selected catalog `model` to
+both `agentic` and `structured_shot` sessions when the matched
+`ProfileBindingView.supportsModelSelection` is `true`, and displays a binding
+selector when more than one binding owns the active profile. It also displays
+per-binding `hostAuth` badges, the `PermissionMode::Default` (`default`) policy
+option alongside `denyAll` (default) and `allowAll`, and `outcome.usage` summaries.
+Sessions pass an explicit `timeoutMs` of `30_000` and have no request-level deadline
+field. Inspection uses `hub.inspectProfile(runtime, profile)` for capabilities,
+support levels, `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`.
 
 The workbench grants only `${dataDir}` filesystem writes plus the optional development
 environment variables `AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and
@@ -122,7 +125,11 @@ Key paths:
 - `apps/workbench/src/workbench.tsx`: workbench component and session flows.
 - `apps/workbench/scripts/loopback-server.ts`: development loopback helper.
 
-Run `nsh check`, `nsh test --release`, or `nsh dev` from `apps/workbench`.
+Run `nsh check`, `nsh test` (the headless debug suite used in CI with
+`CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0`), `nsh test --release`,
+or `nsh dev` from `apps/workbench`. CI also keeps Native Shell consumer build caches
+warm across runs (`nsh` target directories and `~/.cache/nsh`) keyed by toolchain and
+`nsh` version.
 
 ## Workspace crate map
 
@@ -144,7 +151,7 @@ types, and `VerifiedRuntime::verify`.
 
 - `crates/agents-hub/examples/discover_and_run.rs`: minimal Rust discovery, profile support, probe, session, and reclaim example. Run `cargo run -p agents-hub --example discover_and_run --features all-drivers`.
 - [`examples/mind-viewer-pure-reasoning`](../examples/mind-viewer-pure-reasoning/README.md): Native Shell PureReasoning prototype.
-- [`examples/mstar-factory-desktop`](../examples/mstar-factory-desktop/README.md): Native Shell probe, session, and reclaim prototype.
+- [`examples/mstar-factory-desktop`](../examples/mstar-factory-desktop/README.md): Native Shell probe, session, `mcpServers` wiring, and reclaim prototype.
 - `fixtures/agents-hub-consumer`: Native Shell boundary consumer tests.
 - [`apps/workbench`](../apps/workbench/README.md): Native Shell 0.10 desktop workbench.
 

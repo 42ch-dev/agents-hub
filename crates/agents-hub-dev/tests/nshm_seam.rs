@@ -301,3 +301,127 @@ async fn latency_driver_reports_measured_frames_through_the_dev_session() {
         .expect("close latency session");
     DevAgentsHub::close(hub).await.expect("close latency hub");
 }
+
+#[tokio::test]
+async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_once() {
+    let _guard = TEST_LOCK.lock().await;
+    HubFake.install();
+    let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
+    let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
+    let scripted = runtime(&discovery, "fixture-scripted");
+
+    // 1. Ordered multi-binding exposed in adaptation (primary + fallback).
+    let adaptation = discovery
+        .adaptations
+        .iter()
+        .find(|item| item.entry == "fixture-scripted")
+        .expect("scripted adaptation");
+    let agentic_bindings: Vec<_> = adaptation
+        .profile_bindings
+        .iter()
+        .filter(|row| row.profile == SessionProfileView::Agentic)
+        .collect();
+    assert_eq!(agentic_bindings.len(), 2);
+    assert_eq!(agentic_bindings[0].binding, "fixture");
+    assert_eq!(agentic_bindings[0].driver.as_deref(), Some("acp"));
+    assert!(!agentic_bindings[0].supports_model_provider);
+    assert_eq!(agentic_bindings[1].binding, "fixture-fallback");
+    assert_eq!(agentic_bindings[1].driver.as_deref(), Some("pi_rpc"));
+    assert!(agentic_bindings[1].supports_model_provider);
+
+    // 2. hostAuth transitions: unobserved -> ready -> unavailable.
+    let initial =
+        DevAgentsHub::inspect_profile(hub.clone(), scripted.clone(), SessionProfileView::Agentic)
+            .expect("inspect initial");
+    assert_eq!(
+        initial.host_auth,
+        agents_hub_nshm::HostAuthStatus::Unobserved
+    );
+
+    HubFake
+        .call("host_auth", &[json!("ready")])
+        .expect("host_auth ready");
+    let probed =
+        DevAgentsHub::probe_for(hub.clone(), scripted.clone(), SessionProfileView::Agentic)
+            .await
+            .expect("probe ready");
+    assert_eq!(probed.host_auth, agents_hub_nshm::HostAuthStatus::Ready);
+    let ready =
+        DevAgentsHub::inspect_profile(hub.clone(), scripted.clone(), SessionProfileView::Agentic)
+            .expect("inspect ready");
+    assert_eq!(ready.host_auth, agents_hub_nshm::HostAuthStatus::Ready);
+
+    // 3. usage emission + fallback binding selection via run_once.
+    HubFake
+        .call("script", &[json!("usage 11 22")])
+        .expect("usage plan");
+    let result = DevAgentsHub::run_once(
+        hub.clone(),
+        scripted.clone(),
+        agentic_contract().with_binding(Some("fixture-fallback".to_owned())),
+        TurnRequestView::new("usage".to_owned()).with_profile(Some(SessionProfileView::Agentic)),
+        None,
+    )
+    .await
+    .expect("run_once usage");
+    assert_eq!(result.outcome.stop.reason, "end_turn");
+    let usage = result.outcome.usage.expect("usage view");
+    assert_eq!(usage.input_tokens, 11);
+    assert_eq!(usage.output_tokens, 22);
+    assert_eq!(result.proof.tree_exit, "gone");
+    assert_eq!(
+        HubFake.call("last_binding", &[]).expect("last binding"),
+        json!("fixture-fallback")
+    );
+
+    // 4. PermissionMode::Default routing.
+    HubFake
+        .call("script", &[json!("permission")])
+        .expect("permission plan");
+    let result = DevAgentsHub::run_once(
+        hub.clone(),
+        scripted.clone(),
+        agentic_contract().with_permission_mode(Some(agents_hub_nshm::PermissionMode::Default)),
+        TurnRequestView::new("permission".to_owned())
+            .with_profile(Some(SessionProfileView::Agentic)),
+        None,
+    )
+    .await
+    .expect("run_once default permission");
+    assert_eq!(result.outcome.stop.reason, "end_turn");
+    assert_eq!(
+        HubFake
+            .call("last_permission_mode", &[])
+            .expect("last permission mode"),
+        json!("default")
+    );
+    assert_eq!(
+        HubFake.call("last_binding", &[]).expect("primary binding"),
+        json!("fixture")
+    );
+
+    // 5. host_auth unavailable transition via turn refusal (always closes session).
+    HubFake
+        .call("script", &[json!("host-auth-unavailable")])
+        .expect("host auth unavailable plan");
+    let err = DevAgentsHub::run_once(
+        hub.clone(),
+        scripted.clone(),
+        agentic_contract(),
+        TurnRequestView::new("auth".to_owned()).with_profile(Some(SessionProfileView::Agentic)),
+        None,
+    )
+    .await
+    .expect_err("host auth unavailable");
+    assert_eq!(err.code(), Some("HOST_AUTH_UNAVAILABLE"));
+    let unavailable =
+        DevAgentsHub::inspect_profile(hub.clone(), scripted, SessionProfileView::Agentic)
+            .expect("inspect unavailable");
+    assert_eq!(
+        unavailable.host_auth,
+        agents_hub_nshm::HostAuthStatus::Unavailable
+    );
+
+    DevAgentsHub::close(hub).await.expect("close hub");
+    HubFake.install();
+}

@@ -2058,6 +2058,55 @@ _No user-visible changes._
     );
     assert.deepEqual(left, [], `scratch dirs left behind: ${left.join(", ")}`);
   });
+
+  it("merges bullets tightly without double blank lines, triple newlines, duplicate bullets, or empty groups", () => {
+    const rendered = withCuratedBody(
+      [
+        "## [0.2.0] - 2026-12-06",
+        "",
+        "### agents-hub",
+        "",
+        "- First fix.",
+        "",
+        "- Second fix.",
+        "",
+        "- Second fix.",
+        "",
+        "### EmptyGroup",
+        "",
+        "### Dependencies",
+        "",
+        "- **deps:** Bump alpha-sdk from 1000.1.0 to 1000.2.0.",
+        "",
+        "- **deps:** Bump beta-sdk from 1000.3.0 to 1000.4.0.",
+      ].join("\n"),
+      "0.2.0",
+      {
+        body: "### agents-hub\n\n- Curated fix.",
+        date: "2026-12-06",
+      },
+    );
+    assert.equal(
+      rendered,
+      [
+        "## [0.2.0] - 2026-12-06",
+        "",
+        "### agents-hub",
+        "",
+        "- Curated fix.",
+        "- First fix.",
+        "- Second fix.",
+        "",
+        "### Dependencies",
+        "",
+        "- **deps:** Bump alpha-sdk from 1000.1.0 to 1000.2.0.",
+        "- **deps:** Bump beta-sdk from 1000.3.0 to 1000.4.0.",
+        "",
+      ].join("\n"),
+    );
+    assert.equal(rendered.includes("\n\n\n"), false);
+    assert.equal(rendered.includes("### EmptyGroup"), false);
+  });
 });
 
 /**
@@ -2369,6 +2418,86 @@ describe("git-cliff", () => {
       "Add coverage",
     ]) {
       assert.doesNotMatch(stdout, new RegExp(subject));
+    }
+  });
+
+  it("emits /pull/ links, keeps dependency bumps, skips internal noise, and formats tight lists", { skip }, () => {
+    assert.ok(
+      available,
+      "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed; install git-cliff@2",
+    );
+    const root = mkdtempSync(join(tmpdir(), "agents-hub-cliff-hygiene-"));
+    tempDirs.push(root);
+    git(root, ["init", "--quiet", "--initial-branch", "main"]);
+    for (const [key, value] of [
+      ["user.name", "release-test"],
+      ["user.email", "release-test@example.invalid"],
+      ["commit.gpgsign", "false"],
+      ["tag.gpgsign", "false"],
+    ]) {
+      git(root, ["config", key, value]);
+    }
+
+    writeFileSync(join(root, "a.txt"), "0\n");
+    git(root, ["add", "a.txt"]);
+    git(root, ["commit", "--quiet", "-m", "feat: initial"]);
+    git(root, ["tag", "v0.1.0"]);
+
+    const commits = [
+      "chore(deps): bump alpha-sdk from 1000.1.0 to 1000.2.0 (#60)",
+      "fix(deps): bump beta-sdk from 1000.3.0 to 1000.4.0 (#61)",
+      "feat(deps): upgrade gamma-sdk to 1000.5.0 (#62)",
+      "chore(deps-dev): bump lint-tool from 1000.1.0 to 1000.2.0 (#63)",
+      "fix(deps-dev): bump non-chore-dev-tool from 1000.1.0 to 1000.2.0 (#67)",
+      "feat(ci,deps-dev)!: drop legacy ci contract (#68)",
+      "fix(core): change output format (#69)\n\nBREAKING CHANGE: output schema changed",
+      "test(workbench): apply owner-approved host-dependent test exception",
+      "fix(workbench): apply owner-approved host-dependent test exception",
+      "merge: integrate feature branch",
+      "Merge pull request #64 from example/branch",
+      "chore(plan): update plan status",
+      "ci(sdk-updates): gate readiness check",
+      "style: run rustfmt",
+      "feat(harness): iteration/v1-iter internal note",
+      "fix: resolve driver issue (#65)\n\n* internal detail line",
+      "fix: second driver issue (#66)",
+    ];
+    for (const [index, subject] of commits.entries()) {
+      writeFileSync(join(root, "a.txt"), `${index + 1}\n`);
+      git(root, ["commit", "--quiet", "-am", subject]);
+    }
+
+    const rendered = spawnSync(
+      "git-cliff",
+      ["--config", join(SCRIPT_DIR, "../../cliff.toml"), "--tag", "v0.1.1", "--unreleased"],
+      { cwd: root, encoding: "utf8" },
+    );
+    assert.equal(rendered.status, 0, rendered.stderr);
+    const stdout = rendered.stdout;
+    assert.doesNotMatch(stdout, /\/issues\//);
+    assert.match(stdout, /https:\/\/github\.com\/42ch-dev\/agents-hub\/pull\/60/);
+    assert.match(stdout, /https:\/\/github\.com\/42ch-dev\/agents-hub\/pull\/61/);
+    assert.match(stdout, /https:\/\/github\.com\/42ch-dev\/agents-hub\/pull\/62/);
+    assert.match(stdout, /https:\/\/github\.com\/42ch-dev\/agents-hub\/pull\/65/);
+    assert.match(stdout, /https:\/\/github\.com\/42ch-dev\/agents-hub\/pull\/66/);
+    assert.match(stdout, /\n\n### Breaking\n\n- \*\*ci,deps-dev:\*\* Drop legacy ci contract/);
+    assert.match(stdout, /Change output format/);
+    assert.match(stdout, /\n\n### Dependencies\n\n- \*\*deps:\*\* Bump alpha-sdk/);
+    assert.doesNotMatch(stdout, /\n- .*\n\n- /);
+    assert.equal(stdout.includes("\n\n\n"), false);
+    for (const noise of [
+      "lint-tool",
+      "non-chore-dev-tool",
+      "host-dependent test exception",
+      "integrate feature branch",
+      "Merge pull request",
+      "update plan status",
+      "gate readiness check",
+      "run rustfmt",
+      "v1-iter",
+      "internal detail line",
+    ]) {
+      assert.doesNotMatch(stdout, new RegExp(noise, "i"));
     }
   });
 });

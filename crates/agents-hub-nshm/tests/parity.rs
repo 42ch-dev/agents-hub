@@ -1157,6 +1157,11 @@ const PAIRS: &[Pair] = &[
             ),
             field!(
                 agents_hub::ProfileBindingAdaptation,
+                supports_model_provider,
+                "supportsModelProvider: boolean"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
                 support,
                 "support: CapabilitySupportView"
             ),
@@ -1438,9 +1443,19 @@ const PAIRS: &[Pair] = &[
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
     ),
     Pair::method(
+        "AgentsHub::inspect_profile",
+        "AgentsHub::inspectProfile",
+        "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
+    ),
+    Pair::method(
         "AgentsHub::open_session",
         "AgentsHub::openSession",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
+    ),
+    Pair::method(
+        "AgentsHub::run_once",
+        "AgentsHub::runOnce",
+        "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<RunOnceResultView>",
     ),
     Pair::method(
         "AgentsHub::register_acp_agent",
@@ -1654,6 +1669,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "core binding-scoped query projected through NSHM discovery adaptations; no direct JS export",
     ),
     (
+        "AgentsHub::inspect_profile_binding",
+        "core binding-scoped inspection helper; NSHM exposes single-profile inspectProfile",
+    ),
+    (
         "ProfileBinding",
         "Rust-only manifest profile binding declaration",
     ),
@@ -1703,10 +1722,6 @@ const NSHM_ONLY: &[(&str, &str)] = &[
         "nsh-core automatic class disposal hook",
     ),
     (
-        "AgentsHub::inspectProfile",
-        "NSHM unified profile inspection composed from core binding observations",
-    ),
-    (
         "AgentsHub::parseRuntime",
         "NSHM opaque token shape parser over RuntimeView",
     ),
@@ -1718,6 +1733,10 @@ const NSHM_ONLY: &[(&str, &str)] = &[
     (
         "RefusalView",
         "NSHM thrown-error view for stable refusal codes",
+    ),
+    (
+        "RunOnceResultView",
+        "NSHM result wrapper pairing TurnOutcomeView and ReclaimProofView returned by runOnce",
     ),
     (
         "McpServerView",
@@ -2071,10 +2090,15 @@ fn rust_names_exist() {
     let _ = agents_hub::AgentsHub::runtime_handle;
     let _ = agents_hub::AgentsHub::manifest;
     let _ = agents_hub::AgentsHub::discover;
+    let _ = agents_hub::AgentsHub::inspect_profile;
+    let _ = agents_hub::AgentsHub::inspect_profile_binding;
     let _ = agents_hub_nshm::AgentsHub::inspect_profile;
     let _ = agents_hub::AgentsHub::probe_for;
     let _ = agents_hub::AgentsHub::list_models;
     let _ = agents_hub::AgentsHub::open_session;
+    let _ = agents_hub::AgentsHub::run_once;
+    let _ = agents_hub_nshm::AgentsHub::run_once;
+    let _ = std::any::type_name::<agents_hub_nshm::RunOnceResultView>();
     let _ = agents_hub::AgentsHub::register_acp_agent;
     let _ = std::any::type_name::<agents_hub_nshm::ContractView>();
     let _ = std::any::type_name::<agents_hub_nshm::TurnRequestView>();
@@ -2093,6 +2117,7 @@ fn rust_names_exist() {
     let _ = <dyn agents_hub::Driver as agents_hub::Driver>::structured_shot_support;
     let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_catalog;
     let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_model_selection;
+    let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_model_provider;
     let _ = agents_hub_nshm::PermissionMode::DenyAll;
     let _ = agents_hub_nshm::PermissionMode::AllowAll;
     let _: fn(agents_hub_nshm::PermissionMode) -> agents_hub::PermissionMode =
@@ -2252,6 +2277,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<agents_hub::DriverId> = &row.driver;
         let _: agents_hub::CapabilitySupportSet = row.support;
         let _: bool = row.supports_model_selection;
+        let _: bool = row.supports_model_provider;
         let _: agents_hub::PureReasoningSupport = row.pure_reasoning_support;
         let _: agents_hub::StructuredShotSupport = row.structured_shot_support;
         let _: agents_hub::HostAuthStatus = row.host_auth;

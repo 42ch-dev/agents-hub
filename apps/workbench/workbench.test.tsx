@@ -29,6 +29,7 @@ import {
   adaptationFor,
   attentionRows,
   bindingForProfile,
+  bindingsForProfile,
   bucketRows,
   canonicalBucketRows,
   canonicalRuntimeRows,
@@ -39,11 +40,13 @@ import {
   catalogProviderCount,
   catalogReadonlyCopy,
   createStore,
+  defaultBindingIdForProfile,
   destinationDisplay,
   destinationInfoText,
   entryProfiles,
   filteredCatalogProviders,
   filterRowsByProfile,
+  hostAuthLabel,
   inspectorProfile,
   loopbackDefaults,
   primaryProfile,
@@ -202,6 +205,10 @@ function makeBinding(
       entry === "codex" ||
       entry === "dsh" ||
       entry === "claude" ||
+      (entry === "omp" && profile === "structured_shot"),
+    supportsModelProvider:
+      entry === "codex" ||
+      entry === "dsh" ||
       (entry === "omp" && profile === "structured_shot"),
     support: READY_SUPPORT,
     hostAuth: "unobserved",
@@ -460,7 +467,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(modeTip).toContain("Real discovered runtimes only. PureReasoning needs consent; agentic uses the selected permission mode.");
   expect(modeTip.some((text) => text.includes("Loopback helper defaults: http://127.0.0.1:43117/v1 · model synthetic-model · start with: bun scripts/loopback-server.ts"))).toBe(true);
   const policyTip = await tooltipTexts(app, "id:policy-hint");
-  expect(policyTip.some((text) => text.includes("No permission mode is sent; the kernel uses DenyAll."))).toBe(true);
+  expect(policyTip.some((text) => text.includes("denyAll rejects every permission request the driver routes."))).toBe(true);
   expect(policyTip.some((text) => text.includes("JS permission callbacks"))).toBe(false);
 
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
@@ -484,7 +491,9 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(app.texts().some((text) => text.includes("Loopback helper defaults: http://127.0.0.1:43117/v1 · model synthetic-model · start with: bun scripts/loopback-server.ts"))).toBe(true);
   expect(app.enabled("id:policy-allowAll")).toBe(true);
   expect(app.enabled("id:policy-none")).toBe(true);
+  expect(app.enabled("id:policy-default")).toBe(true);
   expect(app.enabled("id:policy-denyAll")).toBe(true);
+  expect(app.shows("id:inspector-host-auth-fixture-agentic")).toBe(true);
   expect(app.enabled("id:profile-agentic")).toBe(true);
   expect(app.enabled("id:profile-pure_reasoning")).toBe(true);
   expect(app.enabled("id:profile-structured_shot")).toBe(true);
@@ -1099,7 +1108,7 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
   await settle();
   expect(store.effectiveConsent().baseUrl).toBe("http://127.0.0.1:43117/v1");
   expect(store.profile()).toBe("pure_reasoning");
-  expect(store.policyChoice()).toBe("none");
+  expect(store.policyChoice()).toBe("denyAll");
   expect(
     zeroCostBlock("loopback", "omp", store.profile(), store.effectiveConsent(), profilesForEntry("omp")),
   ).toBe(null);
@@ -1189,10 +1198,10 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
   expect(adaptationFor(store.discovery(), "omp")?.status).toBe("ready");
   expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
   expect(adaptationCopy("ready", "none")).toBe("Driver registered and runtime discovered; per-capability support is shown in the task list.");
-  expect(store.policyChoice()).toBe("none");
+  expect(store.policyChoice()).toBe("denyAll");
   store.policyChoice.set("allowAll");
   store.selectRuntime(OMP_RUNTIME, "real");
-  expect(store.policyChoice()).toBe("none");
+  expect(store.policyChoice()).toBe("denyAll");
   await store.runProbe();
   expect(store.probe()).toBe(null);
   expect(store.probeRefusal()?.code).toBe("CONSENT_MISSING");
@@ -1891,6 +1900,7 @@ test("Real mode forwards structured_shot model exactly when the selected binding
           makeBinding("acp-flag", "structured_shot", {
             driver: "acp",
             supportsModelSelection: true,
+            supportsModelProvider: true,
             structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
           }),
         ],
@@ -1935,7 +1945,7 @@ test("Real mode forwards structured_shot model exactly when the selected binding
     await store.closeSession();
   };
 
-  // dsh and claude bindings report supportsModelSelection: true.
+  // dsh and claude report supportsModelSelection: true; only dsh supports provider.
   await openStructuredShot(dshRuntime, "dsh", "dsh-model");
   expect(contracts[0]).toEqual({
     profile: "structured_shot",
@@ -1946,7 +1956,7 @@ test("Real mode forwards structured_shot model exactly when the selected binding
   expect(contracts[1]).toEqual({
     profile: "structured_shot",
     timeoutMs: 30_000,
-    model: { provider: "claude", modelId: "claude-model" },
+    model: { modelId: "claude-model" },
   });
 
   // A non-supporting binding (acp driver) reports false: no model is forwarded.
@@ -2215,6 +2225,7 @@ test("inspection selection disables console, permission and prompt for not-insta
       "prompt-input",
       "policy-none",
       "policy-allowAll",
+      "policy-default",
       "policy-denyAll",
       "catalog-customize",
       "catalog-refresh",
@@ -3955,6 +3966,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
       "profile-structured_shot",
       "policy-none",
       "policy-allowAll",
+      "policy-default",
       "policy-denyAll",
       "catalog-card",
       "console-card",
@@ -3962,7 +3974,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     ]) {
       expect(app.shows(`id:${id}`)).toBe(true);
     }
-    for (const literal of ["agentic", "pure_reasoning", "structured_shot", "none", "allowAll", "denyAll"]) {
+    for (const literal of ["agentic", "pure_reasoning", "structured_shot", "none", "allowAll", "default", "denyAll"]) {
       expect(zhTexts).toContain(literal);
     }
     await app.press("id:capability-table-toggle");
@@ -4155,7 +4167,7 @@ test("catalogAvailable false skips listModels spawn and allowAll follows Console
   expect(store.capabilities()?.permissionPolicy).toBe(true);
   store.setProfile("pure_reasoning");
   expect(store.consoleCapabilities()?.permissionPolicy).toBe(false);
-  expect(store.policyChoice()).toBe("none");
+  expect(store.policyChoice()).toBe("denyAll");
 
   expect(bindingForProfile(adaptation, "pure_reasoning")?.driver).toBe("omp_rpc");
   expect(bindingForProfile(adaptation, "agentic")?.driver).toBe("acp");
@@ -4207,7 +4219,7 @@ test("structured_shot selection consumes inspectStructuredShotSupport and render
   store.setProfile("structured_shot");
   expect(store.profile()).toBe("structured_shot");
   expect(store.consoleCapabilities()?.permissionPolicy).toBe(true);
-  expect(store.policyChoice()).toBe("none");
+  expect(store.policyChoice()).toBe("denyAll");
   store.dispose();
 });
 
@@ -4313,4 +4325,188 @@ test("non-UNSUPPORTED capability refusal does not fall back to static binding su
       "Not confirmed on this machine — click Probe",
     );
   }
+});
+
+test("wave2: agentic supports PermissionMode::Default, model override, and multi-binding fallback", async () => {
+  const dshRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000021",
+    entry: "dsh",
+  };
+  const dshAdaptation = makeAdaptation("dsh", {
+    supportedProfiles: ["agentic"],
+    catalogSource: "fixture",
+    profileBindings: [
+      makeBinding("dsh", "agentic", {
+        binding: "agentic",
+        status: "unadapted",
+        reason: "driver_not_registered",
+        driver: null,
+        supportsModelSelection: true,
+        hostAuth: "unobserved",
+      }),
+      makeBinding("dsh", "agentic", {
+        binding: "acp",
+        status: "ready",
+        reason: "none",
+        driver: "acp",
+        supportsModelSelection: true,
+        hostAuth: "unavailable",
+      }),
+    ],
+  });
+  const opencodeRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000022",
+    entry: "opencode",
+  };
+  const claudeRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000023",
+    entry: "claude",
+  };
+  const discovery: DiscoveryView = {
+    runtimes: [dshRuntime, opencodeRuntime, claudeRuntime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      dshAdaptation,
+      makeAdaptation("opencode", {
+        supportedProfiles: ["agentic"],
+        catalogSource: "fixture",
+        profileBindings: [
+          makeBinding("opencode", "agentic", {
+            binding: "agentic",
+            driver: "acp",
+            supportsModelSelection: false,
+            hostAuth: "ready",
+          }),
+        ],
+      }),
+      makeAdaptation("claude", {
+        supportedProfiles: ["agentic"],
+        catalogSource: "fixture",
+        profileBindings: [
+          makeBinding("claude", "agentic", {
+            binding: "agentic",
+            driver: "claude",
+            supportsModelSelection: true,
+            supportsModelProvider: false,
+            hostAuth: "ready",
+          }),
+        ],
+      }),
+    ],
+    spellings: [
+      { spelling: "dsh", entry: "dsh" },
+      { spelling: "opencode", entry: "opencode" },
+      { spelling: "claude", entry: "claude" },
+    ],
+  };
+
+  expect(bindingsForProfile(dshAdaptation, "agentic").map((row) => row.binding)).toEqual([
+    "agentic",
+    "acp",
+  ]);
+  expect(defaultBindingIdForProfile(dshAdaptation, "agentic")).toBe("acp");
+  expect(hostAuthLabel("ready")).toBe("ready");
+  expect(hostAuthLabel("unavailable")).toBe("unavailable");
+  expect(hostAuthLabel("unobserved")).toBe("unobserved");
+
+  const contracts: Record<string, unknown>[] = [];
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async (_runtime, contract) => {
+        contracts.push(contract as Record<string, unknown>);
+        return {
+          turn: async () => ({
+            stop: { reason: "end_turn" },
+            usage: { inputTokens: 120, outputTokens: 45 },
+          }),
+          close: async () => RECLAIM_PROOF,
+        };
+      },
+    }),
+  );
+  await store.discover();
+  await settle();
+
+  // Default permission policy is denyAll; multi-binding defaults to first runnable ("acp").
+  expect(store.policyChoice()).toBe("denyAll");
+  expect(store.availableBindings().length).toBe(2);
+  expect(store.selectedBinding()).toBe("acp");
+
+  store.selectCatalogDestination({ provider: "deepseek", modelId: "deepseek-chat", api: "", baseUrl: "" });
+  store.policyChoice.set("default");
+  await store.openSession();
+  expect(contracts[0]).toEqual({
+    profile: "agentic",
+    binding: "acp",
+    permissionMode: "default",
+    timeoutMs: 30_000,
+    model: { provider: "deepseek", modelId: "deepseek-chat" },
+  });
+  await store.sendPrompt();
+  expect(store.outcome()?.usage).toEqual({ inputTokens: 120, outputTokens: 45 });
+  await store.closeSession();
+
+  // Unset model omits model override; explicit binding override passes through.
+  store.selectCatalogDestination({ provider: "", modelId: "", api: "", baseUrl: "" });
+  store.setBinding("agentic");
+  await store.openSession();
+  expect(contracts[1]).toEqual({
+    profile: "agentic",
+    binding: "agentic",
+    permissionMode: "default",
+    timeoutMs: 30_000,
+  });
+  await store.closeSession();
+
+  // Single-binding driver with supportsModelSelection: false omits binding and model.
+  store.selectRuntime(opencodeRuntime, "real");
+  await settle();
+  expect(store.availableBindings().length).toBe(1);
+  expect(store.selectedBinding()).toBe(null);
+  store.selectCatalogDestination({ provider: "openai", modelId: "gpt-test", api: "", baseUrl: "" });
+  await store.openSession();
+  expect(contracts[2]).toEqual({
+    profile: "agentic",
+    permissionMode: "default",
+    timeoutMs: 30_000,
+  });
+  await store.closeSession();
+
+  // supportsModelSelection: true with supportsModelProvider: false omits provider.
+  store.selectRuntime(claudeRuntime, "real");
+  await settle();
+  store.selectCatalogDestination({ provider: "anthropic", modelId: "claude-test", api: "", baseUrl: "" });
+  await store.openSession();
+  expect(contracts[3]).toEqual({
+    profile: "agentic",
+    permissionMode: "default",
+    timeoutMs: 30_000,
+    model: { modelId: "claude-test" },
+  });
+  await store.closeSession();
+  store.dispose();
+});
+
+test("wave2: usage chip hides when outcome.usage is absent and hostAuth badge renders in Inspector", async () => {
+  const app = await launch();
+  await app.press("id:mode-loopback");
+  await app.press("id:runtime-fixture-scripted");
+  await app.waitFor("id:inspector-binding-list", { timeout: 15_000 });
+  expect(app.shows("id:inspector-host-auth-fixture-agentic")).toBe(true);
+  expect(app.shows("id:inspector-host-auth-fixture-fallback-agentic")).toBe(true);
+  expect(app.shows("id:policy-default")).toBe(true);
+  expect(app.shows("id:binding-selector")).toBe(true);
+  expect(app.shows("id:binding-fixture")).toBe(true);
+  expect(app.shows("id:binding-fixture-fallback")).toBe(true);
+
+  await app.fake("agents-hub", "script", ["permission"]);
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.press("id:send-button");
+  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
+  expect(app.shows("id:outcome-usage")).toBe(false);
+  await app.press("id:close-session");
+  await app.waitFor("id:reclaim-proof", { timeout: 15_000 });
 });

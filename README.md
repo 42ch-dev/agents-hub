@@ -113,19 +113,19 @@ try {
 
 - **Zero kernel credential handling.** The kernel never reads, maps, injects, or logs provider API keys or credential environment values. Harnesses authenticate from their own stored login or from inherited environment variables. Recognized authentication failures return a sanitized `HOST_AUTH_UNAVAILABLE` refusal that never copies child output into `Refused.message`.
 - **Caller environment inheritance.** Production driver children inherit the caller process environment unchanged, with no `env_clear()` and no allowlist scrubbing. In Native Shell apps, this inheritance is not filtered by the `nsh.json` JavaScript `process.env` allowlist. You control which environment variables the caller process holds before launch.
-- **Closed permission modes.** `DenyAll` is the default and rejects every permission request the driver routes. `Default` fails closed on ACP by selecting a reject option or cancelling when none is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `DenyAll` and `Default`. Only `AllowAll` accepts Codex permission requests. Drivers without permission routing (`claude`, `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults and refuse `AllowAll`.
+- **Closed permission modes.** `DenyAll` is the default and rejects every permission request the driver routes. `Default` fails closed on ACP by selecting a reject option or cancelling when none is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `DenyAll` and `Default`. Only `AllowAll` accepts Codex permission requests. `acp`, `claude`, and `codex` declare `permission_policy` and route permission decisions; drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults and refuse `AllowAll`.
 
 Read the full [credentials and process environment policy](docs/concepts-and-security.md#credentials-and-process-environment) and [permission mode rules](docs/concepts-and-security.md#permission-modes).
 
 ## What it does
 
 - Keeps adopter integration low-friction: pure-Rust `PATH` discovery, verified opaque runtime handles, and default `all-drivers` support. An isolated login-shell probe is available only as an explicit opt-in.
-- Declares driver capabilities and support levels up front, probes handshakes without a model prompt, and routes sessions through verified host profile bindings.
-- Supports three session profiles: `agentic`, `pure_reasoning`, and `structured_shot`.
+- Declares driver capabilities and support levels up front, probes handshakes without a model prompt, and routes sessions through ordered multi-binding host definitions (`SessionOptions.binding` / `ContractView.binding`) with per-binding `host_auth_status_for_binding` tracking.
+- Supports three session profiles: `agentic`, `pure_reasoning`, and `structured_shot`, including `claude` `permission_policy`, `structured_shot`, `StreamEvent` partial streaming, and structured auth refusal.
 - Streams ordered `text`, `thought`, `tool_call`, `tool_call_update`, and `status` frames. Model and tool payloads pass through faithfully, and only opaque metadata is validated at the Native Shell boundary.
 - Applies one overall turn deadline (`SessionOptions.timeout` or `timeoutMs`), cooperative cancellation, supervised process-tree reclaim with a `ReclaimProof`, and forced `Drop` cleanup for unreclaimed trees.
 - Binds `pure_reasoning` turns to a consent destination and runs an 8-step prelude seal that fails closed with zero prompt writes on mismatch.
-- Uses a single failure channel: `Result::Err(Refused)` in Rust or a rejected Promise in Native Shell. Also provides read-only model catalogs, model selection, resume, MCP injection, and custom ACP agent registration.
+- Uses a single failure channel: `Result::Err(Refused)` in Rust or a rejected Promise in Native Shell. Also provides `inspect_profile` / `inspect_profile_binding`, one-shot `run_once` / `runOnce`, read-only model catalogs, model and provider selection (`supports_model_provider` / `supportsModelProvider`), resume, MCP injection, and custom ACP agent registration.
 - Implements `FrameSink` for closures, `()`, `Vec<TurnFrame>`, and `Mutex` or `Arc<Mutex<Vec<TurnFrame>>>` without requiring `Sync`.
 
 ## Non-goals
@@ -158,7 +158,7 @@ Opening a session for a runtime whose driver feature is disabled returns `UNSUPP
 
 ## Supported harnesses
 
-The built-in manifest (`crates/agents-hub/harnesses.json`, schema version 2) declares 26 hosts and 28 execution-profile bindings: 22 `acp`, 3 `native_sdk` (`claude`, `codex`, and `dsh`), 2 `rpc` (`omp-rpc` and `pi-rpc`), and 1 `headless` (`omp-structured-shot`, **Experimental**).
+The built-in manifest (`crates/agents-hub/harnesses.json`, schema version 2) declares 26 hosts and 29 execution-profile bindings: 23 `acp`, 3 `native_sdk` (`claude`, `codex`, and `dsh`), 2 `rpc` (`omp-rpc` and `pi-rpc`), and 1 `headless` (`omp-structured-shot`, **Experimental**). `dsh` declares ordered multi-binding routing with a primary `native_sdk` binding and an `acp` fallback (`--profile acp`).
 
 See [Supported harnesses](docs/supported-harnesses.md) for the manifest table and capability matrix. Verification tiers use three labels:
 
@@ -176,7 +176,7 @@ CI does not execute real harness binaries. Dated live verification results belon
 
 ## Desktop workbench
 
-[`apps/workbench`](apps/workbench/README.md) is the Native Shell 0.10 desktop app `dev.42ch.agents-hub.workbench` for interactive discovery, profile inspection, probes, and all three session profiles. Its **Loopback / Mock** mode uses the non-published `crates/agents-hub-dev` crate and a `127.0.0.1`-only helper script for local development. Production drivers contain no loopback URL inference or synthetic `models.yml` branches.
+[`apps/workbench`](apps/workbench/README.md) is the Native Shell 0.10 desktop app `dev.42ch.agents-hub.workbench` for interactive discovery, profile inspection, probes, and all three session profiles. It displays per-binding `hostAuth` badges, `PermissionMode::Default`, `agentic` and `structured_shot` model selection, turn `usage` summaries, and a binding selector when multiple bindings own a profile. Its **Loopback / Mock** mode uses the non-published `crates/agents-hub-dev` crate and a `127.0.0.1`-only helper script for local development. Production drivers contain no loopback URL inference or synthetic `models.yml` branches. [`examples/mstar-factory-desktop`](examples/mstar-factory-desktop/README.md) demonstrates `mcpServers` wiring on `agentic` sessions.
 
 ## Known limitations
 

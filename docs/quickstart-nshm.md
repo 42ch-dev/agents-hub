@@ -65,9 +65,12 @@ Opening a profile whose driver feature is disabled rejects with `UNSUPPORTED` an
 Use these methods to inspect a host before you open a session:
 
 - `await hub.discover()` returns `DiscoveryView` with opaque `runtimes` (`{ handle, entry }`), `notInstalled`, `probeFailed`, `untrusted`, `adaptations`, and `spellings`. Executable paths never cross the boundary.
-- `hub.inspectProfile(runtime, profile)` is synchronous and returns `ProfileBindingView`. Use it to read `capabilities`, `support`, `pureReasoningSupport`, `structuredShotSupport`, `supportsModelSelection`, and `hostAuth`.
+- `hub.inspectProfile(runtime, profile)` is synchronous and returns `ProfileBindingView`. Use it to read `capabilities`, `support`, `pureReasoningSupport`, `structuredShotSupport`, `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`.
 - `await hub.probeFor(runtime, profile)` performs the driver handshake without sending a prompt and returns `ProbeView` (`driver`, `profile`, `negotiated`, `support`, `hostAuth`, `handshakeMs`, and related capability fields).
+- `await hub.runOnce(runtime, contract, request, onFrame?)` opens a session, runs one turn streaming sanitized frames, and always closes the session, returning `RunOnceResultView` (`{ outcome, proof }`).
 - `await hub.listModels(runtime)` returns the host-level read-only `ModelCatalogView` (`providers`, `source`, `customizable`, optional `readonlyReason`) independently of the active profile.
+
+Use optional `ContractView.binding` when a host declares more than one binding for the same profile (for example, `dsh` declares `"agentic"` over `native_sdk` and `"acp"` as a fallback).
 
 `inspectProfile` throws `UNSUPPORTED` only when the selected profile has no binding row. A missing or non-admitting driver returns an unadapted row with `driver: null` and unobserved support instead of throwing. An unissued runtime token throws `UNKNOWN_RUNTIME`.
 
@@ -85,11 +88,11 @@ If `request.profile` is present and differs from the session's bound profile, `s
 
 ## Set permission modes
 
-`permissionMode` is `"denyAll"` (default when omitted), `"allowAll"`, or `"default"`. `"denyAll"` and `"default"` are accepted by every driver at open time; `"allowAll"` is accepted at open only for `acp` and `codex` on an `agentic` session, and other drivers return `UNSUPPORTED` before spawn. Behavior differs by driver family.
+`permissionMode` is `"denyAll"` (default when omitted), `"allowAll"`, or `"default"`. `"denyAll"` and `"default"` are accepted by every driver at open time; `"allowAll"` is accepted at open only for `acp`, `claude`, and `codex` on an `agentic` session, and other drivers return `UNSUPPORTED` before spawn. Behavior differs by driver family.
 
 - `"denyAll"` rejects every permission request the driver routes.
-- `"allowAll"` on an `agentic` session requires `capabilities.permissionPolicy` (`acp` and `codex` support it) and otherwise throws `UNSUPPORTED` before spawn.
-- `"default"` fails closed on ACP by selecting a reject option, or cancelling when no reject option is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `"denyAll"` and `"default"`. Only `"allowAll"` accepts Codex permission requests. Drivers without permission routing (`claude`, `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults.
+- `"allowAll"` on an `agentic` session requires `capabilities.permissionPolicy` (`acp`, `claude`, and `codex` support it) and otherwise throws `UNSUPPORTED` before spawn.
+- `"default"` fails closed on ACP by selecting a reject option, or cancelling when no reject option is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `"denyAll"` and `"default"`. Only `"allowAll"` accepts Codex permission requests. Drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults.
 
 On non-agentic profiles, `"allowAll"`, `resume`, and `mcpServers` throw `INVALID_INPUT`, while `"denyAll"` and `"default"` are accepted. There are no JavaScript permission callbacks. Read the [permission mode rules](concepts-and-security.md#permission-modes) for details.
 
@@ -100,8 +103,8 @@ On non-agentic profiles, `"allowAll"`, `resume`, and `mcpServers` throw `INVALID
 `model` in `ContractView` has the shape `{ modelId: "model-id", provider?: "catalog-provider" }`:
 
 - It is admitted on `agentic` and `structured_shot` and throws `INVALID_INPUT` on `pure_reasoning`.
-- It requires `supportsModelSelection` on the binding row, which is true for `codex`, `omp-structured-shot`, `dsh`, and `claude`.
-- An omitted `provider` uses the runtime default. A supplied `provider` must be an exact catalog provider ID and requires driver `supports_model_provider()` support (`codex`, `omp-structured-shot`, and `dsh`).
+- It requires `supportsModelSelection` on the binding row, which is true for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`.
+- An omitted `provider` uses the runtime default. A supplied `provider` must be an exact catalog provider ID and requires `supportsModelProvider` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`).
 - Codex catalogs list real host provider IDs through `modelProvider/list` and paginated `model/list`, with a `-32601` fallback to `config/read`.
 
 ## Stream frames and handle refusals
@@ -164,7 +167,7 @@ const session = await hub.openSession(runtime, {
 });
 ```
 
-- `resume` must be 1 to 512 ASCII graphic bytes (`0x21..=0x7e`) and requires the driver's `resume` support level to be `"supported"`. `acp`, `claude`, and `codex` support resume.
+- `resume` must be 1 to 512 ASCII graphic bytes (`0x21..=0x7e`) and requires the driver's `resume` support level to be `"supported"`. `acp`, `claude`, `codex`, `dsh`, and `pi-rpc` support resume.
 - `McpServerView.transport` is `"stdio"`, `"http"`, or `"sse"`. Stdio servers use `program`, `args`, and `envKeys`. HTTP and SSE servers use `url`.
 - `envKeys` carries variable names only, and values are read from the hub process for that MCP child at spawn. Values never cross the Native Shell boundary.
 - Limits match the Rust kernel: at most 16 unique lowercase names matching `[a-z0-9][a-z0-9-_]*`, bounded args and URLs, bare program names or trust-verified absolute paths, and URLs without userinfo or fragments. Format and limit violations throw `INVALID_INPUT`; an absolute program that is not trust-verified throws `UNTRUSTED_FILE`.
@@ -199,7 +202,7 @@ Run these commands from your app or example directory:
 
 ```sh
 nsh check
-nsh test --release
+nsh test
 ```
 
-Development Mock and loopback helpers live in the non-published `agents-hub-dev` workspace crate used by the repository workbench. A standalone `agents-hub-nshm-testing` package for apps without a Rust entry point is planned for a future release and is not published yet. See [hosts and platforms](hosts-and-platforms.md) for platform and toolchain details.
+CI runs `nsh test` in debug mode with `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0` for faster turnaround; run `nsh test --release` when you want release-build verification locally. Development Mock, multi-binding, `usage`, `hostAuth`, `default` permission mode, and `runOnce` helpers live in the non-published `crates/agents-hub-dev` workspace crate (`publish = false`) used by the repository workbench; no standalone testing crate is published to crates.io. See [hosts and platforms](hosts-and-platforms.md) for platform and toolchain details.

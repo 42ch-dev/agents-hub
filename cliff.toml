@@ -15,14 +15,15 @@ body = """
 ## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
 {% else %}\
 ## [Unreleased]
-{% endif %}
+{% endif %}\
 {% for group, commits in commits | group_by(attribute="group") %}
 ### {{ group | striptags | trim }}
-{% for commit in commits %}
+
+{% for commit in commits -%}
 - {% if commit.scope %}**{{ commit.scope }}:** {% endif %}\
-{{ commit.message | upper_first }}\
+{{ commit.message | split(pat="\n") | first | trim | upper_first }}\
 {% if commit.links %} ({% for link in commit.links %}[{{ link.text }}]({{ link.href }}){% if not loop.last %}, {% endif %}{% endfor %}){% endif %}
-{% endfor %}
+{% endfor -%}
 {% endfor %}
 """
 trim = true
@@ -37,32 +38,33 @@ require_conventional = false
 tag_pattern = "v[0-9].*"
 sort_commits = "oldest"
 commit_preprocessors = [
-  { pattern = '\((\w+\s)?#([0-9]+)\)', replace = "([#${2}](<REPO>/issues/${2}))" },
+  { pattern = '\((\w+\s)?#([0-9]+)\)', replace = "([#${2}](<REPO>/pull/${2}))" },
 ]
 commit_parsers = [
   # Morning Star harness process ids — omit from consumer-facing release notes
-  { message = "(?i)v0-iter", skip = true },
-  { message = "(?i)iteration/v0-iter", skip = true },
-  # Plan merge-only integration lines (no product delta)
+  { message = "(?i)v[0-9]+-iter", skip = true },
+  { message = "(?i)iteration/", skip = true },
+  # Plan merge-only integration lines and merge commits (no standalone delta)
   { message = "(?i)merge\\(plan\\)", skip = true },
-  # Release and plan bookkeeping commits carry no consumer change
-  { message = "^chore\\(release\\)", skip = true },
-  { message = "^chore\\(plan\\)", skip = true },
-  { message = "^chore\\(deps", skip = true },
-  { message = "^merge:", skip = true },
-  { message = "^[Mm]erge ", skip = true },
+  { message = "^[Mm]erge(\\(|:|\\s)", skip = true },
+  # Owner-approved host-dependent test exception bookkeeping
+  { message = "(?i)host-dependent test exception", skip = true },
+  # Breaking changes in any scope must never be dropped by scope skips
   { footer = "BREAKING[ -]CHANGE:", group = "Breaking" },
   { message = "^[A-Za-z0-9_-]+(\\([^)]*\\))?!:", group = "Breaking" },
-  # Non-published Workbench, example, fixture, loopback and conformance noise
-  { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(workbench|examples?|fixtures?|conformance|loopback|dev|consumers)\\b[^)]*\\)", group = "Workbench and examples" },
-  # Test-only and style-only changes are kept out of consumer crate notes
-  { message = "^(test|style)(\\(|:)", skip = true },
-  # Release, CI, tooling and dependency-maintenance scopes
-  { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(release|ci|tooling|clippy|tests?|deps)\\b[^)]*\\)", skip = true },
+  # Release, plan, harness, dev-dep, CI, test and style housekeeping carry no consumer change
+  { message = "^chore\\((release|plan|harness|mstar|deps-dev)\\)", skip = true },
+  { message = "^(test|style|ci)(\\(|:)", skip = true },
+  { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(release|ci|tooling|clippy|tests?|plan|harness|mstar)\\b[^)]*\\)", skip = true },
+  { message = "^[A-Za-z0-9_-]+\\([^)]*\\bdeps-dev\\b[^)]*\\)", skip = true },
+  # Meaningful dependency and SDK bumps stay visible in consumer release notes
+  { message = "^(chore|fix|feat|build|perf|revert)\\((?:[^)]*[^A-Za-z0-9_-])?(deps|dependencies)(?:[^A-Za-z0-9_-][^)]*)?\\)", group = "Dependencies" },
   # Public documentation changes; internal ADR/knowledge/design/spec notes are skipped
   { message = "^docs\\((adr|knowledge|design|specs?)\\)", skip = true },
   { message = "^[A-Za-z0-9_-]+\\(docs?\\)", group = "Documentation" },
   { message = "^docs?(\\(|:)", group = "Documentation" },
+  # Non-published Workbench, example, fixture, loopback and conformance changes
+  { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(workbench|examples?|fixtures?|conformance|loopback|dev|consumers)\\b[^)]*\\)", group = "Workbench and examples" },
   # Native Shell boundary changes
   { message = "^[A-Za-z0-9_-]+\\([^)]*\\bnshm\\b[^)]*\\)", group = "agents-hub-nshm" },
   # Remaining product commits belong to the published Rust kernel crate

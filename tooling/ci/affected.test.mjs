@@ -523,9 +523,20 @@ test('PR CI nshm lane runs check and test as isolated cached legs', () => {
     restore,
     /^ {10}key: \$\{\{ runner\.os \}\}-nsh2-\$\{\{ matrix\.mode \}\}-debug0-\$\{\{ env\.NSH_VERSION \}\}-\$\{\{ env\.NSH_ARCHIVE_SHA256 \}\}-\$\{\{ env\.NSH_RUSTC \}\}-\$\{\{ hashFiles\('fixtures\/agents-hub-consumer\/nsh\.json', 'fixtures\/agents-hub-consumer\/nsh\.lock', 'Cargo\.lock'\) \}\}$/m,
   );
-  // The build cache restores only its exact lock-keyed entry: a prefix restore
-  // would stack an older lock's target tree into the next main save.
-  assert.doesNotMatch(restore, /restore-keys:/);
+  // A lock-only change falls back to the same mode, schema, version, digest and
+  // compiler prefix so gpui/nsh stay warm while Cargo fingerprints the delta.
+  const prefixAt = restore.indexOf('restore-keys:');
+  assert.notEqual(prefixAt, -1, 'build restore prefixes present');
+  const prefixLines = restore
+    .slice(prefixAt)
+    .split('\n')
+    .slice(1)
+    .filter((line) => line.trim() !== '');
+  assert.equal(prefixLines.length, 1, 'exactly one build restore prefix');
+  assert.equal(
+    prefixLines[0],
+    '            ${{ runner.os }}-nsh2-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-',
+  );
   // Slim debug-zero mold builds: the envs, the linker flag, and mold installed
   // before any cache restore.
   assert.ok(job.includes('CARGO_PROFILE_DEV_DEBUG: "0"'));
@@ -715,7 +726,7 @@ test('PR CI expanded Rust lanes keep the docs-only guard and exact commands', ()
         "printf '%s  %s\\n' \"$NSH_ARCHIVE_SHA256\" \"$archive\" | sha256sum -c -",
         '[ "$actual" = "${NSH_VERSION#v}" ]',
         '- name: Run consumer\n        working-directory: ${{ matrix.consumer }}\n        run: ${{ matrix.command }}',
-        '- consumer: apps/workbench\n            command: nsh test --release',
+        '- consumer: apps/workbench\n            slug: workbench\n            mode: test\n            command: nsh test',
       ],
     },
     {
@@ -776,25 +787,74 @@ test('PR CI expanded Rust lanes keep the docs-only guard and exact commands', ()
     digest > 0 && extract > digest && version > extract && run > version,
     'nsh bytes are verified before extraction, then the installed version, then consumers',
   );
-  // Three parallel consumers with one matrix-driven command step and a read-only
-  // restore of the shared Cargo dependency cache. Workbench runs its release
-  // suite; the two examples type-check, one command per consumer so no entry
-  // pays for a second full build.
+  // Three parallel consumers with one matrix-driven command step, read-only
+  // restore of the shared Cargo dependency cache, and per-consumer target cache
+  // (saved only on main over a restore miss). Workbench runs its debug suite
+  // (`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`); the two
+  // examples type-check, one command per consumer so no entry pays for a
+  // second full build.
   assert.match(
     nsh,
-    /strategy:\n\s+fail-fast: false\n(?:\s+#.*\n)*\s+matrix:\n\s+include:\n\s+- consumer: apps\/workbench\n\s+command: nsh test --release\n\s+- consumer: examples\/mind-viewer-pure-reasoning\n\s+command: nsh check\n\s+- consumer: examples\/mstar-factory-desktop\n\s+command: nsh check/,
+    /strategy:\n\s+fail-fast: false\n(?:\s+#.*\n)*\s+matrix:\n\s+include:\n\s+- consumer: apps\/workbench\n\s+slug: workbench\n\s+mode: test\n\s+command: nsh test\n\s+- consumer: examples\/mind-viewer-pure-reasoning\n\s+slug: mind-viewer-pure-reasoning\n\s+mode: check\n\s+command: nsh check\n\s+- consumer: examples\/mstar-factory-desktop\n\s+slug: mstar-factory-desktop\n\s+mode: check\n\s+command: nsh check/,
   );
   assert.equal(nsh.match(/run: \$\{\{ matrix\.command \}\}/g).length, 1, 'one matrix-driven consumer step');
   assert.ok(nsh.includes('working-directory: ${{ matrix.consumer }}'));
   assert.ok(!nsh.includes('run: nsh check'), 'commands come from the matrix');
+  assert.ok(!nsh.includes('nsh test --release'), 'workbench runs debug suite in CI');
+  const consumerStep = (name) => {
+    const block = nsh.split(STEP_START).find((part) => part.startsWith(`      - name: ${name}`));
+    assert.ok(block, `${name} step found`);
+    return block;
+  };
+  const cargoRestore = consumerStep('Restore Native Shell Cargo cache');
+  const consumerRestore = consumerStep('Restore Native Shell consumer build cache');
+  const consumerSave = consumerStep('Save Native Shell consumer build cache');
   assert.match(
-    nsh,
+    cargoRestore,
     /key: \$\{\{ runner\.os \}\}-nsh-cargo-\$\{\{ hashFiles\('Cargo\.lock'\) \}\}/,
   );
-  assert.ok(nsh.includes('${{ runner.os }}-nsh-cargo-'), 'shared restore prefix');
-  assert.ok(!nsh.includes('actions/cache/save@'), 'consumer cache is read-only');
-  assert.ok(!nsh.includes('nsh-consumers-cache'), 'no consumer cache save key');
-  assert.ok(nsh.indexOf('~/.cargo/registry') < run, 'cache restores before consumers');
+  assert.ok(cargoRestore.includes('${{ runner.os }}-nsh-cargo-'), 'shared restore prefix');
+  assert.ok(nsh.includes('Record the Rust compiler identity'), 'NSH_RUSTC recorded for cache key');
+  assert.ok(
+    nsh.indexOf('Record the Rust compiler identity') < version &&
+      version < nsh.indexOf('Install mold') &&
+      nsh.indexOf('Install mold') < nsh.indexOf(cargoRestore) &&
+      nsh.indexOf(cargoRestore) < nsh.indexOf(consumerRestore) &&
+      nsh.indexOf(consumerRestore) < run &&
+      run < nsh.indexOf(consumerSave),
+    'compiler identity, verification, mold, Cargo restore, consumer restore, run, consumer save',
+  );
+  assert.ok(consumerRestore.includes('${{ matrix.consumer }}/target'), 'consumer target cached');
+  assert.ok(consumerRestore.includes('~/.cache/nsh'), 'nsh cache cached');
+  assert.ok(!consumerRestore.includes('~/.cargo/registry'), 'Cargo cache stays separate');
+  assert.match(
+    consumerRestore,
+    /key: \$\{\{ runner\.os \}\}-nsh-consumer-\$\{\{ matrix\.slug \}\}-\$\{\{ matrix\.mode \}\}-debug0-\$\{\{ env\.NSH_VERSION \}\}-\$\{\{ env\.NSH_ARCHIVE_SHA256 \}\}-\$\{\{ env\.NSH_RUSTC \}\}-\$\{\{ hashFiles\(format\('\{0\}\/nsh\.json', matrix\.consumer\), format\('\{0\}\/nsh\.lock', matrix\.consumer\)\) \}\}-\$\{\{ hashFiles\('Cargo\.lock'\) \}\}/,
+  );
+  assert.ok(
+    consumerRestore.includes(
+      "${{ runner.os }}-nsh-consumer-${{ matrix.slug }}-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles(format('{0}/nsh.json', matrix.consumer), format('{0}/nsh.lock', matrix.consumer)) }}-",
+    ),
+    'consumer restore fallback without Cargo.lock',
+  );
+  assert.ok(
+    consumerRestore.includes(
+      '${{ runner.os }}-nsh-consumer-${{ matrix.slug }}-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-',
+    ),
+    'consumer restore fallback without lock hashes',
+  );
+  assert.ok(
+    consumerSave.includes(
+      "\n        if: github.ref == 'refs/heads/main' && steps.nsh-consumer-cache.outputs.cache-hit != 'true'\n",
+    ),
+    'consumer cache saves only on main over a restore miss',
+  );
+  assert.ok(
+    consumerSave.includes('key: ${{ steps.nsh-consumer-cache.outputs.cache-primary-key }}'),
+    'consumer save writes exact primary key',
+  );
+  assert.ok(!consumerSave.includes('~/.cargo/registry'), 'Cargo cache stays read-only here');
+  assert.equal(nsh.match(/actions\/cache\/save@/g).length, 1, 'only consumer build cache saves');
   const rust = workflow.slice(workflow.indexOf('\n  rust:'));
   assert.ok(!rust.includes('EVENT_NAME'), 'unused aggregate env removed');
 });

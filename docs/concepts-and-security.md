@@ -51,7 +51,7 @@ Only the harness proves authentication, using its own stored login or configurat
 and the inherited caller environment. The kernel observes probe, handshake, and
 turn outcomes and reports evidence per runtime binding.
 
-- **Status types.** Rust uses `HostAuthStatus::{Unobserved, Ready, Unavailable}` on `ProbeReport.host_auth` and `ProfileBindingAdaptation.host_auth`. Query it with `AgentsHub::host_auth_status_for(runtime, profile)`. Native Shell exposes `HostAuthStatus` values (`"unobserved"`, `"ready"`, `"unavailable"`) on `ProfileBindingView.hostAuth` and `ProbeView.hostAuth`.
+- **Status types.** Rust uses `HostAuthStatus::{Unobserved, Ready, Unavailable}` on `ProbeReport.host_auth` and `ProfileBindingAdaptation.host_auth`. Query it with `AgentsHub::host_auth_status_for(runtime, profile)` or per binding with `AgentsHub::host_auth_status_for_binding(runtime, binding_id, profile)`. Native Shell exposes `HostAuthStatus` values (`"unobserved"`, `"ready"`, `"unavailable"`) on `ProfileBindingView.hostAuth` and `ProbeView.hostAuth`.
 - **Distinct from capabilities.** Authentication unavailability is never `CapabilitySupport::ProtocolUnsupported`.
 - **Sanitized refusals.** Recognized authentication failures return `HOST_AUTH_UNAVAILABLE` with a constant per-host message. `Refused.message` contains no child output.
 - **No guessing.** The kernel never reads credential files or host config files to guess authentication. It never reclassifies `TIMEOUT` as `HOST_AUTH_UNAVAILABLE`. It never copies child stderr, peer text, argv, environment values, or host paths into `Refused.message`.
@@ -61,8 +61,7 @@ Authentication classification uses two tiers:
 1. **Structured codes only (`acp` and `codex`).** ACP classifies only JSON-RPC code `-32000` (`AuthRequired`). Codex classifies only structured `codexErrorInfo: unauthorized` from a terminal turn error, a non-retrying error notification, or JSON-RPC error `data`. Neither driver classifies arbitrary peer text or `TIMEOUT` as an auth failure.
 2. **Error frames and bounded stderr (`pi-rpc`, `dsh`, `omp-rpc`, and `omp-structured-shot`).** `pi-rpc`, `dsh`, and `omp-rpc` classify explicit auth-rejection RPC error frames. `dsh`, `omp-rpc`, and `omp-structured-shot` also classify bounded drained-stderr auth-failure diagnostics. Every classified result maps to sanitized `HOST_AUTH_UNAVAILABLE`.
 
-`claude` has no auth-specific classifier, so an authentication failure can surface as
-`PROTOCOL_ERROR` or `TIMEOUT`. Installed `omp` over ACP can return a generic
+`claude` classifies structured authentication errors (`authentication_error`, `AuthenticationFailed`, and `AuthStatus.error`) to sanitized `HOST_AUTH_UNAVAILABLE`; because the `claude` CLI was absent on the local verification host, live installed-host behavior remains unverified. Installed `omp` over ACP can return a generic
 `PROTOCOL_ERROR`, and installed `codex` can remain in `TIMEOUT` when the host emits no
 recognized auth signal. Treat those outcomes as host limitations rather than auth
 passes.
@@ -98,14 +97,15 @@ name resolved on `PATH` or a trust-verified absolute executable path. `http` and
 There are no JavaScript permission callbacks.
 
 - **`DenyAll`.** Rejects permission requests the driver routes and never widens what the harness already allows.
-- **`AllowAll`.** Accepts permission requests the driver routes. On an `agentic` session it requires declared `permission_policy` support (`acp` and `codex`). Any other driver refuses `UNSUPPORTED` before spawning a session process.
+- **`AllowAll`.** Accepts permission requests the driver routes. On an `agentic` session it requires declared `permission_policy` support (`acp`, `claude`, and `codex`). Any other driver refuses `UNSUPPORTED` before spawning a session process.
 - **`Default`.** Accepted by every driver, with driver-family behavior described below. It never promises to widen permissions.
 
 Driver-specific behavior:
 
 - **ACP** selects an option by kind. `DenyAll` and `Default` prefer `reject_once` and then `reject_always`. `AllowAll` prefers `allow_once` and then `allow_always`. When no matching option kind is offered, ACP responds `Cancelled`, so `Default` fails closed.
+- **Claude** routes tool permission requests: `AllowAll` allows requests, while `DenyAll` and `Default` deny them.
 - **Codex** sets `approval_policy: OnRequest` at thread start and resume. It answers command-execution, file-change, apply-patch, and exec-command approval requests. Both `DenyAll` and `Default` decline or deny requests, and only `AllowAll` accepts. This setting is request-only and does not override an existing `danger-full-access` configuration. Unsupported server requests receive fixed safe responses or errors.
-- **Drivers without permission routing** are `claude`, `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`. Their `permission_policy` level is unsupported. `AllowAll` is refused on `agentic`, while `DenyAll` and `Default` are accepted. Under `Default`, these drivers preserve the host or SDK default behavior.
+- **Drivers without permission routing** are `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`. Their `permission_policy` level is unsupported. `AllowAll` is refused on `agentic`, while `DenyAll` and `Default` are accepted. Under `Default`, these drivers preserve the host or SDK default behavior.
 
 `permissionMode` is an `agentic`-only override. On `pure_reasoning` and
 `structured_shot` sessions, `AllowAll`, `resume`, and non-empty `mcpServers` return
@@ -138,27 +138,28 @@ override it as follows:
 |---|---|---|
 | `agentic` | `acp`, `claude`, `codex`, `dsh`, `pi-rpc` | Resident multi-turn harness session with optional permission mode, session timeout, and model override. |
 | `pure_reasoning` | `omp-rpc` only | Sealed zero-tool, zero-context reasoning turn bound to caller consent. |
-| `structured_shot` | `codex`, `omp-structured-shot` (Experimental) | Stateless structured task with an output schema, optional model override, and session timeout. |
+| `structured_shot` | `claude`, `codex`, `omp-structured-shot` (Experimental) | Stateless structured task with an output schema, optional model override, and session timeout. |
 
 `omp-rpc` admits only `pure_reasoning`, so an `agentic` open on `omp-rpc` is refused
 with `UNSUPPORTED`. `PureReasoningSupport` reports both levels `Supported` for
 `omp-rpc` and `ProtocolUnsupported` for every other built-in driver.
-`StructuredShotSupport` reports `output_schema` as `Supported` for `codex` and
-`omp-structured-shot`, `NotImplemented` for `claude`, and `ProtocolUnsupported` for
-every other built-in driver.
+`StructuredShotSupport` reports `output_schema` as `Supported` for `claude`, `codex`,
+and `omp-structured-shot`, and `ProtocolUnsupported` for every other built-in driver.
 
-`ModelSelection` is also separate from core capabilities. `codex`,
-`omp-structured-shot`, `dsh`, and `claude` report `supports_model_selection() == true`,
-while `acp`, `omp-rpc`, and `pi-rpc` report `false`. A `Some` provider override
-additionally requires `supports_model_provider()`, which `codex`,
-`omp-structured-shot`, and `dsh` report. The model provider must be an exact catalog
-provider ID, not a synthetic alias.
+`ModelSelection` is also separate from core capabilities. `acp`, `claude`, `codex`,
+`dsh`, `omp-structured-shot`, and `pi-rpc` report `supports_model_selection() == true`,
+while `omp-rpc` reports `false`. A `Some` provider override additionally requires
+`supports_model_provider()`, which `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`
+report. The model provider must be an exact catalog provider ID, not a synthetic alias.
 
-In Rust, use profile-scoped `capabilities_for`, `capability_support_for`,
-`supported_profiles`, `pure_reasoning_support_for`, `structured_shot_support_for`,
-`probe_for`, `host_auth_status_for`, and `list_models`. In Native Shell, use
-`hub.inspectProfile(runtime, profile)` for one `ProfileBindingView`, `hub.probeFor`
-for `ProbeView`, and `hub.listModels(runtime)` for the host catalog. Both
+In Rust, use profile-scoped `inspect_profile`, `inspect_profile_binding`,
+`capabilities_for`, `capability_support_for`, `supported_profiles`,
+`pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for`,
+`host_auth_status_for`, `host_auth_status_for_binding`, `list_models`, and `run_once`.
+In Native Shell, use `hub.inspectProfile(runtime, profile)` for one `ProfileBindingView`
+(including `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`),
+`hub.probeFor` for `ProbeView`, `hub.runOnce` for one-shot turn + guaranteed close
+(`RunOnceResultView`), and `hub.listModels(runtime)` for the host catalog. Both
 `AgentsHub::list_models` and `hub.listModels` resolve only the verified host catalog
 binding and never the active execution profile.
 
@@ -191,11 +192,12 @@ session after a refusal still returns a `ReclaimProof`.
 
 ## Session options and the single deadline
 
-Rust `SessionOptions` exposes `profile`, `permission_mode`, `cwd`, `timeout`,
-`model`, `resume`, and `mcp_servers`, with builders `SessionOptions::new(cwd)`,
-`with_profile`, `with_permission_mode`, `with_cwd`, `with_timeout`, `with_model`,
-`with_resume`, and `with_mcp_servers`. Native Shell `ContractView` has `profile`,
-`permissionMode`, `cwd`, `timeoutMs`, `model`, `resume`, and `mcpServers`
+Rust `SessionOptions` exposes `profile`, `binding`, `permission_mode`, `cwd`,
+`timeout`, `model`, `resume`, and `mcp_servers`, with builders
+`SessionOptions::new(cwd)`, `with_profile`, `with_binding`, `with_permission_mode`,
+`with_cwd`, `with_timeout`, `with_model`, `with_resume`, and `with_mcp_servers`.
+Native Shell `ContractView` has `profile`, `binding`, `permissionMode`, `cwd`,
+`timeoutMs`, `model`, `resume`, and `mcpServers`
 (`mcp_servers: Option<Vec<McpServerView>>` in the Rust view struct).
 
 - **Working directory.** `open_session` replaces an empty `options.cwd` with `hub.cwd()` and then canonicalizes it. A missing path or non-directory returns `INVALID_INPUT`.
@@ -270,6 +272,6 @@ does not execute real harness binaries. Dated installed-host results live in
 
 Known limitations and roadmap items:
 
-- A standalone published `agents-hub-nshm-testing` crate for pure-TypeScript Native Shell apps without a Rust entry point is planned for a future release.
-- Optional Nix container-mode tooling (`flake.nix` pins Rust `1.97.0`) has no committed `flake.lock` and an unvalidated `nix develop`. It is deferred to a future release and is not a crate-publish dependency.
-- Windows is not supported, and there is no PTY or TUI transport or JavaScript permission callback surface.
+- Native Shell testing helpers live in the non-published workspace crate `crates/agents-hub-dev` (`publish = false`); no standalone testing crate is published to crates.io.
+- `flake.nix` pins a fenix Rust `1.97.0` toolchain source with a committed `flake.lock` validated by the off-PR `nix.yml` workflow; `nix develop` remains optional tooling outside PR CI and is not a crate-publish dependency.
+- Windows compile and Win32 Job Object supervision/`Drop` reclaim are verified off-PR, but Windows runtime sessions remain unsupported because executable ACL trust and discovery fail closed (`UNTRUSTED_FILE`). There is no PTY or TUI transport or JavaScript permission callback surface.

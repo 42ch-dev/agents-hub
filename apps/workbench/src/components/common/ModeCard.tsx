@@ -24,6 +24,7 @@ export function ModeCard(props: { store: WorkbenchStore }) {
   function policyNote(): string {
     if (store.policyChoice() === "none") return t("policy.noteNone");
     if (store.policyChoice() === "allowAll") return t("policy.noteAllowAll");
+    if (store.policyChoice() === "default") return t("policy.noteDefault");
     return t("policy.noteDenyAll");
   }
 
@@ -108,6 +109,20 @@ export function ModeCard(props: { store: WorkbenchStore }) {
           onPress={() => store.policyChoice.set("none")}
         />
         <ToggleButton
+          testID="policy-denyAll"
+          label="denyAll"
+          selected={store.policyChoice() === "denyAll"}
+          disabled={policyDisabled()}
+          onPress={() => store.policyChoice.set("denyAll")}
+        />
+        <ToggleButton
+          testID="policy-default"
+          label="default"
+          selected={store.policyChoice() === "default"}
+          disabled={policyDisabled()}
+          onPress={() => store.policyChoice.set("default")}
+        />
+        <ToggleButton
           testID="policy-allowAll"
           label="allowAll"
           selected={store.policyChoice() === "allowAll"}
@@ -116,13 +131,6 @@ export function ModeCard(props: { store: WorkbenchStore }) {
             store.consoleCapabilities()?.permissionPolicy !== true ? allowAllTooltip() : undefined
           }
           onPress={() => store.policyChoice.set("allowAll")}
-        />
-        <ToggleButton
-          testID="policy-denyAll"
-          label="denyAll"
-          selected={store.policyChoice() === "denyAll"}
-          disabled={policyDisabled()}
-          onPress={() => store.policyChoice.set("denyAll")}
         />
       </View>
       <If when={currentMode() === "loopback"}>

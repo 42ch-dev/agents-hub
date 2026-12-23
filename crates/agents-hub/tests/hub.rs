@@ -2892,3 +2892,300 @@ async fn multi_binding_selection_fallback_and_auth_isolation() {
     assert_eq!(explicit_err.code, Refusal::Unsupported);
     assert!(explicit_err.message.contains("dsh"));
 }
+
+struct RunOnceTestDriver {
+    transport: Transport,
+    supports_provider: bool,
+    turn_error: Option<Refusal>,
+    close_error: Option<Refusal>,
+    closed: Arc<AtomicUsize>,
+    seen_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
+}
+
+#[async_trait::async_trait]
+impl Driver for RunOnceTestDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Acp
+    }
+
+    fn transport(&self) -> Transport {
+        self.transport.clone()
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::Agentic]
+    }
+
+    fn supports_model_provider(&self) -> bool {
+        self.supports_provider
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        *self.seen_cwd.lock().expect("cwd lock") = Some(options.cwd);
+        Ok(Box::new(RunOnceTestSession {
+            turn_error: self.turn_error,
+            close_error: self.close_error,
+            closed: Arc::clone(&self.closed),
+        }))
+    }
+}
+
+struct RunOnceTestSession {
+    turn_error: Option<Refusal>,
+    close_error: Option<Refusal>,
+    closed: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Session for RunOnceTestSession {
+    fn id(&self) -> SessionHandle {
+        SessionHandle::mint()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        _request: TurnRequest,
+        _sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        if let Some(error) = self.turn_error {
+            return Err(error.into());
+        }
+        Ok(TurnOutcome {
+            stop: StopReason::EndTurn,
+            usage: Some(agents_hub::Usage {
+                input_tokens: 12,
+                output_tokens: 34,
+            }),
+        })
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        self.closed.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.close_error {
+            return Err(error.into());
+        }
+        Ok(ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::Gone,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Skipped,
+        ))
+    }
+}
+
+#[test]
+fn inspect_profile_and_binding_reflect_fallback_and_provider_support() {
+    let primary_transport = Transport::Rpc {
+        protocol: "primary-inspect".to_owned(),
+        args: Vec::new(),
+    };
+    let secondary_transport = Transport::Rpc {
+        protocol: "secondary-inspect".to_owned(),
+        args: Vec::new(),
+    };
+    let bindings = vec![
+        ProfileBinding::new(
+            "primary".to_owned(),
+            vec![SessionProfile::Agentic],
+            primary_transport.clone(),
+        ),
+        ProfileBinding::new(
+            "secondary".to_owned(),
+            vec![SessionProfile::Agentic],
+            secondary_transport.clone(),
+        ),
+    ];
+
+    // Only secondary driver is registered: inspect_profile picks runnable fallback.
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(RunOnceTestDriver {
+            transport: secondary_transport,
+            supports_provider: true,
+            turn_error: None,
+            close_error: None,
+            closed: Arc::new(AtomicUsize::new(0)),
+            seen_cwd: Arc::new(Mutex::new(None)),
+        })],
+        std::env::temp_dir(),
+    );
+    let runtime = issued_runtime(&hub, bindings.clone(), None);
+
+    let inspected = hub
+        .inspect_profile(&runtime, SessionProfile::Agentic)
+        .expect("inspect runnable fallback");
+    assert_eq!(inspected.binding, "secondary");
+    assert_eq!(inspected.status, agents_hub::AdaptationStatus::Ready);
+    assert!(inspected.supports_model_provider);
+
+    let primary = hub
+        .inspect_profile_binding(&runtime, "primary", SessionProfile::Agentic)
+        .expect("inspect unregistered primary");
+    assert_eq!(primary.binding, "primary");
+    assert_eq!(
+        primary.reason,
+        agents_hub::AdaptationReason::DriverNotRegistered
+    );
+    assert!(!primary.supports_model_provider);
+
+    let err = hub
+        .inspect_profile_binding(&runtime, " ", SessionProfile::Agentic)
+        .expect_err("blank binding id rejected");
+    assert_eq!(err.code, Refusal::InvalidInput);
+    let err = hub
+        .inspect_profile_binding(&runtime, "missing", SessionProfile::Agentic)
+        .expect_err("unknown binding id rejected");
+    assert_eq!(err.code, Refusal::InvalidInput);
+    let err = hub
+        .inspect_profile(&runtime, SessionProfile::PureReasoning)
+        .expect_err("undeclared profile rejected");
+    assert_eq!(err.code, Refusal::Unsupported);
+
+    // No drivers registered at all: inspect_profile still returns first declared binding.
+    let empty_hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
+    let empty_runtime = issued_runtime(&empty_hub, bindings, None);
+    let row = empty_hub
+        .inspect_profile(&empty_runtime, SessionProfile::Agentic)
+        .expect("unregistered row");
+    assert_eq!(row.binding, "primary");
+    assert_eq!(
+        row.reason,
+        agents_hub::AdaptationReason::DriverNotRegistered
+    );
+    assert!(!row.supports_model_provider);
+}
+
+#[tokio::test]
+async fn run_once_always_closes_and_inherits_hub_cwd() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let expected_cwd = std::fs::canonicalize(dir.path()).expect("canonical cwd");
+    let transport = Transport::Rpc {
+        protocol: "run-once-test".to_owned(),
+        args: Vec::new(),
+    };
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        transport.clone(),
+    )];
+
+    // 1. Success returns (outcome, proof), closes session, and inherits hub.cwd().
+    let closed = Arc::new(AtomicUsize::new(0));
+    let seen_cwd = Arc::new(Mutex::new(None));
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(RunOnceTestDriver {
+            transport: transport.clone(),
+            supports_provider: false,
+            turn_error: None,
+            close_error: None,
+            closed: Arc::clone(&closed),
+            seen_cwd: Arc::clone(&seen_cwd),
+        })],
+        dir.path(),
+    );
+    let runtime = issued_runtime(&hub, bindings.clone(), None);
+    let (outcome, proof) = hub
+        .run_once(
+            &runtime,
+            SessionOptions::default_cwd(),
+            TurnRequest::Agentic {
+                prompt: "hi".to_owned(),
+            },
+            &mut NoopSink,
+        )
+        .await
+        .expect("run_once success");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(outcome.usage.expect("usage").input_tokens, 12);
+    assert_eq!(outcome.usage.expect("usage").output_tokens, 34);
+    assert_eq!(proof.tree_exit, TreeExit::Gone);
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    assert_eq!(*seen_cwd.lock().expect("cwd lock"), Some(expected_cwd));
+
+    // 2. Turn failure still closes session and returns the turn error (not close error).
+    let closed = Arc::new(AtomicUsize::new(0));
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(RunOnceTestDriver {
+            transport: transport.clone(),
+            supports_provider: false,
+            turn_error: Some(Refusal::ProtocolError),
+            close_error: Some(Refusal::DescendantsAlive),
+            closed: Arc::clone(&closed),
+            seen_cwd: Arc::new(Mutex::new(None)),
+        })],
+        dir.path(),
+    );
+    let runtime = issued_runtime(&hub, bindings.clone(), None);
+    let err = hub
+        .run_once(
+            &runtime,
+            SessionOptions::default_cwd(),
+            TurnRequest::Agentic {
+                prompt: "fail".to_owned(),
+            },
+            &mut NoopSink,
+        )
+        .await
+        .expect_err("turn failure");
+    assert_eq!(err.code, Refusal::ProtocolError);
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+    // 3. Close failure after a successful turn is returned.
+    let closed = Arc::new(AtomicUsize::new(0));
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(RunOnceTestDriver {
+            transport,
+            supports_provider: false,
+            turn_error: None,
+            close_error: Some(Refusal::DescendantsAlive),
+            closed: Arc::clone(&closed),
+            seen_cwd: Arc::new(Mutex::new(None)),
+        })],
+        dir.path(),
+    );
+    let runtime = issued_runtime(&hub, bindings, None);
+    let err = hub
+        .run_once(
+            &runtime,
+            SessionOptions::default_cwd(),
+            TurnRequest::Agentic {
+                prompt: "close-fail".to_owned(),
+            },
+            &mut NoopSink,
+        )
+        .await
+        .expect_err("close failure");
+    assert_eq!(err.code, Refusal::DescendantsAlive);
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+}

@@ -113,6 +113,10 @@ function makeBinding(
       entry === "dsh" ||
       entry === "claude" ||
       (entry === "omp" && profile === "structured_shot"),
+    supportsModelProvider:
+      entry === "codex" ||
+      entry === "dsh" ||
+      (entry === "omp" && profile === "structured_shot"),
     support: READY_SUPPORT,
     hostAuth: "unobserved",
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,

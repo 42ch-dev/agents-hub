@@ -14,7 +14,7 @@ import { t } from "nsh/i18n";
 export type ExecutionMode = "real" | "loopback";
 export type Profile = "agentic" | "pure_reasoning" | "structured_shot";
 export type ProfileFilter = "all" | Profile;
-export type PolicyChoice = "none" | "allowAll" | "denyAll";
+export type PolicyChoice = "none" | "denyAll" | "default" | "allowAll";
 export type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed" | "attention";
 
 export const MAX_FRAMES = 500;
@@ -23,6 +23,7 @@ export type SessionInfo = {
   entry: string;
   handle: string;
   profile: Profile;
+  binding: string | null;
   mode: PermissionMode | null;
 };
 

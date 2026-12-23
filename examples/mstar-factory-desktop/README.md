@@ -21,18 +21,19 @@ and uses the non-published `agents-hub-dev` module for scripted test runtimes.
 You can pass the returned `hub` to `AgentsHub` methods as the flow does in
 `src/foreman-turn.tsx`.
 
-`runForemanTurn(hub, runtime, mode?, prompt?, onFrame?)` probes the runtime for
+`runForemanTurn(hub, runtime, mode?, prompt?, onFrame?, mcpServers?)` probes the runtime for
 `agentic`, opens an `agentic` session, runs one turn, and closes the session. It
 returns `{ probe, outcome, proof }`, where `proof` is the kernel's `ReclaimProofView`.
 The default prompt is `'{"frames":2}'`. If you omit `mode`, the contract omits
 `permissionMode` and the kernel applies its default `DenyAll` policy. Passing
 `allowAll` to a driver whose `permissionPolicy` capability is `false` refuses with
-`UNSUPPORTED` before spawning.
+`UNSUPPORTED` before spawning. When `mcpServers` is provided and non-empty, it is
+passed through on `ContractView.mcpServers`.
 
 If the turn fails, `runForemanTurn` still calls `session.close()`. A close failure is
 attached to the original error as `closeError`, and the turn error is rethrown.
 
-## MCP support and the legacy `injectMcp()` stub
+## MCP support and `injectMcp()`
 
 `ContractView` supports MCP requests through `mcpServers` in Native Shell
 (`mcp_servers: Option<Vec<McpServerView>>` in the Rust struct). For an `agentic`
@@ -45,11 +46,11 @@ and `codex` drivers report `capabilities.mcpInjection` as `true`. The `dsh`,
 this parity with `support.mcpInjection === "supported"`. Codex accepts `stdio` MCP
 servers only and refuses `http` or `sse` entries with `UNSUPPORTED`.
 
-`injectMcp(hub, runtime)` in this example is a legacy stub and is not the way to
-inject MCP servers. It always throws `McpInjectionRefusal` with code `"UNSUPPORTED"`.
-It refuses when `capabilities.mcpInjection` is `false`, and it still refuses even
-when that capability check passes. That stub has not been wired to
-`ContractView.mcpServers`.
+`EXAMPLE_MCP_SERVERS` provides a validated stdio `McpServerView` entry (bare `program`,
+`args`, and empty `envKeys`, with zero secrets). `injectMcp(hub, runtime, servers?)`
+checks `capabilities.mcpInjection`, throws `McpInjectionRefusal` with code
+`"UNSUPPORTED"` when unsupported, and returns a `{ profile: "agentic", mcpServers }`
+`ContractView` when supported.
 
 ## Tests
 

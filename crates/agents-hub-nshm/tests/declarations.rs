@@ -70,6 +70,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
+        "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<RunOnceResultView>",
         "registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>",
         "close(): Promise<void>",
         "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
@@ -132,7 +133,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 18] = [
+    let expectations: [(&str, &[&str]); 19] = [
         ("SpellingView", &["spelling: string;", "entry: string;"]),
         (
             "CapabilityView",
@@ -166,6 +167,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "driver?: string | null;",
                 "capabilities: CapabilityView;",
                 "supportsModelSelection: boolean;",
+                "supportsModelProvider: boolean;",
                 "support: CapabilitySupportView;",
                 "pureReasoningSupport: PureReasoningSupportView;",
                 "structuredShotSupport: StructuredShotSupportView;",
@@ -276,6 +278,10 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         (
             "UsageView",
             &["inputTokens: number;", "outputTokens: number;"],
+        ),
+        (
+            "RunOnceResultView",
+            &["outcome: TurnOutcomeView;", "proof: ReclaimProofView;"],
         ),
     ];
     for (interface, expected) in expectations {

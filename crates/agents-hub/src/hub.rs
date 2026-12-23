@@ -12,8 +12,9 @@ use crate::manifest::{Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
 use crate::{
     Attestation, Capabilities, CapabilitySupportSet, Driver, FrameSink, HostAuthStatus,
-    ModelCatalog, ProbeReport, PureReasoningSupport, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
+    ModelCatalog, ProbeReport, ProfileBindingAdaptation, PureReasoningSupport, Sdk, Session,
+    SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport,
+    TurnOutcome, TurnRequest,
 };
 
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
@@ -513,7 +514,98 @@ impl AgentsHub {
         driver.list_models(runtime, &self.registry).await
     }
 
+    fn inspect_entry_row(
+        &self,
+        runtime: &RuntimeHandle,
+        binding_id: Option<&str>,
+        profile: SessionProfile,
+    ) -> Result<ProfileBindingAdaptation, Refused> {
+        let verified = self.registry.resolve(runtime)?;
+        let selected_binding = match binding_id {
+            Some(id) => {
+                if id.trim().is_empty() {
+                    return Err(Refusal::InvalidInput.into());
+                }
+                verified
+                    .bindings
+                    .iter()
+                    .find(|binding| binding.id == id && binding.profiles.contains(&profile))
+                    .ok_or_else(|| Refused::from(Refusal::InvalidInput))?
+            }
+            None => {
+                let mut candidates = verified.bindings_for_profile(profile).into_iter();
+                let first = candidates
+                    .next()
+                    .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+                // Match resolve_profile_binding order by preferring the first runnable binding,
+                // while still returning DriverNotRegistered metadata when none is registered.
+                if self
+                    .driver(&first.transport)
+                    .is_ok_and(|driver| driver.supported_profiles().contains(&profile))
+                {
+                    first
+                } else {
+                    candidates
+                        .find(|binding| {
+                            self.driver(&binding.transport)
+                                .is_ok_and(|driver| driver.supported_profiles().contains(&profile))
+                        })
+                        .unwrap_or(first)
+                }
+            }
+        };
+        let entry = Entry::new(
+            verified.entry_id.clone(),
+            None,
+            None,
+            Vec::new(),
+            vec![ProfileBinding::new(
+                selected_binding.id.clone(),
+                selected_binding.profiles.clone(),
+                selected_binding.transport.clone(),
+            )],
+            None,
+            None,
+        );
+        let adaptation = crate::classify(&entry, &Discovered::Verified(runtime.clone()), self);
+        adaptation
+            .profile_bindings
+            .into_iter()
+            .find(|row| row.binding == selected_binding.id && row.profile == profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))
+    }
+
+    /// Returns one unified adaptation row for the first runnable binding owning `profile`,
+    /// falling back to the first declared binding when no driver is registered.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` when no
+    /// verified binding owns `profile`.
+    pub fn inspect_profile(
+        &self,
+        runtime: &RuntimeHandle,
+        profile: SessionProfile,
+    ) -> Result<ProfileBindingAdaptation, Refused> {
+        self.inspect_entry_row(runtime, None, profile)
+    }
+
+    /// Returns one unified adaptation row for the named binding owning `profile`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `INVALID_INPUT` for a
+    /// blank, unknown, or wrong-profile binding id.
+    pub fn inspect_profile_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        binding_id: &str,
+        profile: SessionProfile,
+    ) -> Result<ProfileBindingAdaptation, Refused> {
+        self.inspect_entry_row(runtime, Some(binding_id), profile)
+    }
+
     /// Opens a driver session for a registered runtime.
+    ///
+    /// An empty `options.cwd` inherits [`Self::cwd`].
     ///
     /// # Errors
     /// Returns `INVALID_INPUT` for misplaced options or a bad working directory,
@@ -545,6 +637,30 @@ impl AgentsHub {
             runtime.clone(),
             binding_id,
         )))
+    }
+
+    /// Opens a session, runs one turn, and always closes the session.
+    ///
+    /// Returns the turn error if the turn fails (after still closing the session),
+    /// the close error if the turn succeeds and closing fails, or `(outcome, proof)`.
+    ///
+    /// # Errors
+    /// Returns any refusal from opening the session, running the turn, or closing it.
+    pub async fn run_once(
+        &self,
+        runtime: &RuntimeHandle,
+        options: SessionOptions,
+        request: TurnRequest,
+        sink: &mut dyn FrameSink,
+    ) -> Result<(TurnOutcome, crate::supervise::ReclaimProof), Refused> {
+        let session = self.open_session(runtime, options).await?;
+        let turn_result = session.turn(request, sink).await;
+        let close_result = session.close().await;
+        match (turn_result, close_result) {
+            (Ok(outcome), Ok(proof)) => Ok((outcome, proof)),
+            (Err(turn_error), _) => Err(turn_error),
+            (Ok(_), Err(close_error)) => Err(close_error),
+        }
     }
 }
 
