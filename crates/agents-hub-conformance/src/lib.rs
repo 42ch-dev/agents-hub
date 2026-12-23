@@ -54,6 +54,10 @@ pub enum FixtureKind {
     Dsh,
     /// `omp --mode rpc` PureReasoning fixture.
     OmpRpc,
+    /// `pi --mode rpc` Agentic fixture.
+    PiRpc,
+    /// Isolated `omp` StructuredShot headless fixture.
+    OmpStructuredShot,
 }
 
 /// Closed check identity in report order.
@@ -365,7 +369,9 @@ enum Prepared {
         not(feature = "codex"),
         not(feature = "dsh"),
         not(feature = "omp-rpc"),
-        not(feature = "claude")
+        not(feature = "claude"),
+        not(feature = "pi-rpc"),
+        not(feature = "omp-structured-shot")
     ))]
     Unavailable(&'static str),
     Missing(&'static str),
@@ -395,9 +401,6 @@ fn fixture_binary_path() -> Result<PathBuf, ()> {
 }
 
 fn prepare(config: ConformanceConfig) -> Prepared {
-    if config.driver == DriverId::PiRpc {
-        return Prepared::Invalid("driver_fixture_mismatch");
-    }
     match config.fixture {
         FixtureKind::Acp => {
             if config.driver != DriverId::Acp {
@@ -440,9 +443,19 @@ fn prepare(config: ConformanceConfig) -> Prepared {
             }
         }
         FixtureKind::Claude => {
+            if config.driver != DriverId::Claude {
+                return Prepared::Invalid("driver_fixture_mismatch");
+            }
             #[cfg(feature = "claude")]
             {
-                Prepared::Missing("claude")
+                match fixture_binary_path() {
+                    Ok(binary) => Prepared::Ready(Suite {
+                        config,
+                        driver: ActiveDriver::Claude(agents_hub::ClaudeDriver),
+                        binary,
+                    }),
+                    Err(()) => Prepared::Missing("claude"),
+                }
             }
             #[cfg(not(feature = "claude"))]
             {
@@ -496,6 +509,48 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                 Prepared::Unavailable("omp-rpc")
             }
         }
+        FixtureKind::PiRpc => {
+            if config.driver != DriverId::PiRpc {
+                return Prepared::Invalid("driver_fixture_mismatch");
+            }
+            #[cfg(feature = "pi-rpc")]
+            {
+                match fixture_binary_path() {
+                    Ok(binary) => Prepared::Ready(Suite {
+                        config,
+                        driver: ActiveDriver::PiRpc(agents_hub::PiRpcDriver::new()),
+                        binary,
+                    }),
+                    Err(()) => Prepared::Missing("pi-rpc"),
+                }
+            }
+            #[cfg(not(feature = "pi-rpc"))]
+            {
+                Prepared::Unavailable("pi-rpc")
+            }
+        }
+        FixtureKind::OmpStructuredShot => {
+            if config.driver != DriverId::OmpStructuredShot {
+                return Prepared::Invalid("driver_fixture_mismatch");
+            }
+            #[cfg(feature = "omp-structured-shot")]
+            {
+                match fixture_binary_path() {
+                    Ok(binary) => Prepared::Ready(Suite {
+                        config,
+                        driver: ActiveDriver::OmpStructuredShot(
+                            agents_hub::OmpStructuredShotDriver::new(),
+                        ),
+                        binary,
+                    }),
+                    Err(()) => Prepared::Missing("omp-structured-shot"),
+                }
+            }
+            #[cfg(not(feature = "omp-structured-shot"))]
+            {
+                Prepared::Unavailable("omp-structured-shot")
+            }
+        }
     }
 }
 
@@ -504,7 +559,9 @@ fn prepare(config: ConformanceConfig) -> Prepared {
     not(feature = "codex"),
     not(feature = "dsh"),
     not(feature = "omp-rpc"),
-    not(feature = "claude")
+    not(feature = "claude"),
+    not(feature = "pi-rpc"),
+    not(feature = "omp-structured-shot")
 ))]
 fn skip_report(feature: &str) -> ConformanceReport {
     let reason = format!("driver feature disabled: {feature}");
@@ -550,7 +607,9 @@ pub async fn run(config: ConformanceConfig) -> ConformanceReport {
             not(feature = "codex"),
             not(feature = "dsh"),
             not(feature = "omp-rpc"),
-            not(feature = "claude")
+            not(feature = "claude"),
+            not(feature = "pi-rpc"),
+            not(feature = "omp-structured-shot")
         ))]
         Prepared::Unavailable(feature) => skip_report(feature),
         Prepared::Missing(feature) => fail_report(

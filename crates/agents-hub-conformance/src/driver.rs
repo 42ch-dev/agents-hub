@@ -1,5 +1,6 @@
 #[cfg(any(
     feature = "acp",
+    feature = "claude",
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
@@ -9,6 +10,7 @@
 use agents_hub::Driver;
 #[cfg(not(any(
     feature = "acp",
+    feature = "claude",
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
@@ -26,6 +28,8 @@ use agents_hub::{
 pub(crate) enum ActiveDriver {
     #[cfg(feature = "acp")]
     Acp(agents_hub::AcpDriver),
+    #[cfg(feature = "claude")]
+    Claude(agents_hub::ClaudeDriver),
     #[cfg(feature = "codex")]
     Codex(agents_hub::CodexDriver),
     #[cfg(feature = "dsh")]
@@ -40,6 +44,7 @@ pub(crate) enum ActiveDriver {
     PiRpc(agents_hub::PiRpcDriver),
     #[cfg(not(any(
         feature = "acp",
+        feature = "claude",
         feature = "codex",
         feature = "dsh",
         feature = "omp-rpc",
@@ -54,6 +59,8 @@ impl ActiveDriver {
         match self {
             #[cfg(feature = "acp")]
             Self::Acp(driver) => driver.declared(),
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.declared(),
             #[cfg(feature = "codex")]
             Self::Codex(driver) => driver.declared(),
             #[cfg(feature = "dsh")]
@@ -66,6 +73,7 @@ impl ActiveDriver {
             Self::PiRpc(driver) => driver.declared(),
             #[cfg(not(any(
                 feature = "acp",
+                feature = "claude",
                 feature = "codex",
                 feature = "dsh",
                 feature = "omp-rpc",
@@ -80,6 +88,8 @@ impl ActiveDriver {
         match self {
             #[cfg(feature = "acp")]
             Self::Acp(driver) => driver.pure_reasoning_support(),
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.pure_reasoning_support(),
             #[cfg(feature = "codex")]
             Self::Codex(driver) => driver.pure_reasoning_support(),
             #[cfg(feature = "dsh")]
@@ -92,6 +102,7 @@ impl ActiveDriver {
             Self::PiRpc(driver) => driver.pure_reasoning_support(),
             #[cfg(not(any(
                 feature = "acp",
+                feature = "claude",
                 feature = "codex",
                 feature = "dsh",
                 feature = "omp-rpc",
@@ -108,6 +119,8 @@ impl ActiveDriver {
         match self {
             #[cfg(feature = "acp")]
             Self::Acp(driver) => driver.structured_shot_support(),
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.structured_shot_support(),
             #[cfg(feature = "codex")]
             Self::Codex(driver) => driver.structured_shot_support(),
             #[cfg(feature = "dsh")]
@@ -120,6 +133,7 @@ impl ActiveDriver {
             Self::PiRpc(driver) => driver.structured_shot_support(),
             #[cfg(not(any(
                 feature = "acp",
+                feature = "claude",
                 feature = "codex",
                 feature = "dsh",
                 feature = "omp-rpc",
@@ -141,6 +155,8 @@ impl ActiveDriver {
         match self {
             #[cfg(feature = "acp")]
             Self::Acp(driver) => driver.probe(_runtime, _registry, _profile).await,
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(feature = "codex")]
             Self::Codex(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(feature = "dsh")]
@@ -153,6 +169,7 @@ impl ActiveDriver {
             Self::PiRpc(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(not(any(
                 feature = "acp",
+                feature = "claude",
                 feature = "codex",
                 feature = "dsh",
                 feature = "omp-rpc",
@@ -172,6 +189,8 @@ impl ActiveDriver {
         match self {
             #[cfg(feature = "acp")]
             Self::Acp(driver) => driver.open(_runtime, _registry, _options).await,
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.open(_runtime, _registry, _options).await,
             #[cfg(feature = "codex")]
             Self::Codex(driver) => driver.open(_runtime, _registry, _options).await,
             #[cfg(feature = "dsh")]
@@ -184,6 +203,7 @@ impl ActiveDriver {
             Self::PiRpc(driver) => driver.open(_runtime, _registry, _options).await,
             #[cfg(not(any(
                 feature = "acp",
+                feature = "claude",
                 feature = "codex",
                 feature = "dsh",
                 feature = "omp-rpc",

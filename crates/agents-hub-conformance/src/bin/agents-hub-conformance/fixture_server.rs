@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufWriter, Write};
+use std::io::{BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,8 +62,11 @@ pub fn run(args: &[String]) {
     match parsed.protocol.as_str() {
         "acp" => run_acp(&parsed, writer),
         "codex" => run_codex(&parsed, writer),
+        "claude" => run_claude(),
         "dsh" => run_dsh_runtime(args),
-        "omp-rpc" => run_omp_runtime(),
+        "omp-rpc" => run_omp_runtime(args),
+        "pi-rpc" => run_pi_rpc(),
+        "omp-structured-shot" => run_omp_structured_shot(args),
         other => {
             eprintln!("unknown fixture protocol: {other}");
             std::process::exit(2);
@@ -210,6 +213,13 @@ fn acp_prompt(plan: String, frames: usize, id: Value, writer: Writer, cancelled:
             while !cancelled.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(2));
             }
+        }
+        "timeout" => {
+            acp_text(&writer, "agent_message_chunk", "hang-start".to_owned());
+            while !cancelled.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            send_acp_result(&writer, id, json!({"stopReason": "cancelled"}));
         }
         _ => {
             send_acp_result(&writer, id, json!({"stopReason": "end_turn"}));
@@ -588,6 +598,22 @@ fn codex_turn(
             while !interrupted.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(2));
             }
+        }
+        "timeout" => {
+            codex_text(&writer, thread_id, turn_id, 0, "hang-start".to_owned());
+            while !interrupted.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            send(
+                &writer,
+                &codex_notification(
+                    "turn/completed",
+                    json!({
+                        "threadId": thread_id,
+                        "turn": {"id": turn_id, "items": [], "status": "interrupted"}
+                    }),
+                ),
+            );
         }
         _ => {
             send(
@@ -1044,7 +1070,13 @@ fn omp_models_for(scenario: &str, consent: &OmpConsent) -> Value {
     }
 }
 
-fn run_omp_runtime() {
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str())
+}
+
+fn run_omp_runtime(args: &[String]) {
     let cwd = std::env::current_dir().expect("fixture cwd");
     let local_scenario = cwd.join("fixture-scenario");
     let (scenario_path, caller_dir) = if local_scenario.exists() {
@@ -1056,9 +1088,17 @@ fn run_omp_runtime() {
             .unwrap_or_else(|| cwd.clone());
         (parent.join("fixture-scenario"), parent)
     };
-    let scenario = fs::read_to_string(&scenario_path)
-        .map(|value| value.trim().to_owned())
-        .unwrap_or_else(|_| "positive".to_owned());
+    let scenario = flag_value(args, "--plan")
+        .map(str::to_owned)
+        .or_else(|| {
+            fs::read_to_string(&scenario_path)
+                .ok()
+                .map(|value| value.trim().to_owned())
+        })
+        .unwrap_or_else(|| "positive".to_owned());
+    let prompt_count_file = flag_value(args, "--prompt-count-file")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| caller_dir.join("prompt-count"));
     let args: Vec<String> = std::env::args().collect();
     let consent = parse_omp_consent(&args, &cwd);
     let stdout = std::io::stdout();
@@ -1105,7 +1145,7 @@ fn run_omp_runtime() {
                 omp_respond(&mut out, &id, omp_models_for(&scenario, &consent));
             }
             "prompt" => {
-                increment_prompt(Some(&caller_dir.join("prompt-count")));
+                increment_prompt(Some(&prompt_count_file));
                 match scenario.as_str() {
                     "cancel" => {}
                     "timeout-result" => {
@@ -1140,6 +1180,285 @@ fn run_omp_runtime() {
                 omp_respond(&mut out, &id, json!({"text": "assistant-ok"}));
             }
             _ => {}
+        }
+    }
+}
+
+const CLAUDE_SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
+
+fn claude_assistant(out: &mut impl Write, content: Vec<Value>) {
+    write_json_line(
+        out,
+        &json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_fixture",
+                "type": "message",
+                "role": "assistant",
+                "model": "fixture-model",
+                "content": content
+            },
+            "session_id": CLAUDE_SESSION_ID
+        }),
+    );
+}
+
+fn claude_result(out: &mut impl Write) {
+    write_json_line(
+        out,
+        &json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 1,
+            "duration_api_ms": 1,
+            "num_turns": 1,
+            "session_id": CLAUDE_SESSION_ID,
+            "total_cost_usd": 0.0,
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }),
+    );
+}
+
+fn run_claude() {
+    let cwd = std::env::current_dir().expect("fixture cwd");
+    let scenario = fs::read_to_string(cwd.join("fixture-scenario"))
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if scenario.is_empty() {
+        write_json_line(
+            &mut out,
+            &json!({
+                "type": "system",
+                "subtype": "init",
+                "cwd": cwd,
+                "session_id": CLAUDE_SESSION_ID
+            }),
+        );
+        let stdin = std::io::stdin();
+        for _ in stdin.lock().lines() {}
+        return;
+    }
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match parsed.get("type").and_then(Value::as_str).unwrap_or("") {
+            "user" => {
+                increment_prompt(Some(&cwd.join("prompt-count")));
+                if let Some(frames) = scenario.strip_prefix("stream-") {
+                    let frames: usize = frames.parse().unwrap_or(4);
+                    write_json_line(
+                        &mut out,
+                        &json!({
+                            "type": "system",
+                            "subtype": "init",
+                            "cwd": cwd,
+                            "session_id": CLAUDE_SESSION_ID,
+                            "model": "fixture-model",
+                            "tools": [],
+                            "mcp_servers": []
+                        }),
+                    );
+                    for index in 0..frames {
+                        match index % 4 {
+                            0 => claude_assistant(
+                                &mut out,
+                                vec![json!({"type": "text", "text": format!("text-{index}")})],
+                            ),
+                            1 => claude_assistant(
+                                &mut out,
+                                vec![json!({
+                                    "type": "thinking",
+                                    "thinking": format!("thought-{index}"),
+                                    "signature": "sig"
+                                })],
+                            ),
+                            2 => claude_assistant(
+                                &mut out,
+                                vec![json!({
+                                    "type": "tool_use",
+                                    "id": format!("call-{index}"),
+                                    "name": "commandExecution",
+                                    "input": {"command": "fixture-command"}
+                                })],
+                            ),
+                            _ => write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "user",
+                                    "message": {
+                                        "role": "user",
+                                        "content": [{
+                                            "type": "tool_result",
+                                            "tool_use_id": format!("call-{}", index - 1),
+                                            "content": "done"
+                                        }]
+                                    },
+                                    "session_id": CLAUDE_SESSION_ID
+                                }),
+                            ),
+                        }
+                    }
+                    claude_result(&mut out);
+                } else if scenario == "cancel" {
+                    claude_assistant(
+                        &mut out,
+                        vec![json!({"type": "text", "text": "cancel-ready"})],
+                    );
+                }
+            }
+            "control_request" => {
+                let request_id = parsed
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("interrupt");
+                write_json_line(
+                    &mut out,
+                    &json!({
+                        "type": "control_response",
+                        "response": {"subtype": "success", "request_id": request_id}
+                    }),
+                );
+                claude_result(&mut out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run_pi_rpc() {
+    let cwd = std::env::current_dir().expect("fixture cwd");
+    let scenario = fs::read_to_string(cwd.join("fixture-scenario"))
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_else(|_| "positive".to_owned());
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let kind = parsed.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+        match kind {
+            "get_state" => write_json_line(
+                &mut out,
+                &json!({
+                    "type": "response",
+                    "id": id,
+                    "command": "get_state",
+                    "success": true,
+                    "data": {"sessionId": "fixture", "isStreaming": false}
+                }),
+            ),
+            "prompt" => {
+                increment_prompt(Some(&cwd.join("prompt-count")));
+                write_json_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "prompt",
+                        "success": true,
+                        "data": {"disposition": "started"}
+                    }),
+                );
+                if let Some(frames) = scenario.strip_prefix("stream-") {
+                    let frames: usize = frames.parse().unwrap_or(4);
+                    for index in 0..frames {
+                        let event = if index % 2 == 0 {
+                            json!({"type": "text_delta", "delta": format!("text-{index}")})
+                        } else {
+                            json!({
+                                "type": "thinking_delta",
+                                "delta": format!("thought-{index}")
+                            })
+                        };
+                        write_json_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": event
+                            }),
+                        );
+                    }
+                    write_json_line(
+                        &mut out,
+                        &json!({"type": "agent_settled", "aborted": false}),
+                    );
+                } else if scenario == "cancel" {
+                    write_json_line(
+                        &mut out,
+                        &json!({
+                            "type": "message_update",
+                            "assistantMessageEvent": {
+                                "type": "text_delta",
+                                "delta": "cancel-ready"
+                            }
+                        }),
+                    );
+                }
+            }
+            "abort" => {
+                write_json_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "abort",
+                        "success": true,
+                        "data": {}
+                    }),
+                );
+                write_json_line(&mut out, &json!({"type": "agent_settled", "aborted": true}));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run_omp_structured_shot(args: &[String]) {
+    if args.iter().any(|arg| arg == "--version") {
+        return;
+    }
+    let cwd = std::env::current_dir().expect("fixture cwd");
+    let scenario = fs::read_to_string(cwd.join("fixture-scenario"))
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_else(|_| "success".to_owned());
+    increment_prompt(Some(&cwd.join("prompt-count")));
+    let mut prompt = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut prompt);
+    match scenario.as_str() {
+        "hang" | "cancel" => fixture_hang(),
+        _ => {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            write_json_line(
+                &mut out,
+                &json!({
+                    "type": "tool_execution_end",
+                    "toolName": "yield",
+                    "isError": false,
+                    "result": {"details": {"status": "success", "data": {"answer": "structured-ok"}}}
+                }),
+            );
+            write_json_line(&mut out, &json!({"type": "agent_end"}));
         }
     }
 }
