@@ -1013,7 +1013,28 @@ impl ClaudeSession {
         let Some(client) = client_guard.as_mut() else {
             return Err(Refusal::HandleClosed.into());
         };
-        let _ = client.query_stream(prompt).await.map_err(sdk_error)?;
+        let closed = {
+            let query = client.query_stream(prompt);
+            tokio::pin!(query);
+            tokio::select! {
+                biased;
+                () = async {
+                    loop {
+                        self.close_notify.notified().await;
+                        if self.closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                } => true,
+                result = &mut query => {
+                    result.map_err(sdk_error)?;
+                    false
+                }
+            }
+        };
+        if closed {
+            return Ok(cancelled_outcome());
+        }
         let phase = drain_stream(
             client,
             TurnConfig {
@@ -1122,8 +1143,24 @@ impl Session for ClaudeSession {
                 enable_partial_messages: true,
             })
             .await?;
+            // close() may have run while spawn_connected was in flight; do not
+            // publish a live tree/client after it, and reclaim the new tree
+            // while holding the tree lock so close cannot return ahead of us.
+            let mut tree_guard = self.tree.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                let proof = reclaim_tree(connected.tree, ReclaimReason::Shutdown).await;
+                drop(connected.client);
+                let mut cached = self.close_proof.lock().await;
+                if cached.is_none() {
+                    *cached = Some(proof.clone());
+                }
+                drop(cached);
+                drop(tree_guard);
+                ensure_reclaimed(proof)?;
+                return Err(Refusal::HandleClosed.into());
+            }
             *self.client.lock().await = Some(connected.client);
-            *self.tree.lock().await = Some(connected.tree);
+            *tree_guard = Some(connected.tree);
         }
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
@@ -1208,17 +1245,37 @@ impl Session for ClaudeSession {
         self.cancel_notify.notify_one();
         self.close_notify.notify_one();
         if let Some(proof) = self.close_proof.lock().await.clone() {
+            ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
-        let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
+        let turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?;
+            .ok();
         if let Some(proof) = self.close_proof.lock().await.clone() {
+            ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
         let tree = self.tree.lock().await.take();
-        let Some(tree) = tree else {
-            let _ = self.mcp_config_guard.lock().await.take();
+        let proof = match tree {
+            Some(tree) => {
+                let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+                // Only drop the SDK client once this close path owns the tree
+                // reclaim; an in-flight turn that already took the tree drops
+                // the client after its own reclaim_tree completes.
+                let _ = self.client.lock().await.take();
+                Some(proof)
+            }
+            None => self.close_proof.lock().await.clone(),
+        };
+        let _ = self.mcp_config_guard.lock().await.take();
+        let Some(proof) = proof else {
+            // A turn still holding `turning` may be inside a structured-shot
+            // spawn that has not published its tree yet. Returning a synthetic
+            // success here would hide a live process; fail honestly and let a
+            // repeat close return the proof that turn caches after it wakes.
+            if turning.is_none() {
+                return Err(Refusal::Timeout.into());
+            }
             return Ok(ReclaimProof {
                 pgid: None,
                 reason: ReclaimReason::Shutdown,
@@ -1228,8 +1285,6 @@ impl Session for ClaudeSession {
                 cleanup: Cleanup::Skipped,
             });
         };
-        let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
-        let _ = self.mcp_config_guard.lock().await.take();
         *self.close_proof.lock().await = Some(proof.clone());
         ensure_reclaimed(proof.clone())?;
         Ok(proof)
@@ -1425,6 +1480,55 @@ mod tests {
         .expect("claude result output")
     }
 
+    #[cfg(unix)]
+    fn fixture_client() -> AsyncClient {
+        let child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep client");
+        AsyncClient::new(child).expect("claude fixture client")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn close_leaves_client_drop_to_in_flight_turn_when_tree_is_owned() {
+        let session = ClaudeSession {
+            client: AsyncMutex::new(Some(fixture_client())),
+            tree: AsyncMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            permission_mode: PermissionMode::DenyAll,
+            executable: PathBuf::from("/bin/true"),
+            cwd: PathBuf::from("/"),
+            model: None,
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        };
+        let in_flight = session.turning.lock().await;
+        let error = session
+            .close()
+            .await
+            .expect_err("close must refuse while an in-flight turn owns the tree");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(
+            session.client.lock().await.is_some(),
+            "close must not drop the SDK client while the in-flight turn reclaims its tree"
+        );
+        drop(in_flight);
+    }
+
     #[test]
     fn max_turns_result_returns_max_turns_stop_with_usage() {
         let mut sink = RecordingSink;
@@ -1446,5 +1550,302 @@ mod tests {
                 }),
             })
         ));
+    }
+
+    const HANDSHAKE_THEN_HANG: &str = r#"#!/bin/sh
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]+)".*/\1/')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+exec sleep 15
+"#;
+
+    #[cfg(unix)]
+    async fn fixture_session(script: &str) -> (tempfile::TempDir, Arc<ClaudeSession>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let executable = root.path().join("claude-fixture");
+        fs::write(&executable, script).expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("executable mode");
+        let verified = VerifiedRuntime::verify(
+            "claude".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::NativeSdk {
+                    sdk: Sdk::Claude,
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &executable,
+        )
+        .expect("verified fixture");
+        let connected = spawn_connected(LaunchConfig {
+            executable: &verified.canonical,
+            cwd: root.path(),
+            resume: None,
+            model: None,
+            mcp_config_path: None,
+            mcp_config_guard: None,
+            json_schema: None,
+            enable_permission_routing: true,
+            enable_partial_messages: true,
+        })
+        .await
+        .expect("connected fixture");
+        let session = ClaudeSession {
+            client: AsyncMutex::new(Some(connected.client)),
+            tree: AsyncMutex::new(Some(connected.tree)),
+            mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
+            profile: SessionProfile::Agentic,
+            permission_mode: PermissionMode::DenyAll,
+            executable: verified.canonical.clone(),
+            cwd: root.path().to_path_buf(),
+            model: None,
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        };
+        (root, Arc::new(session))
+    }
+
+    #[tokio::test]
+    async fn repeated_close_validates_cached_proof() {
+        let invalid = ReclaimProof {
+            pgid: Some(1),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "fixture".to_owned(),
+            },
+        };
+        let session = ClaudeSession {
+            client: AsyncMutex::new(None),
+            tree: AsyncMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::Agentic,
+            permission_mode: PermissionMode::DenyAll,
+            executable: PathBuf::from("/bin/true"),
+            cwd: PathBuf::from("/"),
+            model: None,
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            closed: AtomicBool::new(true),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(Some(invalid)),
+        };
+        let error = session
+            .close()
+            .await
+            .expect_err("repeated close must validate the cached proof");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_preempts_blocked_query_stream_and_reclaims() {
+        let (_root, session) = fixture_session(HANDSHAKE_THEN_HANG).await;
+        let turn_session = Arc::clone(&session);
+        let turn = tokio::spawn(async move {
+            let mut sink = RecordingSink;
+            turn_session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "x".repeat(1024 * 1024),
+                    },
+                    &mut sink,
+                )
+                .await
+        });
+        for _ in 0..500 {
+            if session.active_turn.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(session.active_turn.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let proof = tokio::time::timeout(Duration::from_secs(8), session.close())
+            .await
+            .expect("close must preempt the blocked query stream")
+            .expect("close must reclaim the tree");
+        assert!(ensure_reclaimed(&proof).is_ok());
+        let outcome = tokio::time::timeout(Duration::from_secs(2), turn)
+            .await
+            .expect("turn join")
+            .expect("turn task")
+            .expect("cancelled turn outcome");
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_reclaims_even_when_turning_lock_times_out() {
+        let (_root, session) = fixture_session(HANDSHAKE_THEN_HANG).await;
+        let _held = session.turning.lock().await;
+        let proof = tokio::time::timeout(Duration::from_secs(8), session.close())
+            .await
+            .expect("close must settle after turning timeout")
+            .expect("close must reclaim after turning timeout");
+        assert!(ensure_reclaimed(&proof).is_ok());
+        assert!(proof.pgid.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_shot_reconnect_after_close_publishes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let marker = root.path().join("handshake-started");
+        let executable = root.path().join("claude-fixture");
+        let script = format!(
+            r#"#!/bin/sh
+IFS= read -r line
+printf 'started\n' > '{}'
+sleep 0.3
+id=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]+)".*/\1/')
+printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$id"
+exec sleep 15
+"#,
+            marker.display()
+        );
+        fs::write(&executable, script).expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("executable mode");
+        let verified = VerifiedRuntime::verify(
+            "claude".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "structured".to_owned(),
+                profiles: vec![SessionProfile::StructuredShot],
+                transport: Transport::NativeSdk {
+                    sdk: Sdk::Claude,
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &executable,
+        )
+        .expect("verified fixture");
+        let session = Arc::new(ClaudeSession {
+            client: AsyncMutex::new(None),
+            tree: AsyncMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            permission_mode: PermissionMode::DenyAll,
+            executable: verified.canonical.clone(),
+            cwd: root.path().to_path_buf(),
+            model: None,
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        });
+        let turn_session = Arc::clone(&session);
+        let turn = tokio::spawn(async move {
+            let mut sink = RecordingSink;
+            turn_session
+                .turn(
+                    TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                        "hello",
+                        serde_json::json!({"type": "object"}),
+                    )),
+                    &mut sink,
+                )
+                .await
+        });
+        for _ in 0..2000 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(marker.exists(), "fixture handshake did not start");
+        let proof = tokio::time::timeout(Duration::from_secs(8), session.close())
+            .await
+            .expect("close must settle")
+            .expect("close must succeed");
+        assert!(ensure_reclaimed(&proof).is_ok());
+        let error = tokio::time::timeout(Duration::from_secs(8), turn)
+            .await
+            .expect("turn join")
+            .expect("turn task")
+            .expect_err("closed session must not publish a reconnection");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert!(session.client.lock().await.is_none());
+        assert!(session.tree.lock().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_refuses_synthetic_proof_while_turn_is_in_flight() {
+        let session = ClaudeSession {
+            client: AsyncMutex::new(None),
+            tree: AsyncMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            permission_mode: PermissionMode::DenyAll,
+            executable: PathBuf::from("/bin/true"),
+            cwd: PathBuf::from("/"),
+            model: None,
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        };
+        let in_flight = session.turning.lock().await;
+        let error = session
+            .close()
+            .await
+            .expect_err("close must not report synthetic success while a turn is in flight");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert_eq!(session.reclaim_proof().await, None);
+        drop(in_flight);
+
+        let real = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        };
+        // The in-flight turn woke on `closed`, reclaimed its tree, and cached
+        // the real proof.
+        *session.close_proof.lock().await = Some(real.clone());
+        let proof = session
+            .close()
+            .await
+            .expect("repeat close must return the real cached proof");
+        assert_eq!(proof, real);
     }
 }

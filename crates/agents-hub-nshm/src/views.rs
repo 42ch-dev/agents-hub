@@ -767,6 +767,8 @@ pub struct TurnRequestView {
     pub prompt: String,
     /// Consumer output schema for a sealed or structured-shot turn.
     pub output_schema: Option<Value>,
+    /// Optional caller-supplied instructions for a pure-reasoning turn.
+    pub instructions: Option<String>,
 }
 
 impl TurnRequestView {
@@ -778,6 +780,7 @@ impl TurnRequestView {
             consent: None,
             prompt,
             output_schema: None,
+            instructions: None,
         }
     }
 
@@ -806,6 +809,13 @@ impl TurnRequestView {
     #[must_use]
     pub fn with_output_schema(mut self, output_schema: Option<Value>) -> Self {
         self.output_schema = output_schema;
+        self
+    }
+
+    /// Replaces the caller-supplied instructions.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: Option<String>) -> Self {
+        self.instructions = instructions;
         self
     }
 }

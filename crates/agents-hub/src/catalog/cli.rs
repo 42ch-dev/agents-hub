@@ -15,6 +15,7 @@ use crate::supervise::{
 use crate::{ModelInfo, ProviderInfo, Refusal, Refused, VerifiedRuntime};
 
 const CLI_BUDGET: Duration = Duration::from_secs(10);
+const CLI_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const MAX_CLI_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OPENCODE_LINES: usize = 4096;
 
@@ -31,6 +32,17 @@ fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
         reason,
         abort: AbortObservation::NotRequested,
         budget: ReclaimBudget::default(),
+    }
+}
+
+async fn wait_child_bounded(
+    child: &mut tokio::process::Child,
+    budget: Duration,
+) -> Result<std::process::ExitStatus, Refused> {
+    match tokio::time::timeout(budget, child.wait()).await {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(_)) => Err(protocol_error("catalog CLI process wait failed")),
+        Err(_) => Err(protocol_error("catalog CLI process wait timed out")),
     }
 }
 
@@ -58,7 +70,7 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
         let proof = guard
             .reclaim(reclaim_request(ReclaimReason::Shutdown))
             .await;
-        let _ = child.wait().await;
+        let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
         return Err(classify_reclaim(
             proof,
             Refused {
@@ -78,18 +90,18 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
         if output.len() > MAX_CLI_STDOUT_BYTES {
             return Err(protocol_error("catalog CLI output exceeded byte cap"));
         }
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| protocol_error("catalog CLI process wait failed"))?;
-        Ok((output, status))
+        Ok(output)
     };
     let outcome = tokio::time::timeout(CLI_BUDGET, read).await;
     match outcome {
-        Ok(Ok((output, status))) => {
+        Ok(Ok(output)) => {
             let proof = guard
                 .reclaim(reclaim_request(ReclaimReason::Shutdown))
                 .await;
+            let status = match wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await {
+                Ok(status) => status,
+                Err(error) => return Err(classify_reclaim(proof, error)),
+            };
             if !status.success() {
                 return Err(classify_reclaim(
                     proof,
@@ -103,12 +115,12 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
             let proof = guard
                 .reclaim(reclaim_request(ReclaimReason::Shutdown))
                 .await;
-            let _ = child.wait().await;
+            let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
             Err(classify_reclaim(proof, error))
         }
         Err(_) => {
             let proof = guard.reclaim(reclaim_request(ReclaimReason::Timeout)).await;
-            let _ = child.wait().await;
+            let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
             Err(classify_reclaim(
                 proof,
                 Refused {
@@ -305,6 +317,91 @@ mod tests {
                 Some(cause)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normal_path_reclaims_before_reaping_the_leader() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{ProfileBinding, SessionProfile, Transport, VerifiedRuntime};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("reclaim-order");
+        let script = dir.path().join("catalog-cli");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+marker="$1"
+leader_pid=$$
+observe_term() {
+    if kill -0 "$leader_pid" 2>/dev/null; then
+        printf 'unreaped\n' > "$marker"
+    else
+        printf 'reaped\n' > "$marker"
+    fi
+    exit 0
+}
+trap 'exit 0' TERM
+(
+    trap 'observe_term' TERM
+    exec >/dev/null 2>&1
+    while :; do sleep 1; done
+) &
+exec 1>&-
+sleep 1
+exit 0
+"#,
+        )
+        .expect("write fixture");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture");
+        let runtime = VerifiedRuntime::verify(
+            "fixture".to_owned(),
+            vec![ProfileBinding::new(
+                "acp".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp { args: Vec::new() },
+            )],
+            None,
+            &script,
+        )
+        .expect("verify fixture");
+
+        let output = run_cli(&runtime, &[marker.to_str().expect("utf-8 marker path")])
+            .await
+            .expect("normal path succeeds");
+        assert!(output.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("reclaim ordering marker"),
+            "unreaped\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_child_bounded_times_out_deterministically() {
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+        let error = wait_child_bounded(&mut child, Duration::from_millis(50))
+            .await
+            .expect_err("wait must be bounded");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.message, "catalog CLI process wait timed out");
+        let _ = child.kill().await;
+
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn sh");
+        let status = wait_child_bounded(&mut child, Duration::from_secs(2))
+            .await
+            .expect("child exits");
+        assert!(status.success());
     }
 
     #[test]

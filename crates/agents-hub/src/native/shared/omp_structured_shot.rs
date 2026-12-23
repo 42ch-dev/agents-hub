@@ -1241,7 +1241,9 @@ impl Session for OmpStructuredShotSession {
         {
             let _process = self.process.lock().await;
             self.closed.store(true, Ordering::Release);
-            self.cancel_requested.store(true, Ordering::Release);
+            if self.active.load(Ordering::Acquire) {
+                self.cancel_requested.store(true, Ordering::Release);
+            }
         }
         self.cancel_notify.notify_one();
         let abort = if self.cancel_requested.load(Ordering::Acquire) {
@@ -2479,7 +2481,27 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         assert_eq!(proof.pgid, Some(hung.pgid));
         assert_clean_proof(&proof);
         assert!(group_members(hung.pgid).is_empty());
+        assert_eq!(proof.abort, AbortObservation::Requested);
         hung.teardown.armed = false;
+    }
+
+    #[tokio::test]
+    async fn idle_close_reports_not_requested() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let session = test_session(root.path(), None);
+        let proof = session.close().await.expect("close idle session");
+        assert_eq!(proof.abort, AbortObservation::NotRequested);
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn close_after_cancel_reports_requested() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let session = test_session(root.path(), None);
+        session.active.store(true, Ordering::Release);
+        session.cancel().await.expect("cancel session");
+        let proof = session.close().await.expect("close cancelled session");
+        assert_eq!(proof.abort, AbortObservation::Requested);
     }
 
     #[tokio::test]

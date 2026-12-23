@@ -50,6 +50,7 @@ const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const SESSION_BUDGET: Duration = Duration::from_secs(30);
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(45);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
+const TURN_CHANNEL_CAPACITY: usize = 64;
 // Handshake EOF can arrive before the OS exposes the child's exit status.
 const EXIT_OBSERVATION_BUDGET: Duration = Duration::from_millis(500);
 const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
@@ -650,7 +651,9 @@ enum TurnEvent {
 
 struct SessionShared {
     session: Mutex<Option<SessionId>>,
-    turn: Mutex<Option<(u64, mpsc::UnboundedSender<TurnEvent>)>>,
+    turn: Mutex<Option<(u64, mpsc::Sender<TurnEvent>)>>,
+    /// Serializes frame and `Done` enqueueing so a frame never follows `Done`.
+    enqueue: tokio::sync::Mutex<()>,
     next_turn: AtomicU64,
     active: watch::Sender<bool>,
 }
@@ -664,6 +667,44 @@ fn map_notification(
         return None;
     }
     map_update(&notification.update)
+}
+
+async fn route_notification(notification: SessionNotification, shared: &SessionShared) {
+    let Some(frame) = map_notification(&notification, shared) else {
+        return;
+    };
+    let _enqueue = shared.enqueue.lock().await;
+    let tx = shared
+        .turn
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .map(|(_, tx)| tx.clone());
+    if let Some(tx) = tx {
+        let _ = tx.send(TurnEvent::Frame(frame)).await;
+    }
+}
+
+/// Clears the turn slot and publishes the turn outcome under the enqueue lock,
+/// so a routed frame is either enqueued before `Done` or dropped after finish.
+async fn finish_turn(
+    shared: &SessionShared,
+    turn_id: u64,
+    tx: &mpsc::Sender<TurnEvent>,
+    result: Result<TurnOutcome, Refused>,
+) {
+    let _enqueue = shared.enqueue.lock().await;
+    {
+        let mut slot = shared
+            .turn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.as_ref().is_some_and(|(id, _)| *id == turn_id) {
+            *slot = None;
+            shared.active.send_replace(false);
+        }
+    }
+    let _ = tx.send(TurnEvent::Done(result)).await;
 }
 
 async fn spawn_acp(
@@ -757,6 +798,7 @@ impl AcpDriver {
         let shared = Arc::new(SessionShared {
             session: Mutex::new(None),
             turn: Mutex::new(None),
+            enqueue: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active: active.clone(),
         });
@@ -777,12 +819,7 @@ impl AcpDriver {
             .name("agents-hub")
             .on_receive_notification(
                 async move |notification: SessionNotification, _cx| {
-                    if let Some(frame) = map_notification(&notification, &notify_shared) {
-                        let slot = notify_shared.turn.lock().expect("turn slot lock");
-                        if let Some((_, tx)) = slot.as_ref() {
-                            let _ = tx.send(TurnEvent::Frame(frame));
-                        }
-                    }
+                    route_notification(notification, &notify_shared).await;
                     Ok(())
                 },
                 on_receive_notification!(),
@@ -1224,6 +1261,16 @@ impl AcpSession {
 
     /// Reclaims the process tree and returns the supervisor's proof.
     pub async fn reclaim(&self, request: ReclaimRequest) -> Result<ReclaimProof, Refused> {
+        {
+            let mut slot = self
+                .shared
+                .turn
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.closed.store(true, Ordering::SeqCst);
+            *slot = None;
+            self.shared.active.send_replace(false);
+        }
         if let Some(proof) = self.close_proof.lock().expect("close proof lock").as_ref() {
             let proof = proof.clone();
             ensure_reclaimed(&proof)?;
@@ -1240,6 +1287,54 @@ impl AcpSession {
         }
         ensure_reclaimed(&proof)?;
         Ok(proof)
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .connection_task
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+struct TurnGuard {
+    shared: Arc<SessionShared>,
+    connection: ConnectionTo<Agent>,
+    session_id: SessionId,
+    turn_id: u64,
+    armed: bool,
+}
+
+impl TurnGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let mut slot = self
+            .shared
+            .turn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.as_ref().is_some_and(|(id, _)| *id == self.turn_id) {
+            let _ = self
+                .connection
+                .send_notification_to(Agent, CancelNotification::new(self.session_id.clone()));
+            *slot = None;
+            self.shared.active.send_replace(false);
+        }
     }
 }
 
@@ -1275,9 +1370,12 @@ impl Session for AcpSession {
             TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
         };
         let turn_id = self.shared.next_turn.fetch_add(1, Ordering::SeqCst) + 1;
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
         {
             let mut slot = self.shared.turn.lock().expect("turn slot lock");
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(Refusal::HandleClosed.into());
+            }
             if slot.is_some() {
                 return Err(refused(
                     Refusal::InvalidInput,
@@ -1285,8 +1383,15 @@ impl Session for AcpSession {
                 ));
             }
             *slot = Some((turn_id, tx.clone()));
+            self.shared.active.send_replace(true);
         }
-        self.shared.active.send_replace(true);
+        let mut guard = TurnGuard {
+            shared: self.shared.clone(),
+            connection: self.connection.clone(),
+            session_id: self.session_id.clone(),
+            turn_id,
+            armed: true,
+        };
         let shared = self.shared.clone();
         let connection = self.connection.clone();
         let session_id = self.session_id.clone();
@@ -1302,19 +1407,15 @@ impl Session for AcpSession {
                 .and_then(|response| {
                     map_stop(response.stop_reason).map(|stop| TurnOutcome { stop, usage: None })
                 });
-            {
-                let mut slot = shared.turn.lock().expect("turn slot lock");
-                if slot.as_ref().is_some_and(|(id, _)| *id == turn_id) {
-                    *slot = None;
-                }
-            }
-            shared.active.send_replace(false);
-            let _ = tx.send(TurnEvent::Done(result));
+            finish_turn(&shared, turn_id, &tx, result).await;
         });
         loop {
             match rx.recv().await {
                 Some(TurnEvent::Frame(frame)) => sink.push(frame)?,
-                Some(TurnEvent::Done(result)) => return result,
+                Some(TurnEvent::Done(result)) => {
+                    guard.disarm();
+                    return result;
+                }
                 None => {
                     return Err(refused(
                         Refusal::ProtocolError,
@@ -1367,6 +1468,7 @@ mod tests {
         let shared = SessionShared {
             session: Mutex::new(Some(SessionId::new("sess_1"))),
             turn: Mutex::new(None),
+            enqueue: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active,
         };
@@ -1810,5 +1912,401 @@ mod tests {
             "unclean proof was lost: {}",
             refusal.message
         );
+    }
+
+    struct TaskDropSignal(Option<oneshot::Sender<()>>);
+
+    impl Drop for TaskDropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// Builds an in-process ACP session whose agent leaves prompts pending and
+    /// forwards `session/cancel` notifications to the returned receiver.
+    async fn live_session(session_id: &str) -> (AcpSession, mpsc::UnboundedReceiver<SessionId>) {
+        use agent_client_protocol::v1::schema::ContentChunk;
+
+        let session_id = SessionId::new(session_id);
+        let shared = Arc::new(SessionShared {
+            session: Mutex::new(Some(session_id.clone())),
+            turn: Mutex::new(None),
+            enqueue: tokio::sync::Mutex::new(()),
+            next_turn: AtomicU64::new(0),
+            active: watch::channel(false).0,
+        });
+        let notify_shared = shared.clone();
+        let (client_channel, agent_channel) = agent_client_protocol::Channel::duplex();
+        let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+        let _agent_task = tokio::spawn(async move {
+            let _ = Agent
+                .v1()
+                .name("fixture-agent")
+                .on_receive_request(
+                    async move |request: PromptRequest, responder, cx| {
+                        cx.send_notification(SessionNotification::new(
+                            request.session_id,
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new("hello")),
+                            )),
+                        ))?;
+                        cx.spawn(async move {
+                            let _responder = responder;
+                            std::future::pending::<Result<(), AcpError>>().await
+                        })?;
+                        Ok(())
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_notification(
+                    async move |cancel: CancelNotification, _cx| {
+                        let _ = cancel_tx.send(cancel.session_id);
+                        Ok(())
+                    },
+                    on_receive_notification!(),
+                )
+                .connect_to(agent_channel)
+                .await;
+        });
+        let (conn_tx, conn_rx) = oneshot::channel();
+        let _client_task = tokio::spawn(async move {
+            let _ = Client
+                .v1()
+                .name("fixture-client")
+                .on_receive_notification(
+                    async move |notification: SessionNotification, _cx| {
+                        route_notification(notification, &notify_shared).await;
+                        Ok(())
+                    },
+                    on_receive_notification!(),
+                )
+                .connect_with(client_channel, async move |connection| {
+                    let _ = conn_tx.send(connection);
+                    std::future::pending::<Result<(), AcpError>>().await
+                })
+                .await;
+        });
+        let connection = conn_rx.await.expect("fixture connection");
+        let session = AcpSession {
+            id: SessionHandle::mint(),
+            negotiated: Capabilities::default(),
+            connection,
+            session_id,
+            shared,
+            process: Mutex::new(None),
+            connection_task: Mutex::new(None),
+            runtime: RuntimeHandle::mint(),
+            closed: AtomicBool::new(false),
+            close_proof: Mutex::new(None),
+        };
+        (session, cancel_rx)
+    }
+
+    async fn assert_cancelled(cancel_rx: &mut mpsc::UnboundedReceiver<SessionId>) {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), cancel_rx.recv())
+                .await
+                .expect("cancel notification delivered"),
+            Some(SessionId::new("sess_1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_sink_error_cancels_and_releases_slot() {
+        let (session, mut cancel_rx) = live_session("sess_1").await;
+        let mut sink = |_: TurnFrame| -> Result<(), Refused> { Err(Refusal::HandleClosed.into()) };
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err("sink failure is returned");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert!(
+            session
+                .shared
+                .turn
+                .lock()
+                .expect("turn slot lock")
+                .is_none()
+        );
+        assert!(!*session.shared.active.borrow());
+        assert_cancelled(&mut cancel_rx).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_turn_future_cancels_and_releases_slot() {
+        let (session, mut cancel_rx) = live_session("sess_1").await;
+        let mut sink = |_: TurnFrame| -> Result<(), Refused> { Ok(()) };
+        let mut turn = Box::pin(session.turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut sink,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut turn)
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .shared
+                .turn
+                .lock()
+                .expect("turn slot lock")
+                .is_some()
+        );
+        drop(turn);
+        assert!(
+            session
+                .shared
+                .turn
+                .lock()
+                .expect("turn slot lock")
+                .is_none()
+        );
+        assert!(!*session.shared.active.borrow());
+        assert_cancelled(&mut cancel_rx).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reclaim_marks_closed_and_clears_turn_slot() {
+        let (session, mut cancel_rx) = live_session("sess_1").await;
+        let args = [OsString::from("30")];
+        let spawned = Supervisor::new()
+            .spawn_isolated(SpawnSpec {
+                program: Path::new("/bin/sleep"),
+                args: &args,
+                cwd: Path::new("/"),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .expect("spawn sleep");
+        let (tree, stdio) = spawned.into_parts();
+        drop(stdio);
+        *session.process.lock().expect("process lock") = Some(tree);
+        let mut sink = |_: TurnFrame| -> Result<(), Refused> { Ok(()) };
+        let mut turn = Box::pin(session.turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut sink,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut turn)
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .shared
+                .turn
+                .lock()
+                .expect("turn slot lock")
+                .is_some()
+        );
+        let proof = session
+            .reclaim(ReclaimRequest {
+                reason: ReclaimReason::Shutdown,
+                abort: AbortObservation::NotRequested,
+                budget: ReclaimBudget::default(),
+            })
+            .await
+            .expect("reclaim");
+        ensure_reclaimed(&proof).expect("clean reclaim proof");
+        assert!(session.closed.load(Ordering::SeqCst));
+        assert!(
+            session
+                .shared
+                .turn
+                .lock()
+                .expect("turn slot lock")
+                .is_none()
+        );
+        assert!(!*session.shared.active.borrow());
+        drop(turn);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), cancel_rx.recv())
+                .await
+                .is_err(),
+            "stale turn guard must not cancel after reclaim cleared its slot"
+        );
+        assert!(!*session.shared.active.borrow());
+    }
+
+    #[tokio::test]
+    async fn stale_turn_guard_does_not_cancel_or_deactivate_newer_turn() {
+        let (session, mut cancel_rx) = live_session("sess_1").await;
+        let (tx, _rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
+        {
+            let mut slot = session.shared.turn.lock().expect("turn slot lock");
+            *slot = Some((99, tx));
+        }
+        session.shared.active.send_replace(true);
+        drop(TurnGuard {
+            shared: session.shared.clone(),
+            connection: session.connection.clone(),
+            session_id: session.session_id.clone(),
+            turn_id: 1,
+            armed: true,
+        });
+        assert!(
+            session
+                .shared
+                .turn
+                .lock()
+                .expect("turn slot lock")
+                .as_ref()
+                .is_some_and(|(id, _)| *id == 99),
+            "newer turn slot must be preserved"
+        );
+        assert!(*session.shared.active.borrow());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), cancel_rx.recv())
+                .await
+                .is_err(),
+            "stale guard must not cancel the newer turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_turn_is_refused_without_publishing_slot_or_active() {
+        let (session, _cancel_rx) = live_session("sess_1").await;
+        session.closed.store(true, Ordering::SeqCst);
+        let mut sink = |_: TurnFrame| -> Result<(), Refused> { Ok(()) };
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err("closed session refuses turns");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert!(
+            session
+                .shared
+                .turn
+                .lock()
+                .expect("turn slot lock")
+                .is_none()
+        );
+        assert!(!*session.shared.active.borrow());
+    }
+
+    fn text_notification() -> agent_client_protocol::v1::schema::SessionNotification {
+        serde_json::from_value(serde_json::json!({
+            "sessionId": "sess_1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "hello"}
+            }
+        }))
+        .expect("agent_message_chunk deserializes")
+    }
+
+    #[tokio::test]
+    async fn routed_frame_is_dropped_after_turn_finishes() {
+        let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
+        let (active, _active_rx) = watch::channel(true);
+        let shared = Arc::new(SessionShared {
+            session: Mutex::new(Some(SessionId::new("sess_1"))),
+            turn: Mutex::new(Some((7, tx.clone()))),
+            enqueue: tokio::sync::Mutex::new(()),
+            next_turn: AtomicU64::new(7),
+            active,
+        });
+        let outcome = Ok(TurnOutcome {
+            stop: StopReason::EndTurn,
+            usage: None,
+        });
+        let held = shared.enqueue.lock().await;
+        let release = async move {
+            tokio::task::yield_now().await;
+            drop(held);
+        };
+        tokio::join!(
+            finish_turn(&shared, 7, &tx, outcome),
+            route_notification(text_notification(), &shared),
+            release,
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(TurnEvent::Done(Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                ..
+            })))
+        ));
+        assert!(rx.try_recv().is_err(), "frame must not follow Done");
+        assert!(shared.turn.lock().expect("turn slot lock").is_none());
+        assert!(!*shared.active.borrow());
+    }
+
+    #[tokio::test]
+    async fn routed_frame_is_enqueued_before_done_when_lock_won_first() {
+        let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
+        let (active, _active_rx) = watch::channel(true);
+        let shared = Arc::new(SessionShared {
+            session: Mutex::new(Some(SessionId::new("sess_1"))),
+            turn: Mutex::new(Some((7, tx.clone()))),
+            enqueue: tokio::sync::Mutex::new(()),
+            next_turn: AtomicU64::new(7),
+            active,
+        });
+        let outcome = Ok(TurnOutcome {
+            stop: StopReason::EndTurn,
+            usage: None,
+        });
+        let held = shared.enqueue.lock().await;
+        let release = async move {
+            tokio::task::yield_now().await;
+            drop(held);
+        };
+        tokio::join!(
+            route_notification(text_notification(), &shared),
+            finish_turn(&shared, 7, &tx, outcome),
+            release,
+        );
+        assert!(
+            matches!(rx.recv().await, Some(TurnEvent::Frame(TurnFrame::Text { ref delta })) if delta == "hello")
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(TurnEvent::Done(Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                ..
+            })))
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(shared.turn.lock().expect("turn slot lock").is_none());
+        assert!(!*shared.active.borrow());
+    }
+
+    #[tokio::test]
+    async fn dropping_session_aborts_connection_task() {
+        let (session, _cancel_rx) = live_session("sess_1").await;
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let signal = TaskDropSignal(Some(dropped_tx));
+        let handle = tokio::spawn(async move {
+            let _signal = signal;
+            std::future::pending::<()>().await;
+        });
+        *session.connection_task.lock().expect("task lock") = Some(handle);
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("aborted task dropped")
+            .expect("drop signal sent");
     }
 }

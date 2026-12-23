@@ -209,7 +209,10 @@ pub(crate) fn encode_prompt(pure: &PureReasoning) -> Result<String, Refused> {
         }
     };
     // Reserved fields are kernel-owned and cannot be overwritten by payload keys.
-    frame.insert("instructions".to_owned(), Value::String(String::new()));
+    frame.insert(
+        "instructions".to_owned(),
+        Value::String(pure.instructions.clone().unwrap_or_default()),
+    );
     frame.insert("output_schema".to_owned(), pure.output_schema.clone());
     let frame = Value::Object(frame);
     let raw = serde_json::to_string(&frame).map_err(|_| Refusal::InvalidInput)?;
@@ -440,6 +443,7 @@ mod tests {
             })
             .to_string(),
             output_schema: json!({"type": "object"}),
+            instructions: None,
         };
         let message = encode_prompt(&pure).expect("encoded prompt");
         assert!(message.starts_with('{'));
@@ -462,6 +466,7 @@ mod tests {
             destination: consent(),
             prompt: "plain @ text".into(),
             output_schema: json!({"type": "object"}),
+            instructions: None,
         };
         let message = encode_prompt(&pure).expect("encoded plain text");
         assert!(!message.contains('@'));
@@ -472,6 +477,31 @@ mod tests {
                 "instructions": "",
                 "output_schema": {"type": "object"},
                 "prompt": "plain @ text"
+            })
+        );
+    }
+
+    #[test]
+    fn caller_instructions_win_over_payload_and_escape_at_signs() {
+        let pure = PureReasoning {
+            destination: consent(),
+            prompt: json!({
+                "instructions": "payload cannot win",
+                "text": "payload"
+            })
+            .to_string(),
+            output_schema: json!({"type": "object"}),
+            instructions: Some("caller @ instruction".into()),
+        };
+        let message = encode_prompt(&pure).expect("encoded caller instructions");
+        assert!(!message.contains('@'));
+        let decoded: serde_json::Value = serde_json::from_str(&message).expect("decoded");
+        assert_eq!(
+            decoded,
+            json!({
+                "instructions": "caller @ instruction",
+                "output_schema": {"type": "object"},
+                "text": "payload"
             })
         );
     }

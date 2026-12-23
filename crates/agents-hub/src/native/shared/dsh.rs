@@ -51,6 +51,8 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
 };
 const SERVER_IDENTITY: &str = "deepseek-harness-sdk-runtime";
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
+const MAX_RETAINED_NOTIFICATIONS: usize = 1024;
+const MAX_RETAINED_NOTIFICATION_BYTES: usize = 4 * 1024 * 1024;
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
@@ -703,12 +705,13 @@ async fn resolve_model(
 
 struct Client {
     writer: JsonRpcLineTransport<tokio::io::Empty, ChildStdin>,
-    incoming: mpsc::UnboundedReceiver<Incoming>,
+    incoming: mpsc::Receiver<Incoming>,
     reader: JoinHandle<()>,
     stderr_task: Option<JoinHandle<()>>,
     timeouts: ClientTimeouts,
     next_id: u64,
-    notifications: std::collections::VecDeque<deepseek_harness_sdk::Notification>,
+    notifications: std::collections::VecDeque<(deepseek_harness_sdk::Notification, usize)>,
+    retained_notification_bytes: usize,
     session_id: String,
     provider: String,
     model: String,
@@ -724,22 +727,22 @@ impl Client {
         provider: impl Into<String>,
         model: impl Into<String>,
     ) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(64);
         let reader = tokio::spawn(async move {
             let mut transport = JsonRpcLineTransport::new(stdout, tokio::io::sink());
             loop {
                 match transport.read_frame().await {
                     Ok(Some(frame)) => {
-                        if tx.send(Incoming::Frame(frame)).is_err() {
+                        if tx.send(Incoming::Frame(frame)).await.is_err() {
                             break;
                         }
                     }
                     Ok(None) => {
-                        let _ = tx.send(Incoming::Closed);
+                        let _ = tx.send(Incoming::Closed).await;
                         break;
                     }
                     Err(error) => {
-                        let _ = tx.send(Incoming::Failed(sdk_error(error)));
+                        let _ = tx.send(Incoming::Failed(sdk_error(error))).await;
                         break;
                     }
                 }
@@ -753,6 +756,7 @@ impl Client {
             timeouts,
             next_id: 0,
             notifications: std::collections::VecDeque::new(),
+            retained_notification_bytes: 0,
             session_id: session_id.into(),
             provider: provider.into(),
             model: model.into(),
@@ -815,6 +819,13 @@ impl Client {
             loop {
                 match self.incoming.recv().await {
                     Some(Incoming::Frame(frame)) => {
+                        let frame_bytes = if capture_notifications {
+                            serde_json::to_vec(&frame)
+                                .map_err(|_| protocol_error("DSH notification frame size failed"))?
+                                .len()
+                        } else {
+                            0
+                        };
                         if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
                             return Err(protocol_error("invalid JSON-RPC version"));
                         }
@@ -837,7 +848,22 @@ impl Client {
                             }
                             IncomingFrame::Notification(notification) => {
                                 if capture_notifications {
-                                    self.notifications.push_back(notification);
+                                    if self.notifications.len() >= MAX_RETAINED_NOTIFICATIONS {
+                                        return Err(protocol_error(
+                                            "DSH pre-response notification count limit exceeded",
+                                        ));
+                                    }
+                                    if self
+                                        .retained_notification_bytes
+                                        .saturating_add(frame_bytes)
+                                        > MAX_RETAINED_NOTIFICATION_BYTES
+                                    {
+                                        return Err(protocol_error(
+                                            "DSH pre-response notification byte limit exceeded",
+                                        ));
+                                    }
+                                    self.retained_notification_bytes += frame_bytes;
+                                    self.notifications.push_back((notification, frame_bytes));
                                 }
                             }
                         }
@@ -883,7 +909,9 @@ impl Client {
     }
 
     async fn next_event(&mut self) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
-        if let Some(notification) = self.notifications.pop_front() {
+        if let Some((notification, bytes)) = self.notifications.pop_front() {
+            self.retained_notification_bytes =
+                self.retained_notification_bytes.saturating_sub(bytes);
             return Ok(Some(notification));
         }
         match self.incoming.recv().await {
@@ -1168,36 +1196,10 @@ impl Driver for DshDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Result<Box<dyn Session>, Refused> = async {
-            let verified = registry.resolve(runtime)?;
-            registry.revalidate(runtime)?;
-            let binding = verified
-                .binding_matching(
-                    options.profile,
-                    options.binding.as_deref(),
-                    &self.transport(),
-                )
-                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-            validate_transport(&binding.transport)?;
-            compose_launch_args(
-                SEALED_ARGS,
-                SEALED_OPTIONS,
-                binding.transport.args(),
-                ExtraArgPolicy::Refuse,
-            )?;
-            let cwd = std::fs::canonicalize(&options.cwd)
-                .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
-            if !cwd.is_dir() {
-                return Err(refused(
-                    Refusal::InvalidInput,
-                    "DSH working directory is not a directory",
-                ));
-            }
-            self.open_session(runtime, registry, options)
-                .await
-                .map(|session| Box::new(session) as Box<dyn Session>)
-        }
-        .await;
+        let session = self
+            .open_session(runtime, registry, options)
+            .await
+            .map(|session| Box::new(session) as Box<dyn Session>);
         Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
@@ -1940,6 +1942,49 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn open_preserves_validation_error_order_and_codes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(dir.path(), "dsh-open", "#!/bin/sh\nexit 0\n");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = DshDriver::new();
+
+        let error = driver
+            .open(
+                &RuntimeHandle::mint(),
+                &registry,
+                SessionOptions::new(dir.path()),
+            )
+            .await
+            .err()
+            .expect("unknown runtime must refuse before cwd validation");
+        assert_eq!(error.code, Refusal::UnknownRuntime);
+
+        let error = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path().join("missing")),
+            )
+            .await
+            .err()
+            .expect("missing cwd must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.message, "DSH working directory is missing");
+
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, "not a directory").expect("file");
+        let error = driver
+            .open(&runtime, &registry, SessionOptions::new(file))
+            .await
+            .err()
+            .expect("file cwd must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.message, "DSH working directory is not a directory");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn probe_reports_unobserved_host_auth() {
         let dir = tempfile::tempdir().expect("temp dir");
         let verified = verified_script(dir.path(), "dsh-probe", UUID_V4_SCRIPT);
@@ -2074,5 +2119,92 @@ for line in sys.stdin:
             assert_eq!(session.reclaim_proof().await, Some(failed.clone()));
         }
         let _ = client_child;
+    }
+
+    #[cfg(unix)]
+    async fn notification_test_client(
+        capacity: usize,
+    ) -> (
+        Client,
+        tokio::sync::mpsc::Sender<Incoming>,
+        tokio::process::Child,
+    ) {
+        let mut child = tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("cat fixture");
+        let stdin = child.stdin.take().expect("cat stdin");
+        let _stdout = child.stdout.take();
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+        let client = Client {
+            writer: JsonRpcLineTransport::new(tokio::io::empty(), stdin),
+            incoming: rx,
+            reader: tokio::spawn(async {}),
+            stderr_task: None,
+            timeouts: client_timeouts(Timeouts::default()),
+            next_id: 0,
+            notifications: std::collections::VecDeque::new(),
+            retained_notification_bytes: 0,
+            session_id: "test-session".to_owned(),
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+        };
+        (client, tx, child)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn await_response_bounds_retained_notifications_by_count_and_bytes() {
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "session.status",
+            "params": {"sessionId": "s", "status": "busy"}
+        });
+        let (mut client, tx, _child) =
+            notification_test_client(MAX_RETAINED_NOTIFICATIONS + 4).await;
+        for _ in 0..=MAX_RETAINED_NOTIFICATIONS {
+            tx.send(Incoming::Frame(notification.clone()))
+                .await
+                .expect("send notification");
+        }
+        tx.send(Incoming::Frame(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ))
+        .await
+        .expect("send response");
+        let error = client
+            .await_response(JsonRpcId::Number(1), true)
+            .await
+            .expect_err("notification count cap must fail closed");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(error.message.contains("notification"));
+        assert_eq!(client.notifications.len(), MAX_RETAINED_NOTIFICATIONS);
+        assert!(client.retained_notification_bytes <= MAX_RETAINED_NOTIFICATION_BYTES);
+
+        let (mut client, tx, _child) = notification_test_client(2).await;
+        let oversized = "x".repeat(MAX_RETAINED_NOTIFICATION_BYTES + 1);
+        tx.send(Incoming::Frame(json!({
+            "jsonrpc": "2.0",
+            "method": "session.event",
+            "params": {"sessionId": "s", "blob": oversized}
+        })))
+        .await
+        .expect("send oversized notification");
+        tx.send(Incoming::Frame(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ))
+        .await
+        .expect("send response");
+        let error = client
+            .await_response(JsonRpcId::Number(1), true)
+            .await
+            .expect_err("notification byte cap must fail closed");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(error.message.contains("notification"));
+        assert!(client.notifications.is_empty());
+        assert_eq!(client.retained_notification_bytes, 0);
     }
 }
