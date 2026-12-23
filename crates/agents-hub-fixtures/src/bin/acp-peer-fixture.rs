@@ -12,9 +12,11 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
     InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities,
     NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionId,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallUpdate,
-    ToolCallUpdateFields,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
+    ResumeSessionResponse, SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+    TextContent, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::{Agent, Client, Result, Stdio};
 
@@ -41,10 +43,28 @@ enum Plan {
 #[derive(Clone, Copy, Default)]
 struct Advertised {
     load_session: bool,
+    resume_session: bool,
     http: bool,
     sse: bool,
     reject_load: bool,
+    reject_resume: bool,
     reject_new: bool,
+    model_config: bool,
+}
+
+fn model_config_options(current: &str) -> Vec<SessionConfigOption> {
+    vec![
+        SessionConfigOption::select(
+            "model-sel",
+            "Model",
+            current.to_owned(),
+            vec![
+                SessionConfigSelectOption::new("fixture-model-a", "Model A"),
+                SessionConfigSelectOption::new("fixture-model-b", "Model B"),
+            ],
+        )
+        .category(SessionConfigOptionCategory::Model),
+    ]
 }
 
 fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
@@ -64,10 +84,13 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
         match tokens[0] {
             "caps" => {
                 advertised.load_session = tokens.contains(&"load-session");
+                advertised.resume_session = tokens.contains(&"resume-cap");
                 advertised.http = tokens.contains(&"http");
                 advertised.sse = tokens.contains(&"sse");
                 advertised.reject_load = tokens.contains(&"reject-load");
+                advertised.reject_resume = tokens.contains(&"reject-resume");
                 advertised.reject_new = tokens.contains(&"reject-new");
+                advertised.model_config = tokens.contains(&"model-config");
                 Plan::Echo {
                     frames: 1,
                     bytes: 8,
@@ -461,7 +484,9 @@ async fn run() -> Result<()> {
     let init_plan = plan;
     let new_plan = plan;
     let new_requests = requests_file.clone();
-    let load_requests = requests_file;
+    let load_requests = requests_file.clone();
+    let resume_requests = requests_file.clone();
+    let config_requests = requests_file;
     Agent
         .v1()
         .name("agents-hub-acp-fixture")
@@ -483,8 +508,13 @@ async fn run() -> Result<()> {
                         );
                     }
                 }
+                let mut session_caps = SessionCapabilities::new();
+                if advertised.resume_session {
+                    session_caps = session_caps.resume(SessionResumeCapabilities::new());
+                }
                 let capabilities = AgentCapabilities::new()
                     .load_session(advertised.load_session)
+                    .session_capabilities(session_caps)
                     .mcp_capabilities(
                         McpCapabilities::new()
                             .http(advertised.http)
@@ -509,7 +539,11 @@ async fn run() -> Result<()> {
                         serde_json::to_string(&new_session.mcp_servers).unwrap_or_default()
                     ))
                 } else {
-                    responder.respond(NewSessionResponse::new(SessionId::new("fixture-session")))
+                    let mut response = NewSessionResponse::new(SessionId::new("fixture-session"));
+                    if advertised.model_config {
+                        response = response.config_options(model_config_options("fixture-model-a"));
+                    }
+                    responder.respond(response)
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -523,8 +557,44 @@ async fn run() -> Result<()> {
                         load_session.session_id
                     ))
                 } else {
-                    responder.respond(LoadSessionResponse::new())
+                    let mut response = LoadSessionResponse::new();
+                    if advertised.model_config {
+                        response = response.config_options(model_config_options("fixture-model-a"));
+                    }
+                    responder.respond(response)
                 }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |resume_session: ResumeSessionRequest, responder, _cx| {
+                record_request(&resume_requests, "session/resume", &resume_session);
+                if advertised.reject_resume {
+                    responder.respond_with_internal_error(format!(
+                        "fixture rejects session/resume session={}",
+                        resume_session.session_id
+                    ))
+                } else {
+                    let mut response = ResumeSessionResponse::new();
+                    if advertised.model_config {
+                        response = response.config_options(model_config_options("fixture-model-a"));
+                    }
+                    responder.respond(response)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |set_opt: SetSessionConfigOptionRequest, responder, _cx| {
+                record_request(&config_requests, "session/set_config_option", &set_opt);
+                let current = set_opt
+                    .value
+                    .as_value_id()
+                    .map(|id| id.0.as_ref())
+                    .unwrap_or("fixture-model-a");
+                responder.respond(SetSessionConfigOptionResponse::new(model_config_options(
+                    current,
+                )))
             },
             agent_client_protocol::on_receive_request!(),
         )

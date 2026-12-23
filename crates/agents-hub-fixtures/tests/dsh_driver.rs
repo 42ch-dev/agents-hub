@@ -613,7 +613,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         cancel: true,
         permission_policy: false,
         mcp_injection: false,
-        resume: false,
+        resume: true,
     };
     assert_eq!(driver.declared(), expected);
     let support = CapabilitySupportSet {
@@ -621,7 +621,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         cancel: CapabilitySupport::Supported,
         permission_policy: CapabilitySupport::NotImplemented,
         mcp_injection: CapabilitySupport::ProtocolUnsupported,
-        resume: CapabilitySupport::NotImplemented,
+        resume: CapabilitySupport::Supported,
     };
     assert_eq!(driver.support(), support);
     assert_eq!(driver.supported_profiles(), vec![SessionProfile::Agentic]);
@@ -641,7 +641,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
             cancel: true,
             permission_policy: false,
             mcp_injection: false,
-            resume: false,
+            resume: true,
         }
     );
     assert_eq!(report.support, support);
@@ -1604,29 +1604,153 @@ async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
 }
 
 #[tokio::test]
-async fn resume_is_refused_before_spawn_with_honest_not_implemented_level() {
+async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let driver = DshDriver::default();
-    assert_eq!(driver.support().resume, CapabilitySupport::NotImplemented);
-    let dir = fixture.run_dir("positive");
-    let error = driver
+    assert_eq!(driver.support().resume, CapabilitySupport::Supported);
+
+    let dir = fixture.run_dir("two-turns");
+    let session = driver
         .open(
             &runtime,
             &registry,
             SessionOptions::new(dir.clone()).with_resume(Some("prior-session-token".to_owned())),
         )
         .await
+        .expect("open resumed DSH session");
+    for prompt in ["first", "second"] {
+        let mut recorder = Recorder::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: prompt.to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect("resumed turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+    }
+    let resume_params: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-resume.json")).expect("resume params"),
+    )
+    .expect("resume json");
+    assert_eq!(resume_params, json!({ "sessionId": "prior-session-token" }));
+    let methods: Vec<String> = fs::read_to_string(dir.join("fixture-methods.log"))
+        .expect("methods log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            "initialize",
+            "session/resume",
+            "session/prompt",
+            "session/prompt",
+        ]
+    );
+    let prompts = prompt_lines(&dir);
+    assert_eq!(prompts.len(), 2);
+    for line in prompts {
+        let prompt: Value = serde_json::from_str(&line).expect("prompt json");
+        assert_eq!(prompt["params"]["sessionId"], "prior-session-token");
+    }
+    assert_clean_proof(&session.close().await.expect("close"));
+
+    let reject_dir = fixture.run_dir("reject-resume");
+    let rejected = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(reject_dir.clone())
+                .with_resume(Some("prior-session-token".to_owned())),
+        )
+        .await
+        .expect("open before lazy init");
+    let error = rejected
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "trigger".to_owned(),
+            },
+            &mut Recorder::default(),
+        )
+        .await
+        .expect_err("rejected session/resume must refuse");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_error_chain_redacted(
+        &error,
+        &[
+            "sentinel-secret-token",
+            "/private/host",
+            "prior-session-token",
+        ],
+    );
+    assert!(prompt_lines(&reject_dir).is_empty());
+    assert_clean_proof(&rejected.close().await.expect("close after reject"));
+}
+
+#[tokio::test]
+async fn multi_binding_matches_native_dsh_binding_and_rejects_acp_binding() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let exe = fixture.home.join("bin/dsh");
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "dsh".to_owned(),
+        vec![
+            agents_hub::ProfileBinding::new(
+                "acp".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp {
+                    args: vec!["--profile".to_owned(), "acp".to_owned()],
+                },
+            ),
+            agents_hub::ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::NativeSdk {
+                    sdk: Sdk::Dsh,
+                    args: Vec::new(),
+                },
+            ),
+        ],
+        None,
+        &exe,
+    )
+    .expect("verified multi-binding dsh");
+    let runtime = registry.issue(verified);
+    let driver = DshDriver::default();
+    let report = driver
+        .probe(&runtime, &registry, SessionProfile::Agentic)
+        .await
+        .expect("probe matches native_sdk binding even when listed second");
+    assert_eq!(report.driver, DriverId::Dsh);
+
+    let dir = fixture.run_dir("positive");
+    let wrong = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_binding(Some("acp".to_owned())),
+        )
+        .await
         .map(|_| ())
-        .expect_err("DSH resume must refuse");
-    assert_eq!(error.code, Refusal::Unsupported);
-    assert_error_chain_redacted(&error, &["prior-session-token"]);
-    assert!(!dir.join("fixture-args.json").exists());
-    assert!(!dir.join("fixture-pids").exists());
-    assert!(!dir.join("fixture-resume.json").exists());
-    assert!(!dir.join("fixture-methods.log").exists());
+        .expect_err("explicit acp binding must not open via DshDriver");
+    assert_eq!(wrong.code, Refusal::Unsupported);
+
+    let session = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_binding(Some("agentic".to_owned())),
+        )
+        .await
+        .expect("explicit native binding opens via DshDriver");
+    assert_clean_proof(&session.close().await.expect("close"));
 }
 
 #[tokio::test]
@@ -1772,20 +1896,6 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
         assert!(!dir.join("fixture-args.json").exists(), "{label} spawned");
         assert!(!dir.join("fixture-pids").exists(), "{label} spawned");
     }
-    let dir = fixture.run_dir("positive");
-    let error = driver
-        .open(
-            &runtime,
-            &registry,
-            SessionOptions::new(dir.clone()).with_resume(Some("valid-resume-token".to_owned())),
-        )
-        .await
-        .map(|_| ())
-        .expect_err("resume unsupported");
-    assert_eq!(error.code, Refusal::Unsupported);
-    assert_error_chain_redacted(&error, &["valid-resume-token"]);
-    assert!(!dir.join("fixture-args.json").exists());
-    assert!(!dir.join("fixture-pids").exists());
 }
 
 #[tokio::test]

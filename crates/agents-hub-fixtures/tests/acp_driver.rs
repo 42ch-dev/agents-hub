@@ -13,9 +13,10 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
-    FrameSink, HostAuthStatus, McpServer, McpTransport, PermissionMode, ProfileBinding,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify,
+    FrameSink, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
+    ProfileBinding, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    classify,
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
@@ -1579,6 +1580,192 @@ async fn rejected_session_load_maps_to_capability_unproven() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["method"], "session/load");
     assert_eq!(requests[0]["params"]["sessionId"], "prior-session-token");
+}
+
+#[tokio::test]
+async fn multi_binding_dsh_fallback_and_explicit_acp_binding_launch_acp_args() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd).expect("cwd");
+    let target = root.path().join("acp-peer-fixture");
+    fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
+    set_mode(&target, 0o755);
+    let record = root.path().join("args.txt");
+    let wrapper = root.path().join("dsh-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec '{}' \"$@\"\n",
+            record.display(),
+            target.display()
+        ),
+    )
+    .expect("wrapper script");
+    set_mode(&wrapper, 0o755);
+    unsafe {
+        std::env::set_var("FIXTURE_PLAN", "echo 1 1");
+    }
+
+    let hub = AgentsHub::with_drivers(vec![Arc::new(AcpDriver::new())], &cwd);
+    let verified = VerifiedRuntime::verify(
+        "dsh".to_owned(),
+        vec![
+            ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::NativeSdk {
+                    sdk: Sdk::Dsh,
+                    args: Vec::new(),
+                },
+            ),
+            ProfileBinding::new(
+                "acp".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp {
+                    args: vec!["--profile".to_owned(), "acp".to_owned()],
+                },
+            ),
+        ],
+        None,
+        &wrapper,
+    )
+    .expect("verified multi-binding dsh");
+    let runtime = hub.registry().issue(verified);
+
+    let probe = AcpDriver::new()
+        .probe(&runtime, hub.registry(), SessionProfile::Agentic)
+        .await
+        .expect("probe matches ACP binding");
+    assert_eq!(probe.driver, DriverId::Acp);
+    assert_eq!(
+        fs::read_to_string(&record).expect("probe recorded args"),
+        "--profile\nacp\n"
+    );
+
+    for binding in [None, Some("acp".to_owned())] {
+        let _ = fs::remove_file(&record);
+        let session = hub
+            .open_session(
+                &runtime,
+                SessionOptions::new(&cwd)
+                    .with_profile(SessionProfile::Agentic)
+                    .with_binding(binding.clone()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("open binding={binding:?} failed: {error}"));
+        assert_eq!(
+            fs::read_to_string(&record).expect("open recorded args"),
+            "--profile\nacp\n",
+            "binding={binding:?}"
+        );
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn model_selection_sets_advertised_config_option_and_refuses_when_absent() {
+    let harness = Harness::new("caps model-config").await;
+    assert!(harness.driver.supports_model_selection());
+    assert!(!harness.driver.supports_model_provider());
+
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_model(Some(ModelSelection::new("fixture-model-b"))),
+        )
+        .await
+        .expect("open with advertised model config option");
+    let requests = harness.read_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["method"], "session/new");
+    assert_eq!(requests[1]["method"], "session/set_config_option");
+    assert_eq!(requests[1]["params"]["configId"], "model-sel");
+    assert_eq!(requests[1]["params"]["value"], "fixture-model-b");
+    session.close().await.expect("close");
+
+    harness.set_plan("caps");
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_model(Some(ModelSelection::new("fixture-model-b"))),
+        )
+        .await
+        .err()
+        .expect("unadvertised model config option must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+}
+
+#[tokio::test]
+async fn session_resume_uses_advertised_resume_and_sanitizes_rejection() {
+    let harness = Harness::new("caps resume-cap load-session http").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_resume(Some("resume-tok-1".to_owned()))
+                .with_mcp_servers(vec![McpServer::new(
+                    "remote-http".to_owned(),
+                    McpTransport::Http {
+                        url: "https://fixture.invalid/mcp".to_owned(),
+                    },
+                )]),
+        )
+        .await
+        .expect("resume session via session/resume");
+    assert!(session.capabilities().resume);
+    let requests = harness.read_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "session/resume");
+    assert_eq!(requests[0]["params"]["sessionId"], "resume-tok-1");
+    assert_eq!(
+        requests[0]["params"]["cwd"],
+        harness.cwd.to_str().expect("harness cwd UTF-8")
+    );
+    assert_eq!(
+        requests[0]["params"]["mcpServers"][0]["name"],
+        "remote-http"
+    );
+    let mut sink = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "resumed".to_owned(),
+            },
+            &mut sink,
+        )
+        .await
+        .expect("turn on resumed session");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert!(outcome.usage.is_none());
+    session.close().await.expect("close");
+
+    harness.set_plan("caps resume-cap reject-resume");
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_resume(Some("secret-resume-tok".to_owned())),
+        )
+        .await
+        .err()
+        .expect("rejected session/resume must refuse");
+    assert_eq!(error.code, Refusal::CapabilityUnproven);
+    assert_error_chain_redacted(&error, &["secret-resume-tok"]);
 }
 
 #[tokio::test]

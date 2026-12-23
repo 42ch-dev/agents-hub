@@ -28,9 +28,10 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, EnvVariable, Implementation,
     InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer, McpServerHttp, McpServerSse,
-    McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionRequest, SessionId,
-    SessionNotification, SessionUpdate, StopReason as AcpStopReason, TextContent, ToolCallContent,
-    ToolCallUpdate,
+    McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionRequest,
+    ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    StopReason as AcpStopReason, TextContent, ToolCallContent, ToolCallUpdate,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
@@ -463,6 +464,27 @@ fn map_session_load_error(error: AcpError) -> Refused {
     }
 }
 
+fn map_session_resume_error(error: AcpError) -> Refused {
+    if error.code == ErrorCode::AUTH_REQUIRED {
+        map_acp_error(error)
+    } else {
+        refused(
+            Refusal::CapabilityUnproven,
+            "ACP peer rejected session/resume",
+        )
+    }
+}
+
+fn find_model_config_option(
+    config_options: Option<&[SessionConfigOption]>,
+) -> Option<&SessionConfigOption> {
+    config_options?.iter().find(|option| {
+        matches!(option.kind, SessionConfigKind::Select(_))
+            && (option.category == Some(SessionConfigOptionCategory::Model)
+                || (option.category.is_none() && option.id.0.as_ref() == "model"))
+    })
+}
+
 fn refine_process_exit_refusal(
     refusal: &mut Refused,
     exited_successfully: bool,
@@ -482,25 +504,24 @@ fn refine_process_exit_refusal(
 }
 
 fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
-    // v1 requires stdio MCP transport and carries load_session per agent; the
-    // remaining advertised fields do not widen what this driver implements.
+    // v1 requires stdio MCP transport and advertises resume via either
+    // `sessionCapabilities.resume` or legacy `loadSession`.
     let _ = (
         &capabilities.prompt_capabilities,
         &capabilities.mcp_capabilities,
-        &capabilities.session_capabilities,
     );
     Capabilities {
         streaming: true,
         cancel: true,
         permission_policy: true,
         mcp_injection: true,
-        resume: capabilities.load_session,
+        resume: capabilities.load_session || capabilities.session_capabilities.resume.is_some(),
     }
 }
 
 fn support_from_agent(capabilities: &AgentCapabilities) -> CapabilitySupportSet {
     let support = support_levels().narrowed(&observed_from_agent(capabilities));
-    if capabilities.load_session {
+    if capabilities.load_session || capabilities.session_capabilities.resume.is_some() {
         support
     } else {
         support.with("resume", CapabilitySupport::ProtocolUnsupported)
@@ -651,12 +672,14 @@ async fn spawn_acp(
     registry: &RuntimeRegistry,
     cwd: &Path,
     profile: SessionProfile,
+    binding_id: Option<&str>,
+    transport: &Transport,
 ) -> Result<(ProcessTree, TreeStdio, RuntimeHandle, Option<ClientInfo>), Refused> {
     registry.revalidate(runtime)?;
     let verified = registry.resolve(runtime)?;
     let binding = verified
-        .binding_for_profile(profile)
-        .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no binding for profile"))?;
+        .binding_matching(profile, binding_id, transport)
+        .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no matching ACP binding"))?;
     let Transport::Acp { args } = &binding.transport else {
         return Err(refused(
             Refusal::Unsupported,
@@ -725,6 +748,8 @@ impl AcpDriver {
             registry,
             &options.cwd,
             options.profile,
+            options.binding.as_deref(),
+            &self.transport(),
         )
         .await?;
 
@@ -742,6 +767,7 @@ impl AcpDriver {
         let mode = options.permission_mode;
         let cwd = options.cwd.clone();
         let resume = options.resume;
+        let model = options.model;
         let requested_mcp = options.mcp_servers;
         let notify_shared = shared.clone();
         let init_shared = shared.clone();
@@ -802,10 +828,16 @@ impl AcpDriver {
                     task_trace.mark_stage(HandshakeStage::Initialize);
                     let support = support_from_agent(&init.agent_capabilities);
                     let negotiated = support.to_capabilities();
-                    if resume.is_some() && !init.agent_capabilities.load_session {
+                    let supports_resume = init
+                        .agent_capabilities
+                        .session_capabilities
+                        .resume
+                        .is_some();
+                    let supports_load = init.agent_capabilities.load_session;
+                    if resume.is_some() && !supports_resume && !supports_load {
                         let _ = ready_tx.send(Err(refused(
                             Refusal::Unsupported,
-                            "ACP peer does not advertise session/load resume",
+                            "ACP peer does not advertise session/resume or session/load",
                         )));
                         return Ok(());
                     }
@@ -818,24 +850,50 @@ impl AcpDriver {
                         }
                     };
                     task_trace.set_stage(HandshakeStage::SessionNew);
-                    let session_id = if let Some(token) = resume {
-                        let request =
-                            LoadSessionRequest::new(token.clone(), cwd).mcp_servers(mcp_servers);
-                        match tokio::time::timeout(
-                            deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
-                            connection.send_request(request).block_task(),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => SessionId::new(token),
-                            Ok(Err(error)) => {
-                                let _ = ready_tx.send(Err(map_session_load_error(error)));
-                                return Ok(());
+                    let (session_id, config_options) = if let Some(token) = resume {
+                        if supports_resume {
+                            let request = ResumeSessionRequest::new(token.clone(), cwd)
+                                .mcp_servers(mcp_servers);
+                            match tokio::time::timeout(
+                                deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                                connection.send_request(request).block_task(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(response)) => {
+                                    (SessionId::new(token), response.config_options)
+                                }
+                                Ok(Err(error)) => {
+                                    let _ = ready_tx.send(Err(map_session_resume_error(error)));
+                                    return Ok(());
+                                }
+                                Err(_) => {
+                                    let _ = ready_tx
+                                        .send(Err(task_trace.timeout(HandshakeStage::SessionNew)));
+                                    return Ok(());
+                                }
                             }
-                            Err(_) => {
-                                let _ = ready_tx
-                                    .send(Err(task_trace.timeout(HandshakeStage::SessionNew)));
-                                return Ok(());
+                        } else {
+                            let request = LoadSessionRequest::new(token.clone(), cwd)
+                                .mcp_servers(mcp_servers);
+                            match tokio::time::timeout(
+                                deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                                connection.send_request(request).block_task(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(response)) => {
+                                    (SessionId::new(token), response.config_options)
+                                }
+                                Ok(Err(error)) => {
+                                    let _ = ready_tx.send(Err(map_session_load_error(error)));
+                                    return Ok(());
+                                }
+                                Err(_) => {
+                                    let _ = ready_tx
+                                        .send(Err(task_trace.timeout(HandshakeStage::SessionNew)));
+                                    return Ok(());
+                                }
                             }
                         }
                     } else {
@@ -846,7 +904,7 @@ impl AcpDriver {
                         )
                         .await
                         {
-                            Ok(Ok(response)) => response.session_id,
+                            Ok(Ok(response)) => (response.session_id, response.config_options),
                             Ok(Err(error)) => {
                                 let _ = ready_tx.send(Err(task_trace.classify_error(error)));
                                 return Ok(());
@@ -858,6 +916,39 @@ impl AcpDriver {
                             }
                         }
                     };
+                    if let Some(selection) = model {
+                        let Some(model_option) =
+                            find_model_config_option(config_options.as_deref())
+                        else {
+                            let _ = ready_tx.send(Err(refused(
+                                Refusal::Unsupported,
+                                "ACP session does not advertise a model config option",
+                            )));
+                            return Ok(());
+                        };
+                        let request = SetSessionConfigOptionRequest::new(
+                            session_id.clone(),
+                            model_option.id.clone(),
+                            selection.model_id.as_str(),
+                        );
+                        match tokio::time::timeout(
+                            deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                            connection.send_request(request).block_task(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(error)) => {
+                                let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                let _ = ready_tx
+                                    .send(Err(task_trace.timeout(HandshakeStage::SessionNew)));
+                                return Ok(());
+                            }
+                        }
+                    }
                     task_trace.mark_stage(HandshakeStage::SessionNew);
                     *init_shared.session.lock().expect("session slot lock") =
                         Some(session_id.clone());
@@ -928,6 +1019,10 @@ impl Driver for AcpDriver {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
 
+    fn supports_model_selection(&self) -> bool {
+        true
+    }
+
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         matches!(
             source,
@@ -943,8 +1038,16 @@ impl Driver for AcpDriver {
     ) -> Result<ProbeReport, Refused> {
         let mut deadlines = Deadlines::new();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let (mut tree, stdio, runtime_handle, client_info) =
-            spawn_acp(&self.supervisor, runtime, registry, &cwd, profile).await?;
+        let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
+            &self.supervisor,
+            runtime,
+            registry,
+            &cwd,
+            profile,
+            None,
+            &self.transport(),
+        )
+        .await?;
 
         let mode = PermissionMode::DenyAll;
         let trace = HandshakeTrace::new(deadlines.started);
@@ -1306,6 +1409,21 @@ mod tests {
             map_notification(&message, &shared),
             Some(TurnFrame::Text { ref delta }) if delta == "hello"
         ));
+
+        // Stable ACP v1 `usage_update` carries context-window fill/size rather
+        // than turn input/output tokens (`cumulativeUsage` requires unstable_token_usage),
+        // so it must deserialize cleanly and be ignored rather than misreported.
+        let usage: SessionNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "sess_1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 1200,
+                "size": 8192
+            }
+        }))
+        .expect("usage_update deserializes");
+        assert!(matches!(usage.update, SessionUpdate::UsageUpdate(_)));
+        assert!(map_notification(&usage, &shared).is_none());
     }
 
     #[test]
