@@ -402,8 +402,12 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
     assert_eq!(report.driver, DriverId::PiRpc);
     assert_eq!(report.runtime, runtime);
     assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
-    assert_eq!(report.negotiated, driver.declared());
-    assert_eq!(report.support, driver.support());
+    let expected_support = CapabilitySupportSet {
+        resume: CapabilitySupport::Unobserved,
+        ..driver.support()
+    };
+    assert_eq!(report.negotiated, expected_support.to_capabilities());
+    assert_eq!(report.support, expected_support);
     assert_eq!(report.supported_profiles, driver.supported_profiles());
     assert_eq!(
         report.pure_reasoning_support,

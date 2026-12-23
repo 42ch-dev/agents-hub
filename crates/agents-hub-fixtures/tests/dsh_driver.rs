@@ -641,10 +641,16 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
             cancel: true,
             permission_policy: false,
             mcp_injection: false,
-            resume: true,
+            resume: false,
         }
     );
-    assert_eq!(report.support, support);
+    assert_eq!(
+        report.support,
+        CapabilitySupportSet {
+            resume: CapabilitySupport::Unobserved,
+            ..support
+        }
+    );
     assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
     assert_eq!(report.supported_profiles, driver.supported_profiles());
     assert_eq!(

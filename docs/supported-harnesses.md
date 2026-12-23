@@ -252,8 +252,8 @@ one `CatalogSource` through `supports_catalog`.
 
 Probe narrowing applies only to handshake-derived observations:
 
-- For `claude`, `codex`, and `dsh`, a handshake proves the streaming and cancel stack plus `permission_policy` on `claude` and Codex. A declared `supported` level that the handshake does not confirm becomes `unobserved` and its negotiated boolean becomes `false`. Non-`supported` levels are unchanged.
-- `acp` narrows only `resume` from the peer's `loadSession` advertisement. An advertised value maps to `supported`, and an unadvertised or false value maps to `protocol_unsupported` rather than `unobserved`. `mcp_injection` stays `supported` from the ACP v1 stdio baseline, and `mcpCapabilities` gates only HTTP and SSE transport selection when mapping a session.
+- For `claude`, `codex`, and `dsh`, a handshake proves the streaming and cancel stack plus `permission_policy` on Codex. A declared `supported` level that the handshake does not confirm becomes `unobserved` and its negotiated boolean becomes `false`. Non-`supported` levels are unchanged.
+- `acp` narrows only `resume` from the peer's `loadSession` or `sessionCapabilities.resume` advertisement. An advertised value maps to `supported`, and an unadvertised or false value maps to `protocol_unsupported` rather than `unobserved`. `mcp_injection` stays `supported` from the ACP v1 stdio baseline, and `mcpCapabilities` gates only HTTP and SSE transport selection when mapping a session.
 - `ProbeReport` and `ProbeView` copy `profile`, `supported_profiles`, `pure_reasoning_support`, and `structured_shot_support` from the driver's declaration without probe narrowing. `host_auth` is reported separately through `HostAuthStatus`.
 
 ### Binding rows and profile admission
@@ -269,9 +269,10 @@ support levels. Registered bindings remain `ready` when verified. Host-level
 `status` is `ready` when at least one binding row is `ready`, and host-level
 `supported_profiles` includes only profiles from registered drivers that admit them.
 
-Profile admission resolves the binding that owns the requested profile, matches a
-driver transport by `same_transport` (variant plus `sdk` or `protocol`, ignoring
-launch `args`), and requires `driver.supported_profiles()` to contain the profile.
+Profile admission checks the verified bindings owning the requested profile in
+manifest order (filtered to `binding` when explicitly selected), matches a driver
+transport by `same_transport` (variant plus `sdk` or `protocol`, ignoring launch
+`args`), and requires `driver.supported_profiles()` to contain the profile.
 Any failure returns `UNSUPPORTED` before spawning.
 
 Built-in `supported_profiles()` overrides are:
@@ -301,7 +302,7 @@ accepts validated `McpServer` (Native Shell `McpServerView`) entries for an `age
 session. Non-agentic profiles return `INVALID_INPUT` for `resume` or MCP servers, and
 drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 
-- **`acp`:** `resume` and `mcp_injection` are `supported`. Probe narrows `resume` by `loadSession`. An unadvertised `loadSession` or MCP transport returns `UNSUPPORTED` before any session request. Peer rejection of `session/load` maps to `CAPABILITY_UNPROVEN`, and peer rejection of `session/new` maps to `PROTOCOL_ERROR` or `CANCELLED` when the peer cancels.
+- **`acp`:** `resume` and `mcp_injection` are `supported`. Probe narrows `resume` by `loadSession` or `sessionCapabilities.resume`. An unadvertised `session/resume` / `session/load` or MCP transport returns `UNSUPPORTED` before any session request. Peer rejection of `session/resume` or `session/load` maps to `CAPABILITY_UNPROVEN`, and peer rejection of `session/new` maps to `PROTOCOL_ERROR` or `CANCELLED` when the peer cancels.
 - **`claude`:** `permission_policy`, `resume`, `mcp_injection`, and `structured_shot` are `supported` and fixture-verified (including `--resume <token>` and `--mcp-config` on `stdio`, `http`, and `sse`). The `claude` CLI was absent on the local verification host, so live installed-host behavior is unverified. The MCP config JSON is written to a `0600` file in a `0700` directory and removed on close or failure. Resolved `env_keys` values never appear in argv, specs, views, or errors.
 - **`codex`:** `resume` and `mcp_injection` are `supported` through `thread/resume` and per-thread `config.mcp_servers`. `codex-codes 0.169.45` lacks typed HTTP MCP config, so Codex supports `stdio` MCP only and refuses `http` and `sse` with `UNSUPPORTED`.
 - **`dsh`:** `resume` is `supported`; `permission_policy` stays `not_implemented` because `deepseek-harness-sdk 0.2.6` lacks an approval API; `mcp_injection` stays `protocol_unsupported` in the SDK JSON-RPC protocol and is refused before spawn. DSH resolves its default model dynamically through `dsh --profile sdk --dump-config`, returns sanitized `PROBE_FAILED` when resolution fails, and supports `model_selection` and model provider overrides.

@@ -448,7 +448,7 @@ impl Driver for ClaudeDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_for_profile(profile)
+            .binding_matching(profile, None, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         validate_binding_args(&binding.transport)?;
@@ -508,7 +508,11 @@ impl Driver for ClaudeDriver {
             let verified = registry.resolve(runtime)?;
             registry.revalidate(runtime)?;
             let binding = verified
-                .binding_for_profile(options.profile)
+                .binding_matching(
+                    options.profile,
+                    options.binding.as_deref(),
+                    &self.transport(),
+                )
                 .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
             validate_transport(&binding.transport)?;
             validate_binding_args(&binding.transport)?;
@@ -874,6 +878,18 @@ async fn drain_until_result(client: &mut AsyncClient) -> Result<(), Refused> {
     loop {
         match client.receive().await {
             Ok(ClaudeOutput::Result(_)) => return Ok(()),
+            Ok(ClaudeOutput::ControlRequest(req)) => {
+                if let ControlRequestPayload::CanUseTool(perm_req) = req.request
+                    && perm_req.non_blocking != Some(true)
+                {
+                    let response =
+                        permission_response(&perm_req, &req.request_id, PermissionMode::DenyAll);
+                    client
+                        .send_control_response(response)
+                        .await
+                        .map_err(sdk_error)?;
+                }
+            }
             Ok(_) => {}
             // Connection loss before a terminal result is not confirmation.
             Err(error) => return Err(sdk_error(error)),
@@ -1187,13 +1203,13 @@ impl Session for ClaudeSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        if let Some(proof) = self.close_proof.lock().await.clone() {
-            return Ok(proof);
-        }
         self.closed.store(true, Ordering::Release);
         self.cancel_requested.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
         self.close_notify.notify_one();
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
         let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;

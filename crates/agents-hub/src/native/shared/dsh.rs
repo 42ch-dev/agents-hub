@@ -1145,7 +1145,6 @@ impl Driver for DshDriver {
         let support = support_levels().narrowed(&Capabilities {
             streaming: true,
             cancel: true,
-            resume: true,
             ..Capabilities::default()
         });
         Ok(ProbeReport {

@@ -1494,6 +1494,17 @@ async fn structured_shot_passes_json_schema_and_emits_structured_output() {
         }]
     );
     assert_clean_proof(&session.close().await.expect("close"));
+    let err = session
+        .turn(
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "after close".to_owned(),
+                schema,
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect_err("turn after close must refuse");
+    assert_eq!(err.code, Refusal::HandleClosed);
 }
 
 #[tokio::test]

@@ -1319,7 +1319,7 @@ impl Process {
                     if let Some(sink) = sink.as_deref_mut()
                         && let Some(turn_frame) = parse_message_update(&frame)?
                     {
-                        if matches!(turn_frame, TurnFrame::Text { .. }) {
+                        if matches!(&turn_frame, TurnFrame::Text { delta } if !delta.is_empty()) {
                             streamed_text = true;
                         }
                         sink.push(turn_frame)?;

@@ -416,7 +416,7 @@ impl Driver for PiRpcDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_for_profile(profile)
+            .binding_matching(profile, None, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
@@ -462,7 +462,6 @@ impl Driver for PiRpcDriver {
                 let support = support_levels().narrowed(&Capabilities {
                     streaming: true,
                     cancel: true,
-                    resume: true,
                     ..Capabilities::default()
                 });
                 Ok(ProbeReport {
@@ -502,7 +501,11 @@ impl Driver for PiRpcDriver {
             let verified = registry.resolve(runtime)?;
             registry.revalidate(runtime)?;
             let binding = verified
-                .binding_for_profile(options.profile)
+                .binding_matching(
+                    options.profile,
+                    options.binding.as_deref(),
+                    &self.transport(),
+                )
                 .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
             validate_transport(&binding.transport)?;
             let base_args = build_launch_args(options.resume.as_deref(), options.model.as_ref())?;
