@@ -553,7 +553,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
                 ),
             ]
         } else {
-            let profiles = if id == "codex" {
+            let profiles = if matches!(id, "claude" | "codex") {
                 vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
             } else {
                 vec![SessionProfile::Agentic]

@@ -1268,15 +1268,32 @@ mod tests {
             );
         }
         // Row 4: not installed with a registered driver.
-        for id in ["opencode", "claude"] {
-            check(
-                id,
-                entry(id),
-                &Discovered::NotInstalled,
-                &hub,
-                ("unadapted", "not_installed"),
-            );
-        }
+        check(
+            "opencode",
+            entry("opencode"),
+            &Discovered::NotInstalled,
+            &hub,
+            ("unadapted", "not_installed"),
+        );
+        // claude is dual-profile (agentic + structured_shot) like codex;
+        // BoundaryDriver admits only agentic, so row 0 is not_installed while
+        // the structured_shot row reports driver_not_registered.
+        let claude_view = adaptation_view(entry("claude"), &Discovered::NotInstalled, &hub);
+        assert_eq!(claude_view.profile_bindings.len(), 2);
+        assert_eq!(
+            (
+                claude_view.profile_bindings[0].status.as_str(),
+                claude_view.profile_bindings[0].reason.as_str()
+            ),
+            ("unadapted", "not_installed")
+        );
+        assert_eq!(
+            (
+                claude_view.profile_bindings[1].status.as_str(),
+                claude_view.profile_bindings[1].reason.as_str()
+            ),
+            ("unadapted", "driver_not_registered")
+        );
         // Row 5: drivers that route permission requests are ready.
         check(
             "codex",

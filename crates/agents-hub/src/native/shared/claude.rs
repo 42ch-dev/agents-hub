@@ -435,7 +435,7 @@ impl Driver for ClaudeDriver {
     }
 
     fn structured_shot_support(&self) -> StructuredShotSupport {
-        StructuredShotSupport::new(CapabilitySupport::Supported)
+        StructuredShotSupport::all(CapabilitySupport::Supported)
     }
 
     async fn probe(

@@ -1,7 +1,7 @@
 {
   "version": 2,
   "entries": [
-    { "id": "claude", "display_name": "claude", "command": "claude", "aliases": ["claude-code"], "bindings": [{ "id": "agentic", "profiles": ["agentic"], "transport": { "native_sdk": { "sdk": "claude" } } }] },
+    { "id": "claude", "display_name": "claude", "command": "claude", "aliases": ["claude-code"], "bindings": [{ "id": "agentic", "profiles": ["agentic", "structured_shot"], "transport": { "native_sdk": { "sdk": "claude" } } }] },
     { "id": "codex", "display_name": "codex", "command": "codex", "bindings": [{ "id": "agentic", "profiles": ["agentic", "structured_shot"], "transport": { "native_sdk": { "sdk": "codex" } } }], "catalog": { "binding": "agentic", "source": "codex_model_list" } },
     { "id": "dsh", "display_name": "dsh", "command": "dsh", "bindings": [
       { "id": "agentic", "profiles": ["agentic"], "transport": { "native_sdk": { "sdk": "dsh" } } },

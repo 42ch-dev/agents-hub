@@ -488,12 +488,7 @@ impl AgentsHub {
             .insert((runtime.clone(), binding.to_owned()), status);
     }
 
-    fn record_open_auth_failure(
-        &self,
-        runtime: &RuntimeHandle,
-        binding_id: &str,
-        error: &Refused,
-    ) {
+    fn record_open_auth_failure(&self, runtime: &RuntimeHandle, binding_id: &str, error: &Refused) {
         if error.code != Refusal::HostAuthUnavailable {
             return;
         }

@@ -2328,14 +2328,6 @@ async fn structured_shot_is_unsupported_on_non_codex_drivers() {
             DriverId::Acp,
         ),
         (
-            Arc::new(ClaudeDriver),
-            Transport::NativeSdk {
-                sdk: agents_hub::Sdk::Claude,
-                args: Vec::new(),
-            },
-            DriverId::Claude,
-        ),
-        (
             Arc::new(DshDriver::default()),
             Transport::NativeSdk {
                 sdk: agents_hub::Sdk::Dsh,
@@ -2365,7 +2357,7 @@ async fn structured_shot_is_unsupported_on_non_codex_drivers() {
         assert!(!driver.structured_shot_support().is_supported(), "{id:?}");
         assert_eq!(
             driver.supports_model_selection(),
-            matches!(id, DriverId::Claude | DriverId::Dsh),
+            matches!(id, DriverId::Acp | DriverId::Dsh | DriverId::PiRpc),
             "{id:?}"
         );
         assert!(

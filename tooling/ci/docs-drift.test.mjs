@@ -214,8 +214,8 @@ test('A2 fails when a capability-matrix cell drifts', (t) => {
   const root = makeFixture(t);
   mutate(root, 'docs/supported-harnesses.md', (text) =>
     text.replace(
-      '| `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | yes |',
-      '| `claude` | `native_sdk` | no | yes | no | yes | yes | yes | no | no | no | yes |',
+      '| `claude` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | no | yes |',
+      '| `claude` | `native_sdk` | no | yes | yes | yes | yes | yes | no | yes | no | yes |',
     ),
   );
   assertFailsOn(runDrift(root), 'A2');
@@ -225,8 +225,8 @@ test('A2 fails when a driver declaration drifts from the matrix', (t) => {
   const root = makeFixture(t);
   mutate(root, 'crates/agents-hub/src/native/shared/claude.rs', (text) =>
     text.replace(
-      'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        permission_policy: false,',
       'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        permission_policy: true,',
+      'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        permission_policy: false,',
     ),
   );
   assertFailsOn(runDrift(root), 'A2');
@@ -460,7 +460,7 @@ test('A2 fails on present but unrecognized structured_shot_support or supports_*
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
         text.replace(
-          '    fn structured_shot_support(&self) -> StructuredShotSupport {\n        StructuredShotSupport::all(CapabilitySupport::NotImplemented)\n    }',
+          '    fn structured_shot_support(&self) -> StructuredShotSupport {\n        StructuredShotSupport::all(CapabilitySupport::Supported)\n    }',
           '    fn structured_shot_support(&self) -> StructuredShotSupport {\n        self.declared().streaming\n    }',
         ),
       pattern: /unrecognized structured_shot_support/,
@@ -663,13 +663,13 @@ test('A2 fails when profile metadata, StructuredShot or PureReasoning tables dri
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
         text.replace(
-          'vec![SessionProfile::Agentic]',
+          'vec![SessionProfile::Agentic, SessionProfile::StructuredShot]',
           'vec![SessionProfile::Agentic, SessionProfile::PureReasoning]',
         ),
     },
     {
       name: 'supported_profiles includes unsupported StructuredShot',
-      file: 'crates/agents-hub/src/native/shared/claude.rs',
+      file: 'crates/agents-hub/src/native/shared/dsh.rs',
       transform: (text) =>
         text.replace(
           'vec![SessionProfile::Agentic]',
@@ -689,7 +689,10 @@ test('A2 fails when profile metadata, StructuredShot or PureReasoning tables dri
       name: 'unrecognized supported_profiles override',
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
-        text.replace('vec![SessionProfile::Agentic]', 'self.profile_list()'),
+        text.replace(
+          'vec![SessionProfile::Agentic, SessionProfile::StructuredShot]',
+          'self.profile_list()',
+        ),
     },
     {
       name: 'pure_reasoning_support helper drift',

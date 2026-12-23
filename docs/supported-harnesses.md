@@ -60,7 +60,7 @@ conformance.
 
 | ID | Command | Aliases | Bindings | Catalog |
 |---|---|---|---|---|
-| `claude` | `claude` | `claude-code` | `agentic`: `agentic` → `native_sdk` (`claude`) | — |
+| `claude` | `claude` | `claude-code` | `agentic`: `agentic`, `structured_shot` → `native_sdk` (`claude`) | — |
 | `codex` | `codex` | — | `agentic`: `agentic`, `structured_shot` → `native_sdk` (`codex`) | `agentic` → `codex_model_list` |
 | `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`); `acp`: `agentic` → `acp` args `--profile acp` | — |
 | `omp` | `omp` | `oh-my-pi` | `acp`: `agentic` → `acp` args `--mode acp`; `pure_reasoning`: `pure_reasoning` → `rpc` (`omp-rpc`); `structured_shot`: `structured_shot` → `headless` (`omp-headless`) | `pure_reasoning` → `omp_rpc_available_models` |
@@ -174,13 +174,13 @@ is empty are omitted. Read-only catalogs report
 
 | Feature | Transport | streaming | cancel | permission_policy | mcp_injection | resume | agentic | pure_reasoning | structured_shot | listModels | model_selection |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `acp` | `acp` | yes | yes | yes | yes | yes | yes | no | no | yes | no |
-| `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | yes |
+| `acp` | `acp` | yes | yes | yes | yes | yes | yes | no | no | yes | yes |
+| `claude` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | no | yes |
 | `codex` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
-| `dsh` | `native_sdk` | yes | yes | no | no | no | yes | no | no | no | yes |
+| `dsh` | `native_sdk` | yes | yes | no | no | yes | yes | no | no | no | yes |
 | `omp-rpc` | `rpc` | yes | yes | no | no | no | no | yes | no | yes | no |
 | `omp-structured-shot` | `headless` | yes | yes | no | no | no | no | no | yes (Experimental) | no | yes |
-| `pi-rpc` | `rpc` | yes | yes | no | no | no | yes | no | no | no | no |
+| `pi-rpc` | `rpc` | yes | yes | no | no | yes | yes | no | no | no | yes |
 
 The matrix above is the conservative `supported` projection of each driver's
 declared capabilities and profile admission. For `omp-structured-shot`, the
@@ -195,12 +195,12 @@ This table shows the five core `CapabilitySupport` levels from `Driver::support(
 | Feature | streaming | cancel | permission_policy | mcp_injection | resume |
 |---|---|---|---|---|---|
 | `acp` | supported | supported | supported | supported | supported |
-| `claude` | supported | supported | not_implemented | supported | supported |
+| `claude` | supported | supported | supported | supported | supported |
 | `codex` | supported | supported | supported | supported | supported |
-| `dsh` | supported | supported | not_implemented | protocol_unsupported | not_implemented |
+| `dsh` | supported | supported | not_implemented | protocol_unsupported | supported |
 | `omp-rpc` | supported | supported | not_implemented | not_implemented | not_implemented |
 | `omp-structured-shot` | supported | supported | protocol_unsupported | protocol_unsupported | protocol_unsupported |
-| `pi-rpc` | supported | supported | protocol_unsupported | protocol_unsupported | protocol_unsupported |
+| `pi-rpc` | supported | supported | protocol_unsupported | protocol_unsupported | supported |
 
 ### PureReasoning profile support
 
@@ -230,7 +230,7 @@ code-level `output_schema` level remains `supported`.
 | Feature | output_schema |
 |---|---|
 | `acp` | protocol_unsupported |
-| `claude` | not_implemented |
+| `claude` | supported |
 | `codex` | supported |
 | `dsh` | protocol_unsupported |
 | `omp-rpc` | protocol_unsupported |
@@ -252,7 +252,7 @@ one `CatalogSource` through `supports_catalog`.
 
 Probe narrowing applies only to handshake-derived observations:
 
-- For `claude`, `codex`, and `dsh`, a handshake proves the streaming and cancel stack plus `permission_policy` on Codex. A declared `supported` level that the handshake does not confirm becomes `unobserved` and its negotiated boolean becomes `false`. Non-`supported` levels are unchanged.
+- For `claude`, `codex`, and `dsh`, a handshake proves the streaming and cancel stack plus `permission_policy` on `claude` and Codex. A declared `supported` level that the handshake does not confirm becomes `unobserved` and its negotiated boolean becomes `false`. Non-`supported` levels are unchanged.
 - `acp` narrows only `resume` from the peer's `loadSession` advertisement. An advertised value maps to `supported`, and an unadvertised or false value maps to `protocol_unsupported` rather than `unobserved`. `mcp_injection` stays `supported` from the ACP v1 stdio baseline, and `mcpCapabilities` gates only HTTP and SSE transport selection when mapping a session.
 - `ProbeReport` and `ProbeView` copy `profile`, `supported_profiles`, `pure_reasoning_support`, and `structured_shot_support` from the driver's declaration without probe narrowing. `host_auth` is reported separately through `HostAuthStatus`.
 
@@ -276,8 +276,8 @@ Any failure returns `UNSUPPORTED` before spawning.
 
 Built-in `supported_profiles()` overrides are:
 
-- `acp`, `claude`, `dsh`, and `pi-rpc`: `[agentic]`.
-- `codex`: `[agentic, structured_shot]`.
+- `acp`, `dsh`, and `pi-rpc`: `[agentic]`.
+- `claude` and `codex`: `[agentic, structured_shot]`.
 - `omp-rpc`: `[pure_reasoning]`.
 - `omp-structured-shot`: `[structured_shot]`.
 
@@ -287,10 +287,10 @@ and `structured_shot` also requires `structured_shot_support().is_supported()`.
 
 ### Permission modes and model selection
 
-- **`AllowAll`** on an `agentic` session requires `permission_policy` declared as `true` (`acp` and `codex`). Other drivers refuse `UNSUPPORTED` before spawning.
-- **`Default`** is accepted by every driver. ACP fails closed by rejecting or cancelling. Codex sets `approval_policy: OnRequest` and declines or denies requests under `DenyAll` and `Default`, accepting only `AllowAll`. Drivers without permission routing (`claude`, `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve their host or SDK default behavior under `Default`.
-- **Protocol notes.** `claude` and `dsh` have permission settings their drivers do not route (`not_implemented`). The Pi RPC protocol exposes only `get_state`, `prompt`, and `abort` (`protocol_unsupported`). `omp-rpc` and `omp-structured-shot` report `not_implemented` and `protocol_unsupported` respectively in the support-level table.
-- **Model override.** `model` is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` (`codex`, `omp-structured-shot`, `dsh`, and `claude`). A `Some(provider)` override also requires `supports_model_provider()` (`codex`, `omp-structured-shot`, and `dsh`) and an exact catalog provider ID.
+- **`AllowAll`** on an `agentic` session requires `permission_policy` declared as `true` (`acp`, `claude`, and `codex`). Other drivers refuse `UNSUPPORTED` before spawning.
+- **`Default`** is accepted by every driver. ACP fails closed by rejecting or cancelling. Codex sets `approval_policy: OnRequest` and declines or denies requests under `DenyAll` and `Default`, accepting only `AllowAll`. Drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve their host or SDK default behavior under `Default`.
+- **Protocol notes.** `dsh` has permission settings its driver does not route (`not_implemented`; `deepseek-harness-sdk 0.2.6` lacks an approval API). `pi-rpc` exposes no permission-policy routing (`protocol_unsupported`). `omp-rpc` and `omp-structured-shot` report `not_implemented` and `protocol_unsupported` respectively in the support-level table.
+- **Model override.** `model` is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` (`acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`). A `Some(provider)` override also requires `supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`) and an exact catalog provider ID.
 
 ### Resume and MCP injection by driver
 
@@ -302,11 +302,20 @@ session. Non-agentic profiles return `INVALID_INPUT` for `resume` or MCP servers
 drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 
 - **`acp`:** `resume` and `mcp_injection` are `supported`. Probe narrows `resume` by `loadSession`. An unadvertised `loadSession` or MCP transport returns `UNSUPPORTED` before any session request. Peer rejection of `session/load` maps to `CAPABILITY_UNPROVEN`, and peer rejection of `session/new` maps to `PROTOCOL_ERROR` or `CANCELLED` when the peer cancels.
-- **`claude`:** `resume` and `mcp_injection` are `supported` and fixture-verified with `--resume <token>` and `--mcp-config` on `stdio`, `http`, and `sse`. The MCP config JSON is written to a `0600` file in a `0700` directory and removed on close or failure. Resolved `env_keys` values never appear in argv, specs, views, or errors.
-- **`codex`:** `resume` and `mcp_injection` are `supported` through `thread/resume` and per-thread `config.mcp_servers`. Codex supports `stdio` MCP only and refuses `http` and `sse` with `UNSUPPORTED`.
-- **`dsh`:** `resume` is `not_implemented` because sessions use attempt-scoped storage removed on close, and `mcp_injection` is `protocol_unsupported` in the SDK JSON-RPC protocol. Both are refused before spawn. DSH resolves its default model dynamically through `dsh --profile sdk --dump-config`, returns sanitized `PROBE_FAILED` when resolution fails, and supports `model_selection` and model provider overrides.
+- **`claude`:** `permission_policy`, `resume`, `mcp_injection`, and `structured_shot` are `supported` and fixture-verified (including `--resume <token>` and `--mcp-config` on `stdio`, `http`, and `sse`). The `claude` CLI was absent on the local verification host, so live installed-host behavior is unverified. The MCP config JSON is written to a `0600` file in a `0700` directory and removed on close or failure. Resolved `env_keys` values never appear in argv, specs, views, or errors.
+- **`codex`:** `resume` and `mcp_injection` are `supported` through `thread/resume` and per-thread `config.mcp_servers`. `codex-codes 0.169.45` lacks typed HTTP MCP config, so Codex supports `stdio` MCP only and refuses `http` and `sse` with `UNSUPPORTED`.
+- **`dsh`:** `resume` is `supported`; `permission_policy` stays `not_implemented` because `deepseek-harness-sdk 0.2.6` lacks an approval API; `mcp_injection` stays `protocol_unsupported` in the SDK JSON-RPC protocol and is refused before spawn. DSH resolves its default model dynamically through `dsh --profile sdk --dump-config`, returns sanitized `PROBE_FAILED` when resolution fails, and supports `model_selection` and model provider overrides.
 - **`omp-rpc` and `omp-structured-shot`:** `resume` and `mcp_injection` are not part of their sealed profile contracts. Direct opens refuse `resume` and MCP on `pure_reasoning` with `INVALID_INPUT` and on unsupported profiles with `UNSUPPORTED` before spawn.
-- **`pi-rpc`:** `resume` and `mcp_injection` are `protocol_unsupported` because the protocol exposes only `get_state`, `prompt`, and `abort` with `--no-session` pinned.
+- **`pi-rpc`:** `resume` is `supported`, while `permission_policy`, `mcp_injection`, and the `PureReasoning` 8-step seal remain `protocol_unsupported`. `PiRpcSession::available_models()` queries `get_available_models`, though `Driver::list_models` stays `UNSUPPORTED` until `CatalogSource` adds a Pi RPC source variant.
+
+### Known upstream gaps
+
+- `deepseek-harness-sdk 0.2.6` (`dsh`) has no approval API (`permission_policy: not_implemented`).
+- ACP stable v1 (`agent-client-protocol 5.10.0`) `UsageUpdate` lacks turn token counts without `unstable_token_usage`.
+- `pi-rpc` lacks a `PureReasoning` 8-step seal (`protocol_unsupported`) and a `CatalogSource` variant for `available_models()`.
+- `codex-codes 0.169.45` (`codex`) lacks typed HTTP MCP configuration (`stdio` MCP only).
+- `claude` CLI was absent locally; Wave 2 parity is fixture-verified only.
+- `omp-structured-shot` keeps the **Experimental** label: a single live `omp/19.8.11` turn returned valid schema output (`usage=None`, `Reclaimed` on post-turn close), while idle session close returned `ReclaimClass::Unverified` (`leader_exit=NotObserved`) and no multi-turn/retry/error-path live soak has been run.
 
 ## Verification tiers
 

@@ -1347,6 +1347,11 @@ const PAIRS: &[Pair] = &[
             ),
             field!(
                 agents_hub_nshm::ContractView,
+                binding,
+                "binding?: string | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
                 permission_mode,
                 "permissionMode?: PermissionMode | null"
             ),
@@ -1643,6 +1648,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
     (
         "AgentsHub::host_auth_status_for",
         "core profile query projected through NSHM discovery adaptations; no direct JS export",
+    ),
+    (
+        "AgentsHub::host_auth_status_for_binding",
+        "core binding-scoped query projected through NSHM discovery adaptations; no direct JS export",
     ),
     (
         "ProfileBinding",
@@ -2368,6 +2377,7 @@ fn rust_projection_sources_are_anchored() {
     // SessionOptions and StructuredShotTask fields backing ContractView / TurnRequestView
     let _ = |options: &agents_hub::SessionOptions| {
         let _: &agents_hub::SessionProfile = &options.profile;
+        let _: &Option<String> = &options.binding;
         let _: &agents_hub::PermissionMode = &options.permission_mode;
         let _: &std::path::PathBuf = &options.cwd;
         let _: &Option<std::time::Duration> = &options.timeout;
@@ -2426,6 +2436,7 @@ fn rust_projection_sources_are_anchored() {
     // NSHM input views -> their generated declarations
     let _ = |view: &agents_hub_nshm::ContractView| {
         let _: &agents_hub_nshm::SessionProfileView = &view.profile;
+        let _: &Option<String> = &view.binding;
         let _: &Option<agents_hub_nshm::PermissionMode> = &view.permission_mode;
         let _: &Option<String> = &view.cwd;
         let _: &Option<u64> = &view.timeout_ms;
