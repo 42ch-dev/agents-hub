@@ -1335,7 +1335,7 @@ async fn probe_and_session_capabilities_are_honest() {
 }
 
 const ACCOUNT_SENTINELS: [&str; 5] = [
-    "sentinel-email@example.invalid",
+    "sentinel-email-value",
     "sentinel-user-id-7f3a",
     "sentinel-account-id-91c2",
     "sentinel-codex-token",

@@ -1388,7 +1388,7 @@ mod tests {
 
     #[test]
     fn structured_http_401_403_turn_errors_and_notifications_are_sanitized() {
-        const SENTINEL_EMAIL: &str = "sentinel-email@example.invalid";
+        const SENTINEL_EMAIL: &str = "sentinel-email-value";
         const SENTINEL_USER: &str = "sentinel-user-id-7f3a";
         const SENTINEL_TOKEN: &str = "sentinel-codex-token";
         const SENTINEL_PATH: &str = "/Users/sentinel-private/.codex/auth.json";
@@ -1525,7 +1525,7 @@ mod tests {
 
     #[test]
     fn account_read_classification_covers_all_branches_without_identity_leakage() {
-        const SENTINEL_EMAIL: &str = "sentinel-email@example.invalid";
+        const SENTINEL_EMAIL: &str = "sentinel-email-value";
         const SENTINEL_USER: &str = "sentinel-user-id-7f3a";
         const SENTINEL_ACCOUNT: &str = "sentinel-account-id-91c2";
         const SENTINEL_TOKEN: &str = "sentinel-codex-token";

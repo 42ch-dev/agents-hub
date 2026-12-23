@@ -22,7 +22,7 @@ use codex_codes::{
     TurnStartResponse, TurnStartedNotification, TurnStatus,
 };
 
-const SENTINEL_EMAIL: &str = "sentinel-email@example.invalid";
+const SENTINEL_EMAIL: &str = "sentinel-email-value";
 const SENTINEL_USER: &str = "sentinel-user-id-7f3a";
 const SENTINEL_ACCOUNT: &str = "sentinel-account-id-91c2";
 const SENTINEL_TOKEN: &str = "sentinel-codex-token";
