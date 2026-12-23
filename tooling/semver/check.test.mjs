@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -676,6 +676,61 @@ test('checks default features separately when they differ from all features', ()
       ),
       lines.join('\n'),
     );
+  });
+});
+
+test('isolates CARGO_TARGET_DIR outside the workspace and clears stale target/semver-checks', () => {
+  gitRepo(({ root, git, commit }) => {
+    cleanFixture(root);
+    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
+    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
+    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
+    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+    git('add', '--all');
+    git('commit', '--quiet', '-m', 'release 0.1.0');
+    git('tag', 'v0.1.0');
+    commit('next');
+
+    const staleRoot = join(root, 'target', 'semver-checks');
+    mkdirSync(join(staleRoot, 'git-v0_1_0'), { recursive: true });
+    writeFileSync(join(staleRoot, 'git-v0_1_0', 'sentinel'), 'stale');
+
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const log = join(root, 'cargo-env.log');
+    writeFileSync(
+      join(bin, 'cargo'),
+      `#!/bin/sh
+[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0
+if [ -e "${staleRoot}" ]; then state=exists; else state=removed; fi
+printf '%s\\t%s\\n' "$CARGO_TARGET_DIR" "$state" >> "${log}"
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    const run = spawnSync(process.execPath, ['tooling/semver/check.mjs'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(existsSync(staleRoot), false);
+
+    const lines = readFileSync(log, 'utf8').trim().split('\n');
+    assert.ok(lines.length > 0, 'cargo semver-checks must have been invoked');
+    for (const line of lines) {
+      const [targetDir, staleState] = line.split('\t');
+      assert.ok(targetDir, 'CARGO_TARGET_DIR must be set');
+      assert.notEqual(targetDir, root, 'CARGO_TARGET_DIR must not equal rootDir');
+      assert.equal(
+        targetDir.startsWith(`${root}${sep}`),
+        false,
+        `CARGO_TARGET_DIR (${targetDir}) must live outside rootDir (${root})`,
+      );
+      assert.equal(staleState, 'removed', 'stale target/semver-checks must be removed before running');
+      assert.equal(existsSync(targetDir), false, `temp CARGO_TARGET_DIR (${targetDir}) must be removed`);
+    }
   });
 });
 
