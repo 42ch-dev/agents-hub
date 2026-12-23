@@ -7,19 +7,120 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.1] - 2026-12-23
 
-### Documentation
-
-- Align platform, spec, knowledge and matrix claims
-
-- Clarify Windows CI coverage and runtime limits
-
-### Workbench and examples
-
-- **workbench:** Apply owner-approved host-dependent test exception
+Patch release covering driver auth and session fixes, Windows compilation and
+Job Object supervision, lockfile SDK updates, release/CI hardening, and
+reserved-range SemVer test-literal enforcement. Windows runtime sessions remain
+unsupported because non-Unix executable ACL trust and discovery fail closed
+(`UNTRUSTED_FILE`).
 
 ### agents-hub
 
-- Resolve Wave 1 driver and Windows issues ([#62](https://github.com/42ch-dev/agents-hub/issues/62))
+#### Added
+
+- **Windows Job Object supervision ([#62](https://github.com/42ch-dev/agents-hub/pull/62)).**
+  Adds the Windows-only `win32job` (`2.1`) dependency and an owned kill-on-close
+  Win32 Job Object wrapper retained by `SpawnedTree`, `ProcessTree`, and
+  `TreeGuard` across Windows spawn paths (including SDK `spawn_command`).
+  Closing or dropping the job terminates descendants created after job
+  assignment even after the leader is reaped, while preserving
+  `TreeExit::Unverified` when survival cannot be observed.
+
+#### Changed
+
+- **Dependency updates in `Cargo.lock` ([#60](https://github.com/42ch-dev/agents-hub/pull/60), [#61](https://github.com/42ch-dev/agents-hub/pull/61)).**
+  Upgrades `agent-client-protocol` from `5.9.0` to `5.10.0` and `claude-codes`
+  from `2.1.354` to `2.1.355`.
+- **Honest `dsh` probe auth status ([#62](https://github.com/42ch-dev/agents-hub/pull/62)).**
+  `dsh` `probe()` now reports `HostAuthStatus::Unobserved` rather than
+  `HostAuthStatus::Ready`, avoiding unverified auth claims before an
+  auth-dependent turn runs.
+- **`ReclaimProof::class()` cleanup alignment ([#62](https://github.com/42ch-dev/agents-hub/pull/62)).**
+  A `Shutdown` proof with `TreeExit::Gone` or `TreeExit::ZombiesOnly` classifies
+  as `ReclaimClass::Reclaimed` only when cleanup is `Cleanup::Done`; failed or
+  skipped cleanup classifies as `ReclaimClass::Unverified`.
+- **Fail-closed non-Unix executable trust ([#62](https://github.com/42ch-dev/agents-hub/pull/62)).**
+  Non-Unix targets reject executable verification with `UNTRUSTED_FILE` until
+  native owner and ACL trust verification is implemented.
+
+#### Fixed
+
+- **`dsh` session ID uniqueness ([#62](https://github.com/42ch-dev/agents-hub/pull/62)).**
+  Mints a fresh RFC 4122 UUIDv4 session ID per probe and session open instead of
+  reusing a fixed constant, preventing session-ID collisions across turns.
+- **Codex structured auth classification ([#62](https://github.com/42ch-dev/agents-hub/pull/62)).**
+  Reads structured `account/read` state during probe and session startup without
+  retaining identity fields, and maps structured HTTP `401`/`403` turn errors
+  and notifications to sanitized `HOST_AUTH_UNAVAILABLE` with a constant
+  message.
+- **Claude max-turns outcome ([#62](https://github.com/42ch-dev/agents-hub/pull/62)).**
+  Maps `ResultSubtype::ErrorMaxTurns` to `StopReason::MaxTurns` while preserving
+  reported `usage`, instead of failing with `PROTOCOL_ERROR`.
+- **Windows compilation blockers ([#62](https://github.com/42ch-dev/agents-hub/pull/62)).**
+  `cfg`-gates Unix-only metadata, `euid`, directory-mode APIs, and Unix-only
+  tests so `agents-hub` compiles on Windows targets.
+
+### Conformance, Workbench, and examples
+
+- **Conformance isolation and driver coverage ([#62](https://github.com/42ch-dev/agents-hub/pull/62)).**
+  Passes OMP fixture scenario and prompt-count paths per session instead of
+  mutating process `TMPDIR`, serializes in-process real-binary conformance
+  tests, exercises `SessionOptions.timeout` for ACP, Codex, and Claude, wires
+  feature-gated fixture coverage for `claude`, `pi-rpc`, and
+  `omp-structured-shot`, and forwards `structured_shot` argv in conformance
+  fixture handling.
+- **Discovery and example updates ([#62](https://github.com/42ch-dev/agents-hub/pull/62)).**
+  Replaces the hardcoded PID `/bin/ps` discovery self-test with a spawned child
+  observed before and after reap, updates `discover_and_run` to use
+  `hub.discover_default()` and print `probe.host_auth`, and counts only genuine
+  `PureReasoning` refusals in the `mstar-factory-desktop` foreman test.
+- **Development wrapper and skipped-cleanup test alignment ([#62](https://github.com/42ch-dev/agents-hub/pull/62), [#63](https://github.com/42ch-dev/agents-hub/pull/63)).**
+  Removes dead `DSH_ATTEMPT_*` environment handling from DSH fixtures and runs
+  the development DSH loopback wrapper with a private `0700` `dsh-home`.
+  Updates skipped-cleanup reclaim assertions across dev, consumer, and
+  Workbench tests to expect `unverified`, and removes duplicate host-dependent
+  assertions in `apps/workbench/workbench.test.tsx`.
+
+### CI, release, and tooling
+
+- **Release changelog preservation and dual `nsh` bumping ([#63](https://github.com/42ch-dev/agents-hub/pull/63)).**
+  `tooling/release/render-changelog.mjs --preserve` keeps authored version
+  sections verbatim while folding explicit `[Unreleased]` and `--core` notes
+  (placeholder-only sections still regenerate). `tooling/release/bump-version.mjs`
+  updates both `agents-hub-nshm` and `agents-hub-dev` versions across
+  `nsh.json` and `nsh.lock` files without reformatting compact `nsh.json`
+  arrays.
+- **Blocking live SemVer check in release preflight ([#63](https://github.com/42ch-dev/agents-hub/pull/63)).**
+  `.github/workflows/release.yml` pins Node `24.18.1` and runs
+  `node tooling/semver/check.mjs --blocking` via `cargo-semver-checks`,
+  checking `--all-features` and also `--default-features` when default features
+  differ.
+- **Off-PR platform workflows and committed `flake.lock` ([#63](https://github.com/42ch-dev/agents-hub/pull/63)).**
+  Adds off-PR `windows.yml` and `nix.yml` workflows with a committed
+  `flake.lock` for the fenix Rust `1.97.0` toolchain, and expands `macos.yml`
+  to run the full `agents-hub` and `agents-hub-fixtures` suites without `--lib`.
+- **CI cache and Workbench release-suite fixes ([#63](https://github.com/42ch-dev/agents-hub/pull/63)).**
+  Removes prefix-stacking restore keys on the Native Shell Cargo cache, drops
+  redundant stale-target prune steps, and runs `nsh test --release` for
+  `apps/workbench` in CI while keeping `nsh check` on examples.
+- **Reserved SemVer test-literal lint and `sdk-updates` gate ([#64](https://github.com/42ch-dev/agents-hub/pull/64)).**
+  Adds static `V5` enforcement to `tooling/ci/version-literals.mjs` across
+  `crates/**/*.rs` and `tooling/ci/*.mjs` (with zero file exemptions, ignoring
+  only inline JSON-RPC `"2.0"` tokens), migrates realistic test version literals
+  to `"0.0.0-fixture"` or the reserved synthetic range (`major >= 1000`,
+  `0.minor >= 9000`, `0.0.patch >= 9000`), and gates
+  `.github/workflows/sdk-updates.yml` PR readiness on
+  `node tooling/ci/version-literals.mjs` and
+  `node --test tooling/ci/sdk-updates.test.mjs`.
+
+### Documentation
+
+- **Platform, CI, and matrix alignment ([#63](https://github.com/42ch-dev/agents-hub/pull/63)).**
+  Updates `README.md`, `README.zh-CN.md`, `docs/hosts-and-platforms.md`, specs,
+  knowledge notes, `scripts/real-binary-matrix.{json,sh}`, and
+  `scripts/step0-candidates.txt` to document Ubuntu-only PR CI, off-PR macOS,
+  Windows, and Nix workflows, Windows compile/supervision coverage versus
+  fail-closed ACL trust (`UNTRUSTED_FILE`), the committed `flake.lock`, and
+  accurate Codex `Default` permission behavior.
 
 ## [0.1.0] - 2026-12-22
 
