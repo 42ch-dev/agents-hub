@@ -197,3 +197,54 @@ test('V5 strips only inline JSON-RPC 2.0 tokens and still catches version litera
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('V5 enforces reserved synthetic boundaries, catches attributes/derefs, and detects backtick/v-prefix/comparators', () => {
+  const dir = makeFixtureRepo();
+  try {
+    writeFileSync(
+      join(dir, 'crates/agents-hub/src/boundaries.rs'),
+      [
+        `let ok = ["1000.0.0", "0.9000.0", "0.0.9000", "v1.0"];`,
+        `let bad_maj = "${ver(999, 0, 0)}";`,
+        `let bad_min = "${ver(0, 8999, 0)}";`,
+        `let bad_pat = "${ver(0, 0, 8999)}";`,
+        `#![doc = "${ver(1, 2, 3)}"]`,
+        `#[doc = "${ver(1, 2, 4)}"]`,
+        `*target = "${ver(1, 2, 5)}";`,
+        `let v_pref = "v${ver(2, 3, 4)}";`,
+        `let ge = ">= ${ver(1, 2, 3)}";`,
+        `let lt = "< ${ver(2, 0, 0)}";`,
+        `let mismatched = r#"{\\"jsonrpc": "${ver(2, 0)}"}"#;`,
+        `let float_ok = 3.14;`,
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(dir, 'tooling/ci/boundaries.test.mjs'),
+      [
+        `const bt = \`${ver(3, 4, 5)}\`;`,
+        `const bt_v = \`v${ver(3, 4, 6)}\`;`,
+        `const cmp = "<= ${ver(4, 5, 6)}";`,
+        `const ratio = 1 / 2.5;`,
+        '',
+      ].join('\n'),
+    );
+    const v5 = checkVersionLiterals(dir).filter((v) => v.startsWith('V5:'));
+    assert.equal(v5.length, 13, v5.join('\n'));
+    assert.ok(v5.some((v) => v.includes('boundaries.rs:2:') && v.includes(ver(999, 0, 0))));
+    assert.ok(v5.some((v) => v.includes('boundaries.rs:3:') && v.includes(ver(0, 8999, 0))));
+    assert.ok(v5.some((v) => v.includes('boundaries.rs:4:') && v.includes(ver(0, 0, 8999))));
+    assert.ok(v5.some((v) => v.includes('boundaries.rs:5:')));
+    assert.ok(v5.some((v) => v.includes('boundaries.rs:6:')));
+    assert.ok(v5.some((v) => v.includes('boundaries.rs:7:')));
+    assert.ok(v5.some((v) => v.includes('boundaries.rs:8:') && v.includes(`v${ver(2, 3, 4)}`)));
+    assert.ok(v5.some((v) => v.includes('boundaries.rs:9:') && v.includes(`>= ${ver(1, 2, 3)}`)));
+    assert.ok(v5.some((v) => v.includes('boundaries.rs:10:') && v.includes(`< ${ver(2, 0, 0)}`)));
+    assert.ok(v5.some((v) => v.includes('boundaries.rs:11:') && v.includes(ver(2, 0))));
+    assert.ok(v5.some((v) => v.includes('boundaries.test.mjs:1:') && v.includes(ver(3, 4, 5))));
+    assert.ok(v5.some((v) => v.includes('boundaries.test.mjs:2:') && v.includes(`v${ver(3, 4, 6)}`)));
+    assert.ok(v5.some((v) => v.includes('boundaries.test.mjs:3:') && v.includes(`<= ${ver(4, 5, 6)}`)));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

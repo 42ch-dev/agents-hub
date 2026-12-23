@@ -133,7 +133,6 @@ try {
 - 不提供 PTY、终端 UI 或交互式 TUI 传输层。
 - 不提供托管服务、凭据保管库或 provider 代理；harness 自行持有和保存凭据。
 - Native Shell 边界不提供权限回调，权限策略是封闭的静态模式。
-- 不支持 Windows 运行时会话，也不探测 PowerShell 或 `cmd`。Windows ACL 可执行文件信任和运行时发现仍 fail-closed（`UNTRUSTED_FILE`）。
 
 ## 双宿主：Rust 与 Native Shell
 
@@ -182,7 +181,7 @@ CI 不执行真实 harness 二进制。带日期的实机验证结果记录在�
 ## 已知限制
 
 - Windows 编译与监督已由非 PR 工作流覆盖，但 Windows 运行时会话仍不受支持，因为可执行文件 ACL 信任和发现会 fail-closed（`UNTRUSTED_FILE`）。不提供 PTY 或 TUI 传输。
-- 面向无 Rust 入口的 Native Shell 应用的独立 `agents-hub-nshm-testing` crate 计划在未来版本发布，目前尚未发布。
+- Native Shell 测试辅助代码仅存在于未发布的工作区 crate `crates/agents-hub-dev`（`publish = false`）中，不向 crates.io 发布独立的测试 crate。
 - `flake.nix` 固定了 fenix Rust `1.97.0` 工具链源并提交了 `flake.lock`；独立的非 PR `nix.yml` 工作流在 Ubuntu Linux 上校验锁定元数据、flake 检查和开发 shell。`nix develop` 仍是 PR CI 之外的可选工具。
 
 ## 文档

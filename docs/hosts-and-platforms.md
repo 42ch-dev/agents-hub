@@ -74,7 +74,8 @@ executable ACL trust is not implemented, so verification refuses with
 `flake.nix` pins a fenix Rust `1.97.0` toolchain source and commits a `flake.lock`
 that locks its inputs. The dedicated off-PR `.github/workflows/nix.yml` workflow runs
 on pushes to `main`, the daily `schedule`, and `workflow_dispatch`; on `ubuntu-latest`
-it validates `nix flake metadata --locked --json`, `nix flake check --no-build`, and
+it validates `nix flake metadata --no-update-lock-file --no-write-lock-file --json`
+(with `git diff --exit-code flake.lock`), `nix flake check --no-build`, and
 the locked `nix develop` shell. The `container` mode of the real-binary matrix uses
 `nix develop` and remains optional tooling outside PR CI.
 
@@ -149,7 +150,7 @@ types, and `VerifiedRuntime::verify`.
 
 ## Known limitations and roadmap
 
-- **Standalone testing crate:** a published `agents-hub-nshm-testing` crate for pure-TypeScript Native Shell apps without a Rust entry point is planned for a future release and is not published yet.
+- **Local-only testing crate:** Native Shell testing helpers live in the non-published workspace crate `crates/agents-hub-dev` (`publish = false`); no standalone testing crate is published to crates.io.
 - **Optional Nix container tooling:** `flake.lock` is committed and the off-PR `nix.yml` workflow validates it; `nix develop` remains optional tooling outside PR CI. This does not affect crate publishing.
 - **Windows runtime:** compilation and Win32 Job Object supervision/`Drop` reclaim are verified off-PR, but runtime sessions remain unsupported because ACL executable trust and discovery fail closed with `UNTRUSTED_FILE`.
 - **Dated verification:** installed-host observations and limits are recorded per date in [CHANGELOG.md](../CHANGELOG.md) rather than generalized as current guarantees.
