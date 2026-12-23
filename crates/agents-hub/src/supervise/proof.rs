@@ -159,8 +159,9 @@ impl ReclaimProof {
     }
 
     /// Classification order: reason (`Cancelled`, then `Timeout`), then tree state
-    /// (`Alive`, then `Unverified`), otherwise `Reclaimed`. Survivors stay in
-    /// `tree_exit` under every class.
+    /// (`Alive`, then `Unverified`). A `Shutdown` proof with `Gone` or `ZombiesOnly`
+    /// is `Reclaimed` only when cleanup is `Done`; failed or skipped cleanup is
+    /// `Unverified`. Survivors stay in `tree_exit` under every class.
     pub fn class(&self) -> ReclaimClass {
         match self.reason {
             ReclaimReason::Cancelled => ReclaimClass::Cancelled,
