@@ -101,7 +101,6 @@ if [[ $MODE != dry-run ]]; then
       CONFORMANCE="$ROOT/target/debug/agents-hub-conformance"
     fi
     if [[ -z $CONFORMANCE ]]; then
-      # Cargo.lock is untracked, so a clean checkout cannot satisfy --locked.
       cargo build -p agents-hub-conformance --features tier2
       CONFORMANCE="$ROOT/target/debug/agents-hub-conformance"
     fi
@@ -232,8 +231,10 @@ while IFS= read -r row; do
   entry=$(jq -r '.entry' <<< "$row")
   command=$(jq -r '.command' <<< "$row")
   version=$(jq -r '.version' <<< "$row")
-  mapfile -t PROBE_ARGS < <(jq -r '.probe_args[]' <<< "$row")
-  mapfile -t ENV_ALLOWLIST < <(jq -r '.env_allowlist[]' <<< "$row")
+  PROBE_ARGS=()
+  while IFS= read -r arg; do PROBE_ARGS+=("$arg"); done < <(jq -r '.probe_args[]' <<< "$row")
+  ENV_ALLOWLIST=()
+  while IFS= read -r arg; do ENV_ALLOWLIST+=("$arg"); done < <(jq -r '.env_allowlist[]' <<< "$row")
   tier=$(jq -r '.tier' <<< "$row")
   required=$(jq -r '.required' <<< "$row")
   package=$(jq -r '.nix_package // ""' <<< "$row")

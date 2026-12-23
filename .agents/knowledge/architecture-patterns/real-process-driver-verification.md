@@ -1,7 +1,7 @@
 ---
 module: agents-hub
 date: 2026-12-17
-last_updated: 2026-12-22
+last_updated: 2026-12-23
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -25,7 +25,7 @@ tags:
 
 ## Guidance
 
-- Run each conformance check against the suite's selected fixture and driver. If a check requires a capability the selected driver does not expose (for example configurable per-request timeouts), report `Skip` with a stable reason; never substitute another driver's fixture and label the result as the selected driver's pass.
+- Run each conformance check against the suite's selected fixture and driver. If a check requires a capability the selected driver does not expose, report `Skip` with a stable reason; never substitute another driver's fixture and label the result as the selected driver's pass. The `check_timeout` check exercises the shared `SessionOptions.timeout` bound across `Acp`, `Codex`, and `Claude` instead of skipping them for an obsolete per-call timeout setting.
 - Gate feature-dependent tests on the same feature that selects the implementation path (`#[cfg(feature = "…")]`), so default and `--all-features` builds assert the same runtime rule instead of pinning one build's status.
 - Assert observable product facts. Do not keep a test-only mirror array or an always-true `not null` check; assert the returned reclaim proof (`class`, `cleanup`, accepted `treeExit` states), refusal code, frame sequence, or prompt-write counter directly.
 - Label fixture-wire and scripted assertions explicitly as scripted-only. For installed runtimes without model credentials, verify deterministic fail-closed observations (discovery, sealed launch, model catalog/prelude refusal with zero prompt writes, zero frames) and disclose any unobserved positive turn as a gap.
@@ -40,7 +40,7 @@ tags:
 - Keep loopback mock servers, latency fixtures and real-binary E2E crates test/fixture/conformance-only in non-published (`publish = false`) crates under `crates/` (or test-only modules), never in core/native/ACP/NSHM production graphs. Run conformance tests in ephemeral private HOME/XDG/TMPDIR with isolated test env and a loopback-only sandbox; this is test-harness isolation, not production driver spawn inheritance (production drivers inherit the caller environment unchanged). Make all process-tree paths (including timeout/error cleanup) call explicit reclaim and verify `ReclaimProof` before propagating failure, and clear prior-phase reclaim proof before a cancel phase so a failed/timeout close cannot inherit an earlier clean proof.
 - For Tier-2 conformance and matrix reporting, enforce the real per-call cancel bound (for example <=20 ms) on the measured driver call itself: an over-limit row still closes/reclaims with proof but must fail, not pass; a separate p95 fixture cannot substitute. Count only real turns that meet all gates; record `vendor_auth_locked` only from explicit no-credential auth-refusal evidence plus clean reclaim, keep ordinary probe failures unverified/original-code, and never count host-absent rows.
 - Treat conformance private-HOME setup as a security boundary: do not let an inherited environment marker skip private setup; create exclusive temporary roots in the parent, reject external/existing config targets, use `create_new` + retained file handles/dev-ino checks so replaced symlinks are rejected without truncating external targets. Matrix version pins must match observed host CLI versions, private discovery should reach host binaries through safe per-tool symlinks without copying host configs, and installed-but-discovery-missing rows must fail nonzero rather than silently skip. Report host coverage shortfalls transparently (including contractually permitted documented shortfall) instead of claiming a target.
-- When admitting a `herdr`/ACP CLI to a headless transport, bind the exact version and primary protocol evidence first; implement only the audited transport family (native SDK, RPC, ACP or declarative JSON-line), preserve honest `transport: null`/detection-only for TUI-only or unverified peers (for example PiG pending tag-specific parity, Ollama as model server), and never add PTY/TUI/OSC scraping. Shared drivers must enforce bounded handshakes, typed refusal/settlement ordering, abort correlation, caller-owned names-only MCP stdio `env_keys` (read from the hub process at spawn, never provider-inferred or logged), and structured reclaim codes (`DescendantsAlive` for surviving trees, `ReclaimUnverified` otherwise). Production driver children inherit the caller environment unchanged; no production env allowlist exists.
+- When admitting a `herdr`/ACP CLI to a headless transport, bind the exact version and primary protocol evidence first; implement only the audited transport family (native SDK, RPC, ACP or declarative JSON-line), keep TUI-only or unverified peers out of the manifest as detection-only candidates rather than adding transport-less entries (manifest schema version 2 requires a non-null `transport` in every `binding`; for example `pig` pending tag-specific parity and Ollama as a model server stay outside the manifest and matrix), and never add PTY/TUI/OSC scraping. Shared drivers must enforce bounded handshakes, typed refusal/settlement ordering, abort correlation, caller-owned names-only MCP stdio `env_keys` (read from the hub process at spawn, never provider-inferred or logged), and structured reclaim codes (`DescendantsAlive` for surviving trees, `ReclaimUnverified` otherwise). Production driver children inherit the caller environment unchanged; no production env allowlist exists.
 
 ## Why This Matters
 
@@ -67,12 +67,7 @@ let target = match suite.config.fixture {
 ### After
 
 ```rust
-// Only drivers with configurable timeouts run the check; others skip honestly.
-match suite.config.fixture {
-    FixtureKind::Dsh => dsh_target(suite),
-    FixtureKind::OmpRpc => omp_rpc_target(suite),
-    FixtureKind::Acp | FixtureKind::Codex | FixtureKind::Claude => {
-        Err("driver has no configurable timeout")
-    }
-}
+// The timeout check runs the selected fixture and driver with SessionOptions.timeout;
+// unsupported capabilities skip honestly, and fixtures are never substituted.
+let session = open_selected_fixture(suite, "timeout", deadline).await?;
 ```

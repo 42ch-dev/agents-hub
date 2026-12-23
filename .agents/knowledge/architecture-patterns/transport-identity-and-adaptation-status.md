@@ -1,7 +1,7 @@
 ---
 module: agents-hub-nshm
 date: 2026-12-17
-last_updated: 2026-12-21
+last_updated: 2026-12-23
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -27,7 +27,7 @@ Manifest entries describe launch configuration (for example ACP arguments such a
 
 - Compare driver identity by transport variant plus its identity field: `Acp` by variant only, `NativeSdk` by `sdk`, `Rpc` by `protocol`, and `Headless` by `protocol`. Ignore `args`; they are launch configuration, not identity. Keep this rule in the core `AgentsHub` facade (`crates/agents-hub/src/hub.rs`, `same_transport`); the NSHM wrapper delegates to it.
 - Keep the manifest as the source of launch arguments and do not rewrite drivers or manifest entries to make equality pass.
-- Keep the manifest strictly headless-only with required `Entry.transport: Transport`; remove dead transport-less entries instead of classifying them as detection-only or model servers.
+- Keep the schema-version-2 manifest strictly headless-only: each `Entry` carries one or more profile-scoped `bindings` (`id`, non-empty unique `profiles`, and a required non-null `transport: Transport`), plus an optional host-level `catalog` binding naming one of them; reject missing or null `bindings` and `transport`, and remove dead transport-less entries instead of classifying them as detection-only or model servers.
 - When exposing adaptation state over an opaque module boundary, derive one small record per manifest entry and per `(binding, profile)` row (`entry`, `status`, `reason`, `profileBindings`, `supportedProfiles`, `catalogAvailable`, `catalogSource`) from discovery verdicts plus registrable driver availability, using the fixed vocabularies `ready` / `unadapted` / `probe_failed` and `none` / `not_installed` / `driver_not_registered` / `untrusted_file` / `discovery_probe_failed` with first-match precedence:
   - `ProbeFailed` → `probe_failed` / `discovery_probe_failed`; `UntrustedFile` → `probe_failed` / `untrusted_file` (keep the four discovery buckets `runtimes`, `notInstalled`, `untrusted`, `probeFailed`; untrusted stays in `untrusted`);
   - driver lookup miss or driver profile refusal → `unadapted` / `driver_not_registered`;

@@ -133,7 +133,7 @@ Read the full [credentials and process environment policy](docs/concepts-and-sec
 - No PTY, terminal UI, or interactive TUI transport layer.
 - No hosted service, credential vault, or provider proxy. Harnesses own and store their credentials.
 - No permission callbacks in the Native Shell boundary. Permission policy is a closed static mode.
-- No Windows support and no PowerShell or `cmd` discovery probe.
+- No PowerShell or `cmd` discovery probe.
 
 ## Dual hosts: Rust and Native Shell
 
@@ -171,8 +171,7 @@ CI does not execute real harness binaries. Dated live verification results belon
 
 ## OS, shells, and CI
 
-- Linux and macOS are supported in code (`cfg(unix)`). CI runs on Linux and includes `macos-latest` coverage for Unix process-group and reclaim paths. See [Hosts and platforms](docs/hosts-and-platforms.md) for current CI triggers.
-- Windows does not compile today because process identity and reclaim paths are Unix-specific.
+- Linux, macOS, and Windows are supported in code. PR CI runs on Ubuntu Linux (`ubuntu-latest`); macOS, Windows, and Nix run in dedicated off-PR workflows (`macos.yml`, `windows.yml`, and `nix.yml`) on pushes to `main`, the daily schedule, and manual dispatch. See [Hosts and platforms](docs/hosts-and-platforms.md) for current CI triggers.
 - Default discovery scans the caller `PATH` in pure Rust. The opt-in login-shell probe covers `zsh`, `bash`, and `fish` with a `/bin/sh` fallback.
 
 ## Desktop workbench
@@ -181,9 +180,9 @@ CI does not execute real harness binaries. Dated live verification results belon
 
 ## Known limitations
 
-- Windows is not supported, and there is no PTY or TUI transport.
+- There is no PTY or TUI transport.
 - A standalone `agents-hub-nshm-testing` crate for Native Shell apps without a Rust entry point is planned for a future release and is not published yet.
-- `flake.nix` pins a fenix Rust `1.97.0` toolchain source, but no `flake.lock` is committed and `nix develop` remains unvalidated optional tooling.
+- `flake.nix` pins a fenix Rust `1.97.0` toolchain source and commits a `flake.lock`; the dedicated off-PR `nix.yml` workflow validates locked metadata, flake checks, and the dev shell on Ubuntu Linux. `nix develop` remains optional tooling outside PR CI.
 
 ## Documentation
 

@@ -1,5 +1,5 @@
 ---
-module: agents-hub-native
+module: agents-hub
 date: 2026-12-17
 problem_type: architecture_pattern
 category: architecture-patterns
@@ -21,7 +21,7 @@ tags:
 
 ## Context
 
-Each harness reports its available Provider and Model catalog differently: Codex app-server returns `model/list`, omp RPC returns `get_available_models`, ACP hosts expose `kimi provider list --json` or `opencode models`, while DSH, pi-rpc and the Claude SDK expose no headless listing call (production DSH returns `UNSUPPORTED`). Runtime-reported URLs and identifiers can contain query/fragment credentials, userinfo, host-like paths, or key-shaped model IDs, and production reads of configured catalogs need the user's ambient `HOME` while tests must stay isolated.
+Each harness reports its available Provider and Model catalog differently: Codex app-server reads provider IDs from `modelProvider/list` and pages models through `model/list`, falling back to `config/read` on JSON-RPC `-32601`; omp RPC returns `get_available_models`; `pi 1.10.0` RPC exposes `get_available_models`, though the current `pi-rpc` driver does not yet consume it and returns `UNSUPPORTED`; ACP hosts expose `kimi provider list --json` or `opencode models`; and DSH and the Claude SDK expose no headless listing call (production DSH returns `UNSUPPORTED`). Runtime-reported URLs and identifiers can contain query/fragment credentials, userinfo, host-like paths, or key-shaped model IDs, and production reads of configured catalogs need the user's ambient `HOME` while tests must stay isolated.
 
 ## Guidance
 
