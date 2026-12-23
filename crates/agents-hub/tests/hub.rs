@@ -3133,7 +3133,7 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
     assert_eq!(closed.load(Ordering::SeqCst), 1);
     assert_eq!(*seen_cwd.lock().expect("cwd lock"), Some(expected_cwd));
 
-    // 2. Turn failure still closes session and returns the turn error (not close error).
+    // 2. Double failure still closes session and preserves the close error with turn context.
     let closed = Arc::new(AtomicUsize::new(0));
     let hub = AgentsHub::with_drivers(
         vec![Arc::new(RunOnceTestDriver {
@@ -3157,8 +3157,14 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
             &mut NoopSink,
         )
         .await
-        .expect_err("turn failure");
-    assert_eq!(err.code, Refusal::ProtocolError);
+        .expect_err("double failure");
+    assert_eq!(err.code, Refusal::DescendantsAlive);
+    assert!(
+        err.message.contains("PROTOCOL_ERROR"),
+        "turn error context missing: {}",
+        err.message
+    );
+    assert!(err.source.is_some(), "turn error retained as source");
     assert_eq!(closed.load(Ordering::SeqCst), 1);
 
     // 3. Close failure after a successful turn is returned.

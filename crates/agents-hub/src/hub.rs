@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
 use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
-use crate::handles::{RuntimeHandle, RuntimeRegistry, VerifiedBinding, VerifiedRuntime};
+use crate::handles::{
+    HostAuthStates, RuntimeHandle, RuntimeRegistry, VerifiedBinding, VerifiedRuntime,
+};
 use crate::manifest::{Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
 use crate::{
@@ -20,7 +22,6 @@ use crate::{
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 type DriverEntries = Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>;
-type HostAuthStates = Arc<Mutex<HashMap<(RuntimeHandle, String), HostAuthStatus>>>;
 
 /// One hub over a runtime registry and an ordered driver set.
 #[derive(Clone)]
@@ -63,10 +64,13 @@ impl AgentsHub {
     /// Creates a hub with exactly the given drivers and no built-in driver.
     #[must_use]
     pub fn with_drivers(drivers: Vec<Arc<dyn Driver>>, cwd: impl Into<PathBuf>) -> Self {
+        let host_auth: HostAuthStates = Arc::new(Mutex::new(HashMap::new()));
+        let registry = RuntimeRegistry::new();
+        registry.attach_host_auth(Arc::clone(&host_auth));
         let hub = Self {
-            registry: RuntimeRegistry::new(),
+            registry,
             drivers: Arc::new(Mutex::new(Vec::new())),
-            host_auth: Arc::new(Mutex::new(HashMap::new())),
+            host_auth,
             registered_acp_agents: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             cwd: cwd.into(),
         };
@@ -125,9 +129,7 @@ impl AgentsHub {
     /// Returns `UNKNOWN_RUNTIME` for a token this registry never issued.
     pub fn runtime_handle(&self, token: &str) -> Result<RuntimeHandle, Refused> {
         self.registry
-            .list()
-            .into_iter()
-            .find(|handle| handle.as_str() == token)
+            .lookup(token)
             .ok_or_else(|| Refusal::UnknownRuntime.into())
     }
 
@@ -658,8 +660,15 @@ impl AgentsHub {
         let close_result = session.close().await;
         match (turn_result, close_result) {
             (Ok(outcome), Ok(proof)) => Ok((outcome, proof)),
-            (Err(turn_error), _) => Err(turn_error),
+            (Err(turn_error), Ok(_)) => Err(turn_error),
             (Ok(_), Err(close_error)) => Err(close_error),
+            (Err(turn_error), Err(mut close_error)) => {
+                close_error.message = format!("{}; turn error: {turn_error}", close_error.message);
+                if close_error.source.is_none() {
+                    close_error.source = Some(Box::new(turn_error));
+                }
+                Err(close_error)
+            }
         }
     }
 }
@@ -818,12 +827,13 @@ impl Session for BoundedSession {
                     let mut turn_done = false;
                     let mut cancel_done = false;
                     let mut cancel_result = Ok(());
+                    let mut turn_result = None;
                     let mut join_turn = false;
                     while !cancel_done || (join_turn && !turn_done) {
                         tokio::select! {
                             result = &mut turn, if !turn_done => {
                                 turn_done = true;
-                                let _ = result;
+                                turn_result = Some(result);
                             }
                             result = &mut cancel, if !cancel_done => {
                                 cancel_done = true;
@@ -841,11 +851,17 @@ impl Session for BoundedSession {
                             }
                         }
                     }
-                    cancel_result
+                    (cancel_result, turn_result)
                 })
                 .await;
                 match joined {
-                    Ok(Err(error)) if error.code != Refusal::Timeout => return Err(error),
+                    Ok((_, Some(Err(error))))
+                        if error.code == Refusal::HostAuthUnavailable =>
+                    {
+                        self.record_auth_failure(&error);
+                        return Err(error);
+                    }
+                    Ok((Err(error), _)) if error.code != Refusal::Timeout => return Err(error),
                     Ok(_) | Err(_) => return Err(Refusal::Timeout.into()),
                 }
             }
@@ -1845,5 +1861,106 @@ mod tests {
                 .code,
             Refusal::Unsupported
         );
+    }
+
+    struct CancelRaceSession {
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        signal: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Session for CancelRaceSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            if !self.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                self.signal.notified().await;
+            }
+            Err(Refusal::HostAuthUnavailable.into())
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            self.cancelled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.signal.notify_one();
+            Err(Refusal::HandleClosed.into())
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_session_cancel_race_preserves_host_auth_unavailable() {
+        let host_auth: HostAuthStates = Arc::new(Mutex::new(HashMap::new()));
+        let runtime = RuntimeHandle::mint();
+        let session = BoundedSession::new(
+            Box::new(CancelRaceSession {
+                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                signal: Arc::new(tokio::sync::Notify::new()),
+            }),
+            Some(Duration::from_millis(20)),
+        )
+        .with_auth(
+            Arc::clone(&host_auth),
+            runtime.clone(),
+            "agentic".to_owned(),
+        );
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "race".to_owned(),
+                },
+                &mut (),
+            )
+            .await
+            .expect_err("cancel race must preserve the turn error");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(
+            host_auth
+                .lock()
+                .expect("host auth")
+                .get(&(runtime, "agentic".to_owned())),
+            Some(&HostAuthStatus::Unavailable)
+        );
+    }
+
+    #[test]
+    fn invalidate_clears_matching_host_auth_entries() {
+        let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
+        let runtime = issue(&hub.registry, bindings(), None);
+        let other = issue(&hub.registry, bindings(), None);
+        hub.record_host_auth(&runtime, "acp", HostAuthStatus::Unavailable);
+        hub.record_host_auth(&runtime, "pure_reasoning", HostAuthStatus::Ready);
+        hub.record_host_auth(&other, "acp", HostAuthStatus::Ready);
+        let poison = Arc::clone(&hub.host_auth);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().expect("host auth");
+            panic!("poison host auth");
+        })
+        .join();
+        hub.registry().invalidate(&runtime);
+        let map = hub
+            .host_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!map.keys().any(|(handle, _)| handle == &runtime));
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&(other, "acp".to_owned())));
     }
 }

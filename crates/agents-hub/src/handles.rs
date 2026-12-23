@@ -1,6 +1,6 @@
 //! Opaque handles and the kernel-private registry of verified runtimes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::acp_agent::ClientInfo;
+use super::capability::HostAuthStatus;
 use super::contracts::{CatalogSource, SessionProfile, Transport};
 use super::manifest::{CatalogBinding, ProfileBinding, validate_routes};
 use super::refusal::{Refusal, Refused};
@@ -80,8 +81,7 @@ impl FileId {
             ino: metadata.ino(),
             size: metadata.size(),
             mtime_secs: metadata.mtime(),
-            mtime_nanos: u32::try_from(metadata.mtime_nsec())
-                .expect("file modification nanoseconds fit in u32"),
+            mtime_nanos: u32::try_from(metadata.mtime_nsec()).ok()?,
         })
     }
 
@@ -408,7 +408,10 @@ impl fmt::Debug for VerifiedRuntime {
 #[derive(Default)]
 struct RegistryState {
     runtimes: BTreeMap<String, Arc<VerifiedRuntime>>,
+    host_auth: Option<HostAuthStates>,
 }
+
+pub(crate) type HostAuthStates = Arc<Mutex<HashMap<(RuntimeHandle, String), HostAuthStatus>>>;
 
 /// Issues and resolves runtime handles; handles are opaque across the NSHM/JS
 /// boundary, while Rust drivers resolve verified metadata from this registry.
@@ -466,13 +469,31 @@ impl RuntimeRegistry {
         Ok(())
     }
 
-    /// Removes a handle so it can no longer be resolved.
+    /// Removes a handle and any host-auth state recorded for it.
     pub fn invalidate(&self, handle: &RuntimeHandle) {
+        let mut state = self.0.lock().expect("runtime registry lock poisoned");
+        state.runtimes.remove(handle.as_str());
+        if let Some(host_auth) = &state.host_auth {
+            host_auth
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(runtime, _), _| runtime != handle);
+        }
+    }
+
+    pub(crate) fn lookup(&self, token: &str) -> Option<RuntimeHandle> {
+        let state = self.0.lock().expect("runtime registry lock poisoned");
+        state
+            .runtimes
+            .contains_key(token)
+            .then(|| RuntimeHandle(token.to_owned()))
+    }
+
+    pub(crate) fn attach_host_auth(&self, host_auth: HostAuthStates) {
         self.0
             .lock()
             .expect("runtime registry lock poisoned")
-            .runtimes
-            .remove(handle.as_str());
+            .host_auth = Some(host_auth);
     }
 
     /// Returns the registered handles in token order.
