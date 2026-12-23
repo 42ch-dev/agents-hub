@@ -1735,11 +1735,23 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   expect(store.mode()).toBe("real");
   expect(store.selected()?.entry).toBe("omp");
 
-  // Real mode structured_shot passes selected catalog { provider, modelId }.
+  // Real mode leaves the catalog default unset until an explicit selection.
   store.profile.set("structured_shot");
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
-  expect(contracts[0]).toEqual({
+  expect(store.effectiveConsent()).toEqual({ provider: "", modelId: "", api: "", baseUrl: "" });
+  expect(contracts[0]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
+  await store.closeSession();
+
+  // Real mode structured_shot passes an explicitly selected catalog { provider, modelId }.
+  store.selectCatalogDestination({
+    provider: "stepfun-cn",
+    modelId: "step-5",
+    api: "anthropic-messages",
+    baseUrl: "https://api.stepfun.com/step_plan",
+  });
+  await store.openSession();
+  expect(contracts[1]).toEqual({
     profile: "structured_shot",
     timeoutMs: 30_000,
     model: { provider: "stepfun-cn", modelId: "step-5" },
@@ -1754,7 +1766,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
     baseUrl: "",
   });
   await store.openSession();
-  expect(contracts[1]).toEqual({
+  expect(contracts[2]).toEqual({
     profile: "structured_shot",
     timeoutMs: 30_000,
     model: { modelId: "providerless-model" },
@@ -1770,7 +1782,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   store.profile.set("pure_reasoning");
   await store.openSession();
-  expect(contracts[2]).toEqual({ profile: "pure_reasoning", timeoutMs: 30_000 });
+  expect(contracts[3]).toEqual({ profile: "pure_reasoning", timeoutMs: 30_000 });
   await store.sendPrompt();
   expect(requests[0]).toEqual({
     profile: "pure_reasoning",
@@ -1785,14 +1797,20 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   await store.closeSession();
 
-  // Switching to codex structured_shot forwards the real host catalog provider.
+  // Switching to codex structured_shot forwards the explicitly selected host catalog provider.
   store.selectRuntime(CODEX_RUNTIME, "real");
   await settle();
   expect(store.catalog()).toEqual(codexCatalog);
-  expect(store.effectiveConsent().provider).toBe("openai");
+  expect(store.effectiveConsent().provider).toBe("");
   store.profile.set("structured_shot");
+  store.selectCatalogDestination({
+    provider: "openai",
+    modelId: "gpt-6.3-astra",
+    api: "",
+    baseUrl: "",
+  });
   await store.openSession();
-  expect(contracts[3]).toEqual({
+  expect(contracts[4]).toEqual({
     profile: "structured_shot",
     timeoutMs: 30_000,
     model: { provider: "openai", modelId: "gpt-6.3-astra" },
@@ -1808,12 +1826,17 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   store.dispose();
 });
 
-test("Real Codex structured_shot opens with the host catalog provider", async () => {
+test("Real Codex structured_shot opens with the explicitly selected host catalog provider", async () => {
   const app = await launchHarness("codex-catalog-structured-shot");
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
-  const destination = app.accessibility("id:catalog-destination-info")?.name ?? "";
-  expect(destination).toContain("provider openai");
-  expect(destination).not.toContain("provider codex");
+  const destination = () => app.accessibility("id:catalog-destination-info")?.name ?? "";
+  expect(destination()).toContain("provider Not provided");
+  await app.press("id:catalog-model-openai-gpt-5");
+  await app.waitUntil(
+    () => (app.accessibility("id:catalog-destination-info")?.name ?? "").includes("provider openai"),
+    { timeout: 5_000 },
+  );
+  expect(destination()).not.toContain("provider codex");
   await app.press("id:profile-structured_shot");
   await app.press("id:open-session");
   await app.waitFor("id:session-open-badge", { timeout: 15_000 });
@@ -2773,6 +2796,8 @@ test("381-model catalog fixture keeps provider counts and unique destinations", 
   const destinations = catalogDestinations(store.catalog()!);
   expect(destinations.length).toBe(381);
   expect(new Set(destinations.map((row) => `${row.provider}/${row.model.modelId}`)).size).toBe(381);
+  expect(store.effectiveConsent()).toEqual({ provider: "", modelId: "", api: "", baseUrl: "" });
+  store.selectCatalogDestination(destinations[0].destination);
   expect(store.effectiveConsent()).toEqual(destinations[0].destination);
   expect(filteredCatalogProviders(store.catalog()!, "provider-2").map((provider) => provider.id)).toEqual([
     "provider-2",
@@ -2832,12 +2857,9 @@ test("mounted 381-model catalog renders Master-Detail picker, search, bounded sc
   expect(firstModel!.width).toBe(models!.width);
   expect(firstModel!.width).toBe(scroll!.frame.width);
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
-    "Selected: provider-0 / model-0-0 · Catalog",
+    "Selected: Not provided / runtime-managed / Not provided / runtime-managed · Catalog",
   );
-  expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(true);
-  const selectedStyle = app.viewStyle("id:catalog-model-provider-0-model-0-0");
-  expect(selectedStyle?.backgroundColor).toBeDefined();
-  expect(selectedStyle?.boxShadow).toBeDefined();
+  expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(false);
   const selectedProviderStyle = app.viewStyle("id:catalog-provider-provider-0")?.backgroundColor;
   expect(selectedProviderStyle).toBeDefined();
   expect(app.shows("id:catalog-destination-info")).toBe(true);
@@ -2862,11 +2884,14 @@ test("mounted 381-model catalog renders Master-Detail picker, search, bounded sc
     selectedProviderStyle,
   );
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
-    "Selected: provider-0 / model-0-0 · Catalog",
+    "Selected: Not provided / runtime-managed / Not provided / runtime-managed · Catalog",
   );
   expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(false);
   await app.press("id:catalog-model-provider-1-model-1-0");
   await app.waitFor("id:catalog-model-selected-provider-1-model-1-0", { timeout: 5_000 });
+  const selectedStyle = app.viewStyle("id:catalog-model-provider-1-model-1-0");
+  expect(selectedStyle?.backgroundColor).toBeDefined();
+  expect(selectedStyle?.boxShadow).toBeDefined();
   await app.waitUntil(
     () =>
       app.accessibility("id:catalog-target-summary")?.name ===
@@ -3631,7 +3656,13 @@ test("stale loadCatalog completions cannot clobber an open session or a newer se
   expect(store.selectedRuntime()?.entry).toBe("beta-runtime");
   await settle();
   expect(store.catalog()?.providers[0].id).toBe("beta");
-  expect(store.effectiveConsent().provider).toBe("beta");
+  expect(store.effectiveConsent().provider).toBe("");
+  store.selectCatalogDestination({
+    provider: "beta",
+    modelId: "b1",
+    api: "b",
+    baseUrl: "https://beta.invalid/v1",
+  });
   firstA.resolve(catalogA);
   await settle();
   expect(store.catalog()?.providers[0].id).toBe("beta");
@@ -4509,4 +4540,50 @@ test("wave2: usage chip hides when outcome.usage is absent and hostAuth badge re
   expect(app.shows("id:outcome-usage")).toBe(false);
   await app.press("id:close-session");
   await app.waitFor("id:reclaim-proof", { timeout: 15_000 });
+});
+
+test("Inspector binding metadata follows the Console binding selector", async () => {
+  const app = await launchHarness("binding-sync");
+  await app.waitFor("id:binding-selector", { timeout: 30_000 });
+  expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
+    "binding: alpha · profile: agentic · driver: acp",
+  );
+  await app.press("id:binding-beta");
+  await app.waitUntil(
+    () =>
+      app.accessibility("id:inspector-binding-meta")?.name ===
+      "binding: beta · profile: agentic · driver: codex",
+    { timeout: 5_000 },
+  );
+});
+
+test("ProbeResult renders probe hostAuth and supersedes stale discovery hostAuth guidance", async () => {
+  const app = await launchHarness("probe-host-auth");
+  await app.waitFor("id:inspector-host-auth-agentic-agentic", { timeout: 30_000 });
+  expect(app.texts()).toContain("host auth: unavailable");
+  expect(app.shows("id:inspector-host-auth-guidance-agentic-agentic")).toBe(true);
+  await app.press("id:probe-button");
+  await app.waitFor("id:probe-result", { timeout: 15_000 });
+  expect(app.accessibility("id:probe-host-auth")?.name).toBe("host auth: ready");
+  expect(app.texts()).not.toContain("host auth: unavailable");
+  expect(app.shows("id:inspector-host-auth-guidance-agentic-agentic")).toBe(false);
+});
+
+test("Console model override note is gated on active runtime, enabled console and sane catalog", async () => {
+  const app = await launchHarness("console-model-note");
+  await app.waitFor("id:catalog-source", { timeout: 30_000 });
+  expect(app.texts()).toContain("Model override: unset (runtime default)");
+  await app.press("id:catalog-model-codex-codex-default");
+  await app.waitUntil(
+    () => app.texts().includes("Model override: codex/codex-default"),
+    { timeout: 5_000 },
+  );
+  await app.press("id:runtime-idle");
+  await app.waitUntil(() => !app.shows("id:model-override-note"), { timeout: 5_000 });
+});
+
+test("Console model override note hides when the catalog is unsupported", async () => {
+  const app = await launchHarness("console-note-unsupported");
+  await app.waitFor("id:catalog-unsupported", { timeout: 30_000 });
+  expect(app.shows("id:model-override-note")).toBe(false);
 });

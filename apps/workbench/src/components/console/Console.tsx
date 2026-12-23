@@ -1,4 +1,4 @@
-import { Scroll, Text, View } from "nsh";
+import { Scroll, Text, View, computed } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { JSX } from "nsh/jsx-runtime";
 import { t } from "nsh/i18n";
@@ -35,8 +35,28 @@ export function Console(props: { store: WorkbenchStore }) {
       store.profile(),
       availableBindings().length > 1 ? store.selectedBinding() : null,
     );
+  const zeroCostNote = computed(() =>
+    selectedRuntime() !== null
+      ? zeroCostBlock(
+          currentMode(),
+          selected()?.entry ?? null,
+          store.profile(),
+          store.effectiveConsent(),
+          profilesForEntry(selected()?.entry ?? null),
+        )
+      : null,
+  );
 
   function modelOverrideNote(): string | null {
+    if (
+      selectedRuntime() === null ||
+      consoleDisabled() ||
+      store.catalogLoading() ||
+      store.catalogRefusal() !== null ||
+      store.catalog() === null
+    ) {
+      return null;
+    }
     const profile = store.profile();
     if (currentMode() !== "real" || (profile !== "agentic" && profile !== "structured_shot")) {
       return null;
@@ -71,16 +91,7 @@ export function Console(props: { store: WorkbenchStore }) {
   }
 
   function openSessionTooltip(): JSX.Element | undefined {
-    const zeroCost =
-      selectedRuntime() !== null
-        ? zeroCostBlock(
-            currentMode(),
-            selected()?.entry ?? null,
-            store.profile(),
-            store.effectiveConsent(),
-            profilesForEntry(selected()?.entry ?? null),
-          )
-        : null;
+    const zeroCost = zeroCostNote();
     if (selected() && zeroCost !== null) {
       return (
         <CopyTooltip
@@ -215,29 +226,10 @@ export function Console(props: { store: WorkbenchStore }) {
         )}
       </If>
 
-      <If
-        when={
-          selectedRuntime() !== null &&
-          zeroCostBlock(
-            currentMode(),
-            selected()?.entry ?? null,
-            store.profile(),
-            store.effectiveConsent(),
-            profilesForEntry(selected()?.entry ?? null),
-          ) !== null
-        }
-      >
+      <If when={zeroCostNote() !== null}>
         {() => (
           <View testID="zero-cost-session-note" style={styles.warningBox}>
-            <Text style={styles.warningText}>
-              {zeroCostBlock(
-                currentMode(),
-                selected()?.entry ?? null,
-                store.profile(),
-                store.effectiveConsent(),
-                profilesForEntry(selected()?.entry ?? null),
-              )}
-            </Text>
+            <Text style={styles.warningText}>{zeroCostNote()}</Text>
           </View>
         )}
       </If>
@@ -252,13 +244,7 @@ export function Console(props: { store: WorkbenchStore }) {
             store.opening() ||
             store.closing() ||
             store.customizeError() !== null ||
-            zeroCostBlock(
-              currentMode(),
-              selected()?.entry ?? null,
-              store.profile(),
-              store.effectiveConsent(),
-              profilesForEntry(selected()?.entry ?? null),
-            ) !== null
+            zeroCostNote() !== null
           }
           tooltip={openSessionTooltip()}
           style={styles.primaryButton}
@@ -338,13 +324,7 @@ export function Console(props: { store: WorkbenchStore }) {
             store.closing() ||
             store.opening() ||
             store.customizeError() !== null ||
-            zeroCostBlock(
-              currentMode(),
-              store.sessionInfo()?.entry ?? selected()?.entry ?? null,
-              store.sessionInfo()?.profile ?? store.profile(),
-              store.effectiveConsent(),
-              profilesForEntry(store.sessionInfo()?.entry ?? selected()?.entry ?? null),
-            ) !== null
+            zeroCostNote() !== null
           }
           style={styles.primaryButton}
           disabledStyle={styles.disabledStyle}

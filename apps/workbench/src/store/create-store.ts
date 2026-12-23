@@ -39,7 +39,6 @@ import {
 import {
   MAX_FRAMES,
   allowedRuntimes,
-  catalogDestinations,
   entryProfiles,
   fixtureConsent,
   isFixtureEntry,
@@ -474,8 +473,6 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       setOverride(null);
       if (nextMode === "loopback") {
         setConsent(runtime.entry === "fixture-scripted" ? fixtureConsent() : loopbackDefaults());
-      } else {
-        setConsent(catalogDestinations(result)[0]?.destination ?? realDefaults());
       }
     } catch (error) {
       if (!stillCurrent()) return;

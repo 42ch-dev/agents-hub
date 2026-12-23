@@ -853,6 +853,7 @@ function createScenarioHub(): AgentsHub {
               profile === "structured_shot"
                 ? READY_STRUCTURED_SHOT_SUPPORT
                 : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+            hostAuth: "ready",
             handshakeMs: 7.5,
           }),
         },
@@ -917,6 +918,7 @@ function createScenarioHub(): AgentsHub {
           supportedProfiles: profilesForEntry(CODEX_RUNTIME.entry),
           pureReasoningSupport: UNOBSERVED_PURE_SUPPORT,
           structuredShotSupport: PARTIAL_STRUCTURED_SHOT_SUPPORT,
+          hostAuth: "unobserved",
           handshakeMs: 9.0,
         }),
       });
@@ -944,9 +946,173 @@ function createScenarioHub(): AgentsHub {
             destinationAttestation: "protocol_unsupported",
           },
           structuredShotSupport: PARTIAL_STRUCTURED_SHOT_SUPPORT,
+          hostAuth: "ready",
           handshakeMs: 12.5,
         }),
       });
+    case "probe-host-auth":
+      return fakeHub(
+        {
+          runtimes: [CODEX_RUNTIME],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("codex", {
+              supportedProfiles: ["agentic"],
+              profileBindings: [
+                makeBinding("codex", "agentic", {
+                  binding: "agentic",
+                  driver: "codex",
+                  supportsModelSelection: true,
+                  hostAuth: "unavailable",
+                }),
+              ],
+              catalogAvailable: true,
+              catalogSource: "fixture",
+            }),
+          ],
+          spellings: [{ spelling: "codex", entry: "codex" }],
+        },
+        {
+          catalog: EMPTY_CATALOG,
+          probeFor: async (_runtime, profile) => ({
+            runtime: CODEX_RUNTIME,
+            driver: "codex",
+            profile,
+            negotiated: READY_CAPABILITIES,
+            support: READY_SUPPORT,
+            supportedProfiles: profilesForEntry("codex"),
+            pureReasoningSupport: UNOBSERVED_PURE_SUPPORT,
+            structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+            hostAuth: "ready",
+            handshakeMs: 4.0,
+          }),
+        },
+      );
+    case "binding-sync":
+      return fakeHub(
+        {
+          runtimes: [CODEX_RUNTIME],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("codex", {
+              supportedProfiles: ["agentic"],
+              profileBindings: [
+                makeBinding("codex", "agentic", {
+                  binding: "alpha",
+                  driver: "acp",
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                  hostAuth: "ready",
+                }),
+                makeBinding("codex", "agentic", {
+                  binding: "beta",
+                  driver: "codex",
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                  hostAuth: "ready",
+                }),
+              ],
+              catalogAvailable: true,
+              catalogSource: "fixture",
+            }),
+          ],
+          spellings: [{ spelling: "codex", entry: "codex" }],
+        },
+        { catalog: EMPTY_CATALOG },
+      );
+    case "console-model-note":
+      return fakeHub(
+        {
+          runtimes: [
+            CODEX_RUNTIME,
+            { handle: "rt_00000000000000000000000000000061", entry: "idle" },
+          ],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("codex", {
+              supportedProfiles: ["agentic"],
+              profileBindings: [
+                makeBinding("codex", "agentic", {
+                  binding: "agentic",
+                  driver: "codex",
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                  hostAuth: "ready",
+                }),
+              ],
+              catalogAvailable: true,
+              catalogSource: "fixture",
+            }),
+            makeAdaptation("idle", {
+              status: "unadapted",
+              reason: "driver_not_registered",
+              supportedProfiles: ["agentic"],
+              profileBindings: [
+                makeBinding("idle", "agentic", {
+                  binding: "agentic",
+                  status: "unadapted",
+                  reason: "driver_not_registered",
+                  driver: null,
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                  hostAuth: "unobserved",
+                }),
+              ],
+              catalogAvailable: true,
+              catalogSource: "fixture",
+            }),
+          ],
+          spellings: [
+            { spelling: "codex", entry: "codex" },
+            { spelling: "idle", entry: "idle" },
+          ],
+        },
+        {
+          catalog: {
+            providers: [
+              {
+                id: "codex",
+                models: [{ modelId: "codex-default", api: null, baseUrl: null }],
+              },
+            ],
+            source: "fixture",
+            customizable: false,
+            readonlyReason: "fixture_managed_destination",
+          },
+        },
+      );
+    case "console-note-unsupported":
+      return fakeHub(
+        {
+          runtimes: [CODEX_RUNTIME],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("codex", {
+              supportedProfiles: ["agentic"],
+              profileBindings: [
+                makeBinding("codex", "agentic", {
+                  binding: "agentic",
+                  driver: "codex",
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                  hostAuth: "ready",
+                }),
+              ],
+              catalogAvailable: false,
+              catalogSource: null,
+            }),
+          ],
+          spellings: [{ spelling: "codex", entry: "codex" }],
+        },
+      );
     default:
       return captureHub();
   }
