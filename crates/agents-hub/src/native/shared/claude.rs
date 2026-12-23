@@ -572,6 +572,11 @@ fn process_output(
                     stop: StopReason::EndTurn,
                     usage: *usage,
                 }))
+            } else if matches!(result.subtype, ResultSubtype::ErrorMaxTurns) {
+                Ok(Some(TurnOutcome {
+                    stop: StopReason::MaxTurns,
+                    usage: *usage,
+                }))
             } else {
                 Err(Refusal::ProtocolError.into())
             }
@@ -1066,6 +1071,51 @@ mod tests {
         assert_eq!(
             validate_model_id("claude-sonnet-4-20250514").expect("valid model_id"),
             "claude-sonnet-4-20250514"
+        );
+    }
+
+    struct RecordingSink;
+
+    impl FrameSink for RecordingSink {
+        fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+            Ok(())
+        }
+    }
+
+    fn result_output(subtype: &str, is_error: bool, input: u32, output: u32) -> ClaudeOutput {
+        serde_json::from_value(serde_json::json!({
+            "type": "result",
+            "subtype": subtype,
+            "is_error": is_error,
+            "duration_ms": 1,
+            "duration_api_ms": 1,
+            "num_turns": 1,
+            "session_id": "00000000-0000-0000-0000-000000000001",
+            "total_cost_usd": 0.0,
+            "usage": {"input_tokens": input, "output_tokens": output}
+        }))
+        .expect("claude result output")
+    }
+
+    #[test]
+    fn max_turns_result_returns_max_turns_stop_with_usage() {
+        let mut sink = RecordingSink;
+        let mut usage = None;
+        let outcome = process_output(
+            result_output("error_max_turns", true, 11, 7),
+            &mut sink,
+            &mut usage,
+        )
+        .expect("max turns is a completed outcome, not a refusal");
+        assert_eq!(
+            outcome,
+            Some(TurnOutcome {
+                stop: StopReason::MaxTurns,
+                usage: Some(Usage {
+                    input_tokens: 11,
+                    output_tokens: 7,
+                }),
+            })
         );
     }
 }
