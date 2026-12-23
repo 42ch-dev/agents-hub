@@ -103,6 +103,13 @@ mod tests {
         let mut child = spawn_long_running();
         job.assign(child.as_raw_handle())
             .expect("job must remain usable after a failed assignment");
+        assert!(
+            child
+                .try_wait()
+                .expect("child wait must succeed")
+                .is_none(),
+            "child must still be running before job drop"
+        );
         drop(job);
         assert_terminated(&mut child);
         assert_current_process_alive();
@@ -114,6 +121,13 @@ mod tests {
         let mut child = spawn_long_running();
         job.assign(child.as_raw_handle())
             .expect("child assignment must succeed");
+        assert!(
+            child
+                .try_wait()
+                .expect("child wait must succeed")
+                .is_none(),
+            "child must still be running before job close"
+        );
         job.close();
         assert_terminated(&mut child);
         assert_current_process_alive();
