@@ -664,6 +664,10 @@ test('PR CI expanded Rust lanes keep the docs-only guard and exact commands', ()
   const guard =
     "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')";
   const rustToolchain = 'dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca';
+  const nshManifest = readFileSync(join(ROOT, 'crates/agents-hub-nshm/Cargo.toml'), 'utf8');
+  const nshCoreMatch = /^\s*nsh-core\s*=\s*"([^"]+)"/m.exec(nshManifest);
+  assert.ok(nshCoreMatch, 'crates/agents-hub-nshm/Cargo.toml must pin nsh-core');
+  const nshVersion = `v${nshCoreMatch[1]}`;
   const lanes = [
     {
       name: 'msrv',
@@ -705,7 +709,7 @@ test('PR CI expanded Rust lanes keep the docs-only guard and exact commands', ()
         'CARGO_PROFILE_DEV_DEBUG: "0"',
         'RUSTFLAGS: "-C link-arg=-fuse-ld=mold"',
         'tool: mold',
-        'NSH_VERSION: "v0.10.1"',
+        `NSH_VERSION: "${nshVersion}"`,
         'NSH_ARCHIVE_SHA256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6"',
         'https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset',
         "printf '%s  %s\\n' \"$NSH_ARCHIVE_SHA256\" \"$archive\" | sha256sum -c -",
@@ -955,7 +959,8 @@ test('the Nix workflow validates the locked flake and can generate a lock artifa
   assert.ok(workflow.includes('update_lock:'));
   assert.match(workflow, /type: boolean\n\s+default: false/);
   assert.ok(workflow.includes('nix flake lock'));
-  assert.ok(workflow.includes('nix flake metadata --locked --json'));
+  assert.ok(workflow.includes('nix flake metadata --no-update-lock-file --no-write-lock-file --json'));
+  assert.ok(workflow.includes('git diff --exit-code flake.lock'));
   assert.ok(workflow.includes('nix flake check --no-build'));
   assert.ok(workflow.includes("nix develop --command sh -c 'rustc --version && node --version'"));
   assert.ok(workflow.includes('path: flake.lock'));
