@@ -188,12 +188,15 @@ fn create_run_dir() -> Result<PathBuf, Refused> {
     for _ in 0..100 {
         let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = base.join(format!("dsh-attempt-{}-{nonce}", std::process::id()));
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
-        }
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1617,6 +1620,7 @@ impl Session for DshSession {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn verified_script(dir: &Path, name: &str, body: &str) -> VerifiedRuntime {
         let path = dir.join(name);
         std::fs::write(&path, body).expect("write script");
@@ -1761,6 +1765,7 @@ other:
         assert_eq!(parse_dsh_default_model("id: unrelated\n"), None);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resolve_model_uses_caller_pair_without_dump_config() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1778,6 +1783,7 @@ other:
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resolve_model_falls_back_to_dump_config_and_merges_partial_selection() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1816,6 +1822,7 @@ EOF
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn resolve_model_returns_sanitized_probe_failed_on_dump_config_errors() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1848,6 +1855,7 @@ EOF
         assert!(error.message.contains("timed out"));
     }
 
+    #[cfg(unix)]
     const UUID_V4_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 if "--dump-config" in sys.argv:
@@ -1878,6 +1886,7 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "method": "session.status", "params": {"sessionId": session_id, "status": "idle"}}), flush=True)
 "#;
 
+    #[cfg(unix)]
     fn assert_uuid_v4(value: &str) {
         assert_eq!(value.len(), 36, "{value}");
         let bytes = value.as_bytes();
@@ -1898,6 +1907,7 @@ for line in sys.stdin:
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn probe_reports_unobserved_host_auth() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1911,6 +1921,7 @@ for line in sys.stdin:
         assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn consecutive_session_opens_mint_distinct_uuid_v4_ids() {
         let dir = tempfile::tempdir().expect("temp dir");

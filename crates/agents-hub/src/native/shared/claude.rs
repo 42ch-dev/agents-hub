@@ -922,6 +922,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn spawn_failure_removes_private_mcp_config() {
         #[cfg(unix)]

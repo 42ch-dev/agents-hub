@@ -778,7 +778,8 @@ pub fn same_transport(a: &Transport, b: &Transport) -> bool {
     }
 }
 
-#[cfg(test)]
+// All tests here admit runtimes through Unix trust checks (`/bin/sh` or verified scripts).
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::classify;

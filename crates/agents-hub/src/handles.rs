@@ -216,7 +216,8 @@ fn validate_mode(metadata: &fs::Metadata, _uid: u32) -> Result<(), String> {
     if !metadata.is_file() {
         return Err("not a regular file".to_owned());
     }
-    Ok(())
+    // Non-Unix owner and ACL trust is not implemented; fail closed instead.
+    Err("unsupported executable trust on non-Unix platforms".to_owned())
 }
 
 #[cfg(unix)]
@@ -478,6 +479,7 @@ mod tests {
         }]
     }
 
+    #[cfg(unix)]
     #[test]
     fn registry_resolves_revalidates_and_invalidates_issued_handles() {
         use std::fs;
@@ -577,6 +579,24 @@ mod tests {
             )
             .expect_err("missing file")
             .code,
+            Refusal::UntrustedFile
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn verify_rejects_regular_files_where_trust_is_unsupported() {
+        use std::fs;
+
+        use super::{Refusal, VerifiedRuntime};
+
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let regular = directory.path().join("executable");
+        fs::write(&regular, b"#!/bin/sh\n").expect("write fixture");
+        assert_eq!(
+            VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &regular)
+                .expect_err("regular file trust is unsupported")
+                .code,
             Refusal::UntrustedFile
         );
     }
