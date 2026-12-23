@@ -1266,9 +1266,10 @@ async fn probe_and_session_capabilities_are_honest() {
     assert!(
         probe_methods
             .iter()
-            .all(|method| matches!(*method, "initialize" | "initialized")),
+            .all(|method| matches!(*method, "initialize" | "initialized" | "account/read")),
         "probe issued unexpected requests: {probe_methods:?}"
     );
+    assert!(probe_methods.contains(&"account/read"));
     assert!(!probe_requests.contains("model/list"));
     assert!(!probe_requests.contains("thread/start"));
     assert_eq!(
@@ -1331,6 +1332,128 @@ async fn probe_and_session_capabilities_are_honest() {
         Refusal::Unsupported
     );
     session.close().await.expect("close");
+}
+
+const ACCOUNT_SENTINELS: [&str; 5] = [
+    "sentinel-email@example.invalid",
+    "sentinel-user-id-7f3a",
+    "sentinel-account-id-91c2",
+    "sentinel-codex-token",
+    "/Users/sentinel-private/.codex/auth.json",
+];
+const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "Codex host authentication is unavailable; run codex login or configure credentials in Codex's own host configuration or the caller environment";
+
+fn assert_no_account_sentinels(text: &str, context: &str) {
+    for sentinel in ACCOUNT_SENTINELS {
+        assert!(
+            !text.contains(sentinel),
+            "{context} leaked {sentinel}: {text}"
+        );
+    }
+}
+
+fn assert_account_refusal_sanitized(refusal: &Refused, context: &str) {
+    assert_eq!(refusal.code, Refusal::HostAuthUnavailable, "{context}");
+    assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE, "{context}");
+    assert!(refusal.source.is_none(), "{context}");
+    assert_no_account_sentinels(&format!("{refusal}"), context);
+    assert_no_account_sentinels(&format!("{refusal:?}"), context);
+    assert_error_chain_redacted(refusal, &ACCOUNT_SENTINELS);
+}
+
+fn recorded_request_methods(fixture: &Fixture) -> Vec<String> {
+    fs::read_to_string(fixture.home.join("requests"))
+        .expect("fixture requests")
+        .lines()
+        .map(|line| line.split_whitespace().next().expect("request method").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn codex_account_read_branches_are_honest_through_probe() {
+    let _lock = lock_env();
+    for (plan, expected) in [
+        ("account-ready", Ok(HostAuthStatus::Ready)),
+        ("account-unavailable", Err(Refusal::HostAuthUnavailable)),
+        ("account-custom", Ok(HostAuthStatus::Unobserved)),
+        ("account-unsupported", Ok(HostAuthStatus::Unobserved)),
+    ] {
+        let fixture = Fixture::new(plan);
+        let _env = FixtureEnv::set(&fixture, plan);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let result = CodexDriver
+            .probe(&runtime, &registry, SessionProfile::Agentic)
+            .await;
+        let methods = recorded_request_methods(&fixture);
+        assert!(
+            methods.iter().any(|method| method == "account/read"),
+            "{plan}: probe did not issue account/read: {methods:?}"
+        );
+        match expected {
+            Ok(status) => {
+                let report = result.expect(plan);
+                assert_eq!(report.host_auth, status, "{plan}");
+                assert_no_account_sentinels(&format!("{report:?}"), plan);
+            }
+            Err(code) => {
+                let refusal = result.err().expect(plan);
+                assert_eq!(refusal.code, code, "{plan}");
+                assert_account_refusal_sanitized(&refusal, plan);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_account_read_branches_are_honest_through_open() {
+    let _lock = lock_env();
+    for (plan, expected) in [
+        ("account-ready", Ok(())),
+        ("account-unavailable", Err(Refusal::HostAuthUnavailable)),
+        ("account-custom", Ok(())),
+        ("account-unsupported", Ok(())),
+    ] {
+        let fixture = Fixture::new(plan);
+        let _env = FixtureEnv::set(&fixture, plan);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let result = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone()),
+            )
+            .await;
+        let methods = recorded_request_methods(&fixture);
+        assert!(
+            methods.iter().any(|method| method == "account/read"),
+            "{plan}: open did not issue account/read: {methods:?}"
+        );
+        match expected {
+            Ok(()) => {
+                let session = result.expect(plan);
+                assert!(
+                    methods.iter().any(|method| method == "thread/start"),
+                    "{plan}: open skipped thread/start: {methods:?}"
+                );
+                session.close().await.expect("close");
+            }
+            Err(code) => {
+                let refusal = result.err().expect(plan);
+                assert_eq!(refusal.code, code, "{plan}");
+                assert_account_refusal_sanitized(&refusal, plan);
+                assert!(
+                    !methods.iter().any(|method| method == "model/list"),
+                    "{plan}: open listed models after auth refusal: {methods:?}"
+                );
+                assert!(
+                    !methods.iter().any(|method| method == "thread/start"),
+                    "{plan}: open started a thread after auth refusal: {methods:?}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
