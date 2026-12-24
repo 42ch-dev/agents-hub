@@ -278,6 +278,20 @@ export function loopbackHelperCopy(): string {
 
 export type CatalogProviderEntry = { index: number; provider: ProviderView };
 
+function catalogProviderMatches(provider: ProviderView, needle: string): boolean {
+  return (
+    provider.id.toLowerCase().includes(needle) ||
+    (provider.displayName?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+function catalogModelMatches(model: ModelView, needle: string): boolean {
+  return (
+    model.modelId.toLowerCase().includes(needle) ||
+    (model.displayName?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
 export function filteredCatalogProviderEntries(
   catalog: ModelCatalogView,
   query: string,
@@ -286,10 +300,10 @@ export function filteredCatalogProviderEntries(
   if (!needle) return catalog.providers.map((provider, index) => ({ index, provider }));
   const result: CatalogProviderEntry[] = [];
   catalog.providers.forEach((provider, index) => {
-    const providerMatch = provider.id.toLowerCase().includes(needle);
+    const providerMatch = catalogProviderMatches(provider, needle);
     const models = providerMatch
       ? provider.models
-      : provider.models.filter((model) => model.modelId.toLowerCase().includes(needle));
+      : provider.models.filter((model) => catalogModelMatches(model, needle));
     if (providerMatch || models.length > 0) {
       result.push({ index, provider: { ...provider, models } });
     }
@@ -303,6 +317,6 @@ export function filteredCatalogProviders(catalog: ModelCatalogView, query: strin
 
 export function catalogProviderCount(provider: ProviderView, query: string): number {
   const needle = query.trim().toLowerCase();
-  if (!needle || provider.id.toLowerCase().includes(needle)) return provider.models.length;
-  return provider.models.filter((model) => model.modelId.toLowerCase().includes(needle)).length;
+  if (!needle || catalogProviderMatches(provider, needle)) return provider.models.length;
+  return provider.models.filter((model) => catalogModelMatches(model, needle)).length;
 }

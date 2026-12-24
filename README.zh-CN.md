@@ -113,7 +113,7 @@ try {
 
 - **内核不处理凭据。** 内核从不读取、映射、注入或记录 provider API key 和凭据环境变量值。harness 使用自身的已存储登录信息或继承的环境变量完成认证。识别出的认证失败返回经过脱敏的 `HOST_AUTH_UNAVAILABLE` 拒绝，`Refused.message` 不复制子进程输出。
 - **继承调用方进程环境。** 生产驱动子进程原样继承调用方进程环境，不调用 `env_clear()`，也不按白名单清洗变量。在 Native Shell 应用中，这种继承不受 `nsh.json` 中 JavaScript `process.env` 白名单过滤。调用方需要在启动前控制进程持有的环境变量。
-- **封闭的权限模式。** 默认的 `DenyAll` 拒绝驱动转发的每个权限请求。ACP 在 `Default` 下选择拒绝选项（没有拒绝选项时取消请求），默认拒绝（fail-closed）。Codex 设置 `approval_policy: OnRequest`，在 `DenyAll` 和 `Default` 下都会拒绝请求。只有 `AllowAll` 会批准 Codex 权限请求。`acp`、`claude` 和 `codex` 声明了 `permission_policy` 并路由权限决策；不路由权限策略的驱动（`dsh`、`omp-rpc`、`omp-structured-shot` 和 `pi-rpc`）保留宿主或 SDK 默认行为，并拒绝 `AllowAll`。
+- **封闭的权限模式。** 默认的 `DenyAll` 拒绝驱动转发的每个权限请求。ACP 在 `Default` 下选择拒绝选项（没有拒绝选项时取消请求），默认拒绝（fail-closed）。Codex 设置 `approval_policy: OnRequest`，在 `DenyAll` 和 `Default` 下都会拒绝请求。Claude 在 `DenyAll` 和 `Default` 下同样会拒绝权限请求。只有 `AllowAll` 会批准 Codex 或 Claude 权限请求。`acp`、`claude` 和 `codex` 声明了 `permission_policy` 并路由权限决策；不路由权限策略的驱动（`dsh`、`omp-rpc`、`omp-structured-shot` 和 `pi-rpc`）保留宿主或 SDK 默认行为，并拒绝 `AllowAll`。
 
 完整规则见[凭据与进程环境策略](docs/concepts-and-security.md#credentials-and-process-environment)和[权限模式说明](docs/concepts-and-security.md#permission-modes)。
 
@@ -125,7 +125,7 @@ try {
 - 按顺序流式输出 `text`、`thought`、`tool_call`、`tool_call_update` 与 `status` 帧。模型和工具载荷原样传递，Native Shell 边界只校验不透明元数据。
 - 支持单一整体 turn 超时限制（`SessionOptions.timeout` 或 `timeoutMs`）、协作式取消、带 `ReclaimProof` 的进程树监督回收，以及未回收进程树的同步 `Drop` 强制清理保护。
 - `pure_reasoning` 会话要求调用方授权目标，并在提示词写入前执行 8 步前置检查；任何不匹配都会拒绝执行且不写入提示词（fail-closed）。
-- 使用单一失败通道：Rust 返回 `Result::Err(Refused)`，Native Shell 拒绝 Promise。另提供 `inspect_profile` / `inspect_profile_binding`、一次性 `run_once` / `runOnce`、只读模型目录、模型与 provider 选择（`supports_model_provider` / `supportsModelProvider`）、resume、MCP 注入和自定义 ACP agent 注册。
+- 使用单一失败通道：Rust 返回 `Result::Err(Refused)`，Native Shell 拒绝 Promise。另提供 `inspect_profile` / `inspect_profile_binding`、一次性 `run_once` / `runOnce`、分层模型目录发现（分级目录 `catalog`、`default_only`、`session_advertised` 与 `unavailable`，其中 `default_only` 仍列出默认模型；区分真实 provider（`kind: "real"`）与 `host_managed` provider）、模型与 provider 选择（`supports_model_selection` / `supportsModelSelection` 与 `supports_model_provider` / `supportsModelProvider`）、resume、MCP 注入和自定义 ACP agent 注册。
 - `FrameSink` 已为闭包、`()`、`Vec<TurnFrame>` 以及 `Mutex` 或 `Arc<Mutex<Vec<TurnFrame>>>` 实现，不要求 `Sync`。
 
 ## 非目标

@@ -142,7 +142,11 @@ export async function lookupPullRequest({
   if (!Array.isArray(pulls)) {
     return null;
   }
-  const pull = pulls.find((entry) => Number.isInteger(entry?.number));
+  const candidates = pulls.filter((entry) => Number.isInteger(entry?.number));
+  const pull =
+    candidates.find((entry) => entry.merge_commit_sha === sha) ??
+    candidates.find((entry) => Boolean(entry.merged_at)) ??
+    candidates[0];
   return pull ? pull.number : null;
 }
 

@@ -10,6 +10,7 @@ import {
 } from "../../helpers/capabilities";
 import { entryProfiles, frameDetail, isFixtureEntry, zeroCostBlock } from "../../helpers/format";
 import type { Profile } from "../../helpers/format";
+import { effectiveProviderOverride } from "../../store/create-store";
 import type { WorkbenchStore } from "../../store/create-store";
 import { styles } from "../../theme/styles";
 import { CopyTooltip } from "../common/CopyTooltip";
@@ -61,7 +62,8 @@ export function Console(props: { store: WorkbenchStore }) {
     const effective = store.effectiveConsent();
     const modelId = effective.modelId.trim();
     if (!modelId) return t("console.modelOverrideNone");
-    const provider = binding.supportsModelProvider ? effective.provider.trim() : "";
+    const provider =
+      effectiveProviderOverride(binding, store.catalog(), effective.provider) ?? "";
     const model = provider ? `${provider}/${modelId}` : modelId;
     return t("console.modelOverride", { model });
   }

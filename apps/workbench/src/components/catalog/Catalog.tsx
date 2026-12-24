@@ -246,19 +246,26 @@ export function Catalog(props: { store: WorkbenchStore }) {
 
   function catalogStatusLabel(): string {
     if (selectedRuntime() === null) return t("catalog.statusUnavailable");
+    if (store.catalogLoading()) return t("catalog.statusLoading");
+    const refusal = store.catalogRefusal();
+    if (refusal)
+      return refusal.code === "UNSUPPORTED"
+        ? t("catalog.statusUnsupported")
+        : t("catalog.statusRefused");
     const tier = selectedAdaptationRow()?.catalogTier;
     if (tier === "default_only" || tier === "session_advertised" || tier === "unavailable")
       return catalogTierLabel(tier);
-    if (catalogUnsupported()) return t("catalog.statusUnsupported");
     return t("catalog.statusReady");
   }
 
-  function catalogStatusTone(): "warn" | "bad" | "good" {
+  function catalogStatusTone(): "neutral" | "warn" | "bad" | "good" {
     if (selectedRuntime() === null) return "warn";
+    if (store.catalogLoading()) return "neutral";
+    if (store.catalogRefusal()) return "bad";
     const tier = selectedAdaptationRow()?.catalogTier;
     if (tier === "default_only" || tier === "session_advertised" || tier === "unavailable")
       return "warn";
-    return catalogUnsupported() ? "bad" : "good";
+    return "good";
   }
 
   function targetSource(): string {
@@ -319,14 +326,27 @@ export function Catalog(props: { store: WorkbenchStore }) {
         />
       );
     }
-    if (
-      selectedAdaptationRow()?.catalogAvailable === false &&
-      selectedAdaptationRow()?.catalogTier !== "default_only"
-    ) {
+    if (store.catalogLoading()) {
       return (
         <CopyTooltip
           title={() => t("catalog.refreshUnavailable")}
-          lines={() => [t("catalog.unsupported")]}
+          lines={() => [t("catalog.refreshLoadingTooltip")]}
+        />
+      );
+    }
+    if (catalogUnsupported()) {
+      return (
+        <CopyTooltip
+          title={() => t("catalog.refreshUnavailable")}
+          lines={() => [t("catalog.refreshUnsupportedTooltip")]}
+        />
+      );
+    }
+    if (store.sessionOpen() || store.opening() || store.closing()) {
+      return (
+        <CopyTooltip
+          title={() => t("catalog.refreshUnavailable")}
+          lines={() => [t("catalog.refreshSessionOpenTooltip")]}
         />
       );
     }
@@ -352,7 +372,9 @@ export function Catalog(props: { store: WorkbenchStore }) {
                   ? styles.tagWarn
                   : catalogStatusTone() === "bad"
                     ? styles.tagBad
-                    : styles.tagGood,
+                    : catalogStatusTone() === "good"
+                      ? styles.tagGood
+                      : styles.tagNeutral,
               ]}
             >
               <Text
@@ -363,7 +385,9 @@ export function Catalog(props: { store: WorkbenchStore }) {
                     ? styles.tagTextWarn
                     : catalogStatusTone() === "bad"
                       ? styles.tagTextBad
-                      : styles.tagTextGood,
+                      : catalogStatusTone() === "good"
+                        ? styles.tagTextGood
+                        : styles.tagTextNeutral,
                 ]}
               >
                 {catalogStatusLabel()}
@@ -659,9 +683,33 @@ export function Catalog(props: { store: WorkbenchStore }) {
           <View style={styles.catalogDestination}>
             <If when={!current().customizable}>
               {() => (
-                <Text testID="catalog-readonly" style={styles.muted}>
-                  {catalogReadonlyCopy(current().readonlyReason ?? null)}
-                </Text>
+                <View>
+                  <If when={current().readonlyReason != null}>
+                    {() => (
+                      <Text testID="catalog-readonly" style={styles.muted}>
+                        {catalogReadonlyCopy(current().readonlyReason ?? null)}
+                      </Text>
+                    )}
+                  </If>
+                  <If when={store.hasEditableDestination()}>
+                    {() => (
+                      <Text
+                        testID={
+                          current().readonlyReason != null
+                            ? "catalog-readonly-override-hint"
+                            : "catalog-readonly"
+                        }
+                        style={styles.muted}
+                      >
+                        {t(
+                          store.destinationFieldEditable("provider")
+                            ? "catalog.readonlyOverrideHint"
+                            : "catalog.readonlyOverrideHintModelOnly",
+                        )}
+                      </Text>
+                    )}
+                  </If>
+                </View>
               )}
             </If>
             <If when={current().customizable}>

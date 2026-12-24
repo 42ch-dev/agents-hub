@@ -130,6 +130,26 @@ export interface WorkbenchStore {
 const PROFILE_PREFERENCE: Profile[] = ["agentic", "pure_reasoning", "structured_shot"];
 const LOOPBACK_PROFILE_PREFERENCE: Profile[] = ["pure_reasoning", "agentic", "structured_shot"];
 
+function providerOverridePermitted(
+  binding: ProfileBindingView | null | undefined,
+  catalog: ModelCatalogView | null | undefined,
+): boolean {
+  if (!binding || binding.supportsModelProvider !== true) return false;
+  if (catalog && !catalog.providers.some((row) => row.kind === "real")) return false;
+  return true;
+}
+
+export function effectiveProviderOverride(
+  binding: ProfileBindingView | null | undefined,
+  catalog: ModelCatalogView | null | undefined,
+  provider: string,
+): string | null {
+  if (!providerOverridePermitted(binding, catalog)) return null;
+  const trimmed = provider.trim();
+  if (trimmed === "" || trimmed === "host_managed") return null;
+  return trimmed;
+}
+
 async function openWorkbenchHub(): Promise<AgentsHub> {
   if (appInfo().development || host.params.devBackend === true) {
     return DevAgentsHub.open();
@@ -241,42 +261,11 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     return catalog()?.customizable === true && customize();
   }
 
-  function providerOverrideCatalog(): ModelCatalogView | null {
-    const current = catalog();
-    if (!current || catalogRefusal() !== null) return null;
-    const adaptation = selectionAdaptationFor(discovery(), selected());
-    if (
-      adaptation?.catalogTier !== "catalog" &&
-      adaptation?.catalogTier !== "default_only"
-    ) {
-      return null;
-    }
-    return current.providers.some(
-      (row) => row.kind === "real" && row.id !== "host_managed" && row.id !== current.harnessId,
-    )
-      ? current
-      : null;
-  }
-
-  function forwardableProvider(value: string): string | null {
-    const current = providerOverrideCatalog();
-    const provider = value.trim();
-    if (!current || provider === "") return null;
-    const match = current.providers.find(
-      (row) =>
-        row.kind === "real" &&
-        row.id !== "host_managed" &&
-        row.id !== current.harnessId &&
-        row.id === provider,
-    );
-    return match ? match.id : null;
-  }
-
   function destinationFieldEditable(field: keyof DestinationView): boolean {
-    if (field === "api" || field === "baseUrl") return inputsEditable();
-    if (field !== "modelId" && field !== "provider") return false;
     const runtime = selectedRuntime();
     if (!runtime || sessionOpen() || opening() || closing()) return false;
+    if (field === "api" || field === "baseUrl") return inputsEditable();
+    if (field !== "modelId" && field !== "provider") return false;
     if (mode() !== "real") return false;
     const currentProfile = profile();
     if (currentProfile !== "agentic" && currentProfile !== "structured_shot") return false;
@@ -287,7 +276,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     );
     if (binding?.supportsModelSelection !== true) return false;
     if (field === "modelId") return true;
-    return binding.supportsModelProvider === true && providerOverrideCatalog() !== null;
+    return providerOverridePermitted(binding, catalog());
   }
 
   function hasEditableDestination(): boolean {
@@ -541,7 +530,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       setCatalog(null);
       setCatalogRefusal({ code: "UNSUPPORTED", message: t("catalog.unsupported") });
       setCustomize(false);
-      setOverride(null);
+      if (refresh) setOverride(null);
       if (nextMode === "loopback" && runtime.entry === "fixture-scripted") {
         setConsent(fixtureConsent());
       } else if (nextMode === "loopback") {
@@ -555,8 +544,10 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setCatalogLoading(true);
     setCatalogRefusal(null);
     setCatalog(null);
-    if (refresh) setCustomize(false);
-    setOverride(null);
+    if (refresh) {
+      setCustomize(false);
+      setOverride(null);
+    }
     const stillCurrent = () =>
       !disposed &&
       token === catalogToken &&
@@ -570,7 +561,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       if (!stillCurrent()) return;
       setCatalog(result);
       setCustomize(false);
-      setOverride(null);
+      if (refresh) setOverride(null);
       if (nextMode === "loopback") {
         setConsent(runtime.entry === "fixture-scripted" ? fixtureConsent() : loopbackDefaults());
       }
@@ -579,7 +570,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       setCatalog(null);
       setCatalogRefusal(toRefusal(error));
       setCustomize(false);
-      setOverride(null);
+      if (refresh) setOverride(null);
       if (nextMode === "loopback" && runtime.entry === "fixture-scripted") {
         setConsent(fixtureConsent());
       } else if (nextMode === "loopback") {
@@ -802,7 +793,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       const binding = bindingForProfile(adaptation, requestedProfile, effectiveBindingId);
       const effective = effectiveConsent();
       const modelId = effective.modelId.trim();
-      const provider = binding?.supportsModelProvider ? forwardableProvider(effective.provider) : null;
+      const provider = effectiveProviderOverride(binding, catalog(), effective.provider);
       if (binding?.supportsModelSelection && modelId !== "") {
         contract.model = provider !== null ? { provider, modelId } : { modelId };
       }

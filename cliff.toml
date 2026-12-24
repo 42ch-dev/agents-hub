@@ -20,9 +20,10 @@ body = """
 ### {{ group | striptags | trim }}
 
 {% for commit in commits -%}
+{% set subject = commit.message | split(pat="\n") | first | trim %}\
 - {% if commit.scope %}**{{ commit.scope }}:** {% endif %}\
-{{ commit.message | split(pat="\n") | first | trim | upper_first }}\
-{% if commit.links %} ({% for link in commit.links %}[{{ link.text }}]({{ link.href }}){% if not loop.last %}, {% endif %}{% endfor %}){% else %}{% if get_env(name="AGENTS_HUB_PR_LINKS", default="") == "1" and not (commit.message is containing("](<REPO>/pull/")) %}<!-- pr-link:{{ commit.id }} -->{% endif %}{% endif %}
+{{ subject | upper_first }}\
+{% if commit.links %} ({% for link in commit.links %}[{{ link.text }}]({{ link.href }}){% if not loop.last %}, {% endif %}{% endfor %}){% else %}{% if get_env(name="AGENTS_HUB_PR_LINKS", default="") == "1" and not (subject is containing("](<REPO>/pull/")) %}<!-- pr-link:{{ commit.id }} -->{% endif %}{% endif %}
 {% endfor -%}
 {% endfor %}
 """
