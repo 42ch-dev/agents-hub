@@ -237,10 +237,10 @@ pub(crate) fn safe_catalog_text(value: &str) -> bool {
     value.split_whitespace().all(|part| {
         let part = part
             .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.'));
-        !part.is_empty()
-            && !catalog_userinfo_like(part)
-            && !catalog_credential_prefixed(part)
-            && !catalog_credential_word(part)
+        part.is_empty()
+            || (!catalog_userinfo_like(part)
+                && !catalog_credential_prefixed(part)
+                && !catalog_credential_word(part))
     })
 }
 
@@ -1017,6 +1017,9 @@ mod tests {
         assert!(safe_catalog_text("gpt-token gateway"));
         assert!(safe_catalog_text("A model with punctuation, too."));
         assert!(safe_catalog_text("Claude 3.5 Sonnet (latest)"));
+        assert!(safe_catalog_text("Model & Co"));
+        assert!(safe_catalog_text("Kimi · K2"));
+        assert!(safe_catalog_text("Acme — Fast"));
         let too_long = "a".repeat(513);
         for value in [
             "",

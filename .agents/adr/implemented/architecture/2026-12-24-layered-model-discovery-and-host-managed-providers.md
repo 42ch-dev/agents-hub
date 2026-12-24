@@ -324,8 +324,11 @@ and produce `ModelCatalog::readonly(CatalogSource::CliRecipe, providers, readonl
 `goose` declare no recipe until their real output is verified; the schema
 accepts one without a code change.
 
-Each parser turns bounded stdout into providers, and an output that has content
-but no recognizable entry is `PROTOCOL_ERROR`:
+Each parser turns bounded stdout into providers. Structurally malformed content
+— content with no recognizable header or shape — is `PROTOCOL_ERROR`, while
+structurally recognizable entries rejected by the safety filters may yield an
+empty provider list that the recipe runner treats as fall-through (pinned for
+unsafe-only opencode output in the `catalog/cli.rs` tests).
 
 | Parser | Input shape | Providers |
 |---|---|---|
@@ -351,9 +354,11 @@ hub's entry points for the two built-in recipes.
 `CatalogCwd` and its imports. The runner keeps its bounds and reclaim contract:
 a fresh private `CatalogCwd` working directory, the inherited caller
 environment with no `env_clear()` and no allowlist, `stdin` null, a 10 s
-deadline, a 2 s wait after reclaim, at most 4 MiB of stdout and 4096 lines, a
-`ReclaimProof` on every exit path, and a failed proof taking precedence while
-keeping the primary refusal as its cause.
+deadline, a 2 s wait after reclaim, at most 4 MiB of stdout, a `ReclaimProof` on
+every exit path, and a failed proof taking precedence while keeping the primary
+refusal as its cause. The 4 MiB stdout cap applies to every recipe; the
+4096-line cap is parser-specific for the line-oriented parsers, and
+`json_provider_models` has only the byte cap.
 
 stderr is read only when a recipe declares `auth_error_markers`, and then piped
 and drained to at most 64 KiB. It exists only to classify one failure: when the
@@ -405,22 +410,28 @@ a missing `default_provider` becomes the first `Real` provider with
 `is_default`. A `HostManaged` provider never supplies `default_provider`.
 
 `safe_catalog_name` and `safe_catalog_authority` now use one credential rule,
-the one `safe_catalog_model_id` already used: a credential prefix (`sk-`,
-`ghp_`, `AKIA`, `ASIA`, `AIza`, `ya29.`, `eyJ`, Slack and GitHub token prefixes),
+the one `safe_catalog_model_id` already used: a credential prefix
+(`sk-proj-`, `sk-ant-`, or any `sk-` form whose segment is at least 20 bytes;
+`ghp_`, `AKIA`, `ASIA`, `AIza`, `ya29.`, `eyJ`, Slack and GitHub token
+prefixes),
 a credential word or pair (`apikey`, `accesstoken`, `api key`, `access token`,
 `auth key`, `secret`, `password`, `credential`, `bearer`, `authorization`), a
 compact form that is exactly `token`, `auth` or `key` (`to-ken`, `pass.word`,
 `be-arer` included), or a high-entropy run — 48 or more alphanumerics of any
 case, or 32 or more that mix upper case, lower case and digits. A word that is
 part of a longer name (`gpt-token`, `auth0-model`, `keygen`,
-`my-auth-gateway`) and a lowercase-only run of 32–47 alphanumerics pass. The
-structural rules, `safe_catalog_model_id`, and the path, authority and query
-rules of `safe_catalog_base_url` keep `catalog_strict_credential_like`: an
-authority or path segment equal to `token`, `auth` or `key`, userinfo, a
-credential-shaped query value and the sensitive query keys (`sig`, `key`,
-`apikey`, `token`, `accesstoken`, `authtoken`, `secret`, `auth`,
-`authorization`, `password`, `passwd`, `credential`, `credentials`) are still
-refused.
+`my-auth-gateway`) and a lowercase-only run of 32–47 alphanumerics pass.
+`safe_catalog_model_id` uses the same non-strict credential rule plus its
+userinfo and `/` segment checks (each segment, and each `:`/`@` part inside it,
+must pass `catalog_credential_like`), not `catalog_strict_credential_like`:
+`gpt-token` passes as a model id. The path and query rules of
+`safe_catalog_base_url` keep `catalog_strict_credential_like` (path segments
+apply the credential prefix and strict credential-word checks, query values
+apply `catalog_strict_credential_like`): an authority or path segment equal to
+`token`, `auth` or `key`, userinfo, a credential-shaped query value and the
+sensitive query keys (`sig`, `key`, `apikey`, `token`, `accesstoken`,
+`authtoken`, `secret`, `auth`, `authorization`, `password`, `passwd`,
+`credential`, `credentials`) are still refused.
 
 **8. Source vocabulary.** `CatalogSource` keeps its four variants and literals
 and gains three:

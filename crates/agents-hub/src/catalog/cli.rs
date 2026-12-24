@@ -638,6 +638,7 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
     let mut providers: Vec<(String, Vec<ModelInfo>, BTreeSet<String>)> = Vec::new();
     let mut provider_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut saw_content = false;
+    let mut saw_rows = false;
     for (index, raw_line) in text.lines().enumerate() {
         if index >= MAX_CLI_LINES {
             return Err(protocol_error("pi catalog output exceeded line cap"));
@@ -661,6 +662,7 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             columns = Some(tokens);
             continue;
         };
+        saw_rows = true;
         let field = |position: usize| -> &str {
             let Some((start, _)) = header.get(position) else {
                 return "";
@@ -710,6 +712,9 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         return Err(protocol_error(
             "pi catalog output has no model table header",
         ));
+    }
+    if providers.is_empty() && saw_rows {
+        return Err(protocol_error("pi catalog output has no valid models"));
     }
     Ok(providers
         .into_iter()
@@ -1048,6 +1053,14 @@ deepseek       bad model                 1M       1M       no        no\n";
             .expect("header only")
             .is_empty()
         );
+        let error = parse_pi_list_models(
+            b"provider       model                     context  max-out  thinking  images\n\
+bad provider   model-x                   1M       1M       no        yes\n\
+deepseek       bad model                 1M       1M       no        no\n",
+        )
+        .expect_err("invalid rows");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.message, "pi catalog output has no valid models");
         for input in [
             &b"No models available. Use /login\n"[..],
             &b"some\ttable\n"[..],
