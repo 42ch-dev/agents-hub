@@ -5003,7 +5003,7 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
       {
         runtime: "pi",
         tier: "Unavailable",
-        status: "Unsupported",
+        status: "Unavailable",
         reason: "This catalog source is not supported by the driver.",
       },
       {
@@ -5015,7 +5015,7 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
       {
         runtime: "claude",
         tier: "Unavailable",
-        status: "Unsupported",
+        status: "Unavailable",
         reason: "The runtime protocol has no model listing method.",
       },
     ];
@@ -5055,6 +5055,11 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
     );
     expect(app.accessibility("id:catalog-status")?.name).toBe("仅默认模型");
     expect(app.accessibility("id:catalog-reason")?.name).toBe("此绑定未配置目录读取配方。");
+    await app.press("id:runtime-claude");
+    await app.waitUntil(
+      () => app.accessibility("id:catalog-status")?.name === "不可用",
+      { timeout: 5_000 },
+    );
   } finally {
     if (app.shows("id:language-en")) await app.press("id:language-en");
   }

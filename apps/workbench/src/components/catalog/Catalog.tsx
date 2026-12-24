@@ -243,16 +243,17 @@ export function Catalog(props: { store: WorkbenchStore }) {
   function catalogStatusLabel(): string {
     if (selectedRuntime() === null) return t("catalog.statusUnavailable");
     const tier = selectedAdaptationRow()?.catalogTier;
-    if (tier === "default_only" || tier === "session_advertised") return catalogTierLabel(tier);
+    if (tier === "default_only" || tier === "session_advertised" || tier === "unavailable")
+      return catalogTierLabel(tier);
     if (catalogUnsupported()) return t("catalog.statusUnsupported");
-    if (tier === "unavailable") return t("catalog.statusUnavailable");
     return t("catalog.statusReady");
   }
 
   function catalogStatusTone(): "warn" | "bad" | "good" {
     if (selectedRuntime() === null) return "warn";
     const tier = selectedAdaptationRow()?.catalogTier;
-    if (tier === "default_only" || tier === "session_advertised") return "warn";
+    if (tier === "default_only" || tier === "session_advertised" || tier === "unavailable")
+      return "warn";
     return catalogUnsupported() ? "bad" : "good";
   }
 

@@ -132,8 +132,9 @@ any prior runtime handle, session results, catalog target, and loopback autofill
 - When `catalogAvailable` is `false` or `catalogRefusal.code` is `"UNSUPPORTED"`, the
   catalog browsing controls in the Provider and Model card (Refresh, Customize
   toggle, search, and provider/model picker) are disabled, and the card shows tier
-  and reason copy plus an `Unsupported`, `Default model only`, or `Session-advertised`
-  status tag. Supported manual `consent-modelId` input remains editable in Real mode,
+  and reason copy plus an `Unavailable`, `Default model only`, or `Session-advertised`
+  status tag (`Unsupported` only for an explicit `UNSUPPORTED` listing refusal).
+  Supported manual `consent-modelId` input remains editable in Real mode,
   while `consent-provider` is hidden (see below).
 
 ### Runtime inspector and probe
@@ -197,10 +198,10 @@ When a catalog source is known (`ModelCatalogView.source` or
 `id:catalog-reason` shows the localized `catalogReason` label (`catalog.reason.*`:
 `no_recipe`, `driver_not_registered`, `source_unsupported`, `runtime_unverified`, or
 `protocol_has_no_listing`) or the fallback `Unsupported` hint when `UNSUPPORTED` with
-no reason. `id:catalog-status` uses the tier/reason state: `default_only` and
-`session_advertised` render their tier label in warning tone; `UNSUPPORTED` refusals
-or `catalogAvailable: false` render the `Unsupported` tag; otherwise the card is
-`Ready` (or `Unavailable` with no selected runtime).
+no reason. `id:catalog-status` uses the tier/reason state: `default_only`,
+`session_advertised`, and `unavailable` render their tier label in warning tone;
+other `UNSUPPORTED` listing refusals render the `Unsupported` tag in error tone;
+otherwise the card is `Ready` (or `Unavailable` with no selected runtime).
 
 The `id:catalog-picker` master-detail picker has a provider rail on the left and model
 rows (`id:catalog-model-<provider>-<modelId>`) on the right. `id:catalog-search`
