@@ -89,6 +89,20 @@ fn readable_destination(value: &Value) -> Option<Destination> {
     destination.is_readable().then_some(destination)
 }
 
+/// Reads the `model` provider and id of a `get_state` snapshot as the default
+/// destination, ignoring optional fields that may be absent or unreadable.
+pub(crate) fn default_destination(state: &Value) -> Option<(String, String)> {
+    let model = object(state)?.get("model")?.as_object()?;
+    let provider = string_field(model, "provider")?;
+    let model_id = string_field(model, "id").or_else(|| string_field(model, "modelId"))?;
+    if !crate::catalog::safe_catalog_name(provider)
+        || !crate::catalog::safe_catalog_model_id(model_id)
+    {
+        return None;
+    }
+    Some((provider.to_owned(), model_id.to_owned()))
+}
+
 fn parse_session(state: &Value) -> Option<SessionSeal> {
     let snapshot = object(state)?;
     let system_prompt_len = snapshot
@@ -234,7 +248,7 @@ pub(crate) fn encode_prompt(pure: &PureReasoning) -> Result<String, Refused> {
 mod tests {
     use crate::{PureReasoning, Refusal};
 
-    use super::{check_prelude, encode_prompt, readable_base_url};
+    use super::{check_prelude, default_destination, encode_prompt, readable_base_url};
     use serde_json::json;
 
     fn consent() -> crate::Destination {
@@ -266,6 +280,29 @@ mod tests {
 
     fn models() -> serde_json::Value {
         json!({"models": [model("synthetic-model")]})
+    }
+
+    #[test]
+    fn default_destination_reads_only_safe_provider_and_model_id() {
+        assert_eq!(
+            default_destination(&state()),
+            Some(("loopback".to_owned(), "synthetic-model".to_owned()))
+        );
+        let model_id_alias = json!({"model": {"provider": "loopback", "modelId": "alias-model"}});
+        assert_eq!(
+            default_destination(&model_id_alias),
+            Some(("loopback".to_owned(), "alias-model".to_owned()))
+        );
+        for state in [
+            json!({}),
+            json!({"model": null}),
+            json!({"model": {"provider": "", "id": "synthetic-model"}}),
+            json!({"model": {"provider": "loopback", "id": ""}}),
+            json!({"model": {"provider": "bad provider", "id": "synthetic-model"}}),
+            json!({"model": {"provider": "loopback", "id": "../escape"}}),
+        ] {
+            assert_eq!(default_destination(&state), None, "{state}");
+        }
     }
 
     #[test]

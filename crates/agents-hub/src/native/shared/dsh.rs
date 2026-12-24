@@ -15,10 +15,10 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelSelection, ProbeReport,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, VerifiedRuntime,
+    DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ModelSelection, ProbeReport,
+    ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
+    Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use deepseek_harness_sdk::{
@@ -681,6 +681,23 @@ async fn dump_dsh_default_model_with_budget(
     })
 }
 
+async fn dump_dsh_catalog_with_budget(
+    verified: &VerifiedRuntime,
+    budget: Duration,
+) -> Result<ModelCatalog, Refused> {
+    let (provider, model) = dump_dsh_default_model_with_budget(verified, budget).await?;
+    let entry = ProviderInfo::new(
+        provider.clone(),
+        vec![ModelInfo::new(model.clone(), None, None).with_is_default(true)],
+    )
+    .with_is_default(true);
+    Ok(
+        ModelCatalog::customizable(CatalogSource::DshDumpConfig, vec![entry])
+            .with_default_provider(Some(provider))
+            .with_default_model(Some(model)),
+    )
+}
+
 async fn resolve_model(
     verified: &VerifiedRuntime,
     selection: Option<&ModelSelection>,
@@ -1119,16 +1136,17 @@ impl Driver for DshDriver {
     }
 
     fn supports_catalog(&self, source: CatalogSource) -> bool {
-        let _ = source;
-        false
+        matches!(source, CatalogSource::DshDumpConfig)
     }
 
     async fn list_models(
         &self,
-        _runtime: &RuntimeHandle,
-        _registry: &RuntimeRegistry,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        Err(Refusal::Unsupported.into())
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        dump_dsh_catalog_with_budget(&verified, DUMP_CONFIG_BUDGET).await
     }
 
     async fn probe(
@@ -2042,14 +2060,119 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn list_models_refuses_without_a_loopback_profile() {
+    async fn list_models_refuses_unknown_runtime_and_supports_only_dump_config() {
         let driver = DshDriver::new();
-        assert!(!driver.supports_catalog(CatalogSource::CodexModelList));
+        assert!(driver.supports_catalog(CatalogSource::DshDumpConfig));
+        for source in [
+            CatalogSource::CodexModelList,
+            CatalogSource::OmpRpcAvailableModels,
+            CatalogSource::KimiProviderList,
+            CatalogSource::OpencodeModels,
+            CatalogSource::PiRpcAvailableModels,
+            CatalogSource::CliRecipe,
+        ] {
+            assert!(!driver.supports_catalog(source), "{source:?}");
+        }
         let error = driver
             .list_models(&RuntimeHandle::mint(), &RuntimeRegistry::new())
             .await
-            .expect_err("production dsh has no catalog source");
-        assert_eq!(error.code, Refusal::Unsupported);
+            .expect_err("unregistered runtime refuses");
+        assert_eq!(error.code, Refusal::UnknownRuntime);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_models_lists_default_destination_without_credentials() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(
+            dir.path(),
+            "dsh-catalog",
+            r#"#!/bin/sh
+cat <<'EOF'
+- id: llm-deepseek
+  name: '@deepseek-ai/dsh-llm-deepseek-api-key'
+  config:
+    apiKey: sk-proj-sentinel-dsh-credential
+    baseURL: https://user:pass@private.example/v1
+- id: agent-default-model
+  config:
+    provider: fixture-provider
+    model: fixture-model
+EOF
+"#,
+        );
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let catalog = DshDriver::new()
+            .list_models(&runtime, &registry)
+            .await
+            .expect("dsh default catalog");
+        assert_eq!(catalog.source, CatalogSource::DshDumpConfig);
+        assert!(catalog.customizable);
+        assert_eq!(catalog.readonly_reason, None);
+        assert_eq!(
+            catalog.default_provider.as_deref(),
+            Some("fixture-provider")
+        );
+        assert_eq!(catalog.default_model.as_deref(), Some("fixture-model"));
+        assert_eq!(
+            catalog.providers,
+            vec![
+                ProviderInfo::new(
+                    "fixture-provider".to_owned(),
+                    vec![
+                        ModelInfo::new("fixture-model".to_owned(), None, None)
+                            .with_is_default(true)
+                    ],
+                )
+                .with_is_default(true)
+                .with_can_edit(true)
+            ]
+        );
+        let text = serde_json::to_string(&catalog).expect("catalog json");
+        for marker in [
+            "sentinel-dsh-credential",
+            "sk-proj-",
+            "apiKey",
+            "private.example",
+            "user:pass",
+        ] {
+            assert!(!text.contains(marker), "catalog leaked {marker}: {text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_catalog_refuses_timeout_and_failure_without_leaking() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let failing = verified_script(
+            dir.path(),
+            "dsh-catalog-fail",
+            "#!/bin/sh\necho 'sentinel-secret /private/path' >&2\nexit 1\n",
+        );
+        let error = dump_dsh_catalog_with_budget(&failing, Duration::from_secs(1))
+            .await
+            .expect_err("failed dump-config refuses");
+        assert_eq!(error.code, Refusal::ProbeFailed);
+        assert!(!error.message.contains("sentinel-secret"));
+        assert!(!error.message.contains("/private/path"));
+
+        let missing = verified_script(dir.path(), "dsh-catalog-missing", "#!/bin/sh\necho '[]'\n");
+        let error = dump_dsh_catalog_with_budget(&missing, Duration::from_secs(1))
+            .await
+            .expect_err("missing default model refuses");
+        assert_eq!(error.code, Refusal::ProbeFailed);
+
+        let hanging = verified_script(
+            dir.path(),
+            "dsh-catalog-hang",
+            "#!/bin/sh\nexec /bin/sleep 30\n",
+        );
+        let error = dump_dsh_catalog_with_budget(&hanging, Duration::from_millis(100))
+            .await
+            .expect_err("hanging catalog dump times out");
+        assert_eq!(error.code, Refusal::ProbeFailed);
+        assert!(error.message.contains("timed out"));
     }
 
     #[cfg(all(unix, test))]

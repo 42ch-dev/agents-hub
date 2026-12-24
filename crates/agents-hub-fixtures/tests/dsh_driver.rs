@@ -1905,6 +1905,61 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
 }
 
 #[tokio::test]
+async fn list_models_lists_default_destination_via_dsh_catalog_binding() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let bindings = vec![agents_hub::ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::NativeSdk {
+            sdk: Sdk::Dsh,
+            args: Vec::new(),
+        },
+    )];
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "dsh".to_owned(),
+        bindings,
+        Some(agents_hub::CatalogBinding::new(
+            "agentic".to_owned(),
+            agents_hub::CatalogSource::DshDumpConfig,
+        )),
+        &fixture.home.join("bin/dsh"),
+    )
+    .expect("verified dsh catalog runtime");
+    let hub = agents_hub::AgentsHub::new().with_cwd(fixture.home.clone());
+    let runtime = hub.registry().issue(verified);
+    let catalog = hub
+        .list_models(&runtime)
+        .await
+        .expect("dsh default catalog");
+    assert_eq!(catalog.source, agents_hub::CatalogSource::DshDumpConfig);
+    assert_eq!(catalog.harness_id, "dsh");
+    assert_eq!(
+        catalog.default_provider.as_deref(),
+        Some("deepseek-official")
+    );
+    assert_eq!(catalog.default_model.as_deref(), Some("deepseek-flash"));
+    assert_eq!(
+        catalog.providers,
+        vec![
+            agents_hub::ProviderInfo::new(
+                "deepseek-official".to_owned(),
+                vec![
+                    agents_hub::ModelInfo::new("deepseek-flash".to_owned(), None, None)
+                        .with_is_default(true)
+                ],
+            )
+            .with_is_default(true)
+            .with_can_edit(true)
+        ]
+    );
+    assert!(
+        temp_attempt_dirs().is_empty(),
+        "dsh catalog left an attempt dir"
+    );
+}
+
+#[tokio::test]
 async fn pure_reasoning_and_missing_runtime_refuse_without_disturbing_session() {
     let _lock = lock_env();
     let fixture = Fixture::new();

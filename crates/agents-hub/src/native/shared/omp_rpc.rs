@@ -525,6 +525,26 @@ async fn drain_stderr(mut stderr: ChildStderr, state: Arc<Mutex<StderrTail>>) {
     }
 }
 
+fn apply_default_destination(mut catalog: ModelCatalog, state: &Value) -> ModelCatalog {
+    let Some((provider, model_id)) = pure_omp::default_destination(state) else {
+        return catalog;
+    };
+    catalog.default_provider = Some(provider.clone());
+    catalog.default_model = Some(model_id.clone());
+    for entry in &mut catalog.providers {
+        if entry.id != provider {
+            continue;
+        }
+        entry.is_default = true;
+        for model in &mut entry.models {
+            if model.model_id == model_id {
+                model.is_default = true;
+            }
+        }
+    }
+    catalog
+}
+
 async fn read_catalog(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
@@ -634,12 +654,27 @@ async fn read_catalog(
             &consent,
         )
         .await?;
-        parse_available_models(&data)
+        let state = request(
+            &mut process,
+            "state",
+            "get_state",
+            Map::new(),
+            timeouts.catalog,
+            &cancel_requested,
+            &cancel_notify,
+            &consent,
+        )
+        .await?;
+        let providers = parse_available_models(&data)?;
+        Ok(apply_default_destination(
+            ModelCatalog::customizable(CatalogSource::OmpRpcAvailableModels, providers),
+            &state,
+        ))
     })
     .await
     .unwrap_or_else(|_| Err(Refused::from(Refusal::Timeout)));
     match result {
-        Ok(providers) => {
+        Ok(catalog) => {
             if let Some(task) = process.stderr_task.take() {
                 task.abort();
             }
@@ -650,10 +685,7 @@ async fn read_catalog(
             )
             .await;
             ensure_reclaimed(proof)?;
-            Ok(ModelCatalog::customizable(
-                CatalogSource::OmpRpcAvailableModels,
-                providers,
-            ))
+            Ok(catalog)
         }
         Err(error) => {
             let proof = reclaim_process(
