@@ -700,14 +700,6 @@ async fn dump_dsh_catalog_with_budget(
     budget: Duration,
 ) -> Result<ModelCatalog, Refused> {
     let (provider, model) = dump_dsh_default_model_with_budget(verified, budget).await?;
-    if !crate::catalog::safe_catalog_name(&provider)
-        || !crate::catalog::safe_catalog_model_id(&model)
-    {
-        return Ok(ModelCatalog::customizable(
-            CatalogSource::DshDumpConfig,
-            Vec::new(),
-        ));
-    }
     let entry = ProviderInfo::new(
         provider.clone(),
         vec![ModelInfo::new(model.clone(), None, None).with_is_default(true)],
@@ -716,7 +708,8 @@ async fn dump_dsh_catalog_with_budget(
     Ok(
         ModelCatalog::customizable(CatalogSource::DshDumpConfig, vec![entry])
             .with_default_provider(Some(provider))
-            .with_default_model(Some(model)),
+            .with_default_model(Some(model))
+            .sanitized(),
     )
 }
 
@@ -2222,6 +2215,7 @@ EOF
             assert!(catalog.providers.is_empty(), "{name}");
             assert_eq!(catalog.default_provider, None, "{name}");
             assert_eq!(catalog.default_model, None, "{name}");
+            assert_eq!(catalog.dropped_count, 2, "{name}");
             let text = serde_json::to_string(&catalog).expect("catalog json");
             assert!(!text.contains("sentinel-dsh-credential"), "{name}");
             assert!(!text.contains("../escape"), "{name}");

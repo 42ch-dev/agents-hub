@@ -9,9 +9,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
-use crate::catalog::{
-    CatalogCwd, safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name, safe_catalog_text,
-};
+use crate::catalog::{CatalogCwd, is_unicode_format};
 use crate::manifest::{CatalogParser, CliRecipe};
 use crate::supervise::{
     AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec,
@@ -47,33 +45,6 @@ fn standard_auth_error_markers() -> Vec<String> {
         .iter()
         .map(|marker| (*marker).to_owned())
         .collect()
-}
-
-fn is_unicode_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061C}'
-            | '\u{06DD}'
-            | '\u{070F}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08E2}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{110BD}'
-            | '\u{110CD}'
-            | '\u{13430}'..='\u{1343F}'
-            | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0001}'
-            | '\u{E0020}'..='\u{E007F}'
-    )
 }
 
 fn strip_ansi_and_format_chars(input: &str) -> Cow<'_, str> {
@@ -440,7 +411,6 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
             items
                 .iter()
                 .filter_map(Value::as_str)
-                .filter(|item| safe_catalog_name(item))
                 .map(str::to_owned)
                 .collect()
         })
@@ -478,20 +448,15 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         let Some(model_id) = model.get("model").and_then(Value::as_str) else {
             continue;
         };
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
-            continue;
-        }
         let slot = grouped.entry(provider.to_owned()).or_insert_with(|| {
             let provider_entry = providers.get(provider).and_then(Value::as_object);
             let base_url = provider_entry
                 .and_then(|entry| entry.get("baseUrl"))
                 .and_then(Value::as_str)
-                .filter(|url| safe_catalog_base_url(url))
                 .map(str::to_owned);
             let provider_type = provider_entry
                 .and_then(|entry| entry.get("type"))
                 .and_then(Value::as_str)
-                .filter(|value| safe_catalog_name(value))
                 .map(str::to_owned);
             ProviderSlot {
                 base_url,
@@ -502,7 +467,6 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         let display_name = model
             .get("displayName")
             .and_then(Value::as_str)
-            .filter(|value| safe_catalog_text(value))
             .map(str::to_owned);
         let context_window = model.get("maxContextSize").and_then(Value::as_u64);
         let capabilities = string_array(model.get("capabilities"));
@@ -510,7 +474,6 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         let default_reasoning_effort = model
             .get("defaultEffort")
             .and_then(Value::as_str)
-            .filter(|value| safe_catalog_name(value))
             .map(str::to_owned);
         let info = ModelInfo::new(model_id.to_owned(), None, slot.base_url.clone())
             .with_display_name(display_name)
@@ -552,9 +515,6 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         }
         saw_structural = true;
         let provider = segments[0];
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(line) {
-            continue;
-        }
         if !grouped.contains_key(provider) {
             order.push(provider.to_owned());
         }
@@ -584,8 +544,8 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
 
 /// Parses a `get_available_models` response into real providers grouped by provider id.
 ///
-/// Invalid optional `api` or `baseUrl` values clear only that field; invalid
-/// `provider` or `id` values skip the entry.
+/// Entries missing string `provider` or `id` fields are structurally malformed and
+/// skipped; invalid values are dropped or cleared by catalog sanitization.
 ///
 /// # Errors
 ///
@@ -601,23 +561,16 @@ pub(crate) fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, 
         let Some(object) = entry.as_object() else {
             continue;
         };
-        let provider = object
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let model_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
+        let Some(provider) = object.get("provider").and_then(Value::as_str) else {
             continue;
-        }
-        let api = object
-            .get("api")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty() && safe_catalog_name(value))
-            .map(str::to_owned);
+        };
+        let Some(model_id) = object.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let api = object.get("api").and_then(Value::as_str).map(str::to_owned);
         let base_url = object
             .get("baseUrl")
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty() && safe_catalog_base_url(value))
             .map(str::to_owned);
         let model = ModelInfo::new(model_id.to_owned(), api, base_url);
         if let Some(existing) = providers
@@ -669,9 +622,6 @@ fn parse_flat_model_lines(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             }
         }
         saw_content = true;
-        if !safe_catalog_model_id(line) {
-            continue;
-        }
         push_unique(
             &mut models,
             &mut seen,
@@ -705,11 +655,7 @@ fn parse_tsv_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> 
         };
         let id = id.trim();
         let display = display.trim();
-        if !safe_catalog_model_id(id) {
-            continue;
-        }
-        let display_name =
-            (!display.is_empty() && safe_catalog_text(display)).then(|| display.to_owned());
+        let display_name = (!display.is_empty()).then(|| display.to_owned());
         push_unique(
             &mut models,
             &mut seen,
@@ -744,9 +690,6 @@ fn parse_dash_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused>
             continue;
         };
         let id = id.trim();
-        if !safe_catalog_model_id(id) {
-            continue;
-        }
         let mut display = rest.trim().to_owned();
         let mut is_default = false;
         if display.ends_with(')')
@@ -767,7 +710,7 @@ fn parse_dash_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused>
                 display = display[..open].trim_end().to_owned();
             }
         }
-        let display_name = (!display.is_empty() && safe_catalog_text(&display)).then_some(display);
+        let display_name = (!display.is_empty()).then_some(display);
         push_unique(
             &mut models,
             &mut seen,
@@ -831,7 +774,6 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
     let mut providers: Vec<(String, Vec<ModelInfo>, BTreeSet<String>)> = Vec::new();
     let mut provider_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut saw_content = false;
-    let mut saw_rows = false;
     for (index, raw_line) in text.lines().enumerate() {
         if index >= MAX_CLI_LINES {
             return Err(protocol_error("pi catalog output exceeded line cap"));
@@ -855,7 +797,6 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             columns = Some(tokens);
             continue;
         };
-        saw_rows = true;
         let field = |position: usize| -> &str {
             let Some((start, _)) = header.get(position) else {
                 return "";
@@ -872,9 +813,6 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         };
         let provider = field(0);
         let model_id = field(1);
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
-            continue;
-        }
         let mut capabilities = Vec::new();
         if field(4).eq_ignore_ascii_case("yes") {
             capabilities.push("reasoning".to_owned());
@@ -907,9 +845,6 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             "pi catalog output has no model table header",
         ));
     }
-    if providers.is_empty() && saw_rows {
-        return Err(protocol_error("pi catalog output has no valid models"));
-    }
     Ok(providers
         .into_iter()
         .map(|(id, models, _)| ProviderInfo::new(id, models))
@@ -930,6 +865,10 @@ mod tests {
             abort: AbortObservation::NotRequested,
             cleanup,
         }
+    }
+
+    fn sanitize_providers(providers: Vec<ProviderInfo>) -> ModelCatalog {
+        ModelCatalog::customizable(CatalogSource::CliRecipe, providers).sanitized()
     }
 
     #[test]
@@ -1019,9 +958,20 @@ mod tests {
         let providers = parse_kimi(output).expect("parse kimi");
         assert_eq!(
             providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["managed:kimi-code", "other", "sk-proj-abcdef"]
+        );
+        assert_eq!(providers[0].models.len(), 3);
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 3);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["managed:kimi-code", "other"]
         );
-        let kimi = &providers[0];
+        let kimi = &catalog.providers[0];
         assert_eq!(kimi.kind, ProviderKind::Real);
         assert_eq!(kimi.provider_type.as_deref(), Some("managed"));
         assert_eq!(
@@ -1039,12 +989,12 @@ mod tests {
         assert_eq!(k2.base_url.as_deref(), Some("https://api.kimi.example/v1"));
         assert_eq!(kimi.models[1].model_id, "kimi-k2.5");
         assert!(kimi.models[1].display_name.is_none());
-        let other = &providers[1];
+        let other = &catalog.providers[1];
         assert!(other.base_url.is_none());
         assert!(other.provider_type.is_none());
         assert_eq!(other.models[0].model_id, "model-x");
         assert!(other.models[0].base_url.is_none());
-        let encoded = serde_json::to_string(&providers).expect("encode");
+        let encoded = serde_json::to_string(&catalog).expect("encode");
         assert!(!encoded.contains("secret-key-sentinel"));
         assert!(!encoded.contains("oauth-token-sentinel"));
     }
@@ -1069,10 +1019,26 @@ mod tests {
         let providers = parse_opencode(output).expect("parse opencode");
         assert_eq!(
             providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "openai",
+                "alibaba-cn",
+                "provider:scoped",
+                "sk-proj-abcdef",
+                " openai"
+            ]
+        );
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 7);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["openai", "alibaba-cn", "provider:scoped"]
         );
         assert_eq!(
-            providers[0]
+            catalog.providers[0]
                 .models
                 .iter()
                 .map(|m| m.model_id.as_str())
@@ -1080,21 +1046,30 @@ mod tests {
             vec!["openai/gpt-5.4", "openai/gpt-5.4-mini"]
         );
         assert_eq!(
-            providers[1].models[0].model_id,
+            catalog.providers[1].models[0].model_id,
             "alibaba-cn/antdigital/Ling-3.1-flash"
         );
         assert_eq!(
-            providers[2].models[0].model_id,
+            catalog.providers[2].models[0].model_id,
             "provider:scoped/model@latest"
         );
-        assert!(providers.iter().all(|p| p.kind == ProviderKind::Real));
+        assert!(
+            catalog
+                .providers
+                .iter()
+                .all(|p| p.kind == ProviderKind::Real)
+        );
     }
 
     #[test]
     fn parse_opencode_accepts_blank_output_and_refuses_content_without_structure() {
         assert!(parse_opencode(b"\n  \n").expect("blank output").is_empty());
-        let unsafe_only = parse_opencode(b"openai/access:token\n").expect("unsafe-only is empty");
-        assert!(unsafe_only.is_empty());
+        let unsafe_only =
+            parse_opencode(b"openai/access:token\n").expect("unsafe-only is structural");
+        assert_eq!(unsafe_only.len(), 1);
+        let catalog = sanitize_providers(unsafe_only);
+        assert!(catalog.providers.is_empty());
+        assert_eq!(catalog.dropped_count, 2);
         let error = parse_opencode(b"Usage: opencode models\n").expect_err("malformed-only");
         assert_eq!(error.code, Refusal::ProtocolError);
         let too_many = (0..=MAX_CLI_LINES)
@@ -1109,7 +1084,17 @@ mod tests {
         let providers =
             parse_flat_model_lines(b"model-a\n\nmodel-b\nmodel-a\nbad model\n").expect("flat");
         assert_eq!(providers.len(), 1);
-        let provider = &providers[0];
+        assert_eq!(
+            providers[0]
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["model-a", "model-b", "bad model"]
+        );
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 1);
+        let provider = &catalog.providers[0];
         assert_eq!(provider.id, ProviderInfo::HOST_MANAGED_ID);
         assert_eq!(provider.kind, ProviderKind::HostManaged);
         assert!(provider.display_name.is_none());
@@ -1124,8 +1109,10 @@ mod tests {
         );
         assert!(provider.models.iter().all(|m| !m.is_default));
         assert!(parse_flat_model_lines(b"\n  \n").expect("blank").is_empty());
-        let error = parse_flat_model_lines(b"bad model\n").expect_err("no valid models");
-        assert_eq!(error.code, Refusal::ProtocolError);
+        let invalid_only = parse_flat_model_lines(b"bad model\n").expect("invalid model parses");
+        let catalog = sanitize_providers(invalid_only);
+        assert!(catalog.providers.is_empty());
+        assert_eq!(catalog.dropped_count, 2);
     }
 
     #[test]
@@ -1193,7 +1180,14 @@ mod tests {
         )
         .expect("tsv");
         assert_eq!(providers.len(), 1);
-        let provider = &providers[0];
+        assert_eq!(
+            providers[0].models[2].display_name.as_deref(),
+            Some("api_key")
+        );
+        assert_eq!(providers[0].models[4].model_id, "bad model");
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 1);
+        let provider = &catalog.providers[0];
         assert_eq!(provider.kind, ProviderKind::HostManaged);
         assert_eq!(provider.id, ProviderInfo::HOST_MANAGED_ID);
         let models: Vec<(&str, Option<&str>)> = provider
@@ -1231,7 +1225,13 @@ unsafe - api_key (default)\n\
 bad model - Bad\n";
         let providers = parse_dash_model_display(output).expect("dash");
         assert_eq!(providers.len(), 1);
-        let provider = &providers[0];
+        assert_eq!(
+            providers[0].models[5].display_name.as_deref(),
+            Some("api_key")
+        );
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 1);
+        let provider = &catalog.providers[0];
         assert_eq!(provider.kind, ProviderKind::HostManaged);
         assert_eq!(provider.id, ProviderInfo::HOST_MANAGED_ID);
         let models: Vec<(&str, Option<&str>, bool)> = provider
@@ -1284,27 +1284,57 @@ bad model - Bad\n";
         let providers = parse_available_models(&data).expect("available models");
         assert_eq!(
             providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-            vec!["alpha", "beta"]
+            vec!["alpha", "bad provider", "beta"]
         );
-        assert!(providers.iter().all(|p| p.kind == ProviderKind::Real));
         assert_eq!(
             providers[0]
                 .models
                 .iter()
                 .map(|m| m.model_id.as_str())
                 .collect::<Vec<_>>(),
+            vec![
+                "safe",
+                "unsafe-fields",
+                "blank-fields",
+                "wrong-types",
+                "../escape",
+                "a2"
+            ]
+        );
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 3);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        assert!(
+            catalog
+                .providers
+                .iter()
+                .all(|p| p.kind == ProviderKind::Real)
+        );
+        assert_eq!(
+            catalog.providers[0]
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["safe", "unsafe-fields", "blank-fields", "wrong-types", "a2"]
         );
-        let safe = &providers[0].models[0];
+        let safe = &catalog.providers[0].models[0];
         assert_eq!(safe.api.as_deref(), Some("openai-completions"));
         assert_eq!(safe.base_url.as_deref(), Some("https://alpha.example/v1"));
-        for model in &providers[0].models[1..4] {
+        for model in &catalog.providers[0].models[1..4] {
             assert_eq!(model.api, None, "{}", model.model_id);
             assert_eq!(model.base_url, None, "{}", model.model_id);
         }
-        assert_eq!(providers[1].models[0].model_id, "b1");
-        assert_eq!(providers[1].models[0].api, None);
-        assert_eq!(providers[1].models[0].base_url, None);
+        assert_eq!(catalog.providers[1].models[0].model_id, "b1");
+        assert_eq!(catalog.providers[1].models[0].api, None);
+        assert_eq!(catalog.providers[1].models[0].base_url, None);
     }
 
     #[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
@@ -1348,10 +1378,25 @@ deepseek       bad model                 1M       1M       no        no\n";
         let providers = parse_pi_list_models(output).expect("pi table");
         assert_eq!(
             providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["deepseek", "minimax", "bad provider"]
+        );
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 3);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["deepseek", "minimax"]
         );
-        assert!(providers.iter().all(|p| p.kind == ProviderKind::Real));
-        let deepseek = &providers[0];
+        assert!(
+            catalog
+                .providers
+                .iter()
+                .all(|p| p.kind == ProviderKind::Real)
+        );
+        let deepseek = &catalog.providers[0];
         assert_eq!(deepseek.models.len(), 2);
         let flash = &deepseek.models[0];
         assert_eq!(flash.model_id, "deepseek-flash");
@@ -1364,7 +1409,7 @@ deepseek       bad model                 1M       1M       no        no\n";
         assert_eq!(pro.max_output_tokens, Some(1_000_000));
         assert!(pro.capabilities.is_empty());
         assert!(pro.input_modalities.is_empty());
-        let minimax = &providers[1];
+        let minimax = &catalog.providers[1];
         assert_eq!(minimax.models[0].context_window, Some(204_800));
         assert_eq!(minimax.models[0].max_output_tokens, Some(131_100));
 
@@ -1376,14 +1421,15 @@ deepseek       bad model                 1M       1M       no        no\n";
             .expect("header only")
             .is_empty()
         );
-        let error = parse_pi_list_models(
+        let invalid_rows = parse_pi_list_models(
             b"provider       model                     context  max-out  thinking  images\n\
 bad provider   model-x                   1M       1M       no        yes\n\
 deepseek       bad model                 1M       1M       no        no\n",
         )
-        .expect_err("invalid rows");
-        assert_eq!(error.code, Refusal::ProtocolError);
-        assert_eq!(error.message, "pi catalog output has no valid models");
+        .expect("invalid rows parse structurally");
+        let catalog = sanitize_providers(invalid_rows);
+        assert!(catalog.providers.is_empty());
+        assert_eq!(catalog.dropped_count, 4);
         for input in [
             &b"No models available. Use /login\n"[..],
             &b"some\ttable\n"[..],

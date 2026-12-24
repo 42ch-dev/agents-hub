@@ -134,7 +134,10 @@ async fn list_models(
     let verified = VerifiedRuntime::verify(entry_id.to_owned(), bindings, catalog, script)
         .expect("verify fixture script");
     let runtime = registry.issue(verified);
-    AcpDriver::new().list_models(&runtime, &registry).await
+    AcpDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .map(ModelCatalog::sanitized)
 }
 
 fn acp_transport() -> Transport {
@@ -230,6 +233,7 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
         catalog.readonly_reason.as_deref(),
         Some(readonly_reason::RUNTIME_MANAGED_DESTINATION)
     );
+    assert_eq!(catalog.dropped_count, 3);
     assert_eq!(
         catalog.providers,
         vec![
@@ -374,6 +378,7 @@ async fn opencode_adapter_parses_and_sanitizes_lines_without_secrets() {
         catalog.readonly_reason.as_deref(),
         Some(readonly_reason::RUNTIME_MANAGED_DESTINATION)
     );
+    assert_eq!(catalog.dropped_count, 7);
     assert_eq!(
         catalog.providers,
         vec![
@@ -451,6 +456,10 @@ async fn opencode_adapter_refuses_malformed_only_and_accepts_blank_output() {
         .expect("blank or filtered-only output is an empty catalog");
         assert_eq!(catalog.source, CatalogSource::OpencodeModels);
         assert!(catalog.providers.is_empty());
+        assert_eq!(
+            catalog.dropped_count,
+            usize::from(name == "opencode-unsafe-only") * 2
+        );
     }
 }
 

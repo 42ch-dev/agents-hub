@@ -707,7 +707,7 @@ async fn read_catalog(
             )
             .await;
             ensure_reclaimed(proof)?;
-            Ok(catalog)
+            Ok(catalog.sanitized())
         }
         Err(error) => {
             let proof = reclaim_process(

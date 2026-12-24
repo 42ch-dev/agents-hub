@@ -369,10 +369,10 @@ async fn read_catalog(
     match result {
         Ok(providers) => {
             ensure_reclaimed(&proof)?;
-            Ok(ModelCatalog::customizable(
-                CatalogSource::PiRpcAvailableModels,
-                providers,
-            ))
+            Ok(
+                ModelCatalog::customizable(CatalogSource::PiRpcAvailableModels, providers)
+                    .sanitized(),
+            )
         }
         Err(error) => {
             if let Err(reclaim) = ensure_reclaimed(&proof) {

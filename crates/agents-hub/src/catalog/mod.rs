@@ -193,6 +193,54 @@ fn catalog_userinfo_like(value: &str) -> bool {
         .is_some_and(|(before, _)| before.contains(':'))
 }
 
+pub(crate) fn is_unicode_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+fn catalog_host_path_like(value: &str) -> bool {
+    if value.contains('\\') {
+        return true;
+    }
+    let mut words = value.split_whitespace();
+    let single_word = words.next().is_some() && words.next().is_none();
+    if single_word && value.contains('/') {
+        return true;
+    }
+    value.split_whitespace().any(|part| {
+        let bytes = part.as_bytes();
+        part.starts_with('/')
+            || part.starts_with("~/")
+            || part == ".."
+            || part.starts_with("../")
+            || part.contains("/../")
+            || part.ends_with("/..")
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    })
+}
+
 /// Returns whether `value` is a safe catalog provider name or API label.
 #[must_use]
 pub(crate) fn safe_catalog_name(value: &str) -> bool {
@@ -223,12 +271,12 @@ pub(crate) fn safe_catalog_text(value: &str) -> bool {
     if value.is_empty()
         || value.len() > MAX_CATALOG_TEXT_BYTES
         || value.trim().is_empty()
-        || value.chars().any(char::is_control)
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || is_unicode_format(ch))
         || value.contains("://")
-        || value.contains('/')
-        || value.contains('\\')
-        || value.contains("..")
         || catalog_userinfo_like(value)
+        || catalog_host_path_like(value)
         || catalog_credential_like(value)
         || catalog_long_unbroken_alnum(value)
     {
@@ -237,10 +285,7 @@ pub(crate) fn safe_catalog_text(value: &str) -> bool {
     value.split_whitespace().all(|part| {
         let part = part
             .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.'));
-        part.is_empty()
-            || (!catalog_userinfo_like(part)
-                && !catalog_credential_prefixed(part)
-                && !catalog_credential_word(part))
+        part.is_empty() || (!catalog_userinfo_like(part) && !catalog_credential_prefixed(part))
     })
 }
 
@@ -502,7 +547,7 @@ pub(crate) fn sanitize_model(mut model: crate::ModelInfo) -> Option<crate::Model
     if model
         .upgrade
         .as_deref()
-        .is_some_and(|value| !safe_catalog_name(value))
+        .is_some_and(|value| !safe_catalog_model_id(value))
     {
         model.upgrade = None;
     }
@@ -584,22 +629,47 @@ pub(crate) fn sanitize_catalog(mut catalog: crate::ModelCatalog) -> crate::Model
             .find(|provider| provider.kind == ProviderKind::Real && provider.is_default)
             .map(|provider| provider.id.clone());
     }
-    let model_exists = catalog.default_model.as_deref().is_some_and(|id| {
-        catalog
-            .providers
-            .iter()
-            .any(|provider| provider.models.iter().any(|model| model.model_id == id))
-    });
+    let model_in_provider = |provider_id: &str, model_id: &str| {
+        catalog.providers.iter().any(|provider| {
+            provider.id == provider_id
+                && provider
+                    .models
+                    .iter()
+                    .any(|model| model.model_id == model_id)
+        })
+    };
+    let model_exists = match (
+        catalog.default_provider.as_deref(),
+        catalog.default_model.as_deref(),
+    ) {
+        (Some(provider_id), Some(model_id)) => model_in_provider(provider_id, model_id),
+        (None, Some(model_id)) => catalog.providers.iter().any(|provider| {
+            provider
+                .models
+                .iter()
+                .any(|model| model.model_id == model_id)
+        }),
+        (_, None) => false,
+    };
     if !model_exists {
         catalog.default_model = None;
     }
     if catalog.default_model.is_none() {
-        catalog.default_model = catalog
-            .providers
-            .iter()
-            .flat_map(|provider| provider.models.iter())
-            .find(|model| model.is_default)
-            .map(|model| model.model_id.clone());
+        let default_model = match catalog.default_provider.as_deref() {
+            Some(provider_id) => catalog
+                .providers
+                .iter()
+                .find(|provider| provider.id == provider_id)
+                .and_then(|provider| provider.models.iter().find(|model| model.is_default))
+                .map(|model| model.model_id.clone()),
+            None => catalog
+                .providers
+                .iter()
+                .flat_map(|provider| provider.models.iter())
+                .find(|model| model.is_default)
+                .map(|model| model.model_id.clone()),
+        };
+        catalog.default_model = default_model;
     }
     catalog.dropped_count = dropped;
     catalog
@@ -1020,16 +1090,24 @@ mod tests {
         assert!(safe_catalog_text("Model & Co"));
         assert!(safe_catalog_text("Kimi · K2"));
         assert!(safe_catalog_text("Acme — Fast"));
+        assert!(safe_catalog_text("1M token context"));
+        assert!(safe_catalog_text("Fast coding/reasoning model"));
+        assert!(safe_catalog_text("..."));
         let too_long = "a".repeat(513);
         for value in [
             "",
             "   ",
             "api_key",
+            "api key",
+            "sk-proj-abcdefghijklmnopqrstuvwxyz",
+            "ghp_secret",
             "/Users/alice/.config/app",
+            "openai/gpt-5",
             "../..",
             "C:\\Users\\alice",
             "See /Users/alice/.agy/README",
             "secret",
+            "password",
             "token",
             "to-ken",
             "pass.word",
@@ -1038,6 +1116,8 @@ mod tests {
             "https://gateway.example/v1",
             "user:pass@gateway",
             "line\nbreak",
+            "zero\u{200b}width",
+            "bidi\u{202e}override",
         ] {
             assert!(!safe_catalog_text(value), "text should reject: {value:?}");
         }
@@ -1061,6 +1141,68 @@ mod tests {
         let model = &catalog.providers[0].models[0];
         assert_eq!(model.display_name.as_deref(), Some("gpt-token"));
         assert!(model.description.is_none());
+    }
+
+    #[test]
+    fn catalog_sanitizer_validates_upgrade_as_a_model_id() {
+        use crate::ModelInfo;
+
+        let kept = sanitize_model(
+            ModelInfo::new("base-model".to_owned(), None, None)
+                .with_upgrade(Some("provider/next-model@latest".to_owned())),
+        )
+        .expect("safe base model");
+        assert_eq!(kept.upgrade.as_deref(), Some("provider/next-model@latest"));
+
+        for unsafe_upgrade in [
+            "sk-proj-abcdefghijklmnopqrstuvwxyz",
+            "../escape",
+            "https://host/v1",
+        ] {
+            let scrubbed = sanitize_model(
+                ModelInfo::new("base-model".to_owned(), None, None)
+                    .with_upgrade(Some(unsafe_upgrade.to_owned())),
+            )
+            .expect("safe base model");
+            assert!(scrubbed.upgrade.is_none(), "{unsafe_upgrade}");
+        }
+    }
+
+    #[test]
+    fn catalog_sanitizer_prefers_default_model_within_default_provider() {
+        use crate::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo};
+
+        let alpha = ProviderInfo::new(
+            "alpha".to_owned(),
+            vec![
+                ModelInfo::new("alpha-shared".to_owned(), None, None),
+                ModelInfo::new("alpha-default".to_owned(), None, None).with_is_default(true),
+            ],
+        )
+        .with_is_default(true);
+        let beta = ProviderInfo::new(
+            "beta".to_owned(),
+            vec![
+                ModelInfo::new("beta-default".to_owned(), None, None).with_is_default(true),
+                ModelInfo::new("alpha-shared".to_owned(), None, None),
+            ],
+        );
+        let mismatched =
+            ModelCatalog::customizable(CatalogSource::CliRecipe, vec![alpha.clone(), beta.clone()])
+                .with_default_provider(Some("alpha".to_owned()))
+                .with_default_model(Some("beta-default".to_owned()));
+        let sanitized = mismatched.sanitized();
+        assert_eq!(sanitized.default_provider.as_deref(), Some("alpha"));
+        assert_eq!(sanitized.default_model.as_deref(), Some("alpha-default"));
+        assert_eq!(sanitized.dropped_count, 0);
+
+        let shared = ModelCatalog::customizable(CatalogSource::CliRecipe, vec![alpha, beta])
+            .with_default_provider(Some("alpha".to_owned()))
+            .with_default_model(Some("alpha-shared".to_owned()));
+        assert_eq!(
+            shared.sanitized().default_model.as_deref(),
+            Some("alpha-shared")
+        );
     }
 
     #[test]
