@@ -129,13 +129,18 @@ any prior runtime handle, session results, catalog target, and loopback autofill
 - `notInstalled` and `Needs attention` selections disable the Interactive Session
   Console card and the Permission mode selector.
 - The Permission mode selector is also disabled outside the `agentic` profile.
-- When `catalogAvailable` is `false` or `catalogRefusal.code` is `"UNSUPPORTED"`, the
+- When `catalogAvailable` is `false` with `catalogTier === "default_only"`, the card
+  still loads its catalog and keeps Refresh, search, and the provider/model picker
+  enabled (Customize toggle still requires `customizable === true`), and
+  `consent-provider` stays editable for a surviving `real` provider per
+  `destinationFieldEditable("provider")` (see below). Only `session_advertised` or
+  `unavailable` (`catalogAvailable: false` outside `default_only`) or an explicit
+  `UNSUPPORTED` listing refusal (`catalogRefusal.code` `"UNSUPPORTED"`) disable the
   catalog browsing controls in the Provider and Model card (Refresh, Customize
-  toggle, search, and provider/model picker) are disabled, and the card shows tier
-  and reason copy plus an `Unavailable`, `Default model only`, or `Session-advertised`
-  status tag (`Unsupported` only for an explicit `UNSUPPORTED` listing refusal).
-  Supported manual `consent-modelId` input remains editable in Real mode,
-  while `consent-provider` is hidden (see below).
+  toggle, search, and provider/model picker); the card then shows tier and reason
+  copy plus a `Session-advertised`, `Unavailable`, or `Unsupported` status tag, and
+  `consent-provider` is hidden. Supported manual `consent-modelId` input remains
+  editable per binding (`destinationFieldEditable("modelId")`) in Real mode.
 
 ### Runtime inspector and probe
 
