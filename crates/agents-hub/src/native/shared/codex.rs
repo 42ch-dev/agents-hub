@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{
-    CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_model_id, safe_catalog_name,
+    CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_base_url, safe_catalog_model_id,
+    safe_catalog_name, safe_catalog_text,
 };
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
@@ -28,9 +29,9 @@ use async_trait::async_trait;
 use codex_codes::{
     AppServerBuilder, AsyncClient, ClientInfo, ConfigReadParams, ConfigReadResponse,
     GetAccountParams, GetAccountResponse, InitializeParams, ModelListParams, ModelListResponse,
-    ModelProviderListParams, ModelProviderListResponse, Notification, ServerMessage,
-    ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStatus,
-    UserInput,
+    ModelProviderListParams, ModelProviderListResponse, ModelProviderSummary, Notification,
+    ServerMessage, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
+    TurnStatus, UserInput,
 };
 #[cfg(feature = "codex")]
 use serde_json::json;
@@ -575,6 +576,75 @@ pub(crate) async fn spawn_connected(
     }
 }
 
+fn apply_provider_metadata(provider: ProviderInfo, summary: &ModelProviderSummary) -> ProviderInfo {
+    let base_url = summary
+        .base_url
+        .as_deref()
+        .filter(|url| safe_catalog_base_url(url))
+        .map(str::to_owned);
+    provider
+        .with_display_name(safe_catalog_text(&summary.name).then(|| summary.name.clone()))
+        .with_base_url(base_url)
+        .with_can_edit(summary.can_edit)
+}
+
+fn codex_model_info(model: codex_codes::Model) -> ModelInfo {
+    let codex_codes::Model {
+        id,
+        display_name,
+        description,
+        is_default,
+        default_reasoning_effort,
+        supported_reasoning_efforts,
+        input_modalities,
+        service_tiers,
+        upgrade,
+        ..
+    } = model;
+    let display_name = safe_catalog_text(&display_name).then_some(display_name);
+    let description = safe_catalog_text(&description).then_some(description);
+    let default_reasoning_effort =
+        safe_catalog_name(&default_reasoning_effort.0).then_some(default_reasoning_effort.0);
+    let reasoning_efforts = supported_reasoning_efforts
+        .into_iter()
+        .filter_map(|option| {
+            safe_catalog_name(&option.reasoning_effort.0).then_some(option.reasoning_effort.0)
+        })
+        .collect();
+    let input_modalities = input_modalities
+        .unwrap_or_default()
+        .into_iter()
+        .map(|modality| match modality {
+            codex_codes::InputModality::Text => "text".to_owned(),
+            codex_codes::InputModality::Image => "image".to_owned(),
+            codex_codes::InputModality::Audio => "audio".to_owned(),
+        })
+        .collect();
+    let service_tiers = service_tiers
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|tier| safe_catalog_name(&tier.id).then_some(tier.id))
+        .collect();
+    let upgrade = upgrade.filter(|value| safe_catalog_name(value));
+    ModelInfo::new(id, None, None)
+        .with_display_name(display_name)
+        .with_description(description)
+        .with_is_default(is_default)
+        .with_input_modalities(input_modalities)
+        .with_reasoning_efforts(reasoning_efforts)
+        .with_default_reasoning_effort(default_reasoning_effort)
+        .with_service_tiers(service_tiers)
+        .with_upgrade(upgrade)
+}
+
+fn fallback_config_provider(response: ConfigReadResponse) -> String {
+    response
+        .config
+        .model_provider
+        .filter(|provider| safe_catalog_name(provider))
+        .unwrap_or_else(|| "openai".to_owned())
+}
+
 async fn list_codex_models(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
@@ -611,23 +681,25 @@ async fn list_codex_models(
         )
         .await
         .map_err(|_| Refused::from(Refusal::Timeout))?;
-        let (providers, default_provider) = match provider_response {
+        let (providers, summaries, default_provider) = match provider_response {
             Ok(response) => {
                 let ModelProviderListResponse {
                     data,
                     default_provider_id,
                     ..
                 } = response;
+                let default_provider =
+                    safe_catalog_name(&default_provider_id).then(|| default_provider_id.clone());
                 let mut providers = Vec::with_capacity(MAX_CATALOG_PROVIDERS);
-                if safe_catalog_name(&default_provider_id) {
-                    providers.push(default_provider_id.clone());
+                if let Some(provider) = &default_provider {
+                    providers.push(provider.clone());
                 }
-                for provider in data {
+                for provider in &data {
                     if providers.len() == MAX_CATALOG_PROVIDERS {
                         break;
                     }
                     if safe_catalog_name(&provider.id) && !providers.contains(&provider.id) {
-                        providers.push(provider.id);
+                        providers.push(provider.id.clone());
                     }
                 }
                 if providers.is_empty() {
@@ -637,7 +709,7 @@ async fn list_codex_models(
                         source: None,
                     });
                 }
-                (providers, default_provider_id)
+                (providers, data, default_provider)
             }
             Err(codex_codes::Error::JsonRpc { code: -32601, .. }) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -654,12 +726,8 @@ async fn list_codex_models(
                 .await
                 .map_err(|_| Refused::from(Refusal::Timeout))?
                 .map_err(sdk_error)?;
-                let provider = response
-                    .config
-                    .model_provider
-                    .filter(|provider| safe_catalog_name(provider))
-                    .unwrap_or_else(|| "openai".to_owned());
-                (vec![provider.clone()], provider)
+                let provider = fallback_config_provider(response);
+                (vec![provider.clone()], Vec::new(), Some(provider))
             }
             Err(error) => return Err(sdk_error(error)),
         };
@@ -667,7 +735,7 @@ async fn list_codex_models(
         let mut catalog_providers = Vec::with_capacity(providers.len());
         let mut pages = 0_usize;
         for provider in providers {
-            let is_default = provider == default_provider;
+            let is_default = default_provider.as_deref() == Some(provider.as_str());
             let mut models: Vec<ModelInfo> = Vec::new();
             let mut cursor: Option<String> = None;
             loop {
@@ -711,7 +779,7 @@ async fn list_codex_models(
                 models.extend(
                     data.into_iter()
                         .filter(|model| !model.hidden && safe_catalog_model_id(&model.id))
-                        .map(|model| ModelInfo::new(model.id, None, None)),
+                        .map(codex_model_info),
                 );
                 let Some(next) = next_cursor.filter(|value| !value.is_empty()) else {
                     break;
@@ -726,14 +794,19 @@ async fn list_codex_models(
                 cursor = Some(next);
             }
             if !models.is_empty() {
-                catalog_providers.push(ProviderInfo::new(provider, models));
+                let summary = summaries.iter().find(|summary| summary.id == provider);
+                let mut info = ProviderInfo::new(provider, models).with_is_default(is_default);
+                if let Some(summary) = summary {
+                    info = apply_provider_metadata(info, summary);
+                }
+                catalog_providers.push(info);
             }
         }
-        Ok(catalog_providers)
+        Ok((catalog_providers, default_provider))
     })
     .await;
 
-    let providers = match result {
+    let (providers, default_provider) = match result {
         Ok(Ok(providers)) => providers,
         Ok(Err(error)) => {
             return Err(reclaim_handshake_failure(tree, error, || drop(client)).await);
@@ -757,7 +830,8 @@ async fn list_codex_models(
         CatalogSource::CodexModelList,
         providers,
         readonly_reason::RUNTIME_MANAGED_DESTINATION,
-    ))
+    )
+    .with_default_provider(default_provider))
 }
 
 async fn reclaim_handshake_failure(
@@ -1487,6 +1561,119 @@ mod tests {
 
     fn refusal(code: Refusal) -> Refused {
         code.into()
+    }
+
+    #[test]
+    fn codex_model_info_preserves_safe_metadata_and_drops_unsafe_values() {
+        let model: codex_codes::Model = serde_json::from_value(json!({
+            "id": "gpt-5",
+            "model": "gpt-5",
+            "displayName": "GPT-5",
+            "description": "Fast coding model",
+            "isDefault": true,
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low", "description": "Fast"},
+                {"reasoningEffort": "high", "description": "Deep"}
+            ],
+            "inputModalities": ["text", "image"],
+            "serviceTiers": [
+                {"id": "priority", "name": "Priority", "description": "Faster"},
+                {"id": "api_key", "name": "Secret", "description": "Dropped"}
+            ],
+            "upgrade": "gpt-5.1",
+            "hidden": false
+        }))
+        .expect("codex model fixture");
+        let info = codex_model_info(model);
+        assert_eq!(info.model_id, "gpt-5");
+        assert_eq!(info.display_name.as_deref(), Some("GPT-5"));
+        assert_eq!(info.description.as_deref(), Some("Fast coding model"));
+        assert!(info.is_default);
+        assert_eq!(info.default_reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(info.reasoning_efforts, vec!["low", "high"]);
+        assert_eq!(info.input_modalities, vec!["text", "image"]);
+        assert_eq!(info.service_tiers, vec!["priority"]);
+        assert_eq!(info.upgrade.as_deref(), Some("gpt-5.1"));
+        assert!(info.context_window.is_none());
+        assert!(info.max_output_tokens.is_none());
+        assert!(info.capabilities.is_empty());
+
+        let unsafe_model: codex_codes::Model = serde_json::from_value(json!({
+            "id": "gpt-5",
+            "model": "gpt-5",
+            "displayName": "/Users/alice/private",
+            "description": "https://leak.example/v1",
+            "defaultReasoningEffort": "api_key",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "api_key", "description": "Unsafe"},
+                {"reasoningEffort": "low", "description": "Safe"}
+            ],
+            "serviceTiers": [{"id": "token", "name": "Token", "description": "Unsafe"}],
+            "upgrade": "sk-proj-abcdefghijklmnopqrstuvwxyz",
+            "hidden": false
+        }))
+        .expect("unsafe codex model fixture");
+        let info = codex_model_info(unsafe_model);
+        assert!(info.display_name.is_none());
+        assert!(info.description.is_none());
+        assert!(info.default_reasoning_effort.is_none());
+        assert_eq!(info.reasoning_efforts, vec!["low"]);
+        assert!(info.service_tiers.is_empty());
+        assert!(info.upgrade.is_none());
+    }
+
+    #[test]
+    fn codex_provider_metadata_maps_safe_values_and_drops_unsafe_strings() {
+        let summary = codex_codes::ModelProviderSummary {
+            id: "custom-gw".to_owned(),
+            name: "Custom Gateway".to_owned(),
+            can_edit: true,
+            base_url: Some("https://gateway.example/v1".to_owned()),
+            settings: codex_codes::ProviderSettings::OpenAi,
+        };
+        let provider = apply_provider_metadata(
+            ProviderInfo::new("custom-gw".to_owned(), Vec::new()),
+            &summary,
+        );
+        assert_eq!(provider.display_name.as_deref(), Some("Custom Gateway"));
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://gateway.example/v1")
+        );
+        assert!(provider.can_edit);
+
+        let unsafe_summary = codex_codes::ModelProviderSummary {
+            id: "custom-gw".to_owned(),
+            name: "/Users/alice/private".to_owned(),
+            can_edit: false,
+            base_url: Some("https://user@host/v1".to_owned()),
+            settings: codex_codes::ProviderSettings::OpenAi,
+        };
+        let provider = apply_provider_metadata(
+            ProviderInfo::new("custom-gw".to_owned(), Vec::new()),
+            &unsafe_summary,
+        );
+        assert!(provider.display_name.is_none());
+        assert!(provider.base_url.is_none());
+        assert!(!provider.can_edit);
+    }
+
+    #[test]
+    fn codex_config_fallback_provider_uses_only_safe_provider_or_openai() {
+        let response = |provider: Option<&str>| -> ConfigReadResponse {
+            serde_json::from_value(json!({"config": {"model_provider": provider}}))
+                .expect("config/read fixture")
+        };
+        assert_eq!(
+            fallback_config_provider(response(Some("custom-gw"))),
+            "custom-gw"
+        );
+        assert_eq!(
+            fallback_config_provider(response(Some("../../unsafe"))),
+            "openai"
+        );
+        assert_eq!(fallback_config_provider(response(None)), "openai");
     }
 
     #[test]
