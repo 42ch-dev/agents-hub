@@ -18,6 +18,64 @@ import { pathToFileURL } from "node:url";
 
 const MARKER_RE = /<!-- pr-link:([0-9a-f]{40}) -->/g;
 const TIMEOUT_MS = 15_000;
+const CMD_TIMEOUT_MS = 5_000;
+
+function runCommand(command, args) {
+  const result = spawnSync(command, args, {
+    encoding: "utf8",
+    timeout: CMD_TIMEOUT_MS,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (result.error || result.status !== 0) {
+    return "";
+  }
+  return result.stdout || "";
+}
+
+/**
+ * Decode a bearer token from a git credential `extraheader` value.
+ *
+ * @param {string} header
+ * @returns {string | null}
+ */
+export function decodeExtraheaderToken(header) {
+  const match = /authorization:\s*basic\s+(\S+)/i.exec(String(header ?? ""));
+  if (!match) {
+    return null;
+  }
+  const decoded = Buffer.from(match[1], "base64").toString("utf8").trim();
+  const token = /^x-access-token(?::\s*|\s+)(.+)$/i.exec(decoded);
+  return token ? token[1].trim() || null : null;
+}
+
+/**
+ * Resolve a GitHub token: env vars, `gh auth token`, then git extraheader.
+ *
+ * @param {{ env?: NodeJS.ProcessEnv; run?: (command: string, args: string[]) => string }} [options]
+ * @returns {string | null}
+ */
+export function resolveToken({ env = process.env, run = runCommand } = {}) {
+  const direct = (env.GITHUB_TOKEN || "").trim() || (env.GH_TOKEN || "").trim();
+  if (direct) {
+    return direct;
+  }
+  const ghToken = run("gh", ["auth", "token"]).trim();
+  if (ghToken) {
+    return ghToken;
+  }
+  for (const args of [
+    ["config", "--get-all", "http.https://github.com/.extraheader"],
+    ["config", "--get-regexp", "^http\\..*extraheader"],
+  ]) {
+    for (const line of run("git", args).split("\n")) {
+      const token = decodeExtraheaderToken(line);
+      if (token) {
+        return token;
+      }
+    }
+  }
+  return null;
+}
 
 /**
  * Parse an `owner/repo` slug from a GitHub remote URL.
@@ -76,7 +134,9 @@ export async function lookupPullRequest({
     return null;
   }
   if (!response.ok) {
-    throw new Error(`GitHub PR lookup for ${sha} failed with HTTP ${response.status}`);
+    const error = new Error(`HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
   }
   const pulls = await response.json();
   if (!Array.isArray(pulls)) {
@@ -105,7 +165,18 @@ export async function applyPrLinks(text, { repo, lookup }) {
     result += text.slice(last, match.index);
     const sha = match[1];
     if (!cache.has(sha)) {
-      cache.set(sha, await lookup(sha));
+      let resolved = null;
+      try {
+        resolved = await lookup(sha);
+      } catch (error) {
+        const status = Number.isInteger(error?.status)
+          ? `HTTP ${error.status}`
+          : error?.name === "TimeoutError" || error?.name === "AbortError"
+            ? "timeout"
+            : "lookup error";
+        console.error(`pr-links: PR lookup for ${sha} failed (${status}); omitting link`);
+      }
+      cache.set(sha, resolved);
     }
     const resolved = cache.get(sha);
     const number =
@@ -126,23 +197,22 @@ async function main() {
     return;
   }
   const repo = resolveRepo();
-  if (!repo) {
-    console.error("pr-links: cannot determine a GitHub owner/repo for PR lookup");
-    process.exitCode = 1;
-    return;
-  }
-  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || null;
+  const token = repo ? resolveToken() : null;
   const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
-  try {
-    const linked = await applyPrLinks(text, {
-      repo,
-      lookup: (sha) => lookupPullRequest({ apiBase, repo, sha, token }),
-    });
-    process.stdout.write(linked);
-  } catch (error) {
-    console.error(`pr-links: ${error.message}`);
-    process.exitCode = 1;
-  }
+  const skip = (sha) => {
+    console.error(
+      `pr-links: PR lookup for ${sha} skipped (${repo ? "no token" : "no repository"}); omitting link`,
+    );
+    return null;
+  };
+  const linked = await applyPrLinks(text, {
+    repo: repo || "",
+    lookup:
+      repo && token
+        ? (sha) => lookupPullRequest({ apiBase, repo, sha, token })
+        : async (sha) => skip(sha),
+  });
+  process.stdout.write(linked);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

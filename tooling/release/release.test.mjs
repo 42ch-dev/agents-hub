@@ -18,7 +18,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bumpVersion } from "./bump-version.mjs";
-import { applyPrLinks } from "./pr-links.mjs";
+import {
+  applyPrLinks,
+  decodeExtraheaderToken,
+  resolveToken,
+} from "./pr-links.mjs";
 import {
   renderRelease,
   unreleasedBody,
@@ -2132,6 +2136,128 @@ _No user-visible changes._
   });
 });
 
+describe("pr-links", () => {
+  it("resolves a token from env, gh auth, then a git credential extraheader", () => {
+    assert.equal(
+      resolveToken({
+        env: { GITHUB_TOKEN: "env-token", GH_TOKEN: "gh-env-token" },
+        run: () => {
+          throw new Error("should not invoke external commands");
+        },
+      }),
+      "env-token",
+    );
+    assert.equal(
+      resolveToken({
+        env: { GH_TOKEN: "gh-env-token" },
+        run: () => {
+          throw new Error("should not invoke external commands");
+        },
+      }),
+      "gh-env-token",
+    );
+    assert.equal(
+      resolveToken({
+        env: {},
+        run: (command) => (command === "gh" ? "gh-cli-token\n" : ""),
+      }),
+      "gh-cli-token",
+    );
+    const basic = Buffer.from("x-access-token:extraheader-token").toString("base64");
+    assert.equal(
+      resolveToken({
+        env: {},
+        run: (command, args) => {
+          if (command === "git" && args.includes("--get-all")) {
+            return `AUTHORIZATION: basic ${basic}\n`;
+          }
+          return "";
+        },
+      }),
+      "extraheader-token",
+    );
+    assert.equal(decodeExtraheaderToken(`AUTHORIZATION: basic ${basic}`), "extraheader-token");
+    assert.equal(decodeExtraheaderToken("AUTHORIZATION: bearer not-basic"), null);
+    assert.equal(
+      decodeExtraheaderToken(
+        `AUTHORIZATION: basic ${Buffer.from("x-access-token").toString("base64")}`,
+      ),
+      null,
+    );
+    assert.equal(
+      resolveToken({
+        env: {},
+        run: () => "",
+      }),
+      null,
+    );
+  });
+
+  it("fails soft and omits the marker when a lookup throws", async () => {
+    const sha = "3".repeat(40);
+    const warnings = [];
+    const originalError = console.error;
+    console.error = (...args) => warnings.push(args.join(" "));
+    try {
+      const result = await applyPrLinks(`- Entry<!-- pr-link:${sha} -->\n`, {
+        repo: "42ch-dev/agents-hub",
+        lookup: async () => {
+          const error = new Error("boom");
+          error.status = 502;
+          throw error;
+        },
+      });
+      assert.equal(result, "- Entry\n");
+      assert.doesNotMatch(result, /pr-link/);
+      assert.match(warnings.join("\n"), new RegExp(`${sha}.*HTTP 502`));
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  it("exits 0 and omits the marker when the PR lookup returns non-2xx", async () => {
+    const sha = "2".repeat(40);
+    const server = createServer((_request, response) => {
+      response.writeHead(500, { "content-type": "application/json" });
+      response.end("{}");
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address();
+      const result = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [join(SCRIPT_DIR, "pr-links.mjs")], {
+          env: {
+            ...process.env,
+            GITHUB_REPOSITORY: "42ch-dev/agents-hub",
+            GITHUB_API_URL: `http://127.0.0.1:${port}`,
+            GITHUB_TOKEN: "fixture-token",
+            GH_TOKEN: "",
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        child.on("error", reject);
+        child.on("close", (status) => resolve({ status, stdout, stderr }));
+        child.stdin.end(`- Entry<!-- pr-link:${sha} -->\n`);
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, "- Entry\n");
+      assert.doesNotMatch(result.stdout, /pr-link/);
+      assert.match(result.stderr, new RegExp(`${sha}.*HTTP 500`));
+      assert.doesNotMatch(result.stderr, /fixture-token/);
+    } finally {
+      server.close();
+    }
+  });
+});
+
 /**
  * @param {string} root
  * @param {string[]} args
@@ -2430,7 +2556,7 @@ describe("git-cliff", () => {
               AGENTS_HUB_PR_LINKS: "1",
               GITHUB_REPOSITORY: "42ch-dev/agents-hub",
               GITHUB_API_URL: `http://127.0.0.1:${port}`,
-              GITHUB_TOKEN: "",
+              GITHUB_TOKEN: "fixture-token",
               GH_TOKEN: "",
             },
             stdio: ["ignore", "pipe", "pipe"],
