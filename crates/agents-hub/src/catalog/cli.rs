@@ -8,8 +8,7 @@ use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
 use crate::catalog::{
-    CatalogCwd, safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name,
-    safe_catalog_text,
+    CatalogCwd, safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name, safe_catalog_text,
 };
 use crate::manifest::{CatalogParser, CliRecipe};
 use crate::supervise::{
@@ -101,10 +100,7 @@ async fn run_cli<S: AsRef<OsStr>>(
     auth_error_markers: &[String],
 ) -> Result<Vec<u8>, Refused> {
     let cwd = CatalogCwd::new()?;
-    let os_args: Vec<OsString> = args
-        .iter()
-        .map(|arg| arg.as_ref().to_os_string())
-        .collect();
+    let os_args: Vec<OsString> = args.iter().map(|arg| arg.as_ref().to_os_string()).collect();
     let read_stderr = !auth_error_markers.is_empty();
     let spec = SpawnSpec {
         program: runtime.canonical.as_path(),
@@ -446,11 +442,7 @@ fn host_managed_provider(models: Vec<ModelInfo>) -> Vec<ProviderInfo> {
     }
 }
 
-fn push_unique(
-    models: &mut Vec<ModelInfo>,
-    seen: &mut BTreeSet<String>,
-    model: ModelInfo,
-) {
+fn push_unique(models: &mut Vec<ModelInfo>, seen: &mut BTreeSet<String>, model: ModelInfo) {
     if seen.insert(model.model_id.clone()) {
         models.push(model);
     }
@@ -513,8 +505,8 @@ fn parse_tsv_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> 
         if !safe_catalog_model_id(id) {
             continue;
         }
-        let display_name = (!display.is_empty() && safe_catalog_text(display))
-            .then(|| display.to_owned());
+        let display_name =
+            (!display.is_empty() && safe_catalog_text(display)).then(|| display.to_owned());
         push_unique(
             &mut models,
             &mut seen,
@@ -573,8 +565,7 @@ fn parse_dash_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused>
                 display = display[..open].trim_end().to_owned();
             }
         }
-        let display_name =
-            (!display.is_empty() && safe_catalog_text(&display)).then_some(display);
+        let display_name = (!display.is_empty() && safe_catalog_text(&display)).then_some(display);
         push_unique(
             &mut models,
             &mut seen,
@@ -652,15 +643,12 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             let tokens = token_positions(line);
             let labels: Vec<&str> = tokens.iter().map(|(_, token)| *token).collect();
             let expected = [
-                "provider",
-                "model",
-                "context",
-                "max-out",
-                "thinking",
-                "images",
+                "provider", "model", "context", "max-out", "thinking", "images",
             ];
             if labels.len() < expected.len() || labels[..expected.len()] != expected {
-                return Err(protocol_error("pi catalog output has no model table header"));
+                return Err(protocol_error(
+                    "pi catalog output has no model table header",
+                ));
             }
             columns = Some(tokens);
             continue;
@@ -696,10 +684,12 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             .with_max_output_tokens(parse_token_count(field(3)))
             .with_capabilities(capabilities)
             .with_input_modalities(input_modalities);
-        let slot = *provider_index.entry(provider.to_owned()).or_insert_with(|| {
-            providers.push((provider.to_owned(), Vec::new(), BTreeSet::new()));
-            providers.len() - 1
-        });
+        let slot = *provider_index
+            .entry(provider.to_owned())
+            .or_insert_with(|| {
+                providers.push((provider.to_owned(), Vec::new(), BTreeSet::new()));
+                providers.len() - 1
+            });
         let (_, models, seen) = &mut providers[slot];
         if seen.insert(model_id.to_owned()) {
             models.push(model);
@@ -709,7 +699,9 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         return Ok(Vec::new());
     }
     if columns.is_none() {
-        return Err(protocol_error("pi catalog output has no model table header"));
+        return Err(protocol_error(
+            "pi catalog output has no model table header",
+        ));
     }
     Ok(providers
         .into_iter()
@@ -825,7 +817,10 @@ mod tests {
         let kimi = &providers[0];
         assert_eq!(kimi.kind, ProviderKind::Real);
         assert_eq!(kimi.provider_type.as_deref(), Some("managed"));
-        assert_eq!(kimi.base_url.as_deref(), Some("https://api.kimi.example/v1"));
+        assert_eq!(
+            kimi.base_url.as_deref(),
+            Some("https://api.kimi.example/v1")
+        );
         assert_eq!(kimi.models.len(), 2);
         let k2 = &kimi.models[0];
         assert_eq!(k2.model_id, "kimi-k2");
@@ -1007,7 +1002,8 @@ bad model - Bad\n";
 
     #[test]
     fn parse_pi_list_models_reads_table_columns() {
-        let output = b"provider       model                     context  max-out  thinking  images\n\
+        let output =
+            b"provider       model                     context  max-out  thinking  images\n\
 deepseek       deepseek-flash            200K     384K     yes       yes\n\
 deepseek       deepseek-v4-pro           1.0M     1M       no        no\n\
 minimax        MiniMax-M2.7              204.8K   131.1K   yes       no\n\
@@ -1037,17 +1033,21 @@ deepseek       bad model                 1M       1M       no        no\n";
         assert_eq!(minimax.models[0].max_output_tokens, Some(131_100));
 
         assert!(parse_pi_list_models(b"\n").expect("blank").is_empty());
-        assert!(parse_pi_list_models(
-            b"provider       model                     context  max-out  thinking  images\n"
-        )
-        .expect("header only")
-        .is_empty());
+        assert!(
+            parse_pi_list_models(
+                b"provider       model                     context  max-out  thinking  images\n"
+            )
+            .expect("header only")
+            .is_empty()
+        );
         for input in [
             &b"No models available. Use /login\n"[..],
             &b"some\ttable\n"[..],
         ] {
             assert_eq!(
-                parse_pi_list_models(input).expect_err("missing header").code,
+                parse_pi_list_models(input)
+                    .expect_err("missing header")
+                    .code,
                 Refusal::ProtocolError
             );
         }
@@ -1189,7 +1189,10 @@ deepseek       bad model                 1M       1M       no        no\n";
             .await
             .expect_err("all recipes fail");
         assert_eq!(error.code, Refusal::ProtocolError);
-        assert_eq!(error.message, "tsv model catalog output has no valid models");
+        assert_eq!(
+            error.message,
+            "tsv model catalog output has no valid models"
+        );
     }
 
     #[cfg(unix)]

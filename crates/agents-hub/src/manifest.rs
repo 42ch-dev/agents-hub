@@ -851,11 +851,19 @@ mod tests {
         assert_eq!(pi_catalog.recipes[0].args, vec!["--list-models"]);
         assert_eq!(pi_catalog.recipes[0].parser, CatalogParser::PiListModels);
         assert_eq!(
-            entry("cursor-agent").catalog.as_ref().expect("cursor catalog").source,
+            entry("cursor-agent")
+                .catalog
+                .as_ref()
+                .expect("cursor catalog")
+                .source,
             CatalogSource::CliRecipe
         );
         assert_eq!(
-            entry("qodercli").catalog.as_ref().expect("qodercli catalog").source,
+            entry("qodercli")
+                .catalog
+                .as_ref()
+                .expect("qodercli catalog")
+                .source,
             CatalogSource::CliRecipe
         );
         assert_eq!(
@@ -1153,13 +1161,24 @@ mod tests {
         assert!(catalog.recipes[1].auth_error_markers.is_empty());
         let encoded = serde_json::to_string(&manifest).expect("serialize manifest");
         let reparsed = Manifest::parse(&encoded).expect("reparse manifest");
-        assert_eq!(reparsed.entries[0].catalog.as_ref().expect("catalog"), catalog);
+        assert_eq!(
+            reparsed.entries[0].catalog.as_ref().expect("catalog"),
+            catalog
+        );
 
         let fallback = Manifest::parse(&catalog_entry(
             r#"{"binding":"agentic","source":"dsh_dump_config","recipes":[{"args":["--list-models"],"parser":"pi_list_models"}]}"#,
         ))
         .expect("fallback recipes beside a driver source");
-        assert_eq!(fallback.entries[0].catalog.as_ref().expect("catalog").recipes.len(), 1);
+        assert_eq!(
+            fallback.entries[0]
+                .catalog
+                .as_ref()
+                .expect("catalog")
+                .recipes
+                .len(),
+            1
+        );
 
         let invalid = [
             r#"{"binding":"agentic","source":"cli_recipe"}"#,

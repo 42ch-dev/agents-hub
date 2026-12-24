@@ -203,11 +203,7 @@ impl Adaptation {
 
     /// Replaces the catalog tier and reason, keeping availability and source consistent.
     #[must_use]
-    pub fn with_catalog_tier(
-        mut self,
-        tier: CatalogTier,
-        reason: Option<CatalogReason>,
-    ) -> Self {
+    pub fn with_catalog_tier(mut self, tier: CatalogTier, reason: Option<CatalogReason>) -> Self {
         self.catalog_tier = tier;
         self.catalog_reason = reason;
         self.catalog_available = tier == CatalogTier::Catalog;
@@ -811,8 +807,8 @@ mod tests {
 
     #[test]
     fn classify_catalog_tiers_follow_declared_bindings_and_driver_facts() {
-        use crate::manifest::{CatalogParser, CliRecipe};
         use crate::ProviderKind;
+        use crate::manifest::{CatalogParser, CliRecipe};
 
         let hub = AgentsHub::with_drivers(
             vec![Arc::new(driver(
@@ -896,10 +892,7 @@ mod tests {
             &verified,
             &empty_hub,
         );
-        assert_eq!(
-            driver_not_registered.catalog_tier,
-            CatalogTier::Unavailable
-        );
+        assert_eq!(driver_not_registered.catalog_tier, CatalogTier::Unavailable);
         assert_eq!(
             driver_not_registered.catalog_reason,
             Some(CatalogReason::DriverNotRegistered)

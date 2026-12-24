@@ -515,7 +515,8 @@ impl AgentsHub {
             self.list_cli_catalog(&verified, catalog.source, &catalog.recipes)
                 .await?
         } else {
-            self.list_driver_catalog(runtime, &verified, catalog).await?
+            self.list_driver_catalog(runtime, &verified, catalog)
+                .await?
         };
         models.harness_id = verified.entry_id.clone();
         Ok(models.sanitized())
@@ -2015,10 +2016,7 @@ mod tests {
             std::env::temp_dir(),
         );
         let plain = issue(&plain_hub.registry, bindings(), None);
-        let error = plain_hub
-            .list_models(&plain)
-            .await
-            .expect_err("no catalog");
+        let error = plain_hub.list_models(&plain).await.expect_err("no catalog");
         assert_eq!(error.code, Refusal::Unsupported);
         assert_eq!(error.message, "model catalog is unavailable (no_recipe)");
 
@@ -2050,10 +2048,8 @@ mod tests {
             "model catalog is unavailable (protocol_has_no_listing)"
         );
 
-        let acp_only = AgentsHub::with_drivers(
-            vec![Arc::new(acp_driver(None))],
-            std::env::temp_dir(),
-        );
+        let acp_only =
+            AgentsHub::with_drivers(vec![Arc::new(acp_driver(None))], std::env::temp_dir());
         let missing_driver = issue(
             &acp_only.registry,
             bindings(),

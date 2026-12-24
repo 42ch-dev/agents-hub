@@ -232,9 +232,8 @@ pub(crate) fn safe_catalog_text(value: &str) -> bool {
         return false;
     }
     value.split_whitespace().all(|part| {
-        let part = part.trim_matches(|ch: char| {
-            !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.')
-        });
+        let part = part
+            .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.'));
         !part.is_empty()
             && !catalog_userinfo_like(part)
             && !catalog_credential_prefixed(part)
@@ -916,12 +915,15 @@ mod tests {
             ],
         )
         .with_is_default(true);
-        let catalog = ModelCatalog::customizable(CatalogSource::CliRecipe, vec![
-            real.clone(),
-            ProviderInfo::host_managed(vec![
-                ModelInfo::new("hm-default".to_owned(), None, None).with_is_default(true),
-            ]),
-        ])
+        let catalog = ModelCatalog::customizable(
+            CatalogSource::CliRecipe,
+            vec![
+                real.clone(),
+                ProviderInfo::host_managed(vec![
+                    ModelInfo::new("hm-default".to_owned(), None, None).with_is_default(true),
+                ]),
+            ],
+        )
         .with_default_provider(Some("removed-provider".to_owned()))
         .with_default_model(Some("removed-model".to_owned()));
         let sanitized = catalog.sanitized();

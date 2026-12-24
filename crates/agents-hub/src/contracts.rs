@@ -1524,7 +1524,10 @@ impl ModelInfo {
 
     /// Replaces the default reasoning effort.
     #[must_use]
-    pub fn with_default_reasoning_effort(mut self, default_reasoning_effort: Option<String>) -> Self {
+    pub fn with_default_reasoning_effort(
+        mut self,
+        default_reasoning_effort: Option<String>,
+    ) -> Self {
         self.default_reasoning_effort = default_reasoning_effort;
         self
     }
@@ -2226,19 +2229,20 @@ mod tests {
         assert!(!host_managed.is_default);
         assert!(!host_managed.can_edit);
 
-        let host_catalog = ModelCatalog::customizable(
-            CatalogSource::CliRecipe,
-            vec![host_managed.clone()],
-        )
-        .with_harness_id("cursor-agent")
-        .with_default_provider(Some("cursor-agent".to_owned()))
-        .with_default_model(Some("gpt-5".to_owned()))
-        .with_dropped_count(2);
+        let host_catalog =
+            ModelCatalog::customizable(CatalogSource::CliRecipe, vec![host_managed.clone()])
+                .with_harness_id("cursor-agent")
+                .with_default_provider(Some("cursor-agent".to_owned()))
+                .with_default_model(Some("gpt-5".to_owned()))
+                .with_dropped_count(2);
         assert_eq!(host_catalog.harness_id, "cursor-agent");
         assert_ne!(host_catalog.harness_id, host_catalog.providers[0].id);
         assert!(!host_catalog.providers[0].can_edit);
         assert!(!host_catalog.providers[0].is_default);
-        assert_eq!(host_catalog.default_provider.as_deref(), Some("cursor-agent"));
+        assert_eq!(
+            host_catalog.default_provider.as_deref(),
+            Some("cursor-agent")
+        );
         assert_eq!(host_catalog.default_model.as_deref(), Some("gpt-5"));
         assert_eq!(host_catalog.dropped_count, 2);
         assert_eq!(
@@ -2320,7 +2324,12 @@ mod tests {
                 .iter()
                 .map(CatalogTier::as_str)
                 .collect::<Vec<_>>(),
-            vec!["catalog", "default_only", "session_advertised", "unavailable"]
+            vec![
+                "catalog",
+                "default_only",
+                "session_advertised",
+                "unavailable"
+            ]
         );
         assert_eq!(
             CatalogReason::ALL
@@ -2362,7 +2371,10 @@ mod tests {
         assert_eq!(CatalogSource::CodexModelList.tier(), CatalogTier::Catalog);
         assert_eq!(CatalogSource::CliRecipe.tier(), CatalogTier::Catalog);
         for (source, literal) in [
-            (CatalogSource::PiRpcAvailableModels, "pi_rpc_available_models"),
+            (
+                CatalogSource::PiRpcAvailableModels,
+                "pi_rpc_available_models",
+            ),
             (CatalogSource::DshDumpConfig, "dsh_dump_config"),
             (CatalogSource::CliRecipe, "cli_recipe"),
         ] {

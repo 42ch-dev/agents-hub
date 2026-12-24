@@ -48,14 +48,16 @@ fn sanitizer_keeps_valid_models_with_invalid_optional_fields_and_counts_drops() 
         vec![
             ProviderInfo::new(
                 "gateway".to_owned(),
-                vec![ModelInfo::new(
-                    "valid-model".to_owned(),
-                    Some("bad api label".to_owned()),
-                    Some("not-a-url".to_owned()),
-                )
-                .with_display_name(Some("Valid Model".to_owned()))
-                .with_description(Some("Safe description".to_owned()))
-                .with_capabilities(vec!["chat".to_owned(), "api_key".to_owned()])],
+                vec![
+                    ModelInfo::new(
+                        "valid-model".to_owned(),
+                        Some("bad api label".to_owned()),
+                        Some("not-a-url".to_owned()),
+                    )
+                    .with_display_name(Some("Valid Model".to_owned()))
+                    .with_description(Some("Safe description".to_owned()))
+                    .with_capabilities(vec!["chat".to_owned(), "api_key".to_owned()]),
+                ],
             ),
             ProviderInfo::new(
                 "sk-proj-abcdef".to_owned(),
@@ -246,7 +248,11 @@ async fn hub_runs_json_and_lines_slash_recipes_as_real_catalogs() {
     let catalog = run_recipe(
         &output_script(json_output),
         vec![CliRecipe::new(
-            vec!["provider".to_owned(), "list".to_owned(), "--json".to_owned()],
+            vec![
+                "provider".to_owned(),
+                "list".to_owned(),
+                "--json".to_owned(),
+            ],
             CatalogParser::JsonProviderModels,
         )],
     )
@@ -292,11 +298,13 @@ async fn hub_runs_json_and_lines_slash_recipes_as_real_catalogs() {
 async fn hub_runs_host_managed_recipes_as_readonly_catalogs() {
     let catalog = run_recipe(
         &output_script("model-a\nmodel-b\n"),
-        vec![CliRecipe::new(
-            vec!["--list-models".to_owned()],
-            CatalogParser::FlatModelLines,
-        )
-        .with_provider_kind(ProviderKind::HostManaged)],
+        vec![
+            CliRecipe::new(
+                vec!["--list-models".to_owned()],
+                CatalogParser::FlatModelLines,
+            )
+            .with_provider_kind(ProviderKind::HostManaged),
+        ],
     )
     .await
     .expect("flat model recipe");
@@ -314,11 +322,10 @@ async fn hub_runs_host_managed_recipes_as_readonly_catalogs() {
 
     let catalog = run_recipe(
         &output_script("model-a\tModel A\nmodel-b\tModel B\n"),
-        vec![CliRecipe::new(
-            vec!["models".to_owned()],
-            CatalogParser::TsvModelDisplay,
-        )
-        .with_provider_kind(ProviderKind::HostManaged)],
+        vec![
+            CliRecipe::new(vec!["models".to_owned()], CatalogParser::TsvModelDisplay)
+                .with_provider_kind(ProviderKind::HostManaged),
+        ],
     )
     .await
     .expect("tsv recipe");
@@ -343,7 +350,10 @@ async fn hub_runs_host_managed_recipes_as_readonly_catalogs() {
     assert!(!catalog.customizable);
     assert_eq!(catalog.providers[0].kind, ProviderKind::HostManaged);
     assert_eq!(catalog.default_model.as_deref(), Some("auto"));
-    assert_eq!(catalog.providers[0].models[0].display_name.as_deref(), Some("Auto"));
+    assert_eq!(
+        catalog.providers[0].models[0].display_name.as_deref(),
+        Some("Auto")
+    );
     assert!(catalog.providers[0].models[0].is_default);
     assert!(catalog.providers[0].models[1].is_default);
     assert!(!catalog.providers[0].models[2].is_default);
@@ -380,10 +390,12 @@ minimax        MiniMax-M2.7              204.8K   131.1K   yes       no
             .collect::<Vec<_>>(),
         vec!["deepseek", "minimax"]
     );
-    assert!(catalog
-        .providers
-        .iter()
-        .all(|provider| provider.kind == ProviderKind::Real));
+    assert!(
+        catalog
+            .providers
+            .iter()
+            .all(|provider| provider.kind == ProviderKind::Real)
+    );
     let flash = &catalog.providers[0].models[0];
     assert_eq!(flash.model_id, "deepseek-flash");
     assert_eq!(flash.context_window, Some(200_000));
@@ -415,7 +427,8 @@ async fn hub_classifies_stderr_auth_failure_without_leaking_child_output() {
 
 #[tokio::test]
 async fn hub_tries_recipes_in_order_and_returns_the_last_refusal() {
-    let script = "if [ \"$1\" = \"good\" ]; then printf 'openai/gpt-5\\n'; else printf 'malformed\\n'; fi\n";
+    let script =
+        "if [ \"$1\" = \"good\" ]; then printf 'openai/gpt-5\\n'; else printf 'malformed\\n'; fi\n";
     let first = CliRecipe::new(vec!["bad".to_owned()], CatalogParser::LinesSlash);
     let second = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
     let catalog = run_recipe(script, vec![first.clone(), second])

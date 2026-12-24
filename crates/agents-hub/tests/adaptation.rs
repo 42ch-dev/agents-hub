@@ -5,10 +5,9 @@ use agents_hub::manifest::Manifest;
 use agents_hub::{
     Adaptation, AdaptationReason, AdaptationStatus, AgentsHub, Capabilities, CapabilitySupport,
     CapabilitySupportSet, CatalogReason, CatalogSource, CatalogTier, Driver, DriverId,
-    HostAuthStatus, ProbeReport,
-    ProfileBinding, ProfileBindingAdaptation, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StructuredShotSupport,
-    Transport, classify, collapse_verdicts,
+    HostAuthStatus, ProbeReport, ProfileBinding, ProfileBindingAdaptation, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile,
+    StructuredShotSupport, Transport, classify, collapse_verdicts,
 };
 
 struct StubDriver {
