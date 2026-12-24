@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-24
+
+### Workbench and examples
+
+- **workbench:** Decouple model overrides and sync model discovery docs ([#77](https://github.com/42ch-dev/agents-hub/pull/77))
+- **workbench:** Catalog badge, override helper, docs and release tooling ([#79](https://github.com/42ch-dev/agents-hub/pull/79))
+
+### agents-hub
+
+- **catalog:** Layered model discovery contract, CLI runner and sanitizers ([#76](https://github.com/42ch-dev/agents-hub/pull/76))
+- **catalog:** Wire driver catalogs, metadata fidelity and ACP session models ([#78](https://github.com/42ch-dev/agents-hub/pull/78))
+- **catalog:** Pre-release CLI runner, parser, driver and fixture fixes ([#80](https://github.com/42ch-dev/agents-hub/pull/80))
+
 ## [0.2.1] - 2026-12-24
 
 ### Workbench and examples
