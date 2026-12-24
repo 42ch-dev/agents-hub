@@ -167,6 +167,8 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
             }],
             "catalogAvailable": false,
             "catalogSource": null,
+            "catalogTier": "unavailable",
+            "catalogReason": "runtime_unverified",
         })
     );
 }
@@ -1533,8 +1535,41 @@ fn model_catalog_conversion_filters_unsafe_values() {
                 Some("openai-completions".to_owned()),
                 Some("https://models.example/api/v1".to_owned()),
             ),
+            ModelView::new("query".to_owned(), Some("responses".to_owned()), None),
+            ModelView::new("fragment".to_owned(), Some("responses".to_owned()), None),
+            ModelView::new("file".to_owned(), Some("responses".to_owned()), None),
+            ModelView::new("userinfo".to_owned(), Some("responses".to_owned()), None),
+            ModelView::new("traversal".to_owned(), Some("responses".to_owned()), None),
+            ModelView::new("key-path".to_owned(), Some("responses".to_owned()), None),
+            ModelView::new("token-path".to_owned(), Some("responses".to_owned()), None),
+            ModelView::new("auth-path".to_owned(), Some("responses".to_owned()), None),
+            ModelView::new(
+                "prefixed-api".to_owned(),
+                None,
+                Some("https://alpha.example/v1".to_owned()),
+            ),
         ]
     );
+    for model in &view.providers[0].models {
+        for value in [model.api.as_deref(), model.base_url.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            for marker in [
+                "token",
+                "auth",
+                "secret",
+                "password",
+                "credential",
+                "bearer",
+            ] {
+                assert!(
+                    !value.contains(marker),
+                    "credential value leaked ({marker}) in {value}"
+                );
+            }
+        }
+    }
     let text = to_json(&view).to_string();
     for marker in [
         "alice",
@@ -1543,10 +1578,8 @@ fn model_catalog_conversion_filters_unsafe_values() {
         "api-key",
         "secret",
         "password",
-        "token",
         "credential",
         "bearer",
-        "auth",
         "private_key",
         "file://",
         "user:pass",

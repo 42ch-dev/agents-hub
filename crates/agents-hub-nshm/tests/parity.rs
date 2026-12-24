@@ -834,6 +834,46 @@ const HOST_AUTH_STATUS_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::HostAuthStatus, Unavailable, "unavailable"),
 ];
 
+const PROVIDER_KIND_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::ProviderKind, Real, "real"),
+    string_member!(agents_hub::ProviderKind, HostManaged, "host_managed"),
+];
+
+const CATALOG_TIER_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::CatalogTier, Catalog, "catalog"),
+    string_member!(agents_hub::CatalogTier, DefaultOnly, "default_only"),
+    string_member!(
+        agents_hub::CatalogTier,
+        SessionAdvertised,
+        "session_advertised"
+    ),
+    string_member!(agents_hub::CatalogTier, Unavailable, "unavailable"),
+];
+
+const CATALOG_REASON_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::CatalogReason, NoRecipe, "no_recipe"),
+    string_member!(
+        agents_hub::CatalogReason,
+        DriverNotRegistered,
+        "driver_not_registered"
+    ),
+    string_member!(
+        agents_hub::CatalogReason,
+        SourceUnsupported,
+        "source_unsupported"
+    ),
+    string_member!(
+        agents_hub::CatalogReason,
+        RuntimeUnverified,
+        "runtime_unverified"
+    ),
+    string_member!(
+        agents_hub::CatalogReason,
+        ProtocolHasNoListing,
+        "protocol_has_no_listing"
+    ),
+];
+
 const SESSION_PROFILE_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::SessionProfile, Agentic, "agentic"),
     string_member!(agents_hub::SessionProfile, PureReasoning, "pure_reasoning"),
@@ -944,6 +984,9 @@ const PAIRS: &[Pair] = &[
         CAPABILITY_SUPPORT_MEMBERS,
     ),
     Pair::string_union("HostAuthStatus", "HostAuthStatus", HOST_AUTH_STATUS_MEMBERS),
+    Pair::string_union("ProviderKind", "ProviderKind", PROVIDER_KIND_MEMBERS),
+    Pair::string_union("CatalogTier", "CatalogTier", CATALOG_TIER_MEMBERS),
+    Pair::string_union("CatalogReason", "CatalogReason", CATALOG_REASON_MEMBERS),
     Pair::string_union(
         "SessionProfile",
         "SessionProfileView",
@@ -1024,6 +1067,22 @@ const PAIRS: &[Pair] = &[
                 readonly_reason,
                 "readonlyReason?: string | null"
             ),
+            field!(agents_hub::ModelCatalog, harness_id, "harnessId: string"),
+            field!(
+                agents_hub::ModelCatalog,
+                default_provider,
+                "defaultProvider?: string | null"
+            ),
+            field!(
+                agents_hub::ModelCatalog,
+                default_model,
+                "defaultModel?: string | null"
+            ),
+            field!(
+                agents_hub::ModelCatalog,
+                dropped_count,
+                "droppedCount: number"
+            ),
         ],
     ),
     Pair::dto(
@@ -1032,6 +1091,24 @@ const PAIRS: &[Pair] = &[
         &[
             field!(agents_hub::ProviderInfo, id, "id: string"),
             field!(agents_hub::ProviderInfo, models, "models: (ModelView)[]"),
+            field!(agents_hub::ProviderInfo, kind, "kind: ProviderKind"),
+            field!(
+                agents_hub::ProviderInfo,
+                display_name,
+                "displayName?: string | null"
+            ),
+            field!(
+                agents_hub::ProviderInfo,
+                provider_type,
+                "providerType?: string | null"
+            ),
+            field!(
+                agents_hub::ProviderInfo,
+                base_url,
+                "baseUrl?: string | null"
+            ),
+            field!(agents_hub::ProviderInfo, is_default, "isDefault: boolean"),
+            field!(agents_hub::ProviderInfo, can_edit, "canEdit: boolean"),
         ],
     ),
     Pair::dto(
@@ -1041,6 +1118,53 @@ const PAIRS: &[Pair] = &[
             field!(agents_hub::ModelInfo, model_id, "modelId: string"),
             field!(agents_hub::ModelInfo, api, "api?: string | null"),
             field!(agents_hub::ModelInfo, base_url, "baseUrl?: string | null"),
+            field!(
+                agents_hub::ModelInfo,
+                display_name,
+                "displayName?: string | null"
+            ),
+            field!(
+                agents_hub::ModelInfo,
+                description,
+                "description?: string | null"
+            ),
+            field!(agents_hub::ModelInfo, is_default, "isDefault: boolean"),
+            field!(
+                agents_hub::ModelInfo,
+                context_window,
+                "contextWindow?: number | null"
+            ),
+            field!(
+                agents_hub::ModelInfo,
+                max_output_tokens,
+                "maxOutputTokens?: number | null"
+            ),
+            field!(
+                agents_hub::ModelInfo,
+                capabilities,
+                "capabilities: (string)[]"
+            ),
+            field!(
+                agents_hub::ModelInfo,
+                input_modalities,
+                "inputModalities: (string)[]"
+            ),
+            field!(
+                agents_hub::ModelInfo,
+                reasoning_efforts,
+                "reasoningEfforts: (string)[]"
+            ),
+            field!(
+                agents_hub::ModelInfo,
+                default_reasoning_effort,
+                "defaultReasoningEffort?: string | null"
+            ),
+            field!(
+                agents_hub::ModelInfo,
+                service_tiers,
+                "serviceTiers: (string)[]"
+            ),
+            field!(agents_hub::ModelInfo, upgrade, "upgrade?: string | null"),
         ],
     ),
     Pair::dto(
@@ -1112,6 +1236,16 @@ const PAIRS: &[Pair] = &[
                 agents_hub::Adaptation,
                 catalog_source,
                 "catalogSource?: string | null"
+            ),
+            field!(
+                agents_hub::Adaptation,
+                catalog_tier,
+                "catalogTier: CatalogTier"
+            ),
+            field!(
+                agents_hub::Adaptation,
+                catalog_reason,
+                "catalogReason?: CatalogReason | null"
             ),
         ],
     ),
@@ -1491,6 +1625,16 @@ const PAIRS: &[Pair] = &[
         "Session::close",
         "close(): Promise<ReclaimProofView>",
     ),
+    Pair::method(
+        "Session::advertised_models",
+        "Session::advertisedModels",
+        "advertisedModels(): Promise<(ModelView)[]>",
+    ),
+    Pair::method(
+        "Session::current_model",
+        "Session::currentModel",
+        "currentModel(): Promise<ModelView | null>",
+    ),
 ];
 
 const RUST_ONLY: &[(&str, &str)] = &[
@@ -1684,6 +1828,14 @@ const RUST_ONLY: &[(&str, &str)] = &[
     (
         "CatalogBinding",
         "Rust-only manifest catalog binding declaration",
+    ),
+    (
+        "CatalogParser",
+        "Rust-only manifest catalog parser declaration",
+    ),
+    (
+        "CliRecipe",
+        "Rust-only manifest declarative CLI recipe declaration",
     ),
     (
         "VerifiedBinding",
@@ -2032,6 +2184,9 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::PureReasoningSupport>();
     let _ = TypeId::of::<agents_hub::Attestation>();
     let _ = TypeId::of::<agents_hub::CatalogSource>();
+    let _ = TypeId::of::<agents_hub::ProviderKind>();
+    let _ = TypeId::of::<agents_hub::CatalogTier>();
+    let _ = TypeId::of::<agents_hub::CatalogReason>();
     let _ = TypeId::of::<agents_hub::Destination>();
     let _ = TypeId::of::<agents_hub::DriverId>();
     let _ = TypeId::of::<agents_hub::HostAuthStatus>();
@@ -2170,6 +2325,19 @@ fn rust_names_exist() {
     let _ = <dyn agents_hub::Session as agents_hub::Session>::turn;
     let _ = <dyn agents_hub::Session as agents_hub::Session>::cancel;
     let _ = <dyn agents_hub::Session as agents_hub::Session>::close;
+    let _ = <dyn agents_hub::Session as agents_hub::Session>::advertised_models;
+    let _ = <dyn agents_hub::Session as agents_hub::Session>::current_model;
+    let _ = TypeId::of::<agents_hub_nshm::ProviderKind>();
+    let _ = TypeId::of::<agents_hub_nshm::CatalogTier>();
+    let _ = TypeId::of::<agents_hub_nshm::CatalogReason>();
+    let _: fn(agents_hub::ProviderKind) -> agents_hub_nshm::ProviderKind =
+        agents_hub_nshm::ProviderKind::from;
+    let _: fn(agents_hub::CatalogTier) -> agents_hub_nshm::CatalogTier =
+        agents_hub_nshm::CatalogTier::from;
+    let _: fn(agents_hub::CatalogReason) -> agents_hub_nshm::CatalogReason =
+        agents_hub_nshm::CatalogReason::from;
+    let _ = agents_hub_nshm::Session::advertised_models;
+    let _ = agents_hub_nshm::Session::current_model;
 }
 
 fn turn_frame_variant_name(frame: &agents_hub::TurnFrame) -> &'static str {
@@ -2235,23 +2403,53 @@ fn rust_projection_sources_are_anchored() {
         let _: agents_hub::CatalogSource = catalog.source;
         let _: bool = catalog.customizable;
         let _: &Option<String> = &catalog.readonly_reason;
+        let _: &String = &catalog.harness_id;
+        let _: &Option<String> = &catalog.default_provider;
+        let _: &Option<String> = &catalog.default_model;
+        let _: usize = catalog.dropped_count;
     };
     let _ = |source: agents_hub::CatalogSource| match source {
         agents_hub::CatalogSource::CodexModelList
         | agents_hub::CatalogSource::OmpRpcAvailableModels
         | agents_hub::CatalogSource::KimiProviderList
-        | agents_hub::CatalogSource::OpencodeModels => {}
+        | agents_hub::CatalogSource::OpencodeModels
+        | agents_hub::CatalogSource::PiRpcAvailableModels
+        | agents_hub::CatalogSource::DshDumpConfig
+        | agents_hub::CatalogSource::CliRecipe => {}
         _ => {}
     };
     let _ = |provider: &agents_hub::ProviderInfo| {
         let _: &String = &provider.id;
         let _: &Vec<agents_hub::ModelInfo> = &provider.models;
+        let _: agents_hub::ProviderKind = provider.kind;
+        let _: &Option<String> = &provider.display_name;
+        let _: &Option<String> = &provider.provider_type;
+        let _: &Option<String> = &provider.base_url;
+        let _: bool = provider.is_default;
+        let _: bool = provider.can_edit;
     };
     let _ = |model: &agents_hub::ModelInfo| {
         let _: &String = &model.model_id;
         let _: &Option<String> = &model.api;
         let _: &Option<String> = &model.base_url;
+        let _: &Option<String> = &model.display_name;
+        let _: &Option<String> = &model.description;
+        let _: bool = model.is_default;
+        let _: &Option<u64> = &model.context_window;
+        let _: &Option<u64> = &model.max_output_tokens;
+        let _: &Vec<String> = &model.capabilities;
+        let _: &Vec<String> = &model.input_modalities;
+        let _: &Vec<String> = &model.reasoning_efforts;
+        let _: &Option<String> = &model.default_reasoning_effort;
+        let _: &Vec<String> = &model.service_tiers;
+        let _: &Option<String> = &model.upgrade;
     };
+    let _ = agents_hub::ProviderKind::ALL;
+    let _ = agents_hub::ProviderKind::as_str;
+    let _ = agents_hub::CatalogTier::ALL;
+    let _ = agents_hub::CatalogTier::as_str;
+    let _ = agents_hub::CatalogReason::ALL;
+    let _ = agents_hub::CatalogReason::as_str;
 
     // Discovered -> DiscoveryView buckets
     let _ = |discovered: &agents_hub::discovery::Discovered| match discovered {
@@ -2273,6 +2471,8 @@ fn rust_projection_sources_are_anchored() {
         let _: &Vec<agents_hub::ProfileBindingAdaptation> = &adaptation.profile_bindings;
         let _: bool = adaptation.catalog_available;
         let _: &Option<agents_hub::CatalogSource> = &adaptation.catalog_source;
+        let _: agents_hub::CatalogTier = adaptation.catalog_tier;
+        let _: &Option<agents_hub::CatalogReason> = &adaptation.catalog_reason;
     };
     let _ = |row: &agents_hub::ProfileBindingAdaptation| {
         let _: &String = &row.binding;
@@ -2606,6 +2806,44 @@ fn capability_support_literals_match_core() {
         .map(|member| member.nshm)
         .collect();
     assert_eq!(table_literals, rust_literals);
+}
+
+#[test]
+fn catalog_discovery_literals_match_core() {
+    for (table, rust) in [
+        (
+            PROVIDER_KIND_MEMBERS
+                .iter()
+                .map(|member| member.nshm)
+                .collect::<Vec<_>>(),
+            agents_hub::ProviderKind::ALL
+                .iter()
+                .map(agents_hub::ProviderKind::as_str)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            CATALOG_TIER_MEMBERS
+                .iter()
+                .map(|member| member.nshm)
+                .collect::<Vec<_>>(),
+            agents_hub::CatalogTier::ALL
+                .iter()
+                .map(agents_hub::CatalogTier::as_str)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            CATALOG_REASON_MEMBERS
+                .iter()
+                .map(|member| member.nshm)
+                .collect::<Vec<_>>(),
+            agents_hub::CatalogReason::ALL
+                .iter()
+                .map(agents_hub::CatalogReason::as_str)
+                .collect::<Vec<_>>(),
+        ),
+    ] {
+        assert_eq!(table, rust);
+    }
 }
 
 const NSHM_ONLY_PROFILES: &[&str] = &[];

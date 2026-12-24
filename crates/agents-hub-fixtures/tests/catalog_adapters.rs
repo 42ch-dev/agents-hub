@@ -242,14 +242,19 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
                         "kimi-k2".to_owned(),
                         None,
                         Some("https://api.kimi.example/v1".to_owned())
-                    ),
+                    )
+                    .with_display_name(Some("Kimi K2".to_owned()))
+                    .with_context_window(Some(128_000))
+                    .with_capabilities(vec!["chat".to_owned()]),
                     ModelInfo::new(
                         "kimi-k2.5".to_owned(),
                         None,
                         Some("https://api.kimi.example/v1".to_owned())
                     ),
                 ]
-            ),
+            )
+            .with_provider_type(Some("managed".to_owned()))
+            .with_base_url(Some("https://api.kimi.example/v1".to_owned())),
             ProviderInfo::new(
                 "other".to_owned(),
                 vec![ModelInfo::new("model-x".to_owned(), None, None)]

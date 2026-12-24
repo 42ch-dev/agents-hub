@@ -49,11 +49,11 @@ pub use capability::{
     StructuredShotSupport,
 };
 pub use contracts::{
-    Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink, McpServer, McpTransport,
-    ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport, ProviderInfo,
-    PureReasoning, Sdk, Session, SessionOptions, SessionProfile, SessionSeal, StopReason,
-    StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, open_bounded,
-    readonly_reason,
+    Attestation, CatalogReason, CatalogSource, CatalogTier, Destination, Driver, DriverId,
+    FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
+    ProbeReport, ProviderInfo, ProviderKind, PureReasoning, Sdk, Session, SessionOptions,
+    SessionProfile, SessionSeal, StopReason, StructuredShotTask, Transport, TurnFrame, TurnOutcome,
+    TurnRequest, Usage, open_bounded, readonly_reason,
 };
 /// Documented discovery contract; implementation details stay crate-private.
 pub mod discovery {
@@ -72,7 +72,7 @@ pub use handles::{
     VerifiedCatalogBinding, VerifiedRuntime,
 };
 pub use hub::{AgentsHub, canonical_cwd, same_transport};
-pub use manifest::{CatalogBinding, ProfileBinding};
+pub use manifest::{CatalogBinding, CatalogParser, CliRecipe, ProfileBinding};
 pub use refusal::{Refusal, Refused};
 pub use supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,

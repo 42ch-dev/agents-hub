@@ -4,10 +4,10 @@ use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     Adaptation, AdaptationReason, AdaptationStatus, AgentsHub, Capabilities, CapabilitySupport,
-    CapabilitySupportSet, CatalogSource, Driver, DriverId, HostAuthStatus, ProbeReport,
-    ProfileBinding, ProfileBindingAdaptation, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StructuredShotSupport,
-    Transport, classify, collapse_verdicts,
+    CapabilitySupportSet, CatalogReason, CatalogSource, CatalogTier, Driver, DriverId,
+    HostAuthStatus, ProbeReport, ProfileBinding, ProfileBindingAdaptation, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile,
+    StructuredShotSupport, Transport, classify, collapse_verdicts,
 };
 
 struct StubDriver {
@@ -134,6 +134,20 @@ fn adaptation_classify_precedence_covers_five_rows() {
                  pure_reasoning_support: PureReasoningSupport,
                  structured_shot_support: StructuredShotSupport| {
         let adaptation = classify(entry, discovered, hub);
+        let (catalog_available, catalog_source, catalog_tier, catalog_reason) = match discovered {
+            Discovered::Verified(_) => (
+                true,
+                Some(CatalogSource::OpencodeModels),
+                CatalogTier::Catalog,
+                None,
+            ),
+            _ => (
+                false,
+                None,
+                CatalogTier::Unavailable,
+                Some(CatalogReason::RuntimeUnverified),
+            ),
+        };
         assert_eq!(
             adaptation,
             Adaptation::new(
@@ -154,9 +168,10 @@ fn adaptation_classify_precedence_covers_five_rows() {
                     structured_shot_support,
                     HostAuthStatus::Unobserved
                 )],
-                false,
-                None
-            ),
+                catalog_available,
+                catalog_source
+            )
+            .with_catalog_tier(catalog_tier, catalog_reason),
             "verdict {discovered:?}"
         );
     };
@@ -488,6 +503,11 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
     assert!(!not_installed.catalog_available);
     assert_eq!(not_installed.catalog_source, None);
     let unsupported = classify(&opencode, &verified, &without_catalog);
-    assert!(!unsupported.catalog_available);
-    assert_eq!(unsupported.catalog_source, None);
+    assert!(unsupported.catalog_available);
+    assert_eq!(unsupported.catalog_tier, CatalogTier::Catalog);
+    assert_eq!(unsupported.catalog_reason, None);
+    assert_eq!(
+        unsupported.catalog_source,
+        Some(CatalogSource::OpencodeModels)
+    );
 }

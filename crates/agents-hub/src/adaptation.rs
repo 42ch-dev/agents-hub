@@ -8,8 +8,8 @@ use crate::discovery::Discovered;
 use crate::hub::AgentsHub;
 use crate::manifest::{Entry, Manifest};
 use crate::{
-    CapabilitySupport, CapabilitySupportSet, CatalogSource, DriverId, HostAuthStatus,
-    PureReasoningSupport, SessionProfile, StructuredShotSupport,
+    CapabilitySupport, CapabilitySupportSet, CatalogReason, CatalogSource, CatalogTier, DriverId,
+    HostAuthStatus, PureReasoningSupport, SessionProfile, StructuredShotSupport,
 };
 
 /// How far a manifest entry can be adapted on this host.
@@ -128,6 +128,10 @@ pub struct Adaptation {
     pub catalog_available: bool,
     /// Catalog recipe vocabulary when available; `None` otherwise.
     pub catalog_source: Option<CatalogSource>,
+    /// Discovery tier this entry's catalog binding can reach.
+    pub catalog_tier: CatalogTier,
+    /// Why the entry has its catalog tier; `None` for readable tiers.
+    pub catalog_reason: Option<CatalogReason>,
 }
 
 impl ProfileBindingAdaptation {
@@ -178,6 +182,12 @@ impl Adaptation {
         catalog_available: bool,
         catalog_source: Option<CatalogSource>,
     ) -> Self {
+        let catalog_tier = if catalog_available {
+            CatalogTier::Catalog
+        } else {
+            CatalogTier::Unavailable
+        };
+        let catalog_reason = (!catalog_available).then_some(CatalogReason::NoRecipe);
         Self {
             entry,
             status,
@@ -185,8 +195,22 @@ impl Adaptation {
             supported_profiles,
             profile_bindings,
             catalog_available,
-            catalog_source,
+            catalog_source: catalog_source.filter(|_| catalog_available),
+            catalog_tier,
+            catalog_reason,
         }
+    }
+
+    /// Replaces the catalog tier and reason, keeping availability and source consistent.
+    #[must_use]
+    pub fn with_catalog_tier(mut self, tier: CatalogTier, reason: Option<CatalogReason>) -> Self {
+        self.catalog_tier = tier;
+        self.catalog_reason = reason;
+        self.catalog_available = tier == CatalogTier::Catalog;
+        if !matches!(tier, CatalogTier::Catalog | CatalogTier::DefaultOnly) {
+            self.catalog_source = None;
+        }
+        self
     }
 }
 
@@ -317,22 +341,75 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
         })
         .collect();
 
-    let (catalog_available, catalog_source) = match (discovered, &entry.catalog) {
+    let (catalog_tier, catalog_reason, catalog_source) = match (discovered, &entry.catalog) {
         (Discovered::Verified(_), Some(catalog)) => {
-            let available = entry
-                .bindings
-                .iter()
-                .find(|binding| binding.id == catalog.binding)
-                .and_then(|binding| hub.driver(&binding.transport).ok())
-                .is_some_and(|driver| driver.supports_catalog(catalog.source));
-            if available {
-                (true, Some(catalog.source))
+            if catalog.source.is_cli() {
+                (CatalogTier::Catalog, None, Some(catalog.source))
             } else {
-                (false, None)
+                let driver = entry
+                    .bindings
+                    .iter()
+                    .find(|binding| binding.id == catalog.binding)
+                    .and_then(|binding| hub.driver(&binding.transport).ok());
+                let accepted = driver
+                    .as_ref()
+                    .is_some_and(|driver| driver.supports_catalog(catalog.source));
+                if accepted || !catalog.recipes.is_empty() {
+                    (catalog.source.tier(), None, Some(catalog.source))
+                } else if driver.is_some() {
+                    (
+                        CatalogTier::Unavailable,
+                        Some(CatalogReason::SourceUnsupported),
+                        None,
+                    )
+                } else {
+                    (
+                        CatalogTier::Unavailable,
+                        Some(CatalogReason::DriverNotRegistered),
+                        None,
+                    )
+                }
             }
         }
-        _ => (false, None),
+        (Discovered::Verified(_), None) => {
+            let drivers: Vec<_> = entry
+                .bindings
+                .iter()
+                .filter_map(|binding| hub.driver(&binding.transport).ok())
+                .collect();
+            if drivers
+                .iter()
+                .any(|driver| driver.advertises_session_models())
+            {
+                (
+                    CatalogTier::SessionAdvertised,
+                    Some(CatalogReason::NoRecipe),
+                    None,
+                )
+            } else if drivers
+                .iter()
+                .any(|driver| driver.protocol_has_no_listing())
+            {
+                (
+                    CatalogTier::Unavailable,
+                    Some(CatalogReason::ProtocolHasNoListing),
+                    None,
+                )
+            } else {
+                (
+                    CatalogTier::Unavailable,
+                    Some(CatalogReason::NoRecipe),
+                    None,
+                )
+            }
+        }
+        _ => (
+            CatalogTier::Unavailable,
+            Some(CatalogReason::RuntimeUnverified),
+            None,
+        ),
     };
+    let catalog_available = catalog_tier == CatalogTier::Catalog;
 
     let (status, reason) = match discovered {
         Discovered::ProbeFailed(_) => (
@@ -375,6 +452,8 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
         profile_bindings: rows,
         catalog_available,
         catalog_source,
+        catalog_tier,
+        catalog_reason,
     }
 }
 
@@ -421,6 +500,9 @@ mod tests {
         transport: Transport,
         supported_profiles: Vec<SessionProfile>,
         supports_model_provider: bool,
+        catalogs: Vec<CatalogSource>,
+        advertises_session_models: bool,
+        protocol_has_no_listing: bool,
     }
 
     #[async_trait::async_trait]
@@ -446,7 +528,15 @@ mod tests {
         }
 
         fn supports_catalog(&self, source: CatalogSource) -> bool {
-            matches!(source, CatalogSource::OmpRpcAvailableModels)
+            self.catalogs.contains(&source)
+        }
+
+        fn advertises_session_models(&self) -> bool {
+            self.advertises_session_models
+        }
+
+        fn protocol_has_no_listing(&self) -> bool {
+            self.protocol_has_no_listing
         }
 
         async fn probe(
@@ -489,10 +579,10 @@ mod tests {
                     },
                 },
             ],
-            catalog: Some(CatalogBinding {
-                binding: "pure_reasoning".to_owned(),
-                source: CatalogSource::OmpRpcAvailableModels,
-            }),
+            catalog: Some(CatalogBinding::new(
+                "pure_reasoning".to_owned(),
+                CatalogSource::OmpRpcAvailableModels,
+            )),
             probe: None,
         }
     }
@@ -551,6 +641,9 @@ mod tests {
                 transport: Transport::Acp { args: Vec::new() },
                 supported_profiles: vec![SessionProfile::Agentic],
                 supports_model_provider: true,
+                catalogs: vec![CatalogSource::OmpRpcAvailableModels],
+                advertises_session_models: false,
+                protocol_has_no_listing: false,
             })],
             std::env::temp_dir(),
         );
@@ -595,6 +688,11 @@ mod tests {
         );
         assert!(!adaptation.catalog_available);
         assert_eq!(adaptation.catalog_source, None);
+        assert_eq!(adaptation.catalog_tier, CatalogTier::Unavailable);
+        assert_eq!(
+            adaptation.catalog_reason,
+            Some(CatalogReason::DriverNotRegistered)
+        );
     }
 
     #[test]
@@ -605,6 +703,9 @@ mod tests {
                     transport: Transport::Acp { args: Vec::new() },
                     supported_profiles: vec![SessionProfile::Agentic],
                     supports_model_provider: false,
+                    catalogs: vec![CatalogSource::OmpRpcAvailableModels],
+                    advertises_session_models: false,
+                    protocol_has_no_listing: false,
                 }),
                 Arc::new(StubDriver {
                     transport: Transport::Rpc {
@@ -613,6 +714,9 @@ mod tests {
                     },
                     supported_profiles: vec![SessionProfile::PureReasoning],
                     supports_model_provider: false,
+                    catalogs: vec![CatalogSource::OmpRpcAvailableModels],
+                    advertises_session_models: false,
+                    protocol_has_no_listing: false,
                 }),
             ],
             std::env::temp_dir(),
@@ -632,6 +736,8 @@ mod tests {
                 .all(|row| row.status == AdaptationStatus::Ready)
         );
         assert!(ready.catalog_available);
+        assert_eq!(ready.catalog_tier, CatalogTier::Catalog);
+        assert_eq!(ready.catalog_reason, None);
         assert_eq!(
             ready.catalog_source,
             Some(CatalogSource::OmpRpcAvailableModels)
@@ -649,6 +755,11 @@ mod tests {
         );
         assert!(!not_installed.catalog_available);
         assert_eq!(not_installed.catalog_source, None);
+        assert_eq!(not_installed.catalog_tier, CatalogTier::Unavailable);
+        assert_eq!(
+            not_installed.catalog_reason,
+            Some(CatalogReason::RuntimeUnverified)
+        );
 
         let probe_failed = classify(
             &entry,
@@ -667,6 +778,234 @@ mod tests {
         assert_eq!(untrusted.reason, AdaptationReason::UntrustedFile);
     }
 
+    fn single_binding_entry(catalog: Option<CatalogBinding>) -> Entry {
+        Entry {
+            id: "host".to_owned(),
+            display_name: None,
+            command: Some("host".to_owned()),
+            aliases: Vec::new(),
+            bindings: vec![ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::Acp { args: Vec::new() },
+            }],
+            catalog,
+            probe: None,
+        }
+    }
+
+    fn driver(catalogs: Vec<CatalogSource>, ads: bool, no_listing: bool) -> StubDriver {
+        StubDriver {
+            transport: Transport::Acp { args: Vec::new() },
+            supported_profiles: vec![SessionProfile::Agentic],
+            supports_model_provider: false,
+            catalogs,
+            advertises_session_models: ads,
+            protocol_has_no_listing: no_listing,
+        }
+    }
+
+    #[test]
+    fn classify_catalog_tiers_follow_declared_bindings_and_driver_facts() {
+        use crate::ProviderKind;
+        use crate::manifest::{CatalogParser, CliRecipe};
+
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(driver(
+                vec![CatalogSource::DshDumpConfig],
+                false,
+                false,
+            ))],
+            std::env::temp_dir(),
+        );
+        let verified = Discovered::Verified(RuntimeHandle::mint());
+
+        let default_only = classify(
+            &single_binding_entry(Some(CatalogBinding::new(
+                "agentic".to_owned(),
+                CatalogSource::DshDumpConfig,
+            ))),
+            &verified,
+            &hub,
+        );
+        assert_eq!(default_only.catalog_tier, CatalogTier::DefaultOnly);
+        assert_eq!(default_only.catalog_reason, None);
+        assert!(!default_only.catalog_available);
+        assert_eq!(
+            default_only.catalog_source,
+            Some(CatalogSource::DshDumpConfig)
+        );
+
+        let cli_recipe = classify(
+            &single_binding_entry(Some(
+                CatalogBinding::new("agentic".to_owned(), CatalogSource::CliRecipe).with_recipes(
+                    vec![
+                        CliRecipe::new(vec!["models".to_owned()], CatalogParser::DashModelDisplay)
+                            .with_provider_kind(ProviderKind::HostManaged),
+                    ],
+                ),
+            )),
+            &verified,
+            &hub,
+        );
+        assert_eq!(cli_recipe.catalog_tier, CatalogTier::Catalog);
+        assert_eq!(cli_recipe.catalog_reason, None);
+        assert!(cli_recipe.catalog_available);
+        assert_eq!(cli_recipe.catalog_source, Some(CatalogSource::CliRecipe));
+
+        let fallback = classify(
+            &single_binding_entry(Some(
+                CatalogBinding::new("agentic".to_owned(), CatalogSource::CodexModelList)
+                    .with_recipes(vec![CliRecipe::new(
+                        vec!["--list-models".to_owned()],
+                        CatalogParser::PiListModels,
+                    )]),
+            )),
+            &verified,
+            &hub,
+        );
+        assert_eq!(fallback.catalog_tier, CatalogTier::Catalog);
+        assert_eq!(fallback.catalog_reason, None);
+        assert_eq!(fallback.catalog_source, Some(CatalogSource::CodexModelList));
+
+        let source_unsupported = classify(
+            &single_binding_entry(Some(CatalogBinding::new(
+                "agentic".to_owned(),
+                CatalogSource::PiRpcAvailableModels,
+            ))),
+            &verified,
+            &hub,
+        );
+        assert_eq!(source_unsupported.catalog_tier, CatalogTier::Unavailable);
+        assert_eq!(
+            source_unsupported.catalog_reason,
+            Some(CatalogReason::SourceUnsupported)
+        );
+        assert_eq!(source_unsupported.catalog_source, None);
+
+        let empty_hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
+        let driver_not_registered = classify(
+            &single_binding_entry(Some(CatalogBinding::new(
+                "agentic".to_owned(),
+                CatalogSource::CodexModelList,
+            ))),
+            &verified,
+            &empty_hub,
+        );
+        assert_eq!(driver_not_registered.catalog_tier, CatalogTier::Unavailable);
+        assert_eq!(
+            driver_not_registered.catalog_reason,
+            Some(CatalogReason::DriverNotRegistered)
+        );
+    }
+
+    #[test]
+    fn classify_unbound_catalog_tiers_follow_registered_driver_facts() {
+        let entry = single_binding_entry(None);
+        let verified = Discovered::Verified(RuntimeHandle::mint());
+
+        let advertised = classify(
+            &entry,
+            &verified,
+            &AgentsHub::with_drivers(
+                vec![Arc::new(driver(Vec::new(), true, false))],
+                std::env::temp_dir(),
+            ),
+        );
+        assert_eq!(advertised.catalog_tier, CatalogTier::SessionAdvertised);
+        assert_eq!(advertised.catalog_reason, Some(CatalogReason::NoRecipe));
+        assert!(!advertised.catalog_available);
+        assert_eq!(advertised.catalog_source, None);
+
+        let no_listing = classify(
+            &entry,
+            &verified,
+            &AgentsHub::with_drivers(
+                vec![Arc::new(driver(Vec::new(), false, true))],
+                std::env::temp_dir(),
+            ),
+        );
+        assert_eq!(no_listing.catalog_tier, CatalogTier::Unavailable);
+        assert_eq!(
+            no_listing.catalog_reason,
+            Some(CatalogReason::ProtocolHasNoListing)
+        );
+
+        let plain = classify(
+            &entry,
+            &verified,
+            &AgentsHub::with_drivers(
+                vec![Arc::new(driver(Vec::new(), false, false))],
+                std::env::temp_dir(),
+            ),
+        );
+        assert_eq!(plain.catalog_tier, CatalogTier::Unavailable);
+        assert_eq!(plain.catalog_reason, Some(CatalogReason::NoRecipe));
+
+        let driverless = classify(
+            &entry,
+            &verified,
+            &AgentsHub::with_drivers(Vec::new(), std::env::temp_dir()),
+        );
+        assert_eq!(driverless.catalog_tier, CatalogTier::Unavailable);
+        assert_eq!(driverless.catalog_reason, Some(CatalogReason::NoRecipe));
+    }
+
+    #[test]
+    fn adaptation_constructor_and_builder_keep_catalog_invariants() {
+        let unavailable = Adaptation::new(
+            "host".to_owned(),
+            AdaptationStatus::Ready,
+            AdaptationReason::None,
+            Vec::new(),
+            Vec::new(),
+            false,
+            Some(CatalogSource::DshDumpConfig),
+        );
+        assert_eq!(unavailable.catalog_tier, CatalogTier::Unavailable);
+        assert_eq!(unavailable.catalog_reason, Some(CatalogReason::NoRecipe));
+        assert!(!unavailable.catalog_available);
+        assert_eq!(unavailable.catalog_source, None);
+
+        let available = Adaptation::new(
+            "host".to_owned(),
+            AdaptationStatus::Ready,
+            AdaptationReason::None,
+            Vec::new(),
+            Vec::new(),
+            true,
+            Some(CatalogSource::CodexModelList),
+        );
+        assert_eq!(available.catalog_tier, CatalogTier::Catalog);
+        assert_eq!(available.catalog_reason, None);
+        assert!(available.catalog_available);
+
+        let default_only = Adaptation::new(
+            "host".to_owned(),
+            AdaptationStatus::Ready,
+            AdaptationReason::None,
+            Vec::new(),
+            Vec::new(),
+            true,
+            Some(CatalogSource::DshDumpConfig),
+        )
+        .with_catalog_tier(CatalogTier::DefaultOnly, None);
+        assert!(!default_only.catalog_available);
+        assert_eq!(default_only.catalog_reason, None);
+        assert_eq!(
+            default_only.catalog_source,
+            Some(CatalogSource::DshDumpConfig)
+        );
+
+        let advertised = available.with_catalog_tier(
+            CatalogTier::SessionAdvertised,
+            Some(CatalogReason::NoRecipe),
+        );
+        assert!(!advertised.catalog_available);
+        assert_eq!(advertised.catalog_source, None);
+        assert_eq!(advertised.catalog_tier, CatalogTier::SessionAdvertised);
+    }
+
     #[test]
     fn classify_marks_undeclared_profile_as_driver_not_registered() {
         let hub = AgentsHub::with_drivers(
@@ -674,6 +1013,9 @@ mod tests {
                 transport: Transport::Acp { args: Vec::new() },
                 supported_profiles: Vec::new(),
                 supports_model_provider: false,
+                catalogs: vec![CatalogSource::OmpRpcAvailableModels],
+                advertises_session_models: false,
+                protocol_has_no_listing: false,
             })],
             std::env::temp_dir(),
         );

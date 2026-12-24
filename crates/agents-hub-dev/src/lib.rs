@@ -14,9 +14,9 @@ use agents_hub::{
 };
 use agents_hub_nshm::{
     AcpAgentSpecView, AdaptationView, AgentsHub, ContractView, DiscoveryView, FrameView,
-    ModelCatalogView, OpenOptions, ProbeView, ProfileBindingView, RefusalCode, RefusalProbe,
-    RefusalView, RunOnceResultView, RuntimeView, Session, SessionProfileView, TurnOutcomeView,
-    TurnRequestView, refusal_to_js_error,
+    ModelCatalogView, ModelView, OpenOptions, ProbeView, ProfileBindingView, RefusalCode,
+    RefusalProbe, RefusalView, RunOnceResultView, RuntimeView, Session, SessionProfileView,
+    TurnOutcomeView, TurnRequestView, refusal_to_js_error,
 };
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
 
@@ -380,6 +380,30 @@ impl DevSession {
         let result = Session::turn(session, request, on_frame).await;
         latency.finish();
         result
+    }
+
+    /// Returns models advertised by the open session.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic refusal or a disposal type error.
+    pub async fn advertised_models(this: Instance<Self>) -> Result<Vec<ModelView>, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("DevSession is disposed".to_owned()));
+        }
+        let session = this.with(|value| value.session.clone());
+        Session::advertised_models(session).await
+    }
+
+    /// Returns the model currently selected by the open session, when reported.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic refusal or a disposal type error.
+    pub async fn current_model(this: Instance<Self>) -> Result<Option<ModelView>, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("DevSession is disposed".to_owned()));
+        }
+        let session = this.with(|value| value.session.clone());
+        Session::current_model(session).await
     }
 
     /// Requests cancellation and waits for the active turn to settle.

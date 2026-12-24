@@ -3118,7 +3118,7 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
     let (outcome, proof) = hub
         .run_once(
             &runtime,
-            SessionOptions::default_cwd(),
+            SessionOptions::default(),
             TurnRequest::Agentic {
                 prompt: "hi".to_owned(),
             },
@@ -3150,7 +3150,7 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
     let err = hub
         .run_once(
             &runtime,
-            SessionOptions::default_cwd(),
+            SessionOptions::default(),
             TurnRequest::Agentic {
                 prompt: "fail".to_owned(),
             },
@@ -3184,7 +3184,7 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
     let err = hub
         .run_once(
             &runtime,
-            SessionOptions::default_cwd(),
+            SessionOptions::default(),
             TurnRequest::Agentic {
                 prompt: "close-fail".to_owned(),
             },

@@ -956,7 +956,7 @@ pub struct SessionOptions {
 impl Default for SessionOptions {
     /// Creates default agentic options with an empty `cwd`, inheriting [`AgentsHub::cwd`](crate::AgentsHub::cwd) on open.
     fn default() -> Self {
-        Self::default_cwd()
+        Self::new(PathBuf::new())
     }
 }
 
@@ -974,12 +974,6 @@ impl SessionOptions {
             resume: None,
             mcp_servers: Vec::new(),
         }
-    }
-
-    /// Creates default agentic options with an empty `cwd` so [`AgentsHub::open_session`](crate::AgentsHub::open_session) inherits [`AgentsHub::cwd`](crate::AgentsHub::cwd).
-    #[must_use]
-    pub fn default_cwd() -> Self {
-        Self::new(PathBuf::new())
     }
 
     /// Replaces the execution profile admitted when the session opens.
@@ -1134,6 +1128,108 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
     Ok(())
 }
 
+/// Whether a provider is reported by the runtime or managed by the host account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProviderKind {
+    /// A real provider reported by the runtime.
+    #[default]
+    Real,
+    /// The host's single account-managed destination.
+    HostManaged,
+}
+
+impl ProviderKind {
+    /// Every provider kind in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Real, Self::HostManaged];
+
+    /// Returns the stable snake_case literal for this provider kind.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Real => "real",
+            Self::HostManaged => "host_managed",
+        }
+    }
+}
+
+/// What a host can list for a model catalog binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CatalogTier {
+    /// A readable catalog is available.
+    Catalog,
+    /// Only the runtime's default destination is known.
+    DefaultOnly,
+    /// Models are advertised only inside an open session.
+    SessionAdvertised,
+    /// No catalog listing is available.
+    Unavailable,
+}
+
+impl CatalogTier {
+    /// Every catalog tier in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::Catalog,
+        Self::DefaultOnly,
+        Self::SessionAdvertised,
+        Self::Unavailable,
+    ];
+
+    /// Returns the stable snake_case literal for this tier.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Catalog => "catalog",
+            Self::DefaultOnly => "default_only",
+            Self::SessionAdvertised => "session_advertised",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Why a host has its catalog tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CatalogReason {
+    /// No catalog recipe is declared or supplied.
+    NoRecipe,
+    /// No registered driver serves the catalog binding.
+    DriverNotRegistered,
+    /// The driver does not accept the declared catalog source.
+    SourceUnsupported,
+    /// Discovery did not produce a verified runtime.
+    RuntimeUnverified,
+    /// The protocol has no listing, headless or in-session.
+    ProtocolHasNoListing,
+}
+
+impl CatalogReason {
+    /// Every catalog reason in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::NoRecipe,
+        Self::DriverNotRegistered,
+        Self::SourceUnsupported,
+        Self::RuntimeUnverified,
+        Self::ProtocolHasNoListing,
+    ];
+
+    /// Returns the stable snake_case literal for this reason.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::NoRecipe => "no_recipe",
+            Self::DriverNotRegistered => "driver_not_registered",
+            Self::SourceUnsupported => "source_unsupported",
+            Self::RuntimeUnverified => "runtime_unverified",
+            Self::ProtocolHasNoListing => "protocol_has_no_listing",
+        }
+    }
+}
+
 /// Where a runtime model catalog was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1147,6 +1243,12 @@ pub enum CatalogSource {
     KimiProviderList,
     /// opencode `models`.
     OpencodeModels,
+    /// pi RPC available models.
+    PiRpcAvailableModels,
+    /// dsh dumped configuration default destination.
+    DshDumpConfig,
+    /// A manifest-declared declarative CLI recipe.
+    CliRecipe,
 }
 
 impl CatalogSource {
@@ -1158,6 +1260,32 @@ impl CatalogSource {
             Self::OmpRpcAvailableModels => "omp_rpc_available_models",
             Self::KimiProviderList => "kimi_provider_list",
             Self::OpencodeModels => "opencode_models",
+            Self::PiRpcAvailableModels => "pi_rpc_available_models",
+            Self::DshDumpConfig => "dsh_dump_config",
+            Self::CliRecipe => "cli_recipe",
+        }
+    }
+
+    /// Returns true when the hub executes this source without a driver.
+    #[must_use]
+    pub const fn is_cli(&self) -> bool {
+        matches!(
+            self,
+            Self::KimiProviderList | Self::OpencodeModels | Self::CliRecipe
+        )
+    }
+
+    /// Returns the discovery tier this source can supply when accepted.
+    #[must_use]
+    pub const fn tier(&self) -> CatalogTier {
+        match self {
+            Self::DshDumpConfig => CatalogTier::DefaultOnly,
+            Self::CodexModelList
+            | Self::OmpRpcAvailableModels
+            | Self::KimiProviderList
+            | Self::OpencodeModels
+            | Self::PiRpcAvailableModels
+            | Self::CliRecipe => CatalogTier::Catalog,
         }
     }
 }
@@ -1170,16 +1298,104 @@ pub struct ProviderInfo {
     pub id: String,
     /// Models served by this provider.
     pub models: Vec<ModelInfo>,
+    /// Whether this is a real runtime provider or a host-managed destination.
+    #[serde(default)]
+    pub kind: ProviderKind,
+    /// Human-readable provider name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Provider type as reported by the runtime.
+    #[serde(default)]
+    pub provider_type: Option<String>,
+    /// Upstream base URL reported for this provider.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Whether the runtime marks this provider as default.
+    #[serde(default)]
+    pub is_default: bool,
+    /// Whether the consumer may override this provider's destination fields.
+    #[serde(default)]
+    pub can_edit: bool,
 }
 
 impl ProviderInfo {
-    /// Creates one provider and its models.
+    /// Constant provider id for a host-managed destination.
+    pub const HOST_MANAGED_ID: &'static str = "host_managed";
+
+    /// Creates one real provider and its models.
     #[must_use]
     pub fn new(id: impl Into<String>, models: Vec<ModelInfo>) -> Self {
         Self {
             id: id.into(),
             models,
+            kind: ProviderKind::Real,
+            display_name: None,
+            provider_type: None,
+            base_url: None,
+            is_default: false,
+            can_edit: false,
         }
+    }
+
+    /// Creates the single host-managed destination for an account-managed list.
+    #[must_use]
+    pub fn host_managed(models: Vec<ModelInfo>) -> Self {
+        Self {
+            id: Self::HOST_MANAGED_ID.to_owned(),
+            models,
+            kind: ProviderKind::HostManaged,
+            display_name: None,
+            provider_type: None,
+            base_url: None,
+            is_default: false,
+            can_edit: false,
+        }
+    }
+
+    /// Replaces the provider kind.
+    #[must_use]
+    pub fn with_kind(mut self, kind: ProviderKind) -> Self {
+        self.kind = kind;
+        if kind == ProviderKind::HostManaged {
+            self.is_default = false;
+            self.can_edit = false;
+        }
+        self
+    }
+
+    /// Replaces the provider display name.
+    #[must_use]
+    pub fn with_display_name(mut self, display_name: Option<String>) -> Self {
+        self.display_name = display_name;
+        self
+    }
+
+    /// Replaces the provider type.
+    #[must_use]
+    pub fn with_provider_type(mut self, provider_type: Option<String>) -> Self {
+        self.provider_type = provider_type;
+        self
+    }
+
+    /// Replaces the provider base URL.
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: Option<String>) -> Self {
+        self.base_url = base_url;
+        self
+    }
+
+    /// Replaces whether the provider is the runtime default.
+    #[must_use]
+    pub fn with_is_default(mut self, is_default: bool) -> Self {
+        self.is_default = is_default && self.kind == ProviderKind::Real;
+        self
+    }
+
+    /// Replaces whether the consumer may override this provider.
+    #[must_use]
+    pub fn with_can_edit(mut self, can_edit: bool) -> Self {
+        self.can_edit = can_edit && self.kind == ProviderKind::Real;
+        self
     }
 }
 
@@ -1193,6 +1409,39 @@ pub struct ModelInfo {
     pub api: Option<String>,
     /// Upstream base URL; absent when the runtime owns it.
     pub base_url: Option<String>,
+    /// Human-readable model name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Model description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether the runtime marks this model as default.
+    #[serde(default)]
+    pub is_default: bool,
+    /// Context window size in tokens.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    /// Maximum output tokens.
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+    /// Model capability labels.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Accepted input modalities.
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    /// Supported reasoning efforts.
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    /// Default reasoning effort.
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    /// Service tiers reported for the model.
+    #[serde(default)]
+    pub service_tiers: Vec<String>,
+    /// Upgrade target reported for the model.
+    #[serde(default)]
+    pub upgrade: Option<String>,
 }
 
 impl ModelInfo {
@@ -1203,7 +1452,98 @@ impl ModelInfo {
             model_id: model_id.into(),
             api,
             base_url,
+            display_name: None,
+            description: None,
+            is_default: false,
+            context_window: None,
+            max_output_tokens: None,
+            capabilities: Vec::new(),
+            input_modalities: Vec::new(),
+            reasoning_efforts: Vec::new(),
+            default_reasoning_effort: None,
+            service_tiers: Vec::new(),
+            upgrade: None,
         }
+    }
+
+    /// Replaces the model display name.
+    #[must_use]
+    pub fn with_display_name(mut self, display_name: Option<String>) -> Self {
+        self.display_name = display_name;
+        self
+    }
+
+    /// Replaces the model description.
+    #[must_use]
+    pub fn with_description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
+    /// Replaces whether the model is the runtime default.
+    #[must_use]
+    pub fn with_is_default(mut self, is_default: bool) -> Self {
+        self.is_default = is_default;
+        self
+    }
+
+    /// Replaces the context window size.
+    #[must_use]
+    pub fn with_context_window(mut self, context_window: Option<u64>) -> Self {
+        self.context_window = context_window;
+        self
+    }
+
+    /// Replaces the maximum output token count.
+    #[must_use]
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u64>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+
+    /// Replaces the capability labels.
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Replaces the accepted input modalities.
+    #[must_use]
+    pub fn with_input_modalities(mut self, input_modalities: Vec<String>) -> Self {
+        self.input_modalities = input_modalities;
+        self
+    }
+
+    /// Replaces the supported reasoning efforts.
+    #[must_use]
+    pub fn with_reasoning_efforts(mut self, reasoning_efforts: Vec<String>) -> Self {
+        self.reasoning_efforts = reasoning_efforts;
+        self
+    }
+
+    /// Replaces the default reasoning effort.
+    #[must_use]
+    pub fn with_default_reasoning_effort(
+        mut self,
+        default_reasoning_effort: Option<String>,
+    ) -> Self {
+        self.default_reasoning_effort = default_reasoning_effort;
+        self
+    }
+
+    /// Replaces the service tiers.
+    #[must_use]
+    pub fn with_service_tiers(mut self, service_tiers: Vec<String>) -> Self {
+        self.service_tiers = service_tiers;
+        self
+    }
+
+    /// Replaces the upgrade target.
+    #[must_use]
+    pub fn with_upgrade(mut self, upgrade: Option<String>) -> Self {
+        self.upgrade = upgrade;
+        self
     }
 }
 
@@ -1219,6 +1559,31 @@ pub struct ModelCatalog {
     pub customizable: bool,
     /// Why the catalog is read-only; always `None` when `customizable` is true.
     pub readonly_reason: Option<String>,
+    /// Harness entry identifier this catalog belongs to.
+    #[serde(default)]
+    pub harness_id: String,
+    /// Runtime default provider identifier.
+    #[serde(default)]
+    pub default_provider: Option<String>,
+    /// Runtime default model identifier.
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Count of providers and models removed by sanitization.
+    #[serde(default)]
+    pub dropped_count: usize,
+}
+
+fn grant_provider_permissions(
+    mut providers: Vec<ProviderInfo>,
+    customizable: bool,
+) -> Vec<ProviderInfo> {
+    for provider in &mut providers {
+        provider.can_edit = customizable && provider.kind == ProviderKind::Real;
+        if provider.kind == ProviderKind::HostManaged {
+            provider.is_default = false;
+        }
+    }
+    providers
 }
 
 impl ModelCatalog {
@@ -1231,10 +1596,14 @@ impl ModelCatalog {
         readonly_reason: Option<String>,
     ) -> Self {
         Self {
-            providers,
+            providers: grant_provider_permissions(providers, customizable),
             source,
             customizable,
             readonly_reason,
+            harness_id: String::new(),
+            default_provider: None,
+            default_model: None,
+            dropped_count: 0,
         }
     }
 
@@ -1248,10 +1617,14 @@ impl ModelCatalog {
     #[must_use]
     pub fn readonly(source: CatalogSource, providers: Vec<ProviderInfo>, reason: &str) -> Self {
         Self {
-            providers,
+            providers: grant_provider_permissions(providers, false),
             source,
             customizable: false,
             readonly_reason: Some(reason.to_owned()),
+            harness_id: String::new(),
+            default_provider: None,
+            default_model: None,
+            dropped_count: 0,
         }
     }
 
@@ -1259,11 +1632,43 @@ impl ModelCatalog {
     #[must_use]
     pub fn customizable(source: CatalogSource, providers: Vec<ProviderInfo>) -> Self {
         Self {
-            providers,
+            providers: grant_provider_permissions(providers, true),
             source,
             customizable: true,
             readonly_reason: None,
+            harness_id: String::new(),
+            default_provider: None,
+            default_model: None,
+            dropped_count: 0,
         }
+    }
+
+    /// Replaces the harness entry identifier.
+    #[must_use]
+    pub fn with_harness_id(mut self, harness_id: impl Into<String>) -> Self {
+        self.harness_id = harness_id.into();
+        self
+    }
+
+    /// Replaces the default provider identifier.
+    #[must_use]
+    pub fn with_default_provider(mut self, default_provider: Option<String>) -> Self {
+        self.default_provider = default_provider;
+        self
+    }
+
+    /// Replaces the default model identifier.
+    #[must_use]
+    pub fn with_default_model(mut self, default_model: Option<String>) -> Self {
+        self.default_model = default_model;
+        self
+    }
+
+    /// Replaces the sanitizer dropped count.
+    #[must_use]
+    pub fn with_dropped_count(mut self, dropped_count: usize) -> Self {
+        self.dropped_count = dropped_count;
+        self
     }
 }
 
@@ -1271,6 +1676,8 @@ impl ModelCatalog {
 pub mod readonly_reason {
     /// The runtime owns every destination field (codex).
     pub const RUNTIME_MANAGED_DESTINATION: &str = "runtime_managed_destination";
+    /// The host account manages the single destination.
+    pub const HOST_MANAGED_DESTINATION: &str = "host_managed_destination";
 }
 
 /// A headless driver that probes and opens verified runtimes.
@@ -1332,6 +1739,14 @@ pub trait Driver: Send + Sync {
     /// Returns whether this driver can read a catalog from `source`.
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         let _ = source;
+        false
+    }
+    /// Returns whether an open session advertises a model list.
+    fn advertises_session_models(&self) -> bool {
+        false
+    }
+    /// Returns whether the protocol has no listing, headless or in-session.
+    fn protocol_has_no_listing(&self) -> bool {
         false
     }
     /// Returns whether the driver accepts a per-session model override.
@@ -1423,6 +1838,22 @@ pub trait Session: Send + Sync {
     fn id(&self) -> SessionHandle;
     /// Returns declared capabilities intersected with observed capabilities.
     fn capabilities(&self) -> super::Capabilities;
+    /// Returns models advertised by an open session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session's deterministic refusal when the protocol read fails.
+    async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
+        Ok(Vec::new())
+    }
+    /// Returns the model currently selected by an open session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session's deterministic refusal when the protocol read fails.
+    async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
+        Ok(None)
+    }
     /// Returns PureReasoning-scoped seal and attestation support levels.
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
@@ -1747,5 +2178,282 @@ mod tests {
             };
             assert_eq!(driver.supported_profiles(), expected);
         }
+    }
+
+    #[test]
+    fn catalog_constructors_and_builders_preserve_harness_provider_separation() {
+        let model = ModelInfo::new("gpt-5", Some("responses".to_owned()), None)
+            .with_display_name(Some("GPT-5".to_owned()))
+            .with_description(Some("reasoning".to_owned()))
+            .with_is_default(true)
+            .with_context_window(Some(400_000))
+            .with_max_output_tokens(Some(128_000))
+            .with_capabilities(vec!["reasoning".to_owned()])
+            .with_input_modalities(vec!["text".to_owned(), "image".to_owned()])
+            .with_reasoning_efforts(vec!["high".to_owned()])
+            .with_default_reasoning_effort(Some("high".to_owned()))
+            .with_service_tiers(vec!["priority".to_owned()])
+            .with_upgrade(Some("gpt-5.1".to_owned()));
+        assert_eq!(model.model_id, "gpt-5");
+        assert_eq!(model.display_name.as_deref(), Some("GPT-5"));
+        assert_eq!(model.description.as_deref(), Some("reasoning"));
+        assert!(model.is_default);
+        assert_eq!(model.context_window, Some(400_000));
+        assert_eq!(model.max_output_tokens, Some(128_000));
+        assert_eq!(model.capabilities, vec!["reasoning"]);
+        assert_eq!(model.input_modalities, vec!["text", "image"]);
+        assert_eq!(model.reasoning_efforts, vec!["high"]);
+        assert_eq!(model.default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(model.service_tiers, vec!["priority"]);
+        assert_eq!(model.upgrade.as_deref(), Some("gpt-5.1"));
+
+        let real = ProviderInfo::new("openai", vec![model.clone()])
+            .with_display_name(Some("OpenAI".to_owned()))
+            .with_provider_type(Some("api".to_owned()))
+            .with_base_url(Some("https://api.openai.com/v1".to_owned()))
+            .with_is_default(true)
+            .with_can_edit(true);
+        assert_eq!(real.kind, ProviderKind::Real);
+        assert!(real.is_default);
+        assert!(real.can_edit);
+        assert_eq!(real.display_name.as_deref(), Some("OpenAI"));
+        assert_eq!(real.provider_type.as_deref(), Some("api"));
+        assert_eq!(real.base_url.as_deref(), Some("https://api.openai.com/v1"));
+
+        let host_managed = ProviderInfo::host_managed(vec![model.clone()])
+            .with_is_default(true)
+            .with_can_edit(true);
+        assert_eq!(host_managed.id, ProviderInfo::HOST_MANAGED_ID);
+        assert_eq!(host_managed.id, "host_managed");
+        assert_eq!(host_managed.kind, ProviderKind::HostManaged);
+        assert!(!host_managed.is_default);
+        assert!(!host_managed.can_edit);
+
+        let host_catalog =
+            ModelCatalog::customizable(CatalogSource::CliRecipe, vec![host_managed.clone()])
+                .with_harness_id("cursor-agent")
+                .with_default_provider(Some("openai".to_owned()))
+                .with_default_model(Some("gpt-5".to_owned()))
+                .with_dropped_count(2);
+        assert_eq!(host_catalog.harness_id, "cursor-agent");
+        assert_ne!(host_catalog.harness_id, host_catalog.providers[0].id);
+        assert_ne!(host_catalog.harness_id, "openai");
+        assert!(!host_catalog.providers[0].can_edit);
+        assert!(!host_catalog.providers[0].is_default);
+        assert_eq!(host_catalog.default_provider.as_deref(), Some("openai"));
+        assert_eq!(host_catalog.default_model.as_deref(), Some("gpt-5"));
+        assert_eq!(host_catalog.dropped_count, 2);
+        let sanitized = host_catalog.sanitized();
+        assert_eq!(sanitized.harness_id, "cursor-agent");
+        assert!(sanitized.default_provider.is_none());
+        assert!(
+            sanitized
+                .providers
+                .iter()
+                .all(|provider| provider.id != sanitized.harness_id)
+        );
+        assert_eq!(
+            readonly_reason::HOST_MANAGED_DESTINATION,
+            "host_managed_destination"
+        );
+
+        let customizable = ModelCatalog::customizable(
+            CatalogSource::CodexModelList,
+            vec![real.clone(), host_managed],
+        );
+        assert!(customizable.providers[0].can_edit);
+        assert!(!customizable.providers[1].can_edit);
+
+        let readonly = ModelCatalog::readonly(
+            CatalogSource::KimiProviderList,
+            vec![real],
+            readonly_reason::RUNTIME_MANAGED_DESTINATION,
+        );
+        assert!(!readonly.customizable);
+        assert!(!readonly.providers[0].can_edit);
+        assert_eq!(readonly.harness_id, "");
+        assert_eq!(readonly.dropped_count, 0);
+
+        let created = ModelCatalog::new(
+            Vec::new(),
+            CatalogSource::DshDumpConfig,
+            false,
+            Some("readonly".to_owned()),
+        );
+        assert_eq!(created.source, CatalogSource::DshDumpConfig);
+        assert_eq!(created.readonly_reason.as_deref(), Some("readonly"));
+    }
+
+    #[test]
+    fn catalog_records_deserialize_old_json_with_defaulted_added_fields() {
+        let provider: ProviderInfo = serde_json::from_str(
+            r#"{"id":"openai","models":[{"model_id":"gpt-5","api":"responses","base_url":"https://api.openai.com/v1"}]}"#,
+        )
+        .expect("old provider JSON");
+        assert_eq!(provider.kind, ProviderKind::Real);
+        assert_eq!(provider.display_name, None);
+        assert_eq!(provider.provider_type, None);
+        assert_eq!(provider.base_url, None);
+        assert!(!provider.is_default);
+        assert!(!provider.can_edit);
+        assert_eq!(provider.models[0].display_name, None);
+        assert!(!provider.models[0].is_default);
+        assert!(provider.models[0].capabilities.is_empty());
+        assert!(provider.models[0].service_tiers.is_empty());
+        assert_eq!(provider.models[0].upgrade, None);
+
+        let catalog: ModelCatalog = serde_json::from_str(
+            r#"{
+                "providers": [{"id":"openai","models":[{"model_id":"gpt-5","api":null,"base_url":null}]}],
+                "source": "codex_model_list",
+                "customizable": false,
+                "readonly_reason": "runtime_managed_destination"
+            }"#,
+        )
+        .expect("old catalog JSON");
+        assert_eq!(catalog.harness_id, "");
+        assert_eq!(catalog.default_provider, None);
+        assert_eq!(catalog.default_model, None);
+        assert_eq!(catalog.dropped_count, 0);
+        assert_eq!(catalog.source, CatalogSource::CodexModelList);
+
+        assert_eq!(
+            serde_json::to_string(&ProviderKind::HostManaged).expect("kind JSON"),
+            "\"host_managed\""
+        );
+        assert_eq!(ProviderKind::default(), ProviderKind::Real);
+    }
+
+    #[test]
+    fn catalog_tiers_reasons_and_sources_use_stable_literals() {
+        assert_eq!(
+            CatalogTier::ALL
+                .iter()
+                .map(CatalogTier::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "catalog",
+                "default_only",
+                "session_advertised",
+                "unavailable"
+            ]
+        );
+        assert_eq!(
+            CatalogReason::ALL
+                .iter()
+                .map(CatalogReason::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "no_recipe",
+                "driver_not_registered",
+                "source_unsupported",
+                "runtime_unverified",
+                "protocol_has_no_listing",
+            ]
+        );
+        assert_eq!(
+            serde_json::to_string(&CatalogTier::SessionAdvertised).expect("tier JSON"),
+            "\"session_advertised\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CatalogReason::ProtocolHasNoListing).expect("reason JSON"),
+            "\"protocol_has_no_listing\""
+        );
+        assert_eq!(
+            CatalogSource::PiRpcAvailableModels.as_str(),
+            "pi_rpc_available_models"
+        );
+        assert_eq!(CatalogSource::DshDumpConfig.as_str(), "dsh_dump_config");
+        assert_eq!(CatalogSource::CliRecipe.as_str(), "cli_recipe");
+        assert!(CatalogSource::KimiProviderList.is_cli());
+        assert!(CatalogSource::OpencodeModels.is_cli());
+        assert!(CatalogSource::CliRecipe.is_cli());
+        assert!(!CatalogSource::CodexModelList.is_cli());
+        assert!(!CatalogSource::PiRpcAvailableModels.is_cli());
+        assert!(!CatalogSource::DshDumpConfig.is_cli());
+        assert_eq!(
+            CatalogSource::DshDumpConfig.tier(),
+            CatalogTier::DefaultOnly
+        );
+        assert_eq!(CatalogSource::CodexModelList.tier(), CatalogTier::Catalog);
+        assert_eq!(CatalogSource::CliRecipe.tier(), CatalogTier::Catalog);
+        for (source, literal) in [
+            (
+                CatalogSource::PiRpcAvailableModels,
+                "pi_rpc_available_models",
+            ),
+            (CatalogSource::DshDumpConfig, "dsh_dump_config"),
+            (CatalogSource::CliRecipe, "cli_recipe"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&source).expect("source JSON"),
+                format!("\"{literal}\"")
+            );
+            assert_eq!(
+                serde_json::from_str::<CatalogSource>(&format!("\"{literal}\"")).expect("parse"),
+                source
+            );
+        }
+    }
+
+    struct DefaultSession;
+
+    #[async_trait]
+    impl Session for DefaultSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> super::super::Capabilities {
+            super::super::Capabilities::default()
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn driver_and_session_default_methods_are_honest() {
+        assert!(!StubDriver.advertises_session_models());
+        assert!(!StubDriver.protocol_has_no_listing());
+
+        let session = DefaultSession;
+        assert_eq!(
+            session.advertised_models().await.expect("default models"),
+            Vec::new()
+        );
+        assert_eq!(session.current_model().await.expect("default model"), None);
+    }
+
+    #[test]
+    fn session_options_default_matches_empty_cwd_constructor() {
+        let options = SessionOptions::default();
+        let constructed = SessionOptions::new(std::path::PathBuf::new());
+        assert!(options.cwd.as_os_str().is_empty());
+        assert_eq!(options.cwd, constructed.cwd);
+        assert_eq!(options.profile, constructed.profile);
+        assert_eq!(options.binding, constructed.binding);
+        assert_eq!(options.permission_mode, constructed.permission_mode);
+        assert_eq!(options.timeout, constructed.timeout);
+        assert_eq!(options.model, constructed.model);
+        assert_eq!(options.resume, constructed.resume);
+        assert_eq!(options.mcp_servers, constructed.mcp_servers);
     }
 }

@@ -651,14 +651,17 @@ async fn catalog_lists_available_models_with_inherited_caller_env_and_without_pr
     assert_eq!(catalog.readonly_reason, None);
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo::new(
-            "loopback".to_owned(),
-            vec![ModelInfo::new(
-                "synthetic-model".to_owned(),
-                Some("openai-completions".to_owned()),
-                Some("http://127.0.0.1:43117/v1".to_owned())
-            )]
-        )]
+        vec![
+            ProviderInfo::new(
+                "loopback".to_owned(),
+                vec![ModelInfo::new(
+                    "synthetic-model".to_owned(),
+                    Some("openai-completions".to_owned()),
+                    Some("http://127.0.0.1:43117/v1".to_owned())
+                )]
+            )
+            .with_can_edit(true)
+        ]
     );
     assert!(!catalog_home.path().join("fixture-prompts.log").exists());
     assert!(!catalog_home.path().join("models.yml").exists());
@@ -830,7 +833,8 @@ async fn catalog_skips_blank_and_unreadable_available_models() {
                         Some("https://alpha.example/v1".to_owned())
                     ),
                 ]
-            ),
+            )
+            .with_can_edit(true),
             ProviderInfo::new(
                 "gamma".to_owned(),
                 vec![ModelInfo::new(
@@ -838,7 +842,8 @@ async fn catalog_skips_blank_and_unreadable_available_models() {
                     Some("openai-completions".to_owned()),
                     Some("http://127.0.0.1:43117/v1".to_owned())
                 )]
-            ),
+            )
+            .with_can_edit(true),
         ]
     );
     assert!(!catalog_home.path().join("fixture-prompts.log").exists());
@@ -878,7 +883,8 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
                         Some("https://models.example/api/v1".to_owned())
                     ),
                 ]
-            ),
+            )
+            .with_can_edit(true),
             ProviderInfo::new(
                 "beta".to_owned(),
                 vec![ModelInfo::new(
@@ -886,7 +892,8 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
                     Some("openai-completions".to_owned()),
                     Some("http://[::1]:8080/v1".to_owned())
                 )]
-            ),
+            )
+            .with_can_edit(true),
         ]
     );
     let text = serde_json::to_string(&catalog).expect("catalog json");
@@ -1001,14 +1008,17 @@ async fn catalog_accepts_crlf_frames() {
     assert_eq!(catalog.source, CatalogSource::OmpRpcAvailableModels);
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo::new(
-            "alpha".to_owned(),
-            vec![ModelInfo::new(
-                "crlf-model".to_owned(),
-                Some("openai-completions".to_owned()),
-                Some("https://alpha.example/v1".to_owned())
-            )]
-        )]
+        vec![
+            ProviderInfo::new(
+                "alpha".to_owned(),
+                vec![ModelInfo::new(
+                    "crlf-model".to_owned(),
+                    Some("openai-completions".to_owned()),
+                    Some("https://alpha.example/v1".to_owned())
+                )]
+            )
+            .with_can_edit(true)
+        ]
     );
 }
 
@@ -1043,18 +1053,21 @@ async fn catalog_accepts_optional_api_and_base_url_but_skips_unsafe_values() {
         .expect("optional fields catalog");
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo::new(
-            "alpha".to_owned(),
-            vec![
-                ModelInfo::new("missing-fields".to_owned(), None, None),
-                ModelInfo::new("empty-fields".to_owned(), None, None),
-                ModelInfo::new(
-                    "azure".to_owned(),
-                    Some("responses".to_owned()),
-                    Some("https://example.test/openai?api-version=2024-06-01".to_owned())
-                ),
-            ]
-        )]
+        vec![
+            ProviderInfo::new(
+                "alpha".to_owned(),
+                vec![
+                    ModelInfo::new("missing-fields".to_owned(), None, None),
+                    ModelInfo::new("empty-fields".to_owned(), None, None),
+                    ModelInfo::new(
+                        "azure".to_owned(),
+                        Some("responses".to_owned()),
+                        Some("https://example.test/openai?api-version=2024-06-01".to_owned())
+                    ),
+                ]
+            )
+            .with_can_edit(true)
+        ]
     );
 }
 

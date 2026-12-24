@@ -76,6 +76,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
         "cancel(): Promise<void>",
         "close(): Promise<ReclaimProofView>",
+        "advertisedModels(): Promise<(ModelView)[]>",
+        "currentModel(): Promise<ModelView | null>",
     ] {
         assert!(
             dts.contains(signature),
@@ -114,6 +116,22 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
     assert!(
         dts.contains("export type McpTransportView = \"stdio\" | \"http\" | \"sse\";"),
         "missing McpTransportView union declaration:\n{dts}"
+    );
+    assert!(
+        dts.contains("export type ProviderKind = \"real\" | \"host_managed\";"),
+        "missing ProviderKind union declaration:\n{dts}"
+    );
+    assert!(
+        dts.contains(
+            "export type CatalogTier = \"catalog\" | \"default_only\" | \"session_advertised\" | \"unavailable\";"
+        ),
+        "missing CatalogTier union declaration:\n{dts}"
+    );
+    assert!(
+        dts.contains(
+            "export type CatalogReason = \"no_recipe\" | \"driver_not_registered\" | \"source_unsupported\" | \"runtime_unverified\" | \"protocol_has_no_listing\";"
+        ),
+        "missing CatalogReason union declaration:\n{dts}"
     );
     for removed in [
         "PolicyCallback",
@@ -155,6 +173,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "profileBindings: (ProfileBindingView)[];",
                 "catalogAvailable: boolean;",
                 "catalogSource?: string | null;",
+                "catalogTier: CatalogTier;",
+                "catalogReason?: CatalogReason | null;",
             ],
         ),
         (
@@ -217,15 +237,42 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "source: string;",
                 "customizable: boolean;",
                 "readonlyReason?: string | null;",
+                "harnessId: string;",
+                "defaultProvider?: string | null;",
+                "defaultModel?: string | null;",
+                "droppedCount: number;",
             ],
         ),
-        ("ProviderView", &["id: string;", "models: (ModelView)[];"]),
+        (
+            "ProviderView",
+            &[
+                "id: string;",
+                "models: (ModelView)[];",
+                "kind: ProviderKind;",
+                "displayName?: string | null;",
+                "providerType?: string | null;",
+                "baseUrl?: string | null;",
+                "isDefault: boolean;",
+                "canEdit: boolean;",
+            ],
+        ),
         (
             "ModelView",
             &[
                 "modelId: string;",
                 "api?: string | null;",
                 "baseUrl?: string | null;",
+                "displayName?: string | null;",
+                "description?: string | null;",
+                "isDefault: boolean;",
+                "contextWindow?: number | null;",
+                "maxOutputTokens?: number | null;",
+                "capabilities: (string)[];",
+                "inputModalities: (string)[];",
+                "reasoningEfforts: (string)[];",
+                "defaultReasoningEffort?: string | null;",
+                "serviceTiers: (string)[];",
+                "upgrade?: string | null;",
             ],
         ),
         (

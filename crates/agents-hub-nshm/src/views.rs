@@ -1,11 +1,12 @@
 //! Opaque runtime, capability, discovery and refusal views for Native Shell.
 
 use agents_hub::{
-    AbortObservation, AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, Cleanup,
-    ClientInfo, DriverId, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelInfo,
-    ProfileBindingAdaptation, ProviderInfo, PureReasoningSupport, ReclaimClass, ReclaimProof,
-    ReclaimReason, Refusal, SessionProfile, StopReason, StructuredShotSupport, TreeExit,
-    TurnOutcome,
+    AbortObservation, AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet,
+    CatalogReason as CoreCatalogReason, CatalogTier as CoreCatalogTier, Cleanup, ClientInfo,
+    DriverId, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelInfo,
+    ProfileBindingAdaptation, ProviderInfo, ProviderKind as CoreProviderKind, PureReasoningSupport,
+    ReclaimClass, ReclaimProof, ReclaimReason, Refusal, SessionProfile, StopReason,
+    StructuredShotSupport, TreeExit, TurnOutcome,
 };
 use nsh_core::element::{Arg, JsError, JsIn, JsObject, PropEnum, PropError, TsTypes};
 use serde_json::Value;
@@ -207,6 +208,10 @@ pub struct AdaptationView {
     pub catalog_available: bool,
     /// Catalog recipe vocabulary when available; `None` otherwise.
     pub catalog_source: Option<String>,
+    /// Discovery tier for the catalog binding.
+    pub catalog_tier: CatalogTier,
+    /// Why the host has its catalog tier; `None` when a catalog is readable.
+    pub catalog_reason: Option<CatalogReason>,
 }
 
 impl From<Adaptation> for AdaptationView {
@@ -229,6 +234,8 @@ impl From<Adaptation> for AdaptationView {
             catalog_source: adaptation
                 .catalog_source
                 .map(|source| source.as_str().to_owned()),
+            catalog_tier: adaptation.catalog_tier.into(),
+            catalog_reason: adaptation.catalog_reason.map(Into::into),
         }
     }
 }
@@ -1235,6 +1242,92 @@ pub struct RuntimeView {
     pub entry: String,
 }
 
+/// Whether a provider is reported by the runtime or managed by the host account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum ProviderKind {
+    /// A real provider reported by the runtime.
+    #[prop(rename = "real")]
+    Real,
+    /// The host's single account-managed destination.
+    #[prop(rename = "host_managed")]
+    HostManaged,
+}
+
+impl From<CoreProviderKind> for ProviderKind {
+    fn from(kind: CoreProviderKind) -> Self {
+        match kind {
+            CoreProviderKind::Real => Self::Real,
+            CoreProviderKind::HostManaged => Self::HostManaged,
+            _ => Self::Real,
+        }
+    }
+}
+
+/// What a host can list for a model catalog binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum CatalogTier {
+    /// A readable catalog is available.
+    #[prop(rename = "catalog")]
+    Catalog,
+    /// Only the runtime's default destination is known.
+    #[prop(rename = "default_only")]
+    DefaultOnly,
+    /// Models are advertised only inside an open session.
+    #[prop(rename = "session_advertised")]
+    SessionAdvertised,
+    /// No catalog listing is available.
+    #[prop(rename = "unavailable")]
+    Unavailable,
+}
+
+impl From<CoreCatalogTier> for CatalogTier {
+    fn from(tier: CoreCatalogTier) -> Self {
+        match tier {
+            CoreCatalogTier::Catalog => Self::Catalog,
+            CoreCatalogTier::DefaultOnly => Self::DefaultOnly,
+            CoreCatalogTier::SessionAdvertised => Self::SessionAdvertised,
+            CoreCatalogTier::Unavailable => Self::Unavailable,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// Why a host has its catalog tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum CatalogReason {
+    /// No catalog recipe is declared or supplied.
+    #[prop(rename = "no_recipe")]
+    NoRecipe,
+    /// No registered driver serves the catalog binding.
+    #[prop(rename = "driver_not_registered")]
+    DriverNotRegistered,
+    /// The driver does not accept the declared catalog source.
+    #[prop(rename = "source_unsupported")]
+    SourceUnsupported,
+    /// Discovery did not produce a verified runtime.
+    #[prop(rename = "runtime_unverified")]
+    RuntimeUnverified,
+    /// The protocol has no listing, headless or in-session.
+    #[prop(rename = "protocol_has_no_listing")]
+    ProtocolHasNoListing,
+}
+
+impl From<CoreCatalogReason> for CatalogReason {
+    fn from(reason: CoreCatalogReason) -> Self {
+        match reason {
+            CoreCatalogReason::NoRecipe => Self::NoRecipe,
+            CoreCatalogReason::DriverNotRegistered => Self::DriverNotRegistered,
+            CoreCatalogReason::SourceUnsupported => Self::SourceUnsupported,
+            CoreCatalogReason::RuntimeUnverified => Self::RuntimeUnverified,
+            CoreCatalogReason::ProtocolHasNoListing => Self::ProtocolHasNoListing,
+            _ => Self::NoRecipe,
+        }
+    }
+}
+
 /// One provider and its models in a runtime catalog.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
@@ -1244,6 +1337,18 @@ pub struct ProviderView {
     pub id: String,
     /// Models served by the provider.
     pub models: Vec<ModelView>,
+    /// Whether this is a real runtime provider or a host-managed destination.
+    pub kind: ProviderKind,
+    /// Human-readable provider name.
+    pub display_name: Option<String>,
+    /// Provider type as reported by the runtime.
+    pub provider_type: Option<String>,
+    /// Upstream base URL reported for this provider.
+    pub base_url: Option<String>,
+    /// Whether the runtime marks this provider as default.
+    pub is_default: bool,
+    /// Whether the consumer may override this provider's destination fields.
+    pub can_edit: bool,
 }
 
 /// One model entry in a runtime catalog.
@@ -1257,6 +1362,28 @@ pub struct ModelView {
     pub api: Option<String>,
     /// Upstream base URL when the runtime reports one.
     pub base_url: Option<String>,
+    /// Human-readable model name.
+    pub display_name: Option<String>,
+    /// Model description.
+    pub description: Option<String>,
+    /// Whether the runtime marks this model as default.
+    pub is_default: bool,
+    /// Context window size in tokens.
+    pub context_window: Option<u64>,
+    /// Maximum output tokens.
+    pub max_output_tokens: Option<u64>,
+    /// Model capability labels.
+    pub capabilities: Vec<String>,
+    /// Accepted input modalities.
+    pub input_modalities: Vec<String>,
+    /// Supported reasoning efforts.
+    pub reasoning_efforts: Vec<String>,
+    /// Default reasoning effort.
+    pub default_reasoning_effort: Option<String>,
+    /// Service tiers reported for the model.
+    pub service_tiers: Vec<String>,
+    /// Upgrade target reported for the model.
+    pub upgrade: Option<String>,
 }
 
 /// Opaque provider and model catalog for one runtime.
@@ -1272,13 +1399,30 @@ pub struct ModelCatalogView {
     pub customizable: bool,
     /// Why the catalog is read-only; absent when customizable.
     pub readonly_reason: Option<String>,
+    /// Harness entry identifier this catalog belongs to.
+    pub harness_id: String,
+    /// Runtime default provider identifier.
+    pub default_provider: Option<String>,
+    /// Runtime default model identifier.
+    pub default_model: Option<String>,
+    /// Count of providers and models removed by sanitization.
+    pub dropped_count: usize,
 }
 
 impl ProviderView {
     /// Creates one provider view.
     #[must_use]
     pub fn new(id: String, models: Vec<ModelView>) -> Self {
-        Self { id, models }
+        Self {
+            id,
+            models,
+            kind: ProviderKind::Real,
+            display_name: None,
+            provider_type: None,
+            base_url: None,
+            is_default: false,
+            can_edit: false,
+        }
     }
 }
 
@@ -1290,6 +1434,17 @@ impl ModelView {
             model_id,
             api,
             base_url,
+            display_name: None,
+            description: None,
+            is_default: false,
+            context_window: None,
+            max_output_tokens: None,
+            capabilities: Vec::new(),
+            input_modalities: Vec::new(),
+            reasoning_efforts: Vec::new(),
+            default_reasoning_effort: None,
+            service_tiers: Vec::new(),
+            upgrade: None,
         }
     }
 }
@@ -1308,6 +1463,10 @@ impl ModelCatalogView {
             source,
             customizable,
             readonly_reason,
+            harness_id: String::new(),
+            default_provider: None,
+            default_model: None,
+            dropped_count: 0,
         }
     }
 }
@@ -1318,6 +1477,17 @@ impl From<ModelInfo> for ModelView {
             model_id: model.model_id,
             api: model.api,
             base_url: model.base_url,
+            display_name: model.display_name,
+            description: model.description,
+            is_default: model.is_default,
+            context_window: model.context_window,
+            max_output_tokens: model.max_output_tokens,
+            capabilities: model.capabilities,
+            input_modalities: model.input_modalities,
+            reasoning_efforts: model.reasoning_efforts,
+            default_reasoning_effort: model.default_reasoning_effort,
+            service_tiers: model.service_tiers,
+            upgrade: model.upgrade,
         }
     }
 }
@@ -1327,6 +1497,12 @@ impl From<ProviderInfo> for ProviderView {
         Self {
             id: provider.id,
             models: provider.models.into_iter().map(Into::into).collect(),
+            kind: provider.kind.into(),
+            display_name: provider.display_name,
+            provider_type: provider.provider_type,
+            base_url: provider.base_url,
+            is_default: provider.is_default,
+            can_edit: provider.can_edit,
         }
     }
 }
@@ -1339,6 +1515,10 @@ impl From<ModelCatalog> for ModelCatalogView {
             source: catalog.source.as_str().to_owned(),
             customizable: catalog.customizable,
             readonly_reason: catalog.readonly_reason,
+            harness_id: catalog.harness_id,
+            default_provider: catalog.default_provider,
+            default_model: catalog.default_model,
+            dropped_count: catalog.dropped_count,
         }
     }
 }

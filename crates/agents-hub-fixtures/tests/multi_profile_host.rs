@@ -275,14 +275,17 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
     assert_eq!(catalog.readonly_reason, None);
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo::new(
-            "loopback".to_owned(),
-            vec![ModelInfo::new(
-                "synthetic-model".to_owned(),
-                Some("openai-completions".to_owned()),
-                Some("http://127.0.0.1:43117/v1".to_owned())
-            )]
-        )]
+        vec![
+            ProviderInfo::new(
+                "loopback".to_owned(),
+                vec![ModelInfo::new(
+                    "synthetic-model".to_owned(),
+                    Some("openai-completions".to_owned()),
+                    Some("http://127.0.0.1:43117/v1".to_owned())
+                )]
+            )
+            .with_can_edit(true)
+        ]
     );
     let args: Vec<String> = serde_json::from_str(
         &fs::read_to_string(host._catalog_home.path().join("fixture-args.json"))
