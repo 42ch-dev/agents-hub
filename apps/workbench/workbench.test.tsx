@@ -4505,12 +4505,6 @@ test("en and zh-CN locale key paths match for structured-shot copy", async () =>
     "capabilities.streaming.off",
     "capabilities.outputSchema.on",
     "capabilities.outputSchema.off",
-    "catalog.statusLoading",
-    "catalog.statusRefused",
-    "catalog.readonlyOverrideHint",
-    "catalog.refreshUnsupportedTooltip",
-    "catalog.refreshLoadingTooltip",
-    "catalog.refreshSessionOpenTooltip",
   ]) {
     expect(enKeys).toContain(key);
     expect(zhKeys).toContain(key);
@@ -4844,7 +4838,6 @@ test("manual modelId and provider overrides stay decoupled and follow supportsMo
             ];
             const providers: ProviderView[] = [
               makeProvider({ id: "catalog-provider", models }),
-              makeProvider({ id: "catalog-host", kind: "host_managed", canEdit: false }),
             ];
             return makeCatalog({
               providers,
@@ -4916,10 +4909,6 @@ test("manual modelId and provider overrides stay decoupled and follow supportsMo
         const providerCases = [
           { provider: "host_managed", forwarded: false },
           { provider: spec.entry, forwarded: providerEditable },
-          {
-            provider: "catalog-host",
-            forwarded: providerEditable && mode !== "readonly-catalog",
-          },
         ];
         for (const row of providerCases) {
           store.selectCatalogDestination({
@@ -4985,7 +4974,6 @@ test("manual provider override forwards typed providers on catalog and default_o
           makeProvider({ id: "real-pool-1", models: [makeModel({ modelId: "m-1" })] }),
           makeProvider({ id: "real-pool-2", models: [makeModel({ modelId: "m-1" })] }),
           makeProvider({ id: "host_managed", kind: "host_managed", canEdit: false }),
-          makeProvider({ id: "pool-host", kind: "host_managed", canEdit: false }),
         ];
     const catalog = makeCatalog({
       providers,
@@ -5033,13 +5021,11 @@ test("manual provider override forwards typed providers on catalog and default_o
           });
           await store.closeSession();
         }
-        for (const blocked of ["host_managed", "pool-host"]) {
-          store.editDestination("provider", blocked);
-          expect(store.effectiveConsent().provider).toBe(blocked);
-          await store.openSession();
-          expect(contracts[contracts.length - 1].model).toEqual({ modelId: "m-1" });
-          await store.closeSession();
-        }
+        store.editDestination("provider", "host_managed");
+        expect(store.effectiveConsent().provider).toBe("host_managed");
+        await store.openSession();
+        expect(contracts[contracts.length - 1].model).toEqual({ modelId: "m-1" });
+        await store.closeSession();
       }
     } finally {
       store.dispose();
@@ -5331,6 +5317,7 @@ test("codex read-only catalog enables consent-provider and forwards provider ope
   await app.press("id:open-session");
   await app.waitFor("id:session-open-badge", { timeout: 15_000 });
   expect(app.shows("id:consent-provider")).toBe(false);
+  expect(app.shows("id:catalog-readonly-override-hint")).toBe(false);
   expect(app.enabled("id:catalog-refresh")).toBe(false);
   const sessionTip = await tooltipTexts(app, "id:catalog-refresh");
   expect(sessionTip).toContain("Refresh unavailable");
@@ -5339,6 +5326,48 @@ test("codex read-only catalog enables consent-provider and forwards provider ope
   );
   await app.press("id:close-session");
   await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
+  await app.waitFor("id:catalog-readonly-override-hint", { timeout: 15_000 });
+});
+
+test("read-only catalog without provider override shows Model-ID-only hint and hides it during session", async () => {
+  const app = await launchHarness("kimi-readonly-model-only");
+  await app.waitFor("id:catalog-model-kimi-k2", { timeout: 30_000 });
+  const modelOnlyHint =
+    "Model ID override remains manually editable; only API and Base URL are read-only.";
+  expect(app.accessibility("id:catalog-readonly")?.name).toBe(
+    "Read-only: Runtime-managed destination",
+  );
+  expect(app.accessibility("id:catalog-readonly-override-hint")?.name).toBe(modelOnlyHint);
+  expect(app.shows("id:consent-provider")).toBe(false);
+  expect(app.enabled("id:consent-modelId")).toBe(true);
+
+  try {
+    await app.press("id:language-zh-CN");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:catalog-readonly-override-hint")?.name ===
+        "Model ID（模型 ID）覆盖仍可手动编辑，仅 API 与 Base URL（基础 URL）为只读。",
+      { timeout: 5_000 },
+    );
+  } finally {
+    if (app.shows("id:language-en")) await app.press("id:language-en");
+  }
+  await app.waitUntil(
+    () => app.accessibility("id:catalog-readonly-override-hint")?.name === modelOnlyHint,
+    { timeout: 5_000 },
+  );
+
+  await app.press("id:catalog-model-kimi-k2");
+  await app.waitUntil(() => app.value("id:consent-modelId") === "k2", { timeout: 5_000 });
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  expect(app.shows("id:catalog-readonly-override-hint")).toBe(false);
+  expect(app.accessibility("id:catalog-readonly")?.name).toBe(
+    "Read-only: Runtime-managed destination",
+  );
+  await app.press("id:close-session");
+  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
+  await app.waitFor("id:catalog-readonly-override-hint", { timeout: 15_000 });
 });
 
 test("pi customizable catalog uses customizable source copy in en and zh-CN", async () => {

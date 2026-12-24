@@ -100,6 +100,7 @@ catalog:
   sourceCatalog: "目录"
   readonly: "只读：%{reason}"
   readonlyOverrideHint: "Provider（提供方）与 Model ID（模型 ID）覆盖仍可手动编辑，仅 API 与 Base URL（基础 URL）为只读。"
+  readonlyOverrideHintModelOnly: "Model ID（模型 ID）覆盖仍可手动编辑，仅 API 与 Base URL（基础 URL）为只读。"
   refreshUnsupportedTooltip: "此运行时不支持模型目录，无法刷新。"
   refreshLoadingTooltip: "模型目录仍在加载中，加载完成后即可刷新。"
   refreshSessionOpenTooltip: "会话已打开或正在变更状态，请先关闭会话再刷新模型目录。"

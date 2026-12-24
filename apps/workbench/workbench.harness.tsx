@@ -1174,6 +1174,51 @@ function createScenarioHub(): AgentsHub {
         },
       );
     }
+    case "kimi-readonly-model-only": {
+      const runtime: RuntimeView = {
+        handle: "rt_00000000000000000000000000000075",
+        entry: "kimi",
+      };
+      return fakeHub(
+        {
+          runtimes: [runtime],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("kimi", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: true,
+              catalogSource: "fixture",
+              catalogTier: "catalog",
+              catalogReason: null,
+              profileBindings: [
+                makeBinding("kimi", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: false,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "kimi", entry: "kimi" }],
+        },
+        {
+          catalog: makeCatalog({
+            customizable: false,
+            readonlyReason: "runtime_managed_destination",
+            source: "fixture",
+            harnessId: "kimi",
+            providers: [
+              makeProvider({
+                id: "kimi",
+                models: [makeModel({ modelId: "k2", isDefault: true })],
+              }),
+            ],
+          }),
+          openSession: async () => DUPLICATE_FRAME_SESSION,
+        },
+      );
+    }
     case "pi-customizable-catalog": {
       const runtime: RuntimeView = {
         handle: "rt_00000000000000000000000000000074",

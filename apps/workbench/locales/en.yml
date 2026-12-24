@@ -100,6 +100,7 @@ catalog:
   sourceCatalog: "Catalog"
   readonly: "Read-only: %{reason}"
   readonlyOverrideHint: "Provider and Model ID overrides remain manually editable; only API and Base URL are read-only."
+  readonlyOverrideHintModelOnly: "Model ID override remains manually editable; only API and Base URL are read-only."
   refreshUnsupportedTooltip: "Model catalog is unsupported for this runtime, so refresh is unavailable."
   refreshLoadingTooltip: "Model catalog is still loading; refresh is available once loading finishes."
   refreshSessionOpenTooltip: "A session is open or changing state; close it before refreshing the model catalog."

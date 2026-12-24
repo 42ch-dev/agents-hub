@@ -130,7 +130,7 @@ export interface WorkbenchStore {
 const PROFILE_PREFERENCE: Profile[] = ["agentic", "pure_reasoning", "structured_shot"];
 const LOOPBACK_PROFILE_PREFERENCE: Profile[] = ["pure_reasoning", "agentic", "structured_shot"];
 
-export function providerOverridePermitted(
+function providerOverridePermitted(
   binding: ProfileBindingView | null | undefined,
   catalog: ModelCatalogView | null | undefined,
 ): boolean {
@@ -147,9 +147,6 @@ export function effectiveProviderOverride(
   if (!providerOverridePermitted(binding, catalog)) return null;
   const trimmed = provider.trim();
   if (trimmed === "" || trimmed === "host_managed") return null;
-  if (catalog?.providers.some((row) => row.id === trimmed && row.kind === "host_managed")) {
-    return null;
-  }
   return trimmed;
 }
 

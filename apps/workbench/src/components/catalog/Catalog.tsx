@@ -684,15 +684,28 @@ export function Catalog(props: { store: WorkbenchStore }) {
             <If when={!current().customizable}>
               {() => (
                 <View>
-                  <Text testID="catalog-readonly" style={styles.muted}>
-                    {current().readonlyReason
-                      ? catalogReadonlyCopy(current().readonlyReason ?? null)
-                      : t("catalog.readonlyOverrideHint")}
-                  </Text>
                   <If when={current().readonlyReason != null}>
                     {() => (
-                      <Text testID="catalog-readonly-override-hint" style={styles.muted}>
-                        {t("catalog.readonlyOverrideHint")}
+                      <Text testID="catalog-readonly" style={styles.muted}>
+                        {catalogReadonlyCopy(current().readonlyReason ?? null)}
+                      </Text>
+                    )}
+                  </If>
+                  <If when={store.hasEditableDestination()}>
+                    {() => (
+                      <Text
+                        testID={
+                          current().readonlyReason != null
+                            ? "catalog-readonly-override-hint"
+                            : "catalog-readonly"
+                        }
+                        style={styles.muted}
+                      >
+                        {t(
+                          store.destinationFieldEditable("provider")
+                            ? "catalog.readonlyOverrideHint"
+                            : "catalog.readonlyOverrideHintModelOnly",
+                        )}
                       </Text>
                     )}
                   </If>
