@@ -116,7 +116,7 @@ Read `catalogTier` and `catalogReason` on the runtime's `AdaptationView` row (fr
 
 - `catalogTier` is `"catalog"`, `"default_only"`, `"session_advertised"`, or `"unavailable"`. `catalogReason` is `null` when a catalog source applies, or `"no_recipe"`, `"driver_not_registered"`, `"source_unsupported"`, `"runtime_unverified"`, or `"protocol_has_no_listing"`.
 - `catalogAvailable` is `true` exactly when discovery is verified and `catalogTier === "catalog"`. CLI sources (`kimi_provider_list`, `opencode_models`, `cli_recipe`) run through hub CLI execution and are driver-independent for `catalogTier`/`catalogAvailable`; `cli_recipe` never depends on the binding driver.
-- A driver-backed `dsh_dump_config` source has tier `default_only` and `catalogAvailable: false`. In the current implementation, `pi-rpc` does not accept `pi_rpc_available_models` through `supports_catalog` yet (`Driver::list_models` stays `UNSUPPORTED`), and `dsh` has no bound catalog in `harnesses.json`.
+- `pi` binds `pi_rpc_available_models` on `agentic` (accepted by `pi-rpc`, returning a customizable catalog with `recipes` fallback), and `dsh` binds `dsh_dump_config` on `agentic` (accepted by `dsh`, returning a customizable default-destination catalog). `dsh_dump_config` has tier `default_only` and reports `catalogTier: "default_only"`, `catalogReason: null`, and `catalogAvailable: false`.
 
 When `hub.listModels(runtime)` cannot read a headless catalog, it rejects with an
 `UNSUPPORTED` error whose `message` is `model catalog is <tier> (<reason>)` (for

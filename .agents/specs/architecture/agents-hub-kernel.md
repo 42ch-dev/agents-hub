@@ -505,14 +505,19 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `model catalog is <tier> (<reason>)` — and never echo paths or driver stderr.
   An unissued runtime handle still returns `UNKNOWN_RUNTIME`.
   `CatalogSource::tier()` is `DefaultOnly` for `dsh_dump_config` and `Catalog` for
-  all other sources. `PiRpcAvailableModels` (`pi_rpc_available_models`) exists on
-  `CatalogSource`, but `PiRpcDriver` does not accept it via `supports_catalog` yet,
-  so `Driver::list_models` on `pi-rpc` stays `UNSUPPORTED` (its open-session
-  `available_models()` query is separate). `DshDumpConfig` (`dsh_dump_config`) has
-  tier `DefaultOnly`; `DshDriver` accepts no source via `supports_catalog` and its
-  `list_models` returns `UNSUPPORTED`, and neither `pi` nor `dsh` has a `catalog`
-  binding in the current built-in `harnesses.json` (final `pi`/`dsh` rows follow
-  Track B). `omp --mode acp` has no ACP model listing and `omp` headless catalogs use
+  all other sources. `pi` binds `pi_rpc_available_models` on `agentic` (with
+  `--list-models` / `pi_list_models` `recipes` fallback), and `PiRpcDriver` accepts
+  `PiRpcAvailableModels` (`pi_rpc_available_models`) via `supports_catalog`; its
+  `list_models` returns `ModelCatalog::customizable` from the runtime catalog
+  query (with hub `recipes` fallback on `Unsupported`), separate from the
+  open-session `available_models()` query. `dsh` binds `dsh_dump_config` on
+  `agentic`, and `DshDriver` accepts `DshDumpConfig` (`dsh_dump_config`) via
+  `supports_catalog`; its `list_models` returns `ModelCatalog::customizable` with
+  the default destination from the dumped config. Because `dsh_dump_config` has
+  tier `DefaultOnly`, adaptation reports `catalogTier: "default_only"`,
+  `catalogReason: null`, `catalogAvailable: false`, and
+  `catalogSource: Some("dsh_dump_config")`. `omp --mode acp` has no ACP model
+  listing and `omp` headless catalogs use
   the `omp-rpc` `omp_rpc_available_models` recipe (which returns
   `ModelCatalog::customizable`); `codex_model_list` and the built-in no-`recipes`
   CLI paths of `kimi_provider_list` and `opencode_models` (`recipes.is_empty()`)
