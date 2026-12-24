@@ -450,6 +450,7 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
 /// # Errors
 ///
 /// Returns `PROTOCOL_ERROR` when the response omits the `models` array.
+#[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
 pub(crate) fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
     let entries = data
         .get("models")
@@ -1062,6 +1063,7 @@ bad model - Bad\n";
         );
     }
 
+    #[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
     #[test]
     fn parse_available_models_keeps_valid_models_with_unsafe_optional_fields() {
         let data = serde_json::json!({
@@ -1103,6 +1105,7 @@ bad model - Bad\n";
         assert_eq!(providers[1].models[0].base_url, None);
     }
 
+    #[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
     #[test]
     fn parse_available_models_refuses_missing_models_array() {
         for data in [serde_json::json!({}), serde_json::json!({"models": "nope"})] {
