@@ -575,8 +575,17 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   function toggleCustomize() {
     if (catalog()?.customizable !== true || sessionOpen() || opening() || closing()) return;
-    setCustomize(!customize());
-    setOverride(null);
+    const nextCustomize = !customize();
+    if (!nextCustomize && override() !== null) {
+      const effective = effectiveConsent();
+      const base = consent();
+      setOverride(
+        effective.modelId !== base.modelId || effective.provider !== base.provider
+          ? { ...base, modelId: effective.modelId, provider: effective.provider }
+          : null,
+      );
+    }
+    setCustomize(nextCustomize);
   }
 
   function editDestination(field: keyof DestinationView, value: string) {
@@ -874,7 +883,6 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const activeSession = session;
     const token = ++closeToken;
     turnToken += 1;
-    clearSessionModels();
     setClosing(true);
     setCloseRefusal(null);
     setReclaim(null);
@@ -882,6 +890,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       const proof = await activeSession.close();
       if (disposed || token !== closeToken) return;
       if (session === activeSession) session = null;
+      clearSessionModels();
       setReclaim(proof);
       setSessionOpen(false);
       setSessionInfo(null);

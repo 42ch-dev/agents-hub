@@ -962,6 +962,48 @@ function createScenarioHub(): AgentsHub {
         },
       );
     }
+    case "manual-override-catalog":
+      return fakeHub(
+        {
+          runtimes: [CODEX_RUNTIME],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("codex", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: true,
+              catalogSource: "codex_model_list",
+              profileBindings: [
+                makeBinding("codex", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "codex", entry: "codex" }],
+        },
+        {
+          catalog: makeCatalog({
+            customizable: true,
+            readonlyReason: null,
+            source: "codex_model_list",
+            harnessId: "codex",
+            providers: [
+              makeProvider({
+                id: "real-pool",
+                models: [
+                  makeModel({
+                    modelId: "cat-model",
+                    baseUrl: "https://cat.invalid/v1",
+                  }),
+                ],
+              }),
+            ],
+          }),
+        },
+      );
     case "manual-override-unsupported": {
       const runtime: RuntimeView = {
         handle: "rt_00000000000000000000000000000072",
@@ -976,7 +1018,7 @@ function createScenarioHub(): AgentsHub {
           adaptations: [
             makeAdaptation("claude", {
               supportedProfiles: ["agentic"],
-              catalogAvailable: true,
+              catalogAvailable: false,
               catalogSource: "claude_models",
               catalogTier: "unavailable",
               catalogReason: "source_unsupported",
@@ -1084,7 +1126,7 @@ function createScenarioHub(): AgentsHub {
           adaptations: tierRows.map((row, index) =>
             makeAdaptation(row.entry, {
               supportedProfiles: ["agentic"],
-              catalogAvailable: true,
+              catalogAvailable: row.tier === "catalog",
               catalogSource: row.entry === "codex" ? "codex_model_list" : "fixture",
               catalogTier: row.tier,
               catalogReason: row.reason,
@@ -1126,6 +1168,8 @@ function createScenarioHub(): AgentsHub {
       const discovery = readyDiscovery(CODEX_RUNTIME);
       discovery.adaptations = [
         makeAdaptation("codex", {
+          catalogAvailable: false,
+          catalogSource: null,
           catalogTier: "session_advertised",
           catalogReason: null,
         }),

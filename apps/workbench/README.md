@@ -155,7 +155,8 @@ and session-advertised models (`id:inspector-session-models`, shown when either
 After `openSession` succeeds, the store loads `session.advertisedModels()` and
 `session.currentModel()` best-effort (refusals are ignored and stale/disposed session
 results are dropped via `sessionModelsToken` and session identity checks), and clears
-both signals on `resetTarget`, session open start, and `closeSession`.
+both signals on `resetTarget`, session open start, and successful `closeSession`
+completion (a refused close keeps them).
 
 Deadline enforcement belongs to the session `timeoutMs` setting and is not a
 capability row. Each row shows a localized category tag and keeps technical capability
@@ -216,11 +217,13 @@ for `isDefault` (`catalog.defaultModel`), `contextWindow` when non-null, and
 `id:catalog-target-summary` always shows the selected target (`provider / modelId ·
 source`), and `id:catalog-destination-info` shows the destination fields. `targetSource()`
 chooses the source label in order: `catalog.sourceCustomize` (`Customize override`)
-when `customize()` and a non-null `override()` are set, `catalog.sourceLoopback` in
-loopback mode, `catalog.sourceManual` (`Manual input`) whenever `store.catalog()` is
-`null` (so a missing catalog never renders `· Catalog`), `catalog.sourceReadonly`
-(`Catalog (read-only)`) for a non-customizable catalog, and `catalog.sourceCatalog`
-(`Catalog`) for a customizable catalog otherwise.
+when `customize()` and a non-null `override()` are set, `catalog.sourceManual`
+(`Manual input`) whenever `override()` is non-null with `customize()` off (so a
+manual override on a loaded catalog never renders `· Catalog` or
+`· Catalog (read-only)`), `catalog.sourceLoopback` in loopback mode, `catalog.sourceManual`
+whenever `store.catalog()` is `null`, `catalog.sourceReadonly` (`Catalog (read-only)`)
+for a non-customizable catalog, and `catalog.sourceCatalog` (`Catalog`) for a
+customizable catalog otherwise.
 
 Manual destination inputs are governed per field by
 `store.destinationFieldEditable(field)`, not by `catalog()?.customizable` alone:
@@ -233,7 +236,12 @@ Manual destination inputs are governed per field by
 `inputsEditable()` is true, and renders/disables each input by its own
 `destinationFieldEditable` value (`editDestination` also ignores edits for fields
 that are not editable). `id:catalog-customize` and `store.toggleCustomize()` still
-require `catalog()?.customizable === true`. A loaded catalog with `customizable: false`
+require `catalog()?.customizable === true`. `toggleCustomize()` turning Customize
+off drops only `api`/`baseUrl` drafts and preserves manual `modelId`/`provider`
+overrides (turning it on leaves `override()` intact). `id:catalog-card` gets
+`styles.cardDisabled` only when `catalogDisabled()` is true and
+`store.hasEditableDestination()` is false, so editable manual inputs never sit
+inside a dimmed card. A loaded catalog with `customizable: false`
 always shows `id:catalog-readonly` with `catalogReadonlyCopy(readonlyReason)`
 (mapped kernel reasons are localized and unmapped `readonlyReason` strings pass
 through as returned) even while `consent-modelId` / `consent-provider` remain

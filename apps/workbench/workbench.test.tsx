@@ -1367,6 +1367,8 @@ test("refused session close keeps the session open and retry succeeds", async ()
   };
   let closeAttempts = 0;
   const session = {
+    advertisedModels: async () => [makeModel({ modelId: "sess-model" })],
+    currentModel: async () => makeModel({ modelId: "sess-model" }),
     close: async () => {
       closeAttempts += 1;
       if (closeAttempts === 1) {
@@ -1386,6 +1388,9 @@ test("refused session close keeps the session open and retry succeeds", async ()
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
   expect(store.sessionInfo()?.entry).toBe("fixture-scripted");
+  await settle();
+  expect(store.sessionAdvertisedModels().map((model) => model.modelId)).toEqual(["sess-model"]);
+  expect(store.sessionCurrentModel()?.modelId).toBe("sess-model");
 
   await store.closeSession();
   expect(closeAttempts).toBe(1);
@@ -1395,6 +1400,8 @@ test("refused session close keeps the session open and retry succeeds", async ()
   expect(store.sessionInfo()?.entry).toBe("fixture-scripted");
   expect(store.closing()).toBe(false);
   expect(store.reclaim()).toBe(null);
+  expect(store.sessionAdvertisedModels().map((model) => model.modelId)).toEqual(["sess-model"]);
+  expect(store.sessionCurrentModel()?.modelId).toBe("sess-model");
 
   await store.closeSession();
   expect(closeAttempts).toBe(2);
@@ -1403,6 +1410,8 @@ test("refused session close keeps the session open and retry succeeds", async ()
   expect(store.closeRefusal()).toBe(null);
   expect(store.closing()).toBe(false);
   expect(store.reclaim()).toEqual(RECLAIM_PROOF);
+  expect(store.sessionAdvertisedModels()).toEqual([]);
+  expect(store.sessionCurrentModel()).toBe(null);
   store.dispose();
 });
 
@@ -2379,6 +2388,7 @@ test("UNSUPPORTED catalog disables the whole Provider & Model card with status t
   await app.press("id:catalog-refresh");
   await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
   expect(app.accessibility("id:catalog-status")?.name).toBe("Unsupported");
+  expect((app.viewStyle("id:catalog-card")?.opacity ?? 1) < 0.5).toBe(true);
   expect(app.texts()).toContain(
     "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; sessions may still be available.",
   );
@@ -4608,16 +4618,36 @@ test("api and baseUrl overrides stay gated on customizable && customize in real 
   store.editDestination("api", "edited-before-customize");
   expect(store.effectiveConsent().api).toBe("");
 
+  store.editDestination("modelId", "manual-model");
+  store.editDestination("provider", "manual-provider");
   store.toggleCustomize();
   expect(store.inputsEditable()).toBe(true);
   expect(store.destinationFieldEditable("api")).toBe(true);
   expect(store.destinationFieldEditable("baseUrl")).toBe(true);
+  expect(store.effectiveConsent().modelId).toBe("manual-model");
+  expect(store.effectiveConsent().provider).toBe("manual-provider");
   store.editDestination("api", "custom-api");
+  store.editDestination("baseUrl", "https://custom.invalid/v1");
   expect(store.effectiveConsent().api).toBe("custom-api");
+  expect(store.effectiveConsent().baseUrl).toBe("https://custom.invalid/v1");
 
   store.toggleCustomize();
   expect(store.destinationFieldEditable("api")).toBe(false);
+  expect(store.destinationFieldEditable("baseUrl")).toBe(false);
   expect(store.destinationFieldEditable("modelId")).toBe(true);
+  expect(store.effectiveConsent().modelId).toBe("manual-model");
+  expect(store.effectiveConsent().provider).toBe("manual-provider");
+  expect(store.effectiveConsent().api).toBe("");
+  expect(store.effectiveConsent().baseUrl).toBe("");
+
+  store.toggleCustomize();
+  expect(store.customize()).toBe(true);
+  expect(store.effectiveConsent().modelId).toBe("manual-model");
+  expect(store.effectiveConsent().provider).toBe("manual-provider");
+  store.toggleCustomize();
+  expect(store.customize()).toBe(false);
+  expect(store.effectiveConsent().modelId).toBe("manual-model");
+  expect(store.effectiveConsent().provider).toBe("manual-provider");
   store.dispose();
 });
 
@@ -4627,6 +4657,9 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
   await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
   expect(app.enabled("id:consent-modelId")).toBe(true);
   expect(app.enabled("id:consent-provider")).toBe(true);
+  expect(app.viewStyle("id:catalog-card")?.opacity ?? 1).toBe(1);
+  expect(app.enabled("id:catalog-refresh")).toBe(false);
+  expect(app.enabled("id:catalog-customize")).toBe(false);
   expect(app.shows("id:consent-api")).toBe(false);
   expect(app.shows("id:consent-baseUrl")).toBe(false);
   expect(app.accessibility("id:model-override-note")?.name).toBe(
@@ -4663,6 +4696,9 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
   await refusedApp.waitFor("id:catalog-unsupported", { timeout: 30_000 });
   await refusedApp.waitFor("id:consent-modelId", { timeout: 15_000 });
   expect(refusedApp.enabled("id:consent-modelId")).toBe(true);
+  expect(refusedApp.viewStyle("id:catalog-card")?.opacity ?? 1).toBe(1);
+  expect(refusedApp.enabled("id:catalog-refresh")).toBe(false);
+  expect(refusedApp.enabled("id:catalog-customize")).toBe(false);
   expect(refusedApp.shows("id:consent-provider")).toBe(false);
   expect(refusedApp.accessibility("id:model-override-note")?.name).toBe(
     "Model override: unset (runtime default)",
@@ -4681,6 +4717,49 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
   const refusedSummary = refusedApp.accessibility("id:catalog-target-summary")?.name ?? "";
   expect(refusedSummary).toContain("Manual input");
   expect(refusedSummary).not.toContain("· Catalog");
+});
+
+test("manual override on a loaded customizable catalog survives Customize toggles", async () => {
+  const app = await launchHarness("manual-override-catalog");
+  await app.waitFor("id:consent-modelId", { timeout: 30_000 });
+  await app.waitFor("id:catalog-model-real-pool-cat-model", { timeout: 15_000 });
+  expect(app.enabled("id:consent-modelId")).toBe(true);
+  expect(app.accessibility("id:catalog-target-summary")?.name).toContain("· Catalog");
+  expect(app.texts()).toContain(
+    "Customizable catalog: Model ID (and Provider when supported) can be edited directly per binding capability; toggle Customize to override API and Base URL.",
+  );
+
+  await app.clear("id:consent-provider");
+  await app.type("id:consent-provider", "manual-provider");
+  await app.clear("id:consent-modelId");
+  await app.type("id:consent-modelId", "manual-loaded-model");
+  const manualSummary = app.accessibility("id:catalog-target-summary")?.name ?? "";
+  expect(manualSummary).toContain("manual-provider / manual-loaded-model");
+  expect(manualSummary).toContain("· Manual input");
+  expect(manualSummary).not.toContain("· Catalog");
+
+  await app.press("id:catalog-customize");
+  expect(app.enabled("id:consent-baseUrl")).toBe(true);
+  expect(app.value("id:consent-modelId")).toBe("manual-loaded-model");
+  expect(app.accessibility("id:catalog-target-summary")?.name).toContain("· Customize override");
+  expect(app.texts()).toContain(
+    "Customize enabled: API and Base URL edits override the catalog entry until Customize is turned off, the selection changes or Refresh runs. Model ID (and Provider when supported) can also be edited directly.",
+  );
+  await app.clear("id:consent-baseUrl");
+  await app.type("id:consent-baseUrl", "https://draft.invalid/v1");
+  expect(app.value("id:consent-baseUrl")).toBe("https://draft.invalid/v1");
+
+  await app.press("id:catalog-customize");
+  expect(app.shows("id:consent-baseUrl")).toBe(false);
+  expect(app.value("id:consent-modelId")).toBe("manual-loaded-model");
+  expect(app.value("id:consent-provider")).toBe("manual-provider");
+  expect(app.accessibility("id:catalog-destination-info")?.name).not.toContain(
+    "https://draft.invalid/v1",
+  );
+  const toggledSummary = app.accessibility("id:catalog-target-summary")?.name ?? "";
+  expect(toggledSummary).toContain("manual-provider / manual-loaded-model");
+  expect(toggledSummary).toContain("· Manual input");
+  expect(toggledSummary).not.toContain("· Catalog");
 });
 
 test("Console model override note renders modelOverrideUnsupported for non-supporting bindings", async () => {
@@ -4780,7 +4859,7 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
       {
         runtime: "pi",
         tier: "Unavailable",
-        status: "Unavailable",
+        status: "Unsupported",
         reason: "This catalog source is not supported by the driver.",
       },
       {
@@ -4792,7 +4871,7 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
       {
         runtime: "claude",
         tier: "Unavailable",
-        status: "Unavailable",
+        status: "Unsupported",
         reason: "The runtime protocol has no model listing method.",
       },
     ];
@@ -4806,6 +4885,8 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
       );
       expect(app.accessibility("id:catalog-status")?.name).toBe(row.status);
       expect(app.shows("id:catalog-dropped-count")).toBe(false);
+      expect(app.shows("id:catalog-picker")).toBe(false);
+      expect(app.enabled("id:catalog-refresh")).toBe(false);
     }
 
     await app.press("id:runtime-codex");
@@ -4838,12 +4919,13 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
 test("Inspector renders default model, catalog tier and session advertised/current models", async () => {
   const app = await launchHarness("inspector-session-models");
   await app.waitFor("id:inspector-catalog-tier", { timeout: 30_000 });
-  await app.waitFor("id:catalog-source", { timeout: 15_000 });
+  await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
+  expect(app.shows("id:catalog-source")).toBe(false);
   expect(app.accessibility("id:inspector-catalog-tier")?.name).toBe(
     "Catalog tier: Session-advertised",
   );
   expect(app.accessibility("id:inspector-default-model")?.name).toBe(
-    "Default model: openai/gpt-default",
+    "Default model: Not provided / runtime-managed",
   );
   expect(app.shows("id:inspector-session-models")).toBe(false);
 

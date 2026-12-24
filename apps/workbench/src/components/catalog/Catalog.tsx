@@ -257,7 +257,9 @@ export function Catalog(props: { store: WorkbenchStore }) {
   }
 
   function targetSource(): string {
-    if (store.customize() && store.override() !== null) return t("catalog.sourceCustomize");
+    if (store.override() !== null) {
+      return store.customize() ? t("catalog.sourceCustomize") : t("catalog.sourceManual");
+    }
     if (currentMode() === "loopback") return t("catalog.sourceLoopback");
     if (store.catalog() === null) return t("catalog.sourceManual");
     if (store.catalog()?.customizable !== true) return t("catalog.sourceReadonly");
@@ -324,7 +326,13 @@ export function Catalog(props: { store: WorkbenchStore }) {
   }
 
   return (
-    <View testID="catalog-card" style={[styles.card, catalogDisabled() && styles.cardDisabled]}>
+    <View
+      testID="catalog-card"
+      style={[
+        styles.card,
+        catalogDisabled() && !store.hasEditableDestination() && styles.cardDisabled,
+      ]}
+    >
       <View style={styles.headerRow}>
         <View>
           <View style={styles.row}>
