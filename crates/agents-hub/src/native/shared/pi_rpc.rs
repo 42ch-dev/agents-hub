@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use crate::catalog::{safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name};
+use crate::catalog::cli::parse_available_models;
+use crate::catalog::{CatalogCwd, safe_catalog_model_id, safe_catalog_name};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::refusal::host_auth_unavailable;
 use crate::supervise::{
@@ -20,8 +21,8 @@ use crate::supervise::{
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, HostAuthStatus, ModelInfo, ModelSelection, ProbeReport, ProviderInfo,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
+    DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelSelection, ProbeReport, ProviderInfo,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
     Usage, VerifiedRuntime,
@@ -188,56 +189,6 @@ impl PiRpcDriver {
     }
 }
 
-fn optional_catalog_field(
-    object: &Map<String, Value>,
-    key: &str,
-    safe: fn(&str) -> bool,
-) -> Result<Option<String>, ()> {
-    match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if value.is_empty() => Ok(None),
-        Some(Value::String(value)) if safe(value) => Ok(Some(value.clone())),
-        _ => Err(()),
-    }
-}
-
-fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
-    let entries = data
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or_else(|| protocol_error("pi RPC get_available_models response is missing models"))?;
-    let mut providers: Vec<ProviderInfo> = Vec::new();
-    for entry in entries {
-        let Some(object) = entry.as_object() else {
-            continue;
-        };
-        let provider = object
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let model_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
-            continue;
-        }
-        let Ok(api) = optional_catalog_field(object, "api", safe_catalog_name) else {
-            continue;
-        };
-        let Ok(base_url) = optional_catalog_field(object, "baseUrl", safe_catalog_base_url) else {
-            continue;
-        };
-        let model = ModelInfo::new(model_id, api, base_url);
-        if let Some(existing) = providers
-            .iter_mut()
-            .find(|existing| existing.id == provider)
-        {
-            existing.models.push(model);
-        } else {
-            providers.push(ProviderInfo::new(provider, vec![model]));
-        }
-    }
-    Ok(providers)
-}
-
 fn parse_usage(value: &Value) -> Option<Usage> {
     let object = value.as_object()?;
     let input = ["input", "inputTokens", "input_tokens"]
@@ -362,6 +313,80 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     }
 }
 
+fn new_session(stdin: ChildStdin, process: Process, timeouts: Timeouts) -> PiRpcSession {
+    PiRpcSession {
+        handle: SessionHandle::mint(),
+        capabilities: declared_capabilities(),
+        timeouts,
+        closed: AtomicBool::new(false),
+        active: AtomicBool::new(false),
+        cancel_requested: AtomicBool::new(false),
+        cancel_complete: AsyncMutex::new(None),
+        pending_abort: AsyncMutex::new(Vec::new()),
+        turning: AsyncMutex::new(()),
+        close_notify: Notify::new(),
+        next_id: AtomicU64::new(0),
+        stdin: AsyncMutex::new(Some(stdin)),
+        process: AsyncMutex::new(Some(process)),
+        close_shared: Arc::new(CloseShared::new()),
+    }
+}
+
+async fn read_catalog(
+    runtime: &RuntimeHandle,
+    registry: &RuntimeRegistry,
+    timeouts: Timeouts,
+) -> Result<ModelCatalog, Refused> {
+    let verified = registry.resolve(runtime)?;
+    registry.revalidate(runtime)?;
+    let binding = verified
+        .catalog_binding()
+        .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?;
+    validate_transport(&binding.transport)?;
+    let launch_args = compose_launch_args(
+        RPC_ARGS,
+        RPC_SEALED_OPTIONS,
+        binding.transport.args(),
+        ExtraArgPolicy::Append,
+    )?;
+    let cwd = CatalogCwd::new()?;
+    let (stdin, process) = spawn_process(&verified, &launch_args, cwd.path()).await?;
+    let session = new_session(stdin, process, timeouts);
+    let result = async {
+        session.handshake(None).await?;
+        session.available_models().await
+    }
+    .await;
+    let reason = match &result {
+        Ok(_) => ReclaimReason::Shutdown,
+        Err(error) => reclaim_reason_for(error),
+    };
+    let _ = session.stdin.lock().await.take();
+    let proof = match session.process.lock().await.take() {
+        Some(process) => reclaim_process(process, reason, AbortObservation::NotRequested).await,
+        None => missing_proof(reason, AbortObservation::NotRequested),
+    };
+    match result {
+        Ok(providers) => {
+            ensure_reclaimed(&proof)?;
+            Ok(ModelCatalog::customizable(
+                CatalogSource::PiRpcAvailableModels,
+                providers,
+            ))
+        }
+        Err(error) => {
+            if let Err(reclaim) = ensure_reclaimed(&proof) {
+                return Err(Refused {
+                    code: reclaim.code,
+                    message: reclaim.message,
+                    source: Some(Box::new(error)),
+                });
+            }
+            Err(error)
+        }
+    }
+}
+
 #[async_trait]
 impl Driver for PiRpcDriver {
     fn id(&self) -> DriverId {
@@ -399,6 +424,10 @@ impl Driver for PiRpcDriver {
         true
     }
 
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        matches!(source, CatalogSource::PiRpcAvailableModels)
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -420,22 +449,7 @@ impl Driver for PiRpcDriver {
         )?;
         let cwd = std::env::temp_dir();
         let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
-        let session = PiRpcSession {
-            handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
-            timeouts: self.timeouts,
-            closed: AtomicBool::new(false),
-            active: AtomicBool::new(false),
-            cancel_requested: AtomicBool::new(false),
-            cancel_complete: AsyncMutex::new(None),
-            pending_abort: AsyncMutex::new(Vec::new()),
-            turning: AsyncMutex::new(()),
-            close_notify: Notify::new(),
-            next_id: AtomicU64::new(0),
-            stdin: AsyncMutex::new(Some(stdin)),
-            process: AsyncMutex::new(Some(process)),
-            close_shared: Arc::new(CloseShared::new()),
-        };
+        let session = new_session(stdin, process, self.timeouts);
         let handshake = session.handshake(None).await;
         let elapsed = started.elapsed();
         let _ = session.stdin.lock().await.take();
@@ -520,22 +534,7 @@ impl Driver for PiRpcDriver {
                 ));
             }
             let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
-            let session = PiRpcSession {
-                handle: SessionHandle::mint(),
-                capabilities: declared_capabilities(),
-                timeouts: self.timeouts,
-                closed: AtomicBool::new(false),
-                active: AtomicBool::new(false),
-                cancel_requested: AtomicBool::new(false),
-                cancel_complete: AsyncMutex::new(None),
-                pending_abort: AsyncMutex::new(Vec::new()),
-                turning: AsyncMutex::new(()),
-                close_notify: Notify::new(),
-                next_id: AtomicU64::new(0),
-                stdin: AsyncMutex::new(Some(stdin)),
-                process: AsyncMutex::new(Some(process)),
-                close_shared: Arc::new(CloseShared::new()),
-            };
+            let session = new_session(stdin, process, self.timeouts);
             if let Err(error) = session.handshake(options.model.as_ref()).await {
                 let _ = session.stdin.lock().await.take();
                 if let Some(process) = session.process.lock().await.take() {
@@ -559,6 +558,14 @@ impl Driver for PiRpcDriver {
         }
         .await;
         Ok(crate::contracts::bound_session(session?, timeout))
+    }
+
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        read_catalog(runtime, registry, self.timeouts).await
     }
 }
 
@@ -1182,9 +1189,6 @@ impl PiRpcSession {
     /// Queries the session's available models via `get_available_models` and
     /// returns sanitized provider/model entries.
     ///
-    /// Note: `Driver::list_models` remains `UNSUPPORTED` because
-    /// `CatalogSource` does not yet define a Pi RPC source variant.
-    ///
     /// # Errors
     ///
     /// Returns a refusal if the session is closed, the command fails, or the
@@ -1544,13 +1548,29 @@ fn assert_clean_proof(proof: &ReclaimProof) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn driver_accepts_only_pi_rpc_catalog_source() {
+        let driver = PiRpcDriver::new();
+        assert!(driver.supports_catalog(CatalogSource::PiRpcAvailableModels));
+        for source in [
+            CatalogSource::CodexModelList,
+            CatalogSource::OmpRpcAvailableModels,
+            CatalogSource::KimiProviderList,
+            CatalogSource::OpencodeModels,
+            CatalogSource::DshDumpConfig,
+            CatalogSource::CliRecipe,
+        ] {
+            assert!(!driver.supports_catalog(source), "{source:?}");
+        }
+    }
+
     #[tokio::test]
-    async fn list_models_defaults_to_unsupported_without_spawning() {
+    async fn list_models_refuses_unregistered_runtime() {
         let error = PiRpcDriver::new()
             .list_models(&RuntimeHandle::mint(), &RuntimeRegistry::new())
             .await
-            .expect_err("pi-rpc has no catalog command");
-        assert_eq!(error.code, Refusal::Unsupported);
+            .expect_err("unregistered runtime");
+        assert_eq!(error.code, Refusal::UnknownRuntime);
     }
 
     #[test]

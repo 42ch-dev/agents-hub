@@ -12,20 +12,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::catalog::{
-    CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_base_url, safe_catalog_model_id,
-    safe_catalog_name,
-};
+use crate::catalog::cli::parse_available_models;
+use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
-    Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ProbeReport,
-    ProviderInfo, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
+    Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ProbeReport, PureReasoning,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Usage, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -202,56 +200,6 @@ fn parse_message_update(frame: &Map<String, Value>) -> Result<Option<TurnFrame>,
         }
         _ => Ok(None),
     }
-}
-
-fn optional_catalog_field(
-    object: &Map<String, Value>,
-    key: &str,
-    safe: fn(&str) -> bool,
-) -> Result<Option<String>, ()> {
-    match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if value.is_empty() => Ok(None),
-        Some(Value::String(value)) if safe(value) => Ok(Some(value.clone())),
-        _ => Err(()),
-    }
-}
-
-fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
-    let entries = data
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or_else(|| protocol_error("omp RPC get_available_models response is missing models"))?;
-    let mut providers: Vec<ProviderInfo> = Vec::new();
-    for entry in entries {
-        let Some(object) = entry.as_object() else {
-            continue;
-        };
-        let provider = object
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let model_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
-            continue;
-        }
-        let Ok(api) = optional_catalog_field(object, "api", safe_catalog_name) else {
-            continue;
-        };
-        let Ok(base_url) = optional_catalog_field(object, "baseUrl", safe_catalog_base_url) else {
-            continue;
-        };
-        let model = ModelInfo::new(model_id, api, base_url);
-        if let Some(existing) = providers
-            .iter_mut()
-            .find(|existing| existing.id == provider)
-        {
-            existing.models.push(model);
-        } else {
-            providers.push(ProviderInfo::new(provider, vec![model]));
-        }
-    }
-    Ok(providers)
 }
 
 #[derive(Debug, Clone, Copy)]
