@@ -954,8 +954,12 @@ function createScenarioHub(): AgentsHub {
                 ? contract.model
                 : null;
             const value = model as { provider?: string; modelId?: string } | null;
-            if (value?.provider !== "pi-prov" || value.modelId !== "pi-model-override") {
-              throw new Error("Manual model/provider override was not forwarded to openSession");
+            if (
+              value?.modelId !== "pi-model-override" ||
+              value.provider !== undefined ||
+              (value && "provider" in value)
+            ) {
+              throw new Error("Expected modelId-only override without provider in openSession");
             }
             return DUPLICATE_FRAME_SESSION;
           },

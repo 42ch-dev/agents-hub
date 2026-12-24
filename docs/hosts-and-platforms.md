@@ -102,11 +102,17 @@ the non-published `agents-hub-dev` crate for development Mock and fixture behavi
 In **Real (default)** mode, the workbench forwards the effective `model` (catalog
 selection or manual override) to both `agentic` and `structured_shot` sessions when
 the matched `ProfileBindingView.supportsModelSelection` is `true`, and includes
-`provider` only when `supportsModelProvider` is `true`. Manual `modelId` and
-`provider` inputs are decoupled from `ModelCatalogView.customizable`: they stay
-editable with no catalog (`catalogAvailable === false`), a read-only catalog, or an
-`UNSUPPORTED` catalog refusal whenever the binding supports the field, while `api`
-and `baseUrl` inputs still require `customizable && customize()`. It displays a
+`provider` only when `supportsModelProvider` is `true`. Manual `modelId` override
+is decoupled from `ModelCatalogView.customizable`, `catalogAvailable`, and catalog
+refusals: it stays editable per `destinationFieldEditable("modelId")` (Real mode,
+`agentic`/`structured_shot`, no open/opening/closing session, and binding
+`supportsModelSelection`) even with no catalog (`catalogAvailable === false`), a
+read-only catalog, or an `UNSUPPORTED` catalog refusal. Manual `provider` override
+additionally requires `supportsModelProvider` and a loaded customizable `catalog`
+(`catalogTier === "catalog"`) catalog without refusal that has a surviving
+`kind === "real"` provider (never `host_managed` or `harnessId`), so it is not
+offered on absent, read-only, or refused catalogs. `api` and `baseUrl` inputs still
+require `customizable && customize()`. It displays a
 binding selector when more than one binding owns the active profile, per-binding
 `hostAuth` badges, the `PermissionMode::Default` (`default`) policy option alongside
 `denyAll` (default) and `allowAll`, and `outcome.usage` summaries. Sessions pass an

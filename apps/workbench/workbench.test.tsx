@@ -4843,6 +4843,11 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
   expect(draftSummary).toContain("Manual input");
   expect(draftSummary).not.toContain("· Catalog");
 
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.press("id:close-session");
+  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
+
   const refusedApp = await launchHarness("manual-override-unsupported");
   await refusedApp.waitFor("id:catalog-unsupported", { timeout: 30_000 });
   await refusedApp.waitFor("id:consent-modelId", { timeout: 15_000 });
