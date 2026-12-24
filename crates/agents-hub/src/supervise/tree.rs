@@ -353,6 +353,7 @@ impl SpawnedTree {
     }
 
     /// Hands the leader to an SDK while the supervisor keeps the tree identity.
+    #[cfg(any(feature = "claude", feature = "codex", test))]
     pub fn hand_over(self) -> (Child, TreeGuard) {
         (
             self.leader,
@@ -508,6 +509,7 @@ impl TreeGuard {
     }
 
     /// Reclaims the whole process group while the SDK owns the leader handle.
+    #[cfg(any(feature = "claude", feature = "codex", test))]
     pub async fn reclaim(mut self, request: ReclaimRequest) -> ReclaimProof {
         let proof = reclaim::run(self.id, None, false, false, request, &mut self.job).await;
         self.reclaimed = true;

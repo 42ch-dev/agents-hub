@@ -21,7 +21,6 @@ use crate::{
     DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, PermissionMode, ProbeReport,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    readonly_reason,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -534,6 +533,9 @@ fn parse_model_config_options(
         }
         _ => {}
     }
+    if current.is_none() && !current_value.is_empty() {
+        current = Some(ModelInfo::new(current_value, None, None).with_is_default(true));
+    }
     (models, current)
 }
 
@@ -700,6 +702,12 @@ enum TurnEvent {
     Done(Result<TurnOutcome, Refused>),
 }
 
+#[derive(Default)]
+struct ModelSnapshot {
+    advertised: Vec<ModelInfo>,
+    current: Option<ModelInfo>,
+}
+
 struct SessionShared {
     session: Mutex<Option<SessionId>>,
     turn: Mutex<Option<(u64, mpsc::Sender<TurnEvent>)>>,
@@ -707,6 +715,7 @@ struct SessionShared {
     enqueue: tokio::sync::Mutex<()>,
     next_turn: AtomicU64,
     active: watch::Sender<bool>,
+    models: Mutex<ModelSnapshot>,
 }
 
 fn map_notification(
@@ -716,6 +725,16 @@ fn map_notification(
     let expected = shared.session.lock().ok()?.clone()?;
     if notification.session_id != expected {
         return None;
+    }
+    if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
+        let (advertised, current) = parse_model_config_options(Some(&update.config_options));
+        *shared
+            .models
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = ModelSnapshot {
+            advertised,
+            current,
+        };
     }
     map_update(&notification.update)
 }
@@ -852,20 +871,11 @@ impl AcpDriver {
             enqueue: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active: active.clone(),
+            models: Mutex::new(ModelSnapshot::default()),
         });
         let trace = HandshakeTrace::new(deadlines.started);
-        let (ready_tx, mut ready_rx) = oneshot::channel::<
-            Result<
-                (
-                    ConnectionTo<Agent>,
-                    SessionId,
-                    Capabilities,
-                    Vec<ModelInfo>,
-                    Option<ModelInfo>,
-                ),
-                Refused,
-            >,
-        >();
+        let (ready_tx, mut ready_rx) =
+            oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
 
         let mode = options.permission_mode;
         let cwd = options.cwd.clone();
@@ -1064,18 +1074,19 @@ impl AcpDriver {
                             }
                         }
                     }
-                    let (advertised_models, current_model) =
+                    let (advertised, current) =
                         parse_model_config_options(config_options.as_deref());
+                    *init_shared
+                        .models
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = ModelSnapshot {
+                        advertised,
+                        current,
+                    };
                     task_trace.mark_stage(HandshakeStage::SessionNew);
                     *init_shared.session.lock().expect("session slot lock") =
                         Some(session_id.clone());
-                    let _ = ready_tx.send(Ok((
-                        connection.clone(),
-                        session_id,
-                        negotiated,
-                        advertised_models,
-                        current_model,
-                    )));
+                    let _ = ready_tx.send(Ok((connection.clone(), session_id, negotiated)));
 
                     connection.incoming_closed().await;
                     Ok(())
@@ -1085,23 +1096,19 @@ impl AcpDriver {
         });
         let handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
         match handshake {
-            Ok((connection, session_id, negotiated, advertised_models, current_model)) => {
-                Ok(AcpSession {
-                    id: SessionHandle::mint(),
-                    negotiated,
-                    connection,
-                    session_id,
-                    shared,
-                    advertised_models,
-                    current_model,
-                    process: Mutex::new(Some(tree)),
-                    connection_task: Mutex::new(Some(join)),
+            Ok((connection, session_id, negotiated)) => Ok(AcpSession {
+                id: SessionHandle::mint(),
+                negotiated,
+                connection,
+                session_id,
+                shared,
+                process: Mutex::new(Some(tree)),
+                connection_task: Mutex::new(Some(join)),
 
-                    runtime: runtime_handle,
-                    closed: AtomicBool::new(false),
-                    close_proof: Mutex::new(None),
-                })
-            }
+                runtime: runtime_handle,
+                closed: AtomicBool::new(false),
+                close_proof: Mutex::new(None),
+            }),
             Err(mut refusal) => {
                 if let Some(exited_successfully) = observe_leader_exit(&mut tree, &deadlines).await
                 {
@@ -1297,22 +1304,8 @@ impl Driver for AcpDriver {
             ));
         }
         match catalog.source {
-            CatalogSource::KimiProviderList => {
-                let providers = crate::catalog::cli::list_kimi(&verified).await?;
-                Ok(ModelCatalog::readonly(
-                    CatalogSource::KimiProviderList,
-                    providers,
-                    readonly_reason::RUNTIME_MANAGED_DESTINATION,
-                ))
-            }
-            CatalogSource::OpencodeModels => {
-                let providers = crate::catalog::cli::list_opencode(&verified).await?;
-                Ok(ModelCatalog::readonly(
-                    CatalogSource::OpencodeModels,
-                    providers,
-                    readonly_reason::RUNTIME_MANAGED_DESTINATION,
-                ))
-            }
+            CatalogSource::KimiProviderList => crate::catalog::cli::list_kimi(&verified).await,
+            CatalogSource::OpencodeModels => crate::catalog::cli::list_opencode(&verified).await,
             _ => Err(Refusal::Unsupported.into()),
         }
     }
@@ -1338,8 +1331,6 @@ pub struct AcpSession {
     connection: ConnectionTo<Agent>,
     session_id: SessionId,
     shared: Arc<SessionShared>,
-    advertised_models: Vec<ModelInfo>,
-    current_model: Option<ModelInfo>,
     process: Mutex<Option<ProcessTree>>,
     connection_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 
@@ -1359,8 +1350,16 @@ impl AcpSession {
     ///
     /// Returned models pass through the catalog model sanitizer.
     pub async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
-        Ok(self
-            .advertised_models
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        let models = self
+            .shared
+            .models
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Ok(models
+            .advertised
             .iter()
             .cloned()
             .filter_map(crate::catalog::sanitize_model)
@@ -1371,8 +1370,16 @@ impl AcpSession {
     ///
     /// The returned model passes through the catalog model sanitizer.
     pub async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
-        Ok(self
-            .current_model
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        let models = self
+            .shared
+            .models
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Ok(models
+            .current
             .clone()
             .and_then(crate::catalog::sanitize_model))
     }
@@ -1597,6 +1604,7 @@ mod tests {
             enqueue: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active,
+            models: Mutex::new(ModelSnapshot::default()),
         };
 
         let commands: SessionNotification = serde_json::from_value(serde_json::json!({
@@ -2062,6 +2070,7 @@ mod tests {
             enqueue: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active: watch::channel(false).0,
+            models: Mutex::new(ModelSnapshot::default()),
         });
         let notify_shared = shared.clone();
         let (client_channel, agent_channel) = agent_client_protocol::Channel::duplex();
@@ -2121,8 +2130,6 @@ mod tests {
             connection,
             session_id,
             shared,
-            advertised_models: Vec::new(),
-            current_model: None,
             process: Mutex::new(None),
             connection_task: Mutex::new(None),
             runtime: RuntimeHandle::mint(),
@@ -2354,6 +2361,7 @@ mod tests {
             enqueue: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(7),
             active,
+            models: Mutex::new(ModelSnapshot::default()),
         });
         let outcome = Ok(TurnOutcome {
             stop: StopReason::EndTurn,
@@ -2391,6 +2399,7 @@ mod tests {
             enqueue: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(7),
             active,
+            models: Mutex::new(ModelSnapshot::default()),
         });
         let outcome = Ok(TurnOutcome {
             stop: StopReason::EndTurn,

@@ -5,10 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::catalog::{
-    CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_base_url, safe_catalog_model_id,
-    safe_catalog_name, safe_catalog_text,
-};
+use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_name};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
@@ -577,15 +574,9 @@ pub(crate) async fn spawn_connected(
 }
 
 fn apply_provider_metadata(provider: ProviderInfo, summary: &ModelProviderSummary) -> ProviderInfo {
-    let base_url = summary
-        .base_url
-        .as_deref()
-        .filter(|url| safe_catalog_base_url(url))
-        .map(str::to_owned);
     provider
-        .with_display_name(safe_catalog_text(&summary.name).then(|| summary.name.clone()))
-        .with_base_url(base_url)
-        .with_can_edit(summary.can_edit)
+        .with_display_name(Some(summary.name.clone()))
+        .with_base_url(summary.base_url.clone())
 }
 
 fn codex_model_info(model: codex_codes::Model) -> ModelInfo {
@@ -601,15 +592,12 @@ fn codex_model_info(model: codex_codes::Model) -> ModelInfo {
         upgrade,
         ..
     } = model;
-    let display_name = safe_catalog_text(&display_name).then_some(display_name);
-    let description = safe_catalog_text(&description).then_some(description);
-    let default_reasoning_effort =
-        safe_catalog_name(&default_reasoning_effort.0).then_some(default_reasoning_effort.0);
+    let display_name = Some(display_name);
+    let description = Some(description);
+    let default_reasoning_effort = Some(default_reasoning_effort.0);
     let reasoning_efforts = supported_reasoning_efforts
         .into_iter()
-        .filter_map(|option| {
-            safe_catalog_name(&option.reasoning_effort.0).then_some(option.reasoning_effort.0)
-        })
+        .map(|option| option.reasoning_effort.0)
         .collect();
     let input_modalities = input_modalities
         .unwrap_or_default()
@@ -623,9 +611,8 @@ fn codex_model_info(model: codex_codes::Model) -> ModelInfo {
     let service_tiers = service_tiers
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|tier| safe_catalog_name(&tier.id).then_some(tier.id))
+        .map(|tier| tier.id)
         .collect();
-    let upgrade = upgrade.filter(|value| safe_catalog_name(value));
     ModelInfo::new(id, None, None)
         .with_display_name(display_name)
         .with_description(description)
@@ -689,7 +676,7 @@ async fn list_codex_models(
                     ..
                 } = response;
                 let default_provider =
-                    safe_catalog_name(&default_provider_id).then(|| default_provider_id.clone());
+                    safe_catalog_name(&default_provider_id).then_some(default_provider_id);
                 let mut providers = Vec::with_capacity(MAX_CATALOG_PROVIDERS);
                 if let Some(provider) = &default_provider {
                     providers.push(provider.clone());
@@ -778,7 +765,7 @@ async fn list_codex_models(
                 let ModelListResponse { data, next_cursor } = response;
                 models.extend(
                     data.into_iter()
-                        .filter(|model| !model.hidden && safe_catalog_model_id(&model.id))
+                        .filter(|model| !model.hidden)
                         .map(codex_model_info),
                 );
                 let Some(next) = next_cursor.filter(|value| !value.is_empty()) else {
@@ -826,12 +813,16 @@ async fn list_codex_models(
         .await;
     drop(client);
     ensure_reclaimed(proof)?;
-    Ok(ModelCatalog::readonly(
+    let mut catalog = ModelCatalog::readonly(
         CatalogSource::CodexModelList,
         providers,
         readonly_reason::RUNTIME_MANAGED_DESTINATION,
     )
-    .with_default_provider(default_provider))
+    .with_default_provider(default_provider)
+    .sanitized();
+    // Codex model/list does not declare a catalog default model.
+    catalog.default_model = None;
+    Ok(catalog)
 }
 
 async fn reclaim_handshake_failure(
@@ -1585,7 +1576,8 @@ mod tests {
             "hidden": false
         }))
         .expect("codex model fixture");
-        let info = codex_model_info(model);
+        let info =
+            crate::catalog::sanitize_model(codex_model_info(model)).expect("safe model identifier");
         assert_eq!(info.model_id, "gpt-5");
         assert_eq!(info.display_name.as_deref(), Some("GPT-5"));
         assert_eq!(info.description.as_deref(), Some("Fast coding model"));
@@ -1614,7 +1606,8 @@ mod tests {
             "hidden": false
         }))
         .expect("unsafe codex model fixture");
-        let info = codex_model_info(unsafe_model);
+        let info = crate::catalog::sanitize_model(codex_model_info(unsafe_model))
+            .expect("safe model identifier");
         assert!(info.display_name.is_none());
         assert!(info.description.is_none());
         assert!(info.default_reasoning_effort.is_none());
@@ -1624,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_provider_metadata_maps_safe_values_and_drops_unsafe_strings() {
+    fn codex_provider_metadata_maps_raw_values_and_sanitization_clears_unsafe_strings() {
         let summary = codex_codes::ModelProviderSummary {
             id: "custom-gw".to_owned(),
             name: "Custom Gateway".to_owned(),
@@ -1641,22 +1634,37 @@ mod tests {
             provider.base_url.as_deref(),
             Some("https://gateway.example/v1")
         );
-        assert!(provider.can_edit);
+        assert!(!provider.can_edit);
 
         let unsafe_summary = codex_codes::ModelProviderSummary {
             id: "custom-gw".to_owned(),
             name: "/Users/alice/private".to_owned(),
-            can_edit: false,
+            can_edit: true,
             base_url: Some("https://user@host/v1".to_owned()),
             settings: codex_codes::ProviderSettings::OpenAi,
         };
         let provider = apply_provider_metadata(
-            ProviderInfo::new("custom-gw".to_owned(), Vec::new()),
+            ProviderInfo::new(
+                "custom-gw".to_owned(),
+                vec![ModelInfo::new("model-a".to_owned(), None, None)],
+            ),
             &unsafe_summary,
         );
-        assert!(provider.display_name.is_none());
-        assert!(provider.base_url.is_none());
+        assert_eq!(
+            provider.display_name.as_deref(),
+            Some("/Users/alice/private")
+        );
+        assert_eq!(provider.base_url.as_deref(), Some("https://user@host/v1"));
         assert!(!provider.can_edit);
+        let sanitized = crate::ModelCatalog::readonly(
+            crate::CatalogSource::CodexModelList,
+            vec![provider],
+            crate::readonly_reason::RUNTIME_MANAGED_DESTINATION,
+        )
+        .sanitized();
+        assert!(sanitized.providers[0].display_name.is_none());
+        assert!(sanitized.providers[0].base_url.is_none());
+        assert!(!sanitized.providers[0].can_edit);
     }
 
     #[test]

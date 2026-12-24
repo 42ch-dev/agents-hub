@@ -223,6 +223,11 @@ while IFS= read -r line; do
     *'"method":"session/set_config_option"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id"
       ;;
+    *'"method":"session/prompt"'*)
+      update=$(/bin/cat __UPDATE_PATH__ 2>/dev/null || printf '[]')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$update"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
   esac
 done
 "#;
@@ -230,6 +235,7 @@ done
 struct ConfigPeer {
     _root: TempDir,
     cwd: PathBuf,
+    update_path: PathBuf,
     registry: RuntimeRegistry,
     runtime: RuntimeHandle,
     driver: AcpDriver,
@@ -246,6 +252,12 @@ impl ConfigPeer {
             "'{}'",
             config_path.display().to_string().replace('\'', "'\\''")
         );
+        let update_path = root.path().join("update-options.json");
+        fs::write(&update_path, "[]").expect("update options");
+        let quoted_update = format!(
+            "'{}'",
+            update_path.display().to_string().replace('\'', "'\\''")
+        );
         let resume_caps = if resume_capable {
             r#","sessionCapabilities":{"resume":{}}"#
         } else {
@@ -256,6 +268,7 @@ impl ConfigPeer {
             &script,
             CONFIG_PEER_TEMPLATE
                 .replace("__CONFIG_PATH__", &quoted)
+                .replace("__UPDATE_PATH__", &quoted_update)
                 .replace("__RESUME_CAPS__", resume_caps),
         )
         .expect("peer script");
@@ -273,10 +286,15 @@ impl ConfigPeer {
         Self {
             _root: root,
             cwd,
+            update_path,
             registry,
             runtime,
             driver: AcpDriver::new(),
         }
+    }
+
+    fn set_update_options(&self, config_options: &serde_json::Value) {
+        fs::write(&self.update_path, config_options.to_string()).expect("update options");
     }
 
     async fn open(&self, resume: Option<&str>) -> Box<dyn agents_hub::Session> {
@@ -2115,6 +2133,193 @@ async fn session_set_config_option_empty_response_retains_advertised_models() {
         .expect("selected current model retained");
     assert_eq!(current.model_id, "model-b");
     assert!(current.is_default);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn session_model_snapshot_refuses_after_close() {
+    let config = serde_json::json!([{
+        "id": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": "model-a",
+        "options": [
+            {"value": "model-a", "name": "Model A"},
+            {"value": "model-b", "name": "Model B"}
+        ]
+    }]);
+    let peer = ConfigPeer::new(config, true).await;
+    let session = peer.open(None).await;
+    assert!(session.advertised_models().await.is_ok());
+    assert!(session.current_model().await.is_ok());
+    session.close().await.expect("close");
+    let error = session
+        .advertised_models()
+        .await
+        .expect_err("advertised models after close must refuse");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let error = session
+        .current_model()
+        .await
+        .expect_err("current model after close must refuse");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let acp = session
+        .as_any()
+        .downcast_ref::<AcpSession>()
+        .expect("bounded session exposes the ACP session");
+    let error = acp
+        .advertised_models()
+        .await
+        .expect_err("direct advertised models after close must refuse");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let error = acp
+        .current_model()
+        .await
+        .expect_err("direct current model after close must refuse");
+    assert_eq!(error.code, Refusal::HandleClosed);
+}
+
+#[tokio::test]
+async fn session_config_options_preserve_unlisted_valid_current_value() {
+    let config = serde_json::json!([{
+        "id": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": "model-unlisted",
+        "options": [
+            {"value": "model-a", "name": "Model A"},
+            {"value": "model-b", "name": "Model B"}
+        ]
+    }]);
+    let peer = ConfigPeer::new(config, true).await;
+    let session = peer.open(None).await;
+    let models = session
+        .advertised_models()
+        .await
+        .expect("advertised models");
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>(),
+        ["model-a", "model-b"]
+    );
+    assert!(models.iter().all(|model| !model.is_default));
+    let current = session
+        .current_model()
+        .await
+        .expect("current model")
+        .expect("unlisted valid current model preserved");
+    assert_eq!(current.model_id, "model-unlisted");
+    assert!(current.is_default);
+    assert_eq!(current.display_name, None);
+    session.close().await.expect("close");
+
+    let unsafe_current = serde_json::json!([{
+        "id": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": "sk-proj-unlisted-sentinel1234567890abcd",
+        "options": [{"value": "model-a", "name": "Model A"}]
+    }]);
+    let peer = ConfigPeer::new(unsafe_current, true).await;
+    let session = peer.open(None).await;
+    assert!(
+        session
+            .current_model()
+            .await
+            .expect("current model")
+            .is_none(),
+        "invalid unlisted current value must be rejected"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn session_config_option_update_refreshes_model_snapshot() {
+    let initial = serde_json::json!([{
+        "id": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": "model-a",
+        "options": [
+            {"value": "model-a", "name": "Model A"},
+            {"value": "model-b", "name": "Model B"}
+        ]
+    }]);
+    let peer = ConfigPeer::new(initial, true).await;
+    let session = peer.open(None).await;
+    let mut collector = Collector::default();
+    let update = serde_json::json!([{
+        "id": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": "model-c",
+        "options": [
+            {"value": "model-b", "name": "Model B"},
+            {"value": "model-c", "name": "Model C", "description": "Updated"}
+        ]
+    }]);
+    peer.set_update_options(&update);
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "update".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect("config update turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let models = session
+        .advertised_models()
+        .await
+        .expect("updated advertised models");
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>(),
+        ["model-b", "model-c"]
+    );
+    assert!(!models[0].is_default);
+    assert!(models[1].is_default);
+    assert_eq!(models[1].description.as_deref(), Some("Updated"));
+    let current = session
+        .current_model()
+        .await
+        .expect("updated current model")
+        .expect("updated current model advertised");
+    assert_eq!(current.model_id, "model-c");
+    assert!(current.is_default);
+
+    peer.set_update_options(&serde_json::json!([]));
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "clear".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect("config clear turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert!(
+        session
+            .advertised_models()
+            .await
+            .expect("cleared advertised models")
+            .is_empty(),
+        "empty config option update must clear advertised models"
+    );
+    assert!(
+        session
+            .current_model()
+            .await
+            .expect("cleared current model")
+            .is_none(),
+        "empty config option update must clear current model"
+    );
     session.close().await.expect("close");
 }
 

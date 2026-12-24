@@ -1369,11 +1369,11 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"get_state"'*)
       id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
-      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"isStreaming":false}}}}\n' "$id"
+      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"isStreaming":false,"model":{{"provider":"alpha","id":"a1"}}}}}}\n' "$id"
       ;;
     *'"type":"get_available_models"'*)
       id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
-      printf '{{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{{"models":[{{"provider":"alpha","id":"a1","api":"openai-completions","baseUrl":"https://alpha.example/v1"}},{{"provider":"alpha","id":"unsafe-url","api":"responses","baseUrl":"https://user:pass@alpha.example/v1"}},{{"provider":"beta","id":"b1"}}]}}}}\n' "$id"
+      printf '{{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{{"models":[{{"provider":"alpha","id":"a1","api":"openai-completions","baseUrl":"https://alpha.example/v1","name":"Alpha One","contextWindow":200000,"maxTokens":32000,"reasoning":true,"input":["text","image"]}},{{"provider":"alpha","id":"a1","name":"Duplicate Alpha"}},{{"provider":"alpha","id":"unsafe-url","api":"responses","baseUrl":"https://user:pass@alpha.example/v1"}},{{"provider":"beta","id":"b1","name":"https://leak.example/v1","contextWindow":"bad","reasoning":"yes","input":"image"}}]}}}}\n' "$id"
       ;;
   esac
 done
@@ -1400,6 +1400,10 @@ done
         vec!["alpha", "beta"]
     );
     assert!(catalog.providers.iter().all(|provider| provider.can_edit));
+    assert_eq!(catalog.default_provider.as_deref(), Some("alpha"));
+    assert_eq!(catalog.default_model.as_deref(), Some("a1"));
+    assert!(catalog.providers[0].is_default);
+    assert!(!catalog.providers[1].is_default);
     assert_eq!(
         catalog.providers[0]
             .models
@@ -1408,20 +1412,30 @@ done
             .collect::<Vec<_>>(),
         vec!["a1", "unsafe-url"]
     );
-    assert_eq!(
-        catalog.providers[0].models[0].api.as_deref(),
-        Some("openai-completions")
-    );
-    assert_eq!(
-        catalog.providers[0].models[0].base_url.as_deref(),
-        Some("https://alpha.example/v1")
-    );
-    assert_eq!(
-        catalog.providers[0].models[1].api.as_deref(),
-        Some("responses")
-    );
-    assert_eq!(catalog.providers[0].models[1].base_url, None);
-    assert_eq!(catalog.providers[1].models[0].model_id, "b1");
+    let a1 = &catalog.providers[0].models[0];
+    assert!(a1.is_default);
+    assert_eq!(a1.api.as_deref(), Some("openai-completions"));
+    assert_eq!(a1.base_url.as_deref(), Some("https://alpha.example/v1"));
+    assert_eq!(a1.display_name.as_deref(), Some("Alpha One"));
+    assert_eq!(a1.context_window, Some(200_000));
+    assert_eq!(a1.max_output_tokens, Some(32_000));
+    assert_eq!(a1.capabilities, vec!["reasoning"]);
+    assert_eq!(a1.input_modalities, vec!["text", "image"]);
+    let unsafe_url = &catalog.providers[0].models[1];
+    assert!(!unsafe_url.is_default);
+    assert_eq!(unsafe_url.api.as_deref(), Some("responses"));
+    assert_eq!(unsafe_url.base_url, None);
+    assert_eq!(unsafe_url.display_name, None);
+    assert_eq!(unsafe_url.context_window, None);
+    assert!(unsafe_url.capabilities.is_empty());
+    let b1 = &catalog.providers[1].models[0];
+    assert_eq!(b1.model_id, "b1");
+    assert!(!b1.is_default);
+    assert_eq!(b1.display_name, None);
+    assert_eq!(b1.context_window, None);
+    assert_eq!(b1.max_output_tokens, None);
+    assert!(b1.capabilities.is_empty());
+    assert!(b1.input_modalities.is_empty());
     assert_eq!(
         fs::read_to_string(&args_file).expect("catalog args"),
         "--mode\nrpc\n--no-session\n"

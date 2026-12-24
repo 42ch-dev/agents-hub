@@ -332,6 +332,36 @@ fn new_session(stdin: ChildStdin, process: Process, timeouts: Timeouts) -> PiRpc
     }
 }
 
+fn apply_default_destination(
+    mut catalog: ModelCatalog,
+    destination: Option<(String, String)>,
+) -> ModelCatalog {
+    let Some((provider, model_id)) = destination else {
+        return catalog;
+    };
+    let matched = catalog.providers.iter_mut().any(|entry| {
+        if entry.id != provider {
+            return false;
+        }
+        let Some(model) = entry
+            .models
+            .iter_mut()
+            .find(|model| model.model_id == model_id)
+        else {
+            return false;
+        };
+        entry.is_default = true;
+        model.is_default = true;
+        true
+    });
+    if !matched {
+        return catalog;
+    }
+    catalog.default_provider = Some(provider);
+    catalog.default_model = Some(model_id);
+    catalog
+}
+
 async fn read_catalog(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
@@ -353,8 +383,9 @@ async fn read_catalog(
     let (stdin, process) = spawn_process(&verified, &launch_args, cwd.path()).await?;
     let session = new_session(stdin, process, timeouts);
     let result = async {
-        session.handshake(None).await?;
-        session.available_models().await
+        let destination = session.handshake(None).await?;
+        let providers = session.available_models_raw().await?;
+        Ok((destination, providers))
     }
     .await;
     let reason = match &result {
@@ -367,12 +398,12 @@ async fn read_catalog(
         None => missing_proof(reason, AbortObservation::NotRequested),
     };
     match result {
-        Ok(providers) => {
+        Ok((destination, providers)) => {
             ensure_reclaimed(&proof)?;
-            Ok(ModelCatalog::customizable(
-                CatalogSource::PiRpcAvailableModels,
-                providers,
-            ))
+            let catalog =
+                ModelCatalog::customizable(CatalogSource::PiRpcAvailableModels, providers)
+                    .sanitized();
+            Ok(apply_default_destination(catalog, destination))
         }
         Err(error) => {
             if let Err(reclaim) = ensure_reclaimed(&proof) {
@@ -465,7 +496,7 @@ impl Driver for PiRpcDriver {
             None => missing_proof(ReclaimReason::Shutdown, AbortObservation::NotRequested),
         };
         match handshake {
-            Ok(()) => {
+            Ok(_) => {
                 ensure_reclaimed(&proof)?;
                 let support = support_levels().narrowed(&Capabilities {
                     streaming: true,
@@ -1138,7 +1169,10 @@ impl PiRpcSession {
         self.close_shared.proof()
     }
 
-    async fn handshake(&self, expected_model: Option<&ModelSelection>) -> Result<(), Refused> {
+    async fn handshake(
+        &self,
+        expected_model: Option<&ModelSelection>,
+    ) -> Result<Option<(String, String)>, Refused> {
         let id = self.next_id("state");
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
@@ -1165,11 +1199,9 @@ impl PiRpcSession {
                 return Err(protocol_error("pi RPC isStreaming state is not a boolean"));
             }
         }
+        let model = state.get("model").and_then(Value::as_object);
         if let Some(selection) = expected_model {
-            let model = state
-                .get("model")
-                .and_then(Value::as_object)
-                .ok_or_else(|| Refused::from(Refusal::CapabilityUnproven))?;
+            let model = model.ok_or_else(|| Refused::from(Refusal::CapabilityUnproven))?;
             let actual_id = model.get("id").and_then(Value::as_str).unwrap_or_default();
             let actual_provider = model
                 .get("provider")
@@ -1183,17 +1215,16 @@ impl PiRpcSession {
                 return Err(Refusal::CapabilityUnproven.into());
             }
         }
-        Ok(())
+        let destination = model.and_then(|model| {
+            let provider = model.get("provider").and_then(Value::as_str)?;
+            let id = model.get("id").and_then(Value::as_str)?;
+            (safe_catalog_name(provider) && safe_catalog_model_id(id))
+                .then(|| (provider.to_owned(), id.to_owned()))
+        });
+        Ok(destination)
     }
 
-    /// Queries the session's available models via `get_available_models` and
-    /// returns sanitized provider/model entries.
-    ///
-    /// # Errors
-    ///
-    /// Returns a refusal if the session is closed, the command fails, or the
-    /// response omits `models`.
-    pub async fn available_models(&self) -> Result<Vec<ProviderInfo>, Refused> {
+    async fn available_models_raw(&self) -> Result<Vec<ProviderInfo>, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refused::from(Refusal::HandleClosed));
         }
@@ -1216,6 +1247,22 @@ impl PiRpcSession {
         )
         .await?;
         parse_available_models(&data)
+    }
+
+    /// Queries the session's available models via `get_available_models` and
+    /// returns sanitized provider/model entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if the session is closed, the command fails, or the
+    /// response omits `models`.
+    pub async fn available_models(&self) -> Result<Vec<ProviderInfo>, Refused> {
+        let providers = self.available_models_raw().await?;
+        Ok(
+            ModelCatalog::customizable(CatalogSource::PiRpcAvailableModels, providers)
+                .sanitized()
+                .providers,
+        )
     }
 
     /// Switches the active session's model via the `set_model` RPC command.
@@ -1571,6 +1618,56 @@ mod tests {
             .await
             .expect_err("unregistered runtime");
         assert_eq!(error.code, Refusal::UnknownRuntime);
+    }
+
+    #[test]
+    fn default_destination_marks_matching_provider_and_model_only() {
+        let providers = vec![
+            ProviderInfo::new(
+                "alpha".to_owned(),
+                vec![
+                    crate::ModelInfo::new("a1".to_owned(), None, None),
+                    crate::ModelInfo::new("a2".to_owned(), None, None),
+                ],
+            ),
+            ProviderInfo::new(
+                "beta".to_owned(),
+                vec![crate::ModelInfo::new("b1".to_owned(), None, None)],
+            ),
+        ];
+        let catalog = ModelCatalog::customizable(CatalogSource::PiRpcAvailableModels, providers);
+        let applied =
+            apply_default_destination(catalog.clone(), Some(("alpha".to_owned(), "a2".to_owned())));
+        assert_eq!(applied.default_provider.as_deref(), Some("alpha"));
+        assert_eq!(applied.default_model.as_deref(), Some("a2"));
+        assert!(applied.providers[0].is_default);
+        assert!(!applied.providers[1].is_default);
+        assert!(!applied.providers[0].models[0].is_default);
+        assert!(applied.providers[0].models[1].is_default);
+
+        let unmatched = apply_default_destination(
+            catalog.clone(),
+            Some(("alpha".to_owned(), "missing".to_owned())),
+        );
+        assert_eq!(unmatched.default_provider, None);
+        assert_eq!(unmatched.default_model, None);
+        assert!(
+            unmatched
+                .providers
+                .iter()
+                .all(|provider| !provider.is_default)
+        );
+        assert!(
+            unmatched
+                .providers
+                .iter()
+                .flat_map(|provider| provider.models.iter())
+                .all(|model| !model.is_default)
+        );
+        assert_eq!(
+            apply_default_destination(catalog, None).default_provider,
+            None
+        );
     }
 
     #[test]

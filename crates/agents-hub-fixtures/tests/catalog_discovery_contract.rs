@@ -447,3 +447,21 @@ async fn hub_tries_recipes_in_order_and_returns_the_last_refusal() {
         "tsv model catalog output has no valid models"
     );
 }
+
+#[tokio::test]
+async fn hub_recipe_reports_dropped_count_for_sanitized_entries() {
+    let catalog = run_recipe(
+        &output_script("good\tGood\nbad model\tapi_key\n"),
+        vec![
+            CliRecipe::new(vec!["models".to_owned()], CatalogParser::TsvModelDisplay)
+                .with_provider_kind(ProviderKind::HostManaged),
+        ],
+    )
+    .await
+    .expect("tsv recipe with an invalid entry");
+    assert_eq!(catalog.dropped_count, 1);
+    let provider = &catalog.providers[0];
+    assert_eq!(provider.models.len(), 1);
+    assert_eq!(provider.models[0].model_id, "good");
+    assert_eq!(provider.models[0].display_name.as_deref(), Some("Good"));
+}

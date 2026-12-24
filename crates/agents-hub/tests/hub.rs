@@ -107,6 +107,8 @@ fn issued_runtime(
     }
     let runtime = VerifiedRuntime::verify("fixture".to_owned(), bindings, catalog, &executable)
         .expect("verify fixture");
+    // Keep the fixture directory alive so later revalidation still finds the executable.
+    let _ = directory.keep();
     hub.registry().issue(runtime)
 }
 

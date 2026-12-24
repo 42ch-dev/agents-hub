@@ -1,31 +1,36 @@
 //! Read-only, zero-credential model catalog adapters for headless CLIs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
-use crate::catalog::{
-    CatalogCwd, safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name, safe_catalog_text,
-};
+use crate::catalog::{CatalogCwd, is_unicode_format};
 use crate::manifest::{CatalogParser, CliRecipe};
 use crate::supervise::{
-    AbortObservation, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode,
-    Supervisor, classify_reclaim, ensure_reclaimed,
+    AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec,
+    StdioMode, Supervisor, classify_reclaim, ensure_reclaimed,
 };
 use crate::{
     CatalogSource, ModelCatalog, ModelInfo, ProviderInfo, ProviderKind, Refusal, Refused,
     VerifiedRuntime, readonly_reason,
 };
 
-const CLI_BUDGET: Duration = Duration::from_secs(10);
+const CLI_BUDGET: Duration = Duration::from_secs(30);
 const CLI_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const MAX_CLI_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
 const MAX_CLI_LINES: usize = 4096;
 const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "catalog host authentication is unavailable";
+const STANDARD_AUTH_ERROR_MARKERS: [&str; 3] = [
+    "not logged in",
+    "not authenticated",
+    "authentication required",
+];
 
 fn protocol_error(message: &str) -> Refused {
     Refused {
@@ -33,6 +38,52 @@ fn protocol_error(message: &str) -> Refused {
         message: message.to_owned(),
         source: None,
     }
+}
+
+fn standard_auth_error_markers() -> Vec<String> {
+    STANDARD_AUTH_ERROR_MARKERS
+        .iter()
+        .map(|marker| (*marker).to_owned())
+        .collect()
+}
+
+fn strip_ansi_and_format_chars(input: &str) -> Cow<'_, str> {
+    if !input
+        .chars()
+        .any(|ch| ch == '\x1b' || is_unicode_format(ch))
+    {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if !is_unicode_format(ch) {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn decode_cli_text<'a>(output: &'a [u8], error: &str) -> Result<Cow<'a, str>, Refused> {
+    let text = std::str::from_utf8(output).map_err(|_| protocol_error(error))?;
+    Ok(strip_ansi_and_format_chars(text))
 }
 
 fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
@@ -43,24 +94,38 @@ fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
     }
 }
 
-async fn wait_child_bounded(
-    child: &mut tokio::process::Child,
-    budget: Duration,
-) -> Result<std::process::ExitStatus, Refused> {
-    match tokio::time::timeout(budget, child.wait()).await {
-        Ok(Ok(status)) => Ok(status),
-        Ok(Err(_)) => Err(protocol_error("catalog CLI process wait failed")),
-        Err(_) => Err(protocol_error("catalog CLI process wait timed out")),
+async fn read_bounded_stdout(
+    mut stdout: tokio::process::ChildStdout,
+    limit: usize,
+) -> Result<Vec<u8>, Refused> {
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match stdout.read(&mut buffer).await {
+            Ok(0) => return Ok(output),
+            Ok(count) => {
+                if output.len().saturating_add(count) > limit {
+                    return Err(protocol_error("catalog CLI output exceeded byte cap"));
+                }
+                output.extend_from_slice(&buffer[..count]);
+            }
+            Err(_) => return Err(protocol_error("catalog CLI output read failed")),
+        }
     }
 }
 
-async fn read_stderr_tail(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
-    let mut tail = VecDeque::new();
+async fn drain_stderr_tail(
+    mut stderr: tokio::process::ChildStderr,
+    tail: Arc<Mutex<VecDeque<u8>>>,
+) {
     let mut chunk = [0_u8; 4096];
     loop {
         match stderr.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(count) => {
+                let mut tail = tail
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 tail.extend(chunk[..count].iter().copied());
                 while tail.len() > MAX_CLI_STDERR_BYTES {
                     tail.pop_front();
@@ -68,14 +133,55 @@ async fn read_stderr_tail(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
             }
         }
     }
-    tail.into_iter().collect()
+}
+
+fn stderr_tail_bytes(tail: &Mutex<VecDeque<u8>>) -> Vec<u8> {
+    tail.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect()
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn into_inner(mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn flush_stderr_task(task: Option<tokio::task::JoinHandle<()>>) {
+    let Some(mut task) = task else {
+        return;
+    };
+    if tokio::time::timeout(CLI_WAIT_BUDGET, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 fn stderr_matches_auth(tail: Option<&[u8]>, markers: &[String]) -> bool {
     let Some(tail) = tail else {
         return false;
     };
-    let text = String::from_utf8_lossy(tail).to_ascii_lowercase();
+    let lossy = String::from_utf8_lossy(tail);
+    let text = strip_ansi_and_format_chars(&lossy).to_ascii_lowercase();
     markers.iter().any(|marker| {
         let marker = marker.trim().to_ascii_lowercase();
         !marker.is_empty() && text.contains(&marker)
@@ -107,7 +213,7 @@ async fn run_cli<S: AsRef<OsStr>>(
         args: &os_args,
         cwd: cwd.path(),
         env: &[],
-        stdin: StdioMode::Null,
+        stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: if read_stderr {
             StdioMode::Piped
@@ -130,83 +236,87 @@ async fn run_cli<S: AsRef<OsStr>>(
         let spawned = Supervisor::new().spawn(spec).await.map_err(spawn_failed)?;
         (spawned, None)
     };
-    let (mut child, guard) = spawned.hand_over();
-    let Some(stdout) = child.stdout.take() else {
-        drop(stderr);
-        let proof = guard
-            .reclaim(reclaim_request(ReclaimReason::Shutdown))
-            .await;
-        let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
-        return Err(classify_reclaim(
-            proof,
-            Refused {
-                code: Refusal::SpawnFailed,
-                message: "catalog CLI process has no stdout pipe".to_owned(),
-                source: None,
-            },
-        ));
-    };
-    let read = async {
-        let stdout_future = async {
-            let mut stdout = stdout.take(MAX_CLI_STDOUT_BYTES as u64 + 1);
-            let mut output = Vec::new();
-            stdout
-                .read_to_end(&mut output)
-                .await
-                .map_err(|_| protocol_error("catalog CLI output read failed"))?;
-            if output.len() > MAX_CLI_STDOUT_BYTES {
-                return Err(protocol_error("catalog CLI output exceeded byte cap"));
+    let (mut tree, stdio) = spawned.into_parts();
+    drop(stdio.stdin);
+    let stdout = stdio.stdout;
+    let stderr_tail_state = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_task = stderr.map(|stderr| {
+        AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+            stderr,
+            Arc::clone(&stderr_tail_state),
+        )))
+    });
+    let outcome = tokio::time::timeout(CLI_BUDGET, async {
+        let output = read_bounded_stdout(stdout, MAX_CLI_STDOUT_BYTES).await;
+        let status = if output.is_ok() {
+            loop {
+                match tree.leader() {
+                    LeaderState::Exited(status) => break Ok(status),
+                    LeaderState::Alive => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    LeaderState::AlreadyReaped | LeaderState::ObservationFailed => break Err(()),
+                }
             }
-            Ok(output)
+        } else {
+            Err(())
         };
-        let stderr_future = async {
-            match stderr {
-                Some(stderr) => Some(read_stderr_tail(stderr).await),
-                None => None,
-            }
-        };
-        let (stdout, stderr_tail) = tokio::join!(stdout_future, stderr_future);
-        stdout.map(|output| (output, stderr_tail))
+        (output, status)
+    })
+    .await;
+    let reason = if outcome.is_err() {
+        ReclaimReason::Timeout
+    } else {
+        ReclaimReason::Shutdown
     };
-    let outcome = tokio::time::timeout(CLI_BUDGET, read).await;
-    match outcome {
-        Ok(Ok((output, stderr_tail))) => {
-            let proof = guard
-                .reclaim(reclaim_request(ReclaimReason::Shutdown))
-                .await;
-            let status = match wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await {
-                Ok(status) => status,
-                Err(error) => return Err(classify_reclaim(proof, error)),
-            };
-            if !status.success() {
-                return Err(classify_reclaim(
-                    proof,
-                    cli_failure(stderr_tail.as_deref(), auth_error_markers),
-                ));
-            }
-            ensure_reclaimed(&proof)?;
-            Ok(output)
+    let observed_exit = matches!(&outcome, Ok((Ok(_), Ok(_))));
+    let mut stderr_task = stderr_task;
+    if !observed_exit {
+        stderr_task = None;
+    }
+    let proof = tree.reclaim(reclaim_request(reason)).await;
+    let stderr_tail = if observed_exit {
+        if let Some(task) = stderr_task.and_then(AbortOnDrop::into_inner) {
+            flush_stderr_task(Some(task)).await;
         }
-        Ok(Err(error)) => {
-            let proof = guard
-                .reclaim(reclaim_request(ReclaimReason::Shutdown))
-                .await;
-            let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
-            Err(classify_reclaim(proof, error))
-        }
+        Some(stderr_tail_bytes(&stderr_tail_state))
+    } else {
+        None
+    };
+    let (output, status) = match outcome {
+        Ok(result) => result,
         Err(_) => {
-            let proof = guard.reclaim(reclaim_request(ReclaimReason::Timeout)).await;
-            let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
-            Err(classify_reclaim(
+            return Err(classify_reclaim(
                 proof,
                 Refused {
                     code: Refusal::Timeout,
                     message: "catalog CLI deadline elapsed".to_owned(),
                     source: None,
                 },
-            ))
+            ));
         }
+    };
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => return Err(classify_reclaim(proof, error)),
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(()) => {
+            return Err(classify_reclaim(
+                proof,
+                protocol_error("catalog CLI process wait failed"),
+            ));
+        }
+    };
+    if !status.success() {
+        return Err(classify_reclaim(
+            proof,
+            cli_failure(stderr_tail.as_deref(), auth_error_markers),
+        ));
     }
+    ensure_reclaimed(&proof)?;
+    Ok(output)
 }
 
 /// Reads the sanitized provider/model catalog from `kimi provider list --json`.
@@ -215,9 +325,16 @@ async fn run_cli<S: AsRef<OsStr>>(
 ///
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected JSON shape.
-pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
-    let output = run_cli(runtime, &["provider", "list", "--json"], &[]).await?;
-    parse_kimi(&output)
+pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<ModelCatalog, Refused> {
+    let markers = standard_auth_error_markers();
+    let output = run_cli(runtime, &["provider", "list", "--json"], &markers).await?;
+    let providers = parse_kimi(&output)?;
+    Ok(ModelCatalog::readonly(
+        CatalogSource::KimiProviderList,
+        providers,
+        readonly_reason::RUNTIME_MANAGED_DESTINATION,
+    )
+    .sanitized())
 }
 
 /// Reads the sanitized provider/model catalog from `opencode models`.
@@ -226,9 +343,16 @@ pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderI
 ///
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected line shape.
-pub(crate) async fn list_opencode(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
-    let output = run_cli(runtime, &["models"], &[]).await?;
-    parse_opencode(&output)
+pub(crate) async fn list_opencode(runtime: &VerifiedRuntime) -> Result<ModelCatalog, Refused> {
+    let markers = standard_auth_error_markers();
+    let output = run_cli(runtime, &["models"], &markers).await?;
+    let providers = parse_opencode(&output)?;
+    Ok(ModelCatalog::readonly(
+        CatalogSource::OpencodeModels,
+        providers,
+        readonly_reason::RUNTIME_MANAGED_DESTINATION,
+    )
+    .sanitized())
 }
 
 /// Runs declarative CLI catalog recipes in order until one returns providers.
@@ -245,7 +369,7 @@ pub(crate) async fn list_cli_recipes(
     let mut saw_empty = false;
     for recipe in recipes {
         match run_recipe(runtime, recipe).await {
-            Ok(providers) if !providers.is_empty() => {
+            Ok(providers) => {
                 let catalog = if recipe.provider_kind == ProviderKind::HostManaged {
                     ModelCatalog::readonly(
                         CatalogSource::CliRecipe,
@@ -254,10 +378,13 @@ pub(crate) async fn list_cli_recipes(
                     )
                 } else {
                     ModelCatalog::customizable(CatalogSource::CliRecipe, providers)
-                };
-                return Ok(catalog);
+                }
+                .sanitized();
+                if !catalog.providers.is_empty() {
+                    return Ok(catalog);
+                }
+                saw_empty = true;
             }
-            Ok(_) => saw_empty = true,
             Err(error) => last_error = Some(error),
         }
     }
@@ -300,7 +427,6 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
             items
                 .iter()
                 .filter_map(Value::as_str)
-                .filter(|item| safe_catalog_name(item))
                 .map(str::to_owned)
                 .collect()
         })
@@ -308,7 +434,8 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
 }
 
 fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let value: Value = serde_json::from_slice(output)
+    let text = decode_cli_text(output, "kimi catalog output is not JSON")?;
+    let value: Value = serde_json::from_str(&text)
         .map_err(|_| protocol_error("kimi catalog output is not JSON"))?;
     let object = value
         .as_object()
@@ -337,20 +464,15 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         let Some(model_id) = model.get("model").and_then(Value::as_str) else {
             continue;
         };
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
-            continue;
-        }
         let slot = grouped.entry(provider.to_owned()).or_insert_with(|| {
             let provider_entry = providers.get(provider).and_then(Value::as_object);
             let base_url = provider_entry
                 .and_then(|entry| entry.get("baseUrl"))
                 .and_then(Value::as_str)
-                .filter(|url| safe_catalog_base_url(url))
                 .map(str::to_owned);
             let provider_type = provider_entry
                 .and_then(|entry| entry.get("type"))
                 .and_then(Value::as_str)
-                .filter(|value| safe_catalog_name(value))
                 .map(str::to_owned);
             ProviderSlot {
                 base_url,
@@ -361,7 +483,6 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         let display_name = model
             .get("displayName")
             .and_then(Value::as_str)
-            .filter(|value| safe_catalog_text(value))
             .map(str::to_owned);
         let context_window = model.get("maxContextSize").and_then(Value::as_u64);
         let capabilities = string_array(model.get("capabilities"));
@@ -369,7 +490,6 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         let default_reasoning_effort = model
             .get("defaultEffort")
             .and_then(Value::as_str)
-            .filter(|value| safe_catalog_name(value))
             .map(str::to_owned);
         let info = ModelInfo::new(model_id.to_owned(), None, slot.base_url.clone())
             .with_display_name(display_name)
@@ -390,8 +510,7 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
 }
 
 fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| protocol_error("opencode catalog output is not UTF-8"))?;
+    let text = decode_cli_text(output, "opencode catalog output is not UTF-8")?;
     let mut order: Vec<String> = Vec::new();
     let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut saw_nonblank = false;
@@ -412,9 +531,6 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         }
         saw_structural = true;
         let provider = segments[0];
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(line) {
-            continue;
-        }
         if !grouped.contains_key(provider) {
             order.push(provider.to_owned());
         }
@@ -444,8 +560,8 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
 
 /// Parses a `get_available_models` response into real providers grouped by provider id.
 ///
-/// Invalid optional `api` or `baseUrl` values clear only that field; invalid
-/// `provider` or `id` values skip the entry.
+/// Entries missing string `provider` or `id` fields are structurally malformed and
+/// skipped; invalid values are dropped or cleared by catalog sanitization.
 ///
 /// # Errors
 ///
@@ -457,29 +573,42 @@ pub(crate) fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, 
         .and_then(Value::as_array)
         .ok_or_else(|| protocol_error("RPC get_available_models response is missing models"))?;
     let mut providers: Vec<ProviderInfo> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for entry in entries {
         let Some(object) = entry.as_object() else {
             continue;
         };
-        let provider = object
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let model_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
+        let Some(provider) = object.get("provider").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(model_id) = object.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !seen.insert((provider.to_owned(), model_id.to_owned())) {
             continue;
         }
-        let api = object
-            .get("api")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty() && safe_catalog_name(value))
-            .map(str::to_owned);
+        let api = object.get("api").and_then(Value::as_str).map(str::to_owned);
         let base_url = object
             .get("baseUrl")
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty() && safe_catalog_base_url(value))
             .map(str::to_owned);
-        let model = ModelInfo::new(model_id.to_owned(), api, base_url);
+        let display_name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let context_window = object.get("contextWindow").and_then(Value::as_u64);
+        let max_output_tokens = object.get("maxTokens").and_then(Value::as_u64);
+        let mut capabilities = Vec::new();
+        if object.get("reasoning").and_then(Value::as_bool) == Some(true) {
+            capabilities.push("reasoning".to_owned());
+        }
+        let input_modalities = string_array(object.get("input"));
+        let model = ModelInfo::new(model_id.to_owned(), api, base_url)
+            .with_display_name(display_name)
+            .with_context_window(context_window)
+            .with_max_output_tokens(max_output_tokens)
+            .with_capabilities(capabilities)
+            .with_input_modalities(input_modalities);
         if let Some(existing) = providers
             .iter_mut()
             .find(|existing| existing.id == provider)
@@ -507,25 +636,28 @@ fn push_unique(models: &mut Vec<ModelInfo>, seen: &mut BTreeSet<String>, model: 
 }
 
 fn parse_flat_model_lines(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| protocol_error("flat model catalog output is not UTF-8"))?;
+    let text = decode_cli_text(output, "flat model catalog output is not UTF-8")?;
     let mut models = Vec::new();
     let mut seen = BTreeSet::new();
     let mut saw_content = false;
+    let mut saw_first_line = false;
     for (index, raw_line) in text.lines().enumerate() {
         if index >= MAX_CLI_LINES {
             return Err(protocol_error(
                 "flat model catalog output exceeded line cap",
             ));
         }
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.trim().is_empty() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        if line.is_empty() {
             continue;
+        }
+        if !saw_first_line {
+            saw_first_line = true;
+            if line.eq_ignore_ascii_case("MODEL") {
+                continue;
+            }
         }
         saw_content = true;
-        if !safe_catalog_model_id(line) {
-            continue;
-        }
         push_unique(
             &mut models,
             &mut seen,
@@ -541,8 +673,7 @@ fn parse_flat_model_lines(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
 }
 
 fn parse_tsv_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| protocol_error("tsv model catalog output is not UTF-8"))?;
+    let text = decode_cli_text(output, "tsv model catalog output is not UTF-8")?;
     let mut models = Vec::new();
     let mut seen = BTreeSet::new();
     let mut saw_content = false;
@@ -560,11 +691,7 @@ fn parse_tsv_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> 
         };
         let id = id.trim();
         let display = display.trim();
-        if !safe_catalog_model_id(id) {
-            continue;
-        }
-        let display_name =
-            (!display.is_empty() && safe_catalog_text(display)).then(|| display.to_owned());
+        let display_name = (!display.is_empty()).then(|| display.to_owned());
         push_unique(
             &mut models,
             &mut seen,
@@ -580,8 +707,7 @@ fn parse_tsv_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> 
 }
 
 fn parse_dash_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| protocol_error("dash model catalog output is not UTF-8"))?;
+    let text = decode_cli_text(output, "dash model catalog output is not UTF-8")?;
     let mut models = Vec::new();
     let mut seen = BTreeSet::new();
     let mut saw_content = false;
@@ -600,9 +726,6 @@ fn parse_dash_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused>
             continue;
         };
         let id = id.trim();
-        if !safe_catalog_model_id(id) {
-            continue;
-        }
         let mut display = rest.trim().to_owned();
         let mut is_default = false;
         if display.ends_with(')')
@@ -623,7 +746,7 @@ fn parse_dash_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused>
                 display = display[..open].trim_end().to_owned();
             }
         }
-        let display_name = (!display.is_empty() && safe_catalog_text(&display)).then_some(display);
+        let display_name = (!display.is_empty()).then_some(display);
         push_unique(
             &mut models,
             &mut seen,
@@ -682,13 +805,11 @@ fn parse_token_count(value: &str) -> Option<u64> {
 }
 
 fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| protocol_error("pi catalog output is not UTF-8"))?;
+    let text = decode_cli_text(output, "pi catalog output is not UTF-8")?;
     let mut columns: Option<Vec<(usize, &str)>> = None;
     let mut providers: Vec<(String, Vec<ModelInfo>, BTreeSet<String>)> = Vec::new();
     let mut provider_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut saw_content = false;
-    let mut saw_rows = false;
     for (index, raw_line) in text.lines().enumerate() {
         if index >= MAX_CLI_LINES {
             return Err(protocol_error("pi catalog output exceeded line cap"));
@@ -712,7 +833,6 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             columns = Some(tokens);
             continue;
         };
-        saw_rows = true;
         let field = |position: usize| -> &str {
             let Some((start, _)) = header.get(position) else {
                 return "";
@@ -720,7 +840,8 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             let end = header
                 .get(position + 1)
                 .map(|(next, _)| *next)
-                .unwrap_or(line.len());
+                .unwrap_or(line.len())
+                .min(line.len());
             if *start >= line.len() || end <= *start {
                 return "";
             }
@@ -728,9 +849,6 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         };
         let provider = field(0);
         let model_id = field(1);
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
-            continue;
-        }
         let mut capabilities = Vec::new();
         if field(4).eq_ignore_ascii_case("yes") {
             capabilities.push("reasoning".to_owned());
@@ -763,9 +881,6 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             "pi catalog output has no model table header",
         ));
     }
-    if providers.is_empty() && saw_rows {
-        return Err(protocol_error("pi catalog output has no valid models"));
-    }
     Ok(providers
         .into_iter()
         .map(|(id, models, _)| ProviderInfo::new(id, models))
@@ -786,6 +901,10 @@ mod tests {
             abort: AbortObservation::NotRequested,
             cleanup,
         }
+    }
+
+    fn sanitize_providers(providers: Vec<ProviderInfo>) -> ModelCatalog {
+        ModelCatalog::customizable(CatalogSource::CliRecipe, providers).sanitized()
     }
 
     #[test]
@@ -875,9 +994,20 @@ mod tests {
         let providers = parse_kimi(output).expect("parse kimi");
         assert_eq!(
             providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["managed:kimi-code", "other", "sk-proj-abcdef"]
+        );
+        assert_eq!(providers[0].models.len(), 3);
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 3);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["managed:kimi-code", "other"]
         );
-        let kimi = &providers[0];
+        let kimi = &catalog.providers[0];
         assert_eq!(kimi.kind, ProviderKind::Real);
         assert_eq!(kimi.provider_type.as_deref(), Some("managed"));
         assert_eq!(
@@ -895,12 +1025,12 @@ mod tests {
         assert_eq!(k2.base_url.as_deref(), Some("https://api.kimi.example/v1"));
         assert_eq!(kimi.models[1].model_id, "kimi-k2.5");
         assert!(kimi.models[1].display_name.is_none());
-        let other = &providers[1];
+        let other = &catalog.providers[1];
         assert!(other.base_url.is_none());
         assert!(other.provider_type.is_none());
         assert_eq!(other.models[0].model_id, "model-x");
         assert!(other.models[0].base_url.is_none());
-        let encoded = serde_json::to_string(&providers).expect("encode");
+        let encoded = serde_json::to_string(&catalog).expect("encode");
         assert!(!encoded.contains("secret-key-sentinel"));
         assert!(!encoded.contains("oauth-token-sentinel"));
     }
@@ -925,10 +1055,26 @@ mod tests {
         let providers = parse_opencode(output).expect("parse opencode");
         assert_eq!(
             providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "openai",
+                "alibaba-cn",
+                "provider:scoped",
+                "sk-proj-abcdef",
+                " openai"
+            ]
+        );
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 7);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["openai", "alibaba-cn", "provider:scoped"]
         );
         assert_eq!(
-            providers[0]
+            catalog.providers[0]
                 .models
                 .iter()
                 .map(|m| m.model_id.as_str())
@@ -936,21 +1082,30 @@ mod tests {
             vec!["openai/gpt-5.4", "openai/gpt-5.4-mini"]
         );
         assert_eq!(
-            providers[1].models[0].model_id,
+            catalog.providers[1].models[0].model_id,
             "alibaba-cn/antdigital/Ling-3.1-flash"
         );
         assert_eq!(
-            providers[2].models[0].model_id,
+            catalog.providers[2].models[0].model_id,
             "provider:scoped/model@latest"
         );
-        assert!(providers.iter().all(|p| p.kind == ProviderKind::Real));
+        assert!(
+            catalog
+                .providers
+                .iter()
+                .all(|p| p.kind == ProviderKind::Real)
+        );
     }
 
     #[test]
     fn parse_opencode_accepts_blank_output_and_refuses_content_without_structure() {
         assert!(parse_opencode(b"\n  \n").expect("blank output").is_empty());
-        let unsafe_only = parse_opencode(b"openai/access:token\n").expect("unsafe-only is empty");
-        assert!(unsafe_only.is_empty());
+        let unsafe_only =
+            parse_opencode(b"openai/access:token\n").expect("unsafe-only is structural");
+        assert_eq!(unsafe_only.len(), 1);
+        let catalog = sanitize_providers(unsafe_only);
+        assert!(catalog.providers.is_empty());
+        assert_eq!(catalog.dropped_count, 2);
         let error = parse_opencode(b"Usage: opencode models\n").expect_err("malformed-only");
         assert_eq!(error.code, Refusal::ProtocolError);
         let too_many = (0..=MAX_CLI_LINES)
@@ -965,7 +1120,17 @@ mod tests {
         let providers =
             parse_flat_model_lines(b"model-a\n\nmodel-b\nmodel-a\nbad model\n").expect("flat");
         assert_eq!(providers.len(), 1);
-        let provider = &providers[0];
+        assert_eq!(
+            providers[0]
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["model-a", "model-b", "bad model"]
+        );
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 1);
+        let provider = &catalog.providers[0];
         assert_eq!(provider.id, ProviderInfo::HOST_MANAGED_ID);
         assert_eq!(provider.kind, ProviderKind::HostManaged);
         assert!(provider.display_name.is_none());
@@ -980,8 +1145,68 @@ mod tests {
         );
         assert!(provider.models.iter().all(|m| !m.is_default));
         assert!(parse_flat_model_lines(b"\n  \n").expect("blank").is_empty());
-        let error = parse_flat_model_lines(b"bad model\n").expect_err("no valid models");
-        assert_eq!(error.code, Refusal::ProtocolError);
+        let invalid_only = parse_flat_model_lines(b"bad model\n").expect("invalid model parses");
+        let catalog = sanitize_providers(invalid_only);
+        assert!(catalog.providers.is_empty());
+        assert_eq!(catalog.dropped_count, 2);
+    }
+
+    #[test]
+    fn parse_flat_model_lines_trims_and_skips_only_the_first_line_header() {
+        let providers =
+            parse_flat_model_lines(b"\n  MODEL  \n  model-a  \nModel\nMODEL\nmodel-b\n")
+                .expect("flat with header");
+        assert_eq!(
+            providers[0]
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["model-a", "Model", "MODEL", "model-b"]
+        );
+        assert!(
+            parse_flat_model_lines(b"MODEL\n")
+                .expect("header only")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cli_decoding_strips_ansi_and_unicode_format_characters() {
+        let stripped = strip_ansi_and_format_chars("plain");
+        assert!(matches!(stripped, Cow::Borrowed("plain")));
+        assert_eq!(
+            &*strip_ansi_and_format_chars("\x1b[1;32mred\x1b[0m\u{200b}\u{202e}\u{feff}x"),
+            "redx"
+        );
+
+        let dash = parse_dash_model_display(
+            "\x1b[1mAvailable models\x1b[0m\n\
+\x1b[32mauto\x1b[0m - \x1b[33mAuto\u{200b} Model\x1b[0m (current, default)\n\
+\x1b[32mgpt-5\x1b[0m - GPT\u{202e} 5\u{feff}\n"
+                .as_bytes(),
+        )
+        .expect("dash with ANSI");
+        let models: Vec<(&str, Option<&str>, bool)> = dash[0]
+            .models
+            .iter()
+            .map(|m| (m.model_id.as_str(), m.display_name.as_deref(), m.is_default))
+            .collect();
+        assert_eq!(
+            models,
+            vec![
+                ("auto", Some("Auto Model"), true),
+                ("gpt-5", Some("GPT 5"), false),
+            ]
+        );
+
+        let flat = parse_flat_model_lines("\x1b[36mmodel-a\x1b[0m\u{200b}\n".as_bytes())
+            .expect("flat with ANSI");
+        assert_eq!(flat[0].models[0].model_id, "model-a");
+
+        let tsv =
+            parse_tsv_model_display("model-b\tModel\u{200b} B\n".as_bytes()).expect("tsv with Cf");
+        assert_eq!(tsv[0].models[0].display_name.as_deref(), Some("Model B"));
     }
 
     #[test]
@@ -991,7 +1216,14 @@ mod tests {
         )
         .expect("tsv");
         assert_eq!(providers.len(), 1);
-        let provider = &providers[0];
+        assert_eq!(
+            providers[0].models[2].display_name.as_deref(),
+            Some("api_key")
+        );
+        assert_eq!(providers[0].models[4].model_id, "bad model");
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 1);
+        let provider = &catalog.providers[0];
         assert_eq!(provider.kind, ProviderKind::HostManaged);
         assert_eq!(provider.id, ProviderInfo::HOST_MANAGED_ID);
         let models: Vec<(&str, Option<&str>)> = provider
@@ -1029,7 +1261,13 @@ unsafe - api_key (default)\n\
 bad model - Bad\n";
         let providers = parse_dash_model_display(output).expect("dash");
         assert_eq!(providers.len(), 1);
-        let provider = &providers[0];
+        assert_eq!(
+            providers[0].models[5].display_name.as_deref(),
+            Some("api_key")
+        );
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 1);
+        let provider = &catalog.providers[0];
         assert_eq!(provider.kind, ProviderKind::HostManaged);
         assert_eq!(provider.id, ProviderInfo::HOST_MANAGED_ID);
         let models: Vec<(&str, Option<&str>, bool)> = provider
@@ -1082,27 +1320,133 @@ bad model - Bad\n";
         let providers = parse_available_models(&data).expect("available models");
         assert_eq!(
             providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-            vec!["alpha", "beta"]
+            vec!["alpha", "bad provider", "beta"]
         );
-        assert!(providers.iter().all(|p| p.kind == ProviderKind::Real));
         assert_eq!(
             providers[0]
                 .models
                 .iter()
                 .map(|m| m.model_id.as_str())
                 .collect::<Vec<_>>(),
+            vec![
+                "safe",
+                "unsafe-fields",
+                "blank-fields",
+                "wrong-types",
+                "../escape",
+                "a2"
+            ]
+        );
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 3);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        assert!(
+            catalog
+                .providers
+                .iter()
+                .all(|p| p.kind == ProviderKind::Real)
+        );
+        assert_eq!(
+            catalog.providers[0]
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["safe", "unsafe-fields", "blank-fields", "wrong-types", "a2"]
         );
-        let safe = &providers[0].models[0];
+        let safe = &catalog.providers[0].models[0];
         assert_eq!(safe.api.as_deref(), Some("openai-completions"));
         assert_eq!(safe.base_url.as_deref(), Some("https://alpha.example/v1"));
-        for model in &providers[0].models[1..4] {
+        for model in &catalog.providers[0].models[1..4] {
             assert_eq!(model.api, None, "{}", model.model_id);
             assert_eq!(model.base_url, None, "{}", model.model_id);
         }
-        assert_eq!(providers[1].models[0].model_id, "b1");
-        assert_eq!(providers[1].models[0].api, None);
-        assert_eq!(providers[1].models[0].base_url, None);
+        assert_eq!(catalog.providers[1].models[0].model_id, "b1");
+        assert_eq!(catalog.providers[1].models[0].api, None);
+        assert_eq!(catalog.providers[1].models[0].base_url, None);
+    }
+
+    #[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
+    #[test]
+    fn parse_available_models_preserves_rich_fields_and_deduplicates() {
+        let data = serde_json::json!({
+            "models": [
+                {
+                    "provider": "alpha",
+                    "id": "rich",
+                    "api": "openai-completions",
+                    "baseUrl": "https://alpha.example/v1",
+                    "name": "Rich Model",
+                    "contextWindow": 200000,
+                    "maxTokens": 32000,
+                    "reasoning": true,
+                    "input": ["text", "image", 7]
+                },
+                {
+                    "provider": "alpha",
+                    "id": "rich",
+                    "name": "Duplicate Wins?",
+                    "contextWindow": 1,
+                    "reasoning": false
+                },
+                {
+                    "provider": "beta",
+                    "id": "rich",
+                    "name": "https://leak.example/v1",
+                    "contextWindow": "not-a-number",
+                    "maxTokens": -5,
+                    "reasoning": "yes",
+                    "input": "image"
+                },
+                {
+                    "provider": "alpha",
+                    "id": "plain",
+                    "reasoning": false,
+                    "input": ["text", "api_key"]
+                }
+            ]
+        });
+        let providers = parse_available_models(&data).expect("available models");
+        assert_eq!(
+            providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        assert_eq!(
+            providers[0]
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rich", "plain"]
+        );
+        let catalog = sanitize_providers(providers);
+        let alpha = &catalog.providers[0];
+        let rich = &alpha.models[0];
+        assert_eq!(rich.display_name.as_deref(), Some("Rich Model"));
+        assert_eq!(rich.context_window, Some(200_000));
+        assert_eq!(rich.max_output_tokens, Some(32_000));
+        assert_eq!(rich.capabilities, vec!["reasoning"]);
+        assert_eq!(rich.input_modalities, vec!["text", "image"]);
+        let plain = &alpha.models[1];
+        assert_eq!(plain.display_name, None);
+        assert_eq!(plain.context_window, None);
+        assert_eq!(plain.max_output_tokens, None);
+        assert!(plain.capabilities.is_empty());
+        assert_eq!(plain.input_modalities, vec!["text"]);
+        let beta = &catalog.providers[1];
+        let invalid = &beta.models[0];
+        assert_eq!(invalid.display_name, None);
+        assert_eq!(invalid.context_window, None);
+        assert_eq!(invalid.max_output_tokens, None);
+        assert!(invalid.capabilities.is_empty());
+        assert!(invalid.input_modalities.is_empty());
     }
 
     #[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
@@ -1112,6 +1456,26 @@ bad model - Bad\n";
             let error = parse_available_models(&data).expect_err("missing models");
             assert_eq!(error.code, Refusal::ProtocolError);
         }
+    }
+
+    #[test]
+    fn parse_pi_list_models_clamps_short_rows_to_line_length() {
+        let header =
+            "provider       model                     context  max-out  thinking  images\n";
+        let short_row = format!(
+            "{:<15}{:<26}{:<9}{:<9}{}",
+            "deepseek", "deepseek-flash", "200K", "384K", "yes"
+        );
+        assert_eq!(short_row.len(), 62);
+        let output = format!("{header}{short_row}\n");
+        let providers = parse_pi_list_models(output.as_bytes()).expect("pi short row");
+        assert_eq!(providers[0].id, "deepseek");
+        let model = &providers[0].models[0];
+        assert_eq!(model.model_id, "deepseek-flash");
+        assert_eq!(model.context_window, Some(200_000));
+        assert_eq!(model.max_output_tokens, Some(384_000));
+        assert_eq!(model.capabilities, vec!["reasoning"]);
+        assert!(model.input_modalities.is_empty());
     }
 
     #[test]
@@ -1126,10 +1490,25 @@ deepseek       bad model                 1M       1M       no        no\n";
         let providers = parse_pi_list_models(output).expect("pi table");
         assert_eq!(
             providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["deepseek", "minimax", "bad provider"]
+        );
+        let catalog = sanitize_providers(providers);
+        assert_eq!(catalog.dropped_count, 3);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["deepseek", "minimax"]
         );
-        assert!(providers.iter().all(|p| p.kind == ProviderKind::Real));
-        let deepseek = &providers[0];
+        assert!(
+            catalog
+                .providers
+                .iter()
+                .all(|p| p.kind == ProviderKind::Real)
+        );
+        let deepseek = &catalog.providers[0];
         assert_eq!(deepseek.models.len(), 2);
         let flash = &deepseek.models[0];
         assert_eq!(flash.model_id, "deepseek-flash");
@@ -1142,7 +1521,7 @@ deepseek       bad model                 1M       1M       no        no\n";
         assert_eq!(pro.max_output_tokens, Some(1_000_000));
         assert!(pro.capabilities.is_empty());
         assert!(pro.input_modalities.is_empty());
-        let minimax = &providers[1];
+        let minimax = &catalog.providers[1];
         assert_eq!(minimax.models[0].context_window, Some(204_800));
         assert_eq!(minimax.models[0].max_output_tokens, Some(131_100));
 
@@ -1154,14 +1533,15 @@ deepseek       bad model                 1M       1M       no        no\n";
             .expect("header only")
             .is_empty()
         );
-        let error = parse_pi_list_models(
+        let invalid_rows = parse_pi_list_models(
             b"provider       model                     context  max-out  thinking  images\n\
 bad provider   model-x                   1M       1M       no        yes\n\
 deepseek       bad model                 1M       1M       no        no\n",
         )
-        .expect_err("invalid rows");
-        assert_eq!(error.code, Refusal::ProtocolError);
-        assert_eq!(error.message, "pi catalog output has no valid models");
+        .expect("invalid rows parse structurally");
+        let catalog = sanitize_providers(invalid_rows);
+        assert!(catalog.providers.is_empty());
+        assert_eq!(catalog.dropped_count, 4);
         for input in [
             &b"No models available. Use /login\n"[..],
             &b"some\ttable\n"[..],
@@ -1180,6 +1560,10 @@ deepseek       bad model                 1M       1M       no        no\n",
         let markers = vec!["not logged in".to_owned(), "not authenticated".to_owned()];
         assert!(stderr_matches_auth(
             Some(b"Warning: NOT AUTHENTICATED at /secret/path\n"),
+            &markers
+        ));
+        assert!(stderr_matches_auth(
+            Some(b"Error: not \x1b[1mauthenticated\x1b[0m\n"),
             &markers
         ));
         assert!(!stderr_matches_auth(
@@ -1312,6 +1696,53 @@ deepseek       bad model                 1M       1M       no        no\n",
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn list_cli_recipes_falls_through_all_invalid_and_banner_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(
+            dir.path(),
+            "invalid-then-good",
+            "case \"$1\" in\n\
+             good) printf 'openai/gpt-5\\n' ;;\n\
+             banner) printf 'Welcome to Kimi\\n' ;;\n\
+             unsafe) printf 'openai/access:token\\n' ;;\n\
+             pi-invalid) printf 'provider       model                     context  max-out  thinking  images\\ndeepseek       bad model                 1M       1M       no        no\\n' ;;\n\
+             *) printf 'bad model\\n' ;;\n\
+             esac\n",
+        );
+        let runtime = verified_runtime(&script);
+        let invalid_flat =
+            CliRecipe::new(vec!["invalid".to_owned()], CatalogParser::FlatModelLines)
+                .with_provider_kind(ProviderKind::HostManaged);
+        let banner_flat = CliRecipe::new(vec!["banner".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged);
+        let unsafe_slash = CliRecipe::new(vec!["unsafe".to_owned()], CatalogParser::LinesSlash);
+        let pi_invalid = CliRecipe::new(vec!["pi-invalid".to_owned()], CatalogParser::PiListModels);
+        let good = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
+        let catalog = list_cli_recipes(
+            &runtime,
+            &[
+                invalid_flat.clone(),
+                banner_flat.clone(),
+                unsafe_slash.clone(),
+                pi_invalid.clone(),
+                good,
+            ],
+        )
+        .await
+        .expect("all-invalid and banner-only recipes fall through");
+        assert_eq!(catalog.providers[0].id, "openai");
+
+        for recipe in [invalid_flat, banner_flat, unsafe_slash, pi_invalid] {
+            let error = list_cli_recipes(&runtime, std::slice::from_ref(&recipe))
+                .await
+                .expect_err("all-invalid recipe output refuses");
+            assert_eq!(error.code, Refusal::ProtocolError);
+            assert_eq!(error.message, "catalog CLI output has no models");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn list_cli_recipes_falls_back_in_order_and_returns_last_refusal() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = write_script(
@@ -1389,23 +1820,9 @@ deepseek       bad model                 1M       1M       no        no\n",
             r#"#!/bin/sh
 set -eu
 marker="$1"
-leader_pid=$$
-observe_term() {
-    if kill -0 "$leader_pid" 2>/dev/null; then
-        printf 'unreaped\n' > "$marker"
-    else
-        printf 'reaped\n' > "$marker"
-    fi
-    exit 0
-}
-trap 'exit 0' TERM
-(
-    trap 'observe_term' TERM
-    exec >/dev/null 2>&1
-    while :; do sleep 1; done
-) &
 exec 1>&-
-sleep 1
+sleep 0.5
+printf 'exited\n' > "$marker"
 exit 0
 "#,
         )
@@ -1434,33 +1851,34 @@ exit 0
         assert!(output.is_empty());
         assert_eq!(
             std::fs::read_to_string(&marker).expect("reclaim ordering marker"),
-            "unreaped\n"
+            "exited\n"
         );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn wait_child_bounded_times_out_deterministically() {
-        let mut child = tokio::process::Command::new("/bin/sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn sleep");
-        let error = wait_child_bounded(&mut child, Duration::from_millis(50))
+    async fn stdout_overflow_returns_protocol_error_without_waiting_for_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(
+            dir.path(),
+            "stdout-overflow",
+            "dd if=/dev/zero bs=1024 count=5000 2>/dev/null | tr '\\0' 'a'\nsleep 30\n",
+        );
+        let runtime = verified_runtime(&script);
+        let recipe = CliRecipe::new(vec!["models".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged)
+            .with_auth_error_markers(vec!["not authenticated".to_owned()]);
+        let started = std::time::Instant::now();
+        let error = list_cli_recipes(&runtime, &[recipe])
             .await
-            .expect_err("wait must be bounded");
+            .expect_err("stdout cap exceeded");
         assert_eq!(error.code, Refusal::ProtocolError);
-        assert_eq!(error.message, "catalog CLI process wait timed out");
-        let _ = child.kill().await;
-
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .spawn()
-            .expect("spawn sh");
-        let status = wait_child_bounded(&mut child, Duration::from_secs(2))
-            .await
-            .expect("child exits");
-        assert!(status.success());
+        assert_eq!(error.message, "catalog CLI output exceeded byte cap");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "overflow must not wait for the CLI deadline: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
