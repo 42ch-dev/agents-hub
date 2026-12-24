@@ -104,7 +104,7 @@ let proof = session.close().await?;
 println!("stop={:?} reclaim={:?}", result?.stop, proof.class());
 ```
 
-`base_url` must be non-blank. Before the prompt is written, the 8-step prelude seal verifies zero tools, zero context, and an exact match between your `base_url` and the session's model base URL. A mismatch fails closed with zero prompt writes and zero frames. See [concepts and security](concepts-and-security.md) for the seal contract. `Destination::from_model_info` derives a destination from a catalog entry and requires `base_url` in `scheme://host` form.
+`base_url` must be non-blank. Before the prompt is written, the 8-step prelude seal verifies zero tools, zero context, and an exact match between your `base_url` and the session's model base URL. A mismatch fails closed with zero prompt writes and zero frames. See [concepts and security](concepts-and-security.md) for the seal contract. `Destination::from_model_info` derives a destination from a catalog entry and requires `base_url` in `scheme://host` form. For caller-supplied pure-reasoning instructions, chain `.with_instructions(Some("Answer concisely".to_owned()))` on `PureReasoning` (mirrored by `TurnRequestView.instructions` in Native Shell): omitted or `None` sends an empty wire string, and `instructions` applies only to `pure_reasoning` (`agentic` and `structured_shot` reject `TurnRequestView.instructions` with `INVALID_INPUT`).
 
 ### Run a StructuredShot turn
 

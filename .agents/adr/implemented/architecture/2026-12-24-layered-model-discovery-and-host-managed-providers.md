@@ -313,9 +313,11 @@ are omitted):
     "auth_error_markers": ["not logged in", "not authenticated", "authentication required"] } ] } }
 ```
 
-The `pi` (`pi_rpc_available_models` + fallback) and `dsh` (`dsh_dump_config`)
-catalog entries are declared by the driver track when their drivers accept the
-new sources; the variants and recipe schema are already in place.
+The `pi` (`pi_rpc_available_models` with `--list-models` `pi_list_models` `recipes`
+fallback) and `dsh` (`dsh_dump_config`) catalog entries are now declared in the
+built-in `harnesses.json` (delivered by the driver follow-up): `PiRpcDriver` and
+`DshDriver` accept their sources through `supports_catalog` and serve
+`list_models`.
 
 The `auth_error_markers` values are a provisional set: none of the three CLIs
 was observed failing to sign in. The three `host_managed` recipes are read-only
@@ -479,19 +481,34 @@ Intentional breaking changes:
 Observable changes that break no API: a catalog-less `list_models` message now
 carries the tier and reason; `catalog_source` is `Some` for a `DefaultOnly`
 host; `cursor-agent`, `qodercli` and `agy` declare hub-executed `cli_recipe`
-catalogs and classify as `Catalog` with no reason even without a driver, while
-`dsh` and `pi` declare no catalog until their drivers accept the new sources
-and stay `unavailable` / `no_recipe`; a model with an unusable optional
+catalogs and classify as `Catalog` with no reason even without a driver;
+`dsh` binds `dsh_dump_config` (`default_only` tier, `catalog_source = Some("dsh_dump_config")`)
+and `pi` binds `pi_rpc_available_models` (`catalog` tier, with `--list-models`
+`pi_list_models` `recipes` fallback), and both bound drivers accept their
+sources; a model with an unusable optional
 field stays in the catalog; `safe_catalog_name` and `safe_catalog_authority`
 accept more names; the NSHM exact view shapes gain properties. When a host
 supplies `ExtraRuntime.catalog_source`, NSHM reports `catalogAvailable == true`,
 `catalogTier == "catalog"` and `catalogReason == null` beside that label.
 
+Manifest recipe validation (`Manifest::validate`, run by `Manifest::parse`)
+rejects non-empty `recipes` on `kimi_provider_list` and `opencode_models`
+(`<source> does not accept declarative recipes`) and an empty `cli_recipe`
+(`cli_recipe requires at least one recipe`); declarative fallback `recipes` on
+driver sources such as `pi` remain permitted. Driver decisions (which source a
+driver accepts, session advertising, `DshDumpConfig`, and the codex, kimi,
+omp-rpc and ACP mappings) and the session-advertised tier are delivered and
+active. On `probe()`, `dsh` reports `Unobserved` (as do `acp`, `claude`, `pi-rpc`
+and `omp-structured-shot`), `omp-rpc` reports `Ready`, and `codex` reads
+`account/read` to report `Ready` (account present), `Unavailable` on
+`HOST_AUTH_UNAVAILABLE`, or `Unobserved`, with HTTP `401`/`403` and `unauthorized`
+mapped to `HOST_AUTH_UNAVAILABLE`.
+
 Standing constraints, all unchanged: `native/**` and `acp/**` receive only the
 edits needed to compile against the new records — crate-internal struct
-literals become constructor calls — and every driver decision (which source a
-driver accepts, session advertising, `DshDumpConfig`, the codex, kimi, omp-rpc
-and ACP mappings) belongs to the driver change that follows this one. No PTY,
+literals become constructor calls — and driver ownership of source acceptance,
+session advertising, `DshDumpConfig`, and the codex, kimi, omp-rpc and ACP
+mappings stays in the drivers. No PTY,
 TUI or OSC capture; no prompt and no billed call; no credential read; no static
 model table; no `env_clear()` and no environment allowlist; every catalog child
 keeps its `ReclaimProof` and deadline; discovery stays a probe and never runs a
@@ -583,9 +600,12 @@ and `list_models` reports what actually happened.
 - **More to mirror.** Every added field is a required NSHM property under
   `#[prop(exact)]`, so type-export and boundary tests change with each one, and
   the kernel spec, READMEs and Workbench fakes follow in their own change.
-- **Driver work is still owed.** `pi`, `dsh` and the session-advertised tier
-  classify as unavailable until the driver change accepts the new sources and
-  sets the two `Driver` flags; until then the tier is honest rather than
-  optimistic.
+- **Driver integration delivered.** `dsh` is bound to `dsh_dump_config`
+  (`default_only` tier) and `pi` to `pi_rpc_available_models` with `--list-models`
+  `pi_list_models` `recipes` fallback; `DshDriver` and `PiRpcDriver` accept their
+  sources via `supports_catalog`. Driver source decisions and the
+  session-advertised tier (`advertises_session_models()`) are implemented, so
+  unbound hosts advertising session models classify as `session_advertised` /
+  `no_recipe` rather than `unavailable`.
 - **One removed function.** A caller of `SessionOptions::default_cwd()` must
   switch to `SessionOptions::default()`.

@@ -68,7 +68,8 @@ passes.
 
 The kernel records host-auth evidence by binding:
 
-- Built-in `dsh` and `omp-rpc` probes report `Ready`. Built-in `acp`, `codex`, `claude`, `pi-rpc`, and `omp-structured-shot` probes report `Unobserved`.
+- Built-in `omp-rpc` probes report `Ready`. Built-in `dsh`, `acp`, `claude`, `pi-rpc`, and `omp-structured-shot` probes report `Unobserved`.
+- Built-in `codex` probes read `account/read` (`refresh_token: false`): an account present reports `Ready`; no account with `requires_openai_auth` is `Unavailable` and returns a `HOST_AUTH_UNAVAILABLE` refusal (recorded as `Unavailable`); no account without `requires_openai_auth`, or an unsupported `account/read` (`-32601`), reports `Unobserved`. HTTP `401`/`403` (`HttpConnectionFailed` / `ResponseStreamConnectionFailed` with status `401` or `403`) and `unauthorized` error info also map to `HOST_AUTH_UNAVAILABLE`.
 - A probe records the `host_auth` status in its report, and a probe or session-open refusal with code `HOST_AUTH_UNAVAILABLE` records `Unavailable`.
 - A successful `EndTurn` or attestation on a session records `Ready`. A successful `open_session` alone records no auth state.
 - `Unobserved` never overwrites a recorded `Ready` or `Unavailable` value.
@@ -163,14 +164,20 @@ Never fake a provider for `host_managed` destinations. A `host_managed` provider
 destination (`ProviderInfo::host_managed` fixes its `id` to `"host_managed"`, sets
 `is_default: false` and `can_edit: false`, and the sanitizer never picks it as
 `defaultProvider`). Do not pass `"host_managed"` or `harness_id` as a
-`ModelSelection.provider`. With no catalog binding, a non-`catalog` `catalogTier`
-(`default_only`, `session_advertised`, or `unavailable`), or a read-only catalog
-(`customizable: false`), a `modelId` override still only needs
+`ModelSelection.provider`. Supply `provider` when `supports_model_provider()` is
+true and a loaded `catalog` or `default_only` catalog contains that real
+(`kind: "real"`) provider ID. This eligibility is independent of `customizable` and
+`catalog_available`: read-only `catalog` catalogs (`customizable: false`, such as
+`codex`) and `default_only` catalogs (`catalog_available: false`, such as `dsh`)
+still supply `provider` when a real provider is selected. Omit `provider` when
+there is no catalog, when `catalog_tier` is `session_advertised` or `unavailable`,
+or when the loaded catalog is `host_managed`-only (no surviving `kind: "real"`
+provider). In those cases, a `modelId` override still only needs
 `supportsModelSelection`: pass `modelId` alone with `provider` omitted (`None`) to
 use the runtime's default provider, or omit `model` entirely to keep the runtime's
-default model. `ModelCatalog.customizable` controls whether catalog destination
-fields (API/base URL and catalog-driven provider overrides) may be customized from
-the catalog entry; it does not gate `supportsModelSelection` admission.
+default model and provider. `ModelCatalog.customizable` controls destination
+`api`/`base_url` customization and real-provider `can_edit`, not
+`supportsModelSelection` or `provider` admission.
 
 In Rust, use profile-scoped `inspect_profile`, `inspect_profile_binding`,
 `capabilities_for`, `capability_support_for`, `supported_profiles`,
@@ -270,7 +277,7 @@ builds of a production driver therefore behave the same.
 
 - **Frame stream.** `Session::turn(&self, request, sink)` streams ordered `TurnFrame` values: `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output }`, and `Status { message }`. `FrameSink` requires `Send` and is implemented for `()`, `Vec<TurnFrame>`, `FnMut(TurnFrame) -> Result<(), Refused> + Send`, `Mutex<Vec<TurnFrame>>`, and `Arc<Mutex<Vec<TurnFrame>>>`. Native Shell `session.turn(request, onFrame?)` takes an optional callback and delivers frames in order with a per-turn monotonic `seq`.
 - **Payload fidelity.** Model text, thought text, structured-shot data, tool names, and tool inputs and outputs pass through faithfully. The Native Shell mapper validates opaque metadata and tool-name character sets, but it does not rewrite model text or tool paths. A valid JSON escape, `api_key` text, or a large text payload is not converted into a failed status.
-- **Turn requests.** `TurnRequest` is `#[non_exhaustive]` with `Agentic { prompt }`, `PureReasoning(PureReasoning)`, and `StructuredShot(StructuredShotTask)` variants. Build a StructuredShot request with `StructuredShotTask::new(prompt, output_schema)` and `with_prompt` or `with_output_schema`. Native Shell `TurnRequestView` has optional `profile`, optional `consent`, required `prompt`, and optional `outputSchema`. An omitted `profile` means the session's bound profile, and a conflicting profile returns `INVALID_INPUT`. `profile: "pure_reasoning"` requires `consent`, and `structured_shot` requires `outputSchema`. Optional `instructions` (native `PureReasoning::with_instructions(Option<String>)`, Native Shell `TurnRequestView.instructions`) applies only to `pure_reasoning`: omitted or `null` sends an empty wire string, and supplying it on `agentic` or `structured_shot` returns `INVALID_INPUT`. The eight-step prelude seal is unchanged.
+- **Turn requests.** `TurnRequest` is `#[non_exhaustive]` with `Agentic { prompt }`, `PureReasoning(PureReasoning)`, and `StructuredShot(StructuredShotTask)` variants. Build a StructuredShot request with `StructuredShotTask::new(prompt, output_schema)` and `with_prompt` or `with_output_schema`. Native Shell `TurnRequestView` has optional `profile`, optional `consent`, required `prompt`, optional `outputSchema`, and optional `instructions`. An omitted `profile` means the session's bound profile, and a conflicting profile returns `INVALID_INPUT`. `profile: "pure_reasoning"` requires `consent`, and `structured_shot` requires `outputSchema`. Optional `instructions` (native `PureReasoning::with_instructions(Option<String>)`, Native Shell `TurnRequestView.instructions`) applies only to `pure_reasoning`: omitted or `null` sends an empty wire string, and supplying it on `agentic` or `structured_shot` returns `INVALID_INPUT`. The eight-step prelude seal is unchanged.
 - **Opaque boundary.** Native Shell exposes only the `AgentsHub` and `Session` classes plus opaque `RuntimeView { handle, entry }` values. Manifests and views reject fields such as `command`, `shell`, `path`, `exec`, `spawn`, `environ`, `credential`, and `pid`. Runtime tokens are lowercase 32-hex strings with an `rt_` prefix, minted by the kernel registry. An unissued handle returns `UNKNOWN_RUNTIME`.
 - **Refusals.** `Refusal` is a `SCREAMING_SNAKE_CASE` enum exposed as Native Shell `RefusalCode`. `Refused { code, message, source }` pairs a stable code with sanitized caller-facing detail. `Refusal::ALL`, `Refusal::as_str`, `Refusal::parse`, and `AgentsHub.refusalCodes()` expose the full vocabulary.
 - **Tolerant refusal parsing.** `AgentsHub.parseRefusal(error)` (and the module-level `parseRefusal`) reads `{ code, message }` from a thrown value without throwing. It returns `null` for plain JavaScript `Error` objects, non-objects, missing or non-string `code` or `message` fields, and unknown refusal codes.

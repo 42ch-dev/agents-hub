@@ -169,9 +169,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   Installed `omp` ACP can remain generic `PROTOCOL_ERROR` in about 2 ms with no
   `-32000`, and installed `codex` can remain `TIMEOUT` after 80–90 s with no
   `unauthorized` event; these are host limitations, not passes. Installed `pi`
-  returns deterministic `HOST_AUTH_UNAVAILABLE`, while installed `dsh` probes report
-  `HostAuthStatus::Ready` and an agentic turn can still return `PROTOCOL_ERROR` with
-  0 frames and clean reclaim. Across all drivers, the kernel never inspects
+  returns deterministic `HOST_AUTH_UNAVAILABLE`, while built-in `dsh` probes report
+  `Unobserved` (`omp-rpc` probes report `Ready`; `codex` probes read `account/read`
+  and classify `Ready`, `Unavailable` on `HOST_AUTH_UNAVAILABLE`, or `Unobserved`,
+  mapping HTTP `401`/`403` to `HOST_AUTH_UNAVAILABLE`). Across all drivers, the
+  kernel never inspects
   credential files or host config files to guess auth, never reclassifies `TIMEOUT`
   as `HOST_AUTH_UNAVAILABLE`, and never echoes child stderr, peer text, argv,
   environment values or host paths into `Refused.message`. Successful turns update
@@ -274,9 +276,13 @@ fixture test plans and raw measurement logs live with the code or local evidence
   and `Session.currentModel()` returns `ModelView | null` (rejecting on session
   read refusal or disposal).
   `PermissionMode` is `denyAll | allowAll | default`. `TurnRequestView` accepts
-  `profile?`, `consent?`, `prompt` and `outputSchema?` with no deadline field;
-  `structured_shot` rejects `consent`; an omitted `profile` means the session's
-  bound profile. `session.turn(request, onFrame?)` has an optional frame callback;
+  `profile?`, `consent?`, `prompt`, `outputSchema?` and `instructions?` with no
+  deadline field; `structured_shot` rejects `consent` and `instructions`; an
+  omitted `profile` means the session's bound profile. `instructions` (native
+  `PureReasoning::with_instructions`) applies only to `pure_reasoning`: omitted
+  or `null` sends an empty wire string (`""`), while passing it on `agentic` or
+  `structured_shot` returns `INVALID_INPUT`. `session.turn(request, onFrame?)` has
+  an optional frame callback;
   `TurnOutcomeView.usage` is exposed; failed turns reject rather than projecting
   `stop: "refused"`. `AgentsHub.parseRefusal` returns `null` for a plain `Error`, a
   `TypeError`, `null` or an object without string `code` and `message`.
@@ -330,9 +336,12 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `omp-structured-shot`. `claude` classifies structured auth errors to sanitized
   `HOST_AUTH_UNAVAILABLE` (fixture-verified; CLI absent locally). Observed hosts
   that return generic `PROTOCOL_ERROR` (`omp` ACP, about 2 ms), `TIMEOUT` (`codex`,
-  80–90 s), or deterministic `HOST_AUTH_UNAVAILABLE` (`pi`), plus `dsh` probing
-  `HostAuthStatus::Ready` while an agentic turn returns `PROTOCOL_ERROR` with 0 frames,
-  remain honestly classified without auth-text guessing, timeout reclassification or
+  80–90 s), or deterministic `HOST_AUTH_UNAVAILABLE` (`pi`), plus `dsh` probes
+  reporting `Unobserved` (with `omp-rpc` probes reporting `Ready`, `codex` account-read
+  probes reporting `Ready`, `Unavailable` on `HOST_AUTH_UNAVAILABLE`, or `Unobserved`
+  and mapping HTTP `401`/`403` to `HOST_AUTH_UNAVAILABLE`, and `acp`, `claude`,
+  `pi-rpc` and `omp-structured-shot` probes reporting `Unobserved`), remain honestly
+  classified without auth-text guessing, timeout reclassification or
   credential-file inspection.
   `Driver::structured_shot_support()` has exactly one field. No `DriverId` branch
   or per-profile `required_capabilities()` comparison may replace binding and
@@ -340,7 +349,13 @@ fixture test plans and raw measurement logs live with the code or local evidence
 - **Profile binding routing and read-only catalog.** Every profile-scoped
   operation resolves the verified binding first, then the registered transport
   driver, then profile admission. `list_models` resolves only the verified host
-  catalog binding and `Driver::supports_catalog(source)`.
+  catalog binding: hub CLI sources (`kimi_provider_list`, `opencode_models`,
+  `cli_recipe`) execute driver-independently in the hub; driver sources resolve
+  the registered transport driver's `Driver::supports_catalog(source)` with
+  fallback to non-empty declared `recipes` where the manifest permits; unbound
+  catalogs follow the unbound tier/reason refusal path. `Manifest::validate`
+  rejects non-empty `recipes` on `kimi_provider_list`/`opencode_models` and an
+  empty `cli_recipe`.
 - **Resume and MCP injection.** `SessionOptions.resume` is validated as 1 to 512
   ASCII graphic bytes (`0x21..=0x7e`) and never echoed. Hub/driver admission
   validates `SessionOptions.mcp_servers` as a list of at most 16 unique
@@ -415,8 +430,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   (never `host_managed` or `harness_id`), independent of `customizable` — so a
   read-only `catalog` (`customizable: false`, e.g. `codex`) or a `default_only`
   catalog (e.g. `dsh`) still supplies `provider`; with no catalog, a
-  `session_advertised`/`unavailable` `catalogTier`, or no known real provider ID,
-  callers pass `model_id` only (omit `provider`) or omit `model` for the runtime
+  `session_advertised`/`unavailable` `catalogTier`, a `host_managed`-only catalog,
+  or no known real provider ID, callers pass `model_id` only (omit `provider`) or
+  omit `model` for the runtime
   default. Model and provider override admission is decoupled from
   `ModelCatalog.customizable`, while workbench `api`/`baseUrl` overrides stay gated
   by `customizable && customize()`.
@@ -493,11 +509,14 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `PiRpcAvailableModels` (`pi_rpc_available_models`), `DshDumpConfig`
   (`dsh_dump_config`) and `CliRecipe` (`cli_recipe`).
   `CatalogSource::is_cli()` is true for `kimi_provider_list`, `opencode_models` and
-  `cli_recipe`: hub `list_models` executes these hub-side without a driver (running
-  declared `recipes` in order until one yields non-empty providers and reporting
-  `source = cli_recipe` when `recipes` are used; with empty `recipes` running the
-  built-in `kimi`/`opencode` commands, or refusing `no_recipe` for empty
-  `cli_recipe`). For non-CLI driver sources, `list_models` calls
+  `cli_recipe`: hub `list_models` executes these hub-side without a driver.
+  `Manifest::validate` (invoked by `Manifest::parse`) rejects non-empty `recipes`
+  on `kimi_provider_list`/`opencode_models` (`<source> does not accept declarative
+  recipes`) and an empty `cli_recipe` (`cli_recipe requires at least one recipe`),
+  so `kimi_provider_list`/`opencode_models` run their built-in `kimi`/`opencode`
+  commands, and `cli_recipe` runs its non-empty declared `recipes` in order until
+  one yields non-empty providers, reporting `source = cli_recipe`. For non-CLI
+  driver sources, `list_models` calls
   `driver.list_models` on the catalog binding's transport driver when
   `driver.supports_catalog(source)` is true (returning non-`Unsupported` refusals
   as-is and falling through on `Unsupported`); otherwise it falls back to declared
@@ -530,12 +549,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `catalogSource: Some("dsh_dump_config")`. `omp --mode acp` has no ACP model
   listing and `omp` headless catalogs use
   the `omp-rpc` `omp_rpc_available_models` recipe (which returns
-  `ModelCatalog::customizable`); `codex_model_list` and the built-in no-`recipes`
-  CLI paths of `kimi_provider_list` and `opencode_models` (`recipes.is_empty()`)
-  return `ModelCatalog::readonly` with
+  `ModelCatalog::customizable`); `codex_model_list` and the built-in CLI paths of
+  `kimi_provider_list` and `opencode_models` return `ModelCatalog::readonly` with
   `readonly_reason::RUNTIME_MANAGED_DESTINATION` (`runtime_managed_destination`).
-  Declared non-empty CLI `recipes` on those sources (and driver-source fallback
-  `recipes`) instead report `source = cli_recipe` with recipe customizability
+  Declared non-empty `cli_recipe` `recipes` (and permitted driver-source fallback
+  `recipes`, such as `pi`) report `source = cli_recipe` with recipe customizability
   (`host_managed` -> readonly `host_managed_destination`; `real` -> customizable).
   `ProviderKind` is `Real` (`"real"`) or `HostManaged` (`"host_managed"`):
   `ProviderInfo::host_managed` fixes `id = "host_managed"`
@@ -607,7 +625,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `protocol_has_no_listing()`, else `(Unavailable, Some(NoRecipe), None)`.
   `catalog_available` (`AdaptationView.catalogAvailable`) is derived strictly as
   `catalog_tier == CatalogTier::Catalog`, and `catalog_source` is `None` for
-  `unavailable` and `session_advertised` tiers.
+  `unavailable` and `session_advertised` tiers. Consumers should prefer
+  `catalog_tier` (`catalog` or `default_only`) or `catalog_source != null`
+  (`catalogSource != null`) over `catalog_available`/`catalogAvailable` alone,
+  because `default_only` catalogs resolve via `list_models` even though
+  `catalog_available` is `false`.
   `Unobserved` is declared but unconfirmed, never a failure: hard probe failures
   remain `ProbeFailed` / `discovery_probe_failed`, untrusted files remain
   `ProbeFailed` / `untrusted_file`, and probe refusals remain `Refused`. A
@@ -676,6 +698,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   - `.agents/adr/implemented/architecture/2026-12-20-structured-shot-kernel.md`
   - `.agents/adr/implemented/architecture/2026-12-21-host-auth-model-selection-and-caret-ranges.md`
   - `.agents/adr/implemented/architecture/2026-12-21-release-010-root-cause-kernel.md`
+  - `.agents/adr/implemented/architecture/2026-12-24-layered-model-discovery-and-host-managed-providers.md`
 
 ## Change obligations
 

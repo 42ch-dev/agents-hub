@@ -78,11 +78,11 @@ Use optional `ContractView.binding` when a host declares more than one binding f
 
 ## Choose a profile and turn request
 
-`ContractView.profile` is required and takes `"agentic"`, `"pure_reasoning"`, or `"structured_shot"`. A `TurnRequestView` carries `prompt` (required), optional `profile`, optional `consent` (`{ provider, modelId, api, baseUrl }`), and optional `outputSchema`.
+`ContractView.profile` is required and takes `"agentic"`, `"pure_reasoning"`, or `"structured_shot"`. A `TurnRequestView` carries `prompt` (required), optional `profile`, optional `consent` (`{ provider, modelId, api, baseUrl }`), optional `outputSchema`, and optional `instructions` (`string | null`, `pure_reasoning` only).
 
-- On `agentic` sessions, pass `{ prompt }`. Supplying `consent` or `outputSchema` throws `INVALID_INPUT`.
-- On `structured_shot` sessions, pass `{ prompt, outputSchema }`. `outputSchema` is required, `consent` throws `INVALID_INPUT`, and there is no request-level deadline field.
-- On `pure_reasoning` sessions, pass `{ prompt, consent }`. Plain-text prompts are accepted, while a blank prompt throws `INVALID_INPUT`. Missing or blank consent fields throw `CONSENT_MISSING`. In the prelude seal, `baseUrl` must match the session's model base URL exactly. Omitted `outputSchema` defaults to JSON `null`. The sealed 8-step prelude check runs before any prompt write and fails closed on mismatch.
+- On `agentic` sessions, pass `{ prompt }`. Supplying `consent`, `outputSchema`, or `instructions` throws `INVALID_INPUT`.
+- On `structured_shot` sessions, pass `{ prompt, outputSchema }`. `outputSchema` is required, `consent` or `instructions` throws `INVALID_INPUT`, and there is no request-level deadline field.
+- On `pure_reasoning` sessions, pass `{ prompt, consent }`. Plain-text prompts are accepted, while a blank prompt throws `INVALID_INPUT`. Missing or blank consent fields throw `CONSENT_MISSING`. Optional `instructions` supplies caller instructions for the pure-reasoning frame: omitted or `null` sends an empty wire string (`""`). In the prelude seal, `baseUrl` must match the session's model base URL exactly. Omitted `outputSchema` defaults to JSON `null`. The sealed 8-step prelude check runs before any prompt write and fails closed on mismatch.
 
 If `request.profile` is present and differs from the session's bound profile, `session.turn` throws `INVALID_INPUT`. See [concepts and security](concepts-and-security.md) for profile support levels and the PureReasoning seal contract.
 
