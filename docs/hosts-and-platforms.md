@@ -108,12 +108,21 @@ refusals: it stays editable per `destinationFieldEditable("modelId")` (Real mode
 `agentic`/`structured_shot`, no open/opening/closing session, and binding
 `supportsModelSelection`) even with no catalog (`catalogAvailable === false`), a
 read-only catalog, or an `UNSUPPORTED` catalog refusal. Manual `provider` override
-additionally requires `supportsModelProvider` and a loaded `catalog` or
-`default_only` (`catalogTier === "catalog"` or `"default_only"`) catalog without
-refusal that has a surviving `kind === "real"` provider (never `host_managed` or
-`harnessId`), independent of `customizable` — so read-only `codex` and `dsh` allow
-provider override, while it is not offered on absent, `session_advertised`/
-`unavailable`, or refused catalogs. `api` and `baseUrl` inputs still
+in the workbench additionally requires `supportsModelProvider` and, when a catalog
+is loaded, at least one surviving `kind === "real"` provider row — independent of
+`customizable`, `catalogAvailable`/`catalogTier`, and `catalogRefusal`. Read-only
+`catalog` catalogs (such as `codex`) and `default_only` catalogs (such as `dsh`)
+with real providers allow provider override, and so do absent,
+`session_advertised`/`unavailable`, or refused catalogs where no catalog is loaded;
+a loaded `host_managed`-only catalog does not. `effectiveProviderOverride` forwards
+any trimmed non-blank typed provider id other than `"host_managed"` — including
+unknown ids or `harnessId` when typed — without requiring catalog membership, and
+omits `provider` for `"host_managed"` or a `host_managed`-only catalog. Callers
+should pass a real provider id when they have one, never pass `"host_managed"`, and
+omit `provider` when the catalog is `host_managed`-only or marks that provider
+`host_managed`; kernel admission requires `supports_model_provider` and a
+`safe_catalog_name`-valid provider id rather than catalog membership, and the
+driver adjudicates the model/provider pair. `api` and `baseUrl` inputs still
 require `customizable && customize()`. It displays a
 binding selector when more than one binding owns the active profile, per-binding
 `hostAuth` badges, the `PermissionMode::Default` (`default`) policy option alongside
