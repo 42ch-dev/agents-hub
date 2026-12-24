@@ -48,13 +48,7 @@ export function Console(props: { store: WorkbenchStore }) {
   );
 
   function modelOverrideNote(): string | null {
-    if (
-      selectedRuntime() === null ||
-      consoleDisabled() ||
-      store.catalogLoading() ||
-      store.catalogRefusal() !== null ||
-      store.catalog() === null
-    ) {
+    if (selectedRuntime() === null || consoleDisabled()) {
       return null;
     }
     const profile = store.profile();
