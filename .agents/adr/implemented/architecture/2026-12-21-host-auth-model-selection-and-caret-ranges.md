@@ -98,13 +98,15 @@ ignoring it.
 `ContractView.model` on both `Agentic` and `StructuredShot` sessions; reject
 `model` with `INVALID_INPUT` only on `PureReasoning`. `supports_model_selection()`
 returns `true` for `codex`, `omp-structured-shot`, `dsh`, `claude`, `acp`, and
-`pi-rpc`, and `false` for `omp-rpc` (`opencode`/`kimi` ACP `configOptions`
-selection is deferred). The `Session::advertised_models()` and
-`Session::current_model()` default-method contract is defined by Track A (the
-NSHM `Session` class exposes camelCase `advertisedModels()` and
-`currentModel()`) and is not implemented on this branch; per-driver catalog
-wiring remains deferred. `provider` is an optional exact catalog provider id;
-`None` means the runtime default. Codex catalogs obtain real host provider IDs
+`pi-rpc`, and `false` for `omp-rpc`. `acp` applies the session-advertised model
+config option via `session/set_config_option` and refuses `UNSUPPORTED` when no
+model option is advertised. The `Session::advertised_models()` and
+`Session::current_model()` catalog/current-model advertisement contract is
+defined by `.agents/adr/implemented/architecture/2026-12-24-layered-model-discovery-and-host-managed-providers.md`
+(Decision section 6, "Session-advertised models"; the NSHM `Session` class
+exposes camelCase `advertisedModels()` and `currentModel()`), and per-driver
+catalog wiring remains deferred. `provider` is an optional exact catalog provider
+id; `None` means the runtime default. Codex catalogs obtain real host provider IDs
 from `modelProvider/list` plus paginated `model/list`, with a `-32601` fallback to
 `config/read`; no synthetic `codex` provider is emitted. `ProfileBindingAdaptation`
 and NSHM `ProfileBindingView` carry
@@ -144,10 +146,14 @@ but Cargo applications already pin resolved versions in `Cargo.lock`, while exac
 pins in a published library crate force version conflicts on downstream consumers.
 Rejected in favor of SemVer caret ranges with CI checks.
 
-**Enable ACP `configOptions` model selection now.** Doing so for `opencode` and
-`kimi` would expand scope onto unstable/session-bound ACP configuration flows.
-Deferred beyond this release; `acp` returns `true` for `supports_model_selection()`
-and relies on the `Session::advertised_models()`/`current_model()` defaults.
+**Keep ACP `configOptions` model selection deferred.** Deferring the
+session-advertised model config option would leave `acp` unable to carry a model
+override for `opencode` and `kimi`. Rejected: `acp` applies the session-advertised
+model config option via `session/set_config_option` and refuses `UNSUPPORTED`
+when no model option is advertised; the `Session::advertised_models()` /
+`current_model()` catalog/current-model advertisement remains deferred per
+`.agents/adr/implemented/architecture/2026-12-24-layered-model-discovery-and-host-managed-providers.md`
+(Decision section 6, "Session-advertised models").
 
 ## Consequences
 

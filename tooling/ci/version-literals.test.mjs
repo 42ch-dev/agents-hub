@@ -284,6 +284,32 @@ test('comment detection keeps derefs and JS private fields in scope while skippi
   }
 });
 
+test('V5 flags no-space repeated, indexed, and numeric tuple deref assignments', () => {
+  const dir = makeFixtureRepo();
+  try {
+    writeFileSync(
+      join(dir, 'crates/agents-hub/src/deref.rs'),
+      [
+        `**slot = "${ver(1, 2, 3)}";`,
+        `*slots[i] = "${ver(1, 2, 4)}";`,
+        `*ptr.0 = "${ver(1, 2, 5)}";`,
+        `* slots[i] = "${ver(1, 2, 6)}";`,
+        `* ptr.0 = "${ver(1, 2, 7)}";`,
+        '',
+      ].join('\n'),
+    );
+    const v5 = checkVersionLiterals(dir).filter((v) => v.startsWith('V5:'));
+    assert.equal(v5.length, 5, v5.join('\n'));
+    assert.ok(v5.some((v) => v.includes('deref.rs:1:') && v.includes(ver(1, 2, 3))));
+    assert.ok(v5.some((v) => v.includes('deref.rs:2:') && v.includes(ver(1, 2, 4))));
+    assert.ok(v5.some((v) => v.includes('deref.rs:3:') && v.includes(ver(1, 2, 5))));
+    assert.ok(v5.some((v) => v.includes('deref.rs:4:') && v.includes(ver(1, 2, 6))));
+    assert.ok(v5.some((v) => v.includes('deref.rs:5:') && v.includes(ver(1, 2, 7))));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('skips block-comment continuation lines containing ; = ( while checking Rust derefs', () => {
   const dir = makeFixtureRepo();
   try {

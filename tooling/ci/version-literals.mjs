@@ -67,17 +67,17 @@ function loadLiveVersions(root) {
 }
 
 const RUST_DEREF_ASSIGN =
-  /^\*\s*(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*)\s*(?:<<=|>>=|[+\-*/%&|^]?=(?!=))/;
+  /^\*+\s*(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z0-9_]+(?:\s*\([^)]*\))?|\s*\[[^\]]*\])*)\s*(?:<<=|>>=|[+\-*/%&|^]?=(?!=))/;
 
 function isCommentLine(line) {
   const trimmed = line.trim();
   if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*/')) {
     return true;
   }
-  if (trimmed === '*') return true;
-  if (trimmed.startsWith('* ')) {
+  if (trimmed.startsWith('*')) {
+    if (trimmed === '*') return true;
     // Block-comment continuation, unless it is a Rust deref assignment.
-    return !RUST_DEREF_ASSIGN.test(trimmed);
+    return /^\*\s/.test(trimmed) && !RUST_DEREF_ASSIGN.test(trimmed);
   }
   if (trimmed.startsWith('#')) {
     if (trimmed.startsWith('#[') || trimmed.startsWith('#![')) return false;
