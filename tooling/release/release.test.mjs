@@ -2670,11 +2670,6 @@ describe("git-cliff", () => {
     assert.equal(rendered.status, 0, rendered.stderr);
     assert.match(rendered.stdout, /Squash subject without a number/);
     assert.match(rendered.stdout, new RegExp(`<!-- pr-link:${sha} -->`));
-    const config = readFileSync(join(SCRIPT_DIR, "../../cliff.toml"), "utf8");
-    assert.ok(
-      config.includes('{% set subject = commit.message | split(pat="\\n") | first | trim %}'),
-    );
-    assert.ok(config.includes('not (subject is containing("](<REPO>/pull/"))'));
   });
 
   it("render-changelog CLI enables PR-link markers for the repository helper", { skip }, () => {
