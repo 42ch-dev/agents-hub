@@ -53,60 +53,6 @@ fn loopback_wrapper(
     Ok((dir, sidecar, wrapped, handle))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::OmpRpcLoopbackConfig;
-
-    fn config(url: &str) -> OmpRpcLoopbackConfig {
-        OmpRpcLoopbackConfig {
-            provider: "loopback".to_owned(),
-            model_id: "loopback-model".to_owned(),
-            api: "openai-completions".to_owned(),
-            base_url: url.to_owned(),
-        }
-    }
-
-    #[test]
-    fn loopback_validation_checks_strict_host_and_port() {
-        for url in [
-            "http://127.0.0.1/v1",
-            "http://127.0.0.1:43117/v1",
-            "http://localhost:8080/v1",
-            "http://[::1]:8080/v1",
-            "https://[::1]:443/v1#frag",
-        ] {
-            config(url)
-                .validate()
-                .unwrap_or_else(|_| panic!("expected loopback {url:?}"));
-        }
-        for url in [
-            "",
-            "example.com",
-            "ftp://127.0.0.1/v1",
-            "http://127.0.0.1.evil.example/v1",
-            "http://user@127.0.0.1/v1",
-            "http://127.0.0.1:99999/v1",
-            "http://127.0.0.1:0/v1",
-            "http://127.0.0.1:abc/v1",
-            "http://[::2]/v1",
-            " https://127.0.0.1/v1",
-            "https://127.0.0.1/v1\n",
-        ] {
-            assert_eq!(
-                config(url).validate().err().map(|error| error.code),
-                Some(agents_hub::Refusal::InvalidInput),
-                "{url:?}"
-            );
-        }
-        let mut blank = config("http://127.0.0.1/v1");
-        blank.provider = " ".to_owned();
-        assert_eq!(
-            blank.validate().err().map(|error| error.code),
-            Some(agents_hub::Refusal::InvalidInput)
-        );
-    }
-}
-
 /// Explicit provider selection for a loopback-only omp RPC session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmpRpcLoopbackConfig {
@@ -512,5 +458,59 @@ impl Driver for OmpRpcLoopbackDriver {
         Ok(Box::new(GuardedSession::new(inner, dir).with_turn_hook(
             move |request| rewrite_sidecar_for_turn(sidecar_for_turn.clone(), request),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OmpRpcLoopbackConfig;
+
+    fn config(url: &str) -> OmpRpcLoopbackConfig {
+        OmpRpcLoopbackConfig {
+            provider: "loopback".to_owned(),
+            model_id: "loopback-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: url.to_owned(),
+        }
+    }
+
+    #[test]
+    fn loopback_validation_checks_strict_host_and_port() {
+        for url in [
+            "http://127.0.0.1/v1",
+            "http://127.0.0.1:43117/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+            "https://[::1]:443/v1#frag",
+        ] {
+            config(url)
+                .validate()
+                .unwrap_or_else(|_| panic!("expected loopback {url:?}"));
+        }
+        for url in [
+            "",
+            "example.com",
+            "ftp://127.0.0.1/v1",
+            "http://127.0.0.1.evil.example/v1",
+            "http://user@127.0.0.1/v1",
+            "http://127.0.0.1:99999/v1",
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:abc/v1",
+            "http://[::2]/v1",
+            " https://127.0.0.1/v1",
+            "https://127.0.0.1/v1\n",
+        ] {
+            assert_eq!(
+                config(url).validate().err().map(|error| error.code),
+                Some(agents_hub::Refusal::InvalidInput),
+                "{url:?}"
+            );
+        }
+        let mut blank = config("http://127.0.0.1/v1");
+        blank.provider = " ".to_owned();
+        assert_eq!(
+            blank.validate().err().map(|error| error.code),
+            Some(agents_hub::Refusal::InvalidInput)
+        );
     }
 }
