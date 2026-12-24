@@ -559,7 +559,7 @@ async fn open_core_session(
         .cwd
         .clone()
         .filter(|cwd| !cwd.is_empty())
-        .map_or_else(|| hub_cwd, PathBuf::from);
+        .map_or(hub_cwd, PathBuf::from);
     let cwd = nsh_core::element::blocking(move || agents_hub::canonical_cwd(&cwd_input))
         .await
         .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
