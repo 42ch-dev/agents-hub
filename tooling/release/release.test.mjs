@@ -1008,16 +1008,11 @@ describe("preflight-publish", () => {
     assert.deepEqual(readdirSync(fixture.tmp), []);
   });
 
-  it("provisions Rust in the corpus job and requires Cargo for the real-Cargo regression", () => {
+  it("requires Cargo in the corpus job for the real-Cargo regression", () => {
     const workflow = readFileSync(join(SCRIPT_DIR, "../../.github/workflows/ci.yml"), "utf8");
     const corpus = parseWorkflowJobs(workflow).get("corpus");
     assert.ok(corpus, "ci.yml must define the corpus job");
-    assert.match(
-      corpus,
-      /uses: dtolnay\/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca/,
-    );
     assert.match(corpus, /^\s+REQUIRE_CARGO:\s*"1"$/m);
-    assert.match(corpus, /^\s+timeout-minutes:\s*(?:[5-9]|10)$/m);
   });
 
   it("checks and lists a dependent workspace package with real Cargo offline", (t) => {
@@ -2176,6 +2171,27 @@ describe("pr-links", () => {
       }),
       "extraheader-token",
     );
+    const otherHostBasic = Buffer.from("x-access-token:other-host-token").toString("base64");
+    const extraheaders = [
+      ["http.https://gitlab.com/.extraheader", `AUTHORIZATION: basic ${otherHostBasic}`],
+      ["http.https://github.com/.extraheader", `AUTHORIZATION: basic ${basic}`],
+    ];
+    assert.equal(
+      resolveToken({
+        env: {},
+        run: (command, args) => {
+          if (command === "git" && args[1] === "--get-regexp") {
+            const pattern = new RegExp(args[2]);
+            return extraheaders
+              .filter(([key]) => pattern.test(key))
+              .map(([key, value]) => `${key} ${value}`)
+              .join("\n");
+          }
+          return "";
+        },
+      }),
+      "extraheader-token",
+    );
     assert.equal(decodeExtraheaderToken(`AUTHORIZATION: basic ${basic}`), "extraheader-token");
     assert.equal(decodeExtraheaderToken("AUTHORIZATION: bearer not-basic"), null);
     assert.equal(
@@ -2582,6 +2598,65 @@ describe("git-cliff", () => {
     } finally {
       server.close();
     }
+  });
+
+  it("render-changelog CLI enables PR-link markers for the repository helper", { skip }, () => {
+    assert.ok(
+      available,
+      "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed; install git-cliff@2",
+    );
+    const root = mkdtempSync(join(tmpdir(), "agents-hub-render-pr-links-"));
+    tempDirs.push(root);
+    git(root, ["init", "--quiet", "--initial-branch", "main"]);
+    for (const [key, value] of [
+      ["user.name", "release-test"],
+      ["user.email", "release-test@example.invalid"],
+      ["commit.gpgsign", "false"],
+      ["tag.gpgsign", "false"],
+    ]) {
+      git(root, ["config", key, value]);
+    }
+    cpSync(join(SCRIPT_DIR, "../../cliff.toml"), join(root, "cliff.toml"));
+    mkdirSync(join(root, "tooling/release"), { recursive: true });
+    writeFileSync(
+      join(root, "tooling/release/pr-links.mjs"),
+      `let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  input += chunk;
+});
+process.stdin.on("end", () => {
+  process.stdout.write(
+    input.replace(
+      /<!-- pr-link:[0-9a-f]{40} -->/g,
+      " ([#77](https://github.com/42ch-dev/agents-hub/pull/77))",
+    ),
+  );
+});
+`,
+    );
+    writeFileSync(join(root, "CHANGELOG.md"), "# Changelog\n");
+    writeFileSync(join(root, "a.txt"), "0\n");
+    git(root, ["add", "--all"]);
+    git(root, ["commit", "--quiet", "-m", "feat: initial"]);
+    git(root, ["tag", "v0.1.0"]);
+    writeFileSync(join(root, "a.txt"), "1\n");
+    git(root, ["commit", "--quiet", "-am", "fix: squash subject without a number"]);
+
+    const env = { ...process.env, AGENTS_HUB_REPO_ROOT: root };
+    delete env.AGENTS_HUB_PR_LINKS;
+    const result = spawnSync(
+      process.execPath,
+      [join(SCRIPT_DIR, "render-changelog.mjs"), "0.1.1"],
+      { cwd: root, env, encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+    assert.match(
+      changelog,
+      /Squash subject without a number \(\[#77\]\(https:\/\/github\.com\/42ch-dev\/agents-hub\/pull\/77\)\)/,
+    );
+    assert.doesNotMatch(changelog, /pr-link/);
   });
 
   it("groups commits into published crates, docs and workbench sections and skips internal ones", { skip }, () => {

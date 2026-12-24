@@ -65,7 +65,7 @@ export function resolveToken({ env = process.env, run = runCommand } = {}) {
   }
   for (const args of [
     ["config", "--get-all", "http.https://github.com/.extraheader"],
-    ["config", "--get-regexp", "^http\\..*extraheader"],
+    ["config", "--get-regexp", "^http\\.https://github\\.com/.*extraheader"],
   ]) {
     for (const line of run("git", args).split("\n")) {
       const token = decodeExtraheaderToken(line);

@@ -99,10 +99,11 @@ ignoring it.
 `model` with `INVALID_INPUT` only on `PureReasoning`. `supports_model_selection()`
 returns `true` for `codex`, `omp-structured-shot`, `dsh`, `claude`, `acp`, and
 `pi-rpc`, and `false` for `omp-rpc` (`opencode`/`kimi` ACP `configOptions`
-selection is deferred). `Session::advertised_models()` and
-`Session::current_model()` default methods (mirrored on NSHM `SessionView`)
-carry the session-advertised catalog contract; per-driver catalog wiring remains
-deferred. `provider` is an optional exact catalog provider id;
+selection is deferred). The `Session::advertised_models()` and
+`Session::current_model()` default-method contract is defined by Track A (the
+NSHM `Session` class exposes camelCase `advertisedModels()` and
+`currentModel()`) and is not implemented on this branch; per-driver catalog
+wiring remains deferred. `provider` is an optional exact catalog provider id;
 `None` means the runtime default. Codex catalogs obtain real host provider IDs
 from `modelProvider/list` plus paginated `model/list`, with a `-32601` fallback to
 `config/read`; no synthetic `codex` provider is emitted. `ProfileBindingAdaptation`
