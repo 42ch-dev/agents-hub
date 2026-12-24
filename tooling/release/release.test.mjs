@@ -13,10 +13,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import { spawn, spawnSync } from "node:child_process";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bumpVersion } from "./bump-version.mjs";
+import {
+  applyPrLinks,
+  decodeExtraheaderToken,
+  resolveToken,
+} from "./pr-links.mjs";
 import {
   renderRelease,
   unreleasedBody,
@@ -1002,6 +1008,13 @@ describe("preflight-publish", () => {
     assert.deepEqual(readdirSync(fixture.tmp), []);
   });
 
+  it("requires Cargo in the corpus job for the real-Cargo regression", () => {
+    const workflow = readFileSync(join(SCRIPT_DIR, "../../.github/workflows/ci.yml"), "utf8");
+    const corpus = parseWorkflowJobs(workflow).get("corpus");
+    assert.ok(corpus, "ci.yml must define the corpus job");
+    assert.match(corpus, /^\s+REQUIRE_CARGO:\s*"1"$/m);
+  });
+
   it("checks and lists a dependent workspace package with real Cargo offline", (t) => {
     const root = mkdtempSync(join(tmpdir(), "agents-hub-preflight-real-"));
     tempDirs.push(root);
@@ -1075,6 +1088,11 @@ dep.workspace = true
       encoding: "utf8",
     }).stdout.trim();
     if (!realCargo) {
+      assert.notEqual(
+        process.env.REQUIRE_CARGO,
+        "1",
+        "REQUIRE_CARGO=1 but cargo is not available on PATH",
+      );
       t.skip("cargo is not available on PATH");
       return;
     }
@@ -1997,6 +2015,37 @@ _No user-visible changes._
     assert.doesNotMatch(rendered, /- Curated dep\.\n- New fix\./);
   });
 
+  it("keeps generated groups out of same-named #### subsections in other crate groups", () => {
+    const curated = [
+      "### agents-hub", "", "#### Added", "", "- Curated kernel addition.", "",
+      "#### Fixed", "", "- Curated kernel fix.", "",
+      "### agents-hub-nshm", "", "#### Added", "", "- Curated nshm addition.", "",
+      "#### Fixed", "", "- Curated nshm fix.",
+    ].join("\n");
+    const generated = [
+      "## [0.2.0] - 2026-12-06", "", "### Added", "", "- Generated addition.", "",
+      "### Fixed", "", "- Generated fix.",
+    ].join("\n");
+    const rendered = withCuratedBody(generated, "0.2.0", {
+      body: curated,
+      date: "2026-12-06",
+    });
+    assert.match(
+      rendered,
+      /### agents-hub\n\n#### Added\n\n- Curated kernel addition\.\n\n#### Fixed\n\n- Curated kernel fix\./,
+    );
+    assert.match(
+      rendered,
+      /### agents-hub-nshm\n\n#### Added\n\n- Curated nshm addition\.\n\n#### Fixed\n\n- Curated nshm fix\./,
+    );
+    assert.match(
+      rendered,
+      /\n\n### Added\n\n- Generated addition\.\n\n### Fixed\n\n- Generated fix\.\n?$/,
+    );
+    assert.doesNotMatch(rendered, /#### Added\n\n[^#]*- Generated addition/);
+    assert.doesNotMatch(rendered, /#### Fixed\n\n[^#]*- Generated fix/);
+  });
+
   it("keeps distinct curated entries whose text shares a prefix", () => {
     const rendered = withCuratedBody(null, "0.2.0", {
       body: "- Fix authentication",
@@ -2004,6 +2053,32 @@ _No user-visible changes._
       date: "2026-12-06",
     });
     assert.match(rendered, /- Fix authentication\n\n- Fix authentication bypass/);
+  });
+
+  it("replaces unlinked squash markers with /pull/N links and drops unresolved markers", async () => {
+    const linkedSha = "83ce24a72dea7e721330776cb36628b0df0fd9ed";
+    const unknownSha = "1".repeat(40);
+    const text = [
+      `- Harden release automation.<!-- pr-link:${linkedSha} -->`,
+      `- Already linked ([#71](https://github.com/42ch-dev/agents-hub/pull/71))`,
+      `- No PR yet<!-- pr-link:${unknownSha} -->`,
+      "",
+    ].join("\n");
+    const looked = [];
+    const result = await applyPrLinks(text, {
+      repo: "42ch-dev/agents-hub",
+      lookup: async (sha) => {
+        looked.push(sha);
+        return sha === linkedSha ? 72 : null;
+      },
+    });
+    assert.deepEqual(looked, [linkedSha, unknownSha]);
+    assert.match(
+      result,
+      /- Harden release automation\. \(\[#72\]\(https:\/\/github\.com\/42ch-dev\/agents-hub\/pull\/72\)\)/,
+    );
+    assert.match(result, /- No PR yet\n/);
+    assert.doesNotMatch(result, /pr-link/);
   });
 
   it("merges bullets tightly without double blank lines, triple newlines, duplicate bullets, or empty groups", () => {
@@ -2053,6 +2128,149 @@ _No user-visible changes._
     );
     assert.equal(rendered.includes("\n\n\n"), false);
     assert.equal(rendered.includes("### EmptyGroup"), false);
+  });
+});
+
+describe("pr-links", () => {
+  it("resolves a token from env, gh auth, then a git credential extraheader", () => {
+    assert.equal(
+      resolveToken({
+        env: { GITHUB_TOKEN: "env-token", GH_TOKEN: "gh-env-token" },
+        run: () => {
+          throw new Error("should not invoke external commands");
+        },
+      }),
+      "env-token",
+    );
+    assert.equal(
+      resolveToken({
+        env: { GH_TOKEN: "gh-env-token" },
+        run: () => {
+          throw new Error("should not invoke external commands");
+        },
+      }),
+      "gh-env-token",
+    );
+    assert.equal(
+      resolveToken({
+        env: {},
+        run: (command) => (command === "gh" ? "gh-cli-token\n" : ""),
+      }),
+      "gh-cli-token",
+    );
+    const basic = Buffer.from("x-access-token:extraheader-token").toString("base64");
+    assert.equal(
+      resolveToken({
+        env: {},
+        run: (command, args) => {
+          if (command === "git" && args.includes("--get-all")) {
+            return `AUTHORIZATION: basic ${basic}\n`;
+          }
+          return "";
+        },
+      }),
+      "extraheader-token",
+    );
+    const otherHostBasic = Buffer.from("x-access-token:other-host-token").toString("base64");
+    const extraheaders = [
+      ["http.https://gitlab.com/.extraheader", `AUTHORIZATION: basic ${otherHostBasic}`],
+      ["http.https://github.com/.extraheader", `AUTHORIZATION: basic ${basic}`],
+    ];
+    assert.equal(
+      resolveToken({
+        env: {},
+        run: (command, args) => {
+          if (command === "git" && args[1] === "--get-regexp") {
+            const pattern = new RegExp(args[2]);
+            return extraheaders
+              .filter(([key]) => pattern.test(key))
+              .map(([key, value]) => `${key} ${value}`)
+              .join("\n");
+          }
+          return "";
+        },
+      }),
+      "extraheader-token",
+    );
+    assert.equal(decodeExtraheaderToken(`AUTHORIZATION: basic ${basic}`), "extraheader-token");
+    assert.equal(decodeExtraheaderToken("AUTHORIZATION: bearer not-basic"), null);
+    assert.equal(
+      decodeExtraheaderToken(
+        `AUTHORIZATION: basic ${Buffer.from("x-access-token").toString("base64")}`,
+      ),
+      null,
+    );
+    assert.equal(
+      resolveToken({
+        env: {},
+        run: () => "",
+      }),
+      null,
+    );
+  });
+
+  it("fails soft and omits the marker when a lookup throws", async () => {
+    const sha = "3".repeat(40);
+    const warnings = [];
+    const originalError = console.error;
+    console.error = (...args) => warnings.push(args.join(" "));
+    try {
+      const result = await applyPrLinks(`- Entry<!-- pr-link:${sha} -->\n`, {
+        repo: "42ch-dev/agents-hub",
+        lookup: async () => {
+          const error = new Error("boom");
+          error.status = 502;
+          throw error;
+        },
+      });
+      assert.equal(result, "- Entry\n");
+      assert.doesNotMatch(result, /pr-link/);
+      assert.match(warnings.join("\n"), new RegExp(`${sha}.*HTTP 502`));
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  it("exits 0 and omits the marker when the PR lookup returns non-2xx", async () => {
+    const sha = "2".repeat(40);
+    const server = createServer((_request, response) => {
+      response.writeHead(500, { "content-type": "application/json" });
+      response.end("{}");
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address();
+      const result = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [join(SCRIPT_DIR, "pr-links.mjs")], {
+          env: {
+            ...process.env,
+            GITHUB_REPOSITORY: "42ch-dev/agents-hub",
+            GITHUB_API_URL: `http://127.0.0.1:${port}`,
+            GITHUB_TOKEN: "fixture-token",
+            GH_TOKEN: "",
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        child.on("error", reject);
+        child.on("close", (status) => resolve({ status, stdout, stderr }));
+        child.stdin.end(`- Entry<!-- pr-link:${sha} -->\n`);
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, "- Entry\n");
+      assert.doesNotMatch(result.stdout, /pr-link/);
+      assert.match(result.stderr, new RegExp(`${sha}.*HTTP 500`));
+      assert.doesNotMatch(result.stderr, /fixture-token/);
+    } finally {
+      server.close();
+    }
   });
 });
 
@@ -2297,6 +2515,148 @@ describe("git-cliff", () => {
     assert.doesNotMatch(rendered.stdout, /One/);
     assert.doesNotMatch(rendered.stdout, /Bump version to/);
     assert.doesNotMatch(rendered.stdout, /Merge plan integration/);
+  });
+
+  it("resolves /pull links for squash commits without (#N) through the cliff postprocessor", { skip }, async () => {
+    assert.ok(
+      available,
+      "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed; install git-cliff@2",
+    );
+    const server = createServer((request, response) => {
+      if (
+        /^\/repos\/42ch-dev\/agents-hub\/commits\/[0-9a-f]{40}\/pulls$/.test(
+          request.url ?? "",
+        )
+      ) {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify([{ number: 72 }]));
+        return;
+      }
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end("[]");
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address();
+      const root = mkdtempSync(join(tmpdir(), "agents-hub-cliff-pr-"));
+      tempDirs.push(root);
+      git(root, ["init", "--quiet", "--initial-branch", "main"]);
+      for (const [key, value] of [
+        ["user.name", "release-test"],
+        ["user.email", "release-test@example.invalid"],
+        ["commit.gpgsign", "false"],
+        ["tag.gpgsign", "false"],
+      ]) {
+        git(root, ["config", key, value]);
+      }
+      mkdirSync(join(root, "tooling/release"), { recursive: true });
+      cpSync(
+        join(SCRIPT_DIR, "pr-links.mjs"),
+        join(root, "tooling/release/pr-links.mjs"),
+      );
+      writeFileSync(join(root, "a.txt"), "0\n");
+      git(root, ["add", "a.txt"]);
+      git(root, ["commit", "--quiet", "-m", "feat: initial"]);
+      git(root, ["tag", "v0.1.0"]);
+      writeFileSync(join(root, "a.txt"), "1\n");
+      git(root, ["commit", "--quiet", "-am", "fix: squash subject without a number"]);
+
+      const rendered = await new Promise((resolve, reject) => {
+        const child = spawn(
+          "git-cliff",
+          ["--config", join(SCRIPT_DIR, "../../cliff.toml"), "--tag", "v0.1.1", "--unreleased"],
+          {
+            cwd: root,
+            env: {
+              ...process.env,
+              AGENTS_HUB_PR_LINKS: "1",
+              GITHUB_REPOSITORY: "42ch-dev/agents-hub",
+              GITHUB_API_URL: `http://127.0.0.1:${port}`,
+              GITHUB_TOKEN: "fixture-token",
+              GH_TOKEN: "",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        child.on("error", reject);
+        child.on("close", (status) => resolve({ status, stdout, stderr }));
+      });
+      assert.equal(rendered.status, 0, rendered.stderr);
+      assert.match(
+        rendered.stdout,
+        /Squash subject without a number \(\[#72\]\(https:\/\/github\.com\/42ch-dev\/agents-hub\/pull\/72\)\)/,
+      );
+      assert.doesNotMatch(rendered.stdout, /pr-link/);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("render-changelog CLI enables PR-link markers for the repository helper", { skip }, () => {
+    assert.ok(
+      available,
+      "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed; install git-cliff@2",
+    );
+    const root = mkdtempSync(join(tmpdir(), "agents-hub-render-pr-links-"));
+    tempDirs.push(root);
+    git(root, ["init", "--quiet", "--initial-branch", "main"]);
+    for (const [key, value] of [
+      ["user.name", "release-test"],
+      ["user.email", "release-test@example.invalid"],
+      ["commit.gpgsign", "false"],
+      ["tag.gpgsign", "false"],
+    ]) {
+      git(root, ["config", key, value]);
+    }
+    cpSync(join(SCRIPT_DIR, "../../cliff.toml"), join(root, "cliff.toml"));
+    mkdirSync(join(root, "tooling/release"), { recursive: true });
+    writeFileSync(
+      join(root, "tooling/release/pr-links.mjs"),
+      `let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  input += chunk;
+});
+process.stdin.on("end", () => {
+  process.stdout.write(
+    input.replace(
+      /<!-- pr-link:[0-9a-f]{40} -->/g,
+      " ([#77](https://github.com/42ch-dev/agents-hub/pull/77))",
+    ),
+  );
+});
+`,
+    );
+    writeFileSync(join(root, "CHANGELOG.md"), "# Changelog\n");
+    writeFileSync(join(root, "a.txt"), "0\n");
+    git(root, ["add", "--all"]);
+    git(root, ["commit", "--quiet", "-m", "feat: initial"]);
+    git(root, ["tag", "v0.1.0"]);
+    writeFileSync(join(root, "a.txt"), "1\n");
+    git(root, ["commit", "--quiet", "-am", "fix: squash subject without a number"]);
+
+    const env = { ...process.env, AGENTS_HUB_REPO_ROOT: root };
+    delete env.AGENTS_HUB_PR_LINKS;
+    const result = spawnSync(
+      process.execPath,
+      [join(SCRIPT_DIR, "render-changelog.mjs"), "0.1.1"],
+      { cwd: root, env, encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+    assert.match(
+      changelog,
+      /Squash subject without a number \(\[#77\]\(https:\/\/github\.com\/42ch-dev\/agents-hub\/pull\/77\)\)/,
+    );
+    assert.doesNotMatch(changelog, /pr-link/);
   });
 
   it("groups commits into published crates, docs and workbench sections and skips internal ones", { skip }, () => {

@@ -798,11 +798,16 @@ jobs:
   # tooling tests for the narrow allowlist and drift guard.
   corpus:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The release suite runs the offline real-Cargo preflight regression;
+      # provision Cargo so that test never skips.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24.18.1
@@ -826,6 +831,9 @@ jobs:
         env:
           # Without the binary the git-cliff range test would skip; fail instead.
           REQUIRE_GIT_CLIFF: "1"
+          # The corpus job provisions Rust; the real-Cargo preflight test must
+          # run rather than skip.
+          REQUIRE_CARGO: "1"
         run: node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/ci/version-literals.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh

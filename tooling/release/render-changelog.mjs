@@ -13,7 +13,7 @@
  * @module tooling/release/render-changelog
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -320,28 +320,8 @@ function mergeGenerated(curated, generated) {
     let lines = merged.split("\n");
     const groupStart = lines.indexOf(heading);
     if (groupStart === -1) {
-      // A generated `### Added` group can target a curated `#### Added`
-      // subsection under a crate heading.
-      const subsectionHeading = heading.replace(/^### /, "#### ");
-      const subsectionStart = lines.indexOf(subsectionHeading);
-      if (subsectionStart !== -1) {
-        const subsectionEnd =
-          lines.findIndex(
-            (line, index) =>
-              index > subsectionStart &&
-              (line.startsWith("#### ") || line.startsWith("### ")),
-          ) ?? lines.length;
-        const end = subsectionEnd === -1 ? lines.length : subsectionEnd;
-        const known = new Set(
-          groupEntries(lines.slice(subsectionStart + 1, end).join("\n").trim()),
-        );
-        const fresh = freshEntries(body, known);
-        if (fresh.length > 0) {
-          lines = insertEntries(lines, subsectionStart, end, fresh);
-          merged = lines.join("\n");
-        }
-        continue;
-      }
+      // A generated top-level group never borrows a same-named `####`
+      // subsection from another group; append it as its own section.
       const rendered = [];
       const preambleFresh = freshEntries(preamble, new Set());
       if (preambleFresh.length > 0) {
@@ -572,10 +552,14 @@ function main(argv) {
     let header = null;
     let section = null;
     if (!preserved) {
+      const cliffEnv = { ...process.env };
+      if (existsSync(join(root, "tooling/release/pr-links.mjs"))) {
+        cliffEnv.AGENTS_HUB_PR_LINKS = "1";
+      }
       const cliff = spawnSync(
         "git-cliff",
         ["--tag", `v${version}`, "--unreleased", "-o", renderPath],
-        { cwd: root, encoding: "utf8", stdio: ["ignore", "inherit", "inherit"] },
+        { cwd: root, env: cliffEnv, encoding: "utf8", stdio: ["ignore", "inherit", "inherit"] },
       );
       if (cliff.error) {
         console.error(`render-changelog: git-cliff failed: ${cliff.error.message}`);
