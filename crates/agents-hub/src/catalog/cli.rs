@@ -197,16 +197,14 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
     }
     Ok(grouped
         .into_iter()
-        .map(|(id, (base_url, models))| ProviderInfo {
-            id,
-            models: models
-                .into_iter()
-                .map(|model_id| ModelInfo {
-                    model_id,
-                    api: None,
-                    base_url: base_url.clone(),
-                })
-                .collect(),
+        .map(|(id, (base_url, models))| {
+            ProviderInfo::new(
+                id,
+                models
+                    .into_iter()
+                    .map(|model_id| ModelInfo::new(model_id, None, base_url.clone()))
+                    .collect(),
+            )
         })
         .collect())
 }
@@ -257,13 +255,9 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
                 .remove(&id)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|model_id| ModelInfo {
-                    model_id,
-                    api: None,
-                    base_url: None,
-                })
+                .map(|model_id| ModelInfo::new(model_id, None, None))
                 .collect();
-            ProviderInfo { id, models }
+            ProviderInfo::new(id, models)
         })
         .collect())
 }

@@ -6,7 +6,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{CatalogSource, SessionProfile, Transport};
+use crate::{CatalogSource, ProviderKind, SessionProfile, Transport};
 
 /// A versioned collection of declarative harness entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +70,45 @@ pub struct CatalogBinding {
     pub binding: String,
     /// Closed catalog recipe vocabulary.
     pub source: CatalogSource,
+    /// Ordered declarative CLI recipes tried in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipes: Vec<CliRecipe>,
+}
+
+/// One ordered declarative CLI catalog recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct CliRecipe {
+    /// Arguments appended to the verified executable.
+    pub args: Vec<String>,
+    /// Parser for the command output.
+    pub parser: CatalogParser,
+    /// Provider kind produced by this recipe.
+    #[serde(default)]
+    pub provider_kind: ProviderKind,
+    /// Lowercased stderr markers classifying host authentication failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_error_markers: Vec<String>,
+}
+
+/// Output parser for a declarative CLI catalog recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CatalogParser {
+    /// JSON object with `providers` and `models` maps.
+    JsonProviderModels,
+    /// One `provider/model` or `provider/vendor/model` per line.
+    LinesSlash,
+    /// One model id per non-blank line.
+    FlatModelLines,
+    /// `<id><TAB><display name>` per line.
+    TsvModelDisplay,
+    /// `<id> - <display name> [(current, default)]` per line.
+    DashModelDisplay,
+    /// Column-aligned `pi` list-models table.
+    PiListModels,
 }
 
 /// Shell selection for discovery; empty means all supported shells.
@@ -115,11 +154,49 @@ impl ProfileBinding {
     }
 }
 
+impl CliRecipe {
+    /// Creates one declarative CLI recipe with default provider kind and markers.
+    #[must_use]
+    pub fn new(args: Vec<String>, parser: CatalogParser) -> Self {
+        Self {
+            args,
+            parser,
+            provider_kind: ProviderKind::Real,
+            auth_error_markers: Vec::new(),
+        }
+    }
+
+    /// Replaces the provider kind produced by this recipe.
+    #[must_use]
+    pub fn with_provider_kind(mut self, provider_kind: ProviderKind) -> Self {
+        self.provider_kind = provider_kind;
+        self
+    }
+
+    /// Replaces the stderr markers that classify host authentication failure.
+    #[must_use]
+    pub fn with_auth_error_markers(mut self, auth_error_markers: Vec<String>) -> Self {
+        self.auth_error_markers = auth_error_markers;
+        self
+    }
+}
+
 impl CatalogBinding {
     /// Creates one host-level catalog binding.
     #[must_use]
     pub fn new(binding: String, source: CatalogSource) -> Self {
-        Self { binding, source }
+        Self {
+            binding,
+            source,
+            recipes: Vec::new(),
+        }
+    }
+
+    /// Replaces the ordered declarative CLI recipes.
+    #[must_use]
+    pub fn with_recipes(mut self, recipes: Vec<CliRecipe>) -> Self {
+        self.recipes = recipes;
+        self
     }
 
     /// Replaces the launch binding identifier.
@@ -222,6 +299,9 @@ pub enum ManifestError {
     /// A catalog binding names a binding not declared by the same host.
     #[error("catalog binding `{0}` is not declared by the entry")]
     UnknownCatalogBinding(String),
+    /// A catalog binding declares an invalid declarative CLI recipe.
+    #[error("catalog recipe for entry `{entry}` is invalid: {reason}")]
+    InvalidCatalogRecipe { entry: String, reason: String },
     /// An override names a different entry id.
     #[error("override entry id `{actual}` does not match `{expected}`")]
     IdMismatch { expected: String, actual: String },
@@ -246,12 +326,79 @@ pub(crate) fn validate_routes(
     validate_routes_with(entry_id, bindings, catalog, true)
 }
 
+fn validate_catalog_recipes(
+    entry: &str,
+    catalog: Option<&CatalogBinding>,
+) -> Result<(), ManifestError> {
+    let Some(catalog) = catalog else {
+        return Ok(());
+    };
+    let invalid = |reason: String| ManifestError::InvalidCatalogRecipe {
+        entry: entry.to_owned(),
+        reason,
+    };
+    if catalog.source == CatalogSource::CliRecipe && catalog.recipes.is_empty() {
+        return Err(invalid(
+            "cli_recipe requires at least one recipe".to_owned(),
+        ));
+    }
+    if matches!(
+        catalog.source,
+        CatalogSource::KimiProviderList | CatalogSource::OpencodeModels
+    ) && !catalog.recipes.is_empty()
+    {
+        return Err(invalid(format!(
+            "{} does not accept declarative recipes",
+            catalog.source.as_str()
+        )));
+    }
+    for (index, recipe) in catalog.recipes.iter().enumerate() {
+        if recipe.args.is_empty() {
+            return Err(invalid(format!("recipe {index} has no args")));
+        }
+        for arg in &recipe.args {
+            if arg.is_empty() || arg.len() > 128 || arg.chars().any(char::is_control) {
+                return Err(invalid(format!("recipe {index} has an invalid arg")));
+            }
+        }
+        for marker in &recipe.auth_error_markers {
+            if marker.is_empty() || marker.len() > 64 || marker.chars().any(char::is_control) {
+                return Err(invalid(format!(
+                    "recipe {index} has an invalid auth error marker"
+                )));
+            }
+        }
+        match recipe.parser {
+            CatalogParser::FlatModelLines
+            | CatalogParser::TsvModelDisplay
+            | CatalogParser::DashModelDisplay => {
+                if recipe.provider_kind != ProviderKind::HostManaged {
+                    return Err(invalid(format!(
+                        "recipe {index} parser requires host_managed provider_kind"
+                    )));
+                }
+            }
+            CatalogParser::JsonProviderModels
+            | CatalogParser::LinesSlash
+            | CatalogParser::PiListModels => {
+                if recipe.provider_kind != ProviderKind::Real {
+                    return Err(invalid(format!(
+                        "recipe {index} parser requires real provider_kind"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_routes_with(
     entry_id: &str,
     bindings: &[ProfileBinding],
     catalog: Option<&CatalogBinding>,
     require_complete: bool,
 ) -> Result<(), ManifestError> {
+    validate_catalog_recipes(entry_id, catalog)?;
     if require_complete && bindings.is_empty() {
         return Err(ManifestError::EmptyBindings(entry_id.to_owned()));
     }
@@ -598,10 +745,10 @@ mod tests {
         assert_eq!(entry.bindings[0].profiles, vec![SessionProfile::Agentic]);
         assert_eq!(
             entry.catalog,
-            Some(CatalogBinding {
-                binding: "pure_reasoning".to_owned(),
-                source: CatalogSource::OmpRpcAvailableModels,
-            })
+            Some(CatalogBinding::new(
+                "pure_reasoning".to_owned(),
+                CatalogSource::OmpRpcAvailableModels,
+            ))
         );
         let encoded = serde_json::to_string(&manifest).expect("serialize manifest");
         assert_eq!(Manifest::parse(&encoded).expect("reparse"), manifest);
@@ -656,10 +803,10 @@ mod tests {
         );
         assert_eq!(
             omp.catalog,
-            Some(CatalogBinding {
-                binding: "pure_reasoning".to_owned(),
-                source: CatalogSource::OmpRpcAvailableModels,
-            })
+            Some(CatalogBinding::new(
+                "pure_reasoning".to_owned(),
+                CatalogSource::OmpRpcAvailableModels,
+            ))
         );
         let codex = entry("codex");
         assert_eq!(
@@ -668,12 +815,18 @@ mod tests {
         );
         assert_eq!(
             codex.catalog,
-            Some(CatalogBinding {
-                binding: "agentic".to_owned(),
-                source: CatalogSource::CodexModelList,
-            })
+            Some(CatalogBinding::new(
+                "agentic".to_owned(),
+                CatalogSource::CodexModelList,
+            ))
         );
-        assert!(entry("dsh").catalog.is_none());
+        assert_eq!(
+            entry("dsh").catalog,
+            Some(CatalogBinding::new(
+                "agentic".to_owned(),
+                CatalogSource::DshDumpConfig,
+            ))
+        );
         assert_eq!(
             entry("kimi").catalog.as_ref().map(|catalog| catalog.source),
             Some(CatalogSource::KimiProviderList)
@@ -691,6 +844,23 @@ mod tests {
                 protocol: "pi-rpc".to_owned(),
                 args: Vec::new(),
             }
+        );
+        let pi_catalog = entry("pi").catalog.as_ref().expect("pi catalog");
+        assert_eq!(pi_catalog.source, CatalogSource::PiRpcAvailableModels);
+        assert_eq!(pi_catalog.recipes.len(), 1);
+        assert_eq!(pi_catalog.recipes[0].args, vec!["--list-models"]);
+        assert_eq!(pi_catalog.recipes[0].parser, CatalogParser::PiListModels);
+        assert_eq!(
+            entry("cursor-agent").catalog.as_ref().expect("cursor catalog").source,
+            CatalogSource::CliRecipe
+        );
+        assert_eq!(
+            entry("qodercli").catalog.as_ref().expect("qodercli catalog").source,
+            CatalogSource::CliRecipe
+        );
+        assert_eq!(
+            entry("agy").catalog.as_ref().expect("agy catalog").source,
+            CatalogSource::CliRecipe
         );
     }
 
@@ -764,10 +934,10 @@ mod tests {
             command: Some("host".to_owned()),
             aliases: vec!["host-alias".to_owned()],
             bindings: vec![acp_binding("agentic", &[SessionProfile::Agentic])],
-            catalog: Some(CatalogBinding {
-                binding: "agentic".to_owned(),
-                source: CatalogSource::KimiProviderList,
-            }),
+            catalog: Some(CatalogBinding::new(
+                "agentic".to_owned(),
+                CatalogSource::KimiProviderList,
+            )),
             probe: Some(Probe {
                 shells: vec![ProbeShell::Posix],
             }),
@@ -791,10 +961,10 @@ mod tests {
                 command: Some("host-override".to_owned()),
                 aliases: vec!["alias".to_owned()],
                 bindings: vec![replacement_binding.clone()],
-                catalog: Some(CatalogBinding {
-                    binding: "other".to_owned(),
-                    source: CatalogSource::CodexModelList,
-                }),
+                catalog: Some(CatalogBinding::new(
+                    "other".to_owned(),
+                    CatalogSource::CodexModelList,
+                )),
                 probe: Some(Probe {
                     shells: vec![ProbeShell::Sh],
                 }),
@@ -870,10 +1040,10 @@ mod tests {
         assert_eq!(resolved.entries[0].bindings, builtin.entries[0].bindings);
         assert_eq!(
             resolved.entries[0].catalog,
-            Some(CatalogBinding {
-                binding: "agentic".to_owned(),
-                source: CatalogSource::CodexModelList,
-            })
+            Some(CatalogBinding::new(
+                "agentic".to_owned(),
+                CatalogSource::CodexModelList,
+            ))
         );
 
         let explicit_empty = Manifest::parse_overrides(
@@ -956,5 +1126,67 @@ mod tests {
         )
         .expect_err("empty binding profiles refused");
         assert!(matches!(empty_profiles, ManifestError::EmptyBindingProfiles(id) if id == "a"));
+    }
+
+    fn catalog_entry(catalog: &str) -> String {
+        format!(
+            r#"{{"version":2,"entries":[{{"id":"host","command":"host","bindings":[{{"id":"agentic","profiles":["agentic"],"transport":{{"acp":{{"args":[]}}}}}}],"catalog":{catalog}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn declarative_cli_recipes_parse_and_validate() {
+        let manifest = Manifest::parse(&catalog_entry(
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[
+                {"args":["models"],"parser":"dash_model_display","provider_kind":"host_managed","auth_error_markers":["not logged in"]},
+                {"args":["--json"],"parser":"json_provider_models"}
+            ]}"#,
+        ))
+        .expect("valid cli recipes");
+        let catalog = manifest.entries[0].catalog.as_ref().expect("catalog");
+        assert_eq!(catalog.source, CatalogSource::CliRecipe);
+        assert_eq!(catalog.recipes.len(), 2);
+        assert_eq!(catalog.recipes[0].provider_kind, ProviderKind::HostManaged);
+        assert_eq!(catalog.recipes[0].auth_error_markers, vec!["not logged in"]);
+        assert_eq!(catalog.recipes[1].parser, CatalogParser::JsonProviderModels);
+        assert_eq!(catalog.recipes[1].provider_kind, ProviderKind::Real);
+        assert!(catalog.recipes[1].auth_error_markers.is_empty());
+        let encoded = serde_json::to_string(&manifest).expect("serialize manifest");
+        let reparsed = Manifest::parse(&encoded).expect("reparse manifest");
+        assert_eq!(reparsed.entries[0].catalog.as_ref().expect("catalog"), catalog);
+
+        let fallback = Manifest::parse(&catalog_entry(
+            r#"{"binding":"agentic","source":"dsh_dump_config","recipes":[{"args":["--list-models"],"parser":"pi_list_models"}]}"#,
+        ))
+        .expect("fallback recipes beside a driver source");
+        assert_eq!(fallback.entries[0].catalog.as_ref().expect("catalog").recipes.len(), 1);
+
+        let invalid = [
+            r#"{"binding":"agentic","source":"cli_recipe"}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[]}"#,
+            r#"{"binding":"agentic","source":"kimi_provider_list","recipes":[{"args":["models"],"parser":"lines_slash"}]}"#,
+            r#"{"binding":"agentic","source":"opencode_models","recipes":[{"args":["models"],"parser":"lines_slash"}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":[],"parser":"lines_slash"}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":[""],"parser":"lines_slash"}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["a\nb"],"parser":"lines_slash"}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["bad_argument_with_more_than_one_hundred_and_twenty_eight_bytes_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"parser":"lines_slash"}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["models"],"parser":"lines_slash","auth_error_markers":[""]}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["models"],"parser":"lines_slash","auth_error_markers":["a\nb"]}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["models"],"parser":"lines_slash","auth_error_markers":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["--list-models"],"parser":"flat_model_lines"}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["models"],"parser":"tsv_model_display","provider_kind":"real"}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["models"],"parser":"dash_model_display","provider_kind":"real"}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["models"],"parser":"json_provider_models","provider_kind":"host_managed"}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["models"],"parser":"lines_slash","provider_kind":"host_managed"}]}"#,
+            r#"{"binding":"agentic","source":"cli_recipe","recipes":[{"args":["models"],"parser":"pi_list_models","provider_kind":"host_managed"}]}"#,
+        ];
+        for catalog in invalid {
+            let error = Manifest::parse(&catalog_entry(catalog))
+                .expect_err("invalid recipe must be rejected");
+            assert!(
+                matches!(&error, ManifestError::InvalidCatalogRecipe { entry, .. } if entry == "host"),
+                "catalog {catalog} produced {error:?}"
+            );
+        }
     }
 }

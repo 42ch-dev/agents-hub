@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::acp_agent::ClientInfo;
 use super::capability::HostAuthStatus;
 use super::contracts::{CatalogSource, SessionProfile, Transport};
-use super::manifest::{CatalogBinding, ProfileBinding, validate_routes};
+use super::manifest::{CatalogBinding, CliRecipe, ProfileBinding, validate_routes};
 use super::refusal::{Refusal, Refused};
 
 macro_rules! opaque_handle {
@@ -134,6 +134,8 @@ pub struct VerifiedCatalogBinding {
     pub source: CatalogSource,
     /// Transport copied from the matching host binding.
     pub transport: Transport,
+    /// Declarative CLI recipes copied from the manifest catalog binding.
+    pub recipes: Vec<CliRecipe>,
 }
 
 impl VerifiedCatalogBinding {
@@ -144,7 +146,15 @@ impl VerifiedCatalogBinding {
             binding,
             source,
             transport,
+            recipes: Vec::new(),
         }
+    }
+
+    /// Replaces the declarative CLI recipes.
+    #[must_use]
+    pub fn with_recipes(mut self, recipes: Vec<CliRecipe>) -> Self {
+        self.recipes = recipes;
+        self
     }
 }
 
@@ -329,6 +339,7 @@ impl VerifiedRuntime {
                     binding: catalog.binding,
                     source: catalog.source,
                     transport,
+                    recipes: catalog.recipes,
                 })
             })
             .transpose()?;
@@ -742,8 +753,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         use super::{
-            CatalogBinding, CatalogSource, ProfileBinding, Refusal, SessionProfile, Transport,
-            VerifiedRuntime,
+            CatalogBinding, CatalogSource, CliRecipe, ProfileBinding, Refusal, SessionProfile,
+            Transport, VerifiedRuntime,
         };
 
         let directory = tempfile::tempdir().expect("create fixture directory");
@@ -768,10 +779,16 @@ mod tests {
                 },
             },
         ];
-        let catalog = Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        });
+        let catalog = Some(
+            CatalogBinding::new(
+                "pure_reasoning".to_owned(),
+                CatalogSource::OmpRpcAvailableModels,
+            )
+            .with_recipes(vec![CliRecipe::new(
+                vec!["--list-models".to_owned()],
+                crate::manifest::CatalogParser::PiListModels,
+            )]),
+        );
         let verified = VerifiedRuntime::verify(
             "omp".to_owned(),
             bindings.clone(),
@@ -808,6 +825,8 @@ mod tests {
                 args: Vec::new(),
             }
         );
+        assert_eq!(resolved_catalog.recipes.len(), 1);
+        assert_eq!(resolved_catalog.recipes[0].args, vec!["--list-models"]);
 
         let error = VerifiedRuntime::verify("omp".to_owned(), Vec::new(), None, &executable)
             .expect_err("empty bindings fail");
@@ -815,10 +834,10 @@ mod tests {
         let error = VerifiedRuntime::verify(
             "omp".to_owned(),
             bindings.clone(),
-            Some(CatalogBinding {
-                binding: "missing".to_owned(),
-                source: CatalogSource::OmpRpcAvailableModels,
-            }),
+            Some(CatalogBinding::new(
+                "missing".to_owned(),
+                CatalogSource::OmpRpcAvailableModels,
+            )),
             &executable,
         )
         .expect_err("unknown catalog binding fails");

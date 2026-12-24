@@ -8,15 +8,16 @@ use std::time::Duration;
 use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
 use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
 use crate::handles::{
-    HostAuthStates, RuntimeHandle, RuntimeRegistry, VerifiedBinding, VerifiedRuntime,
+    HostAuthStates, RuntimeHandle, RuntimeRegistry, VerifiedBinding, VerifiedCatalogBinding,
+    VerifiedRuntime,
 };
-use crate::manifest::{Entry, Manifest, ProfileBinding};
+use crate::manifest::{CliRecipe, Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
 use crate::{
-    Attestation, Capabilities, CapabilitySupportSet, Driver, FrameSink, HostAuthStatus,
-    ModelCatalog, ProbeReport, ProfileBindingAdaptation, PureReasoningSupport, Sdk, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport,
-    TurnOutcome, TurnRequest,
+    Attestation, Capabilities, CapabilitySupportSet, CatalogReason, CatalogSource, CatalogTier,
+    Driver, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ProbeReport,
+    ProfileBindingAdaptation, PureReasoningSupport, Sdk, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
 };
 
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
@@ -501,19 +502,130 @@ impl AgentsHub {
     /// Reads the model catalog through the verified host catalog binding only.
     ///
     /// # Errors
-    /// Returns `UNSUPPORTED` without spawning when no catalog binding is declared,
-    /// no driver serves its transport, or the driver does not support its recipe;
-    /// otherwise the driver's deterministic catalog refusal or `UNKNOWN_RUNTIME`.
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered handle, `UNSUPPORTED` with
+    /// a tier/reason-only message when no readable catalog exists, or the
+    /// driver's deterministic catalog refusal.
     pub async fn list_models(&self, runtime: &RuntimeHandle) -> Result<ModelCatalog, Refused> {
         let verified = self.registry.resolve(runtime)?;
-        let catalog = verified
-            .catalog_binding()
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        let driver = self.driver(&catalog.transport)?;
-        if !driver.supports_catalog(catalog.source) {
-            return Err(Refusal::Unsupported.into());
+        let Some(catalog) = verified.catalog_binding() else {
+            let (tier, reason) = self.unbound_catalog_tier(&verified);
+            return Err(catalog_refusal(tier, reason));
+        };
+        let mut models = if catalog.source.is_cli() {
+            self.list_cli_catalog(&verified, catalog.source, &catalog.recipes)
+                .await?
+        } else {
+            self.list_driver_catalog(runtime, &verified, catalog).await?
+        };
+        models.harness_id = verified.entry_id.clone();
+        Ok(models.sanitized())
+    }
+
+    fn unbound_catalog_tier(&self, verified: &VerifiedRuntime) -> (CatalogTier, CatalogReason) {
+        let mut advertises = false;
+        let mut no_listing = false;
+        for binding in &verified.bindings {
+            if let Ok(driver) = self.driver(&binding.transport) {
+                advertises |= driver.advertises_session_models();
+                no_listing |= driver.protocol_has_no_listing();
+            }
         }
-        driver.list_models(runtime, &self.registry).await
+        if advertises {
+            (CatalogTier::SessionAdvertised, CatalogReason::NoRecipe)
+        } else if no_listing {
+            (
+                CatalogTier::Unavailable,
+                CatalogReason::ProtocolHasNoListing,
+            )
+        } else {
+            (CatalogTier::Unavailable, CatalogReason::NoRecipe)
+        }
+    }
+
+    async fn list_cli_catalog(
+        &self,
+        verified: &VerifiedRuntime,
+        source: CatalogSource,
+        recipes: &[CliRecipe],
+    ) -> Result<ModelCatalog, Refused> {
+        if recipes.is_empty() {
+            match source {
+                CatalogSource::KimiProviderList => {
+                    let providers = crate::catalog::cli::list_kimi(verified).await?;
+                    return Ok(ModelCatalog::readonly(
+                        CatalogSource::KimiProviderList,
+                        providers,
+                        crate::readonly_reason::RUNTIME_MANAGED_DESTINATION,
+                    ));
+                }
+                CatalogSource::OpencodeModels => {
+                    let providers = crate::catalog::cli::list_opencode(verified).await?;
+                    return Ok(ModelCatalog::readonly(
+                        CatalogSource::OpencodeModels,
+                        providers,
+                        crate::readonly_reason::RUNTIME_MANAGED_DESTINATION,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if !recipes.is_empty() {
+            let mut models = self.list_cli_recipes(verified, recipes).await?;
+            models.source = CatalogSource::CliRecipe;
+            return Ok(models);
+        }
+        Err(catalog_refusal(
+            CatalogTier::Unavailable,
+            CatalogReason::NoRecipe,
+        ))
+    }
+
+    async fn list_driver_catalog(
+        &self,
+        runtime: &RuntimeHandle,
+        verified: &VerifiedRuntime,
+        catalog: &VerifiedCatalogBinding,
+    ) -> Result<ModelCatalog, Refused> {
+        let driver = self.driver(&catalog.transport).ok();
+        let driver_registered = driver.is_some();
+        if let Some(driver) = driver
+            && driver.supports_catalog(catalog.source)
+        {
+            match driver.list_models(runtime, &self.registry).await {
+                Ok(mut models) => {
+                    models.source = catalog.source;
+                    return Ok(models);
+                }
+                Err(error) if error.code != Refusal::Unsupported => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if !catalog.recipes.is_empty() {
+            let mut models = self.list_cli_recipes(verified, &catalog.recipes).await?;
+            models.source = CatalogSource::CliRecipe;
+            return Ok(models);
+        }
+        let reason = if driver_registered {
+            CatalogReason::SourceUnsupported
+        } else {
+            CatalogReason::DriverNotRegistered
+        };
+        Err(catalog_refusal(CatalogTier::Unavailable, reason))
+    }
+
+    // Task 3 owns the declarative CLI runner; manifest recipes are wired here
+    // once catalog::cli exposes its generic entry point.
+    async fn list_cli_recipes(
+        &self,
+        verified: &VerifiedRuntime,
+        recipes: &[CliRecipe],
+    ) -> Result<ModelCatalog, Refused> {
+        let _ = (verified, recipes);
+        Err(Refused {
+            code: Refusal::Unsupported,
+            message: "declarative CLI catalog recipes are not available".to_owned(),
+            source: None,
+        })
     }
 
     fn inspect_entry_row(
@@ -773,6 +885,19 @@ impl Session for BoundedSession {
         self.inner.capabilities()
     }
 
+    async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
+        let models = self.inner.advertised_models().await?;
+        Ok(models
+            .into_iter()
+            .filter(|model| crate::catalog::safe_catalog_model_id(&model.model_id))
+            .collect())
+    }
+
+    async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
+        let model = self.inner.current_model().await?;
+        Ok(model.filter(|model| crate::catalog::safe_catalog_model_id(&model.model_id)))
+    }
+
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         self.inner.pure_reasoning_support()
     }
@@ -880,6 +1005,14 @@ impl Session for BoundedSession {
 }
 
 /// Maps a transport with no registered driver to an actionable `UNSUPPORTED` refusal.
+fn catalog_refusal(tier: CatalogTier, reason: CatalogReason) -> Refused {
+    Refused {
+        code: Refusal::Unsupported,
+        message: format!("model catalog is {} ({})", tier.as_str(), reason.as_str()),
+        source: None,
+    }
+}
+
 fn missing_driver(transport: &Transport) -> Refused {
     let feature = match transport {
         Transport::Acp { .. } => Some("acp"),
@@ -998,6 +1131,8 @@ mod tests {
         pure_reasoning: PureReasoningSupport,
         structured_shot: StructuredShotSupport,
         catalogs: Vec<CatalogSource>,
+        advertises_session_models: bool,
+        protocol_has_no_listing: bool,
         open_code: Option<Refusal>,
         probe_auth: HostAuthStatus,
         probe_error: Option<Refusal>,
@@ -1036,6 +1171,14 @@ mod tests {
 
         fn supports_catalog(&self, source: CatalogSource) -> bool {
             self.catalogs.contains(&source)
+        }
+
+        fn advertises_session_models(&self) -> bool {
+            self.advertises_session_models
+        }
+
+        fn protocol_has_no_listing(&self) -> bool {
+            self.protocol_has_no_listing
         }
 
         async fn probe(
@@ -1356,6 +1499,8 @@ mod tests {
             pure_reasoning: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
             structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             catalogs: Vec::new(),
+            advertises_session_models: false,
+            protocol_has_no_listing: false,
             open_code,
             probe_auth: HostAuthStatus::Unobserved,
             probe_error: None,
@@ -1374,6 +1519,8 @@ mod tests {
             pure_reasoning: PureReasoningSupport::all(CapabilitySupport::Supported),
             structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             catalogs: vec![CatalogSource::OmpRpcAvailableModels],
+            advertises_session_models: false,
+            protocol_has_no_listing: false,
             open_code,
             probe_auth: HostAuthStatus::Unobserved,
             probe_error: None,
@@ -1831,13 +1978,14 @@ mod tests {
             vec![Arc::new(acp_driver(None)), Arc::new(rpc_driver(None))],
             std::env::temp_dir(),
         );
-        let catalog = Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        });
+        let catalog = Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels,
+        ));
         let runtime = issue(&hub.registry, bindings(), catalog);
         let models = hub.list_models(&runtime).await.expect("host catalog");
         assert_eq!(models.source, CatalogSource::OmpRpcAvailableModels);
+        assert_eq!(models.harness_id, "host");
 
         let no_catalog = issue(&hub.registry, bindings(), None);
         assert_eq!(
@@ -1851,18 +1999,91 @@ mod tests {
         let unsupported = issue(
             &hub.registry,
             bindings(),
-            Some(CatalogBinding {
-                binding: "pure_reasoning".to_owned(),
-                source: CatalogSource::CodexModelList,
-            }),
+            Some(CatalogBinding::new(
+                "pure_reasoning".to_owned(),
+                CatalogSource::CodexModelList,
+            )),
         );
+        let unsupported_error = hub
+            .list_models(&unsupported)
+            .await
+            .expect_err("unsupported recipe");
+        assert_eq!(unsupported_error.code, Refusal::Unsupported);
         assert_eq!(
-            hub.list_models(&unsupported)
-                .await
-                .expect_err("unsupported recipe")
-                .code,
-            Refusal::Unsupported
+            unsupported_error.message,
+            "model catalog is unavailable (source_unsupported)"
         );
+    }
+
+    #[tokio::test]
+    async fn hub_list_models_refusals_name_only_tier_and_reason() {
+        let plain_hub = AgentsHub::with_drivers(
+            vec![Arc::new(acp_driver(None)), Arc::new(rpc_driver(None))],
+            std::env::temp_dir(),
+        );
+        let plain = issue(&plain_hub.registry, bindings(), None);
+        let error = plain_hub
+            .list_models(&plain)
+            .await
+            .expect_err("no catalog");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.message, "model catalog is unavailable (no_recipe)");
+
+        let mut advertised = rpc_driver(None);
+        advertised.advertises_session_models = true;
+        let advertised_hub =
+            AgentsHub::with_drivers(vec![Arc::new(advertised)], std::env::temp_dir());
+        let advertised_runtime = issue(&advertised_hub.registry, bindings(), None);
+        let error = advertised_hub
+            .list_models(&advertised_runtime)
+            .await
+            .expect_err("session advertised");
+        assert_eq!(
+            error.message,
+            "model catalog is session_advertised (no_recipe)"
+        );
+
+        let mut no_listing = rpc_driver(None);
+        no_listing.protocol_has_no_listing = true;
+        let no_listing_hub =
+            AgentsHub::with_drivers(vec![Arc::new(no_listing)], std::env::temp_dir());
+        let no_listing_runtime = issue(&no_listing_hub.registry, bindings(), None);
+        let error = no_listing_hub
+            .list_models(&no_listing_runtime)
+            .await
+            .expect_err("protocol has no listing");
+        assert_eq!(
+            error.message,
+            "model catalog is unavailable (protocol_has_no_listing)"
+        );
+
+        let acp_only = AgentsHub::with_drivers(
+            vec![Arc::new(acp_driver(None))],
+            std::env::temp_dir(),
+        );
+        let missing_driver = issue(
+            &acp_only.registry,
+            bindings(),
+            Some(CatalogBinding::new(
+                "pure_reasoning".to_owned(),
+                CatalogSource::CodexModelList,
+            )),
+        );
+        let error = acp_only
+            .list_models(&missing_driver)
+            .await
+            .expect_err("driver missing");
+        assert_eq!(
+            error.message,
+            "model catalog is unavailable (driver_not_registered)"
+        );
+        for message in [
+            error.message.as_str(),
+            "model catalog is unavailable (no_recipe)",
+        ] {
+            assert!(!message.contains('/'));
+            assert!(!message.contains("stub"));
+        }
     }
 
     struct CancelRaceSession {

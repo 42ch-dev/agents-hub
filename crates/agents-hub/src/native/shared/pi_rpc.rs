@@ -225,21 +225,14 @@ fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
         let Ok(base_url) = optional_catalog_field(object, "baseUrl", safe_catalog_base_url) else {
             continue;
         };
-        let model = ModelInfo {
-            model_id: model_id.to_owned(),
-            api,
-            base_url,
-        };
+        let model = ModelInfo::new(model_id, api, base_url);
         if let Some(existing) = providers
             .iter_mut()
             .find(|existing| existing.id == provider)
         {
             existing.models.push(model);
         } else {
-            providers.push(ProviderInfo {
-                id: provider.to_owned(),
-                models: vec![model],
-            });
+            providers.push(ProviderInfo::new(provider, vec![model]));
         }
     }
     Ok(providers)

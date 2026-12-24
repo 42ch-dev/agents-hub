@@ -711,11 +711,7 @@ async fn list_codex_models(
                 models.extend(
                     data.into_iter()
                         .filter(|model| !model.hidden && safe_catalog_model_id(&model.id))
-                        .map(|model| ModelInfo {
-                            model_id: model.id,
-                            api: None,
-                            base_url: None,
-                        }),
+                        .map(|model| ModelInfo::new(model.id, None, None)),
                 );
                 let Some(next) = next_cursor.filter(|value| !value.is_empty()) else {
                     break;
@@ -730,10 +726,7 @@ async fn list_codex_models(
                 cursor = Some(next);
             }
             if !models.is_empty() {
-                catalog_providers.push(ProviderInfo {
-                    id: provider,
-                    models,
-                });
+                catalog_providers.push(ProviderInfo::new(provider, models));
             }
         }
         Ok(catalog_providers)
