@@ -587,6 +587,34 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
 }
 
 fn catalog_script(models: &str, sleep: &str) -> String {
+    catalog_state_script("{}", models, sleep)
+}
+
+fn catalog_state_script(state: &str, models: &str, sleep: &str) -> String {
+    let state_case = r#"    *'"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" 'STATE_PLACEHOLDER'
+      ;;"#
+    .replace("STATE_PLACEHOLDER", state);
+    catalog_state_case_script(&state_case, models, sleep)
+}
+
+fn catalog_state_failure_script(models: &str) -> String {
+    catalog_state_case_script(
+        r#"    *'"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":false,"error":"state unavailable"}\n' "$id"
+      ;;"#,
+        models,
+        "",
+    )
+}
+
+fn catalog_ignored_state_script(models: &str) -> String {
+    catalog_state_case_script("", models, "")
+}
+
+fn catalog_state_case_script(state_case: &str, models: &str, sleep: &str) -> String {
     r#"#!/bin/sh
 printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
 while IFS= read -r line; do
@@ -595,6 +623,7 @@ while IFS= read -r line; do
       id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
       printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
       ;;
+STATE_CASE_PLACEHOLDER
     *'"get_available_models"'*)
       id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
       COMMAND_PLACEHOLDER
@@ -603,6 +632,7 @@ while IFS= read -r line; do
   esac
 done
 "#
+    .replace("STATE_CASE_PLACEHOLDER", state_case)
     .replace("COMMAND_PLACEHOLDER", sleep)
     .replace("MODELS_PLACEHOLDER", models)
 }
@@ -613,6 +643,10 @@ printf '%s\r\n' '{"type":"ready","supportedProtocolVersions":[2]}'
 while IFS= read -r line; do
   case "$line" in
     *'"negotiate_protocol"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\r\n' "$id"
+      ;;
+    *'"get_state"'*)
       id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
       printf '{"type":"response","id":"%s","success":true,"data":{}}\r\n' "$id"
       ;;
@@ -649,17 +683,23 @@ async fn catalog_lists_available_models_with_inherited_caller_env_and_without_pr
     assert_eq!(catalog.source, CatalogSource::OmpRpcAvailableModels);
     assert!(catalog.customizable);
     assert_eq!(catalog.readonly_reason, None);
+    assert_eq!(catalog.default_provider.as_deref(), Some("loopback"));
+    assert_eq!(catalog.default_model.as_deref(), Some("synthetic-model"));
     assert_eq!(
         catalog.providers,
         vec![
             ProviderInfo::new(
                 "loopback".to_owned(),
-                vec![ModelInfo::new(
-                    "synthetic-model".to_owned(),
-                    Some("openai-completions".to_owned()),
-                    Some("http://127.0.0.1:43117/v1".to_owned())
-                )]
+                vec![
+                    ModelInfo::new(
+                        "synthetic-model".to_owned(),
+                        Some("openai-completions".to_owned()),
+                        Some("http://127.0.0.1:43117/v1".to_owned())
+                    )
+                    .with_is_default(true)
+                ]
             )
+            .with_is_default(true)
             .with_can_edit(true)
         ]
     );
@@ -797,6 +837,232 @@ async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
 }
 
 #[tokio::test]
+async fn catalog_exposes_get_state_model_as_default_destination() {
+    let state = r#"{"systemPrompt":[],"dumpTools":[],"messageCount":0,"model":{"provider":"alpha","id":"a1","api":"openai-completions","baseUrl":"https://alpha.example/v1"}}"#;
+    let models = r#"{"models":[{"provider":"alpha","id":"a1","api":"openai-completions","baseUrl":"https://alpha.example/v1"},{"provider":"alpha","id":"a2"},{"provider":"beta","id":"b1"}]}"#;
+    let fixture = Fixture::with_launcher(&catalog_state_script(state, models, ""));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("catalog with default destination");
+    assert_eq!(catalog.default_provider.as_deref(), Some("alpha"));
+    assert_eq!(catalog.default_model.as_deref(), Some("a1"));
+    assert_eq!(
+        catalog.providers,
+        vec![
+            ProviderInfo::new(
+                "alpha".to_owned(),
+                vec![
+                    ModelInfo::new(
+                        "a1".to_owned(),
+                        Some("openai-completions".to_owned()),
+                        Some("https://alpha.example/v1".to_owned())
+                    )
+                    .with_is_default(true),
+                    ModelInfo::new("a2".to_owned(), None, None),
+                ]
+            )
+            .with_is_default(true)
+            .with_can_edit(true),
+            ProviderInfo::new(
+                "beta".to_owned(),
+                vec![ModelInfo::new("b1".to_owned(), None, None)]
+            )
+            .with_can_edit(true),
+        ]
+    );
+    drop(fixture);
+
+    let blank_state = r#"{"model":{"provider":"","id":"a1"}}"#;
+    let fixture = Fixture::with_launcher(&catalog_state_script(blank_state, models, ""));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("catalog with unreadable default");
+    assert_eq!(catalog.default_provider, None);
+    assert_eq!(catalog.default_model, None);
+    assert!(
+        catalog
+            .providers
+            .iter()
+            .all(|provider| !provider.is_default)
+    );
+    assert!(
+        catalog
+            .providers
+            .iter()
+            .flat_map(|provider| &provider.models)
+            .all(|model| !model.is_default)
+    );
+}
+
+fn assert_no_defaults_or_flags(catalog: &agents_hub::ModelCatalog, label: &str) {
+    assert_eq!(catalog.default_provider, None, "{label}");
+    assert_eq!(catalog.default_model, None, "{label}");
+    assert!(
+        catalog
+            .providers
+            .iter()
+            .all(|provider| !provider.is_default),
+        "{label}"
+    );
+    assert!(
+        catalog
+            .providers
+            .iter()
+            .flat_map(|provider| &provider.models)
+            .all(|model| !model.is_default),
+        "{label}"
+    );
+}
+
+#[tokio::test]
+async fn catalog_treats_dangling_default_destination_as_unset() {
+    let models = r#"{"models":[{"provider":"alpha","id":"a1"},{"provider":"beta","id":"b1"}]}"#;
+    for (label, provider, model_id) in [
+        ("missing-model", "alpha", "missing-model"),
+        ("missing-provider", "missing-provider", "a1"),
+    ] {
+        let state = format!(r#"{{"model":{{"provider":"{provider}","id":"{model_id}"}}}}"#);
+        let fixture = Fixture::with_launcher(&catalog_state_script(&state, models, ""));
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let catalog_home = tempfile::tempdir().expect("catalog home");
+        let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+            .list_models(&runtime, &registry)
+            .await
+            .expect("catalog with dangling default");
+        assert_no_defaults_or_flags(&catalog, label);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|provider| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"],
+            "{label}"
+        );
+        assert_eq!(
+            catalog.providers[0]
+                .models
+                .iter()
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a1"],
+            "{label}"
+        );
+        assert_eq!(
+            catalog.providers[1]
+                .models
+                .iter()
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b1"],
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn catalog_ignores_get_state_failure_and_timeout() {
+    let models = r#"{"models":[{"provider":"alpha","id":"a1"},{"provider":"beta","id":"b1"}]}"#;
+
+    let fixture = Fixture::with_launcher(&catalog_state_failure_script(models));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("catalog ignores get_state failure");
+    assert_no_defaults_or_flags(&catalog, "failure");
+    assert_eq!(
+        catalog
+            .providers
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    drop(fixture);
+
+    let fixture = Fixture::with_launcher(&catalog_ignored_state_script(models));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let budget = Duration::from_millis(1200);
+    let started = Instant::now();
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(budget)
+        .list_models(&runtime, &registry)
+        .await
+        .expect("catalog ignores get_state timeout");
+    assert!(
+        started.elapsed() < budget + Duration::from_secs(1),
+        "get_state timeout was not bounded: {:?}",
+        started.elapsed()
+    );
+    assert_no_defaults_or_flags(&catalog, "timeout");
+    assert_eq!(
+        catalog
+            .providers
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+}
+
+#[tokio::test]
+async fn probe_catalog_read_does_not_request_get_state() {
+    let models = r#"{"models":[{"provider":"alpha","id":"a1"}]}"#;
+    let script = r#"#!/bin/sh
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$0.requests"
+  case "$line" in
+    *'"negotiate_protocol"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+      ;;
+    *'"get_available_models"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" 'MODELS_PLACEHOLDER'
+      ;;
+    *'"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{"model":{"provider":"alpha","id":"a1"}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+    .replace("MODELS_PLACEHOLDER", models);
+    let fixture = Fixture::with_launcher(&script);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let report = OmpRpcDriver::new()
+        .probe(&runtime, &registry, SessionProfile::PureReasoning)
+        .await
+        .expect("prompt-free RPC probe");
+    assert_eq!(report.driver, DriverId::OmpRpc);
+    let requests = fs::read_to_string(fixture.home.join("bin/omp.requests")).expect("request log");
+    assert!(
+        requests.contains("\"get_available_models\""),
+        "probe must read available models: {requests}"
+    );
+    assert!(
+        !requests.contains("\"get_state\""),
+        "probe must not request get_state: {requests}"
+    );
+}
+
+#[tokio::test]
 async fn catalog_skips_blank_and_unreadable_available_models() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -832,6 +1098,8 @@ async fn catalog_skips_blank_and_unreadable_available_models() {
                         None,
                         Some("https://alpha.example/v1".to_owned())
                     ),
+                    ModelInfo::new("userinfo".to_owned(), Some("responses".to_owned()), None),
+                    ModelInfo::new("bad-url".to_owned(), Some("responses".to_owned()), None),
                 ]
             )
             .with_can_edit(true),
@@ -881,6 +1149,25 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
                         "openai/gpt-5".to_owned(),
                         Some("openai-completions".to_owned()),
                         Some("https://models.example/api/v1".to_owned())
+                    ),
+                    ModelInfo::new("query-url".to_owned(), Some("responses".to_owned()), None),
+                    ModelInfo::new(
+                        "fragment-url".to_owned(),
+                        Some("responses".to_owned()),
+                        None
+                    ),
+                    ModelInfo::new("file-url".to_owned(), Some("responses".to_owned()), None),
+                    ModelInfo::new(
+                        "userinfo-url".to_owned(),
+                        Some("responses".to_owned()),
+                        None
+                    ),
+                    ModelInfo::new("key-path".to_owned(), Some("responses".to_owned()), None),
+                    ModelInfo::new("token-path".to_owned(), Some("responses".to_owned()), None),
+                    ModelInfo::new(
+                        "prefixed-api".to_owned(),
+                        None,
+                        Some("https://alpha.example/v1".to_owned())
                     ),
                 ]
             )
@@ -1059,6 +1346,12 @@ async fn catalog_accepts_optional_api_and_base_url_but_skips_unsafe_values() {
                 vec![
                     ModelInfo::new("missing-fields".to_owned(), None, None),
                     ModelInfo::new("empty-fields".to_owned(), None, None),
+                    ModelInfo::new(
+                        "unsafe-api".to_owned(),
+                        None,
+                        Some("https://alpha.example/v1".to_owned())
+                    ),
+                    ModelInfo::new("unsafe-url".to_owned(), Some("responses".to_owned()), None),
                     ModelInfo::new(
                         "azure".to_owned(),
                         Some("responses".to_owned()),

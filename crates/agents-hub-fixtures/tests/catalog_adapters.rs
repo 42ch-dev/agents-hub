@@ -168,6 +168,8 @@ const KIMI_JSON: &str = r#"{
       "model": "kimi-k2",
       "maxContextSize": 128000,
       "capabilities": ["chat"],
+      "supportEfforts": ["low", "high"],
+      "defaultEffort": "high",
       "displayName": "Kimi K2"
     },
     "managed:kimi-code/kimi-k2-duplicate": {
@@ -245,7 +247,9 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
                     )
                     .with_display_name(Some("Kimi K2".to_owned()))
                     .with_context_window(Some(128_000))
-                    .with_capabilities(vec!["chat".to_owned()]),
+                    .with_capabilities(vec!["chat".to_owned()])
+                    .with_reasoning_efforts(vec!["low".to_owned(), "high".to_owned()])
+                    .with_default_reasoning_effort(Some("high".to_owned())),
                     ModelInfo::new(
                         "kimi-k2.5".to_owned(),
                         None,
@@ -264,6 +268,20 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
                 vec![ModelInfo::new("model-q".to_owned(), None, None)]
             ),
         ]
+    );
+    let managed = catalog
+        .providers
+        .iter()
+        .find(|provider| provider.id == "managed:kimi-code")
+        .expect("real host provider id preserved");
+    assert_eq!(managed.provider_type.as_deref(), Some("managed"));
+    assert_eq!(
+        managed.models[0].reasoning_efforts,
+        vec!["low".to_owned(), "high".to_owned()]
+    );
+    assert_eq!(
+        managed.models[0].default_reasoning_effort.as_deref(),
+        Some("high")
     );
     let encoded = serde_json::to_string(&catalog).expect("serialize catalog");
     assert!(!encoded.contains("secret-key-sentinel"));

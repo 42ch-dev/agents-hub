@@ -442,6 +442,56 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         .collect())
 }
 
+/// Parses a `get_available_models` response into real providers grouped by provider id.
+///
+/// Invalid optional `api` or `baseUrl` values clear only that field; invalid
+/// `provider` or `id` values skip the entry.
+///
+/// # Errors
+///
+/// Returns `PROTOCOL_ERROR` when the response omits the `models` array.
+#[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
+pub(crate) fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
+    let entries = data
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| protocol_error("RPC get_available_models response is missing models"))?;
+    let mut providers: Vec<ProviderInfo> = Vec::new();
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let provider = object
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let model_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
+        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
+            continue;
+        }
+        let api = object
+            .get("api")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty() && safe_catalog_name(value))
+            .map(str::to_owned);
+        let base_url = object
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty() && safe_catalog_base_url(value))
+            .map(str::to_owned);
+        let model = ModelInfo::new(model_id.to_owned(), api, base_url);
+        if let Some(existing) = providers
+            .iter_mut()
+            .find(|existing| existing.id == provider)
+        {
+            existing.models.push(model);
+        } else {
+            providers.push(ProviderInfo::new(provider.to_owned(), vec![model]));
+        }
+    }
+    Ok(providers)
+}
+
 fn host_managed_provider(models: Vec<ModelInfo>) -> Vec<ProviderInfo> {
     if models.is_empty() {
         Vec::new()
@@ -1011,6 +1061,57 @@ bad model - Bad\n";
                 .code,
             Refusal::ProtocolError
         );
+    }
+
+    #[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
+    #[test]
+    fn parse_available_models_keeps_valid_models_with_unsafe_optional_fields() {
+        let data = serde_json::json!({
+            "models": [
+                {"provider": "alpha", "id": "safe", "api": "openai-completions", "baseUrl": "https://alpha.example/v1"},
+                {"provider": "alpha", "id": "unsafe-fields", "api": "api_key", "baseUrl": "https://user:pass@alpha.example/v1"},
+                {"provider": "alpha", "id": "blank-fields", "api": "", "baseUrl": ""},
+                {"provider": "alpha", "id": "wrong-types", "api": 7, "baseUrl": false},
+                {"provider": "bad provider", "id": "skipped-provider"},
+                {"provider": "alpha", "id": "../escape"},
+                {"provider": "beta", "id": "b1"},
+                {"provider": "alpha", "id": "a2"},
+                "not-an-object"
+            ]
+        });
+        let providers = parse_available_models(&data).expect("available models");
+        assert_eq!(
+            providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        assert!(providers.iter().all(|p| p.kind == ProviderKind::Real));
+        assert_eq!(
+            providers[0]
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["safe", "unsafe-fields", "blank-fields", "wrong-types", "a2"]
+        );
+        let safe = &providers[0].models[0];
+        assert_eq!(safe.api.as_deref(), Some("openai-completions"));
+        assert_eq!(safe.base_url.as_deref(), Some("https://alpha.example/v1"));
+        for model in &providers[0].models[1..4] {
+            assert_eq!(model.api, None, "{}", model.model_id);
+            assert_eq!(model.base_url, None, "{}", model.model_id);
+        }
+        assert_eq!(providers[1].models[0].model_id, "b1");
+        assert_eq!(providers[1].models[0].api, None);
+        assert_eq!(providers[1].models[0].base_url, None);
+    }
+
+    #[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
+    #[test]
+    fn parse_available_models_refuses_missing_models_array() {
+        for data in [serde_json::json!({}), serde_json::json!({"models": "nope"})] {
+            let error = parse_available_models(&data).expect_err("missing models");
+            assert_eq!(error.code, Refusal::ProtocolError);
+        }
     }
 
     #[test]

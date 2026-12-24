@@ -11,11 +11,12 @@ use std::time::Duration;
 use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::CatalogBinding;
 use agents_hub::{
-    AgentsHub, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
-    FrameSink, HostAuthStatus, ModelSelection, OmpStructuredShotDriver, PureReasoning,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, Session, SessionOptions, SessionProfile,
-    StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnRequest,
-    VerifiedRuntime, classify, same_transport,
+    AgentsHub, Capabilities, CapabilitySupport, CatalogReason, CatalogSource, CatalogTier,
+    Destination, Driver, DriverId, FrameSink, HostAuthStatus, ModelSelection,
+    OmpStructuredShotDriver, ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, Session, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
+    StructuredShotTask, Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify,
+    same_transport,
 };
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde::Deserialize;
@@ -608,6 +609,8 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert!(!driver.supports_catalog(CatalogSource::OmpRpcAvailableModels));
+    assert!(!driver.advertises_session_models());
+    assert!(driver.protocol_has_no_listing());
     assert!(driver.supports_model_selection());
 
     let fixture = Fixture::new();
@@ -654,6 +657,68 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
             .expect("StructuredShot support")
             .output_schema,
         CapabilitySupport::Supported
+    );
+}
+
+#[tokio::test]
+async fn catalog_strategy_reuses_omp_rpc_or_reports_protocol_has_no_listing() {
+    let fixture = Fixture::new();
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    let entry = manifest
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp entry");
+    let adaptation = classify(
+        &entry,
+        &Discovered::Verified(fixture.runtime.clone()),
+        &fixture.hub,
+    );
+    assert_eq!(adaptation.catalog_tier, CatalogTier::Catalog);
+    assert_eq!(adaptation.catalog_reason, None);
+    assert_eq!(
+        adaptation.catalog_source,
+        Some(CatalogSource::OmpRpcAvailableModels)
+    );
+
+    let no_rpc = AgentsHub::with_drivers(Vec::new(), fixture._root.path());
+    let unregistered = classify(
+        &entry,
+        &Discovered::Verified(fixture.runtime.clone()),
+        &no_rpc,
+    );
+    assert_eq!(unregistered.catalog_tier, CatalogTier::Unavailable);
+    assert_eq!(
+        unregistered.catalog_reason,
+        Some(CatalogReason::DriverNotRegistered)
+    );
+    assert_eq!(unregistered.catalog_source, None);
+
+    let executable = fixture._root.path().join("bin/omp");
+    let verified = VerifiedRuntime::verify(
+        "omp-structured-only".to_owned(),
+        vec![ProfileBinding::new(
+            "structured_shot".to_owned(),
+            vec![SessionProfile::StructuredShot],
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+        )],
+        None,
+        &executable,
+    )
+    .expect("verified structured-shot-only runtime");
+    let runtime = fixture.hub.registry().issue(verified);
+    let error = fixture
+        .hub
+        .list_models(&runtime)
+        .await
+        .expect_err("headless protocol has no listing");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_eq!(
+        error.message,
+        "model catalog is unavailable (protocol_has_no_listing)"
     );
 }
 

@@ -544,12 +544,12 @@ test('A2 fails when supports_model_provider declarations drift from docs', async
   );
 });
 
-test('A2 accepts harmless formatting in the default supports_catalog body', (t) => {
+test('A2 accepts harmless formatting in the supports_catalog body', (t) => {
   const root = makeFixture(t);
   mutate(root, 'crates/agents-hub/src/native/shared/dsh.rs', (text) =>
     text.replace(
-      '    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        let _ = source;\n        false\n    }',
-      '    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        let /* unused */ _ =\n            source\n        ;\n        false\n    }',
+      '    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        matches!(source, CatalogSource::DshDumpConfig)\n    }',
+      '    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        matches!(\n            source,\n            /* catalog */ CatalogSource::DshDumpConfig\n        )\n    }',
     ),
   );
   const result = runDrift(root);
@@ -583,10 +583,10 @@ test('A2 fails when supports_catalog recipes drift from the manifest', async (t)
       file: 'crates/agents-hub/src/native/shared/dsh.rs',
       transform: (text) =>
         text.replace(
-          '    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        let _ = source;\n        false\n    }',
-          '    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        matches!(source, CatalogSource::CodexModelList)\n    }',
+          'matches!(source, CatalogSource::DshDumpConfig)',
+          'matches!(source, CatalogSource::CodexModelList)',
         ),
-      pattern: /dsh listModels: expected/,
+      pattern: /not accepted by dsh supports_catalog/,
     },
     {
       name: 'manifest catalog source changes',
@@ -623,7 +623,7 @@ test('A2 treats cli_recipe as driver-independent but rejects an unaccepted drive
     },
     {
       name: 'driver source rejected by the binding driver fails',
-      source: 'pi_rpc_available_models',
+      source: 'dsh_dump_config',
       recipes: [],
       pattern: /not accepted by pi-rpc supports_catalog/,
     },
@@ -641,7 +641,7 @@ test('A2 treats cli_recipe as driver-independent but rejects an unaccepted drive
         });
         mutate(root, 'docs/supported-harnesses.md', (text) =>
           text.replace(
-            '(`pi-rpc`) | — |',
+            '(`pi-rpc`) | `agentic` → `pi_rpc_available_models` |',
             '(`pi-rpc`) | `agentic` → `' + source + '` |',
           ),
         );

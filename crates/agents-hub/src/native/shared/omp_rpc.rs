@@ -12,20 +12,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::catalog::{
-    CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_base_url, safe_catalog_model_id,
-    safe_catalog_name,
-};
+use crate::catalog::cli::parse_available_models;
+use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
-    Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ProbeReport,
-    ProviderInfo, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
+    Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ProbeReport, PureReasoning,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Usage, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -131,6 +129,7 @@ const SAFE_STDERR_CODES: &[&str] = &[
     "EXDEV",
 ];
 const RPC_PROTOCOL: &str = "omp-rpc";
+const CATALOG_STATE_BUDGET: Duration = Duration::from_secs(2);
 const OFFLINE_OVERLAY: &str = r#"{"models": {"offline": true, "noJudge": true, "noSpotlight": true}, "update": {"auto": false}, "telemetry": {"otlpExportEnabled": false}}"#;
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
@@ -202,56 +201,6 @@ fn parse_message_update(frame: &Map<String, Value>) -> Result<Option<TurnFrame>,
         }
         _ => Ok(None),
     }
-}
-
-fn optional_catalog_field(
-    object: &Map<String, Value>,
-    key: &str,
-    safe: fn(&str) -> bool,
-) -> Result<Option<String>, ()> {
-    match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if value.is_empty() => Ok(None),
-        Some(Value::String(value)) if safe(value) => Ok(Some(value.clone())),
-        _ => Err(()),
-    }
-}
-
-fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
-    let entries = data
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or_else(|| protocol_error("omp RPC get_available_models response is missing models"))?;
-    let mut providers: Vec<ProviderInfo> = Vec::new();
-    for entry in entries {
-        let Some(object) = entry.as_object() else {
-            continue;
-        };
-        let provider = object
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let model_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
-        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
-            continue;
-        }
-        let Ok(api) = optional_catalog_field(object, "api", safe_catalog_name) else {
-            continue;
-        };
-        let Ok(base_url) = optional_catalog_field(object, "baseUrl", safe_catalog_base_url) else {
-            continue;
-        };
-        let model = ModelInfo::new(model_id, api, base_url);
-        if let Some(existing) = providers
-            .iter_mut()
-            .find(|existing| existing.id == provider)
-        {
-            existing.models.push(model);
-        } else {
-            providers.push(ProviderInfo::new(provider, vec![model]));
-        }
-    }
-    Ok(providers)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -577,15 +526,42 @@ async fn drain_stderr(mut stderr: ChildStderr, state: Arc<Mutex<StderrTail>>) {
     }
 }
 
+fn apply_default_destination(mut catalog: ModelCatalog, state: &Value) -> ModelCatalog {
+    let Some((provider, model_id)) = pure_omp::default_destination(state) else {
+        return catalog;
+    };
+    let matched = catalog.providers.iter_mut().any(|entry| {
+        if entry.id != provider {
+            return false;
+        }
+        let Some(model) = entry
+            .models
+            .iter_mut()
+            .find(|model| model.model_id == model_id)
+        else {
+            return false;
+        };
+        entry.is_default = true;
+        model.is_default = true;
+        true
+    });
+    if !matched {
+        return catalog;
+    }
+    catalog.default_provider = Some(provider);
+    catalog.default_model = Some(model_id);
+    catalog
+}
+
 async fn read_catalog(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     timeouts: Timeouts,
-    require_catalog_binding: bool,
+    listing: bool,
 ) -> Result<ModelCatalog, Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
-    let transport = if require_catalog_binding {
+    let transport = if listing {
         verified
             .catalog_binding()
             .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?
@@ -665,6 +641,7 @@ async fn read_catalog(
     let cancel_requested = AtomicBool::new(false);
     let cancel_notify = Notify::new();
     let pre_ready = AtomicBool::new(true);
+    let catalog_deadline = Instant::now() + timeouts.catalog;
     let result = tokio::time::timeout(timeouts.catalog, async {
         handshake(
             &mut process,
@@ -690,8 +667,36 @@ async fn read_catalog(
     })
     .await
     .unwrap_or_else(|_| Err(Refused::from(Refusal::Timeout)));
-    match result {
+    let result = match result {
         Ok(providers) => {
+            let mut catalog =
+                ModelCatalog::customizable(CatalogSource::OmpRpcAvailableModels, providers);
+            if listing {
+                let remaining = catalog_deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    let state_budget = remaining.min(CATALOG_STATE_BUDGET);
+                    if let Ok(state) = request(
+                        &mut process,
+                        "state",
+                        "get_state",
+                        Map::new(),
+                        state_budget,
+                        &cancel_requested,
+                        &cancel_notify,
+                        &consent,
+                    )
+                    .await
+                    {
+                        catalog = apply_default_destination(catalog, &state);
+                    }
+                }
+            }
+            Ok(catalog)
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(catalog) => {
             if let Some(task) = process.stderr_task.take() {
                 task.abort();
             }
@@ -702,10 +707,7 @@ async fn read_catalog(
             )
             .await;
             ensure_reclaimed(proof)?;
-            Ok(ModelCatalog::customizable(
-                CatalogSource::OmpRpcAvailableModels,
-                providers,
-            ))
+            Ok(catalog)
         }
         Err(error) => {
             let proof = reclaim_process(

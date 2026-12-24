@@ -304,6 +304,29 @@ fn catalog_model_list_params(home: &Path) -> Vec<Option<String>> {
         .collect()
 }
 
+fn fixture_model(id: &str, display_name: Option<&str>) -> ModelInfo {
+    let model = ModelInfo::new(id.to_owned(), None, None)
+        .with_description(Some("fixture".to_owned()))
+        .with_default_reasoning_effort(Some("medium".to_owned()));
+    match display_name {
+        Some(name) => model.with_display_name(Some(name.to_owned())),
+        None => model,
+    }
+}
+
+fn fixture_provider(
+    id: &str,
+    display_name: Option<&str>,
+    is_default: bool,
+    models: Vec<ModelInfo>,
+) -> ProviderInfo {
+    let provider = ProviderInfo::new(id.to_owned(), models).with_is_default(is_default);
+    match display_name {
+        Some(name) => provider.with_display_name(Some(name.to_owned())),
+        None => provider,
+    }
+}
+
 fn catalog_pid(home: &Path) -> u32 {
     fs::read_to_string(home.join("fixture-pids"))
         .expect("fixture pid")
@@ -528,13 +551,25 @@ async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
         catalog.readonly_reason.as_deref(),
         Some(readonly_reason::RUNTIME_MANAGED_DESTINATION)
     );
+    assert_eq!(catalog.default_provider.as_deref(), Some("openai"));
+    assert_eq!(catalog.default_model, None);
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo::new(
-            "openai".to_owned(),
-            vec![ModelInfo::new("fixture-visible".to_owned(), None, None)]
+        vec![fixture_provider(
+            "openai",
+            Some("openai"),
+            true,
+            vec![fixture_model("fixture-visible", Some("Fixture Visible")).with_is_default(true)]
         )]
     );
+    let model = &catalog.providers[0].models[0];
+    assert_eq!(model.context_window, None);
+    assert_eq!(model.max_output_tokens, None);
+    assert!(model.capabilities.is_empty());
+    assert!(model.input_modalities.is_empty());
+    assert!(model.reasoning_efforts.is_empty());
+    assert!(model.service_tiers.is_empty());
+    assert_eq!(model.upgrade, None);
     assert_catalog_home_witness(catalog_home.path());
     let requests =
         fs::read_to_string(catalog_home.path().join("fixture-requests")).expect("fixture requests");
@@ -594,11 +629,13 @@ async fn catalog_model_list_follows_next_cursor_pages() {
         .expect("paginated codex catalog");
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo::new(
-            "openai".to_owned(),
+        vec![fixture_provider(
+            "openai",
+            Some("openai"),
+            true,
             vec![
-                ModelInfo::new("fixture-page-1".to_owned(), None, None),
-                ModelInfo::new("fixture-page-2".to_owned(), None, None),
+                fixture_model("fixture-page-1", Some("fixture-page-1")),
+                fixture_model("fixture-page-2", Some("fixture-page-2")),
             ]
         )]
     );
@@ -634,11 +671,13 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
         .expect("sanitized codex catalog");
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo::new(
-            "openai".to_owned(),
+        vec![fixture_provider(
+            "openai",
+            Some("openai"),
+            true,
             vec![
-                ModelInfo::new("fixture-visible".to_owned(), None, None),
-                ModelInfo::new("openai/gpt-5".to_owned(), None, None),
+                fixture_model("fixture-visible", Some("fixture-visible")),
+                fixture_model("openai/gpt-5", None),
             ]
         )]
     );
@@ -731,20 +770,24 @@ async fn catalog_lists_custom_default_and_secondary_providers_in_order() {
         .list_models(&runtime, &registry)
         .await
         .expect("multi-provider catalog");
+    assert_eq!(catalog.default_provider.as_deref(), Some("custom-gw"));
     assert_eq!(
         catalog.providers,
         vec![
-            ProviderInfo::new(
-                "custom-gw".to_owned(),
-                vec![ModelInfo::new(
-                    "custom-default-model".to_owned(),
-                    None,
-                    None
-                )]
+            fixture_provider(
+                "custom-gw",
+                Some("custom-gw"),
+                true,
+                vec![fixture_model(
+                    "custom-default-model",
+                    Some("custom-default-model")
+                )],
             ),
-            ProviderInfo::new(
-                "openai".to_owned(),
-                vec![ModelInfo::new("openai-model".to_owned(), None, None)]
+            fixture_provider(
+                "openai",
+                Some("openai"),
+                false,
+                vec![fixture_model("openai-model", Some("openai-model"))],
             ),
         ]
     );
@@ -790,9 +833,11 @@ async fn catalog_legacy_provider_list_falls_back_once_to_safe_config_provider() 
             .expect("legacy catalog fallback");
         assert_eq!(
             catalog.providers,
-            vec![ProviderInfo::new(
-                expected_provider.to_owned(),
-                vec![ModelInfo::new("fixture-visible".to_owned(), None, None)]
+            vec![fixture_provider(
+                expected_provider,
+                None,
+                true,
+                vec![fixture_model("fixture-visible", Some("fixture-visible"))],
             )],
             "plan {plan}"
         );
@@ -862,13 +907,17 @@ async fn catalog_secondary_jsonrpc_errors_skip_but_timeouts_and_transport_failur
                 assert_eq!(
                     catalog.providers,
                     vec![
-                        ProviderInfo::new(
-                            "openai".to_owned(),
-                            vec![ModelInfo::new("fixture-visible".to_owned(), None, None)]
+                        fixture_provider(
+                            "openai",
+                            None,
+                            true,
+                            vec![fixture_model("fixture-visible", Some("fixture-visible"))],
                         ),
-                        ProviderInfo::new(
-                            "secondary-provider".to_owned(),
-                            vec![ModelInfo::new("secondary-model".to_owned(), None, None)]
+                        fixture_provider(
+                            "secondary-provider",
+                            Some("secondary-provider"),
+                            false,
+                            vec![fixture_model("secondary-model", Some("secondary-model"))],
                         ),
                     ]
                 );

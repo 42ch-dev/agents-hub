@@ -777,6 +777,10 @@ impl Driver for OmpStructuredShotDriver {
         true
     }
 
+    fn protocol_has_no_listing(&self) -> bool {
+        true
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,

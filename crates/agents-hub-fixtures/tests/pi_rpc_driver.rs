@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
-    FrameSink, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
+    DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
     ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
     RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
     TurnRequest, Usage,
@@ -122,7 +122,7 @@ impl Fixture {
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
         let manifest = Manifest::parse(
-            r#"{"version":2,"entries":[{"id":"pi","command":"pi","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"rpc":{"protocol":"pi-rpc"}}}]}]}"#,
+            r#"{"version":2,"entries":[{"id":"pi","command":"pi","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"rpc":{"protocol":"pi-rpc"}}}],"catalog":{"binding":"agentic","source":"pi_rpc_available_models"}}]}"#,
         )
         .expect("fixture manifest");
         let report = Discovery::run(&manifest, &self.env(), registry).await;
@@ -1263,8 +1263,10 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
     let providers = pi.available_models().await.expect("available models");
     assert_eq!(providers.len(), 2);
     assert_eq!(providers[0].id, "fixture");
-    assert_eq!(providers[0].models.len(), 1);
+    assert_eq!(providers[0].models.len(), 2);
     assert_eq!(providers[0].models[0].model_id, "fixture-model");
+    assert_eq!(providers[0].models[1].model_id, "bad-url");
+    assert_eq!(providers[0].models[1].base_url, None);
     assert_eq!(providers[1].id, "other");
 
     pi.set_model(&ModelSelection::new("next-model").with_provider(Some("other".to_owned())))
@@ -1325,6 +1327,249 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
         ]
     );
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+fn install_pi_script(fixture: &Fixture, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let program = fixture.home.join("bin/pi");
+    fs::write(&program, script).expect("write pi script");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("pi script mode");
+}
+
+fn pi_response_script(available_models_response: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"isStreaming":false}}}}\n' "$id"
+      ;;
+    *'"type":"get_available_models"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '%s\n' '{response}' | sed "s/__ID__/$id/"
+      ;;
+  esac
+done
+"#,
+        response = available_models_response
+    )
+}
+
+#[tokio::test]
+async fn list_models_lists_providers_without_prompt() {
+    let fixture = Fixture::new();
+    let args_file = fixture.home.join("list-models-args");
+    let lines_file = fixture.home.join("list-models-lines");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"isStreaming":false}}}}\n' "$id"
+      ;;
+    *'"type":"get_available_models"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{{"models":[{{"provider":"alpha","id":"a1","api":"openai-completions","baseUrl":"https://alpha.example/v1"}},{{"provider":"alpha","id":"unsafe-url","api":"responses","baseUrl":"https://user:pass@alpha.example/v1"}},{{"provider":"beta","id":"b1"}}]}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        args_file.display(),
+        lines_file.display()
+    );
+    install_pi_script(&fixture, &script);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog = PiRpcDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect("pi catalog");
+    assert_eq!(catalog.source, CatalogSource::PiRpcAvailableModels);
+    assert!(catalog.customizable);
+    assert_eq!(catalog.readonly_reason, None);
+    assert_eq!(
+        catalog
+            .providers
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    assert!(catalog.providers.iter().all(|provider| provider.can_edit));
+    assert_eq!(
+        catalog.providers[0]
+            .models
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a1", "unsafe-url"]
+    );
+    assert_eq!(
+        catalog.providers[0].models[0].api.as_deref(),
+        Some("openai-completions")
+    );
+    assert_eq!(
+        catalog.providers[0].models[0].base_url.as_deref(),
+        Some("https://alpha.example/v1")
+    );
+    assert_eq!(
+        catalog.providers[0].models[1].api.as_deref(),
+        Some("responses")
+    );
+    assert_eq!(catalog.providers[0].models[1].base_url, None);
+    assert_eq!(catalog.providers[1].models[0].model_id, "b1");
+    assert_eq!(
+        fs::read_to_string(&args_file).expect("catalog args"),
+        "--mode\nrpc\n--no-session\n"
+    );
+    let observed = fs::read_to_string(&lines_file).expect("catalog lines");
+    assert!(observed.contains("\"type\":\"get_state\""));
+    assert!(observed.contains("\"type\":\"get_available_models\""));
+    assert!(!observed.contains("\"type\":\"prompt\""));
+}
+
+#[tokio::test]
+async fn hub_lists_models_through_builtin_pi_catalog_declaration() {
+    let fixture = Fixture::new();
+    install_pi_script(
+        &fixture,
+        &pi_response_script(
+            r#"{"type":"response","id":"__ID__","command":"get_available_models","success":true,"data":{"models":[{"provider":"deepseek","id":"deepseek-flash","api":"openai-completions","baseUrl":"https://deepseek.example/v1"}]}}"#,
+        ),
+    );
+    let manifest = Discovery::builtin_manifest().expect("built-in manifest");
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "pi")
+        .expect("built-in pi entry");
+    let verified = agents_hub::VerifiedRuntime::verify(
+        entry.id.clone(),
+        entry.bindings.clone(),
+        entry.catalog.clone(),
+        &fixture.home.join("bin/pi"),
+    )
+    .expect("verified built-in pi runtime");
+    let hub = agents_hub::AgentsHub::new().with_cwd(&fixture.home);
+    let runtime = hub.registry().issue(verified);
+    let catalog = hub.list_models(&runtime).await.expect("hub pi catalog");
+    assert_eq!(catalog.source, CatalogSource::PiRpcAvailableModels);
+    assert_eq!(catalog.harness_id, "pi");
+    assert_eq!(catalog.providers[0].id, "deepseek");
+    assert_eq!(catalog.providers[0].models[0].model_id, "deepseek-flash");
+}
+
+#[tokio::test]
+async fn list_models_maps_failures_to_sanitized_refusals() {
+    let auth = pi_response_script(
+        r#"{"type":"response","id":"__ID__","command":"get_available_models","success":false,"error":"No API key found for the selected model; run /login"}"#,
+    );
+    let fixture = Fixture::new();
+    install_pi_script(&fixture, &auth);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let error = PiRpcDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("auth refusal");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert!(!error.message.contains("No API key"));
+    assert_eq!(
+        error.message,
+        "Pi host authentication is unavailable; run pi /login or configure credentials in Pi's own host configuration or the caller environment"
+    );
+
+    let generic = pi_response_script(
+        r#"{"type":"response","id":"__ID__","command":"get_available_models","success":false,"error":"sentinel-host-detail"}"#,
+    );
+    let fixture = Fixture::new();
+    install_pi_script(&fixture, &generic);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let error = PiRpcDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("protocol refusal");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_eq!(error.message, "pi RPC command was not successful");
+    assert!(!error.message.contains("sentinel-host-detail"));
+
+    let missing = pi_response_script(
+        r#"{"type":"response","id":"__ID__","command":"get_available_models","success":true,"data":{}}"#,
+    );
+    let fixture = Fixture::new();
+    install_pi_script(&fixture, &missing);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let error = PiRpcDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("missing models");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_eq!(
+        error.message,
+        "RPC get_available_models response is missing models"
+    );
+}
+
+#[tokio::test]
+async fn list_models_timeout_reclaims_process_tree() {
+    let fixture = Fixture::new();
+    let pid_file = fixture.home.join("list-models-pids");
+    let script = format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"isStreaming":false}}}}\n' "$id"
+      ;;
+    *'"type":"get_available_models"'*)
+      /bin/sleep 30 &
+      child=$!
+      printf '%s %s\n' "$$" "$child" > '{}'
+      wait
+      ;;
+  esac
+done
+"#,
+        pid_file.display()
+    );
+    install_pi_script(&fixture, &script);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let started = Instant::now();
+    let error = PiRpcDriver::with_timeouts(PiRpcTimeouts::new(
+        Duration::from_secs(5),
+        Duration::from_millis(150),
+    ))
+    .list_models(&runtime, &registry)
+    .await
+    .expect_err("catalog timeout");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let pids: Vec<u32> = fs::read_to_string(&pid_file)
+        .expect("catalog pids")
+        .split_whitespace()
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    assert_eq!(pids.len(), 2);
+    for pid in pids {
+        for _ in 0..200 {
+            if group_members(pid).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            group_members(pid).is_empty(),
+            "catalog process {pid} survived reclaim"
+        );
+    }
 }
 
 const LIVE_PROBE_BUDGET: Duration = Duration::from_secs(20);

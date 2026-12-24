@@ -18,7 +18,7 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, HostAuthStatus, ModelCatalog, PermissionMode, ProbeReport,
+    DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, PermissionMode, ProbeReport,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
     readonly_reason,
@@ -30,8 +30,9 @@ use agent_client_protocol::v1::schema::{
     InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer, McpServerHttp, McpServerSse,
     McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionRequest,
     ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    StopReason as AcpStopReason, TextContent, ToolCallContent, ToolCallUpdate,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, StopReason as AcpStopReason, TextContent,
+    ToolCallContent, ToolCallUpdate,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
@@ -486,6 +487,56 @@ fn find_model_config_option(
     })
 }
 
+/// Extracts advertised models and the selected model from session config options.
+fn parse_model_config_options(
+    config_options: Option<&[SessionConfigOption]>,
+) -> (Vec<ModelInfo>, Option<ModelInfo>) {
+    let Some(option) = find_model_config_option(config_options) else {
+        return (Vec::new(), None);
+    };
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return (Vec::new(), None);
+    };
+    let current_value = select.current_value.0.as_ref();
+    let mut models = Vec::new();
+    let mut current = None;
+    let mut push = |value: &str, name: &str, description: Option<&str>| {
+        let is_current = value == current_value;
+        let model = ModelInfo::new(value, None, None)
+            .with_display_name(Some(name.to_owned()))
+            .with_description(description.map(str::to_owned))
+            .with_is_default(is_current);
+        if is_current {
+            current = Some(model.clone());
+        }
+        models.push(model);
+    };
+    match &select.options {
+        SessionConfigSelectOptions::Ungrouped(options) => {
+            for entry in options {
+                push(
+                    entry.value.0.as_ref(),
+                    &entry.name,
+                    entry.description.as_deref(),
+                );
+            }
+        }
+        SessionConfigSelectOptions::Grouped(groups) => {
+            for group in groups {
+                for entry in &group.options {
+                    push(
+                        entry.value.0.as_ref(),
+                        &entry.name,
+                        entry.description.as_deref(),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    (models, current)
+}
+
 fn refine_process_exit_refusal(
     refusal: &mut Refused,
     exited_successfully: bool,
@@ -803,8 +854,18 @@ impl AcpDriver {
             active: active.clone(),
         });
         let trace = HandshakeTrace::new(deadlines.started);
-        let (ready_tx, mut ready_rx) =
-            oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
+        let (ready_tx, mut ready_rx) = oneshot::channel::<
+            Result<
+                (
+                    ConnectionTo<Agent>,
+                    SessionId,
+                    Capabilities,
+                    Vec<ModelInfo>,
+                    Option<ModelInfo>,
+                ),
+                Refused,
+            >,
+        >();
 
         let mode = options.permission_mode;
         let cwd = options.cwd.clone();
@@ -887,7 +948,7 @@ impl AcpDriver {
                         }
                     };
                     task_trace.set_stage(HandshakeStage::SessionNew);
-                    let (session_id, config_options) = if let Some(token) = resume {
+                    let (session_id, mut config_options) = if let Some(token) = resume {
                         if supports_resume {
                             let request = ResumeSessionRequest::new(token.clone(), cwd)
                                 .mcp_servers(mcp_servers);
@@ -974,7 +1035,24 @@ impl AcpDriver {
                         )
                         .await
                         {
-                            Ok(Ok(_)) => {}
+                            Ok(Ok(response)) => {
+                                if !response.config_options.is_empty() {
+                                    config_options = Some(response.config_options);
+                                } else if let Some(options) = config_options.as_mut()
+                                    && let Some(model_option) = options.iter_mut().find(|option| {
+                                        matches!(option.kind, SessionConfigKind::Select(_))
+                                            && (option.category
+                                                == Some(SessionConfigOptionCategory::Model)
+                                                || (option.category.is_none()
+                                                    && option.id.0.as_ref() == "model"))
+                                    })
+                                    && let SessionConfigKind::Select(select) =
+                                        &mut model_option.kind
+                                {
+                                    select.current_value =
+                                        SessionConfigValueId::new(selection.model_id.as_str());
+                                }
+                            }
                             Ok(Err(error)) => {
                                 let _ = ready_tx.send(Err(task_trace.classify_error(error)));
                                 return Ok(());
@@ -986,10 +1064,18 @@ impl AcpDriver {
                             }
                         }
                     }
+                    let (advertised_models, current_model) =
+                        parse_model_config_options(config_options.as_deref());
                     task_trace.mark_stage(HandshakeStage::SessionNew);
                     *init_shared.session.lock().expect("session slot lock") =
                         Some(session_id.clone());
-                    let _ = ready_tx.send(Ok((connection.clone(), session_id, negotiated)));
+                    let _ = ready_tx.send(Ok((
+                        connection.clone(),
+                        session_id,
+                        negotiated,
+                        advertised_models,
+                        current_model,
+                    )));
 
                     connection.incoming_closed().await;
                     Ok(())
@@ -999,19 +1085,23 @@ impl AcpDriver {
         });
         let handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
         match handshake {
-            Ok((connection, session_id, negotiated)) => Ok(AcpSession {
-                id: SessionHandle::mint(),
-                negotiated,
-                connection,
-                session_id,
-                shared,
-                process: Mutex::new(Some(tree)),
-                connection_task: Mutex::new(Some(join)),
+            Ok((connection, session_id, negotiated, advertised_models, current_model)) => {
+                Ok(AcpSession {
+                    id: SessionHandle::mint(),
+                    negotiated,
+                    connection,
+                    session_id,
+                    shared,
+                    advertised_models,
+                    current_model,
+                    process: Mutex::new(Some(tree)),
+                    connection_task: Mutex::new(Some(join)),
 
-                runtime: runtime_handle,
-                closed: AtomicBool::new(false),
-                close_proof: Mutex::new(None),
-            }),
+                    runtime: runtime_handle,
+                    closed: AtomicBool::new(false),
+                    close_proof: Mutex::new(None),
+                })
+            }
             Err(mut refusal) => {
                 if let Some(exited_successfully) = observe_leader_exit(&mut tree, &deadlines).await
                 {
@@ -1065,6 +1155,10 @@ impl Driver for AcpDriver {
             source,
             CatalogSource::KimiProviderList | CatalogSource::OpencodeModels
         )
+    }
+
+    fn advertises_session_models(&self) -> bool {
+        true
     }
 
     async fn probe(
@@ -1244,6 +1338,8 @@ pub struct AcpSession {
     connection: ConnectionTo<Agent>,
     session_id: SessionId,
     shared: Arc<SessionShared>,
+    advertised_models: Vec<ModelInfo>,
+    current_model: Option<ModelInfo>,
     process: Mutex<Option<ProcessTree>>,
     connection_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 
@@ -1257,6 +1353,28 @@ impl AcpSession {
     #[must_use]
     pub fn runtime(&self) -> &RuntimeHandle {
         &self.runtime
+    }
+
+    /// Returns models advertised by the handshake `config_options`.
+    ///
+    /// Returned models pass through the catalog model sanitizer.
+    pub async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
+        Ok(self
+            .advertised_models
+            .iter()
+            .cloned()
+            .filter_map(crate::catalog::sanitize_model)
+            .collect())
+    }
+
+    /// Returns the model selected by the handshake `config_options`.
+    ///
+    /// The returned model passes through the catalog model sanitizer.
+    pub async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
+        Ok(self
+            .current_model
+            .clone()
+            .and_then(crate::catalog::sanitize_model))
     }
 
     /// Reclaims the process tree and returns the supervisor's proof.
@@ -1350,6 +1468,14 @@ impl Session for AcpSession {
 
     fn capabilities(&self) -> Capabilities {
         self.negotiated
+    }
+
+    async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
+        AcpSession::advertised_models(self).await
+    }
+
+    async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
+        AcpSession::current_model(self).await
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
@@ -1995,6 +2121,8 @@ mod tests {
             connection,
             session_id,
             shared,
+            advertised_models: Vec::new(),
+            current_model: None,
             process: Mutex::new(None),
             connection_task: Mutex::new(None),
             runtime: RuntimeHandle::mint(),
@@ -2291,6 +2419,91 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(shared.turn.lock().expect("turn slot lock").is_none());
         assert!(!*shared.active.borrow());
+    }
+
+    #[test]
+    fn model_config_options_parse_ungrouped_grouped_and_legacy_shapes() {
+        let ungrouped: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "mode",
+                "name": "Mode",
+                "type": "select",
+                "currentValue": "code",
+                "options": [{"value": "code", "name": "Code"}]
+            },
+            {
+                "id": "model-sel",
+                "name": "Model",
+                "description": "Select model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "model-b",
+                "options": [
+                    {"value": "model-a", "name": "Model A", "description": "First"},
+                    {"value": "model-b", "name": "Model B"}
+                ]
+            }
+        ]))
+        .expect("ungrouped config options deserialize");
+        let (models, current) = parse_model_config_options(Some(&ungrouped));
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["model-a", "model-b"]
+        );
+        assert_eq!(models[0].display_name.as_deref(), Some("Model A"));
+        assert_eq!(models[0].description.as_deref(), Some("First"));
+        assert!(!models[0].is_default);
+        assert!(models[1].is_default);
+        assert_eq!(
+            current.as_ref().map(|model| model.model_id.as_str()),
+            Some("model-b")
+        );
+
+        let grouped: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([{
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "currentValue": "model-d",
+            "options": [
+                {"group": "fast", "name": "Fast", "options": [
+                    {"value": "model-a", "name": "Model A"},
+                    {"value": "model-b", "name": "Model B", "description": "Balanced"}
+                ]},
+                {"group": "deep", "name": "Deep", "options": [
+                    {"value": "model-c", "name": "Model C"},
+                    {"value": "model-d", "name": "Model D"}
+                ]}
+            ]
+        }]))
+        .expect("grouped config options deserialize");
+        let (models, current) = parse_model_config_options(Some(&grouped));
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["model-a", "model-b", "model-c", "model-d"]
+        );
+        assert_eq!(models[1].description.as_deref(), Some("Balanced"));
+        assert_eq!(
+            models
+                .iter()
+                .filter(|model| model.is_default)
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["model-d"]
+        );
+        assert_eq!(
+            current.as_ref().map(|model| model.model_id.as_str()),
+            Some("model-d")
+        );
+
+        let (models, current) = parse_model_config_options(None);
+        assert!(models.is_empty());
+        assert!(current.is_none());
     }
 
     #[tokio::test]
