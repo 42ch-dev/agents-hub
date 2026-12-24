@@ -613,6 +613,50 @@ test('A2 fails when supports_catalog recipes drift from the manifest', async (t)
   );
 });
 
+test('A2 treats cli_recipe as driver-independent but rejects an unaccepted driver source', async (t) => {
+  const cases = [
+    {
+      name: 'cli_recipe passes on a driver that accepts no catalog source',
+      source: 'cli_recipe',
+      recipes: [{ args: ['--list-models'], parser: 'flat_model_lines', provider_kind: 'host_managed' }],
+      pattern: null,
+    },
+    {
+      name: 'driver source rejected by the binding driver fails',
+      source: 'pi_rpc_available_models',
+      recipes: [],
+      pattern: /not accepted by pi-rpc supports_catalog/,
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, source, recipes, pattern }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, 'crates/agents-hub/harnesses.json', (text) => {
+          const manifest = JSON.parse(text);
+          const pi = manifest.entries.find((entry) => entry.id === 'pi');
+          pi.catalog = { binding: 'agentic', source };
+          if (recipes.length > 0) pi.catalog.recipes = recipes;
+          return `${JSON.stringify(manifest, null, 2)}\n`;
+        });
+        mutate(root, 'docs/supported-harnesses.md', (text) =>
+          text.replace(
+            '(`pi-rpc`) | — |',
+            '(`pi-rpc`) | `agentic` → `' + source + '` |',
+          ),
+        );
+        const result = runDrift(root);
+        if (pattern) {
+          assertFailsOn(result, 'A2');
+          assert.match(result.stdout, pattern);
+        } else {
+          assert.equal(result.status, 0, result.stdout + result.stderr);
+        }
+      });
+    }),
+  );
+});
+
 test('A2 fails when a manifest binding transport drifts from its driver', (t) => {
   const root = makeFixture(t);
   mutate(root, 'crates/agents-hub/harnesses.json', (text) => {

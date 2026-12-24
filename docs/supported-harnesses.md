@@ -69,15 +69,15 @@ conformance.
 | `opencode` | `opencode` | `opencode-v2` | `agentic`: `agentic` → `acp` args `acp` | `agentic` → `opencode_models` |
 | `grok` | `grok` | — | `agentic`: `agentic` → `acp` args `agent stdio` | — |
 | `kimi` | `kimi` | `kimi-code`, `kimicodecli` | `agentic`: `agentic` → `acp` args `acp` | `agentic` → `kimi_provider_list` |
-| `cursor-agent` | `cursor-agent` | — | `agentic`: `agentic` → `acp` args `acp` | — |
+| `cursor-agent` | `cursor-agent` | — | `agentic`: `agentic` → `acp` args `acp` | `agentic` → `cli_recipe` |
 | `qwen` | `qwen` | `qwen-code` | `agentic`: `agentic` → `acp` args `--acp --experimental-skills` | — |
-| `qodercli` | `qodercli` | — | `agentic`: `agentic` → `acp` args `--acp` | — |
+| `qodercli` | `qodercli` | — | `agentic`: `agentic` → `acp` args `--acp` | `agentic` → `cli_recipe` |
 | `copilot` | `copilot` | `github-copilot` | `agentic`: `agentic` → `acp` args `--acp` | — |
 | `amp` | `amp` | `amp-acp` | `agentic`: `agentic` → `acp` args `acp` | — |
 | `kiro-cli` | `kiro-cli` | `kiro` | `agentic`: `agentic` → `acp` args `acp` | — |
 | `kilo` | `kilo` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `vibe-acp` | `vibe-acp` | `vibe`, `mistral-vibe` | `agentic`: `agentic` → `acp` args `acp` | — |
-| `agy` | `agy` | `antigravity` | `agentic`: `agentic` → `acp` args `acp --process-per-session` | — |
+| `agy` | `agy` | `antigravity` | `agentic`: `agentic` → `acp` args `acp --process-per-session` | `agentic` → `cli_recipe` |
 | `codebuddy` | `codebuddy` | `codebuddy-code` | `agentic`: `agentic` → `acp` args `--acp` | — |
 | `pi` | `pi` | — | `agentic`: `agentic` → `rpc` (`pi-rpc`) | — |
 | `goose` | `goose` | — | `agentic`: `agentic` → `acp` args `acp` | — |
@@ -147,6 +147,11 @@ selects one binding on the same host and one `CatalogSource` value.
 | `omp_rpc_available_models` | `omp --mode rpc` `get_available_models` | `omp-rpc` | Read-only, ambient `HOME`, offline `--config` overlay, no configured-file write or prompt. |
 | `kimi_provider_list` | `kimi provider list --json` | `acp` | Read-only ACP host catalog recipe. |
 | `opencode_models` | `opencode models` | `acp` | Read-only ACP host catalog recipe. |
+| `cli_recipe` | Manifest `recipes` argv run by the hub against the verified executable | driver-independent | Read-only, hub-executed; the binding driver is not consulted. |
+
+`cli_recipe` is hub-executed from the manifest's `recipes` list and does not depend on
+the binding driver. `pi_rpc_available_models` and `dsh_dump_config` are host catalog
+sources declared by their hosts once their drivers accept them.
 
 Codex catalogs use provider IDs reported by the host. `modelProvider/list` supplies
 default and additional configured providers. Paginated `model/list` reads the

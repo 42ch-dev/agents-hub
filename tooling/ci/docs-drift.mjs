@@ -218,6 +218,9 @@ const CATALOG_SOURCE_LITERALS = {
   OmpRpcAvailableModels: 'omp_rpc_available_models',
   KimiProviderList: 'kimi_provider_list',
   OpencodeModels: 'opencode_models',
+  PiRpcAvailableModels: 'pi_rpc_available_models',
+  DshDumpConfig: 'dsh_dump_config',
+  CliRecipe: 'cli_recipe',
 };
 
 const MATRIX_HEADERS = [
@@ -1333,6 +1336,10 @@ function checkCapabilityMatrix(root) {
     }
     if (!Object.values(CATALOG_SOURCE_LITERALS).includes(entry.catalog.source)) {
       errors.push(`harness ${entry.id}: unknown catalog source ${JSON.stringify(entry.catalog.source)}`);
+    }
+    if (entry.catalog.source === 'cli_recipe') {
+      // The hub runs manifest cli_recipe recipes without consulting the binding driver.
+      continue;
     }
     const feature = driverFeatureForTransport(binding.transport);
     if (!feature) {

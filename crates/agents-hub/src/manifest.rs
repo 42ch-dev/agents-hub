@@ -820,13 +820,7 @@ mod tests {
                 CatalogSource::CodexModelList,
             ))
         );
-        assert_eq!(
-            entry("dsh").catalog,
-            Some(CatalogBinding::new(
-                "agentic".to_owned(),
-                CatalogSource::DshDumpConfig,
-            ))
-        );
+        assert_eq!(entry("dsh").catalog, None);
         assert_eq!(
             entry("kimi").catalog.as_ref().map(|catalog| catalog.source),
             Some(CatalogSource::KimiProviderList)
@@ -845,11 +839,7 @@ mod tests {
                 args: Vec::new(),
             }
         );
-        let pi_catalog = entry("pi").catalog.as_ref().expect("pi catalog");
-        assert_eq!(pi_catalog.source, CatalogSource::PiRpcAvailableModels);
-        assert_eq!(pi_catalog.recipes.len(), 1);
-        assert_eq!(pi_catalog.recipes[0].args, vec!["--list-models"]);
-        assert_eq!(pi_catalog.recipes[0].parser, CatalogParser::PiListModels);
+        assert_eq!(entry("pi").catalog, None);
         assert_eq!(
             entry("cursor-agent")
                 .catalog

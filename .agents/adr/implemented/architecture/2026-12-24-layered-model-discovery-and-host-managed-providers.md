@@ -297,8 +297,9 @@ their output names no provider; and `json_provider_models`, `lines_slash` or
 "never fake a provider" a manifest rule. The manifest schema version stays `2`
 because every addition is optional.
 
-The built-in `harnesses.json` gains these five `catalog` values (the unchanged
-`display_name`, `command`, `aliases` and `bindings` of each entry are omitted):
+Track A declares the three `cli_recipe` hosts in the built-in `harnesses.json`
+(the unchanged `display_name`, `command`, `aliases` and `bindings` of each entry
+are omitted):
 
 ```json
 { "id": "cursor-agent", "catalog": { "binding": "agentic", "source": "cli_recipe", "recipes": [
@@ -310,10 +311,11 @@ The built-in `harnesses.json` gains these five `catalog` values (the unchanged
 { "id": "agy", "catalog": { "binding": "agentic", "source": "cli_recipe", "recipes": [
   { "args": ["models"], "parser": "tsv_model_display", "provider_kind": "host_managed",
     "auth_error_markers": ["not logged in", "not authenticated", "authentication required"] } ] } }
-{ "id": "pi", "catalog": { "binding": "agentic", "source": "pi_rpc_available_models", "recipes": [
-  { "args": ["--list-models"], "parser": "pi_list_models" } ] } }
-{ "id": "dsh", "catalog": { "binding": "agentic", "source": "dsh_dump_config" } }
 ```
+
+The `pi` (`pi_rpc_available_models` + fallback) and `dsh` (`dsh_dump_config`)
+catalog entries are declared by the driver track when their drivers accept the
+new sources; the variants and recipe schema are already in place.
 
 The `auth_error_markers` values are a provisional set: none of the three CLIs
 was observed failing to sign in. The three `host_managed` recipes are read-only
@@ -465,8 +467,10 @@ Intentional breaking changes:
 
 Observable changes that break no API: a catalog-less `list_models` message now
 carries the tier and reason; `catalog_source` is `Some` for a `DefaultOnly`
-host; `dsh` and `pi` declare a catalog, so they classify by their registered
-driver instead of `unavailable` / `no_recipe`; a model with an unusable optional
+host; `cursor-agent`, `qodercli` and `agy` declare hub-executed `cli_recipe`
+catalogs and classify as `Catalog` with no reason even without a driver, while
+`dsh` and `pi` declare no catalog until their drivers accept the new sources
+and stay `unavailable` / `no_recipe`; a model with an unusable optional
 field stays in the catalog; `safe_catalog_name` and `safe_catalog_authority`
 accept more names; the NSHM exact view shapes gain properties. When a host
 supplies `ExtraRuntime.catalog_source`, NSHM reports `catalogAvailable == true`,
