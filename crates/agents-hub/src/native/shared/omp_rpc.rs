@@ -129,6 +129,7 @@ const SAFE_STDERR_CODES: &[&str] = &[
     "EXDEV",
 ];
 const RPC_PROTOCOL: &str = "omp-rpc";
+const CATALOG_STATE_BUDGET: Duration = Duration::from_secs(2);
 const OFFLINE_OVERLAY: &str = r#"{"models": {"offline": true, "noJudge": true, "noSpotlight": true}, "update": {"auto": false}, "telemetry": {"otlpExportEnabled": false}}"#;
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
@@ -529,19 +530,26 @@ fn apply_default_destination(mut catalog: ModelCatalog, state: &Value) -> ModelC
     let Some((provider, model_id)) = pure_omp::default_destination(state) else {
         return catalog;
     };
-    catalog.default_provider = Some(provider.clone());
-    catalog.default_model = Some(model_id.clone());
-    for entry in &mut catalog.providers {
+    let matched = catalog.providers.iter_mut().any(|entry| {
         if entry.id != provider {
-            continue;
+            return false;
         }
+        let Some(model) = entry
+            .models
+            .iter_mut()
+            .find(|model| model.model_id == model_id)
+        else {
+            return false;
+        };
         entry.is_default = true;
-        for model in &mut entry.models {
-            if model.model_id == model_id {
-                model.is_default = true;
-            }
-        }
+        model.is_default = true;
+        true
+    });
+    if !matched {
+        return catalog;
     }
+    catalog.default_provider = Some(provider);
+    catalog.default_model = Some(model_id);
     catalog
 }
 
@@ -549,11 +557,11 @@ async fn read_catalog(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     timeouts: Timeouts,
-    require_catalog_binding: bool,
+    listing: bool,
 ) -> Result<ModelCatalog, Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
-    let transport = if require_catalog_binding {
+    let transport = if listing {
         verified
             .catalog_binding()
             .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?
@@ -633,6 +641,7 @@ async fn read_catalog(
     let cancel_requested = AtomicBool::new(false);
     let cancel_notify = Notify::new();
     let pre_ready = AtomicBool::new(true);
+    let catalog_deadline = Instant::now() + timeouts.catalog;
     let result = tokio::time::timeout(timeouts.catalog, async {
         handshake(
             &mut process,
@@ -654,25 +663,38 @@ async fn read_catalog(
             &consent,
         )
         .await?;
-        let state = request(
-            &mut process,
-            "state",
-            "get_state",
-            Map::new(),
-            timeouts.catalog,
-            &cancel_requested,
-            &cancel_notify,
-            &consent,
-        )
-        .await?;
-        let providers = parse_available_models(&data)?;
-        Ok(apply_default_destination(
-            ModelCatalog::customizable(CatalogSource::OmpRpcAvailableModels, providers),
-            &state,
-        ))
+        parse_available_models(&data)
     })
     .await
     .unwrap_or_else(|_| Err(Refused::from(Refusal::Timeout)));
+    let result = match result {
+        Ok(providers) => {
+            let mut catalog =
+                ModelCatalog::customizable(CatalogSource::OmpRpcAvailableModels, providers);
+            if listing {
+                let remaining = catalog_deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    let state_budget = remaining.min(CATALOG_STATE_BUDGET);
+                    if let Ok(state) = request(
+                        &mut process,
+                        "state",
+                        "get_state",
+                        Map::new(),
+                        state_budget,
+                        &cancel_requested,
+                        &cancel_notify,
+                        &consent,
+                    )
+                    .await
+                    {
+                        catalog = apply_default_destination(catalog, &state);
+                    }
+                }
+            }
+            Ok(catalog)
+        }
+        Err(error) => Err(error),
+    };
     match result {
         Ok(catalog) => {
             if let Some(task) = process.stderr_task.take() {

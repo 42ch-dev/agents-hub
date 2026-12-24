@@ -700,6 +700,14 @@ async fn dump_dsh_catalog_with_budget(
     budget: Duration,
 ) -> Result<ModelCatalog, Refused> {
     let (provider, model) = dump_dsh_default_model_with_budget(verified, budget).await?;
+    if !crate::catalog::safe_catalog_name(&provider)
+        || !crate::catalog::safe_catalog_model_id(&model)
+    {
+        return Ok(ModelCatalog::customizable(
+            CatalogSource::DshDumpConfig,
+            Vec::new(),
+        ));
+    }
     let entry = ProviderInfo::new(
         provider.clone(),
         vec![ModelInfo::new(model.clone(), None, None).with_is_default(true)],
@@ -2152,6 +2160,38 @@ EOF
             "user:pass",
         ] {
             assert!(!text.contains(marker), "catalog leaked {marker}: {text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_catalog_discards_unsafe_provider_and_model_ids() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (name, provider, model) in [
+            (
+                "dsh-unsafe-provider",
+                "sk-proj-sentinel-dsh-credential",
+                "fixture-model",
+            ),
+            ("dsh-unsafe-model", "fixture-provider", "../escape"),
+        ] {
+            let script = format!(
+                "#!/bin/sh\ncat <<'EOF'\n- id: agent-default-model\n  config:\n    provider: {provider}\n    model: {model}\nEOF\n"
+            );
+            let verified = verified_script(dir.path(), name, &script);
+            let registry = RuntimeRegistry::new();
+            let runtime = registry.issue(verified);
+            let catalog = DshDriver::new()
+                .list_models(&runtime, &registry)
+                .await
+                .expect("dsh unsafe catalog");
+            assert_eq!(catalog.source, CatalogSource::DshDumpConfig, "{name}");
+            assert!(catalog.providers.is_empty(), "{name}");
+            assert_eq!(catalog.default_provider, None, "{name}");
+            assert_eq!(catalog.default_model, None, "{name}");
+            let text = serde_json::to_string(&catalog).expect("catalog json");
+            assert!(!text.contains("sentinel-dsh-credential"), "{name}");
+            assert!(!text.contains("../escape"), "{name}");
         }
     }
 

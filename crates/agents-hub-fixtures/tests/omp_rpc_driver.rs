@@ -591,6 +591,30 @@ fn catalog_script(models: &str, sleep: &str) -> String {
 }
 
 fn catalog_state_script(state: &str, models: &str, sleep: &str) -> String {
+    let state_case = r#"    *'"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" 'STATE_PLACEHOLDER'
+      ;;"#
+    .replace("STATE_PLACEHOLDER", state);
+    catalog_state_case_script(&state_case, models, sleep)
+}
+
+fn catalog_state_failure_script(models: &str) -> String {
+    catalog_state_case_script(
+        r#"    *'"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":false,"error":"state unavailable"}\n' "$id"
+      ;;"#,
+        models,
+        "",
+    )
+}
+
+fn catalog_ignored_state_script(models: &str) -> String {
+    catalog_state_case_script("", models, "")
+}
+
+fn catalog_state_case_script(state_case: &str, models: &str, sleep: &str) -> String {
     r#"#!/bin/sh
 printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
 while IFS= read -r line; do
@@ -599,10 +623,7 @@ while IFS= read -r line; do
       id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
       printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
       ;;
-    *'"get_state"'*)
-      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
-      printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" 'STATE_PLACEHOLDER'
-      ;;
+STATE_CASE_PLACEHOLDER
     *'"get_available_models"'*)
       id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
       COMMAND_PLACEHOLDER
@@ -611,8 +632,8 @@ while IFS= read -r line; do
   esac
 done
 "#
+    .replace("STATE_CASE_PLACEHOLDER", state_case)
     .replace("COMMAND_PLACEHOLDER", sleep)
-    .replace("STATE_PLACEHOLDER", state)
     .replace("MODELS_PLACEHOLDER", models)
 }
 
@@ -878,6 +899,166 @@ async fn catalog_exposes_get_state_model_as_default_destination() {
             .iter()
             .flat_map(|provider| &provider.models)
             .all(|model| !model.is_default)
+    );
+}
+
+fn assert_no_defaults_or_flags(catalog: &agents_hub::ModelCatalog, label: &str) {
+    assert_eq!(catalog.default_provider, None, "{label}");
+    assert_eq!(catalog.default_model, None, "{label}");
+    assert!(
+        catalog
+            .providers
+            .iter()
+            .all(|provider| !provider.is_default),
+        "{label}"
+    );
+    assert!(
+        catalog
+            .providers
+            .iter()
+            .flat_map(|provider| &provider.models)
+            .all(|model| !model.is_default),
+        "{label}"
+    );
+}
+
+#[tokio::test]
+async fn catalog_treats_dangling_default_destination_as_unset() {
+    let models = r#"{"models":[{"provider":"alpha","id":"a1"},{"provider":"beta","id":"b1"}]}"#;
+    for (label, provider, model_id) in [
+        ("missing-model", "alpha", "missing-model"),
+        ("missing-provider", "missing-provider", "a1"),
+    ] {
+        let state = format!(r#"{{"model":{{"provider":"{provider}","id":"{model_id}"}}}}"#);
+        let fixture = Fixture::with_launcher(&catalog_state_script(&state, models, ""));
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let catalog_home = tempfile::tempdir().expect("catalog home");
+        let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+            .list_models(&runtime, &registry)
+            .await
+            .expect("catalog with dangling default");
+        assert_no_defaults_or_flags(&catalog, label);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|provider| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"],
+            "{label}"
+        );
+        assert_eq!(
+            catalog.providers[0]
+                .models
+                .iter()
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a1"],
+            "{label}"
+        );
+        assert_eq!(
+            catalog.providers[1]
+                .models
+                .iter()
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b1"],
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn catalog_ignores_get_state_failure_and_timeout() {
+    let models = r#"{"models":[{"provider":"alpha","id":"a1"},{"provider":"beta","id":"b1"}]}"#;
+
+    let fixture = Fixture::with_launcher(&catalog_state_failure_script(models));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("catalog ignores get_state failure");
+    assert_no_defaults_or_flags(&catalog, "failure");
+    assert_eq!(
+        catalog
+            .providers
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    drop(fixture);
+
+    let fixture = Fixture::with_launcher(&catalog_ignored_state_script(models));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let budget = Duration::from_millis(1200);
+    let started = Instant::now();
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(budget)
+        .list_models(&runtime, &registry)
+        .await
+        .expect("catalog ignores get_state timeout");
+    assert!(
+        started.elapsed() < budget + Duration::from_secs(1),
+        "get_state timeout was not bounded: {:?}",
+        started.elapsed()
+    );
+    assert_no_defaults_or_flags(&catalog, "timeout");
+    assert_eq!(
+        catalog
+            .providers
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+}
+
+#[tokio::test]
+async fn probe_catalog_read_does_not_request_get_state() {
+    let models = r#"{"models":[{"provider":"alpha","id":"a1"}]}"#;
+    let script = r#"#!/bin/sh
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$0.requests"
+  case "$line" in
+    *'"negotiate_protocol"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+      ;;
+    *'"get_available_models"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" 'MODELS_PLACEHOLDER'
+      ;;
+    *'"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{"model":{"provider":"alpha","id":"a1"}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+    .replace("MODELS_PLACEHOLDER", models);
+    let fixture = Fixture::with_launcher(&script);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let report = OmpRpcDriver::new()
+        .probe(&runtime, &registry, SessionProfile::PureReasoning)
+        .await
+        .expect("prompt-free RPC probe");
+    assert_eq!(report.driver, DriverId::OmpRpc);
+    let requests = fs::read_to_string(fixture.home.join("bin/omp.requests")).expect("request log");
+    assert!(
+        requests.contains("\"get_available_models\""),
+        "probe must read available models: {requests}"
+    );
+    assert!(
+        !requests.contains("\"get_state\""),
+        "probe must not request get_state: {requests}"
     );
 }
 
