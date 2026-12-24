@@ -421,20 +421,24 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `model provider must be an exact catalog provider id`); incapable drivers refuse
   with `UNSUPPORTED` (`driver does not accept a model provider override`) instead
   of ignoring it, and no synthetic provider alias is stripped or rewritten.
-  Consumers supply `provider` only when the binding supports provider overrides and
-  the host catalog lists that id as a `real` provider. A `host_managed` provider
-  (`ProviderKind::HostManaged`, fixed `id = "host_managed"`) belongs to the host
-  account and must never be faked or replaced by `harness_id`/`entry_id` in a
-  provider override. Consumers gate `provider` on a loaded `catalog` or
-  `default_only` catalog without refusal containing a surviving `real` provider ID
-  (never `host_managed` or `harness_id`), independent of `customizable` — so a
-  read-only `catalog` (`customizable: false`, e.g. `codex`) or a `default_only`
-  catalog (e.g. `dsh`) still supplies `provider`; with no catalog, a
-  `session_advertised`/`unavailable` `catalogTier`, a `host_managed`-only catalog,
-  or no known real provider ID, callers pass `model_id` only (omit `provider`) or
-  omit `model` for the runtime
-  default. Model and provider override admission is decoupled from
-  `ModelCatalog.customizable`, while workbench `api`/`baseUrl` overrides stay gated
+  Kernel admission for `provider` requires `Driver::supports_model_provider()` and
+  a `safe_catalog_name`-valid provider id; the kernel does not require that id to
+  appear in the host catalog, and the driver adjudicates the requested
+  model/provider pair. A `host_managed` provider (`ProviderKind::HostManaged`,
+  fixed `id = "host_managed"`) belongs to the host account: callers must never pass
+  the `"host_managed"` sentinel as a provider override, and omit `provider` when
+  the catalog is `host_managed`-only or marks that provider `host_managed`. Hosts
+  and clients should pass a real provider id when they have one: a read-only
+  `catalog` (`customizable: false`, e.g. `codex`) or `default_only` catalog (e.g.
+  `dsh`) containing `real` providers can supply `provider`, independent of
+  `customizable` and `catalog_available`. With no catalog (including
+  `session_advertised`/`unavailable` `catalogTier` or a catalog refusal), callers
+  may still pass a known typed provider id for kernel/driver adjudication — the
+  reference Workbench forwards typed provider ids, including unknown ids, rather
+  than restricting them to catalog entries — or omit `provider` (pass `model_id`
+  only) / omit `model` for the runtime default. Model and provider override
+  admission is decoupled from `ModelCatalog.customizable`, while workbench
+  `api`/`baseUrl` overrides stay gated
   by `customizable && customize()`.
   `ProfileBindingAdaptation`/`ProfileBindingView` carry
   `supports_model_selection`/`supportsModelSelection` and

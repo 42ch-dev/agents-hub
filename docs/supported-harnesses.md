@@ -155,12 +155,15 @@ verified runtime and profile. `hub.probeFor(runtime, profile)` returns `ProbeVie
 `hub.listModels(runtime)` reads the host catalog, and `hub.registerAcpAgent(spec)`
 registers a custom ACP agent.
 
-Provider override in the workbench requires `supportsModelProvider` plus a loaded
-`catalog` or `default_only` catalog without refusal containing that surviving
-`kind: "real"` provider ID (never `host_managed` or `harnessId`), independent of
-`customizable` and `canEdit` — so read-only `codex` (`openai`) and `dsh`
-`default_only` support provider override, while absent, `session_advertised`/
-`unavailable`, or refused catalogs omit `provider`. `api`/`baseUrl` overrides
+Provider override in the workbench requires `supportsModelProvider` plus a typed
+provider string other than `"host_managed"`, independent of `customizable` and
+`canEdit`. A loaded `catalog` or `default_only` catalog with surviving
+`kind: "real"` providers — including read-only `codex` (`openai`) and `dsh`
+`default_only` — supplies `provider`, while a `host_managed`-only catalog omits
+`provider`. With no catalog loaded (for example an absent,
+`session_advertised`/`unavailable`, or refused catalog), the workbench still
+forwards a typed provider ID (including an unknown ID) for the kernel and driver
+to adjudicate, and never forwards `"host_managed"`. `api`/`baseUrl` overrides
 remain gated by `customizable && customize()`.
 
 ## Catalog recipes and availability
@@ -380,7 +383,7 @@ and `structured_shot` also requires `structured_shot_support().is_supported()`.
 - **`AllowAll`** on an `agentic` session requires `permission_policy` declared as `true` (`acp`, `claude`, and `codex`). Other drivers refuse `UNSUPPORTED` before spawning.
 - **`Default`** is accepted by every driver. ACP fails closed by rejecting or cancelling. Codex sets `approval_policy: OnRequest` and declines or denies requests under `DenyAll` and `Default`, accepting only `AllowAll`. Drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve their host or SDK default behavior under `Default`.
 - **Protocol notes.** `dsh` has permission settings its driver does not route (`not_implemented`; `deepseek-harness-sdk 0.2.6` lacks an approval API). `pi-rpc` exposes no permission-policy routing (`protocol_unsupported`). `omp-rpc` and `omp-structured-shot` report `not_implemented` and `protocol_unsupported` respectively in the support-level table.
-- **Model override.** `model` is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` (`acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`). A `Some(provider)` override also requires `supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`), returning `UNSUPPORTED` otherwise, and a safe catalog provider name under `safe_catalog_name` rules (`INVALID_INPUT` when unsafe or malformed). Supply `provider` only for a real provider ID from a loaded `catalog` or `default_only` catalog (independent of `customizable` and `catalogAvailable`); `host_managed` never fakes a provider, and with no catalog, a `session_advertised`/`unavailable` tier, or a `host_managed`-only catalog you pass `modelId` alone or omit `provider` to use the runtime default.
+- **Model override.** `model` is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` (`acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`). A `Some(provider)` override also requires `supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`), returning `UNSUPPORTED` otherwise, and a safe catalog provider name under `safe_catalog_name` rules (`INVALID_INPUT` when unsafe or malformed). The kernel does not require the provider ID to appear in the host catalog: callers should pass a real provider ID when they have one (a read-only `catalog` or `default_only` catalog with real providers can supply it, independent of `customizable` and `catalogAvailable`), never pass the `"host_managed"` sentinel, and omit `provider` when the catalog is `host_managed`-only or marks that provider `host_managed`. With no catalog, callers may still pass a known typed provider ID — as the reference Workbench does, including unknown IDs — for the kernel and driver to adjudicate, or pass `modelId` alone (omit `provider`) to use the runtime default.
 
 ### Resume and MCP injection by driver
 
