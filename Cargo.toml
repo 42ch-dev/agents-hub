@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/agents-hub", "crates/agents-hub-nshm", "crates/agents-hub-fixtures", "crates/agents-hub-conformance", "crates/agents-hub-loopback", "crates/agents-hub-dev"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 # Workspace floor: nsh-core requires 1.97, so agents-hub-nshm and the unpublished
 # agents-hub-fixtures, agents-hub-conformance, agents-hub-loopback and agents-hub-dev members inherit
@@ -13,7 +13,7 @@ license = "Apache-2.0"
 repository = "https://github.com/42ch-dev/agents-hub"
 
 [workspace.dependencies]
-agents-hub = { path = "crates/agents-hub", version = "0.2.0", default-features = false }
+agents-hub = { path = "crates/agents-hub", version = "0.2.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
