@@ -99,15 +99,32 @@ PureReasoning, and StructuredShot sessions with streaming frames, refusal views,
 reclaim proofs. Its manifest enables `agents-hub-nshm` with `all-drivers` and includes
 the non-published `agents-hub-dev` crate for development Mock and fixture behavior.
 
-In **Real (default)** mode, the workbench forwards the selected catalog `model` to
-both `agentic` and `structured_shot` sessions when the matched
-`ProfileBindingView.supportsModelSelection` is `true`, and displays a binding
-selector when more than one binding owns the active profile. It also displays
-per-binding `hostAuth` badges, the `PermissionMode::Default` (`default`) policy
-option alongside `denyAll` (default) and `allowAll`, and `outcome.usage` summaries.
-Sessions pass an explicit `timeoutMs` of `30_000` and have no request-level deadline
-field. Inspection uses `hub.inspectProfile(runtime, profile)` for capabilities,
-support levels, `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`.
+In **Real (default)** mode, the workbench forwards the effective `model` (catalog
+selection or manual override) to both `agentic` and `structured_shot` sessions when
+the matched `ProfileBindingView.supportsModelSelection` is `true`, and includes
+`provider` only when `supportsModelProvider` is `true`. Manual `modelId` and
+`provider` inputs are decoupled from `ModelCatalogView.customizable`: they stay
+editable with no catalog (`catalogAvailable === false`), a read-only catalog, or an
+`UNSUPPORTED` catalog refusal whenever the binding supports the field, while `api`
+and `baseUrl` inputs still require `customizable && customize()`. It displays a
+binding selector when more than one binding owns the active profile, per-binding
+`hostAuth` badges, the `PermissionMode::Default` (`default`) policy option alongside
+`denyAll` (default) and `allowAll`, and `outcome.usage` summaries. Sessions pass an
+explicit `timeoutMs` of `30_000` and have no request-level deadline field.
+Inspection uses `hub.inspectProfile(runtime, profile)` for capabilities, support
+levels, `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`.
+
+The Provider & Models card consumes `AdaptationView.catalogTier` (`catalog`,
+`default_only`, `session_advertised`, `unavailable`) and `catalogReason` for its
+localized tier and reason labels rather than treating every non-catalog host as a
+generic failure. `ModelCatalogView` supplies `providers` (`ProviderView` with `kind`
+`"real"` or `"host_managed"`, `displayName`, `isDefault`, and `canEdit`), `source`,
+`customizable`, `readonlyReason`, `harnessId`, `defaultProvider`, `defaultModel`,
+and `droppedCount` (sanitized omission count only). `host_managed` rows are shown
+explicitly as host-managed destinations and are never disguised as real providers
+or given `provider.id = harness_id`. After opening a session, the workbench loads
+`session.advertisedModels()` and `session.currentModel()` best-effort and the
+Inspector shows the catalog tier, default model, and session models when available.
 
 The workbench grants only `${dataDir}` filesystem writes plus the optional development
 environment variables `AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and

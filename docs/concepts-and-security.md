@@ -150,7 +150,27 @@ and `omp-structured-shot`, and `ProtocolUnsupported` for every other built-in dr
 `dsh`, `omp-structured-shot`, and `pi-rpc` report `supports_model_selection() == true`,
 while `omp-rpc` reports `false`. A `Some` provider override additionally requires
 `supports_model_provider()`, which `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`
-report. The model provider must be an exact catalog provider ID, not a synthetic alias.
+report. Supply `provider` only when the target binding's `supportsModelProvider`
+(Rust `supports_model_provider()`) is true and the catalog lists that provider ID as
+a real provider (`ProviderInfo.kind == Real` / `ProviderView.kind == "real"`).
+Admission rejects unsafe provider strings with `INVALID_INPUT` through
+`safe_catalog_name` (non-empty bounded ASCII token, no surrounding whitespace,
+path separators, `..`, `://`, or credential-like segments), and an unsafe name is
+never rewritten into an alias.
+
+Never fake a provider for `host_managed` destinations. A `host_managed` provider
+(`ProviderKind::HostManaged` / `"host_managed"`) is the host account's single managed
+destination (`ProviderInfo::host_managed` fixes its `id` to `"host_managed"`, sets
+`is_default: false` and `can_edit: false`, and the sanitizer never picks it as
+`defaultProvider`). Do not pass `"host_managed"` or `harness_id` as a
+`ModelSelection.provider`. With no catalog binding, a non-`catalog` `catalogTier`
+(`default_only`, `session_advertised`, or `unavailable`), or a read-only catalog
+(`customizable: false`), a `modelId` override still only needs
+`supportsModelSelection`: pass `modelId` alone with `provider` omitted (`None`) to
+use the runtime's default provider, or omit `model` entirely to keep the runtime's
+default model. `ModelCatalog.customizable` controls whether catalog destination
+fields (API/base URL and catalog-driven provider overrides) may be customized from
+the catalog entry; it does not gate `supportsModelSelection` admission.
 
 In Rust, use profile-scoped `inspect_profile`, `inspect_profile_binding`,
 `capabilities_for`, `capability_support_for`, `supported_profiles`,
@@ -161,7 +181,18 @@ In Native Shell, use `hub.inspectProfile(runtime, profile)` for one `ProfileBind
 `hub.probeFor` for `ProbeView`, `hub.runOnce` for one-shot turn + guaranteed close
 (`RunOnceResultView`), and `hub.listModels(runtime)` for the host catalog. Both
 `AgentsHub::list_models` and `hub.listModels` resolve only the verified host catalog
-binding and never the active execution profile.
+binding and never the active execution profile. When discovery has not bound an
+available catalog, `list_models` rejects with `UNSUPPORTED` and a tier/reason-only
+message `model catalog is <tier> (<reason>)` (with no `source` detail); consumers
+should branch on `Adaptation.catalog_tier` / `AdaptationView.catalogTier` and
+`catalog_reason` (`catalogReason` on `AdaptationView`) (or that refusal) rather than
+retrying blindly, and fall back to `session.advertised_models()`
+(`session.advertisedModels()` in Native Shell) for `session_advertised` tiers or to
+a `modelId`-only override when `supportsModelSelection` is true. `ModelCatalogView` also exposes
+`harnessId`, `defaultProvider`, `defaultModel`, and `droppedCount` (the sanitized
+count of providers and models removed at the kernel boundary — never dropped
+values). See [supported harnesses](supported-harnesses.md#catalog-recipes-and-availability)
+for tier classification and catalog schemas.
 
 ## Fail-closed PureReasoning
 
@@ -204,7 +235,7 @@ Native Shell `ContractView` has `profile`, `binding`, `permissionMode`, `cwd`,
 - **Single turn deadline.** `SessionOptions.timeout` (Native Shell `timeoutMs`) is the only whole-turn deadline. Shared admission and the session timeout wrapper enforce it once for hub calls and direct `Driver::open` calls. Zero or unrepresentable timeouts return `INVALID_INPUT`. Any positive `Duration` is accepted with no fixed upper cap, and Native Shell `timeoutMs` must be positive and representable.
 - **StructuredShot timeout.** `StructuredShotTask` and `TurnRequestView` have no per-task deadline field. A `structured_shot` turn uses the session timeout when set and runs without a deadline when unset. Drivers keep only protocol-step budgets for handshake, cancellation, reclaim, and close.
 - **Validated open.** `Driver::open` is the public validated open entry. Custom `Driver` implementations call `open_bounded(driver, options, raw)` from inside their `open` implementation to run shared admission and apply the session timeout wrapper.
-- **Model override.** `ModelSelection` (built with `ModelSelection::new(model_id).with_provider(...)`) is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()`, and a `Some(provider)` requires `supports_model_provider()`. An unsafe provider ID returns `INVALID_INPUT`, and an unsupported model or provider override returns `UNSUPPORTED` before spawn.
+- **Model override.** `ModelSelection` (built with `ModelSelection::new(model_id).with_provider(...)`) is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()`, and a `Some(provider)` requires `supports_model_provider()`. An unsafe provider ID fails `safe_catalog_name` and returns `INVALID_INPUT`, and an unsupported model or provider override returns `UNSUPPORTED` before spawn. Provider overrides do not require a customizable catalog, but should reference a real provider ID from the host catalog when one is available; for `host_managed` destinations or when no catalog provider ID is known, omit `provider` and supply only `model_id` (or omit `model` for the runtime default).
 - **Failure channel and outcomes.** A turn that exceeds its bound is cancelled and reclaimed, then returns `TIMEOUT`. Failures arrive as `Result::Err(Refused)` in Rust and as a rejected Promise carrying `error.code` and `error.message` in Native Shell. Successful turns return `TurnOutcome { stop, usage }` with `StopReason` values `EndTurn`, `MaxTurns`, or `Cancelled` and optional `Usage { input_tokens, output_tokens }`. Native Shell `TurnOutcomeView` exposes `stop.reason` and optional `usage`.
 
 For the Codex catalog recipe, `codex_model_list` calls `modelProvider/list` after
