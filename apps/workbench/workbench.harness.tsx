@@ -954,12 +954,15 @@ function createScenarioHub(): AgentsHub {
                 ? contract.model
                 : null;
             const value = model as { provider?: string; modelId?: string } | null;
-            if (
-              value?.modelId !== "pi-model-override" ||
-              value.provider !== undefined ||
-              (value && "provider" in value)
-            ) {
-              throw new Error("Expected modelId-only override without provider in openSession");
+            const manualProviderExpected =
+              value?.modelId === "pi-model-override" &&
+              value.provider === "pi-manual-provider";
+            const blockedProviderExpected =
+              value?.modelId === "pi-model-only" &&
+              value.provider === undefined &&
+              !("provider" in value);
+            if (!manualProviderExpected && !blockedProviderExpected) {
+              throw new Error("Unexpected provider/modelId override in openSession");
             }
             return DUPLICATE_FRAME_SESSION;
           },
@@ -1008,6 +1011,70 @@ function createScenarioHub(): AgentsHub {
           }),
         },
       );
+    case "catalog-badge-states": {
+      let resolveInitial!: (catalog: ModelCatalogView) => void;
+      const initialLoad = new Promise<ModelCatalogView>((resolve) => {
+        resolveInitial = resolve;
+      });
+      host.on("resolve-initial-catalog", () => {
+        resolveInitial(
+          makeCatalog({
+            customizable: false,
+            readonlyReason: null,
+            source: "fixture",
+            harnessId: "codex",
+            providers: [
+              makeProvider({
+                id: "real-pool",
+                displayName: "Acme Pool",
+                models: [
+                  makeModel({ modelId: "m-alpha", displayName: "Alpha Turbo" }),
+                  makeModel({ modelId: "m-beta", displayName: "Beta Lite" }),
+                ],
+              }),
+              makeProvider({
+                id: "other-pool",
+                displayName: "Other Pool",
+                models: [makeModel({ modelId: "m-other", displayName: "Gamma Max" })],
+              }),
+            ],
+          }),
+        );
+      });
+      let listModelsCalls = 0;
+      return fakeHub(
+        {
+          runtimes: [CODEX_RUNTIME],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("codex", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: true,
+              catalogSource: "fixture",
+              catalogTier: "catalog",
+              catalogReason: null,
+              profileBindings: [
+                makeBinding("codex", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "codex", entry: "codex" }],
+        },
+        {
+          listModels: async () => {
+            listModelsCalls += 1;
+            if (listModelsCalls === 1) return initialLoad;
+            throw { code: "INTERNAL", message: "catalog backend failed" };
+          },
+          openSession: async () => DUPLICATE_FRAME_SESSION,
+        },
+      );
+    }
     case "dsh-default-only": {
       const runtime: RuntimeView = {
         handle: "rt_00000000000000000000000000000073",
