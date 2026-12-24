@@ -251,6 +251,7 @@ console:
 readonly_reason:
   fixture_managed_destination: "夹具管理目的地"
   runtime_managed_destination: "运行时管理目的地"
+  host_managed_destination: "主机托管目的地"
 refusal:
   NOT_INSTALLED: "此主机未安装该运行时。"
   PROBE_FAILED: "运行时探测失败。"

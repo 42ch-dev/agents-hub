@@ -767,6 +767,7 @@ test("catalog destinations and readonly copy follow the pinned contract", () => 
   });
   expect(catalogReadonlyCopy("fixture_managed_destination")).toBe("Read-only: Fixture-managed destination");
   expect(catalogReadonlyCopy("runtime_managed_destination")).toBe("Read-only: Runtime-managed destination");
+  expect(catalogReadonlyCopy("host_managed_destination")).toBe("Read-only: Host-managed destination");
   expect(destinationDisplay("", false)).toBe("Not provided / runtime-managed");
   expect(destinationDisplay("", true)).toBe("");
   expect(destinationDisplay("https://a.invalid/v1", false)).toBe("https://a.invalid/v1");

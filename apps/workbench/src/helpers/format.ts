@@ -163,6 +163,8 @@ function readonlyReasonCopy(readonlyReason: string | null): string {
       return t("readonly_reason.fixture_managed_destination");
     case "runtime_managed_destination":
       return t("readonly_reason.runtime_managed_destination");
+    case "host_managed_destination":
+      return t("readonly_reason.host_managed_destination");
     default:
       return readonlyReason;
   }

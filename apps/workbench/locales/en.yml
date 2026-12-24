@@ -251,6 +251,7 @@ console:
 readonly_reason:
   fixture_managed_destination: "Fixture-managed destination"
   runtime_managed_destination: "Runtime-managed destination"
+  host_managed_destination: "Host-managed destination"
 refusal:
   NOT_INSTALLED: "The runtime is not installed on this host."
   PROBE_FAILED: "The runtime probe failed."
