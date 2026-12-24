@@ -225,6 +225,9 @@ pub(crate) fn safe_catalog_text(value: &str) -> bool {
         || value.trim().is_empty()
         || value.chars().any(char::is_control)
         || value.contains("://")
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains("..")
         || catalog_userinfo_like(value)
         || catalog_credential_like(value)
         || catalog_long_unbroken_alnum(value)
@@ -386,8 +389,9 @@ pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
                 }) {
                     return false;
                 }
-                if segment.split([':', '@']).any(catalog_credential_like)
-                    || catalog_long_unbroken_alnum(segment)
+                if segment.split([':', '@']).any(|part| {
+                    catalog_credential_prefixed(part) || catalog_strict_credential_word(part)
+                }) || catalog_long_unbroken_alnum(segment)
                 {
                     return false;
                 }
@@ -446,6 +450,65 @@ fn catalog_sensitive_query_key(key: &str) -> bool {
     ) || catalog_credential_word(key)
 }
 
+/// Filters one model through the catalog's model-level credential and host-detail rules.
+/// Returns `None` when the model identifier itself is unsafe.
+pub(crate) fn sanitize_model(mut model: crate::ModelInfo) -> Option<crate::ModelInfo> {
+    if !safe_catalog_model_id(&model.model_id) {
+        return None;
+    }
+    if model
+        .api
+        .as_deref()
+        .is_some_and(|value| !safe_catalog_name(value))
+    {
+        model.api = None;
+    }
+    if model
+        .base_url
+        .as_deref()
+        .is_some_and(|value| !safe_catalog_base_url(value))
+    {
+        model.base_url = None;
+    }
+    if model
+        .display_name
+        .as_deref()
+        .is_some_and(|value| !safe_catalog_text(value))
+    {
+        model.display_name = None;
+    }
+    if model
+        .description
+        .as_deref()
+        .is_some_and(|value| !safe_catalog_text(value))
+    {
+        model.description = None;
+    }
+    model.capabilities.retain(|value| safe_catalog_name(value));
+    model
+        .input_modalities
+        .retain(|value| safe_catalog_name(value));
+    model
+        .reasoning_efforts
+        .retain(|value| safe_catalog_name(value));
+    model.service_tiers.retain(|value| safe_catalog_name(value));
+    if model
+        .default_reasoning_effort
+        .as_deref()
+        .is_some_and(|value| !safe_catalog_name(value))
+    {
+        model.default_reasoning_effort = None;
+    }
+    if model
+        .upgrade
+        .as_deref()
+        .is_some_and(|value| !safe_catalog_name(value))
+    {
+        model.upgrade = None;
+    }
+    Some(model)
+}
+
 /// Filters a catalog through the kernel's credential and host-detail boundary.
 pub(crate) fn sanitize_catalog(mut catalog: crate::ModelCatalog) -> crate::ModelCatalog {
     use crate::{ProviderInfo, ProviderKind};
@@ -483,63 +546,16 @@ pub(crate) fn sanitize_catalog(mut catalog: crate::ModelCatalog) -> crate::Model
         {
             provider.base_url = None;
         }
-        provider.models.retain_mut(|model| {
-            if !safe_catalog_model_id(&model.model_id) {
-                dropped += 1;
-                return false;
-            }
-            if model
-                .api
-                .as_deref()
-                .is_some_and(|value| !safe_catalog_name(value))
-            {
-                model.api = None;
-            }
-            if model
-                .base_url
-                .as_deref()
-                .is_some_and(|value| !safe_catalog_base_url(value))
-            {
-                model.base_url = None;
-            }
-            if model
-                .display_name
-                .as_deref()
-                .is_some_and(|value| !safe_catalog_text(value))
-            {
-                model.display_name = None;
-            }
-            if model
-                .description
-                .as_deref()
-                .is_some_and(|value| !safe_catalog_text(value))
-            {
-                model.description = None;
-            }
-            model.capabilities.retain(|value| safe_catalog_name(value));
-            model
-                .input_modalities
-                .retain(|value| safe_catalog_name(value));
-            model
-                .reasoning_efforts
-                .retain(|value| safe_catalog_name(value));
-            model.service_tiers.retain(|value| safe_catalog_name(value));
-            if model
-                .default_reasoning_effort
-                .as_deref()
-                .is_some_and(|value| !safe_catalog_name(value))
-            {
-                model.default_reasoning_effort = None;
-            }
-            if model
-                .upgrade
-                .as_deref()
-                .is_some_and(|value| !safe_catalog_name(value))
-            {
-                model.upgrade = None;
-            }
-            true
-        });
+        provider.models = std::mem::take(&mut provider.models)
+            .into_iter()
+            .filter_map(|model| match sanitize_model(model) {
+                Some(model) => Some(model),
+                None => {
+                    dropped += 1;
+                    None
+                }
+            })
+            .collect();
         if provider.kind == ProviderKind::HostManaged {
             provider.is_default = false;
             provider.can_edit = false;
@@ -685,6 +701,7 @@ mod tests {
             "https://host/?api-version=2024-06-01",
             "https://gateway.example/v1/accounts/023e105f4ecef8ad9ca31a8372d0c353/openai?region=us-east-1&api-version=2024-06-01",
             "https://gateway.example/v1/models/gemini-2.0-flash:generateContent",
+            "https://host/v1",
         ] {
             assert!(
                 safe_catalog_base_url(value),
@@ -782,6 +799,9 @@ mod tests {
             "https://host/pass.word",
             "https://host/be-arer",
             "https://host/to-ken",
+            "https://host/gpt-token",
+            "https://host/v1/my-auth",
+            "https://host/v1/public-key",
             "https://host/?api-version=se-cret",
             "https://host/?api-version=pass.word",
             "https://host/?api-version=be-arer",
@@ -801,6 +821,30 @@ mod tests {
         ] {
             assert!(!safe_catalog_name(&value), "name should reject: {value}");
         }
+        for value in ["https://host/v1", "http://gateway.example:8080/v1"] {
+            assert!(
+                safe_catalog_base_url(value),
+                "base url should accept: {value}"
+            );
+        }
+        for value in [
+            "token",
+            "auth",
+            "key",
+            "sk-proj-abcdef",
+            mixed.as_str(),
+            lowercase48.as_str(),
+        ] {
+            assert!(
+                !safe_catalog_authority(value),
+                "authority should reject: {value}"
+            );
+            assert!(
+                !safe_catalog_base_url(&format!("https://{value}/v1")),
+                "base url should reject credential authority: {value}"
+            );
+        }
+        assert!(safe_catalog_name("gpt-token"));
         for value in [
             format!("host:{long_zero_port}"),
             format!("[::1]:{long_zero_port}"),
@@ -855,6 +899,25 @@ mod tests {
         assert_eq!(model.reasoning_efforts, vec!["low"]);
         assert!(model.default_reasoning_effort.is_none());
         assert_eq!(model.upgrade.as_deref(), Some("next"));
+
+        let scrubbed = sanitize_model(
+            ModelInfo::new(
+                "scrubbed".to_owned(),
+                Some("bad api value".to_owned()),
+                Some("https://user:pass@gateway.example/v1".to_owned()),
+            )
+            .with_display_name(Some("/Users/alice/.config/app".to_owned()))
+            .with_description(Some("../..".to_owned()))
+            .with_capabilities(vec!["chat".to_owned(), "api_key".to_owned()]),
+        )
+        .expect("safe model id survives");
+        assert_eq!(scrubbed.model_id, "scrubbed");
+        assert!(scrubbed.api.is_none());
+        assert!(scrubbed.base_url.is_none());
+        assert!(scrubbed.display_name.is_none());
+        assert!(scrubbed.description.is_none());
+        assert_eq!(scrubbed.capabilities, vec!["chat"]);
+        assert!(sanitize_model(ModelInfo::new("bad model".to_owned(), None, None)).is_none());
     }
 
     #[test]
@@ -953,11 +1016,16 @@ mod tests {
         assert!(safe_catalog_text("Kimi K2"));
         assert!(safe_catalog_text("gpt-token gateway"));
         assert!(safe_catalog_text("A model with punctuation, too."));
+        assert!(safe_catalog_text("Claude 3.5 Sonnet (latest)"));
         let too_long = "a".repeat(513);
         for value in [
             "",
             "   ",
             "api_key",
+            "/Users/alice/.config/app",
+            "../..",
+            "C:\\Users\\alice",
+            "See /Users/alice/.agy/README",
             "secret",
             "token",
             "to-ken",

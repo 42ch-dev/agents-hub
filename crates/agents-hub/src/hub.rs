@@ -883,13 +883,13 @@ impl Session for BoundedSession {
         let models = self.inner.advertised_models().await?;
         Ok(models
             .into_iter()
-            .filter(|model| crate::catalog::safe_catalog_model_id(&model.model_id))
+            .filter_map(crate::catalog::sanitize_model)
             .collect())
     }
 
     async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
         let model = self.inner.current_model().await?;
-        Ok(model.filter(|model| crate::catalog::safe_catalog_model_id(&model.model_id)))
+        Ok(model.and_then(crate::catalog::sanitize_model))
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -2149,6 +2149,111 @@ mod tests {
                 .expect("host auth")
                 .get(&(runtime, "agentic".to_owned())),
             Some(&HostAuthStatus::Unavailable)
+        );
+    }
+
+    struct AdvertisedModelsSession {
+        advertised: Vec<ModelInfo>,
+        current: Option<ModelInfo>,
+    }
+
+    #[async_trait::async_trait]
+    impl Session for AdvertisedModelsSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
+            Ok(self.advertised.clone())
+        }
+
+        async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
+            Ok(self.current.clone())
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_session_sanitizes_advertised_and_current_models() {
+        let unsafe_model = ModelInfo::new(
+            "safe-model".to_owned(),
+            Some("bad api value".to_owned()),
+            Some("https://user:pass@gateway.example/v1".to_owned()),
+        )
+        .with_display_name(Some("/Users/alice/.config/app".to_owned()))
+        .with_description(Some("../..".to_owned()))
+        .with_capabilities(vec!["chat".to_owned(), "api_key".to_owned()])
+        .with_default_reasoning_effort(Some("secret".to_owned()));
+        let session = BoundedSession::new(
+            Box::new(AdvertisedModelsSession {
+                advertised: vec![
+                    ModelInfo::new("bad model".to_owned(), None, None),
+                    unsafe_model.clone(),
+                ],
+                current: Some(unsafe_model),
+            }),
+            None,
+        );
+        let advertised = session
+            .advertised_models()
+            .await
+            .expect("advertised models");
+        assert_eq!(advertised.len(), 1);
+        assert_eq!(advertised[0].model_id, "safe-model");
+        assert!(advertised[0].api.is_none());
+        assert!(advertised[0].base_url.is_none());
+        assert!(advertised[0].display_name.is_none());
+        assert!(advertised[0].description.is_none());
+        assert_eq!(advertised[0].capabilities, vec!["chat"]);
+        assert!(advertised[0].default_reasoning_effort.is_none());
+
+        let current = session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("sanitized current model");
+        assert_eq!(current.model_id, "safe-model");
+        assert!(current.api.is_none());
+        assert!(current.base_url.is_none());
+        assert!(current.display_name.is_none());
+        assert!(current.description.is_none());
+
+        let invalid_current = BoundedSession::new(
+            Box::new(AdvertisedModelsSession {
+                advertised: Vec::new(),
+                current: Some(ModelInfo::new("https://host/v1".to_owned(), None, None)),
+            }),
+            None,
+        );
+        assert!(
+            invalid_current
+                .current_model()
+                .await
+                .expect("invalid current model drops")
+                .is_none()
         );
     }
 

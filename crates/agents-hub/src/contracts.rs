@@ -2232,19 +2232,26 @@ mod tests {
         let host_catalog =
             ModelCatalog::customizable(CatalogSource::CliRecipe, vec![host_managed.clone()])
                 .with_harness_id("cursor-agent")
-                .with_default_provider(Some("cursor-agent".to_owned()))
+                .with_default_provider(Some("openai".to_owned()))
                 .with_default_model(Some("gpt-5".to_owned()))
                 .with_dropped_count(2);
         assert_eq!(host_catalog.harness_id, "cursor-agent");
         assert_ne!(host_catalog.harness_id, host_catalog.providers[0].id);
+        assert_ne!(host_catalog.harness_id, "openai");
         assert!(!host_catalog.providers[0].can_edit);
         assert!(!host_catalog.providers[0].is_default);
-        assert_eq!(
-            host_catalog.default_provider.as_deref(),
-            Some("cursor-agent")
-        );
+        assert_eq!(host_catalog.default_provider.as_deref(), Some("openai"));
         assert_eq!(host_catalog.default_model.as_deref(), Some("gpt-5"));
         assert_eq!(host_catalog.dropped_count, 2);
+        let sanitized = host_catalog.sanitized();
+        assert_eq!(sanitized.harness_id, "cursor-agent");
+        assert!(sanitized.default_provider.is_none());
+        assert!(
+            sanitized
+                .providers
+                .iter()
+                .all(|provider| provider.id != sanitized.harness_id)
+        );
         assert_eq!(
             readonly_reason::HOST_MANAGED_DESTINATION,
             "host_managed_destination"

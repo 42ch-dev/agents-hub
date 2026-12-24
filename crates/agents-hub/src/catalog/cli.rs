@@ -242,9 +242,10 @@ pub(crate) async fn list_cli_recipes(
     recipes: &[CliRecipe],
 ) -> Result<ModelCatalog, Refused> {
     let mut last_error = None;
+    let mut saw_empty = false;
     for recipe in recipes {
         match run_recipe(runtime, recipe).await {
-            Ok(providers) => {
+            Ok(providers) if !providers.is_empty() => {
                 let catalog = if recipe.provider_kind == ProviderKind::HostManaged {
                     ModelCatalog::readonly(
                         CatalogSource::CliRecipe,
@@ -256,13 +257,20 @@ pub(crate) async fn list_cli_recipes(
                 };
                 return Ok(catalog);
             }
+            Ok(_) => saw_empty = true,
             Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error.unwrap_or_else(|| Refused {
-        code: Refusal::Unsupported,
-        message: "no declarative CLI catalog recipe declared".to_owned(),
-        source: None,
+    Err(last_error.unwrap_or_else(|| {
+        if saw_empty {
+            protocol_error("catalog CLI output has no models")
+        } else {
+            Refused {
+                code: Refusal::Unsupported,
+                message: "no declarative CLI catalog recipe declared".to_owned(),
+                source: None,
+            }
+        }
     }))
 }
 
@@ -1161,6 +1169,31 @@ deepseek       bad model                 1M       1M       no        no\n";
             .await
             .expect_err("failure without markers");
         assert_eq!(error.code, Refusal::ProtocolError);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_cli_recipes_skips_empty_providers_and_refuses_all_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(
+            dir.path(),
+            "empty-then-good",
+            "if [ \"$1\" = \"good\" ]; then printf 'openai/gpt-5\\n'; else printf '\\n'; fi\n",
+        );
+        let runtime = verified_runtime(&script);
+        let empty_flat = CliRecipe::new(vec!["blank".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged);
+        let good = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
+        let catalog = list_cli_recipes(&runtime, &[empty_flat.clone(), good])
+            .await
+            .expect("empty first recipe falls through");
+        assert_eq!(catalog.providers[0].id, "openai");
+
+        let error = list_cli_recipes(&runtime, &[empty_flat])
+            .await
+            .expect_err("empty output is not a catalog");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.message, "catalog CLI output has no models");
     }
 
     #[cfg(unix)]

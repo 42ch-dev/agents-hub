@@ -195,7 +195,7 @@ impl Adaptation {
             supported_profiles,
             profile_bindings,
             catalog_available,
-            catalog_source,
+            catalog_source: catalog_source.filter(|_| catalog_available),
             catalog_tier,
             catalog_reason,
         }
@@ -960,11 +960,12 @@ mod tests {
             Vec::new(),
             Vec::new(),
             false,
-            None,
+            Some(CatalogSource::DshDumpConfig),
         );
         assert_eq!(unavailable.catalog_tier, CatalogTier::Unavailable);
         assert_eq!(unavailable.catalog_reason, Some(CatalogReason::NoRecipe));
         assert!(!unavailable.catalog_available);
+        assert_eq!(unavailable.catalog_source, None);
 
         let available = Adaptation::new(
             "host".to_owned(),
@@ -985,7 +986,7 @@ mod tests {
             AdaptationReason::None,
             Vec::new(),
             Vec::new(),
-            false,
+            true,
             Some(CatalogSource::DshDumpConfig),
         )
         .with_catalog_tier(CatalogTier::DefaultOnly, None);

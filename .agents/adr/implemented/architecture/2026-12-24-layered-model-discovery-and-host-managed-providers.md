@@ -179,7 +179,9 @@ and `catalog_reason: Option<CatalogReason>`. `Adaptation::new` keeps its seven
 parameters and derives `catalog_tier` from `catalog_available`;
 `with_catalog_tier(tier, reason)` sets both. `catalog_available` stays equal to
 `catalog_tier == Catalog`, and `catalog_source` is `Some(source)` exactly when
-the tier is `Catalog` or `DefaultOnly`.
+the tier is `Catalog` or `DefaultOnly`. `Adaptation::new` clears `catalog_source`
+when `!catalog_available`, and `with_catalog_tier` clears it when the new tier
+is neither `Catalog` nor `DefaultOnly`.
 
 `Driver` gains two default methods that state a protocol fact the manifest
 cannot: `advertises_session_models(&self) -> bool` (sessions publish a model
@@ -268,7 +270,9 @@ root beside `CatalogBinding`. `VerifiedCatalogBinding` copies `recipes` when
 their signatures and an override replaces a catalog as a whole, recipes included.
 
 `recipes` is an ordered list tried in order; the first recipe that returns
-providers wins, and when every recipe fails the last refusal is returned. Its
+at least one provider wins, an empty provider list falls through to the next
+recipe, and when every recipe fails the last refusal is returned (or a
+`PROTOCOL_ERROR` when every recipe returned an empty provider list). Its
 meaning depends on the source:
 
 | `source` | `recipes` empty | `recipes` non-empty |
@@ -368,7 +372,8 @@ async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> { Ok(None) }
 
 The defaults are the honest answer for a protocol with no in-session listing.
 `hub::BoundedSession` forwards both to the session it wraps. Returned models
-pass the same `model_id` filter as a catalog. The NSHM `Session` class exposes
+pass the same model-level sanitizer as a catalog (`sanitize_model`): an unsafe
+`model_id` is dropped and unsafe optional fields are cleared. The NSHM `Session` class exposes
 `advertisedModels(): Promise<ModelView[]>` and
 `currentModel(): Promise<ModelView | null>` with the disposal check of its other
 methods.
@@ -388,8 +393,8 @@ signature. It now treats an entry and its optional fields differently:
 
 `dropped_count` accumulates removed providers and models and never names them.
 `safe_catalog_text` is a crate-private check for free text: non-empty, at most
-512 bytes, no control character, no `://`, no userinfo, no credential prefix,
-no credential word and no high-entropy alphanumeric run.
+512 bytes, no control character, no `://`, no `/`, `\` or `..`, no userinfo,
+no credential prefix, no credential word and no high-entropy alphanumeric run.
 
 At the end of a pass the sanitizer completes and repairs the defaults: a
 `default_provider` or `default_model` that names a removed entry becomes `None`;
