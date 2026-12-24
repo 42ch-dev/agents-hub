@@ -12,8 +12,8 @@ use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
-    FrameSink, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
+    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, CatalogSource, ClientInfo, Driver,
+    DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
     ProfileBinding, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
     classify,
@@ -203,6 +203,89 @@ impl Harness {
         unsafe {
             std::env::set_var("FIXTURE_PLAN", plan);
         }
+    }
+}
+
+const CONFIG_PEER_TEMPLATE: &str = r#"#!/bin/sh
+options=$(/bin/cat __CONFIG_PATH__)
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"id":"\([^"]*\)".*/"\1"/p; s/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true__RESUME_CAPS__}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture-session","configOptions":%s}}\n' "$id" "$options"
+      ;;
+    *'"method":"session/load"'*|*'"method":"session/resume"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$options"
+      ;;
+  esac
+done
+"#;
+
+struct ConfigPeer {
+    _root: TempDir,
+    cwd: PathBuf,
+    registry: RuntimeRegistry,
+    runtime: RuntimeHandle,
+    driver: AcpDriver,
+}
+
+impl ConfigPeer {
+    async fn new(config_options: serde_json::Value, resume_capable: bool) -> Self {
+        let root = tempfile::tempdir().expect("temp root");
+        let cwd = root.path().join("cwd");
+        fs::create_dir_all(&cwd).expect("cwd");
+        let config_path = root.path().join("config-options.json");
+        fs::write(&config_path, config_options.to_string()).expect("config options");
+        let quoted = format!(
+            "'{}'",
+            config_path.display().to_string().replace('\'', "'\\''")
+        );
+        let resume_caps = if resume_capable {
+            r#","sessionCapabilities":{"resume":{}}"#
+        } else {
+            ""
+        };
+        let script = root.path().join("acp-config-peer");
+        fs::write(
+            &script,
+            CONFIG_PEER_TEMPLATE
+                .replace("__CONFIG_PATH__", &quoted)
+                .replace("__RESUME_CAPS__", resume_caps),
+        )
+        .expect("peer script");
+        set_mode(&script, 0o755);
+        let bindings = vec![ProfileBinding::new(
+            "acp".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp { args: Vec::new() },
+        )];
+        let verified =
+            VerifiedRuntime::verify("acp-config-peer".to_owned(), bindings, None, &script)
+                .expect("verify config peer");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        Self {
+            _root: root,
+            cwd,
+            registry,
+            runtime,
+            driver: AcpDriver::new(),
+        }
+    }
+
+    async fn open(&self, resume: Option<&str>) -> Box<dyn agents_hub::Session> {
+        let mut options =
+            SessionOptions::new(self.cwd.clone()).with_permission_mode(PermissionMode::DenyAll);
+        if let Some(token) = resume {
+            options = options.with_resume(Some(token.to_owned()));
+        }
+        self.driver
+            .open(&self.runtime, &self.registry, options)
+            .await
+            .expect("open config peer session")
     }
 }
 
@@ -1686,6 +1769,13 @@ async fn model_selection_sets_advertised_config_option_and_refuses_when_absent()
     assert_eq!(requests[1]["method"], "session/set_config_option");
     assert_eq!(requests[1]["params"]["configId"], "model-sel");
     assert_eq!(requests[1]["params"]["value"], "fixture-model-b");
+    let current = session
+        .current_model()
+        .await
+        .expect("current model")
+        .expect("selected model advertised");
+    assert_eq!(current.model_id, "fixture-model-b");
+    assert!(current.is_default);
     session.close().await.expect("close");
 
     harness.set_plan("caps");
@@ -1702,6 +1792,240 @@ async fn model_selection_sets_advertised_config_option_and_refuses_when_absent()
         .err()
         .expect("unadvertised model config option must refuse");
     assert_eq!(error.code, Refusal::Unsupported);
+}
+
+#[tokio::test]
+async fn session_new_load_resume_advertise_model_config_options() {
+    for (plan, resume, method) in [
+        ("caps model-config", None, "session/new"),
+        (
+            "caps load-session model-config",
+            Some("prior-session-token"),
+            "session/load",
+        ),
+        (
+            "caps resume-cap model-config",
+            Some("resume-token-1"),
+            "session/resume",
+        ),
+    ] {
+        let harness = Harness::new(plan).await;
+        assert!(harness.driver.advertises_session_models());
+        assert!(
+            harness
+                .driver
+                .supports_catalog(CatalogSource::KimiProviderList)
+        );
+        assert!(
+            harness
+                .driver
+                .supports_catalog(CatalogSource::OpencodeModels)
+        );
+        assert!(
+            !harness
+                .driver
+                .supports_catalog(CatalogSource::DshDumpConfig)
+        );
+        assert!(!harness.driver.supports_catalog(CatalogSource::CliRecipe));
+        let options = match resume {
+            Some(token) => harness
+                .options(PermissionMode::DenyAll)
+                .with_resume(Some(token.to_owned())),
+            None => harness.options(PermissionMode::DenyAll),
+        };
+        let session = harness
+            .driver
+            .open(&harness.runtime, &harness.registry, options)
+            .await
+            .unwrap_or_else(|error| panic!("{method}: open failed: {error:?}"));
+        let requests = harness.read_requests();
+        assert_eq!(requests[0]["method"], method);
+        let models = session
+            .advertised_models()
+            .await
+            .expect("advertised models");
+        assert_eq!(models.len(), 2, "{method}");
+        assert_eq!(models[0].model_id, "fixture-model-a");
+        assert_eq!(models[0].display_name.as_deref(), Some("Model A"));
+        assert!(models[0].is_default);
+        assert_eq!(models[1].model_id, "fixture-model-b");
+        assert_eq!(models[1].display_name.as_deref(), Some("Model B"));
+        assert!(!models[1].is_default);
+        let current = session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("fixture current model");
+        assert_eq!(current.model_id, "fixture-model-a");
+        assert!(current.is_default);
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn session_new_load_resume_without_config_options_are_empty() {
+    for (plan, resume, method) in [
+        ("caps", None, "session/new"),
+        (
+            "caps load-session",
+            Some("prior-session-token"),
+            "session/load",
+        ),
+        ("caps resume-cap", Some("resume-token-1"), "session/resume"),
+    ] {
+        let harness = Harness::new(plan).await;
+        let options = match resume {
+            Some(token) => harness
+                .options(PermissionMode::DenyAll)
+                .with_resume(Some(token.to_owned())),
+            None => harness.options(PermissionMode::DenyAll),
+        };
+        let session = harness
+            .driver
+            .open(&harness.runtime, &harness.registry, options)
+            .await
+            .unwrap_or_else(|error| panic!("{method}: open failed: {error:?}"));
+        assert_eq!(harness.read_requests()[0]["method"], method);
+        assert!(
+            session
+                .advertised_models()
+                .await
+                .expect("advertised models")
+                .is_empty(),
+            "{method} must not advertise models without config options"
+        );
+        assert!(
+            session
+                .current_model()
+                .await
+                .expect("current model")
+                .is_none(),
+            "{method} must not report a current model without config options"
+        );
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn session_config_options_grouped_models_and_current_value() {
+    let config = serde_json::json!([
+        {
+            "id": "mode",
+            "name": "Mode",
+            "type": "select",
+            "currentValue": "code",
+            "options": [{"value": "code", "name": "Code"}]
+        },
+        {
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "currentValue": "model-d",
+            "options": [
+                {"group": "fast", "name": "Fast", "options": [
+                    {"value": "model-a", "name": "Model A"},
+                    {"value": "model-b", "name": "Model B", "description": "Balanced"}
+                ]},
+                {"group": "deep", "name": "Deep", "options": [
+                    {"value": "model-c", "name": "Model C"},
+                    {"value": "model-d", "name": "Model D", "description": "Deepest"}
+                ]}
+            ]
+        }
+    ]);
+    for (resume, resume_capable) in [
+        (None, true),
+        (Some("prior-session-token"), false),
+        (Some("resume-token-1"), true),
+    ] {
+        let peer = ConfigPeer::new(config.clone(), resume_capable).await;
+        let session = peer.open(resume).await;
+        let models = session
+            .advertised_models()
+            .await
+            .expect("grouped advertised models");
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["model-a", "model-b", "model-c", "model-d"]
+        );
+        assert_eq!(models[1].description.as_deref(), Some("Balanced"));
+        assert_eq!(models[3].description.as_deref(), Some("Deepest"));
+        assert_eq!(
+            models
+                .iter()
+                .filter(|model| model.is_default)
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["model-d"]
+        );
+        let current = session
+            .current_model()
+            .await
+            .expect("current grouped model")
+            .expect("grouped current model advertised");
+        assert_eq!(current.model_id, "model-d");
+        assert!(current.is_default);
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn session_config_options_sanitize_unsafe_values() {
+    let unsafe_id = "sk-proj-sentinelacpkey1234567890abcd";
+    let config = serde_json::json!([{
+        "id": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": "safe-model",
+        "options": [
+            {"value": unsafe_id, "name": "Unsafe Model"},
+            {"value": "safe-model", "name": "Safe Model", "description": "contains secret material"}
+        ]
+    }]);
+    let peer = ConfigPeer::new(config, true).await;
+    let session = peer.open(None).await;
+    let models = session.advertised_models().await.expect("sanitized models");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].model_id, "safe-model");
+    assert_eq!(models[0].display_name.as_deref(), Some("Safe Model"));
+    assert_eq!(models[0].description, None);
+    let debug = format!("{models:?}");
+    assert!(!debug.contains(unsafe_id));
+    assert!(!debug.contains("secret"));
+    let current = session
+        .current_model()
+        .await
+        .expect("current model")
+        .expect("safe current model");
+    assert_eq!(current.model_id, "safe-model");
+    session.close().await.expect("close");
+
+    let unsafe_current = serde_json::json!([{
+        "id": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": unsafe_id,
+        "options": [
+            {"value": unsafe_id, "name": "Unsafe Model"},
+            {"value": "safe-model", "name": "Safe Model"}
+        ]
+    }]);
+    let peer = ConfigPeer::new(unsafe_current, true).await;
+    let session = peer.open(None).await;
+    let models = session.advertised_models().await.expect("sanitized models");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].model_id, "safe-model");
+    assert!(
+        session
+            .current_model()
+            .await
+            .expect("current model")
+            .is_none()
+    );
+    session.close().await.expect("close");
 }
 
 #[tokio::test]
