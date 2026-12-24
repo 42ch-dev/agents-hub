@@ -243,9 +243,12 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   function providerOverrideCatalog(): ModelCatalogView | null {
     const current = catalog();
-    if (!current || current.customizable !== true || catalogRefusal() !== null) return null;
+    if (!current || catalogRefusal() !== null) return null;
     const adaptation = selectionAdaptationFor(discovery(), selected());
-    if (adaptation?.catalogAvailable === false || adaptation?.catalogTier !== "catalog") {
+    if (
+      adaptation?.catalogTier !== "catalog" &&
+      adaptation?.catalogTier !== "default_only"
+    ) {
       return null;
     }
     return current.providers.some(
@@ -532,7 +535,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (!hub) return;
     if (sessionOpen() || opening() || closing()) return;
     const adaptation = adaptationFor(discovery(), runtime.entry);
-    if (adaptation?.catalogAvailable === false) {
+    if (adaptation?.catalogAvailable === false && adaptation.catalogTier !== "default_only") {
       catalogToken += 1;
       setCatalogLoading(false);
       setCatalog(null);

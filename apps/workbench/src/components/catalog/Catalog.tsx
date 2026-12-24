@@ -174,11 +174,15 @@ export function Catalog(props: { store: WorkbenchStore }) {
   const currentMode = () => store.mode();
   const selectedAdaptationRow = () => selectionAdaptationFor(store.discovery(), store.selected());
   const hostCatalogAvailable = () =>
-    selectedRuntime() !== null && selectedAdaptationRow()?.catalogAvailable !== false;
+    selectedRuntime() !== null &&
+    (selectedAdaptationRow()?.catalogAvailable !== false ||
+      selectedAdaptationRow()?.catalogTier === "default_only");
   const inputsEditable = () => store.inputsEditable();
   const catalogUnsupported = () =>
     store.catalogRefusal()?.code === "UNSUPPORTED" ||
-    (selectedRuntime() !== null && selectedAdaptationRow()?.catalogAvailable === false);
+    (selectedRuntime() !== null &&
+      selectedAdaptationRow()?.catalogAvailable === false &&
+      selectedAdaptationRow()?.catalogTier !== "default_only");
   const catalogDisabled = () => !hostCatalogAvailable() || catalogUnsupported();
   const catalogSourceLabel = () =>
     store.catalog()?.source ?? selectedAdaptationRow()?.catalogSource ?? null;
@@ -315,7 +319,10 @@ export function Catalog(props: { store: WorkbenchStore }) {
         />
       );
     }
-    if (selectedAdaptationRow()?.catalogAvailable === false) {
+    if (
+      selectedAdaptationRow()?.catalogAvailable === false &&
+      selectedAdaptationRow()?.catalogTier !== "default_only"
+    ) {
       return (
         <CopyTooltip
           title={() => t("catalog.refreshUnavailable")}
@@ -366,7 +373,12 @@ export function Catalog(props: { store: WorkbenchStore }) {
           <If when={catalogSourceLabel() && !catalogUnsupported() ? catalogSourceLabel() : null}>
             {(source) => (
               <Text testID="catalog-source" style={styles.muted}>
-                {t("catalog.source", { source: source() })}
+                {t(
+                  store.catalog()?.customizable === true
+                    ? "catalog.sourceCustomizable"
+                    : "catalog.source",
+                  { source: source() },
+                )}
               </Text>
             )}
           </If>

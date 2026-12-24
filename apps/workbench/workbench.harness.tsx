@@ -1008,6 +1008,149 @@ function createScenarioHub(): AgentsHub {
           }),
         },
       );
+    case "dsh-default-only": {
+      const runtime: RuntimeView = {
+        handle: "rt_00000000000000000000000000000073",
+        entry: "dsh",
+      };
+      return fakeHub(
+        {
+          runtimes: [runtime],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("dsh", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: false,
+              catalogSource: "dsh_dump_config",
+              catalogTier: "default_only",
+              catalogReason: "no_recipe",
+              profileBindings: [
+                makeBinding("dsh", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "dsh", entry: "dsh" }],
+        },
+        {
+          listModels: async () =>
+            makeCatalog({
+              providers: [
+                makeProvider({
+                  id: "deepseek",
+                  isDefault: true,
+                  models: [makeModel({ modelId: "deepseek-chat", isDefault: true })],
+                }),
+              ],
+              source: "dsh_dump_config",
+              customizable: true,
+              readonlyReason: null,
+              harnessId: "dsh",
+              defaultProvider: "deepseek",
+              defaultModel: "deepseek-chat",
+            }),
+        },
+      );
+    }
+    case "codex-readonly-provider-override": {
+      return fakeHub(
+        {
+          runtimes: [CODEX_RUNTIME],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("codex", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: true,
+              catalogSource: "codex_model_list",
+              catalogTier: "catalog",
+              catalogReason: null,
+              profileBindings: [
+                makeBinding("codex", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "codex", entry: "codex" }],
+        },
+        {
+          catalog: makeCatalog({
+            customizable: false,
+            readonlyReason: "runtime_managed_destination",
+            source: "codex_model_list",
+            harnessId: "codex",
+            providers: [
+              makeProvider({
+                id: "openai",
+                models: [makeModel({ modelId: "gpt-5", isDefault: true })],
+              }),
+            ],
+          }),
+          openSession: async (_runtime, contract) => {
+            const model =
+              contract && typeof contract === "object" && "model" in contract
+                ? contract.model
+                : null;
+            const value = model as { provider?: string; modelId?: string } | null;
+            if (value?.provider !== "openai" || value?.modelId !== "gpt-5") {
+              throw new Error("Expected provider openai override from read-only catalog");
+            }
+            return DUPLICATE_FRAME_SESSION;
+          },
+        },
+      );
+    }
+    case "pi-customizable-catalog": {
+      const runtime: RuntimeView = {
+        handle: "rt_00000000000000000000000000000074",
+        entry: "pi",
+      };
+      return fakeHub(
+        {
+          runtimes: [runtime],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("pi", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: true,
+              catalogSource: "pi_rpc_available_models",
+              catalogTier: "catalog",
+              catalogReason: null,
+              profileBindings: [
+                makeBinding("pi", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "pi", entry: "pi" }],
+        },
+        {
+          catalog: makeCatalog({
+            customizable: true,
+            readonlyReason: null,
+            source: "pi_rpc_available_models",
+            harnessId: "pi",
+            providers: [
+              makeProvider({
+                id: "real-pi",
+                models: [makeModel({ modelId: "pi-model" })],
+              }),
+            ],
+          }),
+        },
+      );
+    }
     case "manual-override-unsupported": {
       const runtime: RuntimeView = {
         handle: "rt_00000000000000000000000000000072",

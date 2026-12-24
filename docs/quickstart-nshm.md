@@ -106,7 +106,7 @@ On non-agentic profiles, `"allowAll"`, `resume`, and `mcpServers` throw `INVALID
 - It requires `supportsModelSelection` on the binding row, which is true for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`.
 - An omitted `provider` uses the runtime default provider. Supply `provider` only when `supportsModelProvider` on the binding row is true (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`) and the host catalog lists that provider ID as a real provider (`ProviderView.kind === "real"`). Unsafe provider strings fail kernel `safe_catalog_name` validation with `INVALID_INPUT`; drivers without `supportsModelProvider` throw `UNSUPPORTED`.
 - Never pass `"host_managed"` or `runtime.entry` (`harnessId`) as `provider` for a `host_managed` catalog row: `host_managed` is the host account's single fixed destination (`id: "host_managed"`, `canEdit: false`, `isDefault: false`), not a selectable provider ID.
-- Overrides are decoupled from `customizable`: with no catalog binding, a `catalogTier` other than `"catalog"`, or a read-only catalog (`customizable: false`), pass only `{ modelId }` (omit `provider` so the runtime default provider applies) when `supportsModelSelection` is true, or omit `model` for the runtime default model and provider.
+- Provider overrides are independent of `customizable`: a loaded `catalog` or `default_only` catalog (`catalogTier` `"catalog"` or `"default_only"`) without refusal supplies `provider` when it lists that `kind === "real"` ID (never `host_managed`/`harnessId`), including a read-only catalog (`customizable: false`, e.g. `codex`) or `dsh` `default_only`. With no catalog binding, a `session_advertised`/`unavailable` `catalogTier`, or no known surviving real provider ID, pass only `{ modelId }` (omit `provider` so the runtime default provider applies) when `supportsModelSelection` is true, or omit `model` for the runtime default model and provider. `api`/`baseUrl` overrides in the workbench remain gated by `customizable && customize()`.
 - Codex catalogs list real host provider IDs through `modelProvider/list` and paginated `model/list`, with a `-32601` fallback to `config/read`.
 
 ## Read model catalogs and session models
@@ -116,7 +116,7 @@ Read `catalogTier` and `catalogReason` on the runtime's `AdaptationView` row (fr
 
 - `catalogTier` is `"catalog"`, `"default_only"`, `"session_advertised"`, or `"unavailable"`. `catalogReason` is `null` when a catalog source applies, or `"no_recipe"`, `"driver_not_registered"`, `"source_unsupported"`, `"runtime_unverified"`, or `"protocol_has_no_listing"`.
 - `catalogAvailable` is `true` exactly when discovery is verified and `catalogTier === "catalog"`. CLI sources (`kimi_provider_list`, `opencode_models`, `cli_recipe`) run through hub CLI execution and are driver-independent for `catalogTier`/`catalogAvailable`; `cli_recipe` never depends on the binding driver.
-- `pi` binds `pi_rpc_available_models` on `agentic` (accepted by `pi-rpc`, returning a customizable catalog with `recipes` fallback), and `dsh` binds `dsh_dump_config` on `agentic` (accepted by `dsh`, returning a customizable default-destination catalog). `dsh_dump_config` has tier `default_only` and reports `catalogTier: "default_only"`, `catalogReason: null`, and `catalogAvailable: false`.
+- `pi` binds `pi_rpc_available_models` on `agentic` (accepted by `pi-rpc`, returning a customizable catalog with `recipes` fallback), and `dsh` binds `dsh_dump_config` on `agentic` (accepted by `dsh`, returning a customizable default-destination catalog). `dsh_dump_config` has tier `default_only` and reports `catalogTier: "default_only"`, `catalogReason: null`, and `catalogAvailable: false`, but `hub.listModels(runtime)` still resolves for it with `defaultProvider`/`defaultModel` (and the workbench loads and renders that default destination without an `UNSUPPORTED` banner; only `catalogAvailable === false` outside `default_only` skips `listModels`).
 
 When `hub.listModels(runtime)` cannot read a headless catalog, it rejects with an
 `UNSUPPORTED` error whose `message` is `model catalog is <tier> (<reason>)` (for
@@ -127,7 +127,8 @@ example `"model catalog is unavailable (no_recipe)"`,
 to branch on `refusal.code === "UNSUPPORTED"`, then fall back by tier:
 
 - `session_advertised`: open an admitted session and call `await session.advertisedModels()` (resolves to `ModelView[]`) and `await session.currentModel()` (resolves to `ModelView | null`). Both methods reject on a session/protocol refusal or after session disposal, so treat refusals as best-effort misses.
-- `unavailable` or `default_only`: use `defaultModel` / default config information if available, or offer a manual `{ modelId }` override (and `provider` only when `supportsModelProvider` is true and a real provider ID is known) when `supportsModelSelection` is true.
+- `default_only`: for `dsh` `hub.listModels` resolves directly with `defaultProvider`/`defaultModel` and its real provider row; only if `listModels` itself refuses, fall back to default config information or a manual `{ modelId }` override when `supportsModelSelection` is true.
+- `unavailable`: offer a manual `{ modelId }` override (and `provider` only when a loaded `catalog`/`default_only` catalog supplies a known real provider ID) when `supportsModelSelection` is true.
 
 `ModelCatalogView.providers` rows (`ProviderView`) expose `id`, `models`
 (`ModelView[]`), `kind` (`"real"` or `"host_managed"`), `displayName`, `providerType`,

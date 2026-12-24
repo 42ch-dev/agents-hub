@@ -410,10 +410,16 @@ fixture test plans and raw measurement logs live with the code or local evidence
   the host catalog lists that id as a `real` provider. A `host_managed` provider
   (`ProviderKind::HostManaged`, fixed `id = "host_managed"`) belongs to the host
   account and must never be faked or replaced by `harness_id`/`entry_id` in a
-  provider override; with no catalog, a non-`catalog` `catalogTier`, or a read-only
-  catalog (`customizable: false`), callers pass `model_id` only (omit `provider`) or
-  omit `model` for the runtime default. Model and provider override admission is
-  decoupled from `ModelCatalog.customizable`.
+  provider override. Consumers gate `provider` on a loaded `catalog` or
+  `default_only` catalog without refusal containing a surviving `real` provider ID
+  (never `host_managed` or `harness_id`), independent of `customizable` — so a
+  read-only `catalog` (`customizable: false`, e.g. `codex`) or a `default_only`
+  catalog (e.g. `dsh`) still supplies `provider`; with no catalog, a
+  `session_advertised`/`unavailable` `catalogTier`, or no known real provider ID,
+  callers pass `model_id` only (omit `provider`) or omit `model` for the runtime
+  default. Model and provider override admission is decoupled from
+  `ModelCatalog.customizable`, while workbench `api`/`baseUrl` overrides stay gated
+  by `customizable && customize()`.
   `ProfileBindingAdaptation`/`ProfileBindingView` carry
   `supports_model_selection`/`supportsModelSelection` and
   `supports_model_provider`/`supportsModelProvider`; consumers read those flags
@@ -504,6 +510,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   {} ({})", tier.as_str(), reason.as_str()), source: None }` — i.e.
   `model catalog is <tier> (<reason>)` — and never echo paths or driver stderr.
   An unissued runtime handle still returns `UNKNOWN_RUNTIME`.
+  `catalogAvailable: false` is not a `list_models` refusal rule: `default_only`
+  bindings such as `dsh_dump_config` still resolve via `AgentsHub::list_models`, so
+  consumers load `list_models` when `catalogAvailable` is `true` or `catalogTier`
+  is `"default_only"` (skipping only the other `catalogAvailable: false` tiers) and
+  render `defaultProvider`/`defaultModel` without an `UNSUPPORTED` banner.
   `CatalogSource::tier()` is `DefaultOnly` for `dsh_dump_config` and `Catalog` for
   all other sources. `pi` binds `pi_rpc_available_models` on `agentic` (with
   `--list-models` / `pi_list_models` `recipes` fallback), and `PiRpcDriver` accepts

@@ -1649,7 +1649,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   await store.closeSession();
 
-  // Switching to read-only codex structured_shot omits provider and forwards modelId only.
+  // Switching to read-only codex structured_shot still forwards its real provider openai.
   store.selectRuntime(CODEX_RUNTIME, "real");
   await settle();
   expect(store.catalog()).toEqual(codexCatalog);
@@ -1665,7 +1665,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   expect(contracts[4]).toEqual({
     profile: "structured_shot",
     timeoutMs: 30_000,
-    model: { modelId: "gpt-6.3-astra" },
+    model: { provider: "openai", modelId: "gpt-6.3-astra" },
   });
   await store.closeSession();
 
@@ -1678,7 +1678,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   store.dispose();
 });
 
-test("Real structured_shot forwards provider only from a customizable catalog with real providers", async () => {
+test("Real structured_shot forwards provider from catalog-tier catalogs with real providers regardless of customizable", async () => {
   for (const customizable of [false, true]) {
     const discovery = readyDiscovery(CODEX_RUNTIME);
     discovery.adaptations = [
@@ -1720,7 +1720,7 @@ test("Real structured_shot forwards provider only from a customizable catalog wi
       await store.discover();
       await settle();
       store.profile.set("structured_shot");
-      expect(store.destinationFieldEditable("provider")).toBe(customizable);
+      expect(store.destinationFieldEditable("provider")).toBe(true);
       store.selectCatalogDestination({
         provider: "openai",
         modelId: "gpt-5",
@@ -1729,9 +1729,7 @@ test("Real structured_shot forwards provider only from a customizable catalog wi
       });
       await store.openSession();
       expect(store.sessionOpen()).toBe(true);
-      expect(contracts[0].model).toEqual(
-        customizable ? { provider: "openai", modelId: "gpt-5" } : { modelId: "gpt-5" },
-      );
+      expect(contracts[0].model).toEqual({ provider: "openai", modelId: "gpt-5" });
       await store.closeSession();
     } finally {
       store.dispose();
@@ -4065,7 +4063,7 @@ test("partial-driver multi-binding host groups under ready profile and shows neu
   expect(app.accessibility("id:catalog-status")?.name).toBe("Ready");
 });
 
-test("catalogAvailable false skips listModels spawn and allowAll follows Console profile independently of profileFilter", async () => {
+test("catalogAvailable false on non-default_only tiers skips listModels spawn and allowAll follows Console profile independently of profileFilter", async () => {
   let listModelsCalls = 0;
   const partialRuntime: RuntimeView = {
     handle: "rt_00000000000000000000000000000099",
@@ -4127,6 +4125,76 @@ test("catalogAvailable false skips listModels spawn and allowAll follows Console
     "agentic",
   );
   store.dispose();
+});
+
+test("dsh default_only loadCatalog calls listModels and keeps explicit UNSUPPORTED refusals", async () => {
+  const runtime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000075",
+    entry: "dsh",
+  };
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("dsh", {
+        supportedProfiles: ["agentic"],
+        catalogAvailable: false,
+        catalogSource: "dsh_dump_config",
+        catalogTier: "default_only",
+        catalogReason: null,
+        profileBindings: [
+          makeBinding("dsh", "agentic", {
+            supportsModelSelection: true,
+            supportsModelProvider: true,
+          }),
+        ],
+      }),
+    ],
+    spellings: [{ spelling: "dsh", entry: "dsh" }],
+  };
+  let listModelsCalls = 0;
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      listModels: async () => {
+        listModelsCalls += 1;
+        return makeCatalog({
+          providers: [
+            makeProvider({ id: "deepseek", models: [makeModel({ modelId: "deepseek-chat" })] }),
+          ],
+          source: "dsh_dump_config",
+          customizable: true,
+          readonlyReason: null,
+          harnessId: "dsh",
+          defaultProvider: "deepseek",
+          defaultModel: "deepseek-chat",
+        });
+      },
+    }),
+  );
+  await store.discover();
+  await settle(16);
+  expect(listModelsCalls).toBe(1);
+  expect(store.catalog()?.defaultProvider).toBe("deepseek");
+  expect(store.catalog()?.defaultModel).toBe("deepseek-chat");
+  expect(store.catalogRefusal()).toBe(null);
+  expect(store.destinationFieldEditable("provider")).toBe(true);
+  store.dispose();
+
+  const refusedStore = createStore(async () =>
+    fakeHub(discovery, {
+      listModels: async () => {
+        throw { code: "UNSUPPORTED", message: "catalog listing unsupported" };
+      },
+    }),
+  );
+  await refusedStore.discover();
+  await settle(16);
+  expect(refusedStore.catalog()).toBe(null);
+  expect(refusedStore.catalogRefusal()?.code).toBe("UNSUPPORTED");
+  expect(refusedStore.destinationFieldEditable("provider")).toBe(false);
+  refusedStore.dispose();
 });
 
 test("structured_shot selection consumes inspectStructuredShotSupport and renders only outputSchema", async () => {
@@ -4523,7 +4591,7 @@ test("Console model override note stays visible when the catalog is unsupported"
   );
 });
 
-test("manual modelId overrides stay decoupled and omit provider without a customizable catalog tier catalog", async () => {
+test("manual modelId overrides stay decoupled and omit unknown or non-catalog providers", async () => {
   const specs: { entry: string; supportsModelProvider: boolean }[] = [
     { entry: "claude", supportsModelProvider: false },
     { entry: "dsh", supportsModelProvider: true },
@@ -4610,8 +4678,10 @@ test("manual modelId overrides stay decoupled and omit provider without a custom
           expect(store.catalogRefusal()?.code).toBe("UNSUPPORTED");
         }
 
+        const providerEditable =
+          mode === "readonly-catalog" && spec.supportsModelProvider;
         expect(store.destinationFieldEditable("modelId")).toBe(true);
-        expect(store.destinationFieldEditable("provider")).toBe(false);
+        expect(store.destinationFieldEditable("provider")).toBe(providerEditable);
         expect(store.hasEditableDestination()).toBe(true);
         expect(store.inputsEditable()).toBe(false);
         expect(store.destinationFieldEditable("api")).toBe(false);
@@ -4627,7 +4697,9 @@ test("manual modelId overrides stay decoupled and omit provider without a custom
         store.editDestination("modelId", "manual-model");
         expect(store.effectiveConsent().modelId).toBe("manual-model");
         store.editDestination("provider", "manual-provider");
-        expect(store.effectiveConsent().provider).toBe("");
+        expect(store.effectiveConsent().provider).toBe(
+          providerEditable ? "manual-provider" : "",
+        );
 
         await store.openSession();
         expect(store.sessionOpen()).toBe(true);
@@ -4656,12 +4728,13 @@ test("manual modelId overrides stay decoupled and omit provider without a custom
   }
 });
 
-test("manual provider override forwards known real providers only on a customizable catalog tier", async () => {
+test("manual provider override forwards known real providers on catalog and default_only tiers regardless of customizable", async () => {
   const cases = [
-    { supportsModelProvider: true, tier: "catalog" as CatalogTier, hostOnly: false, editable: true },
-    { supportsModelProvider: false, tier: "catalog" as CatalogTier, hostOnly: false, editable: false },
-    { supportsModelProvider: true, tier: "default_only" as CatalogTier, hostOnly: false, editable: false },
-    { supportsModelProvider: true, tier: "catalog" as CatalogTier, hostOnly: true, editable: false },
+    { supportsModelProvider: true, tier: "catalog" as CatalogTier, customizable: true, hostOnly: false, editable: true },
+    { supportsModelProvider: false, tier: "catalog" as CatalogTier, customizable: true, hostOnly: false, editable: false },
+    { supportsModelProvider: true, tier: "default_only" as CatalogTier, customizable: true, hostOnly: false, editable: true },
+    { supportsModelProvider: true, tier: "catalog" as CatalogTier, customizable: false, hostOnly: false, editable: true },
+    { supportsModelProvider: true, tier: "catalog" as CatalogTier, customizable: true, hostOnly: true, editable: false },
   ];
   for (const [index, row] of cases.entries()) {
     const runtime: RuntimeView = {
@@ -4676,7 +4749,7 @@ test("manual provider override forwards known real providers only on a customiza
       adaptations: [
         makeAdaptation("dsh", {
           supportedProfiles: ["agentic"],
-          catalogAvailable: true,
+          catalogAvailable: row.tier === "catalog",
           catalogSource: "fixture",
           catalogTier: row.tier,
           profileBindings: [
@@ -4698,8 +4771,8 @@ test("manual provider override forwards known real providers only on a customiza
         ];
     const catalog = makeCatalog({
       providers,
-      customizable: true,
-      readonlyReason: null,
+      customizable: row.customizable,
+      readonlyReason: row.customizable ? null : "runtime_managed_destination",
       harnessId: "dsh",
     });
     const contracts: Record<string, unknown>[] = [];
@@ -4918,6 +4991,80 @@ test("manual override on a loaded customizable catalog survives Customize toggle
   expect(toggledSummary).not.toContain("· Catalog");
 });
 
+test("dsh default_only renders loaded default destination with amber status and no UNSUPPORTED banner", async () => {
+  const app = await launchHarness("dsh-default-only");
+  await app.waitFor("id:catalog-default-destination", { timeout: 30_000 });
+  await app.waitUntil(
+    () =>
+      app.accessibility("id:catalog-default-destination")?.name ===
+      "Default provider: deepseek · Default model: deepseek-chat",
+    { timeout: 10_000 },
+  );
+  expect(app.shows("id:catalog-unsupported")).toBe(false);
+  expect(app.shows("id:catalog-refusal")).toBe(false);
+  expect(app.texts()).not.toContain(
+    "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; sessions may still be available.",
+  );
+  expect(app.accessibility("id:catalog-status")?.name).toBe("Default model only");
+  expect(app.spanStyle("id:catalog-card >> text:Default model only >> nth=0").color).toBe("#845300ff");
+  expect(app.accessibility("id:catalog-tier")?.name).toBe("Default model only");
+  expect(app.accessibility("id:catalog-reason")?.name).toBe(
+    "No catalog recipe configured for this binding.",
+  );
+  expect(app.shows("id:catalog-model-deepseek-deepseek-chat")).toBe(true);
+  expect(app.enabled("id:consent-provider")).toBe(true);
+  expect(app.enabled("id:catalog-refresh")).toBe(true);
+  expect(app.accessibility("id:catalog-source")?.name).toBe(
+    "Host catalog · source: dsh_dump_config",
+  );
+});
+
+test("codex read-only catalog enables consent-provider and forwards provider openai on openSession", async () => {
+  const app = await launchHarness("codex-readonly-provider-override");
+  await app.waitFor("id:catalog-model-openai-gpt-5", { timeout: 30_000 });
+  expect(app.accessibility("id:catalog-source")?.name).toBe(
+    "Host read-only catalog · source: codex_model_list",
+  );
+  expect(app.enabled("id:catalog-customize")).toBe(false);
+  await app.press("id:catalog-model-openai-gpt-5");
+  await app.waitUntil(
+    () =>
+      app.value("id:consent-provider") === "openai" &&
+      app.value("id:consent-modelId") === "gpt-5",
+    { timeout: 5_000 },
+  );
+  expect(app.enabled("id:consent-provider")).toBe(true);
+  expect(app.shows("id:consent-api")).toBe(false);
+  expect(app.shows("id:consent-baseUrl")).toBe(false);
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.press("id:close-session");
+  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
+});
+
+test("pi customizable catalog uses customizable source copy in en and zh-CN", async () => {
+  const app = await launchHarness("pi-customizable-catalog");
+  await app.waitFor("id:catalog-source", { timeout: 30_000 });
+  await app.waitUntil(
+    () =>
+      app.accessibility("id:catalog-source")?.name ===
+      "Host catalog · source: pi_rpc_available_models",
+    { timeout: 5_000 },
+  );
+  expect(app.texts()).not.toContain("Host read-only catalog · source: pi_rpc_available_models");
+  try {
+    await app.press("id:language-zh-CN");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:catalog-source")?.name ===
+        "主机目录 · 来源：pi_rpc_available_models",
+      { timeout: 5_000 },
+    );
+  } finally {
+    if (app.shows("id:language-en")) await app.press("id:language-en");
+  }
+});
+
 test("Console model override note renders modelOverrideUnsupported for non-supporting bindings", async () => {
   const app = await launchHarness("console-note-unsupported-binding");
   await app.waitFor("id:model-override-note", { timeout: 30_000 });
@@ -5034,8 +5181,16 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
       );
       expect(app.accessibility("id:catalog-status")?.name).toBe(row.status);
       expect(app.shows("id:catalog-dropped-count")).toBe(false);
-      expect(app.shows("id:catalog-picker")).toBe(false);
-      expect(app.enabled("id:catalog-refresh")).toBe(false);
+      if (row.tier === "Default model only") {
+        await app.waitFor("id:catalog-picker", { timeout: 10_000 });
+        expect(app.shows("id:catalog-picker")).toBe(true);
+        expect(app.shows("id:catalog-default-destination")).toBe(true);
+        expect(app.enabled("id:catalog-refresh")).toBe(true);
+        expect(app.shows("id:catalog-unsupported")).toBe(false);
+      } else {
+        expect(app.shows("id:catalog-picker")).toBe(false);
+        expect(app.enabled("id:catalog-refresh")).toBe(false);
+      }
     }
 
     await app.press("id:runtime-codex");

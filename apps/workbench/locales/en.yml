@@ -76,6 +76,7 @@ catalog:
   statusUnsupported: "Unsupported"
   statusUnavailable: "Unavailable"
   source: "Host read-only catalog · source: %{source}"
+  sourceCustomizable: "Host catalog · source: %{source}"
   customize: "Customize"
   refresh: "Refresh"
   refreshing: "Refreshing…"

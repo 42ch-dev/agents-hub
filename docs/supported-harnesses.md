@@ -152,6 +152,14 @@ verified runtime and profile. `hub.probeFor(runtime, profile)` returns `ProbeVie
 `hub.listModels(runtime)` reads the host catalog, and `hub.registerAcpAgent(spec)`
 registers a custom ACP agent.
 
+Provider override in the workbench requires `supportsModelProvider` plus a loaded
+`catalog` or `default_only` catalog without refusal containing that surviving
+`kind: "real"` provider ID (never `host_managed` or `harnessId`), independent of
+`customizable` and `canEdit` — so read-only `codex` (`openai`) and `dsh`
+`default_only` support provider override, while absent, `session_advertised`/
+`unavailable`, or refused catalogs omit `provider`. `api`/`baseUrl` overrides
+remain gated by `customizable && customize()`.
+
 ## Catalog recipes and availability
 
 `CatalogSource` is the closed production recipe vocabulary. A host catalog binding
@@ -169,7 +177,7 @@ selects one binding on the same host and one `CatalogSource` value.
 | `opencode_models` | `opencode models` (or manifest `recipes` when supplied) | hub CLI (`is_cli() == true`), driver-independent in hub; `acp` `supports_catalog` also lists it | `catalog` | Bound on `opencode` (`agentic`); built-in no-`recipes` path returns a read-only catalog (`runtime_managed_destination`); non-empty declared `recipes` report `source = cli_recipe` with recipe customizability (`host_managed` -> read-only `host_managed_destination`, `real` -> customizable). |
 | `cli_recipe` | Manifest `recipes` argv run by the hub against the verified executable | hub CLI (`is_cli() == true`), driver-independent | `catalog` | Bound on `cursor-agent`, `qodercli`, and `agy` (`agentic`) with `host_managed` recipes; read-only (`host_managed_destination`). |
 | `pi_rpc_available_models` | pi RPC available models | driver source (`pi-rpc`) | `catalog` | Bound on `pi` (`agentic`) with `--list-models` `recipes` (`pi_list_models` parser) fallback; `pi-rpc` accepts it and returns a customizable catalog. |
-| `dsh_dump_config` | dsh dumped configuration default destination | driver source (`dsh`) | `default_only` | Bound on `dsh` (`agentic`); `dsh` accepts it and returns a customizable catalog with the default destination. `tier()` is `default_only`, so adaptation reports `catalogTier: "default_only"`, `catalogReason: null`, `catalogAvailable: false`, and `catalogSource: Some("dsh_dump_config")`. |
+| `dsh_dump_config` | dsh dumped configuration default destination | driver source (`dsh`) | `default_only` | Bound on `dsh` (`agentic`); `dsh` accepts it and returns a customizable catalog with the default destination. `tier()` is `default_only`, so adaptation reports `catalogTier: "default_only"`, `catalogReason: null`, `catalogAvailable: false`, and `catalogSource: Some("dsh_dump_config")`. Despite `catalogAvailable: false`, `hub.listModels(runtime)` resolves this default-destination catalog (`defaultProvider`/`defaultModel`), so the workbench loads `listModels` for `catalog` or `default_only` tiers (skipping only `session_advertised`/`unavailable`) and renders the default destination without an `UNSUPPORTED` banner. |
 
 `cli_recipe` (and hub CLI sources in general when `is_cli()` is true) is hub-executed
 and does not depend on the binding driver for execution or `catalogAvailable`.
