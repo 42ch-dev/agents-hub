@@ -21,6 +21,7 @@ import { bumpVersion } from "./bump-version.mjs";
 import {
   applyPrLinks,
   decodeExtraheaderToken,
+  lookupPullRequest,
   resolveToken,
 } from "./pr-links.mjs";
 import {
@@ -2209,6 +2210,35 @@ describe("pr-links", () => {
     );
   });
 
+  it("selects the PR whose merge commit matches, then a merged PR, before the first integer", async () => {
+    const sha = "4".repeat(40);
+    const select = (pulls) =>
+      lookupPullRequest({
+        repo: "42ch-dev/agents-hub",
+        sha,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => pulls }),
+      });
+    assert.equal(
+      await select([
+        { number: 10, merged_at: "2026-01-02T00:00:00Z" },
+        { number: 11, merge_commit_sha: sha, merged_at: null },
+      ]),
+      11,
+    );
+    assert.equal(
+      await select([
+        { number: 12, merged_at: null },
+        { number: 13, merged_at: "2026-01-02T00:00:00Z" },
+      ]),
+      13,
+    );
+    assert.equal(
+      await select([{ number: "bad" }, { number: 14, merged_at: null }, { number: 15 }]),
+      14,
+    );
+    assert.equal(await select([]), null);
+  });
+
   it("fails soft and omits the marker when a lookup throws", async () => {
     const sha = "3".repeat(40);
     const warnings = [];
@@ -2598,6 +2628,53 @@ describe("git-cliff", () => {
     } finally {
       server.close();
     }
+  });
+
+  it("keeps the PR-link marker when only the commit body links a /pull/ URL", { skip }, () => {
+    assert.ok(
+      available,
+      "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed; install git-cliff@2",
+    );
+    const root = mkdtempSync(join(tmpdir(), "agents-hub-cliff-body-link-"));
+    tempDirs.push(root);
+    git(root, ["init", "--quiet", "--initial-branch", "main"]);
+    for (const [key, value] of [
+      ["user.name", "release-test"],
+      ["user.email", "release-test@example.invalid"],
+      ["commit.gpgsign", "false"],
+      ["tag.gpgsign", "false"],
+    ]) {
+      git(root, ["config", key, value]);
+    }
+    writeFileSync(join(root, "a.txt"), "0\n");
+    git(root, ["add", "a.txt"]);
+    git(root, ["commit", "--quiet", "-m", "feat: initial"]);
+    git(root, ["tag", "v0.1.0"]);
+    writeFileSync(join(root, "a.txt"), "1\n");
+    git(root, [
+      "commit",
+      "--quiet",
+      "-am",
+      "fix: squash subject without a number",
+      "-m",
+      "See also (#70)",
+    ]);
+    const sha = gitOutput(root, ["rev-parse", "HEAD"]).trim();
+
+    // No pr-links helper in the fixture repo, so the postprocessor passes markers through.
+    const rendered = spawnSync(
+      "git-cliff",
+      ["--config", join(SCRIPT_DIR, "../../cliff.toml"), "--tag", "v0.1.1", "--unreleased"],
+      { cwd: root, env: { ...process.env, AGENTS_HUB_PR_LINKS: "1" }, encoding: "utf8" },
+    );
+    assert.equal(rendered.status, 0, rendered.stderr);
+    assert.match(rendered.stdout, /Squash subject without a number/);
+    assert.match(rendered.stdout, new RegExp(`<!-- pr-link:${sha} -->`));
+    const config = readFileSync(join(SCRIPT_DIR, "../../cliff.toml"), "utf8");
+    assert.ok(
+      config.includes('{% set subject = commit.message | split(pat="\\n") | first | trim %}'),
+    );
+    assert.ok(config.includes('not (subject is containing("](<REPO>/pull/"))'));
   });
 
   it("render-changelog CLI enables PR-link markers for the repository helper", { skip }, () => {
