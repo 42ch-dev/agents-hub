@@ -106,6 +106,28 @@ catalog:
   refreshUnavailable: "刷新不可用"
   invalidLoopback: "回环模式需要 127.0.0.1 或 localhost URL。"
   invalidUrl: "基础 URL 必须是 http:// 或 https:// URL。"
+  tier:
+    catalog: "模型目录"
+    default_only: "仅默认模型"
+    session_advertised: "会话通告"
+    unavailable: "不可用"
+  reason:
+    no_recipe: "此绑定未配置目录读取配方。"
+    driver_not_registered: "此构建未注册目录驱动。"
+    source_unsupported: "驱动不支持此目录来源。"
+    runtime_unverified: "运行时尚未通过发现或探测验证。"
+    protocol_has_no_listing: "运行时协议不支持列出模型。"
+  providerKind:
+    real: "真实提供方"
+    host_managed: "宿主托管"
+  defaultProvider: "默认提供方：%{provider}"
+  defaultModel: "默认模型：%{model}"
+  droppedCount: "因脱敏省略：%{count} 项"
+  sourceManual: "手动输入"
+  modelMeta:
+    displayName: "%{name}"
+    contextWindow: "上下文：%{tokens}"
+    capabilities: "能力：%{capabilities}"
 inspector:
   title: "运行时检查器"
   supportedProfiles: "支持的任务类型"
@@ -118,6 +140,11 @@ inspector:
   probeUnavailable: "探测不可用"
   probeSelectRuntime: "探测前请先选择要检查的运行时。"
   adaptation: "适配"
+  defaultModel: "默认模型：%{model}"
+  catalogTier: "目录层级"
+  catalogReason: "目录原因"
+  sessionAdvertisedModels: "会话通告模型"
+  sessionCurrentModel: "会话当前模型"
   bindingMeta: "绑定：%{binding} · 模式：%{profile} · 驱动：%{driver}"
   bindingMetaNoDriver: "绑定：%{binding} · 模式：%{profile} · 驱动：无"
   hostAuth:

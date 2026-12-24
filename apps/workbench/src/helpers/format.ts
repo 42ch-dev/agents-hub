@@ -289,7 +289,7 @@ export function filteredCatalogProviderEntries(
       ? provider.models
       : provider.models.filter((model) => model.modelId.toLowerCase().includes(needle));
     if (providerMatch || models.length > 0) {
-      result.push({ index, provider: { id: provider.id, models } });
+      result.push({ index, provider: { ...provider, models } });
     }
   });
   return result;

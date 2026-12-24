@@ -106,6 +106,28 @@ catalog:
   refreshUnavailable: "Refresh unavailable"
   invalidLoopback: "Loopback mode requires a 127.0.0.1 or localhost URL."
   invalidUrl: "Base URL must be an http:// or https:// URL."
+  tier:
+    catalog: "Catalog"
+    default_only: "Default model only"
+    session_advertised: "Session-advertised"
+    unavailable: "Unavailable"
+  reason:
+    no_recipe: "No catalog recipe configured for this binding."
+    driver_not_registered: "Catalog driver is not registered in this build."
+    source_unsupported: "This catalog source is not supported by the driver."
+    runtime_unverified: "Runtime discovery or probe has not verified this runtime."
+    protocol_has_no_listing: "The runtime protocol has no model listing method."
+  providerKind:
+    real: "Real provider"
+    host_managed: "Host-managed"
+  defaultProvider: "Default provider: %{provider}"
+  defaultModel: "Default model: %{model}"
+  droppedCount: "Omitted by sanitization: %{count}"
+  sourceManual: "Manual input"
+  modelMeta:
+    displayName: "%{name}"
+    contextWindow: "Context: %{tokens}"
+    capabilities: "Capabilities: %{capabilities}"
 inspector:
   title: "Runtime Inspector"
   supportedProfiles: "Supported profiles"
@@ -118,6 +140,11 @@ inspector:
   probeUnavailable: "Probe unavailable"
   probeSelectRuntime: "Select a runtime to inspect before probing."
   adaptation: "adaptation"
+  defaultModel: "Default model: %{model}"
+  catalogTier: "Catalog tier"
+  catalogReason: "Catalog reason"
+  sessionAdvertisedModels: "Session advertised models"
+  sessionCurrentModel: "Session current model"
   bindingMeta: "binding: %{binding} · profile: %{profile} · driver: %{driver}"
   bindingMetaNoDriver: "binding: %{binding} · profile: %{profile} · driver: none"
   hostAuth:
