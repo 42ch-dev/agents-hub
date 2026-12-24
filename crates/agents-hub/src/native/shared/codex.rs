@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET};
+use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_name};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
@@ -628,7 +628,7 @@ fn fallback_config_provider(response: ConfigReadResponse) -> String {
     response
         .config
         .model_provider
-        .filter(|provider| !provider.is_empty())
+        .filter(|provider| safe_catalog_name(provider))
         .unwrap_or_else(|| "openai".to_owned())
 }
 
@@ -676,7 +676,7 @@ async fn list_codex_models(
                     ..
                 } = response;
                 let default_provider =
-                    (!default_provider_id.is_empty()).then_some(default_provider_id);
+                    safe_catalog_name(&default_provider_id).then_some(default_provider_id);
                 let mut providers = Vec::with_capacity(MAX_CATALOG_PROVIDERS);
                 if let Some(provider) = &default_provider {
                     providers.push(provider.clone());
@@ -685,14 +685,14 @@ async fn list_codex_models(
                     if providers.len() == MAX_CATALOG_PROVIDERS {
                         break;
                     }
-                    if !providers.contains(&provider.id) {
+                    if safe_catalog_name(&provider.id) && !providers.contains(&provider.id) {
                         providers.push(provider.id.clone());
                     }
                 }
                 if providers.is_empty() {
                     return Err(Refused {
                         code: Refusal::ProtocolError,
-                        message: "Codex modelProvider/list returned no providers".to_owned(),
+                        message: "Codex modelProvider/list returned no safe providers".to_owned(),
                         source: None,
                     });
                 }
@@ -1668,7 +1668,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_config_fallback_provider_prefers_configured_provider_or_openai() {
+    fn codex_config_fallback_provider_uses_only_safe_provider_or_openai() {
         let response = |provider: Option<&str>| -> ConfigReadResponse {
             serde_json::from_value(json!({"config": {"model_provider": provider}}))
                 .expect("config/read fixture")
@@ -1679,9 +1679,8 @@ mod tests {
         );
         assert_eq!(
             fallback_config_provider(response(Some("../../unsafe"))),
-            "../../unsafe"
+            "openai"
         );
-        assert_eq!(fallback_config_provider(response(Some(""))), "openai");
         assert_eq!(fallback_config_provider(response(None)), "openai");
     }
 
