@@ -30,9 +30,9 @@ use agent_client_protocol::v1::schema::{
     InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer, McpServerHttp, McpServerSse,
     McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionRequest,
     ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, StopReason as AcpStopReason, TextContent, ToolCallContent,
-    ToolCallUpdate,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, StopReason as AcpStopReason, TextContent,
+    ToolCallContent, ToolCallUpdate,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
@@ -1038,6 +1038,19 @@ impl AcpDriver {
                             Ok(Ok(response)) => {
                                 if !response.config_options.is_empty() {
                                     config_options = Some(response.config_options);
+                                } else if let Some(options) = config_options.as_mut()
+                                    && let Some(model_option) = options.iter_mut().find(|option| {
+                                        matches!(option.kind, SessionConfigKind::Select(_))
+                                            && (option.category
+                                                == Some(SessionConfigOptionCategory::Model)
+                                                || (option.category.is_none()
+                                                    && option.id.0.as_ref() == "model"))
+                                    })
+                                    && let SessionConfigKind::Select(select) =
+                                        &mut model_option.kind
+                                {
+                                    select.current_value =
+                                        SessionConfigValueId::new(selection.model_id.as_str());
                                 }
                             }
                             Ok(Err(error)) => {

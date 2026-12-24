@@ -2106,12 +2106,15 @@ async fn session_set_config_option_empty_response_retains_advertised_models() {
             .collect::<Vec<_>>(),
         ["model-a", "model-b"]
     );
+    assert!(!models[0].is_default);
+    assert!(models[1].is_default);
     let current = session
         .current_model()
         .await
         .expect("current model retained")
-        .expect("previous current model retained");
-    assert_eq!(current.model_id, "model-a");
+        .expect("selected current model retained");
+    assert_eq!(current.model_id, "model-b");
+    assert!(current.is_default);
     session.close().await.expect("close");
 }
 
