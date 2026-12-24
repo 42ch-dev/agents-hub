@@ -613,19 +613,12 @@ impl AgentsHub {
         Err(catalog_refusal(CatalogTier::Unavailable, reason))
     }
 
-    // Task 3 owns the declarative CLI runner; manifest recipes are wired here
-    // once catalog::cli exposes its generic entry point.
     async fn list_cli_recipes(
         &self,
         verified: &VerifiedRuntime,
         recipes: &[CliRecipe],
     ) -> Result<ModelCatalog, Refused> {
-        let _ = (verified, recipes);
-        Err(Refused {
-            code: Refusal::Unsupported,
-            message: "declarative CLI catalog recipes are not available".to_owned(),
-            source: None,
-        })
+        crate::catalog::cli::list_cli_recipes(verified, recipes).await
     }
 
     fn inspect_entry_row(

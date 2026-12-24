@@ -1,15 +1,6 @@
 //! Host-owned child-tree spawn and process-group supervision.
 
 pub(crate) mod env;
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc"
-))]
 mod lifecycle;
 mod proof;
 mod reclaim;
@@ -19,17 +10,7 @@ mod tree;
 #[cfg(windows)]
 pub(crate) mod win32_job;
 
-#[cfg(any(feature = "acp", feature = "codex"))]
 pub(crate) use lifecycle::classify_reclaim;
-#[cfg(any(
-    feature = "acp",
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc"
-))]
 pub(crate) use lifecycle::ensure_reclaimed;
 pub use proof::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,

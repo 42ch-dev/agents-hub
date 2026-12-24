@@ -1,16 +1,12 @@
 //! Shared model catalog sanitizers, budget and private working directory.
 
-#[cfg(feature = "acp")]
 pub(crate) mod cli;
 
-#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "codex", feature = "omp-rpc"))]
 use std::time::Duration;
 
-#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 use crate::{Refusal, Refused};
 
 /// Maximum byte length of a catalog provider/name-like value.
@@ -26,6 +22,7 @@ pub const DEFAULT_CATALOG_BUDGET: Duration = Duration::from_secs(60);
 const MAX_CATALOG_UNBROKEN_ALNUM: usize = 48;
 const MAX_CATALOG_MIXED_ALNUM: usize = 32;
 const MAX_CATALOG_STRICT_UNBROKEN_ALNUM: usize = 32;
+const MAX_CATALOG_TEXT_BYTES: usize = 512;
 const MAX_CATALOG_QUERY_VALUE_BYTES: usize = 64;
 
 fn catalog_credential_prefixed(segment: &str) -> bool {
@@ -77,6 +74,16 @@ fn catalog_credential_word(segment: &str) -> bool {
             | "authkey"
             | "refreshtoken"
             | "idtoken"
+            | "token"
+            | "auth"
+            | "key"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "authorization"
     ) {
         return true;
     }
@@ -168,25 +175,6 @@ fn catalog_strict_credential_word(segment: &str) -> bool {
         return true;
     }
     let lower = segment.to_ascii_lowercase();
-    let compact: String = lower
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .collect();
-    if matches!(
-        compact.as_str(),
-        "token"
-            | "auth"
-            | "key"
-            | "secret"
-            | "password"
-            | "passwd"
-            | "credential"
-            | "credentials"
-            | "bearer"
-            | "authorization"
-    ) {
-        return true;
-    }
     lower
         .split(|ch: char| !ch.is_ascii_alphanumeric())
         .filter(|part| !part.is_empty())
@@ -217,7 +205,7 @@ pub(crate) fn safe_catalog_name(value: &str) -> bool {
         || value.contains("..")
         || value.contains("://")
         || catalog_userinfo_like(value)
-        || catalog_strict_credential_like(value)
+        || catalog_credential_like(value)
     {
         return false;
     }
@@ -226,7 +214,32 @@ pub(crate) fn safe_catalog_name(value: &str) -> bool {
     }) {
         return false;
     }
-    !value.split([':', '@']).any(catalog_strict_credential_like)
+    !value.split([':', '@']).any(catalog_credential_like)
+}
+
+/// Returns whether `value` is safe free text such as a display name or description.
+#[must_use]
+pub(crate) fn safe_catalog_text(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_TEXT_BYTES
+        || value.trim().is_empty()
+        || value.chars().any(char::is_control)
+        || value.contains("://")
+        || catalog_userinfo_like(value)
+        || catalog_credential_like(value)
+        || catalog_long_unbroken_alnum(value)
+    {
+        return false;
+    }
+    value.split_whitespace().all(|part| {
+        let part = part.trim_matches(|ch: char| {
+            !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.')
+        });
+        !part.is_empty()
+            && !catalog_userinfo_like(part)
+            && !catalog_credential_prefixed(part)
+            && !catalog_credential_word(part)
+    })
 }
 
 /// Returns whether `value` is a safe catalog model identifier.
@@ -262,7 +275,7 @@ pub(crate) fn safe_catalog_model_id(value: &str) -> bool {
 /// Returns whether `authority` is a safe host with optional port.
 #[must_use]
 pub(crate) fn safe_catalog_authority(authority: &str) -> bool {
-    if authority.is_empty() || catalog_strict_long_unbroken_alnum(authority) {
+    if authority.is_empty() || catalog_credential_like(authority) {
         return false;
     }
     if let Some(rest) = authority.strip_prefix('[') {
@@ -273,9 +286,9 @@ pub(crate) fn safe_catalog_authority(authority: &str) -> bool {
             return false;
         }
         return suffix.is_empty()
-            || suffix
-                .strip_prefix(':')
-                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+            || suffix.strip_prefix(':').is_some_and(|port| {
+                port.len() <= 5 && port.parse::<u16>().is_ok_and(|port| port > 0)
+            });
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host, Some(port)),
@@ -289,12 +302,12 @@ pub(crate) fn safe_catalog_authority(authority: &str) -> bool {
         || !host
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-        || catalog_strict_credential_like(host)
+        || catalog_credential_like(host)
     {
         return false;
     }
     match port {
-        Some(port) => port.parse::<u16>().is_ok_and(|port| port > 0),
+        Some(port) => port.len() <= 5 && port.parse::<u16>().is_ok_and(|port| port > 0),
         None => true,
     }
 }
@@ -374,9 +387,8 @@ pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
                 }) {
                     return false;
                 }
-                if segment.split([':', '@']).any(|part| {
-                    catalog_credential_prefixed(part) || catalog_strict_credential_word(part)
-                }) || catalog_long_unbroken_alnum(segment)
+                if segment.split([':', '@']).any(catalog_credential_like)
+                    || catalog_long_unbroken_alnum(segment)
                 {
                     return false;
                 }
@@ -437,25 +449,150 @@ fn catalog_sensitive_query_key(key: &str) -> bool {
 
 /// Filters a catalog through the kernel's credential and host-detail boundary.
 pub(crate) fn sanitize_catalog(mut catalog: crate::ModelCatalog) -> crate::ModelCatalog {
-    catalog.providers.retain_mut(|provider| {
-        if !safe_catalog_name(&provider.id) {
-            return false;
+    use crate::{ProviderInfo, ProviderKind};
+
+    let mut dropped = catalog.dropped_count;
+    let mut providers = Vec::with_capacity(catalog.providers.len());
+    for mut provider in catalog.providers {
+        let id_safe = safe_catalog_name(&provider.id);
+        let kind_matches = match provider.kind {
+            ProviderKind::Real => provider.id != ProviderInfo::HOST_MANAGED_ID,
+            ProviderKind::HostManaged => provider.id == ProviderInfo::HOST_MANAGED_ID,
+        };
+        if !id_safe || !kind_matches {
+            dropped += 1 + provider.models.len();
+            continue;
         }
-        provider.models.retain(|model| {
-            safe_catalog_model_id(&model.model_id)
-                && model.api.as_deref().is_none_or(safe_catalog_name)
-                && model.base_url.as_deref().is_none_or(safe_catalog_base_url)
+        if provider
+            .display_name
+            .as_deref()
+            .is_some_and(|value| !safe_catalog_text(value))
+        {
+            provider.display_name = None;
+        }
+        if provider
+            .provider_type
+            .as_deref()
+            .is_some_and(|value| !safe_catalog_name(value))
+        {
+            provider.provider_type = None;
+        }
+        if provider
+            .base_url
+            .as_deref()
+            .is_some_and(|value| !safe_catalog_base_url(value))
+        {
+            provider.base_url = None;
+        }
+        provider.models.retain_mut(|model| {
+            if !safe_catalog_model_id(&model.model_id) {
+                dropped += 1;
+                return false;
+            }
+            if model
+                .api
+                .as_deref()
+                .is_some_and(|value| !safe_catalog_name(value))
+            {
+                model.api = None;
+            }
+            if model
+                .base_url
+                .as_deref()
+                .is_some_and(|value| !safe_catalog_base_url(value))
+            {
+                model.base_url = None;
+            }
+            if model
+                .display_name
+                .as_deref()
+                .is_some_and(|value| !safe_catalog_text(value))
+            {
+                model.display_name = None;
+            }
+            if model
+                .description
+                .as_deref()
+                .is_some_and(|value| !safe_catalog_text(value))
+            {
+                model.description = None;
+            }
+            model.capabilities.retain(|value| safe_catalog_name(value));
+            model
+                .input_modalities
+                .retain(|value| safe_catalog_name(value));
+            model
+                .reasoning_efforts
+                .retain(|value| safe_catalog_name(value));
+            model.service_tiers.retain(|value| safe_catalog_name(value));
+            if model
+                .default_reasoning_effort
+                .as_deref()
+                .is_some_and(|value| !safe_catalog_name(value))
+            {
+                model.default_reasoning_effort = None;
+            }
+            if model
+                .upgrade
+                .as_deref()
+                .is_some_and(|value| !safe_catalog_name(value))
+            {
+                model.upgrade = None;
+            }
+            true
         });
-        !provider.models.is_empty()
+        if provider.kind == ProviderKind::HostManaged {
+            provider.is_default = false;
+            provider.can_edit = false;
+        }
+        if provider.models.is_empty() {
+            dropped += 1;
+            continue;
+        }
+        providers.push(provider);
+    }
+    catalog.providers = providers;
+
+    let provider_exists = catalog.default_provider.as_deref().is_some_and(|id| {
+        catalog
+            .providers
+            .iter()
+            .any(|provider| provider.kind == ProviderKind::Real && provider.id == id)
     });
+    if !provider_exists {
+        catalog.default_provider = None;
+    }
+    if catalog.default_provider.is_none() {
+        catalog.default_provider = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.kind == ProviderKind::Real && provider.is_default)
+            .map(|provider| provider.id.clone());
+    }
+    let model_exists = catalog.default_model.as_deref().is_some_and(|id| {
+        catalog
+            .providers
+            .iter()
+            .any(|provider| provider.models.iter().any(|model| model.model_id == id))
+    });
+    if !model_exists {
+        catalog.default_model = None;
+    }
+    if catalog.default_model.is_none() {
+        catalog.default_model = catalog
+            .providers
+            .iter()
+            .flat_map(|provider| provider.models.iter())
+            .find(|model| model.is_default)
+            .map(|model| model.model_id.clone());
+    }
+    catalog.dropped_count = dropped;
     catalog
 }
 
 /// A fresh private working directory for one headless catalog call.
-#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 pub(crate) struct CatalogCwd(PathBuf);
 
-#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 impl CatalogCwd {
     pub(crate) fn new() -> Result<Self, Refused> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -487,7 +624,6 @@ impl CatalogCwd {
     }
 }
 
-#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 impl Drop for CatalogCwd {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -500,16 +636,20 @@ mod tests {
 
     #[test]
     fn catalog_sanitizer_accepts_benign_catalog_values() {
+        let lowercase40 = "a".repeat(40);
         for value in [
             "openai",
             "provider:scoped",
             "auth0-model",
             "sk-chat",
             "gpt-5.4",
+            "gpt-token",
+            "keygen",
+            "my-auth-gateway",
+            lowercase40.as_str(),
         ] {
             assert!(safe_catalog_name(value), "name should accept: {value}");
         }
-        let lowercase40 = "a".repeat(40);
         for value in [
             "openai/gpt-5.4",
             "alibaba-cn/antdigital/Ling-3.1-flash",
@@ -531,6 +671,8 @@ mod tests {
             "127.0.0.1:43117",
             "host:8080",
             "[::1]:8080",
+            "my-auth-gateway.example",
+            lowercase40.as_str(),
         ] {
             assert!(
                 safe_catalog_authority(value),
@@ -554,7 +696,6 @@ mod tests {
 
     #[test]
     fn catalog_sanitizer_rejects_credentials_and_unsafe_values() {
-        let lowercase40 = "a".repeat(40);
         let lowercase48 = "a".repeat(48);
         let mixed = format!("aB3{}", "a".repeat(29));
         let lowercase_path = format!("https://host/{lowercase48}");
@@ -572,11 +713,9 @@ mod tests {
             "credentials",
             "bearer",
             "authorization",
-            "gpt-token",
             "token",
             "auth",
             "key",
-            lowercase40.as_str(),
             lowercase48.as_str(),
             mixed.as_str(),
             "user:pass@gateway.example",
@@ -599,6 +738,9 @@ mod tests {
             "auth_secret",
             "openai/access:token",
             "openai/auth@key",
+            "openai/token",
+            "openai/auth",
+            "openai/to-ken",
             "user:pass@host/v1",
             lowercase48.as_str(),
             mixed.as_str(),
@@ -663,7 +805,6 @@ mod tests {
         for value in [
             format!("host:{long_zero_port}"),
             format!("[::1]:{long_zero_port}"),
-            "a".repeat(32),
         ] {
             assert!(
                 !safe_catalog_authority(&value),
@@ -673,6 +814,180 @@ mod tests {
         assert!(!safe_catalog_base_url(&format!(
             "https://host:{long_zero_port}/v1"
         )));
+    }
+
+    #[test]
+    fn catalog_sanitizer_keeps_models_with_invalid_optional_fields() {
+        use crate::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo};
+
+        let catalog = ModelCatalog::customizable(
+            CatalogSource::CliRecipe,
+            vec![ProviderInfo::new(
+                "gateway".to_owned(),
+                vec![
+                    ModelInfo::new(
+                        "valid-model".to_owned(),
+                        Some("bad api value".to_owned()),
+                        Some("not-a-url".to_owned()),
+                    )
+                    .with_display_name(Some("Valid Model".to_owned()))
+                    .with_description(Some("A safe description".to_owned()))
+                    .with_capabilities(vec![
+                        "chat".to_owned(),
+                        "api_key".to_owned(),
+                        "reasoning".to_owned(),
+                    ])
+                    .with_reasoning_efforts(vec!["low".to_owned(), "sk-proj-abcdef".to_owned()])
+                    .with_default_reasoning_effort(Some("secret".to_owned()))
+                    .with_upgrade(Some("next".to_owned())),
+                ],
+            )],
+        )
+        .sanitized();
+        assert_eq!(catalog.dropped_count, 0);
+        assert_eq!(catalog.providers.len(), 1);
+        let model = &catalog.providers[0].models[0];
+        assert_eq!(model.model_id, "valid-model");
+        assert!(model.api.is_none());
+        assert!(model.base_url.is_none());
+        assert_eq!(model.display_name.as_deref(), Some("Valid Model"));
+        assert_eq!(model.description.as_deref(), Some("A safe description"));
+        assert_eq!(model.capabilities, vec!["chat", "reasoning"]);
+        assert_eq!(model.reasoning_efforts, vec!["low"]);
+        assert!(model.default_reasoning_effort.is_none());
+        assert_eq!(model.upgrade.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn catalog_sanitizer_counts_removed_providers_and_models_without_names() {
+        use crate::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo, ProviderKind};
+
+        let catalog = ModelCatalog::customizable(
+            CatalogSource::CliRecipe,
+            vec![
+                ProviderInfo::new(
+                    "sk-proj-abcdef".to_owned(),
+                    vec![
+                        ModelInfo::new("m1".to_owned(), None, None),
+                        ModelInfo::new("m2".to_owned(), None, None),
+                    ],
+                ),
+                ProviderInfo::new(
+                    "gateway".to_owned(),
+                    vec![
+                        ModelInfo::new("good".to_owned(), None, None),
+                        ModelInfo::new("bad model".to_owned(), None, None),
+                    ],
+                ),
+                ProviderInfo::new(
+                    ProviderInfo::HOST_MANAGED_ID.to_owned(),
+                    vec![ModelInfo::new("real-using-reserved".to_owned(), None, None)],
+                ),
+                ProviderInfo::new(
+                    "fake-host-managed".to_owned(),
+                    vec![ModelInfo::new("hm".to_owned(), None, None)],
+                )
+                .with_kind(ProviderKind::HostManaged),
+                ProviderInfo::new("empty".to_owned(), Vec::new()),
+            ],
+        );
+        let sanitized = catalog.sanitized().sanitized();
+        assert_eq!(sanitized.providers.len(), 1);
+        assert_eq!(sanitized.providers[0].id, "gateway");
+        assert_eq!(sanitized.providers[0].models.len(), 1);
+        assert_eq!(sanitized.providers[0].models[0].model_id, "good");
+        // Removed: invalid provider (1 + 2 models), bad model (1),
+        // reserved id on Real provider (1 + 1), HostManaged mismatch (1 + 1),
+        // empty provider (1) = 9.
+        assert_eq!(sanitized.dropped_count, 9);
+        let encoded = serde_json::to_string(&sanitized).expect("encode sanitized catalog");
+        assert!(!encoded.contains("sk-proj-abcdef"));
+    }
+
+    #[test]
+    fn catalog_sanitizer_repairs_defaults_and_host_managed_rules() {
+        use crate::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo};
+
+        let real = ProviderInfo::new(
+            "real".to_owned(),
+            vec![
+                ModelInfo::new("first".to_owned(), None, None),
+                ModelInfo::new("default-model".to_owned(), None, None).with_is_default(true),
+            ],
+        )
+        .with_is_default(true);
+        let catalog = ModelCatalog::customizable(CatalogSource::CliRecipe, vec![
+            real.clone(),
+            ProviderInfo::host_managed(vec![
+                ModelInfo::new("hm-default".to_owned(), None, None).with_is_default(true),
+            ]),
+        ])
+        .with_default_provider(Some("removed-provider".to_owned()))
+        .with_default_model(Some("removed-model".to_owned()));
+        let sanitized = catalog.sanitized();
+        assert_eq!(sanitized.default_provider.as_deref(), Some("real"));
+        assert_eq!(sanitized.default_model.as_deref(), Some("default-model"));
+        assert_eq!(sanitized.dropped_count, 0);
+
+        let host_only = ModelCatalog::readonly(
+            CatalogSource::CliRecipe,
+            vec![ProviderInfo::host_managed(vec![
+                ModelInfo::new("hm-model".to_owned(), None, None).with_is_default(true),
+            ])],
+            crate::readonly_reason::HOST_MANAGED_DESTINATION,
+        )
+        .with_default_provider(Some(ProviderInfo::HOST_MANAGED_ID.to_owned()));
+        let sanitized = host_only.sanitized();
+        assert!(sanitized.default_provider.is_none());
+        assert_eq!(sanitized.default_model.as_deref(), Some("hm-model"));
+        assert!(!sanitized.providers[0].is_default);
+        assert!(!sanitized.providers[0].can_edit);
+    }
+
+    #[test]
+    fn catalog_sanitizer_drops_unsafe_free_text_and_keeps_harmless_names() {
+        use crate::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo};
+
+        assert!(safe_catalog_text("Kimi K2"));
+        assert!(safe_catalog_text("gpt-token gateway"));
+        assert!(safe_catalog_text("A model with punctuation, too."));
+        let too_long = "a".repeat(513);
+        for value in [
+            "",
+            "   ",
+            "api_key",
+            "secret",
+            "token",
+            "to-ken",
+            "pass.word",
+            "be-arer",
+            too_long.as_str(),
+            "https://gateway.example/v1",
+            "user:pass@gateway",
+            "line\nbreak",
+        ] {
+            assert!(!safe_catalog_text(value), "text should reject: {value:?}");
+        }
+        let long_description = "a".repeat(48);
+        assert!(!safe_catalog_text(&long_description));
+
+        let catalog = ModelCatalog::customizable(
+            CatalogSource::CliRecipe,
+            vec![ProviderInfo::new(
+                "my-auth-gateway".to_owned(),
+                vec![
+                    ModelInfo::new("m1".to_owned(), None, None)
+                        .with_display_name(Some("gpt-token".to_owned()))
+                        .with_description(Some("sk-proj-secret".to_owned())),
+                ],
+            )],
+        )
+        .sanitized();
+        assert_eq!(catalog.dropped_count, 0);
+        assert_eq!(catalog.providers[0].id, "my-auth-gateway");
+        let model = &catalog.providers[0].models[0];
+        assert_eq!(model.display_name.as_deref(), Some("gpt-token"));
+        assert!(model.description.is_none());
     }
 
     #[test]

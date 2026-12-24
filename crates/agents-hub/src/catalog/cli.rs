@@ -1,23 +1,32 @@
-//! Read-only, zero-credential model catalog adapters for ACP CLIs.
+//! Read-only, zero-credential model catalog adapters for headless CLIs.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
-use crate::catalog::{CatalogCwd, safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name};
+use crate::catalog::{
+    CatalogCwd, safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name,
+    safe_catalog_text,
+};
+use crate::manifest::{CatalogParser, CliRecipe};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode,
     Supervisor, classify_reclaim, ensure_reclaimed,
 };
-use crate::{ModelInfo, ProviderInfo, Refusal, Refused, VerifiedRuntime};
+use crate::{
+    CatalogSource, ModelCatalog, ModelInfo, ProviderInfo, ProviderKind, Refusal, Refused,
+    VerifiedRuntime, readonly_reason,
+};
 
 const CLI_BUDGET: Duration = Duration::from_secs(10);
 const CLI_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const MAX_CLI_STDOUT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_OPENCODE_LINES: usize = 4096;
+const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
+const MAX_CLI_LINES: usize = 4096;
+const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "catalog host authentication is unavailable";
 
 fn protocol_error(message: &str) -> Refused {
     Refused {
@@ -46,27 +55,88 @@ async fn wait_child_bounded(
     }
 }
 
-async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Refused> {
+async fn read_stderr_tail(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
+    let mut tail = VecDeque::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                tail.extend(chunk[..count].iter().copied());
+                while tail.len() > MAX_CLI_STDERR_BYTES {
+                    tail.pop_front();
+                }
+            }
+        }
+    }
+    tail.into_iter().collect()
+}
+
+fn stderr_matches_auth(tail: Option<&[u8]>, markers: &[String]) -> bool {
+    let Some(tail) = tail else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(tail).to_ascii_lowercase();
+    markers.iter().any(|marker| {
+        let marker = marker.trim().to_ascii_lowercase();
+        !marker.is_empty() && text.contains(&marker)
+    })
+}
+
+fn cli_failure(tail: Option<&[u8]>, markers: &[String]) -> Refused {
+    if stderr_matches_auth(tail, markers) {
+        Refused {
+            code: Refusal::HostAuthUnavailable,
+            message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
+            source: None,
+        }
+    } else {
+        protocol_error("catalog CLI exited unsuccessfully")
+    }
+}
+
+async fn run_cli<S: AsRef<OsStr>>(
+    runtime: &VerifiedRuntime,
+    args: &[S],
+    auth_error_markers: &[String],
+) -> Result<Vec<u8>, Refused> {
     let cwd = CatalogCwd::new()?;
-    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let spawned = Supervisor::new()
-        .spawn(SpawnSpec {
-            program: runtime.canonical.as_path(),
-            args: &os_args,
-            cwd: cwd.path(),
-            env: &[],
-            stdin: StdioMode::Null,
-            stdout: StdioMode::Piped,
-            stderr: StdioMode::Null,
-        })
-        .await
-        .map_err(|error| Refused {
-            code: Refusal::SpawnFailed,
-            message: "catalog CLI process failed to start".to_owned(),
-            source: Some(Box::new(error)),
-        })?;
+    let os_args: Vec<OsString> = args
+        .iter()
+        .map(|arg| arg.as_ref().to_os_string())
+        .collect();
+    let read_stderr = !auth_error_markers.is_empty();
+    let spec = SpawnSpec {
+        program: runtime.canonical.as_path(),
+        args: &os_args,
+        cwd: cwd.path(),
+        env: &[],
+        stdin: StdioMode::Null,
+        stdout: StdioMode::Piped,
+        stderr: if read_stderr {
+            StdioMode::Piped
+        } else {
+            StdioMode::Null
+        },
+    };
+    let spawn_failed = |error: Refused| Refused {
+        code: Refusal::SpawnFailed,
+        message: "catalog CLI process failed to start".to_owned(),
+        source: Some(Box::new(error)),
+    };
+    let (spawned, stderr) = if read_stderr {
+        let (spawned, stderr) = Supervisor::new()
+            .spawn_with_stderr(spec)
+            .await
+            .map_err(spawn_failed)?;
+        (spawned, Some(stderr))
+    } else {
+        let spawned = Supervisor::new().spawn(spec).await.map_err(spawn_failed)?;
+        (spawned, None)
+    };
     let (mut child, guard) = spawned.hand_over();
     let Some(stdout) = child.stdout.take() else {
+        drop(stderr);
         let proof = guard
             .reclaim(reclaim_request(ReclaimReason::Shutdown))
             .await;
@@ -81,20 +151,30 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
         ));
     };
     let read = async {
-        let mut stdout = stdout.take(MAX_CLI_STDOUT_BYTES as u64 + 1);
-        let mut output = Vec::new();
-        stdout
-            .read_to_end(&mut output)
-            .await
-            .map_err(|_| protocol_error("catalog CLI output read failed"))?;
-        if output.len() > MAX_CLI_STDOUT_BYTES {
-            return Err(protocol_error("catalog CLI output exceeded byte cap"));
-        }
-        Ok(output)
+        let stdout_future = async {
+            let mut stdout = stdout.take(MAX_CLI_STDOUT_BYTES as u64 + 1);
+            let mut output = Vec::new();
+            stdout
+                .read_to_end(&mut output)
+                .await
+                .map_err(|_| protocol_error("catalog CLI output read failed"))?;
+            if output.len() > MAX_CLI_STDOUT_BYTES {
+                return Err(protocol_error("catalog CLI output exceeded byte cap"));
+            }
+            Ok(output)
+        };
+        let stderr_future = async {
+            match stderr {
+                Some(stderr) => Some(read_stderr_tail(stderr).await),
+                None => None,
+            }
+        };
+        let (stdout, stderr_tail) = tokio::join!(stdout_future, stderr_future);
+        stdout.map(|output| (output, stderr_tail))
     };
     let outcome = tokio::time::timeout(CLI_BUDGET, read).await;
     match outcome {
-        Ok(Ok(output)) => {
+        Ok(Ok((output, stderr_tail))) => {
             let proof = guard
                 .reclaim(reclaim_request(ReclaimReason::Shutdown))
                 .await;
@@ -105,7 +185,7 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
             if !status.success() {
                 return Err(classify_reclaim(
                     proof,
-                    protocol_error("catalog CLI exited unsuccessfully"),
+                    cli_failure(stderr_tail.as_deref(), auth_error_markers),
                 ));
             }
             ensure_reclaimed(&proof)?;
@@ -140,7 +220,7 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected JSON shape.
 pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
-    let output = run_cli(runtime, &["provider", "list", "--json"]).await?;
+    let output = run_cli(runtime, &["provider", "list", "--json"], &[]).await?;
     parse_kimi(&output)
 }
 
@@ -151,8 +231,76 @@ pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderI
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected line shape.
 pub(crate) async fn list_opencode(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
-    let output = run_cli(runtime, &["models"]).await?;
+    let output = run_cli(runtime, &["models"], &[]).await?;
     parse_opencode(&output)
+}
+
+/// Runs declarative CLI catalog recipes in order until one returns providers.
+///
+/// # Errors
+///
+/// Returns the last recipe refusal when every recipe fails, or `UNSUPPORTED`
+/// when no recipe is declared.
+pub(crate) async fn list_cli_recipes(
+    runtime: &VerifiedRuntime,
+    recipes: &[CliRecipe],
+) -> Result<ModelCatalog, Refused> {
+    let mut last_error = None;
+    for recipe in recipes {
+        match run_recipe(runtime, recipe).await {
+            Ok(providers) => {
+                let catalog = if recipe.provider_kind == ProviderKind::HostManaged {
+                    ModelCatalog::readonly(
+                        CatalogSource::CliRecipe,
+                        providers,
+                        readonly_reason::HOST_MANAGED_DESTINATION,
+                    )
+                } else {
+                    ModelCatalog::customizable(CatalogSource::CliRecipe, providers)
+                };
+                return Ok(catalog);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| Refused {
+        code: Refusal::Unsupported,
+        message: "no declarative CLI catalog recipe declared".to_owned(),
+        source: None,
+    }))
+}
+
+async fn run_recipe(
+    runtime: &VerifiedRuntime,
+    recipe: &CliRecipe,
+) -> Result<Vec<ProviderInfo>, Refused> {
+    let output = run_cli(runtime, &recipe.args, &recipe.auth_error_markers).await?;
+    parse_output(recipe.parser, &output)
+}
+
+fn parse_output(parser: CatalogParser, output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
+    match parser {
+        CatalogParser::JsonProviderModels => parse_kimi(output),
+        CatalogParser::LinesSlash => parse_opencode(output),
+        CatalogParser::FlatModelLines => parse_flat_model_lines(output),
+        CatalogParser::TsvModelDisplay => parse_tsv_model_display(output),
+        CatalogParser::DashModelDisplay => parse_dash_model_display(output),
+        CatalogParser::PiListModels => parse_pi_list_models(output),
+    }
+}
+
+fn string_array(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|item| safe_catalog_name(item))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
@@ -169,7 +317,12 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         .get("models")
         .and_then(Value::as_object)
         .ok_or_else(|| protocol_error("kimi catalog output is missing models"))?;
-    let mut grouped: BTreeMap<String, (Option<String>, BTreeSet<String>)> = BTreeMap::new();
+    struct ProviderSlot {
+        base_url: Option<String>,
+        provider_type: Option<String>,
+        models: BTreeMap<String, ModelInfo>,
+    }
+    let mut grouped: BTreeMap<String, ProviderSlot> = BTreeMap::new();
     for entry in models.values() {
         let Some(model) = entry.as_object() else {
             continue;
@@ -184,27 +337,50 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             continue;
         }
         let slot = grouped.entry(provider.to_owned()).or_insert_with(|| {
-            let base_url = providers
-                .get(provider)
-                .and_then(Value::as_object)
-                .and_then(|provider_entry| provider_entry.get("baseUrl"))
+            let provider_entry = providers.get(provider).and_then(Value::as_object);
+            let base_url = provider_entry
+                .and_then(|entry| entry.get("baseUrl"))
                 .and_then(Value::as_str)
                 .filter(|url| safe_catalog_base_url(url))
                 .map(str::to_owned);
-            (base_url, BTreeSet::new())
+            let provider_type = provider_entry
+                .and_then(|entry| entry.get("type"))
+                .and_then(Value::as_str)
+                .filter(|value| safe_catalog_name(value))
+                .map(str::to_owned);
+            ProviderSlot {
+                base_url,
+                provider_type,
+                models: BTreeMap::new(),
+            }
         });
-        slot.1.insert(model_id.to_owned());
+        let display_name = model
+            .get("displayName")
+            .and_then(Value::as_str)
+            .filter(|value| safe_catalog_text(value))
+            .map(str::to_owned);
+        let context_window = model.get("maxContextSize").and_then(Value::as_u64);
+        let capabilities = string_array(model.get("capabilities"));
+        let reasoning_efforts = string_array(model.get("supportEfforts"));
+        let default_reasoning_effort = model
+            .get("defaultEffort")
+            .and_then(Value::as_str)
+            .filter(|value| safe_catalog_name(value))
+            .map(str::to_owned);
+        let info = ModelInfo::new(model_id.to_owned(), None, slot.base_url.clone())
+            .with_display_name(display_name)
+            .with_context_window(context_window)
+            .with_capabilities(capabilities)
+            .with_reasoning_efforts(reasoning_efforts)
+            .with_default_reasoning_effort(default_reasoning_effort);
+        slot.models.entry(model_id.to_owned()).or_insert(info);
     }
     Ok(grouped
         .into_iter()
-        .map(|(id, (base_url, models))| {
-            ProviderInfo::new(
-                id,
-                models
-                    .into_iter()
-                    .map(|model_id| ModelInfo::new(model_id, None, base_url.clone()))
-                    .collect(),
-            )
+        .map(|(id, slot)| {
+            ProviderInfo::new(id, slot.models.into_values().collect())
+                .with_provider_type(slot.provider_type)
+                .with_base_url(slot.base_url)
         })
         .collect())
 }
@@ -217,7 +393,7 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
     let mut saw_nonblank = false;
     let mut saw_structural = false;
     for (index, line) in text.lines().enumerate() {
-        if index >= MAX_OPENCODE_LINES {
+        if index >= MAX_CLI_LINES {
             return Err(protocol_error("opencode catalog output exceeded line cap"));
         }
         if line.trim().is_empty() {
@@ -259,6 +435,285 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
                 .collect();
             ProviderInfo::new(id, models)
         })
+        .collect())
+}
+
+fn host_managed_provider(models: Vec<ModelInfo>) -> Vec<ProviderInfo> {
+    if models.is_empty() {
+        Vec::new()
+    } else {
+        vec![ProviderInfo::host_managed(models)]
+    }
+}
+
+fn push_unique(
+    models: &mut Vec<ModelInfo>,
+    seen: &mut BTreeSet<String>,
+    model: ModelInfo,
+) {
+    if seen.insert(model.model_id.clone()) {
+        models.push(model);
+    }
+}
+
+fn parse_flat_model_lines(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
+    let text = std::str::from_utf8(output)
+        .map_err(|_| protocol_error("flat model catalog output is not UTF-8"))?;
+    let mut models = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut saw_content = false;
+    for (index, raw_line) in text.lines().enumerate() {
+        if index >= MAX_CLI_LINES {
+            return Err(protocol_error(
+                "flat model catalog output exceeded line cap",
+            ));
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        saw_content = true;
+        if !safe_catalog_model_id(line) {
+            continue;
+        }
+        push_unique(
+            &mut models,
+            &mut seen,
+            ModelInfo::new(line.to_owned(), None, None),
+        );
+    }
+    if models.is_empty() && saw_content {
+        return Err(protocol_error(
+            "flat model catalog output has no valid models",
+        ));
+    }
+    Ok(host_managed_provider(models))
+}
+
+fn parse_tsv_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
+    let text = std::str::from_utf8(output)
+        .map_err(|_| protocol_error("tsv model catalog output is not UTF-8"))?;
+    let mut models = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut saw_content = false;
+    for (index, raw_line) in text.lines().enumerate() {
+        if index >= MAX_CLI_LINES {
+            return Err(protocol_error("tsv model catalog output exceeded line cap"));
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        saw_content = true;
+        let Some((id, display)) = line.split_once('\t') else {
+            continue;
+        };
+        let id = id.trim();
+        let display = display.trim();
+        if !safe_catalog_model_id(id) {
+            continue;
+        }
+        let display_name = (!display.is_empty() && safe_catalog_text(display))
+            .then(|| display.to_owned());
+        push_unique(
+            &mut models,
+            &mut seen,
+            ModelInfo::new(id.to_owned(), None, None).with_display_name(display_name),
+        );
+    }
+    if models.is_empty() && saw_content {
+        return Err(protocol_error(
+            "tsv model catalog output has no valid models",
+        ));
+    }
+    Ok(host_managed_provider(models))
+}
+
+fn parse_dash_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
+    let text = std::str::from_utf8(output)
+        .map_err(|_| protocol_error("dash model catalog output is not UTF-8"))?;
+    let mut models = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut saw_content = false;
+    for (index, raw_line) in text.lines().enumerate() {
+        if index >= MAX_CLI_LINES {
+            return Err(protocol_error(
+                "dash model catalog output exceeded line cap",
+            ));
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        saw_content = true;
+        let Some((id, rest)) = line.split_once(" - ") else {
+            continue;
+        };
+        let id = id.trim();
+        if !safe_catalog_model_id(id) {
+            continue;
+        }
+        let mut display = rest.trim().to_owned();
+        let mut is_default = false;
+        if display.ends_with(')')
+            && let Some(open) = display.rfind('(')
+        {
+            let inside = &display[open + 1..display.len() - 1];
+            let words: Vec<&str> = inside
+                .split(',')
+                .map(str::trim)
+                .filter(|word| !word.is_empty())
+                .collect();
+            if !words.is_empty()
+                && words
+                    .iter()
+                    .all(|word| matches!(*word, "current" | "default"))
+            {
+                is_default = true;
+                display = display[..open].trim_end().to_owned();
+            }
+        }
+        let display_name =
+            (!display.is_empty() && safe_catalog_text(&display)).then_some(display);
+        push_unique(
+            &mut models,
+            &mut seen,
+            ModelInfo::new(id.to_owned(), None, None)
+                .with_display_name(display_name)
+                .with_is_default(is_default),
+        );
+    }
+    if models.is_empty() && saw_content {
+        return Err(protocol_error(
+            "dash model catalog output has no valid models",
+        ));
+    }
+    Ok(host_managed_provider(models))
+}
+
+fn token_positions(line: &str) -> Vec<(usize, &str)> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    for (index, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = start.take() {
+                tokens.push((start, &line[start..index]));
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(start) = start {
+        tokens.push((start, &line[start..]));
+    }
+    tokens
+}
+
+fn parse_token_count(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let last = value.as_bytes().last().copied()?;
+    let (number, multiplier) = match last {
+        b'k' | b'K' => (&value[..value.len() - 1], 1_000_f64),
+        b'm' | b'M' => (&value[..value.len() - 1], 1_000_000_f64),
+        b'g' | b'G' => (&value[..value.len() - 1], 1_000_000_000_f64),
+        _ => (value, 1_f64),
+    };
+    let parsed: f64 = number.parse().ok()?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return None;
+    }
+    let total = (parsed * multiplier).round();
+    if total > u64::MAX as f64 {
+        return None;
+    }
+    Some(total as u64)
+}
+
+fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
+    let text = std::str::from_utf8(output)
+        .map_err(|_| protocol_error("pi catalog output is not UTF-8"))?;
+    let mut columns: Option<Vec<(usize, &str)>> = None;
+    let mut providers: Vec<(String, Vec<ModelInfo>, BTreeSet<String>)> = Vec::new();
+    let mut provider_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut saw_content = false;
+    for (index, raw_line) in text.lines().enumerate() {
+        if index >= MAX_CLI_LINES {
+            return Err(protocol_error("pi catalog output exceeded line cap"));
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        saw_content = true;
+        let Some(header) = columns.as_ref() else {
+            let tokens = token_positions(line);
+            let labels: Vec<&str> = tokens.iter().map(|(_, token)| *token).collect();
+            let expected = [
+                "provider",
+                "model",
+                "context",
+                "max-out",
+                "thinking",
+                "images",
+            ];
+            if labels.len() < expected.len() || labels[..expected.len()] != expected {
+                return Err(protocol_error("pi catalog output has no model table header"));
+            }
+            columns = Some(tokens);
+            continue;
+        };
+        let field = |position: usize| -> &str {
+            let Some((start, _)) = header.get(position) else {
+                return "";
+            };
+            let end = header
+                .get(position + 1)
+                .map(|(next, _)| *next)
+                .unwrap_or(line.len());
+            if *start >= line.len() || end <= *start {
+                return "";
+            }
+            line.get(*start..end).unwrap_or("").trim()
+        };
+        let provider = field(0);
+        let model_id = field(1);
+        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
+            continue;
+        }
+        let mut capabilities = Vec::new();
+        if field(4).eq_ignore_ascii_case("yes") {
+            capabilities.push("reasoning".to_owned());
+        }
+        let mut input_modalities = Vec::new();
+        if field(5).eq_ignore_ascii_case("yes") {
+            input_modalities.push("image".to_owned());
+        }
+        let model = ModelInfo::new(model_id.to_owned(), None, None)
+            .with_context_window(parse_token_count(field(2)))
+            .with_max_output_tokens(parse_token_count(field(3)))
+            .with_capabilities(capabilities)
+            .with_input_modalities(input_modalities);
+        let slot = *provider_index.entry(provider.to_owned()).or_insert_with(|| {
+            providers.push((provider.to_owned(), Vec::new(), BTreeSet::new()));
+            providers.len() - 1
+        });
+        let (_, models, seen) = &mut providers[slot];
+        if seen.insert(model_id.to_owned()) {
+            models.push(model);
+        }
+    }
+    if !saw_content {
+        return Ok(Vec::new());
+    }
+    if columns.is_none() {
+        return Err(protocol_error("pi catalog output has no model table header"));
+    }
+    Ok(providers
+        .into_iter()
+        .map(|(id, models, _)| ProviderInfo::new(id, models))
         .collect())
 }
 
@@ -313,6 +768,462 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_kimi_reads_named_keys_and_preserves_rich_fields() {
+        let output = br#"{
+  "providers": {
+    "managed:kimi-code": {
+      "baseUrl": "https://api.kimi.example/v1",
+      "type": "managed",
+      "apiKey": "secret-key-sentinel",
+      "oauth": {"token": "oauth-token-sentinel"}
+    },
+    "other": {
+      "baseUrl": "http://user@host/v1",
+      "apiKey": "secret-key-sentinel"
+    }
+  },
+  "models": {
+    "managed:kimi-code/kimi-k2": {
+      "provider": "managed:kimi-code",
+      "model": "kimi-k2",
+      "displayName": "Kimi K2",
+      "maxContextSize": 128000,
+      "capabilities": ["chat", "api_key"],
+      "supportEfforts": ["low", "high"],
+      "defaultEffort": "high",
+      "apiKey": "secret-key-sentinel"
+    },
+    "managed:kimi-code/kimi-k2-duplicate": {
+      "provider": "managed:kimi-code",
+      "model": "kimi-k2"
+    },
+    "managed:kimi-code/kimi-k2.5": {
+      "provider": "managed:kimi-code",
+      "model": "kimi-k2.5",
+      "displayName": "https://leak.example/v1"
+    },
+    "managed:kimi-code/bad-model": {
+      "provider": "managed:kimi-code",
+      "model": "bad model"
+    },
+    "sk-proj-abcdef/model-y": {
+      "provider": "sk-proj-abcdef",
+      "model": "model-y"
+    },
+    "other/model-x": {
+      "provider": "other",
+      "model": "model-x"
+    }
+  }
+}"#;
+        let providers = parse_kimi(output).expect("parse kimi");
+        assert_eq!(
+            providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["managed:kimi-code", "other"]
+        );
+        let kimi = &providers[0];
+        assert_eq!(kimi.kind, ProviderKind::Real);
+        assert_eq!(kimi.provider_type.as_deref(), Some("managed"));
+        assert_eq!(kimi.base_url.as_deref(), Some("https://api.kimi.example/v1"));
+        assert_eq!(kimi.models.len(), 2);
+        let k2 = &kimi.models[0];
+        assert_eq!(k2.model_id, "kimi-k2");
+        assert_eq!(k2.display_name.as_deref(), Some("Kimi K2"));
+        assert_eq!(k2.context_window, Some(128_000));
+        assert_eq!(k2.capabilities, vec!["chat"]);
+        assert_eq!(k2.reasoning_efforts, vec!["low", "high"]);
+        assert_eq!(k2.default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(k2.base_url.as_deref(), Some("https://api.kimi.example/v1"));
+        assert_eq!(kimi.models[1].model_id, "kimi-k2.5");
+        assert!(kimi.models[1].display_name.is_none());
+        let other = &providers[1];
+        assert!(other.base_url.is_none());
+        assert!(other.provider_type.is_none());
+        assert_eq!(other.models[0].model_id, "model-x");
+        assert!(other.models[0].base_url.is_none());
+        let encoded = serde_json::to_string(&providers).expect("encode");
+        assert!(!encoded.contains("secret-key-sentinel"));
+        assert!(!encoded.contains("oauth-token-sentinel"));
+    }
+
+    #[test]
+    fn parse_kimi_rejects_non_json_or_malformed_shapes() {
+        for input in [
+            &b"not-json"[..],
+            &b"[]"[..],
+            &b"{}"[..],
+            &br#"{"providers":{}}"#[..],
+            &br#"{"models":{}}"#[..],
+        ] {
+            let error = parse_kimi(input).expect_err("malformed kimi shape");
+            assert_eq!(error.code, Refusal::ProtocolError);
+        }
+    }
+
+    #[test]
+    fn parse_opencode_groups_slash_models_and_skips_malformed_lines() {
+        let output = b"openai/gpt-5.4\nalibaba-cn/antdigital/Ling-3.1-flash\n\nopenai/gpt-5.4-mini\nopenai/gpt-5.4\nprovider:scoped/model@latest\nopenai/access:token\nopenai/auth@key\nbad\nopenai/bad model\nsk-proj-abcdef/model-y\nopenai/a/b/c\n openai/trimmed\n";
+        let providers = parse_opencode(output).expect("parse opencode");
+        assert_eq!(
+            providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["openai", "alibaba-cn", "provider:scoped"]
+        );
+        assert_eq!(
+            providers[0]
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["openai/gpt-5.4", "openai/gpt-5.4-mini"]
+        );
+        assert_eq!(
+            providers[1].models[0].model_id,
+            "alibaba-cn/antdigital/Ling-3.1-flash"
+        );
+        assert_eq!(
+            providers[2].models[0].model_id,
+            "provider:scoped/model@latest"
+        );
+        assert!(providers.iter().all(|p| p.kind == ProviderKind::Real));
+    }
+
+    #[test]
+    fn parse_opencode_accepts_blank_output_and_refuses_content_without_structure() {
+        assert!(parse_opencode(b"\n  \n").expect("blank output").is_empty());
+        let unsafe_only = parse_opencode(b"openai/access:token\n").expect("unsafe-only is empty");
+        assert!(unsafe_only.is_empty());
+        let error = parse_opencode(b"Usage: opencode models\n").expect_err("malformed-only");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        let too_many = (0..=MAX_CLI_LINES)
+            .map(|index| format!("openai/model-{index}\n"))
+            .collect::<String>();
+        let error = parse_opencode(too_many.as_bytes()).expect_err("line cap");
+        assert_eq!(error.code, Refusal::ProtocolError);
+    }
+
+    #[test]
+    fn parse_flat_model_lines_builds_one_host_managed_provider() {
+        let providers =
+            parse_flat_model_lines(b"model-a\n\nmodel-b\nmodel-a\nbad model\n").expect("flat");
+        assert_eq!(providers.len(), 1);
+        let provider = &providers[0];
+        assert_eq!(provider.id, ProviderInfo::HOST_MANAGED_ID);
+        assert_eq!(provider.kind, ProviderKind::HostManaged);
+        assert!(provider.display_name.is_none());
+        assert!(!provider.is_default);
+        assert_eq!(
+            provider
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["model-a", "model-b"]
+        );
+        assert!(provider.models.iter().all(|m| !m.is_default));
+        assert!(parse_flat_model_lines(b"\n  \n").expect("blank").is_empty());
+        let error = parse_flat_model_lines(b"bad model\n").expect_err("no valid models");
+        assert_eq!(error.code, Refusal::ProtocolError);
+    }
+
+    #[test]
+    fn parse_tsv_model_display_reads_rest_of_line() {
+        let providers = parse_tsv_model_display(
+            b"model-a\tModel A\nmodel-b\tModel B trailing\nunsafe\tapi_key\nmodel-c\t\nmissing-tab\nbad model\tBad\n",
+        )
+        .expect("tsv");
+        assert_eq!(providers.len(), 1);
+        let provider = &providers[0];
+        assert_eq!(provider.kind, ProviderKind::HostManaged);
+        assert_eq!(provider.id, ProviderInfo::HOST_MANAGED_ID);
+        let models: Vec<(&str, Option<&str>)> = provider
+            .models
+            .iter()
+            .map(|model| (model.model_id.as_str(), model.display_name.as_deref()))
+            .collect();
+        assert_eq!(
+            models,
+            vec![
+                ("model-a", Some("Model A")),
+                ("model-b", Some("Model B trailing")),
+                ("unsafe", None),
+                ("model-c", None),
+            ]
+        );
+        assert!(parse_tsv_model_display(b"").expect("empty").is_empty());
+        assert_eq!(
+            parse_tsv_model_display(b"missing-tab\n")
+                .expect_err("no valid models")
+                .code,
+            Refusal::ProtocolError
+        );
+    }
+
+    #[test]
+    fn parse_dash_model_display_reads_current_and_default_markers() {
+        let output = b"Available models\n\n\
+auto - Auto (current, default)\n\
+fast - Fast Model (current)\n\
+pro - Pro (default)\n\
+beta - Beta (beta)\n\
+mixed - Mixed Name (current, beta)\n\
+unsafe - api_key (default)\n\
+bad model - Bad\n";
+        let providers = parse_dash_model_display(output).expect("dash");
+        assert_eq!(providers.len(), 1);
+        let provider = &providers[0];
+        assert_eq!(provider.kind, ProviderKind::HostManaged);
+        assert_eq!(provider.id, ProviderInfo::HOST_MANAGED_ID);
+        let models: Vec<(&str, Option<&str>, bool)> = provider
+            .models
+            .iter()
+            .map(|model| {
+                (
+                    model.model_id.as_str(),
+                    model.display_name.as_deref(),
+                    model.is_default,
+                )
+            })
+            .collect();
+        assert_eq!(
+            models,
+            vec![
+                ("auto", Some("Auto"), true),
+                ("fast", Some("Fast Model"), true),
+                ("pro", Some("Pro"), true),
+                ("beta", Some("Beta (beta)"), false),
+                ("mixed", Some("Mixed Name (current, beta)"), false),
+                ("unsafe", None, true),
+            ]
+        );
+        assert!(parse_dash_model_display(b"").expect("empty").is_empty());
+        assert_eq!(
+            parse_dash_model_display(b"Available models\n")
+                .expect_err("heading only")
+                .code,
+            Refusal::ProtocolError
+        );
+    }
+
+    #[test]
+    fn parse_pi_list_models_reads_table_columns() {
+        let output = b"provider       model                     context  max-out  thinking  images\n\
+deepseek       deepseek-flash            200K     384K     yes       yes\n\
+deepseek       deepseek-v4-pro           1.0M     1M       no        no\n\
+minimax        MiniMax-M2.7              204.8K   131.1K   yes       no\n\
+bad provider   model-x                   1M       1M       no        yes\n\
+deepseek       bad model                 1M       1M       no        no\n";
+        let providers = parse_pi_list_models(output).expect("pi table");
+        assert_eq!(
+            providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["deepseek", "minimax"]
+        );
+        assert!(providers.iter().all(|p| p.kind == ProviderKind::Real));
+        let deepseek = &providers[0];
+        assert_eq!(deepseek.models.len(), 2);
+        let flash = &deepseek.models[0];
+        assert_eq!(flash.model_id, "deepseek-flash");
+        assert_eq!(flash.context_window, Some(200_000));
+        assert_eq!(flash.max_output_tokens, Some(384_000));
+        assert_eq!(flash.capabilities, vec!["reasoning"]);
+        assert_eq!(flash.input_modalities, vec!["image"]);
+        let pro = &deepseek.models[1];
+        assert_eq!(pro.context_window, Some(1_000_000));
+        assert_eq!(pro.max_output_tokens, Some(1_000_000));
+        assert!(pro.capabilities.is_empty());
+        assert!(pro.input_modalities.is_empty());
+        let minimax = &providers[1];
+        assert_eq!(minimax.models[0].context_window, Some(204_800));
+        assert_eq!(minimax.models[0].max_output_tokens, Some(131_100));
+
+        assert!(parse_pi_list_models(b"\n").expect("blank").is_empty());
+        assert!(parse_pi_list_models(
+            b"provider       model                     context  max-out  thinking  images\n"
+        )
+        .expect("header only")
+        .is_empty());
+        for input in [
+            &b"No models available. Use /login\n"[..],
+            &b"some\ttable\n"[..],
+        ] {
+            assert_eq!(
+                parse_pi_list_models(input).expect_err("missing header").code,
+                Refusal::ProtocolError
+            );
+        }
+    }
+
+    #[test]
+    fn stderr_classification_is_bounded_redacted_and_only_for_markers() {
+        let markers = vec!["not logged in".to_owned(), "not authenticated".to_owned()];
+        assert!(stderr_matches_auth(
+            Some(b"Warning: NOT AUTHENTICATED at /secret/path\n"),
+            &markers
+        ));
+        assert!(!stderr_matches_auth(
+            Some(b"Warning: something else\n"),
+            &markers
+        ));
+        assert!(!stderr_matches_auth(Some(b"not authenticated"), &[]));
+        assert!(!stderr_matches_auth(None, &markers));
+        let refusal = cli_failure(Some(b"not logged in at /secret/path\n"), &markers);
+        assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+        assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+        assert!(!refusal.message.contains("/secret/path"));
+        assert!(refusal.source.is_none());
+        let refusal = cli_failure(Some(b"plain failure\n"), &markers);
+        assert_eq!(refusal.code, Refusal::ProtocolError);
+    }
+
+    #[cfg(unix)]
+    fn verified_runtime(script: &std::path::Path) -> VerifiedRuntime {
+        use crate::{ProfileBinding, SessionProfile, Transport};
+
+        VerifiedRuntime::verify(
+            "fixture".to_owned(),
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp { args: Vec::new() },
+            )],
+            None,
+            script,
+        )
+        .expect("verify fixture")
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture");
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_cli_recipes_classifies_host_auth_without_leaking_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(
+            dir.path(),
+            "auth-failure",
+            "printf 'Error: Not Authenticated for /secret/host/path\\n' >&2\nexit 1\n",
+        );
+        let runtime = verified_runtime(&script);
+        let recipe = CliRecipe::new(vec!["models".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged)
+            .with_auth_error_markers(vec!["not authenticated".to_owned()]);
+        let error = list_cli_recipes(&runtime, &[recipe])
+            .await
+            .expect_err("auth failure");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(error.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+        assert!(!error.message.contains("/secret/host/path"));
+        assert!(!error.message.contains("Not Authenticated"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_cli_recipes_ignores_stderr_markers_without_markers_or_on_success() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let success = write_script(
+            dir.path(),
+            "auth-success",
+            "printf 'not authenticated\\n' >&2\nprintf 'model-a\\n'\n",
+        );
+        let runtime = verified_runtime(&success);
+        let recipe = CliRecipe::new(vec!["models".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged)
+            .with_auth_error_markers(vec!["not authenticated".to_owned()]);
+        let catalog = list_cli_recipes(&runtime, &[recipe])
+            .await
+            .expect("successful exit wins");
+        assert_eq!(catalog.source, CatalogSource::CliRecipe);
+        assert!(!catalog.customizable);
+        assert_eq!(
+            catalog.readonly_reason.as_deref(),
+            Some(readonly_reason::HOST_MANAGED_DESTINATION)
+        );
+        assert_eq!(catalog.providers[0].models[0].model_id, "model-a");
+
+        let failure = write_script(
+            dir.path(),
+            "auth-marker-unread",
+            "printf 'not authenticated\\n' >&2\nexit 1\n",
+        );
+        let runtime = verified_runtime(&failure);
+        let no_markers = CliRecipe::new(vec!["models".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged);
+        let error = list_cli_recipes(&runtime, &[no_markers])
+            .await
+            .expect_err("failure without markers");
+        assert_eq!(error.code, Refusal::ProtocolError);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_cli_recipes_falls_back_in_order_and_returns_last_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(
+            dir.path(),
+            "recipes",
+            "if [ \"$1\" = \"good\" ]; then printf 'openai/gpt-5\\n'; else printf 'no slash here\\n'; fi\n",
+        );
+        let runtime = verified_runtime(&script);
+        let first = CliRecipe::new(vec!["bad".to_owned()], CatalogParser::LinesSlash);
+        let second = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
+        let catalog = list_cli_recipes(&runtime, &[first.clone(), second.clone()])
+            .await
+            .expect("fallback recipe succeeds");
+        assert!(catalog.customizable);
+        assert_eq!(catalog.source, CatalogSource::CliRecipe);
+        assert_eq!(catalog.providers[0].id, "openai");
+        assert_eq!(catalog.providers[0].kind, ProviderKind::Real);
+
+        let last = CliRecipe::new(vec!["bad".to_owned()], CatalogParser::TsvModelDisplay)
+            .with_provider_kind(ProviderKind::HostManaged);
+        let error = list_cli_recipes(&runtime, &[first, last])
+            .await
+            .expect_err("all recipes fail");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.message, "tsv model catalog output has no valid models");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_tail_is_bounded_to_the_last_64_kib() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(
+            dir.path(),
+            "stderr-flood",
+            "printf 'not authenticated\\n' >&2\ndd if=/dev/zero bs=1024 count=70 2>/dev/null | tr '\\0' 'a' >&2\nexit 1\n",
+        );
+        let runtime = verified_runtime(&script);
+        let recipe = CliRecipe::new(vec!["models".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged)
+            .with_auth_error_markers(vec!["not authenticated".to_owned()]);
+        let error = list_cli_recipes(&runtime, &[recipe])
+            .await
+            .expect_err("failure outside the bounded tail");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(!error.message.contains("not authenticated"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_cli_recipes_without_recipes_is_unsupported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(dir.path(), "noop", "exit 0\n");
+        let runtime = verified_runtime(&script);
+        let error = list_cli_recipes(&runtime, &[])
+            .await
+            .expect_err("no recipes");
+        assert_eq!(error.code, Refusal::Unsupported);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn normal_path_reclaims_before_reaping_the_leader() {
@@ -363,9 +1274,13 @@ exit 0
         )
         .expect("verify fixture");
 
-        let output = run_cli(&runtime, &[marker.to_str().expect("utf-8 marker path")])
-            .await
-            .expect("normal path succeeds");
+        let output = run_cli(
+            &runtime,
+            &[marker.to_str().expect("utf-8 marker path")],
+            &[],
+        )
+        .await
+        .expect("normal path succeeds");
         assert!(output.is_empty());
         assert_eq!(
             std::fs::read_to_string(&marker).expect("reclaim ordering marker"),
