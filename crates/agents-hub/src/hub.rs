@@ -506,6 +506,7 @@ impl AgentsHub {
     /// a tier/reason-only message when no readable catalog exists, or the
     /// driver's deterministic catalog refusal.
     pub async fn list_models(&self, runtime: &RuntimeHandle) -> Result<ModelCatalog, Refused> {
+        self.registry.revalidate(runtime)?;
         let verified = self.registry.resolve(runtime)?;
         let Some(catalog) = verified.catalog_binding() else {
             let (tier, reason) = self.unbound_catalog_tier(&verified);
@@ -2073,6 +2074,64 @@ mod tests {
             assert!(!message.contains('/'));
             assert!(!message.contains("stub"));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hub_list_models_revalidates_binary_before_cli_binding() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let executable = dir.path().join("catalog-host");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nprintf 'ran\\n' > \"${0%/*}/executed\"\nprintf 'model-a\\n'\n",
+        )
+        .expect("write fixture");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture");
+        let catalog = Some(
+            CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::CliRecipe)
+                .with_recipes(vec![
+                    CliRecipe::new(
+                        vec!["models".to_owned()],
+                        crate::manifest::CatalogParser::FlatModelLines,
+                    )
+                    .with_provider_kind(crate::ProviderKind::HostManaged),
+                ]),
+        );
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(acp_driver(None)), Arc::new(rpc_driver(None))],
+            std::env::temp_dir(),
+        );
+        let runtime = hub.registry.issue(
+            VerifiedRuntime::verify("host".to_owned(), bindings(), catalog, &executable)
+                .expect("verify fixture host"),
+        );
+        let models = hub.list_models(&runtime).await.expect("trusted catalog");
+        assert_eq!(models.source, CatalogSource::CliRecipe);
+        assert_eq!(models.providers[0].models[0].model_id, "model-a");
+        let marker = dir.path().join("executed");
+        assert!(marker.exists(), "trusted fixture ran");
+        std::fs::remove_file(&marker).expect("reset marker");
+
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o777))
+            .expect("relax fixture permissions");
+        let error = hub
+            .list_models(&runtime)
+            .await
+            .expect_err("permission-relaxed binary must be refused");
+        assert_eq!(error.code, Refusal::UntrustedFile);
+        assert!(!marker.exists(), "untrusted binary must not execute");
+
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("restore fixture permissions");
+        std::fs::write(&executable, "#!/bin/sh\nprintf 'tampered\\n'\n").expect("tamper fixture");
+        let error = hub
+            .list_models(&runtime)
+            .await
+            .expect_err("tampered binary must be refused");
+        assert_eq!(error.code, Refusal::UntrustedFile);
     }
 
     struct CancelRaceSession {

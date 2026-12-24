@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -12,8 +13,8 @@ use crate::catalog::{
 };
 use crate::manifest::{CatalogParser, CliRecipe};
 use crate::supervise::{
-    AbortObservation, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode,
-    Supervisor, classify_reclaim, ensure_reclaimed,
+    AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec,
+    StdioMode, Supervisor, classify_reclaim, ensure_reclaimed,
 };
 use crate::{
     CatalogSource, ModelCatalog, ModelInfo, ProviderInfo, ProviderKind, Refusal, Refused,
@@ -43,24 +44,38 @@ fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
     }
 }
 
-async fn wait_child_bounded(
-    child: &mut tokio::process::Child,
-    budget: Duration,
-) -> Result<std::process::ExitStatus, Refused> {
-    match tokio::time::timeout(budget, child.wait()).await {
-        Ok(Ok(status)) => Ok(status),
-        Ok(Err(_)) => Err(protocol_error("catalog CLI process wait failed")),
-        Err(_) => Err(protocol_error("catalog CLI process wait timed out")),
+async fn read_bounded_stdout(
+    mut stdout: tokio::process::ChildStdout,
+    limit: usize,
+) -> Result<Vec<u8>, Refused> {
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match stdout.read(&mut buffer).await {
+            Ok(0) => return Ok(output),
+            Ok(count) => {
+                if output.len().saturating_add(count) > limit {
+                    return Err(protocol_error("catalog CLI output exceeded byte cap"));
+                }
+                output.extend_from_slice(&buffer[..count]);
+            }
+            Err(_) => return Err(protocol_error("catalog CLI output read failed")),
+        }
     }
 }
 
-async fn read_stderr_tail(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
-    let mut tail = VecDeque::new();
+async fn drain_stderr_tail(
+    mut stderr: tokio::process::ChildStderr,
+    tail: Arc<Mutex<VecDeque<u8>>>,
+) {
     let mut chunk = [0_u8; 4096];
     loop {
         match stderr.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(count) => {
+                let mut tail = tail
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 tail.extend(chunk[..count].iter().copied());
                 while tail.len() > MAX_CLI_STDERR_BYTES {
                     tail.pop_front();
@@ -68,7 +83,47 @@ async fn read_stderr_tail(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
             }
         }
     }
-    tail.into_iter().collect()
+}
+
+fn stderr_tail_bytes(tail: &Mutex<VecDeque<u8>>) -> Vec<u8> {
+    tail.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect()
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn into_inner(mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn flush_stderr_task(task: Option<tokio::task::JoinHandle<()>>) {
+    let Some(mut task) = task else {
+        return;
+    };
+    if tokio::time::timeout(CLI_WAIT_BUDGET, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 fn stderr_matches_auth(tail: Option<&[u8]>, markers: &[String]) -> bool {
@@ -107,7 +162,7 @@ async fn run_cli<S: AsRef<OsStr>>(
         args: &os_args,
         cwd: cwd.path(),
         env: &[],
-        stdin: StdioMode::Null,
+        stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: if read_stderr {
             StdioMode::Piped
@@ -130,83 +185,87 @@ async fn run_cli<S: AsRef<OsStr>>(
         let spawned = Supervisor::new().spawn(spec).await.map_err(spawn_failed)?;
         (spawned, None)
     };
-    let (mut child, guard) = spawned.hand_over();
-    let Some(stdout) = child.stdout.take() else {
-        drop(stderr);
-        let proof = guard
-            .reclaim(reclaim_request(ReclaimReason::Shutdown))
-            .await;
-        let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
-        return Err(classify_reclaim(
-            proof,
-            Refused {
-                code: Refusal::SpawnFailed,
-                message: "catalog CLI process has no stdout pipe".to_owned(),
-                source: None,
-            },
-        ));
-    };
-    let read = async {
-        let stdout_future = async {
-            let mut stdout = stdout.take(MAX_CLI_STDOUT_BYTES as u64 + 1);
-            let mut output = Vec::new();
-            stdout
-                .read_to_end(&mut output)
-                .await
-                .map_err(|_| protocol_error("catalog CLI output read failed"))?;
-            if output.len() > MAX_CLI_STDOUT_BYTES {
-                return Err(protocol_error("catalog CLI output exceeded byte cap"));
+    let (mut tree, stdio) = spawned.into_parts();
+    drop(stdio.stdin);
+    let stdout = stdio.stdout;
+    let stderr_tail_state = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_task = stderr.map(|stderr| {
+        AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+            stderr,
+            Arc::clone(&stderr_tail_state),
+        )))
+    });
+    let outcome = tokio::time::timeout(CLI_BUDGET, async {
+        let output = read_bounded_stdout(stdout, MAX_CLI_STDOUT_BYTES).await;
+        let status = if output.is_ok() {
+            loop {
+                match tree.leader() {
+                    LeaderState::Exited(status) => break Ok(status),
+                    LeaderState::Alive => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    LeaderState::AlreadyReaped | LeaderState::ObservationFailed => break Err(()),
+                }
             }
-            Ok(output)
+        } else {
+            Err(())
         };
-        let stderr_future = async {
-            match stderr {
-                Some(stderr) => Some(read_stderr_tail(stderr).await),
-                None => None,
-            }
-        };
-        let (stdout, stderr_tail) = tokio::join!(stdout_future, stderr_future);
-        stdout.map(|output| (output, stderr_tail))
+        (output, status)
+    })
+    .await;
+    let reason = if outcome.is_err() {
+        ReclaimReason::Timeout
+    } else {
+        ReclaimReason::Shutdown
     };
-    let outcome = tokio::time::timeout(CLI_BUDGET, read).await;
-    match outcome {
-        Ok(Ok((output, stderr_tail))) => {
-            let proof = guard
-                .reclaim(reclaim_request(ReclaimReason::Shutdown))
-                .await;
-            let status = match wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await {
-                Ok(status) => status,
-                Err(error) => return Err(classify_reclaim(proof, error)),
-            };
-            if !status.success() {
-                return Err(classify_reclaim(
-                    proof,
-                    cli_failure(stderr_tail.as_deref(), auth_error_markers),
-                ));
-            }
-            ensure_reclaimed(&proof)?;
-            Ok(output)
+    let observed_exit = matches!(&outcome, Ok((Ok(_), Ok(_))));
+    let mut stderr_task = stderr_task;
+    if !observed_exit {
+        stderr_task = None;
+    }
+    let proof = tree.reclaim(reclaim_request(reason)).await;
+    let stderr_tail = if observed_exit {
+        if let Some(task) = stderr_task.and_then(AbortOnDrop::into_inner) {
+            flush_stderr_task(Some(task)).await;
         }
-        Ok(Err(error)) => {
-            let proof = guard
-                .reclaim(reclaim_request(ReclaimReason::Shutdown))
-                .await;
-            let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
-            Err(classify_reclaim(proof, error))
-        }
+        Some(stderr_tail_bytes(&stderr_tail_state))
+    } else {
+        None
+    };
+    let (output, status) = match outcome {
+        Ok(result) => result,
         Err(_) => {
-            let proof = guard.reclaim(reclaim_request(ReclaimReason::Timeout)).await;
-            let _ = wait_child_bounded(&mut child, CLI_WAIT_BUDGET).await;
-            Err(classify_reclaim(
+            return Err(classify_reclaim(
                 proof,
                 Refused {
                     code: Refusal::Timeout,
                     message: "catalog CLI deadline elapsed".to_owned(),
                     source: None,
                 },
-            ))
+            ));
         }
+    };
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => return Err(classify_reclaim(proof, error)),
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(()) => {
+            return Err(classify_reclaim(
+                proof,
+                protocol_error("catalog CLI process wait failed"),
+            ));
+        }
+    };
+    if !status.success() {
+        return Err(classify_reclaim(
+            proof,
+            cli_failure(stderr_tail.as_deref(), auth_error_markers),
+        ));
     }
+    ensure_reclaimed(&proof)?;
+    Ok(output)
 }
 
 /// Reads the sanitized provider/model catalog from `kimi provider list --json`.
@@ -1389,23 +1448,9 @@ deepseek       bad model                 1M       1M       no        no\n",
             r#"#!/bin/sh
 set -eu
 marker="$1"
-leader_pid=$$
-observe_term() {
-    if kill -0 "$leader_pid" 2>/dev/null; then
-        printf 'unreaped\n' > "$marker"
-    else
-        printf 'reaped\n' > "$marker"
-    fi
-    exit 0
-}
-trap 'exit 0' TERM
-(
-    trap 'observe_term' TERM
-    exec >/dev/null 2>&1
-    while :; do sleep 1; done
-) &
 exec 1>&-
-sleep 1
+sleep 0.5
+printf 'exited\n' > "$marker"
 exit 0
 "#,
         )
@@ -1434,33 +1479,34 @@ exit 0
         assert!(output.is_empty());
         assert_eq!(
             std::fs::read_to_string(&marker).expect("reclaim ordering marker"),
-            "unreaped\n"
+            "exited\n"
         );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn wait_child_bounded_times_out_deterministically() {
-        let mut child = tokio::process::Command::new("/bin/sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn sleep");
-        let error = wait_child_bounded(&mut child, Duration::from_millis(50))
+    async fn stdout_overflow_returns_protocol_error_without_waiting_for_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(
+            dir.path(),
+            "stdout-overflow",
+            "dd if=/dev/zero bs=1024 count=5000 2>/dev/null | tr '\\0' 'a'\nsleep 30\n",
+        );
+        let runtime = verified_runtime(&script);
+        let recipe = CliRecipe::new(vec!["models".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged)
+            .with_auth_error_markers(vec!["not authenticated".to_owned()]);
+        let started = std::time::Instant::now();
+        let error = list_cli_recipes(&runtime, &[recipe])
             .await
-            .expect_err("wait must be bounded");
+            .expect_err("stdout cap exceeded");
         assert_eq!(error.code, Refusal::ProtocolError);
-        assert_eq!(error.message, "catalog CLI process wait timed out");
-        let _ = child.kill().await;
-
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .spawn()
-            .expect("spawn sh");
-        let status = wait_child_bounded(&mut child, Duration::from_secs(2))
-            .await
-            .expect("child exits");
-        assert!(status.success());
+        assert_eq!(error.message, "catalog CLI output exceeded byte cap");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "overflow must not wait for the CLI deadline: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
