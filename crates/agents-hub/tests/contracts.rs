@@ -714,12 +714,33 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
                 "models": [{
                     "model_id": "model-fixture",
                     "api": "responses",
-                    "base_url": "https://fixture.invalid/v1"
-                }]
+                    "base_url": "https://fixture.invalid/v1",
+                    "display_name": null,
+                    "description": null,
+                    "is_default": false,
+                    "context_window": null,
+                    "max_output_tokens": null,
+                    "capabilities": [],
+                    "input_modalities": [],
+                    "reasoning_efforts": [],
+                    "default_reasoning_effort": null,
+                    "service_tiers": [],
+                    "upgrade": null
+                }],
+                "kind": "real",
+                "display_name": null,
+                "provider_type": null,
+                "base_url": null,
+                "is_default": false,
+                "can_edit": true
             }],
             "source": "omp_rpc_available_models",
             "customizable": true,
-            "readonly_reason": null
+            "readonly_reason": null,
+            "harness_id": "",
+            "default_provider": null,
+            "default_model": null,
+            "dropped_count": 0
         })
     );
     assert_eq!(
