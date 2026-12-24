@@ -12,11 +12,11 @@ use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, CatalogSource, ClientInfo, Driver,
-    DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
-    ProfileBinding, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
-    classify,
+    AcpAgentSpec, AcpSession, AgentsHub, Capabilities, CapabilitySupport, CatalogSource,
+    ClientInfo, Driver, DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport,
+    ModelSelection, PermissionMode, ProfileBinding, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnRequest, VerifiedRuntime, classify,
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
@@ -220,6 +220,9 @@ while IFS= read -r line; do
     *'"method":"session/load"'*|*'"method":"session/resume"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$options"
       ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id"
+      ;;
   esac
 done
 "#;
@@ -286,6 +289,19 @@ impl ConfigPeer {
             .open(&self.runtime, &self.registry, options)
             .await
             .expect("open config peer session")
+    }
+
+    async fn open_with_model(&self, model: &str) -> Box<dyn agents_hub::Session> {
+        self.driver
+            .open(
+                &self.runtime,
+                &self.registry,
+                SessionOptions::new(self.cwd.clone())
+                    .with_permission_mode(PermissionMode::DenyAll)
+                    .with_model(Some(ModelSelection::new(model))),
+            )
+            .await
+            .expect("open config peer session with model selection")
     }
 }
 
@@ -2001,6 +2017,27 @@ async fn session_config_options_sanitize_unsafe_values() {
         .expect("current model")
         .expect("safe current model");
     assert_eq!(current.model_id, "safe-model");
+    let acp = session
+        .as_any()
+        .downcast_ref::<AcpSession>()
+        .expect("bounded session exposes the ACP session");
+    let direct_models = acp
+        .advertised_models()
+        .await
+        .expect("direct sanitized models");
+    assert_eq!(direct_models.len(), 1);
+    assert_eq!(direct_models[0].model_id, "safe-model");
+    assert_eq!(direct_models[0].display_name.as_deref(), Some("Safe Model"));
+    assert_eq!(direct_models[0].description, None);
+    let direct_debug = format!("{direct_models:?}");
+    assert!(!direct_debug.contains(unsafe_id));
+    assert!(!direct_debug.contains("secret"));
+    let direct_current = acp
+        .current_model()
+        .await
+        .expect("direct current model")
+        .expect("safe direct current model");
+    assert_eq!(direct_current.model_id, "safe-model");
     session.close().await.expect("close");
 
     let unsafe_current = serde_json::json!([{
@@ -2025,6 +2062,56 @@ async fn session_config_options_sanitize_unsafe_values() {
             .expect("current model")
             .is_none()
     );
+    let acp = session
+        .as_any()
+        .downcast_ref::<AcpSession>()
+        .expect("bounded session exposes the ACP session");
+    let direct_models = acp
+        .advertised_models()
+        .await
+        .expect("direct sanitized models");
+    assert_eq!(direct_models.len(), 1);
+    assert_eq!(direct_models[0].model_id, "safe-model");
+    assert!(
+        acp.current_model()
+            .await
+            .expect("direct current model")
+            .is_none()
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn session_set_config_option_empty_response_retains_advertised_models() {
+    let config = serde_json::json!([{
+        "id": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": "model-a",
+        "options": [
+            {"value": "model-a", "name": "Model A"},
+            {"value": "model-b", "name": "Model B"}
+        ]
+    }]);
+    let peer = ConfigPeer::new(config, true).await;
+    let session = peer.open_with_model("model-b").await;
+    let models = session
+        .advertised_models()
+        .await
+        .expect("advertised models retained");
+    assert_eq!(
+        models
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>(),
+        ["model-a", "model-b"]
+    );
+    let current = session
+        .current_model()
+        .await
+        .expect("current model retained")
+        .expect("previous current model retained");
+    assert_eq!(current.model_id, "model-a");
     session.close().await.expect("close");
 }
 

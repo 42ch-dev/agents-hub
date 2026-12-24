@@ -1036,7 +1036,9 @@ impl AcpDriver {
                         .await
                         {
                             Ok(Ok(response)) => {
-                                config_options = Some(response.config_options);
+                                if !response.config_options.is_empty() {
+                                    config_options = Some(response.config_options);
+                                }
                             }
                             Ok(Err(error)) => {
                                 let _ = ready_tx.send(Err(task_trace.classify_error(error)));
@@ -1342,18 +1344,24 @@ impl AcpSession {
 
     /// Returns models advertised by the handshake `config_options`.
     ///
-    /// Sessions opened through the driver pass through the hub's bounded wrapper,
-    /// which applies the catalog model sanitizer.
+    /// Returned models pass through the catalog model sanitizer.
     pub async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
-        Ok(self.advertised_models.clone())
+        Ok(self
+            .advertised_models
+            .iter()
+            .cloned()
+            .filter_map(crate::catalog::sanitize_model)
+            .collect())
     }
 
     /// Returns the model selected by the handshake `config_options`.
     ///
-    /// Sessions opened through the driver pass through the hub's bounded wrapper,
-    /// which applies the catalog model sanitizer.
+    /// The returned model passes through the catalog model sanitizer.
     pub async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
-        Ok(self.current_model.clone())
+        Ok(self
+            .current_model
+            .clone()
+            .and_then(crate::catalog::sanitize_model))
     }
 
     /// Reclaims the process tree and returns the supervisor's proof.
