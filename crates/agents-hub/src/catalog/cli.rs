@@ -1,5 +1,6 @@
 //! Read-only, zero-credential model catalog adapters for headless CLIs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, Mutex};
@@ -21,12 +22,17 @@ use crate::{
     VerifiedRuntime, readonly_reason,
 };
 
-const CLI_BUDGET: Duration = Duration::from_secs(10);
+const CLI_BUDGET: Duration = Duration::from_secs(30);
 const CLI_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const MAX_CLI_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
 const MAX_CLI_LINES: usize = 4096;
 const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "catalog host authentication is unavailable";
+const STANDARD_AUTH_ERROR_MARKERS: [&str; 3] = [
+    "not logged in",
+    "not authenticated",
+    "authentication required",
+];
 
 fn protocol_error(message: &str) -> Refused {
     Refused {
@@ -34,6 +40,79 @@ fn protocol_error(message: &str) -> Refused {
         message: message.to_owned(),
         source: None,
     }
+}
+
+fn standard_auth_error_markers() -> Vec<String> {
+    STANDARD_AUTH_ERROR_MARKERS
+        .iter()
+        .map(|marker| (*marker).to_owned())
+        .collect()
+}
+
+fn is_unicode_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+fn strip_ansi_and_format_chars(input: &str) -> Cow<'_, str> {
+    if !input
+        .chars()
+        .any(|ch| ch == '\x1b' || is_unicode_format(ch))
+    {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if !is_unicode_format(ch) {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn decode_cli_text<'a>(output: &'a [u8], error: &str) -> Result<Cow<'a, str>, Refused> {
+    let text = std::str::from_utf8(output).map_err(|_| protocol_error(error))?;
+    Ok(strip_ansi_and_format_chars(text))
 }
 
 fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
@@ -275,7 +354,8 @@ async fn run_cli<S: AsRef<OsStr>>(
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected JSON shape.
 pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
-    let output = run_cli(runtime, &["provider", "list", "--json"], &[]).await?;
+    let markers = standard_auth_error_markers();
+    let output = run_cli(runtime, &["provider", "list", "--json"], &markers).await?;
     parse_kimi(&output)
 }
 
@@ -286,7 +366,8 @@ pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderI
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected line shape.
 pub(crate) async fn list_opencode(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
-    let output = run_cli(runtime, &["models"], &[]).await?;
+    let markers = standard_auth_error_markers();
+    let output = run_cli(runtime, &["models"], &markers).await?;
     parse_opencode(&output)
 }
 
@@ -367,7 +448,8 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
 }
 
 fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let value: Value = serde_json::from_slice(output)
+    let text = decode_cli_text(output, "kimi catalog output is not JSON")?;
+    let value: Value = serde_json::from_str(&text)
         .map_err(|_| protocol_error("kimi catalog output is not JSON"))?;
     let object = value
         .as_object()
@@ -449,8 +531,7 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
 }
 
 fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| protocol_error("opencode catalog output is not UTF-8"))?;
+    let text = decode_cli_text(output, "opencode catalog output is not UTF-8")?;
     let mut order: Vec<String> = Vec::new();
     let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut saw_nonblank = false;
@@ -566,20 +647,26 @@ fn push_unique(models: &mut Vec<ModelInfo>, seen: &mut BTreeSet<String>, model: 
 }
 
 fn parse_flat_model_lines(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| protocol_error("flat model catalog output is not UTF-8"))?;
+    let text = decode_cli_text(output, "flat model catalog output is not UTF-8")?;
     let mut models = Vec::new();
     let mut seen = BTreeSet::new();
     let mut saw_content = false;
+    let mut saw_first_line = false;
     for (index, raw_line) in text.lines().enumerate() {
         if index >= MAX_CLI_LINES {
             return Err(protocol_error(
                 "flat model catalog output exceeded line cap",
             ));
         }
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.trim().is_empty() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        if line.is_empty() {
             continue;
+        }
+        if !saw_first_line {
+            saw_first_line = true;
+            if line.eq_ignore_ascii_case("MODEL") {
+                continue;
+            }
         }
         saw_content = true;
         if !safe_catalog_model_id(line) {
@@ -600,8 +687,7 @@ fn parse_flat_model_lines(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
 }
 
 fn parse_tsv_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| protocol_error("tsv model catalog output is not UTF-8"))?;
+    let text = decode_cli_text(output, "tsv model catalog output is not UTF-8")?;
     let mut models = Vec::new();
     let mut seen = BTreeSet::new();
     let mut saw_content = false;
@@ -639,8 +725,7 @@ fn parse_tsv_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> 
 }
 
 fn parse_dash_model_display(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| protocol_error("dash model catalog output is not UTF-8"))?;
+    let text = decode_cli_text(output, "dash model catalog output is not UTF-8")?;
     let mut models = Vec::new();
     let mut seen = BTreeSet::new();
     let mut saw_content = false;
@@ -741,8 +826,7 @@ fn parse_token_count(value: &str) -> Option<u64> {
 }
 
 fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
-    let text = std::str::from_utf8(output)
-        .map_err(|_| protocol_error("pi catalog output is not UTF-8"))?;
+    let text = decode_cli_text(output, "pi catalog output is not UTF-8")?;
     let mut columns: Option<Vec<(usize, &str)>> = None;
     let mut providers: Vec<(String, Vec<ModelInfo>, BTreeSet<String>)> = Vec::new();
     let mut provider_index: BTreeMap<String, usize> = BTreeMap::new();
@@ -779,7 +863,8 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             let end = header
                 .get(position + 1)
                 .map(|(next, _)| *next)
-                .unwrap_or(line.len());
+                .unwrap_or(line.len())
+                .min(line.len());
             if *start >= line.len() || end <= *start {
                 return "";
             }
@@ -1044,6 +1129,64 @@ mod tests {
     }
 
     #[test]
+    fn parse_flat_model_lines_trims_and_skips_only_the_first_line_header() {
+        let providers =
+            parse_flat_model_lines(b"\n  MODEL  \n  model-a  \nModel\nMODEL\nmodel-b\n")
+                .expect("flat with header");
+        assert_eq!(
+            providers[0]
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["model-a", "Model", "MODEL", "model-b"]
+        );
+        assert!(
+            parse_flat_model_lines(b"MODEL\n")
+                .expect("header only")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cli_decoding_strips_ansi_and_unicode_format_characters() {
+        let stripped = strip_ansi_and_format_chars("plain");
+        assert!(matches!(stripped, Cow::Borrowed("plain")));
+        assert_eq!(
+            &*strip_ansi_and_format_chars("\x1b[1;32mred\x1b[0m\u{200b}\u{202e}\u{feff}x"),
+            "redx"
+        );
+
+        let dash = parse_dash_model_display(
+            "\x1b[1mAvailable models\x1b[0m\n\
+\x1b[32mauto\x1b[0m - \x1b[33mAuto\u{200b} Model\x1b[0m (current, default)\n\
+\x1b[32mgpt-5\x1b[0m - GPT\u{202e} 5\u{feff}\n"
+                .as_bytes(),
+        )
+        .expect("dash with ANSI");
+        let models: Vec<(&str, Option<&str>, bool)> = dash[0]
+            .models
+            .iter()
+            .map(|m| (m.model_id.as_str(), m.display_name.as_deref(), m.is_default))
+            .collect();
+        assert_eq!(
+            models,
+            vec![
+                ("auto", Some("Auto Model"), true),
+                ("gpt-5", Some("GPT 5"), false),
+            ]
+        );
+
+        let flat = parse_flat_model_lines("\x1b[36mmodel-a\x1b[0m\u{200b}\n".as_bytes())
+            .expect("flat with ANSI");
+        assert_eq!(flat[0].models[0].model_id, "model-a");
+
+        let tsv =
+            parse_tsv_model_display("model-b\tModel\u{200b} B\n".as_bytes()).expect("tsv with Cf");
+        assert_eq!(tsv[0].models[0].display_name.as_deref(), Some("Model B"));
+    }
+
+    #[test]
     fn parse_tsv_model_display_reads_rest_of_line() {
         let providers = parse_tsv_model_display(
             b"model-a\tModel A\nmodel-b\tModel B trailing\nunsafe\tapi_key\nmodel-c\t\nmissing-tab\nbad model\tBad\n",
@@ -1171,6 +1314,26 @@ bad model - Bad\n";
             let error = parse_available_models(&data).expect_err("missing models");
             assert_eq!(error.code, Refusal::ProtocolError);
         }
+    }
+
+    #[test]
+    fn parse_pi_list_models_clamps_short_rows_to_line_length() {
+        let header =
+            "provider       model                     context  max-out  thinking  images\n";
+        let short_row = format!(
+            "{:<15}{:<26}{:<9}{:<9}{}",
+            "deepseek", "deepseek-flash", "200K", "384K", "yes"
+        );
+        assert_eq!(short_row.len(), 62);
+        let output = format!("{header}{short_row}\n");
+        let providers = parse_pi_list_models(output.as_bytes()).expect("pi short row");
+        assert_eq!(providers[0].id, "deepseek");
+        let model = &providers[0].models[0];
+        assert_eq!(model.model_id, "deepseek-flash");
+        assert_eq!(model.context_window, Some(200_000));
+        assert_eq!(model.max_output_tokens, Some(384_000));
+        assert_eq!(model.capabilities, vec!["reasoning"]);
+        assert!(model.input_modalities.is_empty());
     }
 
     #[test]

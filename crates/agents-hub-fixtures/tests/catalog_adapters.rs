@@ -455,6 +455,28 @@ async fn opencode_adapter_refuses_malformed_only_and_accepts_blank_output() {
 }
 
 #[tokio::test]
+async fn opencode_adapter_classifies_host_auth_failure_from_stderr() {
+    let _env = EnvSentinels::install();
+    let root = tempfile::tempdir().expect("temp root");
+    let script = write_script(
+        root.path(),
+        "opencode-auth",
+        "printf 'Error: not logged in at /secret/path\\n' >&2\nexit 1\n",
+    );
+    let refused = list_models(
+        "opencode",
+        acp_transport(),
+        CatalogSource::OpencodeModels,
+        &script,
+    )
+    .await
+    .expect_err("auth failure refuses");
+    assert_eq!(refused.code, Refusal::HostAuthUnavailable);
+    assert!(!refused.message.contains("/secret/path"));
+    assert!(!refused.message.contains("not logged in"));
+}
+
+#[tokio::test]
 async fn opencode_adapter_refuses_nonzero_exit_and_oversized_output() {
     let _env = EnvSentinels::install();
     let root = tempfile::tempdir().expect("temp root");
@@ -494,7 +516,7 @@ async fn opencode_adapter_refuses_nonzero_exit_and_oversized_output() {
 async fn adapter_deadline_refuses_with_timeout() {
     let _env = EnvSentinels::install();
     let root = tempfile::tempdir().expect("temp root");
-    let slow = write_script(root.path(), "kimi-slow", "exec sleep 30\n");
+    let slow = write_script(root.path(), "kimi-slow", "exec sleep 60\n");
     let refused = list_models(
         "kimi",
         acp_transport(),

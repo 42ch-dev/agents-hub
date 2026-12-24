@@ -849,10 +849,17 @@ mod tests {
             entry("pi").catalog,
             Some(
                 CatalogBinding::new("agentic".to_owned(), CatalogSource::PiRpcAvailableModels)
-                    .with_recipes(vec![CliRecipe::new(
-                        vec!["--list-models".to_owned()],
-                        CatalogParser::PiListModels,
-                    )])
+                    .with_recipes(vec![
+                        CliRecipe::new(
+                            vec!["--list-models".to_owned()],
+                            CatalogParser::PiListModels,
+                        )
+                        .with_auth_error_markers(vec![
+                            "not logged in".to_owned(),
+                            "not authenticated".to_owned(),
+                            "authentication required".to_owned(),
+                        ])
+                    ])
             )
         );
         assert_eq!(
