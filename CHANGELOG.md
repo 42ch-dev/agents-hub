@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-24
+
+### Workbench and examples
+
+- **workbench:** Sync binding/probe/model bugs, align copy and test hygiene ([#71](https://github.com/42ch-dev/agents-hub/pull/71))
+
+### agents-hub
+
+- Harden release automation, CI caches, docs drift, and prune brittle tests
+- Harden core lifecycle, reclaim, and pure-reasoning instructions ([#73](https://github.com/42ch-dev/agents-hub/pull/73))
+
 ## [0.2.0] - 2026-12-23
 
 Minor release shipping Wave 2 (PRs [#67](https://github.com/42ch-dev/agents-hub/pull/67)
