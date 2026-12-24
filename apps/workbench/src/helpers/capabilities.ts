@@ -214,12 +214,6 @@ export function providerKindLabel(kind: ProviderKind): string {
   return kind === "host_managed" ? t("catalog.providerKind.host_managed") : t("catalog.providerKind.real");
 }
 
-export function catalogTierCopy(tier: CatalogTier, reason?: CatalogReason | null): string {
-  const tierLabel = catalogTierLabel(tier);
-  const reasonLabel = catalogReasonLabel(reason);
-  return reasonLabel ? `${tierLabel} · ${reasonLabel}` : tierLabel;
-}
-
 export function hostAuthLabel(status: HostAuthStatus): string {
   switch (status) {
     case "ready":

@@ -86,8 +86,11 @@ the effective `model` (`contract.model = { provider?, modelId }`, from catalog
 selection or manual override via `effectiveConsent()`) when the matched binding's
 `ProfileBindingView.supportsModelSelection` is `true` and `effectiveConsent().modelId`
 is non-blank. `provider` is included only when `ProfileBindingView.supportsModelProvider`
-is `true` and the effective provider is non-blank; otherwise only `modelId` is sent.
-Manual `modelId` and `provider` overrides are decoupled from catalog customization
+is `true` and the loaded catalog is customizable with `catalogTier: "catalog"`, no
+catalog refusal (`catalogAvailable !== false` and `catalogRefusal` null), and the
+effective provider matches a surviving `kind: "real"` catalog provider id (never
+`host_managed` or `harnessId`); otherwise only `modelId` is sent.
+Manual `modelId` overrides are decoupled from catalog customization
 and do not depend on `ModelCatalogView.customizable` or `catalogAvailable`. Until you
 select or type a model ID, the model stays unset so the runtime default applies, and
 `loadCatalog()` does not silently pick catalog entry #0. StructuredShot sessions pass
@@ -130,8 +133,8 @@ any prior runtime handle, session results, catalog target, and loopback autofill
   catalog browsing controls in the Provider and Model card (Refresh, Customize
   toggle, search, and provider/model picker) are disabled, and the card shows tier
   and reason copy plus an `Unsupported`, `Default model only`, or `Session-advertised`
-  status tag. Supported manual `consent-modelId` and `consent-provider` inputs remain
-  editable in Real mode (see below).
+  status tag. Supported manual `consent-modelId` input remains editable in Real mode,
+  while `consent-provider` is hidden (see below).
 
 ### Runtime inspector and probe
 
@@ -229,7 +232,7 @@ Manual destination inputs are governed per field by
 `store.destinationFieldEditable(field)`, not by `catalog()?.customizable` alone:
 
 - `consent-modelId` is editable when a verified runtime is selected, no session is open/opening/closing, `mode()` is `"real"`, the profile is `agentic` or `structured_shot`, and the active binding row's `supportsModelSelection` is `true`. It works with no catalog, a read-only catalog, or an `UNSUPPORTED` catalog refusal.
-- `consent-provider` has the same conditions plus `supportsModelProvider === true` on the binding row. Leave it blank to send `modelId` without a provider override (the runtime default provider applies); never type `harnessId` to impersonate a `host_managed` provider.
+- `consent-provider` is editable only with the same runtime/profile conditions plus `supportsModelProvider === true` on the binding row, a loaded customizable catalog with `catalogTier === "catalog"`, no catalog refusal, and a surviving `kind === "real"` catalog provider (excluding `host_managed` and `harnessId`). Even when editable, `openSession` includes `provider` only if the entered value is a known `real` catalog provider id; an unknown provider, `host_managed`, `harnessId`, read-only/absent catalog, or non-`catalog` tier sends `{ modelId }` without `provider` (the runtime default provider applies).
 - `consent-api` and `consent-baseUrl` still follow `inputsEditable()`, which is `catalog()?.customizable === true && customize()`.
 
 `Catalog.tsx` renders the input rows whenever `hasEditableDestination()` or
@@ -244,7 +247,7 @@ overrides (turning it on leaves `override()` intact). `id:catalog-card` gets
 inside a dimmed card. A loaded catalog with `customizable: false`
 always shows `id:catalog-readonly` with `catalogReadonlyCopy(readonlyReason)`
 (mapped kernel reasons are localized and unmapped `readonlyReason` strings pass
-through as returned) even while `consent-modelId` / `consent-provider` remain
+through as returned) even while `consent-modelId` remains
 editable above it. Destination drafts still pass `validateDestination` and
 `customizeError()` before session open or prompt send.
 
@@ -341,7 +344,7 @@ real `omp` and `pure_reasoning`.
   proofs.
 - structured streaming frames, the 500-frame window, and `PRELUDE_STATE_MISSING` refusals.
 - catalog selection, global search, read-only and `UNSUPPORTED` states, and 381-model fixtures.
-- decoupled `modelId`/`provider` editing without a catalog, on read-only catalogs, and on `UNSUPPORTED` refusals (while `api`/`baseUrl` stay gated by `customizable && customize()`), manual `targetSource` copy without `· Catalog`, and `model-override-note` visibility on catalog refusal.
+- decoupled `modelId` editing without a catalog, on read-only catalogs, and on `UNSUPPORTED` refusals with provider omission in `contract.model` (while `api`/`baseUrl` stay gated by `customizable && customize()` and `consent-provider` is hidden), provider override/forwarding only on a loaded customizable `catalog`-tier catalog with known `real` providers, manual `targetSource` copy without `· Catalog`, and `model-override-note` visibility on catalog refusal.
 - localized `catalogTier`/`catalogReason` copy in `en` and `zh-CN`, `host_managed` vs `real` provider labels, default provider/model, model metadata (`displayName`, `isDefault`, `contextWindow`, `capabilities`), and `droppedCount` notices.
 - support-level category mapping, inspector badges, rows, and catalog tier/default model/session advertised model display, and probe result parity.
 - stale discovery, open, close, catalog, and cancel race conditions.

@@ -241,6 +241,34 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     return catalog()?.customizable === true && customize();
   }
 
+  function providerOverrideCatalog(): ModelCatalogView | null {
+    const current = catalog();
+    if (!current || current.customizable !== true || catalogRefusal() !== null) return null;
+    const adaptation = selectionAdaptationFor(discovery(), selected());
+    if (adaptation?.catalogAvailable === false || adaptation?.catalogTier !== "catalog") {
+      return null;
+    }
+    return current.providers.some(
+      (row) => row.kind === "real" && row.id !== "host_managed" && row.id !== current.harnessId,
+    )
+      ? current
+      : null;
+  }
+
+  function forwardableProvider(value: string): string | null {
+    const current = providerOverrideCatalog();
+    const provider = value.trim();
+    if (!current || provider === "") return null;
+    const match = current.providers.find(
+      (row) =>
+        row.kind === "real" &&
+        row.id !== "host_managed" &&
+        row.id !== current.harnessId &&
+        row.id === provider,
+    );
+    return match ? match.id : null;
+  }
+
   function destinationFieldEditable(field: keyof DestinationView): boolean {
     if (field === "api" || field === "baseUrl") return inputsEditable();
     if (field !== "modelId" && field !== "provider") return false;
@@ -255,7 +283,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       availableBindings().length > 1 ? selectedBinding() : null,
     );
     if (binding?.supportsModelSelection !== true) return false;
-    return field === "modelId" || binding.supportsModelProvider === true;
+    if (field === "modelId") return true;
+    return binding.supportsModelProvider === true && providerOverrideCatalog() !== null;
   }
 
   function hasEditableDestination(): boolean {
@@ -770,10 +799,9 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       const binding = bindingForProfile(adaptation, requestedProfile, effectiveBindingId);
       const effective = effectiveConsent();
       const modelId = effective.modelId.trim();
-      const provider = effective.provider.trim();
+      const provider = binding?.supportsModelProvider ? forwardableProvider(effective.provider) : null;
       if (binding?.supportsModelSelection && modelId !== "") {
-        contract.model =
-          binding.supportsModelProvider && provider !== "" ? { provider, modelId } : { modelId };
+        contract.model = provider !== null ? { provider, modelId } : { modelId };
       }
     }
     try {

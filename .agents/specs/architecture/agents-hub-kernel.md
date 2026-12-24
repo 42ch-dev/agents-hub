@@ -514,9 +514,13 @@ fixture test plans and raw measurement logs live with the code or local evidence
   binding in the current built-in `harnesses.json` (final `pi`/`dsh` rows follow
   Track B). `omp --mode acp` has no ACP model listing and `omp` headless catalogs use
   the `omp-rpc` `omp_rpc_available_models` recipe (which returns
-  `ModelCatalog::customizable`); `codex_model_list`, `kimi_provider_list` and
-  `opencode_models` return `ModelCatalog::readonly` with
+  `ModelCatalog::customizable`); `codex_model_list` and the built-in no-`recipes`
+  CLI paths of `kimi_provider_list` and `opencode_models` (`recipes.is_empty()`)
+  return `ModelCatalog::readonly` with
   `readonly_reason::RUNTIME_MANAGED_DESTINATION` (`runtime_managed_destination`).
+  Declared non-empty CLI `recipes` on those sources (and driver-source fallback
+  `recipes`) instead report `source = cli_recipe` with recipe customizability
+  (`host_managed` -> readonly `host_managed_destination`; `real` -> customizable).
   `ProviderKind` is `Real` (`"real"`) or `HostManaged` (`"host_managed"`):
   `ProviderInfo::host_managed` fixes `id = "host_managed"`
   (`ProviderInfo::HOST_MANAGED_ID`), `is_default = false` and `can_edit = false`,

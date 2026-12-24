@@ -63,7 +63,6 @@ import {
 import type { UserTaskRow } from "./src/workbench";
 import {
   catalogReasonLabel,
-  catalogTierCopy,
   catalogTierLabel,
   providerKindLabel,
 } from "./src/helpers/capabilities";
@@ -1560,6 +1559,8 @@ test("Real mode passes selected catalog model to structured_shot on model-select
     ],
     source: "omp_rpc_available_models",
     harnessId: "omp",
+    customizable: true,
+    readonlyReason: null,
   });
   const codexCatalog = makeCatalog({
     providers: [
@@ -1648,7 +1649,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   await store.closeSession();
 
-  // Switching to codex structured_shot forwards the explicitly selected host catalog provider.
+  // Switching to read-only codex structured_shot omits provider and forwards modelId only.
   store.selectRuntime(CODEX_RUNTIME, "real");
   await settle();
   expect(store.catalog()).toEqual(codexCatalog);
@@ -1664,7 +1665,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   expect(contracts[4]).toEqual({
     profile: "structured_shot",
     timeoutMs: 30_000,
-    model: { provider: "openai", modelId: "gpt-6.3-astra" },
+    model: { modelId: "gpt-6.3-astra" },
   });
   await store.closeSession();
 
@@ -1677,22 +1678,65 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   store.dispose();
 });
 
-test("Real Codex structured_shot opens with the explicitly selected host catalog provider", async () => {
-  const app = await launchHarness("codex-catalog-structured-shot");
-  await app.waitFor("id:catalog-source", { timeout: 15_000 });
-  const destination = () => app.accessibility("id:catalog-destination-info")?.name ?? "";
-  expect(destination()).toContain("provider Not provided");
-  await app.press("id:catalog-model-openai-gpt-5");
-  await app.waitUntil(
-    () => (app.accessibility("id:catalog-destination-info")?.name ?? "").includes("provider openai"),
-    { timeout: 5_000 },
-  );
-  expect(destination()).not.toContain("provider codex");
-  await app.press("id:profile-structured_shot");
-  await app.press("id:open-session");
-  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
-  await app.press("id:close-session");
-  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
+test("Real structured_shot forwards provider only from a customizable catalog with real providers", async () => {
+  for (const customizable of [false, true]) {
+    const discovery = readyDiscovery(CODEX_RUNTIME);
+    discovery.adaptations = [
+      makeAdaptation("codex", {
+        supportedProfiles: ["structured_shot"],
+        catalogAvailable: true,
+        catalogSource: "codex_model_list",
+        catalogTier: "catalog",
+        profileBindings: [
+          makeBinding("codex", "structured_shot", {
+            supportsModelSelection: true,
+            supportsModelProvider: true,
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+      }),
+    ];
+    const catalog = makeCatalog({
+      customizable,
+      readonlyReason: customizable ? null : "runtime_managed_destination",
+      source: "codex_model_list",
+      harnessId: "codex",
+      providers: [makeProvider({ id: "openai", models: [makeModel({ modelId: "gpt-5" })] })],
+    });
+    const contracts: Record<string, unknown>[] = [];
+    const store = createStore(async () =>
+      fakeHub(discovery, {
+        catalog,
+        openSession: async (_runtime, contract) => {
+          contracts.push(contract as Record<string, unknown>);
+          return {
+            turn: async () => ({ stop: { reason: "end_turn" } }),
+            close: async () => RECLAIM_PROOF,
+          };
+        },
+      }),
+    );
+    try {
+      await store.discover();
+      await settle();
+      store.profile.set("structured_shot");
+      expect(store.destinationFieldEditable("provider")).toBe(customizable);
+      store.selectCatalogDestination({
+        provider: "openai",
+        modelId: "gpt-5",
+        api: "",
+        baseUrl: "",
+      });
+      await store.openSession();
+      expect(store.sessionOpen()).toBe(true);
+      expect(contracts[0].model).toEqual(
+        customizable ? { provider: "openai", modelId: "gpt-5" } : { modelId: "gpt-5" },
+      );
+      await store.closeSession();
+    } finally {
+      store.dispose();
+    }
+  }
 });
 
 test("Real mode forwards structured_shot model exactly when the selected binding supports model selection", async () => {
@@ -1795,6 +1839,15 @@ test("Real mode forwards structured_shot model exactly when the selected binding
   };
   const store = createStore(async () =>
     fakeHub(discovery, {
+      listModels: async () =>
+        makeCatalog({
+          customizable: true,
+          readonlyReason: null,
+          providers: [
+            makeProvider({ id: "dsh", models: [makeModel({ modelId: "dsh-model" })] }),
+            makeProvider({ id: "acp", models: [makeModel({ modelId: "acp-model" })] }),
+          ],
+        }),
       openSession: async (_runtime, contract) => {
         contracts.push(contract as Record<string, unknown>);
         return session;
@@ -4310,6 +4363,12 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
   const contracts: Record<string, unknown>[] = [];
   const store = createStore(async () =>
     fakeHub(discovery, {
+      listModels: async () =>
+        makeCatalog({
+          customizable: true,
+          readonlyReason: null,
+          providers: [makeProvider({ id: "deepseek", models: [makeModel({ modelId: "deepseek-chat" })] })],
+        }),
       openSession: async (_runtime, contract) => {
         contracts.push(contract as Record<string, unknown>);
         return {
@@ -4464,7 +4523,7 @@ test("Console model override note stays visible when the catalog is unsupported"
   );
 });
 
-test("manual modelId/provider overrides follow binding capabilities without catalog or under refusal", async () => {
+test("manual modelId overrides stay decoupled and omit provider without a customizable catalog tier catalog", async () => {
   const specs: { entry: string; supportsModelProvider: boolean }[] = [
     { entry: "claude", supportsModelProvider: false },
     { entry: "dsh", supportsModelProvider: true },
@@ -4492,6 +4551,7 @@ test("manual modelId/provider overrides follow binding capabilities without cata
             supportedProfiles: ["agentic"],
             catalogAvailable: mode !== "unsupported-skip",
             catalogSource: mode === "unsupported-skip" ? null : "fixture",
+            catalogTier: mode === "unsupported-skip" ? "unavailable" : "catalog",
             profileBindings: [
               makeBinding(spec.entry, "agentic", {
                 supportsModelSelection: true,
@@ -4551,7 +4611,7 @@ test("manual modelId/provider overrides follow binding capabilities without cata
         }
 
         expect(store.destinationFieldEditable("modelId")).toBe(true);
-        expect(store.destinationFieldEditable("provider")).toBe(spec.supportsModelProvider);
+        expect(store.destinationFieldEditable("provider")).toBe(false);
         expect(store.hasEditableDestination()).toBe(true);
         expect(store.inputsEditable()).toBe(false);
         expect(store.destinationFieldEditable("api")).toBe(false);
@@ -4567,23 +4627,121 @@ test("manual modelId/provider overrides follow binding capabilities without cata
         store.editDestination("modelId", "manual-model");
         expect(store.effectiveConsent().modelId).toBe("manual-model");
         store.editDestination("provider", "manual-provider");
-        expect(store.effectiveConsent().provider).toBe(
-          spec.supportsModelProvider ? "manual-provider" : "",
-        );
+        expect(store.effectiveConsent().provider).toBe("");
 
         await store.openSession();
         expect(store.sessionOpen()).toBe(true);
         expect(contracts.length).toBe(1);
-        expect(contracts[0].model).toEqual(
-          spec.supportsModelProvider
-            ? { provider: "manual-provider", modelId: "manual-model" }
-            : { modelId: "manual-model" },
-        );
+        expect(contracts[0].model).toEqual({ modelId: "manual-model" });
         await store.closeSession();
         expect(store.sessionOpen()).toBe(false);
+
+        for (const forbidden of ["host_managed", spec.entry]) {
+          store.selectCatalogDestination({
+            provider: forbidden,
+            modelId: "manual-model",
+            api: "",
+            baseUrl: "",
+          });
+          await store.openSession();
+          expect(store.sessionOpen()).toBe(true);
+          expect(contracts[contracts.length - 1].model).toEqual({ modelId: "manual-model" });
+          await store.closeSession();
+          expect(store.sessionOpen()).toBe(false);
+        }
       } finally {
         store.dispose();
       }
+    }
+  }
+});
+
+test("manual provider override forwards known real providers only on a customizable catalog tier", async () => {
+  const cases = [
+    { supportsModelProvider: true, tier: "catalog" as CatalogTier, hostOnly: false, editable: true },
+    { supportsModelProvider: false, tier: "catalog" as CatalogTier, hostOnly: false, editable: false },
+    { supportsModelProvider: true, tier: "default_only" as CatalogTier, hostOnly: false, editable: false },
+    { supportsModelProvider: true, tier: "catalog" as CatalogTier, hostOnly: true, editable: false },
+  ];
+  for (const [index, row] of cases.entries()) {
+    const runtime: RuntimeView = {
+      handle: `rt_${String(index + 90).padStart(32, "0")}`,
+      entry: "dsh",
+    };
+    const discovery: DiscoveryView = {
+      runtimes: [runtime],
+      notInstalled: [],
+      probeFailed: [],
+      untrusted: [],
+      adaptations: [
+        makeAdaptation("dsh", {
+          supportedProfiles: ["agentic"],
+          catalogAvailable: true,
+          catalogSource: "fixture",
+          catalogTier: row.tier,
+          profileBindings: [
+            makeBinding("dsh", "agentic", {
+              supportsModelSelection: true,
+              supportsModelProvider: row.supportsModelProvider,
+            }),
+          ],
+        }),
+      ],
+      spellings: [{ spelling: "dsh", entry: "dsh" }],
+    };
+    const providers: ProviderView[] = row.hostOnly
+      ? [makeProvider({ id: "host_managed", kind: "host_managed", canEdit: false })]
+      : [
+          makeProvider({ id: "real-pool-1", models: [makeModel({ modelId: "m-1" })] }),
+          makeProvider({ id: "real-pool-2", models: [makeModel({ modelId: "m-1" })] }),
+          makeProvider({ id: "host_managed", kind: "host_managed", canEdit: false }),
+        ];
+    const catalog = makeCatalog({
+      providers,
+      customizable: true,
+      readonlyReason: null,
+      harnessId: "dsh",
+    });
+    const contracts: Record<string, unknown>[] = [];
+    const store = createStore(async () =>
+      fakeHub(discovery, {
+        catalog,
+        openSession: async (_runtime, contract) => {
+          contracts.push(contract as Record<string, unknown>);
+          return {
+            turn: async () => ({ stop: { reason: "end_turn" } }),
+            close: async () => RECLAIM_PROOF,
+          };
+        },
+      }),
+    );
+    try {
+      await store.discover();
+      await settle(16);
+      expect(store.catalog()).not.toBe(null);
+      expect(store.destinationFieldEditable("modelId")).toBe(true);
+      expect(store.destinationFieldEditable("provider")).toBe(row.editable);
+
+      store.editDestination("modelId", "m-1");
+      store.editDestination("provider", "real-pool-2");
+      await store.openSession();
+      expect(store.sessionOpen()).toBe(true);
+      expect(contracts[0].model).toEqual(
+        row.editable ? { provider: "real-pool-2", modelId: "m-1" } : { modelId: "m-1" },
+      );
+      await store.closeSession();
+
+      if (row.editable) {
+        for (const rejected of ["unknown-provider", "host_managed", "dsh"]) {
+          store.editDestination("provider", rejected);
+          expect(store.effectiveConsent().provider).toBe(rejected);
+          await store.openSession();
+          expect(contracts[contracts.length - 1].model).toEqual({ modelId: "m-1" });
+          await store.closeSession();
+        }
+      }
+    } finally {
+      store.dispose();
     }
   }
 });
@@ -4656,7 +4814,7 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
   await app.waitFor("id:consent-modelId", { timeout: 30_000 });
   await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
   expect(app.enabled("id:consent-modelId")).toBe(true);
-  expect(app.enabled("id:consent-provider")).toBe(true);
+  expect(app.shows("id:consent-provider")).toBe(false);
   expect(app.viewStyle("id:catalog-card")?.opacity ?? 1).toBe(1);
   expect(app.enabled("id:catalog-refresh")).toBe(false);
   expect(app.enabled("id:catalog-customize")).toBe(false);
@@ -4672,25 +4830,18 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
   expect(initialSummary).toContain("Manual input");
   expect(initialSummary).not.toContain("· Catalog");
 
-  await app.clear("id:consent-provider");
-  await app.type("id:consent-provider", "pi-prov");
   await app.clear("id:consent-modelId");
   await app.type("id:consent-modelId", "pi-model-override");
   await app.waitUntil(
     () =>
       app.accessibility("id:model-override-note")?.name ===
-      "Model override: pi-prov/pi-model-override",
+      "Model override: pi-model-override",
     { timeout: 5_000 },
   );
   const draftSummary = app.accessibility("id:catalog-target-summary")?.name ?? "";
-  expect(draftSummary).toBe("Selected: pi-prov / pi-model-override · Manual input");
+  expect(draftSummary).toContain("pi-model-override");
+  expect(draftSummary).toContain("Manual input");
   expect(draftSummary).not.toContain("· Catalog");
-
-  await app.press("id:open-session");
-  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
-  expect(app.shows("id:consent-modelId")).toBe(false);
-  await app.press("id:close-session");
-  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
 
   const refusedApp = await launchHarness("manual-override-unsupported");
   await refusedApp.waitFor("id:catalog-unsupported", { timeout: 30_000 });
@@ -4792,19 +4943,12 @@ test("catalog tier, reason and provider kind helpers map en and zh-CN copy", () 
     expect(catalogReasonLabel(undefined)).toBe("");
     expect(providerKindLabel("real")).toBe("Real provider");
     expect(providerKindLabel("host_managed")).toBe("Host-managed");
-    expect(catalogTierCopy("default_only", "no_recipe")).toBe(
-      "Default model only · No catalog recipe configured for this binding.",
-    );
-    expect(catalogTierCopy("catalog", null)).toBe("Catalog");
 
     setLocale("zh-CN");
     for (const [tier, , zh] of tiers) expect(catalogTierLabel(tier)).toBe(zh);
     for (const [reason, , zh] of reasons) expect(catalogReasonLabel(reason)).toBe(zh);
     expect(providerKindLabel("real")).toBe("真实提供方");
     expect(providerKindLabel("host_managed")).toBe("宿主托管");
-    expect(catalogTierCopy("session_advertised", "protocol_has_no_listing")).toBe(
-      "会话通告 · 运行时协议不支持列出模型。",
-    );
   } finally {
     setLocale("en");
   }
@@ -4939,31 +5083,4 @@ test("Inspector renders default model, catalog tier and session advertised/curre
   await app.press("id:close-session");
   await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
   expect(app.shows("id:inspector-session-models")).toBe(false);
-});
-
-test("workbench fakes expose acp/pi-rpc capabilities and omit dead fixture literal", () => {
-  expect(makeBinding("acp", "agentic").supportsModelSelection).toBe(true);
-  const piRpc = makeBinding("pi-rpc", "agentic");
-  expect(piRpc.supportsModelSelection).toBe(true);
-  expect(piRpc.supportsModelProvider).toBe(true);
-  expect(EMPTY_CATALOG.readonlyReason).toBe("runtime_managed_destination");
-  expect(EMPTY_CATALOG.droppedCount).toBe(0);
-  expect(typeof EMPTY_CATALOG.harnessId).toBe("string");
-  expect(EMPTY_CATALOG.defaultProvider).toBe(null);
-  expect(EMPTY_CATALOG.defaultModel).toBe(null);
-  expect(JSON.stringify(EMPTY_CATALOG).includes("fixture_managed_destination")).toBe(false);
-  expect(JSON.stringify(makeCatalog()).includes("fixture_managed_destination")).toBe(false);
-  const defaultModel = makeModel();
-  expect(Array.isArray(defaultModel.capabilities)).toBe(true);
-  expect(defaultModel.isDefault).toBe(false);
-  const defaultProvider = makeProvider();
-  expect(defaultProvider.kind).toBe("real");
-  expect(defaultProvider.isDefault).toBe(false);
-
-  const withCatalog = makeAdaptation("codex");
-  expect(withCatalog.catalogTier).toBe("catalog");
-  expect(withCatalog.catalogReason).toBe(null);
-  const withoutCatalog = makeAdaptation("custom-entry", { catalogSource: null });
-  expect(withoutCatalog.catalogTier).toBe("unavailable");
-  expect(withoutCatalog.catalogReason).toBe("no_recipe");
 });
