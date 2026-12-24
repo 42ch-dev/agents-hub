@@ -515,7 +515,7 @@ mod tests {
                 vec![SessionProfile::Agentic],
                 none,
                 no_shot,
-                Vec::new(),
+                vec![CatalogSource::DshDumpConfig],
                 &dsh,
             ),
             (
@@ -533,7 +533,7 @@ mod tests {
                 vec![SessionProfile::Agentic],
                 none,
                 no_shot,
-                Vec::new(),
+                vec![CatalogSource::PiRpcAvailableModels],
                 &pi,
             ),
         ];
@@ -564,6 +564,8 @@ mod tests {
                 CatalogSource::OmpRpcAvailableModels,
                 CatalogSource::KimiProviderList,
                 CatalogSource::OpencodeModels,
+                CatalogSource::PiRpcAvailableModels,
+                CatalogSource::DshDumpConfig,
             ] {
                 assert_eq!(
                     driver.supports_catalog(source),

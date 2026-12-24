@@ -4,8 +4,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use agents_hub::{
-    AcpDriver, CatalogBinding, CatalogSource, Driver, DshDriver, ProfileBinding, Refusal,
-    RuntimeRegistry, Sdk, SessionProfile, Transport, VerifiedRuntime,
+    AcpDriver, AgentsHub, CatalogBinding, CatalogSource, Driver, DshDriver, ProfileBinding,
+    Refusal, RuntimeRegistry, Sdk, SessionProfile, Transport, VerifiedRuntime,
 };
 
 fn write_executable(path: &std::path::Path, script: &str) {
@@ -71,7 +71,7 @@ async fn list_models_refuses_unsupported_without_spawning_or_sending_rpcs() {
 }
 
 #[tokio::test]
-async fn dsh_catalog_refuses_without_spawning() {
+async fn dsh_unsupported_catalog_refuses_without_spawning() {
     let root = tempfile::tempdir().expect("temp root");
     let marker = root.path().join("spawned");
     let wrapper = root.path().join("dsh-spawn-recorder");
@@ -81,7 +81,6 @@ async fn dsh_catalog_refuses_without_spawning() {
     );
     write_executable(&wrapper, &script);
 
-    let registry = RuntimeRegistry::new();
     let bindings = vec![ProfileBinding::new(
         "agentic".to_owned(),
         vec![SessionProfile::Agentic],
@@ -96,16 +95,18 @@ async fn dsh_catalog_refuses_without_spawning() {
     ));
     let verified = VerifiedRuntime::verify("dsh".to_owned(), bindings, catalog, &wrapper)
         .expect("verify wrapper");
-    let runtime = registry.issue(verified);
+    let hub = AgentsHub::with_drivers(vec![std::sync::Arc::new(DshDriver::default())], root.path());
+    let runtime = hub.registry().issue(verified);
 
-    let refused = DshDriver::new()
-        .list_models(&runtime, &registry)
+    let refused = hub
+        .list_models(&runtime)
         .await
-        .expect_err("official dsh profile has no headless catalog");
+        .expect_err("dsh does not dispatch unsupported catalog recipes");
     assert_eq!(refused.code, Refusal::Unsupported);
     assert!(
         !marker.exists(),
-        "dsh official list_models must not spawn dsh --dump-config"
+        "unsupported dsh catalog recipe must not spawn dsh --dump-config"
     );
+    assert!(DshDriver::new().supports_catalog(CatalogSource::DshDumpConfig));
     assert!(!DshDriver::new().supports_catalog(CatalogSource::CodexModelList));
 }

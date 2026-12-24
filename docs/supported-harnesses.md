@@ -62,7 +62,7 @@ conformance.
 |---|---|---|---|---|
 | `claude` | `claude` | `claude-code` | `agentic`: `agentic`, `structured_shot` → `native_sdk` (`claude`) | — |
 | `codex` | `codex` | — | `agentic`: `agentic`, `structured_shot` → `native_sdk` (`codex`) | `agentic` → `codex_model_list` |
-| `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`); `acp`: `agentic` → `acp` args `--profile acp` | — |
+| `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`); `acp`: `agentic` → `acp` args `--profile acp` | `agentic` → `dsh_dump_config` |
 | `omp` | `omp` | `oh-my-pi` | `acp`: `agentic` → `acp` args `--mode acp`; `pure_reasoning`: `pure_reasoning` → `rpc` (`omp-rpc`); `structured_shot`: `structured_shot` → `headless` (`omp-headless`) | `pure_reasoning` → `omp_rpc_available_models` |
 | `hermes` | `hermes` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `devin` | `devin` | — | `agentic`: `agentic` → `acp` args `acp` | — |
@@ -79,7 +79,7 @@ conformance.
 | `vibe-acp` | `vibe-acp` | `vibe`, `mistral-vibe` | `agentic`: `agentic` → `acp` args `acp` | — |
 | `agy` | `agy` | `antigravity` | `agentic`: `agentic` → `acp` args `acp --process-per-session` | `agentic` → `cli_recipe` |
 | `codebuddy` | `codebuddy` | `codebuddy-code` | `agentic`: `agentic` → `acp` args `--acp` | — |
-| `pi` | `pi` | — | `agentic`: `agentic` → `rpc` (`pi-rpc`) | — |
+| `pi` | `pi` | — | `agentic`: `agentic` → `rpc` (`pi-rpc`) | `agentic` → `pi_rpc_available_models` |
 | `goose` | `goose` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `gemini` | `gemini` | — | `agentic`: `agentic` → `acp` args `--acp` | — |
 | `mastracode` | `mastracode` | — | `agentic`: `agentic` → `acp` args `--acp` | — |
@@ -182,10 +182,10 @@ is empty are omitted. Read-only catalogs report
 | `acp` | `acp` | yes | yes | yes | yes | yes | yes | no | no | yes | yes |
 | `claude` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | no | yes |
 | `codex` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
-| `dsh` | `native_sdk` | yes | yes | no | no | yes | yes | no | no | no | yes |
+| `dsh` | `native_sdk` | yes | yes | no | no | yes | yes | no | no | yes | yes |
 | `omp-rpc` | `rpc` | yes | yes | no | no | no | no | yes | no | yes | no |
 | `omp-structured-shot` | `headless` | yes | yes | no | no | no | no | no | yes (Experimental) | no | yes |
-| `pi-rpc` | `rpc` | yes | yes | no | no | yes | yes | no | no | no | yes |
+| `pi-rpc` | `rpc` | yes | yes | no | no | yes | yes | no | no | yes | yes |
 
 The matrix above is the conservative `supported` projection of each driver's
 declared capabilities and profile admission. For `omp-structured-shot`, the

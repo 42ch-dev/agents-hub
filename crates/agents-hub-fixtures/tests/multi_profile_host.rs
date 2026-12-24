@@ -278,12 +278,16 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         vec![
             ProviderInfo::new(
                 "loopback".to_owned(),
-                vec![ModelInfo::new(
-                    "synthetic-model".to_owned(),
-                    Some("openai-completions".to_owned()),
-                    Some("http://127.0.0.1:43117/v1".to_owned())
-                )]
+                vec![
+                    ModelInfo::new(
+                        "synthetic-model".to_owned(),
+                        Some("openai-completions".to_owned()),
+                        Some("http://127.0.0.1:43117/v1".to_owned())
+                    )
+                    .with_is_default(true)
+                ]
             )
+            .with_is_default(true)
             .with_can_edit(true)
         ]
     );

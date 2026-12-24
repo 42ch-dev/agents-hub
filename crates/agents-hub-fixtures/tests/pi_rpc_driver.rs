@@ -1433,6 +1433,37 @@ done
 }
 
 #[tokio::test]
+async fn hub_lists_models_through_builtin_pi_catalog_declaration() {
+    let fixture = Fixture::new();
+    install_pi_script(
+        &fixture,
+        &pi_response_script(
+            r#"{"type":"response","id":"__ID__","command":"get_available_models","success":true,"data":{"models":[{"provider":"deepseek","id":"deepseek-flash","api":"openai-completions","baseUrl":"https://deepseek.example/v1"}]}}"#,
+        ),
+    );
+    let manifest = Discovery::builtin_manifest().expect("built-in manifest");
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "pi")
+        .expect("built-in pi entry");
+    let verified = agents_hub::VerifiedRuntime::verify(
+        entry.id.clone(),
+        entry.bindings.clone(),
+        entry.catalog.clone(),
+        &fixture.home.join("bin/pi"),
+    )
+    .expect("verified built-in pi runtime");
+    let hub = agents_hub::AgentsHub::new().with_cwd(&fixture.home);
+    let runtime = hub.registry().issue(verified);
+    let catalog = hub.list_models(&runtime).await.expect("hub pi catalog");
+    assert_eq!(catalog.source, CatalogSource::PiRpcAvailableModels);
+    assert_eq!(catalog.harness_id, "pi");
+    assert_eq!(catalog.providers[0].id, "deepseek");
+    assert_eq!(catalog.providers[0].models[0].model_id, "deepseek-flash");
+}
+
+#[tokio::test]
 async fn list_models_maps_failures_to_sanitized_refusals() {
     let auth = pi_response_script(
         r#"{"type":"response","id":"__ID__","command":"get_available_models","success":false,"error":"No API key found for the selected model; run /login"}"#,
