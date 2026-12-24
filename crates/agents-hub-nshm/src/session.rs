@@ -13,7 +13,8 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_TURN};
 use crate::views::{
-    ReclaimProofView, SessionProfileView, TurnOutcomeView, TurnRequestView, refusal_to_js_error,
+    ModelView, ReclaimProofView, SessionProfileView, TurnOutcomeView, TurnRequestView,
+    refusal_to_js_error,
 };
 
 struct CancelState {
@@ -168,6 +169,38 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// Returns models advertised by the open session.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic refusal or a disposal type error.
+    pub async fn advertised_models(this: Instance<Self>) -> Result<Vec<ModelView>, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("Session is disposed".to_owned()));
+        }
+        let session = this.with(|value| value.session.clone());
+        session
+            .advertised_models()
+            .await
+            .map_err(refusal_to_js_error)
+            .map(|models| models.into_iter().map(ModelView::from).collect())
+    }
+
+    /// Returns the model currently selected by the open session, when reported.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic refusal or a disposal type error.
+    pub async fn current_model(this: Instance<Self>) -> Result<Option<ModelView>, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("Session is disposed".to_owned()));
+        }
+        let session = this.with(|value| value.session.clone());
+        session
+            .current_model()
+            .await
+            .map_err(refusal_to_js_error)
+            .map(|model| model.map(ModelView::from))
     }
 
     /// Requests cancellation and waits for the active turn to settle.

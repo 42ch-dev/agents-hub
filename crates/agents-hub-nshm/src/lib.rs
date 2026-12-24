@@ -57,12 +57,13 @@ pub use session::Session;
 use session::{FRAME_CHANNEL_CAPACITY, FrameBudget, JsFrameSink};
 pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
-    ClientInfoView, ContractView, DestinationView, DiscoveryView, HostAuthStatus, McpServerView,
-    McpTransportView, ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode,
-    ProbeView, ProfileBindingView, ProviderView, PureReasoningSupportView, ReclaimProofView,
-    RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView, SessionProfileView,
-    SpellingView, StopView, StructuredShotSupportView, TurnOutcomeView, TurnRequestView, UsageView,
-    parse_refusal, parse_runtime, refusal_to_js_error,
+    CatalogReason, CatalogTier, ClientInfoView, ContractView, DestinationView, DiscoveryView,
+    HostAuthStatus, McpServerView, McpTransportView, ModelCatalogView, ModelSelectionView,
+    ModelView, OpenOptions, PermissionMode, ProbeView, ProfileBindingView, ProviderKind,
+    ProviderView, PureReasoningSupportView, ReclaimProofView, RefusalCode, RefusalProbe,
+    RefusalView, RunOnceResultView, RuntimeView, SessionProfileView, SpellingView, StopView,
+    StructuredShotSupportView, TurnOutcomeView, TurnRequestView, UsageView, parse_refusal,
+    parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -293,6 +294,8 @@ impl AgentsHub {
             if let Some(source) = extra.catalog_source {
                 adaptation.catalog_available = true;
                 adaptation.catalog_source = Some(source);
+                adaptation.catalog_tier = CatalogTier::Catalog;
+                adaptation.catalog_reason = None;
             }
             view.adaptations.push(adaptation);
         }
@@ -1478,7 +1481,7 @@ mod tests {
         );
         for item in items {
             let object = item.as_object().expect("adaptation object");
-            assert_eq!(object.len(), 7, "unexpected adaptation fields: {object:?}");
+            assert_eq!(object.len(), 9, "unexpected adaptation fields: {object:?}");
             for field in [
                 "entry",
                 "status",
@@ -1487,6 +1490,8 @@ mod tests {
                 "profileBindings",
                 "catalogAvailable",
                 "catalogSource",
+                "catalogTier",
+                "catalogReason",
             ] {
                 assert!(
                     object.contains_key(field),
@@ -1543,6 +1548,8 @@ mod tests {
                 }],
                 "catalogAvailable": false,
                 "catalogSource": null,
+                "catalogTier": "unavailable",
+                "catalogReason": "runtime_unverified",
             })
         );
         assert_eq!(
@@ -1588,6 +1595,8 @@ mod tests {
                 }],
                 "catalogAvailable": false,
                 "catalogSource": null,
+                "catalogTier": "unavailable",
+                "catalogReason": "runtime_unverified",
             })
         );
     }
