@@ -557,6 +557,7 @@ pub(crate) fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, 
         .and_then(Value::as_array)
         .ok_or_else(|| protocol_error("RPC get_available_models response is missing models"))?;
     let mut providers: Vec<ProviderInfo> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for entry in entries {
         let Some(object) = entry.as_object() else {
             continue;
@@ -567,12 +568,31 @@ pub(crate) fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, 
         let Some(model_id) = object.get("id").and_then(Value::as_str) else {
             continue;
         };
+        if !seen.insert((provider.to_owned(), model_id.to_owned())) {
+            continue;
+        }
         let api = object.get("api").and_then(Value::as_str).map(str::to_owned);
         let base_url = object
             .get("baseUrl")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let model = ModelInfo::new(model_id.to_owned(), api, base_url);
+        let display_name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let context_window = object.get("contextWindow").and_then(Value::as_u64);
+        let max_output_tokens = object.get("maxTokens").and_then(Value::as_u64);
+        let mut capabilities = Vec::new();
+        if object.get("reasoning").and_then(Value::as_bool) == Some(true) {
+            capabilities.push("reasoning".to_owned());
+        }
+        let input_modalities = string_array(object.get("input"));
+        let model = ModelInfo::new(model_id.to_owned(), api, base_url)
+            .with_display_name(display_name)
+            .with_context_window(context_window)
+            .with_max_output_tokens(max_output_tokens)
+            .with_capabilities(capabilities)
+            .with_input_modalities(input_modalities);
         if let Some(existing) = providers
             .iter_mut()
             .find(|existing| existing.id == provider)
@@ -1335,6 +1355,82 @@ bad model - Bad\n";
         assert_eq!(catalog.providers[1].models[0].model_id, "b1");
         assert_eq!(catalog.providers[1].models[0].api, None);
         assert_eq!(catalog.providers[1].models[0].base_url, None);
+    }
+
+    #[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
+    #[test]
+    fn parse_available_models_preserves_rich_fields_and_deduplicates() {
+        let data = serde_json::json!({
+            "models": [
+                {
+                    "provider": "alpha",
+                    "id": "rich",
+                    "api": "openai-completions",
+                    "baseUrl": "https://alpha.example/v1",
+                    "name": "Rich Model",
+                    "contextWindow": 200000,
+                    "maxTokens": 32000,
+                    "reasoning": true,
+                    "input": ["text", "image", 7]
+                },
+                {
+                    "provider": "alpha",
+                    "id": "rich",
+                    "name": "Duplicate Wins?",
+                    "contextWindow": 1,
+                    "reasoning": false
+                },
+                {
+                    "provider": "beta",
+                    "id": "rich",
+                    "name": "https://leak.example/v1",
+                    "contextWindow": "not-a-number",
+                    "maxTokens": -5,
+                    "reasoning": "yes",
+                    "input": "image"
+                },
+                {
+                    "provider": "alpha",
+                    "id": "plain",
+                    "reasoning": false,
+                    "input": ["text", "api_key"]
+                }
+            ]
+        });
+        let providers = parse_available_models(&data).expect("available models");
+        assert_eq!(
+            providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        assert_eq!(
+            providers[0]
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rich", "plain"]
+        );
+        let catalog = sanitize_providers(providers);
+        let alpha = &catalog.providers[0];
+        let rich = &alpha.models[0];
+        assert_eq!(rich.display_name.as_deref(), Some("Rich Model"));
+        assert_eq!(rich.context_window, Some(200_000));
+        assert_eq!(rich.max_output_tokens, Some(32_000));
+        assert_eq!(rich.capabilities, vec!["reasoning"]);
+        assert_eq!(rich.input_modalities, vec!["text", "image"]);
+        let plain = &alpha.models[1];
+        assert_eq!(plain.display_name, None);
+        assert_eq!(plain.context_window, None);
+        assert_eq!(plain.max_output_tokens, None);
+        assert!(plain.capabilities.is_empty());
+        assert_eq!(plain.input_modalities, vec!["text"]);
+        let beta = &catalog.providers[1];
+        let invalid = &beta.models[0];
+        assert_eq!(invalid.display_name, None);
+        assert_eq!(invalid.context_window, None);
+        assert_eq!(invalid.max_output_tokens, None);
+        assert!(invalid.capabilities.is_empty());
+        assert!(invalid.input_modalities.is_empty());
     }
 
     #[cfg(any(feature = "pi-rpc", feature = "omp-rpc"))]
