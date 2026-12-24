@@ -553,20 +553,10 @@ impl AgentsHub {
         if recipes.is_empty() {
             match source {
                 CatalogSource::KimiProviderList => {
-                    let providers = crate::catalog::cli::list_kimi(verified).await?;
-                    return Ok(ModelCatalog::readonly(
-                        CatalogSource::KimiProviderList,
-                        providers,
-                        crate::readonly_reason::RUNTIME_MANAGED_DESTINATION,
-                    ));
+                    return crate::catalog::cli::list_kimi(verified).await;
                 }
                 CatalogSource::OpencodeModels => {
-                    let providers = crate::catalog::cli::list_opencode(verified).await?;
-                    return Ok(ModelCatalog::readonly(
-                        CatalogSource::OpencodeModels,
-                        providers,
-                        crate::readonly_reason::RUNTIME_MANAGED_DESTINATION,
-                    ));
+                    return crate::catalog::cli::list_opencode(verified).await;
                 }
                 _ => {}
             }

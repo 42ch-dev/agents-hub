@@ -180,7 +180,8 @@ fn stderr_matches_auth(tail: Option<&[u8]>, markers: &[String]) -> bool {
     let Some(tail) = tail else {
         return false;
     };
-    let text = String::from_utf8_lossy(tail).to_ascii_lowercase();
+    let lossy = String::from_utf8_lossy(tail);
+    let text = strip_ansi_and_format_chars(&lossy).to_ascii_lowercase();
     markers.iter().any(|marker| {
         let marker = marker.trim().to_ascii_lowercase();
         !marker.is_empty() && text.contains(&marker)
@@ -324,10 +325,16 @@ async fn run_cli<S: AsRef<OsStr>>(
 ///
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected JSON shape.
-pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
+pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<ModelCatalog, Refused> {
     let markers = standard_auth_error_markers();
     let output = run_cli(runtime, &["provider", "list", "--json"], &markers).await?;
-    parse_kimi(&output)
+    let providers = parse_kimi(&output)?;
+    Ok(ModelCatalog::readonly(
+        CatalogSource::KimiProviderList,
+        providers,
+        readonly_reason::RUNTIME_MANAGED_DESTINATION,
+    )
+    .sanitized())
 }
 
 /// Reads the sanitized provider/model catalog from `opencode models`.
@@ -336,10 +343,16 @@ pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderI
 ///
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected line shape.
-pub(crate) async fn list_opencode(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
+pub(crate) async fn list_opencode(runtime: &VerifiedRuntime) -> Result<ModelCatalog, Refused> {
     let markers = standard_auth_error_markers();
     let output = run_cli(runtime, &["models"], &markers).await?;
-    parse_opencode(&output)
+    let providers = parse_opencode(&output)?;
+    Ok(ModelCatalog::readonly(
+        CatalogSource::OpencodeModels,
+        providers,
+        readonly_reason::RUNTIME_MANAGED_DESTINATION,
+    )
+    .sanitized())
 }
 
 /// Runs declarative CLI catalog recipes in order until one returns providers.
@@ -356,7 +369,7 @@ pub(crate) async fn list_cli_recipes(
     let mut saw_empty = false;
     for recipe in recipes {
         match run_recipe(runtime, recipe).await {
-            Ok(providers) if !providers.is_empty() => {
+            Ok(providers) => {
                 let catalog = if recipe.provider_kind == ProviderKind::HostManaged {
                     ModelCatalog::readonly(
                         CatalogSource::CliRecipe,
@@ -365,10 +378,13 @@ pub(crate) async fn list_cli_recipes(
                     )
                 } else {
                     ModelCatalog::customizable(CatalogSource::CliRecipe, providers)
-                };
-                return Ok(catalog);
+                }
+                .sanitized();
+                if !catalog.providers.is_empty() {
+                    return Ok(catalog);
+                }
+                saw_empty = true;
             }
-            Ok(_) => saw_empty = true,
             Err(error) => last_error = Some(error),
         }
     }
@@ -1546,6 +1562,10 @@ deepseek       bad model                 1M       1M       no        no\n",
             Some(b"Warning: NOT AUTHENTICATED at /secret/path\n"),
             &markers
         ));
+        assert!(stderr_matches_auth(
+            Some(b"Error: not \x1b[1mauthenticated\x1b[0m\n"),
+            &markers
+        ));
         assert!(!stderr_matches_auth(
             Some(b"Warning: something else\n"),
             &markers
@@ -1672,6 +1692,53 @@ deepseek       bad model                 1M       1M       no        no\n",
             .expect_err("empty output is not a catalog");
         assert_eq!(error.code, Refusal::ProtocolError);
         assert_eq!(error.message, "catalog CLI output has no models");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_cli_recipes_falls_through_all_invalid_and_banner_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(
+            dir.path(),
+            "invalid-then-good",
+            "case \"$1\" in\n\
+             good) printf 'openai/gpt-5\\n' ;;\n\
+             banner) printf 'Welcome to Kimi\\n' ;;\n\
+             unsafe) printf 'openai/access:token\\n' ;;\n\
+             pi-invalid) printf 'provider       model                     context  max-out  thinking  images\\ndeepseek       bad model                 1M       1M       no        no\\n' ;;\n\
+             *) printf 'bad model\\n' ;;\n\
+             esac\n",
+        );
+        let runtime = verified_runtime(&script);
+        let invalid_flat = CliRecipe::new(vec!["invalid".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged);
+        let banner_flat = CliRecipe::new(vec!["banner".to_owned()], CatalogParser::FlatModelLines)
+            .with_provider_kind(ProviderKind::HostManaged);
+        let unsafe_slash = CliRecipe::new(vec!["unsafe".to_owned()], CatalogParser::LinesSlash);
+        let pi_invalid =
+            CliRecipe::new(vec!["pi-invalid".to_owned()], CatalogParser::PiListModels);
+        let good = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
+        let catalog = list_cli_recipes(
+            &runtime,
+            &[
+                invalid_flat.clone(),
+                banner_flat.clone(),
+                unsafe_slash.clone(),
+                pi_invalid.clone(),
+                good,
+            ],
+        )
+        .await
+        .expect("all-invalid and banner-only recipes fall through");
+        assert_eq!(catalog.providers[0].id, "openai");
+
+        for recipe in [invalid_flat, banner_flat, unsafe_slash, pi_invalid] {
+            let error = list_cli_recipes(&runtime, std::slice::from_ref(&recipe))
+                .await
+                .expect_err("all-invalid recipe output refuses");
+            assert_eq!(error.code, Refusal::ProtocolError);
+            assert_eq!(error.message, "catalog CLI output has no models");
+        }
     }
 
     #[cfg(unix)]

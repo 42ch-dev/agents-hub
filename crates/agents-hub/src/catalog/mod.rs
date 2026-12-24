@@ -224,13 +224,37 @@ fn catalog_host_path_like(value: &str) -> bool {
     if value.contains('\\') {
         return true;
     }
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("$home/") || lower.contains("${home}/") {
+        return true;
+    }
     let mut words = value.split_whitespace();
     let single_word = words.next().is_some() && words.next().is_none();
     if single_word && value.contains('/') {
         return true;
     }
+    if value.contains("../") || value.contains("/../") || value.ends_with("/..") {
+        return true;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    for (index, &ch) in chars.iter().enumerate() {
+        if ch != '/' {
+            continue;
+        }
+        let path_start = match index.checked_sub(1).map(|index| chars[index]) {
+            None | Some('~') => true,
+            Some(prev) => {
+                !prev.is_ascii_alphanumeric() && !matches!(prev, '.' | '_' | '-' | '/' | ':')
+            }
+        };
+        if path_start {
+            return true;
+        }
+    }
     value.split_whitespace().any(|part| {
         let bytes = part.as_bytes();
+        let trimmed = part.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric());
+        let trimmed_bytes = trimmed.as_bytes();
         part.starts_with('/')
             || part.starts_with("~/")
             || part == ".."
@@ -238,7 +262,41 @@ fn catalog_host_path_like(value: &str) -> bool {
             || part.contains("/../")
             || part.ends_with("/..")
             || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || (trimmed_bytes.len() >= 3
+                && trimmed_bytes[0].is_ascii_alphabetic()
+                && trimmed_bytes[1] == b':'
+                && trimmed_bytes[2] == b'/')
     })
+}
+
+fn catalog_credential_label(value: &str) -> bool {
+    let chars: Vec<char> = value.chars().collect();
+    for (index, &ch) in chars.iter().enumerate() {
+        if !matches!(ch, ':' | '=') {
+            continue;
+        }
+        if ch == ':' && chars.get(index + 1) == Some(&'/') {
+            continue;
+        }
+        let mut end = index;
+        while end > 0 && chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        let mut begin = end;
+        while begin > 0
+            && (chars[begin - 1].is_ascii_alphanumeric() || matches!(chars[begin - 1], '_' | '-'))
+        {
+            begin -= 1;
+        }
+        if begin == end {
+            continue;
+        }
+        let label: String = chars[begin..end].iter().collect();
+        if catalog_credential_word(&label) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns whether `value` is a safe catalog provider name or API label.
@@ -277,6 +335,7 @@ pub(crate) fn safe_catalog_text(value: &str) -> bool {
         || value.contains("://")
         || catalog_userinfo_like(value)
         || catalog_host_path_like(value)
+        || catalog_credential_label(value)
         || catalog_credential_like(value)
         || catalog_long_unbroken_alnum(value)
     {
@@ -1102,10 +1161,17 @@ mod tests {
             "sk-proj-abcdefghijklmnopqrstuvwxyz",
             "ghp_secret",
             "/Users/alice/.config/app",
+            "Default (/Users/alice/.config)",
+            "path=/Users/alice/.config",
+            "Home is $HOME/.config/app",
             "openai/gpt-5",
             "../..",
             "C:\\Users\\alice",
             "See /Users/alice/.agy/README",
+            "token: abc",
+            "key: abc",
+            "auth: abc",
+            "token = abc",
             "secret",
             "password",
             "token",

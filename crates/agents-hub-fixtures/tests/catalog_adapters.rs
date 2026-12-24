@@ -134,10 +134,7 @@ async fn list_models(
     let verified = VerifiedRuntime::verify(entry_id.to_owned(), bindings, catalog, script)
         .expect("verify fixture script");
     let runtime = registry.issue(verified);
-    AcpDriver::new()
-        .list_models(&runtime, &registry)
-        .await
-        .map(ModelCatalog::sanitized)
+    AcpDriver::new().list_models(&runtime, &registry).await
 }
 
 fn acp_transport() -> Transport {

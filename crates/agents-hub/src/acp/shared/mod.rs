@@ -21,7 +21,6 @@ use crate::{
     DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, PermissionMode, ProbeReport,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    readonly_reason,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -1305,22 +1304,8 @@ impl Driver for AcpDriver {
             ));
         }
         match catalog.source {
-            CatalogSource::KimiProviderList => {
-                let providers = crate::catalog::cli::list_kimi(&verified).await?;
-                Ok(ModelCatalog::readonly(
-                    CatalogSource::KimiProviderList,
-                    providers,
-                    readonly_reason::RUNTIME_MANAGED_DESTINATION,
-                ))
-            }
-            CatalogSource::OpencodeModels => {
-                let providers = crate::catalog::cli::list_opencode(&verified).await?;
-                Ok(ModelCatalog::readonly(
-                    CatalogSource::OpencodeModels,
-                    providers,
-                    readonly_reason::RUNTIME_MANAGED_DESTINATION,
-                ))
-            }
+            CatalogSource::KimiProviderList => crate::catalog::cli::list_kimi(&verified).await,
+            CatalogSource::OpencodeModels => crate::catalog::cli::list_opencode(&verified).await,
             _ => Err(Refusal::Unsupported.into()),
         }
     }
