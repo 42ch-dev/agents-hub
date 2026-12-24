@@ -3,11 +3,15 @@ import type {
   AgentsHub,
   CapabilitySupportView,
   CapabilityView,
+  CatalogReason,
+  CatalogTier,
   DiscoveryView,
   FrameView,
   ModelCatalogView,
+  ModelView,
   ProbeView,
   ProfileBindingView,
+  ProviderView,
   PureReasoningSupportView,
   ReclaimProofView,
   RuntimeView,
@@ -93,22 +97,31 @@ export function makeBinding(
   profile: SessionProfileView,
   overrides: Partial<ProfileBindingView> = {},
 ): ProfileBindingView {
+  const driver = driverForBinding(entry, profile);
+  const supportsModelSelection =
+    driver === "acp" ||
+    entry === "acp" ||
+    entry === "codex" ||
+    entry === "dsh" ||
+    entry === "claude" ||
+    entry === "pi" ||
+    entry === "pi-rpc" ||
+    (entry === "omp" && profile === "structured_shot");
+  const supportsModelProvider =
+    entry === "codex" ||
+    entry === "dsh" ||
+    entry === "pi" ||
+    entry === "pi-rpc" ||
+    (entry === "omp" && profile === "structured_shot");
   return {
     binding: profile,
     profile,
     status: "ready",
     reason: "none",
-    driver: driverForBinding(entry, profile),
+    driver,
     capabilities: READY_CAPABILITIES,
-    supportsModelSelection:
-      entry === "codex" ||
-      entry === "dsh" ||
-      entry === "claude" ||
-      (entry === "omp" && profile === "structured_shot"),
-    supportsModelProvider:
-      entry === "codex" ||
-      entry === "dsh" ||
-      (entry === "omp" && profile === "structured_shot"),
+    supportsModelSelection,
+    supportsModelProvider,
     support: READY_SUPPORT,
     hostAuth: "unobserved",
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
@@ -136,6 +149,14 @@ export function makeAdaptation(
         driver: status === "ready" ? driverForBinding(entry, profile) : null,
       }),
     );
+  const catalogTier: CatalogTier =
+    overrides.catalogTier ?? (catalogSource !== null ? "catalog" : "unavailable");
+  const catalogReason: CatalogReason | null =
+    overrides.catalogReason !== undefined
+      ? overrides.catalogReason
+      : catalogSource !== null
+        ? null
+        : "no_recipe";
   return {
     entry,
     status,
@@ -144,6 +165,42 @@ export function makeAdaptation(
     profileBindings,
     catalogAvailable: overrides.catalogAvailable ?? catalogSource !== null,
     catalogSource,
+    catalogTier,
+    catalogReason,
+  };
+}
+
+export function makeModel(overrides: Partial<ModelView> = {}): ModelView {
+  return {
+    modelId: "model-default",
+    api: null,
+    baseUrl: null,
+    displayName: null,
+    description: null,
+    isDefault: false,
+    contextWindow: null,
+    maxOutputTokens: null,
+    capabilities: [],
+    inputModalities: [],
+    reasoningEfforts: [],
+    defaultReasoningEffort: null,
+    serviceTiers: [],
+    upgrade: null,
+    ...overrides,
+  };
+}
+
+export function makeProvider(overrides: Partial<ProviderView> = {}): ProviderView {
+  return {
+    id: "provider-default",
+    models: [],
+    kind: "real",
+    displayName: null,
+    providerType: null,
+    baseUrl: null,
+    isDefault: false,
+    canEdit: true,
+    ...overrides,
   };
 }
 
@@ -151,7 +208,11 @@ export const EMPTY_CATALOG: ModelCatalogView = {
   providers: [],
   source: "fixture",
   customizable: false,
-  readonlyReason: "fixture_managed_destination",
+  readonlyReason: "runtime_managed_destination",
+  harnessId: "fixture-scripted",
+  defaultProvider: null,
+  defaultModel: null,
+  droppedCount: 0,
 };
 
 export const RECLAIM_PROOF: ReclaimProofView = {
@@ -167,6 +228,8 @@ export const RECLAIM_PROOF: ReclaimProofView = {
 
 export type FakeSession = {
   turn?: (request: unknown, onFrame?: (frame: FrameView) => void) => Promise<unknown>;
+  advertisedModels?: () => Promise<ModelView[]>;
+  currentModel?: () => Promise<ModelView | null>;
   cancel?: () => Promise<void>;
   close: () => Promise<ReclaimProofView>;
 };

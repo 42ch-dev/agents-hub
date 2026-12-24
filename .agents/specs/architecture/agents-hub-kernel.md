@@ -38,8 +38,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   closed to `Agentic`,
   `PureReasoning` and `StructuredShot`, with `SessionProfile::ALL` in that
   order and stable snake_case literals `agentic`, `pure_reasoning` and
-  `structured_shot`. `ModelSelection` carries an optional exact catalog `provider`
-  id and `model_id`; `None` uses the runtime default. `SessionOptions` carries
+  `structured_shot`. `ModelSelection` carries `model_id` and an optional `provider`
+  override id (`None` uses the runtime default provider; provider selection is not
+  gated by catalog `customizable`). `SessionOptions` carries
   `profile`, `binding`, `permission_mode`, `cwd`, `timeout`, `model`, `resume` and
   `mcp_servers`; `SessionOptions::new(cwd)` defaults to Agentic/DenyAll with no
   explicit binding, timeout, model, resume token or MCP servers and complete
@@ -94,7 +95,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   opens a session, runs one turn, and always closes it. `supported_profiles(runtime)` reports only
   verified binding profiles admitted by registered drivers in `SessionProfile::ALL`
   order. `list_models(runtime)` resolves only the host catalog binding and never
-  the active execution profile. `open_session` defaults an empty working directory
+  the active execution profile; tier refusals are `UNSUPPORTED` with message
+  `model catalog is <tier> (<reason>)`. `open_session` defaults an empty working directory
   to `hub.cwd()`. Drivers spawn only through `Supervisor`; cancel and close run the
   bounded reclaim ladder and retain survivor or unverified evidence when reclaim is
   not proven. `close().await -> ReclaimProof` remains the primary reclaim contract;
@@ -261,7 +263,16 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `hub.runOnce(runtime, contract, request, onFrame?)` returns `RunOnceResultView
   { outcome, proof }` and always closes the session.
   `hub.supportedProfiles` is not a method: `DiscoveryView.adaptations` carries
-  `supportedProfiles`, `profileBindings`, `catalogAvailable` and `catalogSource`.
+  `supportedProfiles`, `profileBindings`, `catalogAvailable`, `catalogSource`,
+  `catalogTier` (one of `catalog`, `default_only`, `session_advertised`, `unavailable`)
+  and `catalogReason` (`null` or one of `no_recipe`, `driver_not_registered`,
+  `source_unsupported`, `runtime_unverified`, `protocol_has_no_listing`).
+  `ModelCatalogView` exposes `providers`, `source`, `customizable`, `readonlyReason`,
+  `harnessId`, `defaultProvider`, `defaultModel` and `droppedCount`; `ProviderView`
+  exposes `kind` (`"real" | "host_managed"`) and `ModelView` exposes rich metadata
+  fields alongside `modelId`. `Session.advertisedModels()` returns `ModelView[]`
+  and `Session.currentModel()` returns `ModelView | null` (rejecting on session
+  read refusal or disposal).
   `PermissionMode` is `denyAll | allowAll | default`. `TurnRequestView` accepts
   `profile?`, `consent?`, `prompt` and `outputSchema?` with no deadline field;
   `structured_shot` rejects `consent`; an omitted `profile` means the session's
@@ -390,10 +401,28 @@ fixture test plans and raw measurement logs live with the code or local evidence
   sessions, rejected with `INVALID_INPUT` on `PureReasoning`, and gated by
   `Driver::supports_model_selection()` before any spawn (`UNSUPPORTED` when
   `false`). `provider: Some(_)` additionally requires
-  `Driver::supports_model_provider()` and an exact safe catalog provider id;
-  incapable drivers refuse instead of ignoring it, and no synthetic provider alias
-  exists or is stripped. `ProfileBindingAdaptation`/`ProfileBindingView` carry
-  `supports_model_selection`/`supportsModelSelection`; consumers read that flag
+  `Driver::supports_model_provider()` and a provider id accepted by the kernel
+  `safe_catalog_name` validator (else `INVALID_INPUT`; message
+  `model provider must be an exact catalog provider id`); incapable drivers refuse
+  with `UNSUPPORTED` (`driver does not accept a model provider override`) instead
+  of ignoring it, and no synthetic provider alias is stripped or rewritten.
+  Consumers supply `provider` only when the binding supports provider overrides and
+  the host catalog lists that id as a `real` provider. A `host_managed` provider
+  (`ProviderKind::HostManaged`, fixed `id = "host_managed"`) belongs to the host
+  account and must never be faked or replaced by `harness_id`/`entry_id` in a
+  provider override. Consumers gate `provider` on a loaded `catalog` or
+  `default_only` catalog without refusal containing a surviving `real` provider ID
+  (never `host_managed` or `harness_id`), independent of `customizable` — so a
+  read-only `catalog` (`customizable: false`, e.g. `codex`) or a `default_only`
+  catalog (e.g. `dsh`) still supplies `provider`; with no catalog, a
+  `session_advertised`/`unavailable` `catalogTier`, or no known real provider ID,
+  callers pass `model_id` only (omit `provider`) or omit `model` for the runtime
+  default. Model and provider override admission is decoupled from
+  `ModelCatalog.customizable`, while workbench `api`/`baseUrl` overrides stay gated
+  by `customizable && customize()`.
+  `ProfileBindingAdaptation`/`ProfileBindingView` carry
+  `supports_model_selection`/`supportsModelSelection` and
+  `supports_model_provider`/`supportsModelProvider`; consumers read those flags
   rather than guessing from driver names.
 - **Zero kernel credential handling and caller-environment inheritance.** No
   production spawn calls `env_clear()` or filters names through an allowlist; a
@@ -453,26 +482,91 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `--flag=value` form. ACP has no sealed flags and passes all binding args as
   data. Sealed args keep their order and never come from a flattened manifest
   field.
-- **Catalog honesty.** A model catalog is read only through a headless protocol
-  or driver-owned configuration selected by the verified host catalog binding and
-  `CatalogSource`, with zero prompts and no configured-file writes; production
-  codex/omp reads use the ambient user `HOME` with a temporary working directory,
-  omp-rpc catalog spawns pass only the offline `--config` overlay, tests isolate
-  `HOME` per child, and a driver without a matching catalog binding/recipe returns
-  `UNSUPPORTED` without spawning. Production `dsh` has no catalog source and
-  returns `UNSUPPORTED`; `omp --mode acp` has no ACP model listing and `omp`
-  catalogs use the `omp-rpc` `omp_rpc_available_models` recipe. Catalog values
-  carry no credentials, headers or host paths and are filtered for unsafe
-  provider, model, API and URL strings before entering NSHM through the single
-  documented `ModelCatalog::sanitized` boundary (keeping a valid gateway path and
-  query in a safe base URL); `safe_catalog_*` helpers are crate-private. Codex
+- **Catalog honesty.** A model catalog is read only through the verified host
+  catalog binding (`catalog_binding()`) and `CatalogSource`, with zero prompts and
+  no configured-file writes; production codex/omp reads use the ambient user `HOME`
+  with a temporary working directory, omp-rpc catalog spawns pass only the offline
+  `--config` overlay, and tests isolate `HOME` per child.
+  `CatalogSource` variants are `CodexModelList` (`codex_model_list`),
+  `OmpRpcAvailableModels` (`omp_rpc_available_models`), `KimiProviderList`
+  (`kimi_provider_list`), `OpencodeModels` (`opencode_models`),
+  `PiRpcAvailableModels` (`pi_rpc_available_models`), `DshDumpConfig`
+  (`dsh_dump_config`) and `CliRecipe` (`cli_recipe`).
+  `CatalogSource::is_cli()` is true for `kimi_provider_list`, `opencode_models` and
+  `cli_recipe`: hub `list_models` executes these hub-side without a driver (running
+  declared `recipes` in order until one yields non-empty providers and reporting
+  `source = cli_recipe` when `recipes` are used; with empty `recipes` running the
+  built-in `kimi`/`opencode` commands, or refusing `no_recipe` for empty
+  `cli_recipe`). For non-CLI driver sources, `list_models` calls
+  `driver.list_models` on the catalog binding's transport driver when
+  `driver.supports_catalog(source)` is true (returning non-`Unsupported` refusals
+  as-is and falling through on `Unsupported`); otherwise it falls back to declared
+  non-empty `recipes` (`source = cli_recipe`). Only an unbound catalog (no catalog
+  binding on the verified entry) takes the unbound path: it computes the unbound
+  tier/reason from registered binding drivers (`session_advertised`/`no_recipe`,
+  `unavailable`/`protocol_has_no_listing` or `unavailable`/`no_recipe`). All
+  tier-based catalog refusals (unbound, missing driver, unsupported source or empty
+  `cli_recipe`) are `Refused { code: Unsupported, message: format!("model catalog is
+  {} ({})", tier.as_str(), reason.as_str()), source: None }` — i.e.
+  `model catalog is <tier> (<reason>)` — and never echo paths or driver stderr.
+  An unissued runtime handle still returns `UNKNOWN_RUNTIME`.
+  `catalogAvailable: false` is not a `list_models` refusal rule: `default_only`
+  bindings such as `dsh_dump_config` still resolve via `AgentsHub::list_models`, so
+  consumers load `list_models` when `catalogAvailable` is `true` or `catalogTier`
+  is `"default_only"` (skipping only the other `catalogAvailable: false` tiers) and
+  render `defaultProvider`/`defaultModel` without an `UNSUPPORTED` banner.
+  `CatalogSource::tier()` is `DefaultOnly` for `dsh_dump_config` and `Catalog` for
+  all other sources. `pi` binds `pi_rpc_available_models` on `agentic` (with
+  `--list-models` / `pi_list_models` `recipes` fallback), and `PiRpcDriver` accepts
+  `PiRpcAvailableModels` (`pi_rpc_available_models`) via `supports_catalog`; its
+  `list_models` returns `ModelCatalog::customizable` from the runtime catalog
+  query (with hub `recipes` fallback on `Unsupported`), separate from the
+  open-session `available_models()` query. `dsh` binds `dsh_dump_config` on
+  `agentic`, and `DshDriver` accepts `DshDumpConfig` (`dsh_dump_config`) via
+  `supports_catalog`; its `list_models` returns `ModelCatalog::customizable` with
+  the default destination from the dumped config. Because `dsh_dump_config` has
+  tier `DefaultOnly`, adaptation reports `catalogTier: "default_only"`,
+  `catalogReason: null`, `catalogAvailable: false`, and
+  `catalogSource: Some("dsh_dump_config")`. `omp --mode acp` has no ACP model
+  listing and `omp` headless catalogs use
+  the `omp-rpc` `omp_rpc_available_models` recipe (which returns
+  `ModelCatalog::customizable`); `codex_model_list` and the built-in no-`recipes`
+  CLI paths of `kimi_provider_list` and `opencode_models` (`recipes.is_empty()`)
+  return `ModelCatalog::readonly` with
+  `readonly_reason::RUNTIME_MANAGED_DESTINATION` (`runtime_managed_destination`).
+  Declared non-empty CLI `recipes` on those sources (and driver-source fallback
+  `recipes`) instead report `source = cli_recipe` with recipe customizability
+  (`host_managed` -> readonly `host_managed_destination`; `real` -> customizable).
+  `ProviderKind` is `Real` (`"real"`) or `HostManaged` (`"host_managed"`):
+  `ProviderInfo::host_managed` fixes `id = "host_managed"`
+  (`ProviderInfo::HOST_MANAGED_ID`), `is_default = false` and `can_edit = false`,
+  never substituting `harness_id` as a provider id. A `cli_recipe` entry with
+  `provider_kind` = `host_managed` returns `ModelCatalog::readonly` with
+  `readonly_reason::HOST_MANAGED_DESTINATION` (`host_managed_destination`), while
+  `real` recipes return `ModelCatalog::customizable`. `ModelCatalog` carries
+  `harness_id` (set by hub `list_models` to the manifest entry id), `default_provider`,
+  `default_model` and `dropped_count`. `ModelCatalog::sanitized` filters unsafe
+  provider, model, API and URL strings before NSHM (keeping a valid gateway path and
+  query in a safe base URL); `safe_catalog_*` helpers are crate-private. Sanitization
+  drops unsafe or kind-mismatched providers (`Real` cannot use id `host_managed`;
+  `HostManaged` must use id `host_managed`) and providers with empty model lists,
+  clears unsafe optional display strings to `None`, forces `HostManaged`
+  `is_default`/`can_edit` to `false` (`can_edit = customizable && kind == Real` on
+  construction), keeps `default_provider` only for a surviving `Real` provider
+  (falling back to a surviving `Real` `is_default` provider, else `None`) and
+  `default_model` only for a surviving model (falling back to a surviving
+  `is_default` model, else `None`), and reports only the `dropped_count` count (no
+  dropped names or values). `Session::advertised_models` (default `Ok(Vec::new())`)
+  and `Session::current_model` (default `Ok(None)`) read open-session model
+  listings independently of headless `list_models`; NSHM projects them as
+  `session.advertisedModels()` and `session.currentModel()`. Codex
   `codex_model_list` reads `modelProvider/list` plus paginated `model/list`, with a
   `-32601` fallback to `config/read`; provider IDs come from the host and no synthetic
-  `codex` provider is emitted. A provider whose sanitized model list is empty is
-  omitted from the catalog view.
+  `codex` provider is emitted.
 - **Adaptation status honesty.** `AdaptationView` rows are one per manifest entry
   in manifest order, each with `profileBindings` rows in `(binding, profile)`
-  manifest order, `supportedProfiles`, `catalogAvailable` and `catalogSource`;
+  manifest order, `supportedProfiles`, `catalogAvailable`, `catalogSource`,
+  `catalogTier` and `catalogReason`;
   fixed status/reason literals are `ready`, `unadapted`, `probe_failed` and
   `none`, `not_installed`, `untrusted_file`, `discovery_probe_failed`,
   `driver_not_registered` (no `partial`, no probe payloads or host details).
@@ -495,9 +589,25 @@ fixture test plans and raw measurement logs live with the code or local evidence
   all-`Unobserved` metadata, registered rows stay `Ready` when verified, host
   `supported_profiles` contains only registered+admitted profiles, and host
   `status` is `Ready` when any row is `Ready`; `AdaptationStatus::Ready` never
-  implies all capabilities or profiles are supported. `catalog_available` is true
-  only for a verified host whose catalog binding resolves to a registered driver
-  accepting its source, and `catalog_source` is `Some(source)` exactly then.
+  implies all capabilities or profiles are supported. `catalog_tier` (`CatalogTier`),
+  `catalog_reason` (`Option<CatalogReason>`), `catalog_source` and `catalog_available`
+  are computed in `classify` as follows: unverified discovery gives
+  `(Unavailable, Some(RuntimeUnverified), None)`; verified discovery with a catalog
+  binding whose `source.is_cli()` (`kimi_provider_list`, `opencode_models`,
+  `cli_recipe`) is driver-independent and gives `(Catalog, None, Some(source))`
+  regardless of driver registration or `supports_catalog`; a driver-source catalog
+  binding with a registered driver accepting the source via `supports_catalog` OR
+  non-empty `catalog.recipes` gives `(source.tier(), None, Some(source))` — so
+  `dsh_dump_config` reports `DefaultOnly` (`default_only`) — while otherwise giving
+  `(Unavailable, Some(SourceUnsupported), None)` if the driver is registered or
+  `(Unavailable, Some(DriverNotRegistered), None)` if it is not. Verified entries
+  without a catalog binding give `(SessionAdvertised, Some(NoRecipe), None)` when a
+  registered binding driver has `advertises_session_models()`, else
+  `(Unavailable, Some(ProtocolHasNoListing), None)` when one has
+  `protocol_has_no_listing()`, else `(Unavailable, Some(NoRecipe), None)`.
+  `catalog_available` (`AdaptationView.catalogAvailable`) is derived strictly as
+  `catalog_tier == CatalogTier::Catalog`, and `catalog_source` is `None` for
+  `unavailable` and `session_advertised` tiers.
   `Unobserved` is declared but unconfirmed, never a failure: hard probe failures
   remain `ProbeFailed` / `discovery_probe_failed`, untrusted files remain
   `ProbeFailed` / `untrusted_file`, and probe refusals remain `Refused`. A
@@ -582,7 +692,12 @@ fixture test plans and raw measurement logs live with the code or local evidence
   NDJSON bounds, outer-status yield selection, exit mapping or reclaim behavior
   updates the driver, fixture and regression tests, conformance handling, public
   docs, the ADRs and this page together.
-- Changing catalog recipes or `Driver::list_models` updates the host catalog
-  table, docs-drift guard and this page. Dependency and toolchain pins remain in
+- Changing catalog recipes (`CatalogSource`, `CliRecipe` or `CatalogBinding.recipes`),
+  `CatalogTier`/`CatalogReason`, `ProviderKind`, `ModelCatalog`/`ProviderInfo`/
+  `ModelInfo` fields or sanitization, `Driver::supports_catalog`/`list_models` or
+  `Session::advertised_models`/`current_model` (and their NSHM projections) updates
+  the host catalog table, catalog refusal message contract, public docs, crate
+  READMEs, Workbench spec if the UI consumes the change, docs-drift guard and this
+  page. Dependency and toolchain pins remain in
   declaring manifests; this page names the manifest source rather than copying
   exact versions.

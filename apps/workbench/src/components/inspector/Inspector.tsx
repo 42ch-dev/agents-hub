@@ -19,6 +19,8 @@ import {
   categoryLabel,
   categoryTextStyle,
   categoryToneStyle,
+  catalogReasonLabel,
+  catalogTierLabel,
   hostAuthLabel,
   hostAuthTextStyle,
   hostAuthToneStyle,
@@ -262,6 +264,31 @@ export function Inspector(props: { store: WorkbenchStore }) {
       : t("policy.selectRuntime");
   }
 
+  function inspectorDefaultModelText(): string {
+    const catalog = store.catalog();
+    if (!catalog) return t("catalog.notProvided");
+    const model = catalog.defaultModel ?? "";
+    const provider = catalog.defaultProvider ?? "";
+    if (provider && model) return `${provider}/${model}`;
+    return model || t("catalog.notProvided");
+  }
+
+  function inspectorSessionModelsText(): string | null {
+    const current = store.sessionCurrentModel();
+    const advertised = store.sessionAdvertisedModels();
+    if (!current && advertised.length === 0) return null;
+    const parts: string[] = [];
+    if (current) {
+      parts.push(`${t("inspector.sessionCurrentModel")}: ${current.modelId}`);
+    }
+    if (advertised.length > 0) {
+      parts.push(
+        `${t("inspector.sessionAdvertisedModels")}: ${advertised.map((m) => m.modelId).join(", ")}`,
+      );
+    }
+    return parts.join(" · ");
+  }
+
   function probeTooltip(): JSX.Element | undefined {
     if (!selected()) {
       return (
@@ -440,6 +467,32 @@ export function Inspector(props: { store: WorkbenchStore }) {
             <Text testID="selected-adaptation-copy" style={styles.body}>
               {adaptationCopy(effectiveAdaptationStatus() ?? "", effectiveAdaptationReason())}
             </Text>
+            <If when={selectedAdaptationRow()}>
+              {(adaptation) => (
+                <>
+                  <Text testID="inspector-catalog-tier" style={styles.body}>
+                    {`${t("inspector.catalogTier")}: ${catalogTierLabel(adaptation().catalogTier)}`}
+                  </Text>
+                  <If when={catalogReasonLabel(adaptation().catalogReason) !== ""}>
+                    {() => (
+                      <Text style={styles.muted}>
+                        {`${t("inspector.catalogReason")}: ${catalogReasonLabel(adaptation().catalogReason)}`}
+                      </Text>
+                    )}
+                  </If>
+                </>
+              )}
+            </If>
+            <Text testID="inspector-default-model" style={styles.body}>
+              {t("inspector.defaultModel", { model: inspectorDefaultModelText() })}
+            </Text>
+            <If when={inspectorSessionModelsText()}>
+              {(text) => (
+                <Text testID="inspector-session-models" style={styles.body}>
+                  {text()}
+                </Text>
+              )}
+            </If>
           </View>
         )}
       </If>

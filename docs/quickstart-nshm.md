@@ -64,11 +64,11 @@ Opening a profile whose driver feature is disabled rejects with `UNSUPPORTED` an
 
 Use these methods to inspect a host before you open a session:
 
-- `await hub.discover()` returns `DiscoveryView` with opaque `runtimes` (`{ handle, entry }`), `notInstalled`, `probeFailed`, `untrusted`, `adaptations`, and `spellings`. Executable paths never cross the boundary.
+- `await hub.discover()` returns `DiscoveryView` with opaque `runtimes` (`{ handle, entry }`), `notInstalled`, `probeFailed`, `untrusted`, `adaptations`, and `spellings`. Each `AdaptationView` row in `adaptations` includes `catalogAvailable`, `catalogSource`, `catalogTier`, and `catalogReason`. Executable paths never cross the boundary.
 - `hub.inspectProfile(runtime, profile)` is synchronous and returns `ProfileBindingView`. Use it to read `capabilities`, `support`, `pureReasoningSupport`, `structuredShotSupport`, `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`.
 - `await hub.probeFor(runtime, profile)` performs the driver handshake without sending a prompt and returns `ProbeView` (`driver`, `profile`, `negotiated`, `support`, `hostAuth`, `handshakeMs`, and related capability fields).
 - `await hub.runOnce(runtime, contract, request, onFrame?)` opens a session, runs one turn streaming sanitized frames, and always closes the session, returning `RunOnceResultView` (`{ outcome, proof }`).
-- `await hub.listModels(runtime)` returns the host-level read-only `ModelCatalogView` (`providers`, `source`, `customizable`, optional `readonlyReason`) independently of the active profile.
+- `await hub.listModels(runtime)` returns the host-level `ModelCatalogView` (`providers`, `source`, `customizable`, `readonlyReason`, `harnessId`, `defaultProvider`, `defaultModel`, `droppedCount`) independently of the active profile.
 
 Use optional `ContractView.binding` when a host declares more than one binding for the same profile (for example, `dsh` declares `"agentic"` over `native_sdk` and `"acp"` as a fallback).
 
@@ -104,8 +104,63 @@ On non-agentic profiles, `"allowAll"`, `resume`, and `mcpServers` throw `INVALID
 
 - It is admitted on `agentic` and `structured_shot` and throws `INVALID_INPUT` on `pure_reasoning`.
 - It requires `supportsModelSelection` on the binding row, which is true for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`.
-- An omitted `provider` uses the runtime default. A supplied `provider` must be an exact catalog provider ID and requires `supportsModelProvider` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`).
+- An omitted `provider` uses the runtime default provider. Supply `provider` only when `supportsModelProvider` on the binding row is true (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`) and the host catalog lists that provider ID as a real provider (`ProviderView.kind === "real"`). Unsafe provider strings fail kernel `safe_catalog_name` validation with `INVALID_INPUT`; drivers without `supportsModelProvider` throw `UNSUPPORTED`.
+- Never pass `"host_managed"` or `runtime.entry` (`harnessId`) as `provider` for a `host_managed` catalog row: `host_managed` is the host account's single fixed destination (`id: "host_managed"`, `canEdit: false`, `isDefault: false`), not a selectable provider ID.
+- Provider overrides are independent of `customizable`: a loaded `catalog` or `default_only` catalog (`catalogTier` `"catalog"` or `"default_only"`) without refusal supplies `provider` when it lists that `kind === "real"` ID (never `host_managed`/`harnessId`), including a read-only catalog (`customizable: false`, e.g. `codex`) or `dsh` `default_only`. With no catalog binding, a `session_advertised`/`unavailable` `catalogTier`, or no known surviving real provider ID, pass only `{ modelId }` (omit `provider` so the runtime default provider applies) when `supportsModelSelection` is true, or omit `model` for the runtime default model and provider. `api`/`baseUrl` overrides in the workbench remain gated by `customizable && customize()`.
 - Codex catalogs list real host provider IDs through `modelProvider/list` and paginated `model/list`, with a `-32601` fallback to `config/read`.
+
+## Read model catalogs and session models
+
+Read `catalogTier` and `catalogReason` on the runtime's `AdaptationView` row (from
+`hub.discover()`) before or alongside `hub.listModels(runtime)`:
+
+- `catalogTier` is `"catalog"`, `"default_only"`, `"session_advertised"`, or `"unavailable"`. `catalogReason` is `null` when a catalog source applies, or `"no_recipe"`, `"driver_not_registered"`, `"source_unsupported"`, `"runtime_unverified"`, or `"protocol_has_no_listing"`.
+- `catalogAvailable` is `true` exactly when discovery is verified and `catalogTier === "catalog"`. CLI sources (`kimi_provider_list`, `opencode_models`, `cli_recipe`) run through hub CLI execution and are driver-independent for `catalogTier`/`catalogAvailable`; `cli_recipe` never depends on the binding driver.
+- `pi` binds `pi_rpc_available_models` on `agentic` (accepted by `pi-rpc`, returning a customizable catalog with `recipes` fallback), and `dsh` binds `dsh_dump_config` on `agentic` (accepted by `dsh`, returning a customizable default-destination catalog). `dsh_dump_config` has tier `default_only` and reports `catalogTier: "default_only"`, `catalogReason: null`, and `catalogAvailable: false`, but `hub.listModels(runtime)` still resolves for it with `defaultProvider`/`defaultModel` (and the workbench loads and renders that default destination without an `UNSUPPORTED` banner; only `catalogAvailable === false` outside `default_only` skips `listModels`).
+
+When `hub.listModels(runtime)` cannot read a headless catalog, it rejects with an
+`UNSUPPORTED` error whose `message` is `model catalog is <tier> (<reason>)` (for
+example `"model catalog is unavailable (no_recipe)"`,
+`"model catalog is unavailable (driver_not_registered)"`,
+`"model catalog is unavailable (source_unsupported)"`, or
+`"model catalog is session_advertised (no_recipe)"`). Use `AgentsHub.parseRefusal`
+to branch on `refusal.code === "UNSUPPORTED"`, then fall back by tier:
+
+- `session_advertised`: open an admitted session and call `await session.advertisedModels()` (resolves to `ModelView[]`) and `await session.currentModel()` (resolves to `ModelView | null`). Both methods reject on a session/protocol refusal or after session disposal, so treat refusals as best-effort misses.
+- `default_only`: for `dsh` `hub.listModels` resolves directly with `defaultProvider`/`defaultModel` and its real provider row; only if `listModels` itself refuses, fall back to default config information or a manual `{ modelId }` override when `supportsModelSelection` is true.
+- `unavailable`: offer a manual `{ modelId }` override (and `provider` only when a loaded `catalog`/`default_only` catalog supplies a known real provider ID) when `supportsModelSelection` is true.
+
+`ModelCatalogView.providers` rows (`ProviderView`) expose `id`, `models`
+(`ModelView[]`), `kind` (`"real"` or `"host_managed"`), `displayName`, `providerType`,
+`baseUrl`, `isDefault`, and `canEdit`. `ModelView` entries carry `modelId`, `api`,
+`baseUrl`, `displayName`, `description`, `isDefault`, `contextWindow`,
+`maxOutputTokens`, `capabilities`, `inputModalities`, `reasoningEfforts`,
+`defaultReasoningEffort`, `serviceTiers`, and `upgrade`. `defaultProvider` never
+contains a `host_managed` ID, and `droppedCount` is only the sanitized count of
+providers and models removed by kernel sanitization — dropped values never cross
+the boundary.
+
+```ts
+import { AgentsHub } from "agents-hub";
+
+const models = await hub.listModels(runtime).catch((error) => {
+  const refusal = AgentsHub.parseRefusal(error);
+  if (refusal?.code === "UNSUPPORTED") {
+    console.warn("catalog refusal:", refusal.message); // model catalog is <tier> (<reason>)
+    return null;
+  }
+  throw error;
+});
+
+const session = await hub.openSession(runtime, { profile: "agentic", timeoutMs: 60_000 });
+try {
+  const advertised = await session.advertisedModels().catch(() => []);
+  const current = await session.currentModel().catch(() => null);
+  console.log("catalog:", models?.defaultModel ?? null, "session models:", advertised.length, current?.modelId);
+} finally {
+  await session.close();
+}
+```
 
 ## Stream frames and handle refusals
 

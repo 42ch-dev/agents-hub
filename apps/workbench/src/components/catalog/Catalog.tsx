@@ -3,7 +3,13 @@ import { Button, Input } from "nsh/base";
 import type { JSX } from "nsh/jsx-runtime";
 import { t } from "nsh/i18n";
 import type { DestinationView, ModelCatalogView, ModelView, ProviderView } from "agents-hub";
-import { adaptationCopy, selectionAdaptationFor } from "../../helpers/capabilities";
+import {
+  adaptationCopy,
+  catalogReasonLabel,
+  catalogTierLabel,
+  providerKindLabel,
+  selectionAdaptationFor,
+} from "../../helpers/capabilities";
 import {
   catalogDestination,
   catalogReadonlyCopy,
@@ -39,7 +45,22 @@ function CatalogModelRow(props: {
   };
   const detail = () => {
     const entry = props.model();
-    return `${entry.modelId}${entry.api ? ` · ${entry.api}` : ""}${entry.baseUrl ? ` · ${entry.baseUrl}` : ""}`;
+    const title = entry.displayName ? `${entry.displayName} (${entry.modelId})` : entry.modelId;
+    return `${title}${entry.api ? ` · ${entry.api}` : ""}${entry.baseUrl ? ` · ${entry.baseUrl}` : ""}`;
+  };
+  const metaText = () => {
+    const entry = props.model();
+    const parts: string[] = [];
+    if (entry.isDefault) parts.push(t("catalog.defaultModel", { model: entry.modelId }));
+    if (entry.contextWindow !== null && entry.contextWindow !== undefined) {
+      parts.push(t("catalog.modelMeta.contextWindow", { tokens: entry.contextWindow }));
+    }
+    if (entry.capabilities.length > 0) {
+      parts.push(
+        t("catalog.modelMeta.capabilities", { capabilities: entry.capabilities.join(", ") }),
+      );
+    }
+    return parts.join(" · ");
   };
   return (
     <View testID="catalog-model-row" style={styles.catalogModelRowWrap}>
@@ -60,9 +81,14 @@ function CatalogModelRow(props: {
         disabledStyle={styles.disabledStyle}
         onPress={() => props.selectDestination(destination(), props.providerIndex)}
       >
-        <Text style={[styles.catalogRowText, selectedModel() && styles.catalogRowTextSelected]}>
-          {detail()}
-        </Text>
+        <View style={styles.catalogDestination}>
+          <Text style={[styles.catalogRowText, selectedModel() && styles.catalogRowTextSelected]}>
+            {detail()}
+          </Text>
+          <If when={metaText() !== ""}>
+            {() => <Text style={styles.muted}>{metaText()}</Text>}
+          </If>
+        </View>
         <If when={selectedModel()}>
           {() => (
             <Text
@@ -88,6 +114,17 @@ function CatalogProviderRow(props: {
   const selected = () => props.selected();
   const label = () =>
     `${props.provider().id} · ${t("catalog.modelCount", { count: props.count() })}`;
+  const title = () => {
+    const provider = props.provider();
+    return provider.displayName ? `${provider.displayName} (${provider.id})` : provider.id;
+  };
+  const metaText = () => {
+    const provider = props.provider();
+    const kind = providerKindLabel(provider.kind);
+    return provider.isDefault
+      ? `${kind} · ${t("catalog.defaultProvider", { provider: provider.id })}`
+      : kind;
+  };
   return (
     <Button
       testID={`catalog-provider-${props.provider().id}`}
@@ -99,11 +136,19 @@ function CatalogProviderRow(props: {
       disabledStyle={styles.disabledStyle}
       onPress={props.onSelect}
     >
-      <Text
-        style={[styles.catalogRowText, selected() && styles.catalogRowTextSelected]}
-      >
-        {props.provider().id}
-      </Text>
+      <View style={styles.catalogDestination}>
+        <Text
+          style={[styles.catalogRowText, selected() && styles.catalogRowTextSelected]}
+        >
+          {title()}
+        </Text>
+        <Text
+          testID={`catalog-provider-kind-${props.provider().id}`}
+          style={styles.muted}
+        >
+          {metaText()}
+        </Text>
+      </View>
       <Text
         style={[
           styles.catalogProviderCount,
@@ -129,21 +174,18 @@ export function Catalog(props: { store: WorkbenchStore }) {
   const currentMode = () => store.mode();
   const selectedAdaptationRow = () => selectionAdaptationFor(store.discovery(), store.selected());
   const hostCatalogAvailable = () =>
-    selectedRuntime() !== null && selectedAdaptationRow()?.catalogAvailable !== false;
+    selectedRuntime() !== null &&
+    (selectedAdaptationRow()?.catalogAvailable !== false ||
+      selectedAdaptationRow()?.catalogTier === "default_only");
   const inputsEditable = () => store.inputsEditable();
   const catalogUnsupported = () =>
     store.catalogRefusal()?.code === "UNSUPPORTED" ||
-    (selectedRuntime() !== null && selectedAdaptationRow()?.catalogAvailable === false);
+    (selectedRuntime() !== null &&
+      selectedAdaptationRow()?.catalogAvailable === false &&
+      selectedAdaptationRow()?.catalogTier !== "default_only");
   const catalogDisabled = () => !hostCatalogAvailable() || catalogUnsupported();
   const catalogSourceLabel = () =>
     store.catalog()?.source ?? selectedAdaptationRow()?.catalogSource ?? null;
-  const destinationInputsDisabled = () =>
-    !inputsEditable() ||
-    catalogDisabled() ||
-    store.sessionOpen() ||
-    store.opening() ||
-    store.closing();
-
   function providerEntries() {
     const current = store.catalog();
     return current ? filteredCatalogProviderEntries(current, catalogQuery()) : [];
@@ -204,15 +246,44 @@ export function Catalog(props: { store: WorkbenchStore }) {
 
   function catalogStatusLabel(): string {
     if (selectedRuntime() === null) return t("catalog.statusUnavailable");
+    const tier = selectedAdaptationRow()?.catalogTier;
+    if (tier === "default_only" || tier === "session_advertised" || tier === "unavailable")
+      return catalogTierLabel(tier);
     if (catalogUnsupported()) return t("catalog.statusUnsupported");
     return t("catalog.statusReady");
   }
 
+  function catalogStatusTone(): "warn" | "bad" | "good" {
+    if (selectedRuntime() === null) return "warn";
+    const tier = selectedAdaptationRow()?.catalogTier;
+    if (tier === "default_only" || tier === "session_advertised" || tier === "unavailable")
+      return "warn";
+    return catalogUnsupported() ? "bad" : "good";
+  }
+
   function targetSource(): string {
-    if (store.customize() && store.override() !== null) return t("catalog.sourceCustomize");
+    if (store.override() !== null) {
+      return store.customize() ? t("catalog.sourceCustomize") : t("catalog.sourceManual");
+    }
     if (currentMode() === "loopback") return t("catalog.sourceLoopback");
-    if (store.catalog() && store.catalog()?.customizable !== true) return t("catalog.sourceReadonly");
+    if (store.catalog() === null) return t("catalog.sourceManual");
+    if (store.catalog()?.customizable !== true) return t("catalog.sourceReadonly");
     return t("catalog.sourceCatalog");
+  }
+
+  function catalogReasonText(): string {
+    const adaptation = selectedAdaptationRow();
+    const reason = adaptation ? catalogReasonLabel(adaptation.catalogReason) : "";
+    if (reason) return reason;
+    return catalogUnsupported() ? t("catalog.unsupported") : "";
+  }
+
+  function catalogDefaultText(current: ModelCatalogView): string {
+    return `${t("catalog.defaultProvider", {
+      provider: current.defaultProvider || t("catalog.notProvided"),
+    })} · ${t("catalog.defaultModel", {
+      model: current.defaultModel || t("catalog.notProvided"),
+    })}`;
   }
 
   function targetSummaryText(): string {
@@ -248,7 +319,10 @@ export function Catalog(props: { store: WorkbenchStore }) {
         />
       );
     }
-    if (selectedAdaptationRow()?.catalogAvailable === false) {
+    if (
+      selectedAdaptationRow()?.catalogAvailable === false &&
+      selectedAdaptationRow()?.catalogTier !== "default_only"
+    ) {
       return (
         <CopyTooltip
           title={() => t("catalog.refreshUnavailable")}
@@ -260,7 +334,13 @@ export function Catalog(props: { store: WorkbenchStore }) {
   }
 
   return (
-    <View testID="catalog-card" style={[styles.card, catalogDisabled() && styles.cardDisabled]}>
+    <View
+      testID="catalog-card"
+      style={[
+        styles.card,
+        catalogDisabled() && !store.hasEditableDestination() && styles.cardDisabled,
+      ]}
+    >
       <View style={styles.headerRow}>
         <View>
           <View style={styles.row}>
@@ -268,9 +348,9 @@ export function Catalog(props: { store: WorkbenchStore }) {
             <View
               style={[
                 styles.tag,
-                selectedRuntime() === null
+                catalogStatusTone() === "warn"
                   ? styles.tagWarn
-                  : catalogUnsupported()
+                  : catalogStatusTone() === "bad"
                     ? styles.tagBad
                     : styles.tagGood,
               ]}
@@ -279,9 +359,9 @@ export function Catalog(props: { store: WorkbenchStore }) {
                 testID="catalog-status"
                 style={[
                   styles.tagText,
-                  selectedRuntime() === null
+                  catalogStatusTone() === "warn"
                     ? styles.tagTextWarn
-                    : catalogUnsupported()
+                    : catalogStatusTone() === "bad"
                       ? styles.tagTextBad
                       : styles.tagTextGood,
                 ]}
@@ -293,8 +373,29 @@ export function Catalog(props: { store: WorkbenchStore }) {
           <If when={catalogSourceLabel() && !catalogUnsupported() ? catalogSourceLabel() : null}>
             {(source) => (
               <Text testID="catalog-source" style={styles.muted}>
-                {t("catalog.source", { source: source() })}
+                {t(
+                  store.catalog()?.customizable === true
+                    ? "catalog.sourceCustomizable"
+                    : "catalog.source",
+                  { source: source() },
+                )}
               </Text>
+            )}
+          </If>
+          <If when={selectedAdaptationRow()}>
+            {(adaptation) => (
+              <View style={styles.catalogDestination}>
+                <Text testID="catalog-tier" style={styles.body}>
+                  {catalogTierLabel(adaptation().catalogTier)}
+                </Text>
+                <If when={catalogReasonText()}>
+                  {(reason) => (
+                    <Text testID="catalog-reason" style={styles.muted}>
+                      {reason()}
+                    </Text>
+                  )}
+                </If>
+              </View>
             )}
           </If>
         </View>
@@ -433,62 +534,116 @@ export function Catalog(props: { store: WorkbenchStore }) {
         <Text testID="catalog-destination-info" style={styles.muted}>
           {destinationInfoText(store.effectiveConsent())}
         </Text>
+        <If when={store.catalog()}>
+          {(current) => (
+            <Text testID="catalog-default-destination" style={styles.muted}>
+              {catalogDefaultText(current())}
+            </Text>
+          )}
+        </If>
+        <If when={(store.catalog()?.droppedCount ?? 0) > 0}>
+          {() => (
+            <Text testID="catalog-dropped-count" style={styles.warningText}>
+              {t("catalog.droppedCount", { count: store.catalog()?.droppedCount ?? 0 })}
+            </Text>
+          )}
+        </If>
       </View>
-      <If when={inputsEditable()}>
+      <If when={store.hasEditableDestination() || inputsEditable()}>
         {() => (
           <View style={styles.entryRow}>
-            <View style={styles.fieldRow}>
-              <View style={styles.field}>
-                <Text style={styles.label}>{t("catalog.provider")}</Text>
-                <Input
-                  testID="consent-provider"
-                  value={store.effectiveConsent().provider}
-                  disabled={destinationInputsDisabled()}
-                  onChange={(event) => store.editDestination("provider", event.value)}
-                  placeholder={t("catalog.providerPlaceholder")}
-                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
-                  disabledStyle={styles.disabledInput}
-                />
-              </View>
-              <View style={styles.field}>
-                <Text style={styles.label}>{t("catalog.modelId")}</Text>
-                <Input
-                  testID="consent-modelId"
-                  value={store.effectiveConsent().modelId}
-                  disabled={destinationInputsDisabled()}
-                  onChange={(event) => store.editDestination("modelId", event.value)}
-                  placeholder={t("catalog.modelIdPlaceholder")}
-                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
-                  disabledStyle={styles.disabledInput}
-                />
-              </View>
-            </View>
-            <View style={styles.fieldRow}>
-              <View style={styles.field}>
-                <Text style={styles.label}>{t("catalog.api")}</Text>
-                <Input
-                  testID="consent-api"
-                  value={store.effectiveConsent().api}
-                  disabled={destinationInputsDisabled()}
-                  onChange={(event) => store.editDestination("api", event.value)}
-                  placeholder={t("catalog.notProvided")}
-                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
-                  disabledStyle={styles.disabledInput}
-                />
-              </View>
-              <View style={styles.field}>
-                <Text style={styles.label}>{t("catalog.baseUrl")}</Text>
-                <Input
-                  testID="consent-baseUrl"
-                  value={store.effectiveConsent().baseUrl}
-                  disabled={destinationInputsDisabled()}
-                  onChange={(event) => store.editDestination("baseUrl", event.value)}
-                  placeholder={t("catalog.notProvided")}
-                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
-                  disabledStyle={styles.disabledInput}
-                />
-              </View>
-            </View>
+            <If
+              when={
+                store.destinationFieldEditable("provider") ||
+                store.destinationFieldEditable("modelId")
+              }
+            >
+              {() => (
+                <View style={styles.fieldRow}>
+                  <If when={store.destinationFieldEditable("provider")}>
+                    {() => (
+                      <View style={styles.field}>
+                        <Text style={styles.label}>{t("catalog.provider")}</Text>
+                        <Input
+                          testID="consent-provider"
+                          value={store.effectiveConsent().provider}
+                          disabled={!store.destinationFieldEditable("provider")}
+                          onChange={(event) =>
+                            store.editDestination("provider", event.value)
+                          }
+                          placeholder={t("catalog.providerPlaceholder")}
+                          style={styles.input}
+                          disabledStyle={styles.disabledInput}
+                        />
+                      </View>
+                    )}
+                  </If>
+                  <If when={store.destinationFieldEditable("modelId")}>
+                    {() => (
+                      <View style={styles.field}>
+                        <Text style={styles.label}>{t("catalog.modelId")}</Text>
+                        <Input
+                          testID="consent-modelId"
+                          value={store.effectiveConsent().modelId}
+                          disabled={!store.destinationFieldEditable("modelId")}
+                          onChange={(event) =>
+                            store.editDestination("modelId", event.value)
+                          }
+                          placeholder={t("catalog.modelIdPlaceholder")}
+                          style={styles.input}
+                          disabledStyle={styles.disabledInput}
+                        />
+                      </View>
+                    )}
+                  </If>
+                </View>
+              )}
+            </If>
+            <If
+              when={
+                store.destinationFieldEditable("api") ||
+                store.destinationFieldEditable("baseUrl")
+              }
+            >
+              {() => (
+                <View style={styles.fieldRow}>
+                  <If when={store.destinationFieldEditable("api")}>
+                    {() => (
+                      <View style={styles.field}>
+                        <Text style={styles.label}>{t("catalog.api")}</Text>
+                        <Input
+                          testID="consent-api"
+                          value={store.effectiveConsent().api}
+                          disabled={!store.destinationFieldEditable("api")}
+                          onChange={(event) => store.editDestination("api", event.value)}
+                          placeholder={t("catalog.notProvided")}
+                          style={styles.input}
+                          disabledStyle={styles.disabledInput}
+                        />
+                      </View>
+                    )}
+                  </If>
+                  <If when={store.destinationFieldEditable("baseUrl")}>
+                    {() => (
+                      <View style={styles.field}>
+                        <Text style={styles.label}>{t("catalog.baseUrl")}</Text>
+                        <Input
+                          testID="consent-baseUrl"
+                          value={store.effectiveConsent().baseUrl}
+                          disabled={!store.destinationFieldEditable("baseUrl")}
+                          onChange={(event) =>
+                            store.editDestination("baseUrl", event.value)
+                          }
+                          placeholder={t("catalog.notProvided")}
+                          style={styles.input}
+                          disabledStyle={styles.disabledInput}
+                        />
+                      </View>
+                    )}
+                  </If>
+                </View>
+              )}
+            </If>
           </View>
         )}
       </If>

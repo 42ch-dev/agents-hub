@@ -123,9 +123,65 @@ On non-agentic profiles, `AllowAll`, `resume`, and MCP servers return `INVALID_I
 ## Set timeouts and models
 
 - `SessionOptions.timeout` is the sole overall turn deadline for hub, Native Shell, and direct `Driver::open` calls. Use `.with_timeout(Some(Duration::from_secs(120)))`. Zero or unrepresentable durations return `INVALID_INPUT`. Any positive `Duration` is accepted with no fixed upper cap. Drivers keep separate protocol-step budgets for handshake, cancel, and close. `StructuredShotTask` has no per-task deadline field.
-- `SessionOptions.model` is `Option<ModelSelection>`. Build one with `ModelSelection::new(model_id).with_provider(Some("catalog-provider".to_owned()))`. An omitted provider (`None`) selects the runtime default.
-- Model selection is admitted on `agentic` and `structured_shot` and rejected with `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` to be true, which holds for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`. A provider override also requires `supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`).
-- A provider override must be an exact catalog provider ID. Unsafe or malformed catalog names return `INVALID_INPUT` at admission; unknown provider IDs are deferred to driver-side handling. Codex catalogs query `modelProvider/list` and paginated `model/list`, falling back once to `config/read` on `-32601`. Provider IDs always come from the host.
+- `SessionOptions.model` is `Option<ModelSelection>`. Build one with `ModelSelection::new(model_id)` or `ModelSelection::new(model_id).with_provider(Some("catalog-provider".to_owned()))`. An omitted provider (`None`) selects the runtime default provider.
+- Model selection is admitted on `agentic` and `structured_shot` and rejected with `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` (`supports_model_selection` on `ProfileBindingAdaptation`) to be true, which holds for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`. A provider override also requires `supports_model_provider()` (`supports_model_provider` on the binding row), which holds only for `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`; other drivers return `UNSUPPORTED`.
+- Supply `provider` only when `supports_model_provider()` is true and the host catalog lists that provider ID as a real provider (`ProviderKind::Real` / `kind: "real"`). Admission checks the provider name with `safe_catalog_name` rules and returns `INVALID_INPUT` for unsafe or malformed strings; unknown provider IDs are deferred to driver-side handling. Never pass `"host_managed"` or the manifest entry ID (`harness_id`) as `provider`: `host_managed` (`ProviderKind::HostManaged`) is the host account's fixed destination (`id: "host_managed"`, `can_edit: false`), not a caller-selectable provider.
+- `provider` overrides do not depend on `ModelCatalog.customizable`: a loaded `catalog` or `default_only` catalog (`catalog_tier` `"catalog"` or `"default_only"`) without refusal supplies `provider` when it lists that `ProviderKind::Real` ID (never `host_managed`/`harness_id`), including read-only catalogs (`customizable: false`, e.g. `codex`) and `dsh` `default_only`. When the host has no catalog or a `session_advertised`/`unavailable` `catalog_tier` (or no known surviving real provider ID), pass `ModelSelection::new(model_id)` (omit `provider`) when `supports_model_selection()` is true so the runtime picks its provider, or leave `model` as `None` for the runtime default model and provider. Codex catalogs query `modelProvider/list` and paginated `model/list`, falling back once to `config/read` on `-32601`; their provider IDs come from the host.
+
+## Read model catalogs and session models
+
+`hub.list_models(&runtime).await` reads the verified host catalog binding and never
+the active execution profile. For catalog discovery state, call the public
+`agents_hub::classify(&entry, &discovered, &hub)` helper (where `entry` is an `Entry`
+from `hub.manifest()` and `discovered` is the matching `Discovered` candidate) to get
+an `Adaptation` carrying `catalog_available`, `catalog_source`, `catalog_tier`, and
+`catalog_reason`:
+
+- `catalog_tier` (`CatalogTier`) is `Catalog` (`"catalog"`), `DefaultOnly` (`"default_only"`), `SessionAdvertised` (`"session_advertised"`), or `Unavailable` (`"unavailable"`), using the same strings from `CatalogTier::as_str()`.
+- `catalog_reason` (`Option<CatalogReason>`) is `None` when a catalog source applies, or `NoRecipe` (`"no_recipe"`), `DriverNotRegistered` (`"driver_not_registered"`), `SourceUnsupported` (`"source_unsupported"`), `RuntimeUnverified` (`"runtime_unverified"`), or `ProtocolHasNoListing` (`"protocol_has_no_listing"`).
+- `catalog_available` is `true` exactly when discovery is verified and `catalog_tier == CatalogTier::Catalog`. `cli_recipe` (and the other `CatalogSource::is_cli()` sources, `kimi_provider_list` and `opencode_models`) is executed by the hub without a driver, so it reaches `Catalog` and `catalog_available: true` regardless of driver `supports_catalog`. `pi` binds `pi_rpc_available_models` on `agentic` (accepted by `pi-rpc`, which returns a customizable catalog, with `--list-models` `recipes` fallback), and `dsh` binds `dsh_dump_config` on `agentic` (accepted by `dsh`, which returns a customizable default-destination catalog). Because `dsh_dump_config` maps to `CatalogTier::DefaultOnly`, its adaptation reports `catalog_tier: default_only`, `catalog_reason: None`, and `catalog_available: false` — yet `hub.list_models(&runtime)` still returns that default-destination catalog (`default_provider`/`default_model`) rather than skipping or refusing on tier; consumers load `list_models` for `catalog_available` or `catalog_tier == default_only` (the workbench does the same and renders the default destination without an `UNSUPPORTED` banner). See [supported harnesses](supported-harnesses.md#catalog-recipes-and-availability) for the full recipe table.
+
+When `list_models` cannot serve a headless catalog it returns `Err(Refused)` with
+`error.code == Refusal::Unsupported`, `error.source == None`, and a message of the
+exact form `model catalog is <tier> (<reason>)` (for example,
+`"model catalog is unavailable (no_recipe)"`,
+`"model catalog is unavailable (driver_not_registered)"`,
+`"model catalog is unavailable (source_unsupported)"`, or
+`"model catalog is session_advertised (no_recipe)"`). Non-`UNSUPPORTED` driver or
+CLI failures keep their deterministic refusal codes.
+
+A returned `ModelCatalog` contains:
+
+- `providers: Vec<ProviderInfo>` — each provider has `id`, `models`, `kind` (`ProviderKind::Real` or `ProviderKind::HostManaged`), `display_name`, `provider_type`, `base_url`, `is_default`, and `can_edit` (`can_edit` is true only for `Real` providers when `customizable` is true). Each `ModelInfo` carries `model_id`, `api`, `base_url`, `display_name`, `description`, `is_default`, `context_window`, `max_output_tokens`, `capabilities`, `input_modalities`, `reasoning_efforts`, `default_reasoning_effort`, `service_tiers`, and `upgrade`.
+- `source`, `customizable`, and `readonly_reason` (`Some("runtime_managed_destination")` or `Some("host_managed_destination")` when read-only).
+- `harness_id` (the manifest entry ID, never a fake provider ID), `default_provider` (only a surviving `Real` provider ID or `None`, never a `host_managed` ID), and `default_model` (a surviving model ID or `None`).
+- `dropped_count` — the count of providers/models removed by `ModelCatalog::sanitized`. Only this count is exposed; dropped names, credentials, and host paths never cross the API.
+
+Handle `UNSUPPORTED` catalog refusals and `catalog_tier` without blocking sessions:
+
+1. For `CatalogTier::SessionAdvertised` (or message `model catalog is session_advertised (no_recipe)`), open an admitted session and query `session.advertised_models()` and `session.current_model()`.
+2. For manual overrides on an unbound catalog or read-only catalog, check `supports_model_selection()` / the binding row and pass `ModelSelection::new(model_id)` (omitting `provider`) or a known real provider ID when `supports_model_provider()` is true.
+
+```rust
+use agents_hub::{ModelSelection, Refusal, SessionOptions};
+
+let options = SessionOptions::new(hub.cwd())
+    .with_timeout(Some(std::time::Duration::from_secs(60)))
+    .with_model(Some(ModelSelection::new("my-model"))); // provider omitted -> runtime default
+let session = hub.open_session(&runtime, options).await?;
+let advertised = session.advertised_models().await.unwrap_or_default();
+let current = session.current_model().await.ok().flatten();
+println!("session models={} current={:?}", advertised.len(), current.map(|m| m.model_id));
+let _proof = session.close().await?;
+
+if let Err(error) = hub.list_models(&runtime).await {
+    if error.code == Refusal::Unsupported {
+        // error.message is "model catalog is <tier> (<reason>)"; fall back to
+        // session.advertised_models() or a supports_model_selection() override.
+        eprintln!("catalog tier refusal: {}", error.message);
+    }
+}
+```
 
 ## Stream frames and handle refusals
 

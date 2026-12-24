@@ -9,6 +9,7 @@ import type {
   DiscoveryView,
   FrameView,
   ModelCatalogView,
+  ModelView,
   PermissionMode,
   ProbeView,
   ProfileBindingView,
@@ -35,6 +36,7 @@ import {
   resolveInspectorProfile,
   resolveSpelling,
   selectionAdaptation,
+  selectionAdaptationFor,
 } from "../helpers/capabilities";
 import {
   MAX_FRAMES,
@@ -84,6 +86,8 @@ export interface WorkbenchStore {
   customize: Signal<boolean>;
   sessionOpen: Signal<boolean>;
   sessionInfo: Signal<SessionInfo | null>;
+  sessionAdvertisedModels: Signal<ModelView[]>;
+  sessionCurrentModel: Signal<ModelView | null>;
   opening: Signal<boolean>;
   closing: Signal<boolean>;
   sending: Signal<boolean>;
@@ -97,6 +101,8 @@ export interface WorkbenchStore {
   prompt: Signal<string>;
   effectiveConsent: () => DestinationView;
   inputsEditable: () => boolean;
+  destinationFieldEditable: (field: keyof DestinationView) => boolean;
+  hasEditableDestination: () => boolean;
   customizeError: () => string | null;
   selected: () => Selection | null;
   selectedRuntime: () => RuntimeView | null;
@@ -166,6 +172,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const customize = signal(false);
   const sessionOpen = signal(false);
   const sessionInfo = signal<SessionInfo | null>(null);
+  const sessionAdvertisedModels = signal<ModelView[]>([]);
+  const sessionCurrentModel = signal<ModelView | null>(null);
   const opening = signal(false);
   const closing = signal(false);
   const sending = signal(false);
@@ -201,6 +209,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const setFrames = frames.set;
   const setSessionOpen = sessionOpen.set;
   const setSessionInfo = sessionInfo.set;
+  const setSessionAdvertisedModels = sessionAdvertisedModels.set;
+  const setSessionCurrentModel = sessionCurrentModel.set;
   const setConsent = consent.set;
   const setOverride = override.set;
   const setCatalog = catalog.set;
@@ -221,6 +231,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   let openToken = 0;
   let turnToken = 0;
   let closeToken = 0;
+  let sessionModelsToken = 0;
 
   function effectiveConsent(): DestinationView {
     return override() ?? consent();
@@ -228,6 +239,94 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   function inputsEditable(): boolean {
     return catalog()?.customizable === true && customize();
+  }
+
+  function providerOverrideCatalog(): ModelCatalogView | null {
+    const current = catalog();
+    if (!current || catalogRefusal() !== null) return null;
+    const adaptation = selectionAdaptationFor(discovery(), selected());
+    if (
+      adaptation?.catalogTier !== "catalog" &&
+      adaptation?.catalogTier !== "default_only"
+    ) {
+      return null;
+    }
+    return current.providers.some(
+      (row) => row.kind === "real" && row.id !== "host_managed" && row.id !== current.harnessId,
+    )
+      ? current
+      : null;
+  }
+
+  function forwardableProvider(value: string): string | null {
+    const current = providerOverrideCatalog();
+    const provider = value.trim();
+    if (!current || provider === "") return null;
+    const match = current.providers.find(
+      (row) =>
+        row.kind === "real" &&
+        row.id !== "host_managed" &&
+        row.id !== current.harnessId &&
+        row.id === provider,
+    );
+    return match ? match.id : null;
+  }
+
+  function destinationFieldEditable(field: keyof DestinationView): boolean {
+    if (field === "api" || field === "baseUrl") return inputsEditable();
+    if (field !== "modelId" && field !== "provider") return false;
+    const runtime = selectedRuntime();
+    if (!runtime || sessionOpen() || opening() || closing()) return false;
+    if (mode() !== "real") return false;
+    const currentProfile = profile();
+    if (currentProfile !== "agentic" && currentProfile !== "structured_shot") return false;
+    const binding = bindingForProfile(
+      selectionAdaptationFor(discovery(), selected()),
+      currentProfile,
+      availableBindings().length > 1 ? selectedBinding() : null,
+    );
+    if (binding?.supportsModelSelection !== true) return false;
+    if (field === "modelId") return true;
+    return binding.supportsModelProvider === true && providerOverrideCatalog() !== null;
+  }
+
+  function hasEditableDestination(): boolean {
+    return (
+      destinationFieldEditable("provider") ||
+      destinationFieldEditable("modelId") ||
+      destinationFieldEditable("api") ||
+      destinationFieldEditable("baseUrl")
+    );
+  }
+
+  function clearSessionModels() {
+    sessionModelsToken += 1;
+    setSessionAdvertisedModels([]);
+    setSessionCurrentModel(null);
+  }
+
+  async function loadSessionModels(activeSession: Session) {
+    const token = sessionModelsToken;
+    const stillCurrent = () =>
+      !disposed && token === sessionModelsToken && session === activeSession && sessionOpen();
+    await Promise.all([
+      (async () => {
+        try {
+          const models = await activeSession.advertisedModels?.();
+          if (stillCurrent() && models) setSessionAdvertisedModels(models);
+        } catch {
+          // Session-advertised models are optional; refusals are ignored.
+        }
+      })(),
+      (async () => {
+        try {
+          const current = await activeSession.currentModel?.();
+          if (stillCurrent()) setSessionCurrentModel(current ?? null);
+        } catch {
+          // Current model is optional; refusals are ignored.
+        }
+      })(),
+    ]);
   }
 
   function customizeError(): string | null {
@@ -262,6 +361,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   function resetTarget(nextMode: ExecutionMode) {
     catalogToken += 1;
     probeToken += 1;
+    clearSessionModels();
     setProbing(false);
     setProbe(null);
     setProbeRefusal(null);
@@ -435,7 +535,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (!hub) return;
     if (sessionOpen() || opening() || closing()) return;
     const adaptation = adaptationFor(discovery(), runtime.entry);
-    if (adaptation?.catalogAvailable === false) {
+    if (adaptation?.catalogAvailable === false && adaptation.catalogTier !== "default_only") {
       catalogToken += 1;
       setCatalogLoading(false);
       setCatalog(null);
@@ -507,12 +607,21 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   function toggleCustomize() {
     if (catalog()?.customizable !== true || sessionOpen() || opening() || closing()) return;
-    setCustomize(!customize());
-    setOverride(null);
+    const nextCustomize = !customize();
+    if (!nextCustomize && override() !== null) {
+      const effective = effectiveConsent();
+      const base = consent();
+      setOverride(
+        effective.modelId !== base.modelId || effective.provider !== base.provider
+          ? { ...base, modelId: effective.modelId, provider: effective.provider }
+          : null,
+      );
+    }
+    setCustomize(nextCustomize);
   }
 
   function editDestination(field: keyof DestinationView, value: string) {
-    if (!inputsEditable()) return;
+    if (!destinationFieldEditable(field)) return;
     setOverride({ ...effectiveConsent(), [field]: value });
   }
 
@@ -671,6 +780,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setOutcome(null);
     setReclaim(null);
     setFrames([]);
+    clearSessionModels();
     const requestedProfile = profile();
     const adaptation = adaptationFor(discovery(), runtime.entry);
     const bindingCandidates = bindingsForProfile(adaptation, requestedProfile);
@@ -692,10 +802,9 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       const binding = bindingForProfile(adaptation, requestedProfile, effectiveBindingId);
       const effective = effectiveConsent();
       const modelId = effective.modelId.trim();
-      const provider = effective.provider.trim();
+      const provider = binding?.supportsModelProvider ? forwardableProvider(effective.provider) : null;
       if (binding?.supportsModelSelection && modelId !== "") {
-        contract.model =
-          binding.supportsModelProvider && provider !== "" ? { provider, modelId } : { modelId };
+        contract.model = provider !== null ? { provider, modelId } : { modelId };
       }
     }
     try {
@@ -713,6 +822,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         mode: requestedMode,
       });
       setSessionOpen(true);
+      void loadSessionModels(opened);
     } catch (error) {
       if (!disposed && token === openToken) setOpenRefusal(toRefusal(error));
     } finally {
@@ -811,6 +921,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       const proof = await activeSession.close();
       if (disposed || token !== closeToken) return;
       if (session === activeSession) session = null;
+      clearSessionModels();
       setReclaim(proof);
       setSessionOpen(false);
       setSessionInfo(null);
@@ -834,6 +945,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     openToken += 1;
     turnToken += 1;
     closeToken += 1;
+    sessionModelsToken += 1;
     const activeSession = session;
     const activeHub = hub;
     session = null;
@@ -870,6 +982,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     customize,
     sessionOpen,
     sessionInfo,
+    sessionAdvertisedModels,
+    sessionCurrentModel,
     opening,
     closing,
     sending,
@@ -883,6 +997,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     prompt,
     effectiveConsent,
     inputsEditable,
+    destinationFieldEditable,
+    hasEditableDestination,
     customizeError,
     selected,
     selectedRuntime,

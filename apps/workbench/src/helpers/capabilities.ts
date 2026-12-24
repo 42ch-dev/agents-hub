@@ -2,9 +2,12 @@ import type {
   AdaptationView,
   CapabilitySupport,
   CapabilitySupportView,
+  CatalogReason,
+  CatalogTier,
   DiscoveryView,
   HostAuthStatus,
   ProfileBindingView,
+  ProviderKind,
   PureReasoningSupportView,
   StructuredShotSupportView,
 } from "agents-hub";
@@ -177,6 +180,40 @@ export function bindingForProfile(
   return candidates.find((row) => row.status === "ready") ?? candidates[0];
 }
 
+export function catalogTierLabel(tier: CatalogTier): string {
+  switch (tier) {
+    case "catalog":
+      return t("catalog.tier.catalog");
+    case "default_only":
+      return t("catalog.tier.default_only");
+    case "session_advertised":
+      return t("catalog.tier.session_advertised");
+    case "unavailable":
+      return t("catalog.tier.unavailable");
+  }
+}
+
+export function catalogReasonLabel(reason: CatalogReason | null | undefined): string {
+  switch (reason) {
+    case "no_recipe":
+      return t("catalog.reason.no_recipe");
+    case "driver_not_registered":
+      return t("catalog.reason.driver_not_registered");
+    case "source_unsupported":
+      return t("catalog.reason.source_unsupported");
+    case "runtime_unverified":
+      return t("catalog.reason.runtime_unverified");
+    case "protocol_has_no_listing":
+      return t("catalog.reason.protocol_has_no_listing");
+    default:
+      return "";
+  }
+}
+
+export function providerKindLabel(kind: ProviderKind): string {
+  return kind === "host_managed" ? t("catalog.providerKind.host_managed") : t("catalog.providerKind.real");
+}
+
 export function hostAuthLabel(status: HostAuthStatus): string {
   switch (status) {
     case "ready":
@@ -307,6 +344,8 @@ function bucketAdaptation(
       profileBindings: adaptation?.profileBindings ?? [],
       catalogAvailable: adaptation?.catalogAvailable ?? false,
       catalogSource: adaptation?.catalogSource ?? null,
+      catalogTier: adaptation?.catalogTier ?? "unavailable",
+      catalogReason: adaptation ? (adaptation.catalogReason ?? null) : "no_recipe",
     };
   }
   const fallback = bucket === "untrusted" ? "untrusted_file" : "discovery_probe_failed";
@@ -319,6 +358,8 @@ function bucketAdaptation(
     profileBindings: adaptation?.profileBindings ?? [],
     catalogAvailable: adaptation?.catalogAvailable ?? false,
     catalogSource: adaptation?.catalogSource ?? null,
+    catalogTier: adaptation?.catalogTier ?? "unavailable",
+    catalogReason: adaptation ? (adaptation.catalogReason ?? null) : "no_recipe",
   };
 }
 

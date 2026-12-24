@@ -163,6 +163,8 @@ function readonlyReasonCopy(readonlyReason: string | null): string {
       return t("readonly_reason.fixture_managed_destination");
     case "runtime_managed_destination":
       return t("readonly_reason.runtime_managed_destination");
+    case "host_managed_destination":
+      return t("readonly_reason.host_managed_destination");
     default:
       return readonlyReason;
   }
@@ -289,7 +291,7 @@ export function filteredCatalogProviderEntries(
       ? provider.models
       : provider.models.filter((model) => model.modelId.toLowerCase().includes(needle));
     if (providerMatch || models.length > 0) {
-      result.push({ index, provider: { id: provider.id, models } });
+      result.push({ index, provider: { ...provider, models } });
     }
   });
   return result;

@@ -32,8 +32,11 @@ Permission modes also follow one policy across all harnesses. See
 
 Each host entry declares an ordered `bindings: Vec<ProfileBinding>` list. A
 `ProfileBinding { id, profiles, transport }` maps one transport recipe to one or more
-profiles. An optional `catalog: Option<CatalogBinding>` (`{ binding, source }`) names
-one binding on the same host for read-only model catalog queries.
+profiles. An optional `catalog: Option<CatalogBinding>`
+(`{ binding, source, recipes? }`) names one binding on the same host for model
+catalog queries and may declare ordered fallback `recipes: Vec<CliRecipe>` entries
+(`args`, `parser`, `provider_kind` (`real` default or `host_managed`), and optional
+lowercased `auth_error_markers`).
 
 Manifest validation requires:
 
@@ -111,13 +114,17 @@ fields, and `Destination`, `ModelSelection`, `StructuredShotTask`, `AcpAgentSpec
 - **Rust hub methods.** `AgentsHub` provides `discover`, `discover_default`, `register_acp_agent`, `inspect_profile`, `inspect_profile_binding`, `capabilities_for`, `capability_support_for`, `supported_profiles`, `pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for`, `host_auth_status_for`, `host_auth_status_for_binding`, `list_models`, `open_session`, and `run_once`. Custom drivers can be supplied with `with_drivers` or `register_driver`.
 - **Profile resolution.** A profile-scoped query or `open_session` resolves the verified binding owning that profile (in manifest order when omitted; `UNSUPPORTED` when absent). An explicit `binding` that is blank, unknown, or does not own the profile returns `INVALID_INPUT`. It then resolves a registered driver for the binding transport by `same_transport` (`UNSUPPORTED` with a feature hint when unregistered) and checks `driver.supported_profiles()` (`UNSUPPORTED` when not admitted).
 - **Probe and support queries.** `probe_for` returns `ProbeReport` with `host_auth` and records observed host-auth evidence per binding. `supported_profiles(runtime)` returns driver-admitted profiles in `SessionProfile::ALL` order. `open_session` defaults an empty `cwd` to `hub.cwd()` and runs shared admission before `driver.open`.
-- **Catalog resolution.** `list_models(runtime)` resolves only the host catalog binding. A missing catalog binding, missing driver, or unsupported `CatalogSource` returns `UNSUPPORTED` without spawning.
+- **Catalog resolution.** `list_models(runtime)` resolves only the verified host catalog binding, never the active execution profile (an unissued handle returns `UNKNOWN_RUNTIME`).
+  - **No catalog binding (unbound):** `list_models` returns `UNSUPPORTED` without spawning a catalog process, using the tier/reason refusal `model catalog is <tier> (<reason>)` with `source: None`. The unbound tier/reason is derived from registered drivers on the runtime's bindings: `session_advertised` / `no_recipe` when a driver advertises session models, otherwise `unavailable` / `protocol_has_no_listing` when a driver reports `protocol_has_no_listing`, otherwise `unavailable` / `no_recipe`.
+  - **Hub CLI sources (`CatalogSource::is_cli()` — `kimi_provider_list`, `opencode_models`, and `cli_recipe`):** the hub executes the catalog directly without consulting a driver. When `recipes` is non-empty, the hub runs those declarative CLI recipes in order until one returns non-empty providers and reports `source: cli_recipe` on the result. When `recipes` is empty, `kimi_provider_list` and `opencode_models` run their built-in commands (`kimi provider list --json` and `opencode models`), while an empty `cli_recipe` refuses `UNSUPPORTED` with `model catalog is unavailable (no_recipe)`.
+  - **Driver sources (`codex_model_list`, `omp_rpc_available_models`, `pi_rpc_available_models`, `dsh_dump_config`):** the hub resolves the registered driver for the catalog binding's transport. If a driver is registered and `driver.supports_catalog(source)` is true, it calls `driver.list_models`; a success returns that catalog (with `source` set to the bound source), a non-`UNSUPPORTED` refusal is returned as-is, and an `UNSUPPORTED` result falls through. A missing driver, a driver whose `supports_catalog` rejects the source, or an `UNSUPPORTED` driver result falls back to declared `recipes` when non-empty (returning `source: cli_recipe`), and otherwise returns `UNSUPPORTED` with `model catalog is unavailable (source_unsupported)` when a driver is registered or `model catalog is unavailable (driver_not_registered)` when none is registered.
+  - Every tier-based catalog refusal uses code `UNSUPPORTED`, message `model catalog is <tier> (<reason>)`, and `source: None`. Successful catalogs have `harness_id` set to the manifest entry ID and pass through `ModelCatalog::sanitized()` before returning.
 
 Native Shell `hub.discover()` returns opaque runtime rows plus `notInstalled`,
 `probeFailed`, `untrusted`, `spellings`, and `adaptations`. Each `adaptations` row
 (`AdaptationView`) carries `entry`, `status`, `reason`, `supportedProfiles`,
-`profileBindings`, `catalogAvailable`, and `catalogSource`. Use these fields to
-decide what to offer in a UI.
+`profileBindings`, `catalogAvailable`, `catalogSource`, `catalogTier`, and
+`catalogReason`. Use these fields to decide what to offer in a UI.
 
 Each `profileBindings` entry is a `ProfileBindingView` with `binding`, `profile`,
 `status` (`ready`, `unadapted`, or `probe_failed`), `reason`, `driver`,
@@ -126,8 +133,17 @@ Each `profileBindings` entry is a `ProfileBindingView` with `binding`, `profile`
 
 - When no driver is registered for a binding transport, `support` reports `unobserved` for all five core levels and profile-scoped levels stay unobserved.
 - `supportedProfiles` is the deduplicated union of driver-admitted binding profiles in `SessionProfile::ALL` order.
-- `catalogAvailable` is `true` only when discovery is verified, the catalog binding resolves to a registered driver, and `driver.supports_catalog(source)` is `true`.
-- `catalogSource` is the recipe string when available.
+- `catalogTier` is one of `"catalog"`, `"default_only"`, `"session_advertised"`, or `"unavailable"`. `catalogReason` is `null` for readable catalog sources or one of `"no_recipe"`, `"driver_not_registered"`, `"source_unsupported"`, `"runtime_unverified"`, or `"protocol_has_no_listing"`.
+- `catalogAvailable` (`catalog_available` in Rust) is `true` exactly when discovery is verified and `catalogTier` is `"catalog"` (that is, `catalog_tier == CatalogTier::Catalog`).
+- `catalogSource` is the bound `CatalogSource` string when a catalog source applies to the `"catalog"` or `"default_only"` tier, and `null` otherwise.
+
+Catalog tier classification in `adaptation::classify` (surfaced as `Adaptation` in
+Rust and `AdaptationView` in Native Shell):
+
+1. **Unverified discovery** (`ProbeFailed`, `UntrustedFile`, or `NotInstalled`): `catalogTier: "unavailable"`, `catalogReason: "runtime_unverified"`, `catalogAvailable: false`, `catalogSource: null`.
+2. **Verified runtime with a CLI catalog binding** (`catalog.source.is_cli()`, covering `kimi_provider_list`, `opencode_models`, and `cli_recipe`): driver-independent — `catalogTier: "catalog"`, `catalogReason: null`, `catalogAvailable: true`, `catalogSource: Some(source)` even if the binding driver is unregistered or rejects the source in `supports_catalog`.
+3. **Verified runtime with a driver-source catalog binding:** when a registered driver for the catalog binding accepts `catalog.source` via `supports_catalog` **or** `catalog.recipes` is non-empty, the hub reports `catalogTier: catalog.source.tier()`, `catalogReason: null`, and `catalogSource: Some(source)`. For `dsh_dump_config` (`DshDumpConfig`), `tier()` is `DefaultOnly`, so this reports `catalogTier: "default_only"` and `catalogAvailable: false`. Otherwise it reports `catalogTier: "unavailable"` with `catalogReason: "source_unsupported"` (a driver is registered but rejects the source) or `"driver_not_registered"` (no driver registered), `catalogAvailable: false`, and `catalogSource: null`.
+4. **Verified runtime with no catalog binding:** `catalogTier: "session_advertised"` with `catalogReason: "no_recipe"` when any registered binding driver advertises session models; otherwise `catalogTier: "unavailable"` with `catalogReason: "protocol_has_no_listing"` when a registered binding driver reports `protocol_has_no_listing`; otherwise `catalogTier: "unavailable"` with `catalogReason: "no_recipe"`. In all three cases `catalogAvailable` is `false` and `catalogSource` is `null`. Among built-in drivers, `acp` overrides `advertises_session_models()` to `true` (so a verified host with an `acp` binding driver and no catalog binding classifies as `"session_advertised"` / `"no_recipe"`), and `omp-structured-shot` overrides `protocol_has_no_listing()` to `true` (classifying as `"unavailable"` / `"protocol_has_no_listing"` when no binding driver advertises session models). Remaining unbound built-in hosts classify as `"unavailable"` / `"no_recipe"`.
 
 Use `hub.inspectProfile(runtime, profile)` to get one `ProfileBindingView` for a
 verified runtime and profile. `hub.probeFor(runtime, profile)` returns `ProbeView`
@@ -136,22 +152,37 @@ verified runtime and profile. `hub.probeFor(runtime, profile)` returns `ProbeVie
 `hub.listModels(runtime)` reads the host catalog, and `hub.registerAcpAgent(spec)`
 registers a custom ACP agent.
 
+Provider override in the workbench requires `supportsModelProvider` plus a loaded
+`catalog` or `default_only` catalog without refusal containing that surviving
+`kind: "real"` provider ID (never `host_managed` or `harnessId`), independent of
+`customizable` and `canEdit` — so read-only `codex` (`openai`) and `dsh`
+`default_only` support provider override, while absent, `session_advertised`/
+`unavailable`, or refused catalogs omit `provider`. `api`/`baseUrl` overrides
+remain gated by `customizable && customize()`.
+
 ## Catalog recipes and availability
 
 `CatalogSource` is the closed production recipe vocabulary. A host catalog binding
 selects one binding on the same host and one `CatalogSource` value.
 
-| Source | Recipe | Binding driver | Notes |
-|---|---|---|---|
-| `codex_model_list` | Codex app-server `modelProvider/list` plus paginated `model/list` after `initialize` | `codex` | Read-only, runtime-managed destination, no thread start or prompt. |
-| `omp_rpc_available_models` | `omp --mode rpc` `get_available_models` | `omp-rpc` | Read-only, ambient `HOME`, offline `--config` overlay, no configured-file write or prompt. |
-| `kimi_provider_list` | `kimi provider list --json` | `acp` | Read-only ACP host catalog recipe. |
-| `opencode_models` | `opencode models` | `acp` | Read-only ACP host catalog recipe. |
-| `cli_recipe` | Manifest `recipes` argv run by the hub against the verified executable | driver-independent | Read-only, hub-executed; the binding driver is not consulted. |
+`CatalogSource` also exposes `is_cli()` (true for `kimi_provider_list`,
+`opencode_models`, and `cli_recipe`) and `tier()` (`default_only` for
+`dsh_dump_config`, `catalog` for every other source).
 
-`cli_recipe` is hub-executed from the manifest's `recipes` list and does not depend on
-the binding driver. `pi_rpc_available_models` and `dsh_dump_config` are host catalog
-sources declared by their hosts once their drivers accept them.
+| Source | Recipe | Execution path | `tier()` | Status in built-in manifest and drivers |
+|---|---|---|---|---|
+| `codex_model_list` | Codex app-server `modelProvider/list` plus paginated `model/list` after `initialize` | `codex` driver | `catalog` | Bound on `codex` (`agentic`); `codex` accepts it; returns a read-only catalog. |
+| `omp_rpc_available_models` | `omp --mode rpc` `get_available_models` | `omp-rpc` driver | `catalog` | Bound on `omp` (`pure_reasoning`); `omp-rpc` accepts it; returns a customizable catalog. |
+| `kimi_provider_list` | `kimi provider list --json` (or manifest `recipes` when supplied) | hub CLI (`is_cli() == true`), driver-independent in hub; `acp` `supports_catalog` also lists it | `catalog` | Bound on `kimi` (`agentic`); built-in no-`recipes` path returns a read-only catalog (`runtime_managed_destination`); non-empty declared `recipes` report `source = cli_recipe` with recipe customizability (`host_managed` -> read-only `host_managed_destination`, `real` -> customizable). |
+| `opencode_models` | `opencode models` (or manifest `recipes` when supplied) | hub CLI (`is_cli() == true`), driver-independent in hub; `acp` `supports_catalog` also lists it | `catalog` | Bound on `opencode` (`agentic`); built-in no-`recipes` path returns a read-only catalog (`runtime_managed_destination`); non-empty declared `recipes` report `source = cli_recipe` with recipe customizability (`host_managed` -> read-only `host_managed_destination`, `real` -> customizable). |
+| `cli_recipe` | Manifest `recipes` argv run by the hub against the verified executable | hub CLI (`is_cli() == true`), driver-independent | `catalog` | Bound on `cursor-agent`, `qodercli`, and `agy` (`agentic`) with `host_managed` recipes; read-only (`host_managed_destination`). |
+| `pi_rpc_available_models` | pi RPC available models | driver source (`pi-rpc`) | `catalog` | Bound on `pi` (`agentic`) with `--list-models` `recipes` (`pi_list_models` parser) fallback; `pi-rpc` accepts it and returns a customizable catalog. |
+| `dsh_dump_config` | dsh dumped configuration default destination | driver source (`dsh`) | `default_only` | Bound on `dsh` (`agentic`); `dsh` accepts it and returns a customizable catalog with the default destination. `tier()` is `default_only`, so adaptation reports `catalogTier: "default_only"`, `catalogReason: null`, `catalogAvailable: false`, and `catalogSource: Some("dsh_dump_config")`. Despite `catalogAvailable: false`, `hub.listModels(runtime)` resolves this default-destination catalog (`defaultProvider`/`defaultModel`), so the workbench loads `listModels` for `catalog` or `default_only` tiers (skipping only `session_advertised`/`unavailable`) and renders the default destination without an `UNSUPPORTED` banner. |
+
+`cli_recipe` (and hub CLI sources in general when `is_cli()` is true) is hub-executed
+and does not depend on the binding driver for execution or `catalogAvailable`.
+`pi_rpc_available_models` and `dsh_dump_config` are accepted by their bound drivers
+(`pi-rpc` and `dsh`, respectively).
 
 Codex catalogs use provider IDs reported by the host. `modelProvider/list` supplies
 default and additional configured providers. Paginated `model/list` reads the
@@ -164,16 +195,64 @@ default provider without an override and additional providers with
 - `acp` accepts `kimi_provider_list` and `opencode_models`.
 - `codex` accepts `codex_model_list`.
 - `omp-rpc` accepts `omp_rpc_available_models`.
-- `claude`, `dsh`, and `pi-rpc` accept none and refuse catalog reads with `UNSUPPORTED`.
+- `pi-rpc` accepts `pi_rpc_available_models`.
+- `dsh` accepts `dsh_dump_config`.
+- `claude` accepts none and refuses catalog reads with `UNSUPPORTED`.
 
 ACP catalog selection uses `CatalogSource` rather than a manifest entry ID or
 `DriverId`. There are no test-only or loopback catalog sources in production.
 
+`ModelCatalog` (Native Shell `ModelCatalogView`) carries `providers`, `source`,
+`customizable`, `readonly_reason` (`readonlyReason`), `harness_id` (`harnessId`),
+`default_provider` (`defaultProvider`), `default_model` (`defaultModel`), and
+`dropped_count` (`droppedCount`).
+
+`ProviderInfo` (Native Shell `ProviderView`) carries `id`, `models`, `kind`
+(`ProviderKind::Real` = `"real"` or `ProviderKind::HostManaged` = `"host_managed"`),
+`display_name` (`displayName`), `provider_type` (`providerType`), `base_url`
+(`baseUrl`), `is_default` (`isDefault`), and `can_edit` (`canEdit`). Distinguish real
+multi-provider catalogs from host-managed flat model lists:
+
+- **`real` providers** report provider IDs from the runtime (`ProviderInfo::new`). `can_edit` is set to `customizable` for real providers, and `is_default` reflects the runtime's default provider marker. Never invent a `provider.id` from `harness_id`.
+- **`host_managed` providers** represent the host account's single managed destination (`ProviderInfo::host_managed`), with fixed `id` `"host_managed"` (`ProviderInfo::HOST_MANAGED_ID`), `kind: "host_managed"`, `is_default: false`, and `can_edit: false`. Flat CLI recipe parsers (`flat_model_lines`, `tsv_model_display`, and `dash_model_display`) and `cli_recipe` entries declaring `provider_kind: "host_managed"` produce a `host_managed` provider. A `cli_recipe` with `provider_kind: "host_managed"` returns `ModelCatalog::readonly` with `readonly_reason: "host_managed_destination"` (`HOST_MANAGED_DESTINATION`) and `customizable: false`; a `cli_recipe` with `provider_kind: "real"` returns `ModelCatalog::customizable` (`customizable: true`). Because `host_managed` belongs to the host account rather than a caller-selectable provider ID, consumers must not pass it (or `harness_id`) as a `ModelSelection.provider` override.
+
+`ModelInfo` (Native Shell `ModelView`) carries `model_id` (`modelId`), `api`,
+`base_url` (`baseUrl`), `display_name` (`displayName`), `description`, `is_default`
+(`isDefault`), `context_window` (`contextWindow`), `max_output_tokens`
+(`maxOutputTokens`), `capabilities`, `input_modalities` (`inputModalities`),
+`reasoning_efforts` (`reasoningEfforts`), `default_reasoning_effort`
+(`defaultReasoningEffort`), `service_tiers` (`serviceTiers`), and `upgrade`.
+
 `ModelCatalog::sanitized` filters unsafe provider, model, API, and URL strings before
 they reach views. Catalog values carry no credentials, headers, or host paths, while
-valid gateway paths and queries are preserved. Providers whose sanitized model list
-is empty are omitted. Read-only catalogs report
-`readonly_reason: RUNTIME_MANAGED_DESTINATION`.
+valid gateway paths and queries are preserved. Providers with an unsafe `id`, a
+`kind`/`id` mismatch (`real` cannot use `"host_managed"`; `host_managed` must use
+`"host_managed"`), or an empty sanitized model list are omitted. Unsafe optional
+display strings are cleared to `None` rather than echoed. After filtering,
+`defaultProvider` is kept only when it names a surviving `real` provider (otherwise
+it falls back to a surviving `real` provider with `is_default: true`, else `None`),
+and `defaultModel` is kept only when it names a surviving model (otherwise it falls
+back to a surviving model with `is_default: true`, else `None`).
+`droppedCount` (`dropped_count`) is the count of providers (and their models) and
+individual models removed by sanitization — a sanitized count only, never the
+dropped names or values. Read-only runtime-managed catalogs (`codex_model_list`,
+`kimi_provider_list`, `opencode_models`) report
+`readonly_reason: "runtime_managed_destination"` (`RUNTIME_MANAGED_DESTINATION`);
+`omp_rpc_available_models` returns `ModelCatalog::customizable`.
+
+### Session-advertised and current model
+
+Open sessions expose optional model discovery independently of headless
+`list_models`:
+
+- **Rust:** `Session::advertised_models() -> Result<Vec<ModelInfo>, Refused>` and `Session::current_model() -> Result<Option<ModelInfo>, Refused>`. Trait defaults return `Ok(Vec::new())` and `Ok(None)`; drivers that support in-session model listing override them, and protocol read failures return a `Refused` error.
+- **Native Shell:** `await session.advertisedModels()` returns `Promise<ModelView[]>` and `await session.currentModel()` returns `Promise<ModelView | null>`. Both reject on a driver/session refusal and reject with a disposal `TypeError` after the session is disposed.
+
+When `catalogTier` is `"session_advertised"` (or a `list_models` refusal names
+`session_advertised (no_recipe)`), open an admitted `agentic` session and query
+`advertised_models()` / `advertisedModels()` instead of treating the host as having
+no models at all. Both `advertised_models` and `current_model` are session-scoped:
+they do not make `Driver::list_models` headless-supported.
 
 ## Driver capability matrix
 
@@ -298,7 +377,7 @@ and `structured_shot` also requires `structured_shot_support().is_supported()`.
 - **`AllowAll`** on an `agentic` session requires `permission_policy` declared as `true` (`acp`, `claude`, and `codex`). Other drivers refuse `UNSUPPORTED` before spawning.
 - **`Default`** is accepted by every driver. ACP fails closed by rejecting or cancelling. Codex sets `approval_policy: OnRequest` and declines or denies requests under `DenyAll` and `Default`, accepting only `AllowAll`. Drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve their host or SDK default behavior under `Default`.
 - **Protocol notes.** `dsh` has permission settings its driver does not route (`not_implemented`; `deepseek-harness-sdk 0.2.6` lacks an approval API). `pi-rpc` exposes no permission-policy routing (`protocol_unsupported`). `omp-rpc` and `omp-structured-shot` report `not_implemented` and `protocol_unsupported` respectively in the support-level table.
-- **Model override.** `model` is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` (`acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`). A `Some(provider)` override also requires `supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`) and an exact catalog provider ID.
+- **Model override.** `model` is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` (`acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`). A `Some(provider)` override also requires `supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`), returning `UNSUPPORTED` otherwise, and a safe catalog provider name under `safe_catalog_name` rules (`INVALID_INPUT` when unsafe or malformed). Supply `provider` only for a real provider ID listed by the host catalog; `host_managed` never fakes a provider, and with no catalog or a read-only catalog you can pass `modelId` alone or omit `provider` to use the runtime default.
 
 ### Resume and MCP injection by driver
 
@@ -314,13 +393,13 @@ drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 - **`codex`:** `resume` and `mcp_injection` are `supported` through `thread/resume` and per-thread `config.mcp_servers`. `codex-codes 0.169.45` lacks typed HTTP MCP config, so Codex supports `stdio` MCP only and refuses `http` and `sse` with `UNSUPPORTED`.
 - **`dsh`:** `resume` is `supported`; `permission_policy` stays `not_implemented` because `deepseek-harness-sdk 0.2.6` lacks an approval API; `mcp_injection` stays `protocol_unsupported` in the SDK JSON-RPC protocol and is refused before spawn. DSH resolves its default model dynamically through `dsh --profile sdk --dump-config`, returns sanitized `PROBE_FAILED` when resolution fails, and supports `model_selection` and model provider overrides.
 - **`omp-rpc` and `omp-structured-shot`:** `resume` and `mcp_injection` are not part of their sealed profile contracts. Direct opens refuse `resume` and MCP on `pure_reasoning` with `INVALID_INPUT` and on unsupported profiles with `UNSUPPORTED` before spawn.
-- **`pi-rpc`:** `resume` is `supported`, while `permission_policy`, `mcp_injection`, and the `PureReasoning` 8-step seal remain `protocol_unsupported`. `PiRpcSession::available_models()` queries `get_available_models`, though `Driver::list_models` stays `UNSUPPORTED` until `CatalogSource` adds a Pi RPC source variant.
+- **`pi-rpc`:** `resume` is `supported`, while `permission_policy`, `mcp_injection`, and the `PureReasoning` 8-step seal remain `protocol_unsupported`. `PiRpcSession::available_models()` queries `get_available_models` on an open session. `pi-rpc` also accepts `CatalogSource::PiRpcAvailableModels` (`pi_rpc_available_models`) through `supports_catalog`, so `Driver::list_models` returns a customizable catalog (with `recipes` fallback).
 
 ### Known upstream gaps
 
 - `deepseek-harness-sdk 0.2.6` (`dsh`) has no approval API (`permission_policy: not_implemented`).
 - ACP stable v1 (`agent-client-protocol 5.10.0`) `UsageUpdate` lacks turn token counts without `unstable_token_usage`.
-- `pi-rpc` lacks a `PureReasoning` 8-step seal (`protocol_unsupported`) and a `CatalogSource` variant for `available_models()`.
+- `pi-rpc` lacks a `PureReasoning` 8-step seal (`protocol_unsupported`).
 - `codex-codes 0.169.45` (`codex`) lacks typed HTTP MCP configuration (`stdio` MCP only).
 - `claude` CLI was absent locally; this parity is fixture-verified only.
 - `omp-structured-shot` keeps the **Experimental** label: a single live `omp/19.8.11` turn returned valid schema output (`usage=None`, `Reclaimed` on post-turn close), while idle session close returned `ReclaimClass::Unverified` (`leader_exit=NotObserved`) and no multi-turn/retry/error-path live soak has been run.

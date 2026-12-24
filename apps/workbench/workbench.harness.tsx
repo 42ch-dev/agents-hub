@@ -25,6 +25,8 @@ import {
   fakeHub,
   makeAdaptation,
   makeBinding,
+  makeModel,
+  makeProvider,
   profilesForEntry,
   readyDiscovery,
 } from "./workbench.fakes";
@@ -51,41 +53,59 @@ const CODEX_RUNTIME: RuntimeView = {
   entry: "codex",
 };
 
-function catalog381(source = "fixture"): ModelCatalogView {
-  const counts = [128, 128, 125];
+function makeCatalog(overrides: Partial<ModelCatalogView> = {}): ModelCatalogView {
   return {
-    providers: counts.map((count, providerIndex) => ({
-      id: `provider-${providerIndex}`,
-      models: Array.from({ length: count }, (_, modelIndex) => ({
-        modelId: `model-${providerIndex}-${modelIndex}`,
-        api: "openai-completions",
-        baseUrl: `https://provider-${providerIndex}.invalid/v1`,
-      })),
-    })),
-    source,
-    customizable: true,
-    readonlyReason: null,
+    providers: [],
+    source: "fixture",
+    customizable: false,
+    readonlyReason: "runtime_managed_destination",
+    harnessId: "fixture-scripted",
+    defaultProvider: null,
+    defaultModel: null,
+    droppedCount: 0,
+    ...overrides,
   };
 }
 
-const DUPLICATE_CATALOG: ModelCatalogView = {
+function catalog381(source = "fixture"): ModelCatalogView {
+  const counts = [128, 128, 125];
+  return makeCatalog({
+    providers: counts.map((count, providerIndex) =>
+      makeProvider({
+        id: `provider-${providerIndex}`,
+        models: Array.from({ length: count }, (_, modelIndex) =>
+          makeModel({
+            modelId: `model-${providerIndex}-${modelIndex}`,
+            api: "openai-completions",
+            baseUrl: `https://provider-${providerIndex}.invalid/v1`,
+          }),
+        ),
+      }),
+    ),
+    source,
+    customizable: true,
+    readonlyReason: null,
+    harnessId: "codex",
+  });
+}
+
+const DUPLICATE_CATALOG: ModelCatalogView = makeCatalog({
   providers: [
-    {
+    makeProvider({
       id: "dup",
       models: [
-        { modelId: "same", api: "a", baseUrl: "https://one.invalid/v1" },
-        { modelId: "same", api: "b", baseUrl: "https://two.invalid/v1" },
+        makeModel({ modelId: "same", api: "a", baseUrl: "https://one.invalid/v1" }),
+        makeModel({ modelId: "same", api: "b", baseUrl: "https://two.invalid/v1" }),
       ],
-    },
-    {
+    }),
+    makeProvider({
       id: "dup",
-      models: [{ modelId: "same", api: "a", baseUrl: "https://one.invalid/v1" }],
-    },
+      models: [makeModel({ modelId: "same", api: "a", baseUrl: "https://one.invalid/v1" })],
+    }),
   ],
-  source: "fixture",
   customizable: true,
   readonlyReason: null,
-};
+});
 
 const DUPLICATE_FRAME_SESSION: FakeSession = {
   turn: async (_request, onFrame) => {
@@ -521,23 +541,20 @@ function createScenarioHub(): AgentsHub {
         inspectPureReasoningSupport: (_runtime, profile) =>
           profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
         inspectStructuredShotSupport: () => UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-        catalog: {
+        catalog: makeCatalog({
           providers: [
-            {
+            makeProvider({
               id: "fixture",
               models: [
-                {
+                makeModel({
                   modelId: "partial-model",
                   api: "openai-completions",
                   baseUrl: "http://127.0.0.1:43117/v1",
-                },
+                }),
               ],
-            },
+            }),
           ],
-          source: "fixture",
-          customizable: false,
-          readonlyReason: "fixture_managed_destination",
-        },
+        }),
       });
     case "loopback-agentic":
       return fakeHub({
@@ -599,23 +616,22 @@ function createScenarioHub(): AgentsHub {
             profile === "structured_shot"
               ? READY_STRUCTURED_SHOT_SUPPORT
               : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-          catalog: {
+          catalog: makeCatalog({
             providers: [
-              {
+              makeProvider({
                 id: "omp",
                 models: [
-                  {
+                  makeModel({
                     modelId: "omp-default",
                     api: "openai-completions",
                     baseUrl: "http://127.0.0.1:43117/v1",
-                  },
+                  }),
                 ],
-              },
+              }),
             ],
             source: "omp_rpc_available_models",
-            customizable: false,
-            readonlyReason: "runtime_managed_destination",
-          },
+            harnessId: "omp",
+          }),
           probeFor: async (_runtime, profile) => ({
             runtime: OMP_RUNTIME,
             driver:
@@ -664,17 +680,16 @@ function createScenarioHub(): AgentsHub {
       });
     case "codex-catalog-structured-shot":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
-        catalog: {
+        catalog: makeCatalog({
           providers: [
-            {
+            makeProvider({
               id: "openai",
-              models: [{ modelId: "gpt-5", api: null, baseUrl: null }],
-            },
+              models: [makeModel({ modelId: "gpt-5", api: null, baseUrl: null })],
+            }),
           ],
           source: "codex_model_list",
-          customizable: false,
-          readonlyReason: "runtime_managed_destination",
-        },
+          harnessId: "codex",
+        }),
         openSession: async (_runtime, contract) => {
           let provider: string | undefined;
           let modelId: string | undefined;
@@ -867,17 +882,15 @@ function createScenarioHub(): AgentsHub {
           ],
         },
         {
-          catalog: {
+          catalog: makeCatalog({
             providers: [
-              {
+              makeProvider({
                 id: "codex",
-                models: [{ modelId: "codex-default", api: null, baseUrl: null }],
-              },
+                models: [makeModel({ modelId: "codex-default", api: null, baseUrl: null })],
+              }),
             ],
-            source: "fixture",
-            customizable: false,
-            readonlyReason: "fixture_managed_destination",
-          },
+            harnessId: "codex",
+          }),
         },
       );
     case "console-note-unsupported":
@@ -906,6 +919,432 @@ function createScenarioHub(): AgentsHub {
           spellings: [{ spelling: "codex", entry: "codex" }],
         },
       );
+    case "manual-override-no-catalog": {
+      const runtime: RuntimeView = {
+        handle: "rt_00000000000000000000000000000071",
+        entry: "pi",
+      };
+      return fakeHub(
+        {
+          runtimes: [runtime],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("pi", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: false,
+              catalogSource: null,
+              catalogTier: "unavailable",
+              catalogReason: "no_recipe",
+              profileBindings: [
+                makeBinding("pi", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "pi", entry: "pi" }],
+        },
+        {
+          openSession: async (_runtime, contract) => {
+            const model =
+              contract && typeof contract === "object" && "model" in contract
+                ? contract.model
+                : null;
+            const value = model as { provider?: string; modelId?: string } | null;
+            if (
+              value?.modelId !== "pi-model-override" ||
+              value.provider !== undefined ||
+              (value && "provider" in value)
+            ) {
+              throw new Error("Expected modelId-only override without provider in openSession");
+            }
+            return DUPLICATE_FRAME_SESSION;
+          },
+        },
+      );
+    }
+    case "manual-override-catalog":
+      return fakeHub(
+        {
+          runtimes: [CODEX_RUNTIME],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("codex", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: true,
+              catalogSource: "codex_model_list",
+              profileBindings: [
+                makeBinding("codex", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "codex", entry: "codex" }],
+        },
+        {
+          catalog: makeCatalog({
+            customizable: true,
+            readonlyReason: null,
+            source: "codex_model_list",
+            harnessId: "codex",
+            providers: [
+              makeProvider({
+                id: "real-pool",
+                models: [
+                  makeModel({
+                    modelId: "cat-model",
+                    baseUrl: "https://cat.invalid/v1",
+                  }),
+                ],
+              }),
+            ],
+          }),
+        },
+      );
+    case "dsh-default-only": {
+      const runtime: RuntimeView = {
+        handle: "rt_00000000000000000000000000000073",
+        entry: "dsh",
+      };
+      return fakeHub(
+        {
+          runtimes: [runtime],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("dsh", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: false,
+              catalogSource: "dsh_dump_config",
+              catalogTier: "default_only",
+              catalogReason: "no_recipe",
+              profileBindings: [
+                makeBinding("dsh", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "dsh", entry: "dsh" }],
+        },
+        {
+          listModels: async () =>
+            makeCatalog({
+              providers: [
+                makeProvider({
+                  id: "deepseek",
+                  isDefault: true,
+                  models: [makeModel({ modelId: "deepseek-chat", isDefault: true })],
+                }),
+              ],
+              source: "dsh_dump_config",
+              customizable: true,
+              readonlyReason: null,
+              harnessId: "dsh",
+              defaultProvider: "deepseek",
+              defaultModel: "deepseek-chat",
+            }),
+        },
+      );
+    }
+    case "codex-readonly-provider-override": {
+      return fakeHub(
+        {
+          runtimes: [CODEX_RUNTIME],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("codex", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: true,
+              catalogSource: "codex_model_list",
+              catalogTier: "catalog",
+              catalogReason: null,
+              profileBindings: [
+                makeBinding("codex", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "codex", entry: "codex" }],
+        },
+        {
+          catalog: makeCatalog({
+            customizable: false,
+            readonlyReason: "runtime_managed_destination",
+            source: "codex_model_list",
+            harnessId: "codex",
+            providers: [
+              makeProvider({
+                id: "openai",
+                models: [makeModel({ modelId: "gpt-5", isDefault: true })],
+              }),
+            ],
+          }),
+          openSession: async (_runtime, contract) => {
+            const model =
+              contract && typeof contract === "object" && "model" in contract
+                ? contract.model
+                : null;
+            const value = model as { provider?: string; modelId?: string } | null;
+            if (value?.provider !== "openai" || value?.modelId !== "gpt-5") {
+              throw new Error("Expected provider openai override from read-only catalog");
+            }
+            return DUPLICATE_FRAME_SESSION;
+          },
+        },
+      );
+    }
+    case "pi-customizable-catalog": {
+      const runtime: RuntimeView = {
+        handle: "rt_00000000000000000000000000000074",
+        entry: "pi",
+      };
+      return fakeHub(
+        {
+          runtimes: [runtime],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("pi", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: true,
+              catalogSource: "pi_rpc_available_models",
+              catalogTier: "catalog",
+              catalogReason: null,
+              profileBindings: [
+                makeBinding("pi", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: true,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "pi", entry: "pi" }],
+        },
+        {
+          catalog: makeCatalog({
+            customizable: true,
+            readonlyReason: null,
+            source: "pi_rpc_available_models",
+            harnessId: "pi",
+            providers: [
+              makeProvider({
+                id: "real-pi",
+                models: [makeModel({ modelId: "pi-model" })],
+              }),
+            ],
+          }),
+        },
+      );
+    }
+    case "manual-override-unsupported": {
+      const runtime: RuntimeView = {
+        handle: "rt_00000000000000000000000000000072",
+        entry: "claude",
+      };
+      return fakeHub(
+        {
+          runtimes: [runtime],
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: [
+            makeAdaptation("claude", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: false,
+              catalogSource: "claude_models",
+              catalogTier: "unavailable",
+              catalogReason: "source_unsupported",
+              profileBindings: [
+                makeBinding("claude", "agentic", {
+                  supportsModelSelection: true,
+                  supportsModelProvider: false,
+                }),
+              ],
+            }),
+          ],
+          spellings: [{ spelling: "claude", entry: "claude" }],
+        },
+        {
+          listModels: async () => {
+            throw { code: "UNSUPPORTED", message: "catalog listing unsupported" };
+          },
+        },
+      );
+    }
+    case "layered-catalog": {
+      const tierRows = [
+        {
+          entry: "codex",
+          tier: "catalog",
+          reason: null,
+        },
+        {
+          entry: "omp",
+          tier: "default_only",
+          reason: "no_recipe",
+        },
+        {
+          entry: "opencode",
+          tier: "session_advertised",
+          reason: "driver_not_registered",
+        },
+        {
+          entry: "pi",
+          tier: "unavailable",
+          reason: "source_unsupported",
+        },
+        {
+          entry: "dsh",
+          tier: "default_only",
+          reason: "runtime_unverified",
+        },
+        {
+          entry: "claude",
+          tier: "unavailable",
+          reason: "protocol_has_no_listing",
+        },
+      ] as const;
+      const runtimes = tierRows.map((row, index) => ({
+        handle: `rt_0000000000000000000000000000${String(80 + index)}`,
+        entry: row.entry,
+      }));
+      const richCatalog = makeCatalog({
+        providers: [
+          makeProvider({
+            id: "host-pool",
+            kind: "host_managed",
+            displayName: "Host Pool",
+            models: [
+              makeModel({
+                modelId: "host-model-a",
+                displayName: "Host Model A",
+                isDefault: true,
+                contextWindow: 64000,
+                capabilities: ["tools", "json"],
+              }),
+            ],
+          }),
+          makeProvider({
+            id: "real-pool",
+            kind: "real",
+            displayName: "Real Pool",
+            isDefault: true,
+            models: [
+              makeModel({
+                modelId: "real-model-a",
+                displayName: "Real Model A",
+                api: "openai-completions",
+                baseUrl: "https://real.invalid/v1",
+                contextWindow: 128000,
+                capabilities: ["streaming", "tools"],
+              }),
+            ],
+          }),
+        ],
+        source: "codex_model_list",
+        customizable: false,
+        readonlyReason: "runtime_managed_destination",
+        harnessId: "codex",
+        defaultProvider: "real-pool",
+        defaultModel: "real-model-a",
+        droppedCount: 3,
+      });
+      return fakeHub(
+        {
+          runtimes,
+          notInstalled: [],
+          probeFailed: [],
+          untrusted: [],
+          adaptations: tierRows.map((row, index) =>
+            makeAdaptation(row.entry, {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: row.tier === "catalog",
+              catalogSource: row.entry === "codex" ? "codex_model_list" : "fixture",
+              catalogTier: row.tier,
+              catalogReason: row.reason,
+              profileBindings: [
+                makeBinding(row.entry, "agentic", {
+                  supportsModelSelection: index === 0,
+                  supportsModelProvider: index === 0,
+                }),
+              ],
+            }),
+          ),
+          spellings: tierRows.map((row) => ({ spelling: row.entry, entry: row.entry })),
+        },
+        {
+          listModels: async (runtime) =>
+            runtime.entry === "codex"
+              ? richCatalog
+              : makeCatalog({ source: "fixture", harnessId: runtime.entry }),
+        },
+      );
+    }
+    case "console-note-unsupported-binding": {
+      const discovery = readyDiscovery(CODEX_RUNTIME);
+      discovery.adaptations = [
+        makeAdaptation("codex", {
+          profileBindings: [
+            makeBinding("codex", "agentic", {
+              supportsModelSelection: false,
+              supportsModelProvider: false,
+            }),
+          ],
+        }),
+      ];
+      return fakeHub(discovery, {
+        catalog: makeCatalog({ source: "codex_model_list", harnessId: "codex" }),
+      });
+    }
+    case "inspector-session-models": {
+      const discovery = readyDiscovery(CODEX_RUNTIME);
+      discovery.adaptations = [
+        makeAdaptation("codex", {
+          catalogAvailable: false,
+          catalogSource: null,
+          catalogTier: "session_advertised",
+          catalogReason: null,
+        }),
+      ];
+      return fakeHub(discovery, {
+        catalog: makeCatalog({
+          providers: [
+            makeProvider({
+              id: "openai",
+              models: [makeModel({ modelId: "gpt-default" })],
+            }),
+          ],
+          source: "codex_model_list",
+          harnessId: "codex",
+          defaultProvider: "openai",
+          defaultModel: "gpt-default",
+        }),
+        openSession: async () => ({
+          turn: async () => ({ stop: { reason: "end_turn" }, usage: null }),
+          advertisedModels: async () => [
+            makeModel({ modelId: "adv-model-1" }),
+            makeModel({ modelId: "adv-model-2" }),
+          ],
+          currentModel: async () => makeModel({ modelId: "adv-model-1" }),
+          close: async () => RECLAIM_PROOF,
+        }),
+      });
+    }
     default:
       return captureHub();
   }
