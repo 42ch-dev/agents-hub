@@ -110,3 +110,38 @@ async fn dsh_unsupported_catalog_refuses_without_spawning() {
     assert!(DshDriver::new().supports_catalog(CatalogSource::DshDumpConfig));
     assert!(!DshDriver::new().supports_catalog(CatalogSource::CodexModelList));
 }
+
+#[tokio::test]
+async fn dsh_unbound_catalog_refuses_without_spawning() {
+    let root = tempfile::tempdir().expect("temp root");
+    let marker = root.path().join("spawned");
+    let wrapper = root.path().join("dsh-spawn-recorder");
+    let script = format!(
+        "#!/bin/sh\nprintf spawned > '{}'\nexit 0\n",
+        marker.display()
+    );
+    write_executable(&wrapper, &script);
+
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::NativeSdk {
+            sdk: Sdk::Dsh,
+            args: Vec::new(),
+        },
+    )];
+    let verified = VerifiedRuntime::verify("dsh".to_owned(), bindings, None, &wrapper)
+        .expect("verify wrapper");
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(verified);
+
+    let refused = DshDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("unbound dsh runtime has no catalog binding");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(
+        !marker.exists(),
+        "unbound dsh list_models must not spawn dsh --dump-config"
+    );
+}

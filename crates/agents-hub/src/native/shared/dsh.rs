@@ -1168,6 +1168,16 @@ impl Driver for DshDriver {
     ) -> Result<ModelCatalog, Refused> {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
+        let catalog = verified
+            .catalog_binding()
+            .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?;
+        if !matches!(catalog.source, CatalogSource::DshDumpConfig) {
+            return Err(refused(
+                Refusal::Unsupported,
+                "runtime catalog source is not dsh dump config",
+            ));
+        }
+        validate_transport(&catalog.transport)?;
         dump_dsh_catalog_with_budget(&verified, DUMP_CONFIG_BUDGET).await
     }
 
@@ -1694,7 +1704,12 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
-    fn verified_script(dir: &Path, name: &str, body: &str) -> VerifiedRuntime {
+    fn verified_script_with_catalog(
+        dir: &Path,
+        name: &str,
+        body: &str,
+        catalog: Option<crate::CatalogBinding>,
+    ) -> VerifiedRuntime {
         let path = dir.join(name);
         std::fs::write(&path, body).expect("write script");
         #[cfg(unix)]
@@ -1713,10 +1728,28 @@ mod tests {
                     args: Vec::new(),
                 },
             }],
-            None,
+            catalog,
             &path,
         )
         .expect("verified script")
+    }
+
+    #[cfg(unix)]
+    fn verified_script(dir: &Path, name: &str, body: &str) -> VerifiedRuntime {
+        verified_script_with_catalog(dir, name, body, None)
+    }
+
+    #[cfg(unix)]
+    fn verified_catalog_script(dir: &Path, name: &str, body: &str) -> VerifiedRuntime {
+        verified_script_with_catalog(
+            dir,
+            name,
+            body,
+            Some(crate::CatalogBinding::new(
+                "agentic".to_owned(),
+                CatalogSource::DshDumpConfig,
+            )),
+        )
     }
 
     #[test]
@@ -2106,7 +2139,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn list_models_lists_default_destination_without_credentials() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let verified = verified_script(
+        let verified = verified_catalog_script(
             dir.path(),
             "dsh-catalog",
             r#"#!/bin/sh
@@ -2178,7 +2211,7 @@ EOF
             let script = format!(
                 "#!/bin/sh\ncat <<'EOF'\n- id: agent-default-model\n  config:\n    provider: {provider}\n    model: {model}\nEOF\n"
             );
-            let verified = verified_script(dir.path(), name, &script);
+            let verified = verified_catalog_script(dir.path(), name, &script);
             let registry = RuntimeRegistry::new();
             let runtime = registry.issue(verified);
             let catalog = DshDriver::new()
