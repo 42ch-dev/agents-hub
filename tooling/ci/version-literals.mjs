@@ -66,6 +66,9 @@ function loadLiveVersions(root) {
   return { sdkVersions, nshCore };
 }
 
+const RUST_DEREF_ASSIGN =
+  /^\*\s*(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*)\s*(?:<<=|>>=|[+\-*/%&|^]?=(?!=))/;
+
 function isCommentLine(line) {
   const trimmed = line.trim();
   if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*/')) {
@@ -73,8 +76,8 @@ function isCommentLine(line) {
   }
   if (trimmed === '*') return true;
   if (trimmed.startsWith('* ')) {
-    // Block-comment continuation, unless it is a Rust deref statement.
-    return !/[;=(]/.test(trimmed);
+    // Block-comment continuation, unless it is a Rust deref assignment.
+    return !RUST_DEREF_ASSIGN.test(trimmed);
   }
   if (trimmed.startsWith('#')) {
     if (trimmed.startsWith('#[') || trimmed.startsWith('#![')) return false;
@@ -85,41 +88,69 @@ function isCommentLine(line) {
   return false;
 }
 
-// Blank out trailing comments while keeping string literals intact for V5.
-function stripTrailingComment(line, isJs) {
+// Strip comments while keeping string literals intact for V5 and carrying
+// multiline block-comment state across lines.
+function stripLineComments(line, isJs, inBlockComment) {
+  let code = '';
+  let index = 0;
   let quote = null;
-  for (let index = 0; index < line.length; index += 1) {
+  let open = inBlockComment;
+  while (index < line.length) {
     const char = line[index];
+    if (open) {
+      const end = line.indexOf('*/', index);
+      if (end === -1) return { code, inBlockComment: true };
+      open = false;
+      index = end + 2;
+      continue;
+    }
     if (quote) {
+      code += char;
       if (char === '\\') {
-        index += 1;
+        if (index + 1 < line.length) code += line[index + 1];
+        index += 2;
         continue;
       }
       if (char === quote) quote = null;
+      index += 1;
       continue;
     }
     if (char === '"' || (isJs && (char === "'" || char === '`'))) {
       quote = char;
+      code += char;
+      index += 1;
       continue;
     }
     if (!isJs && char === "'") {
       if (line[index + 1] === '\\') {
         const end = line.indexOf("'", index + 3);
-        if (end !== -1 && end - index <= 8) index = end;
+        if (end !== -1 && end - index <= 8) {
+          code += line.slice(index, end + 1);
+          index = end + 1;
+          continue;
+        }
       } else if (line[index + 2] === "'") {
-        index += 2;
+        code += line.slice(index, index + 3);
+        index += 3;
+        continue;
       }
+      code += char;
+      index += 1;
       continue;
     }
-    if (char === '/' && line[index + 1] === '/') return line.slice(0, index);
-    if (char === '/' && line[index + 1] === '*') {
-      const end = line.indexOf('*/', index + 2);
-      if (end === -1) return line.slice(0, index);
-      line = line.slice(0, index) + ' '.repeat(end + 2 - index) + line.slice(end + 2);
-      index = end + 1;
+    if (char === '/' && line[index + 1] === '/') {
+      code += ' ';
+      break;
     }
+    if (char === '/' && line[index + 1] === '*') {
+      open = true;
+      index += 2;
+      continue;
+    }
+    code += char;
+    index += 1;
   }
-  return line;
+  return { code, inBlockComment: open };
 }
 
 function stripInlineV5Exemptions(line) {
@@ -177,10 +208,15 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
   for (const full of rsFiles) {
     const rel = relative(root, full).replace(/\\/g, '/');
     const lines = readFileSync(full, 'utf8').split(/\r?\n/);
+    let inBlockComment = false;
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
-      if (isCommentLine(line)) continue;
-      const code = stripTrailingComment(line, false);
+      const startedInBlockComment = inBlockComment;
+      const stripped = stripLineComments(line, false, inBlockComment);
+      inBlockComment = stripped.inBlockComment;
+      const code = stripped.code;
+      if (code.trim() === '') continue;
+      if (!startedInBlockComment && isCommentLine(line)) continue;
 
       // V1: DSH fixture serverInfo must never hardcode a numeric runtime version.
       if (dshNumericServerInfoRe.test(code)) {
@@ -220,10 +256,15 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
   for (const full of toolingFiles) {
     const rel = relative(root, full).replace(/\\/g, '/');
     const lines = readFileSync(full, 'utf8').split(/\r?\n/);
+    let inBlockComment = false;
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
-      if (isCommentLine(line)) continue;
-      const code = stripTrailingComment(line, true);
+      const startedInBlockComment = inBlockComment;
+      const stripped = stripLineComments(line, true, inBlockComment);
+      inBlockComment = stripped.inBlockComment;
+      const code = stripped.code;
+      if (code.trim() === '') continue;
+      if (!startedInBlockComment && isCommentLine(line)) continue;
       for (const [ver, crate] of sdkVersions) {
         const litRe = new RegExp(`["']=?${escapeRegExp(ver)}["']`);
         if (litRe.test(code)) {

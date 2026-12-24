@@ -22,13 +22,15 @@ body = """
 {% for commit in commits -%}
 - {% if commit.scope %}**{{ commit.scope }}:** {% endif %}\
 {{ commit.message | split(pat="\n") | first | trim | upper_first }}\
-{% if commit.links %} ({% for link in commit.links %}[{{ link.text }}]({{ link.href }}){% if not loop.last %}, {% endif %}{% endfor %}){% endif %}
+{% if commit.links %} ({% for link in commit.links %}[{{ link.text }}]({{ link.href }}){% if not loop.last %}, {% endif %}{% endfor %}){% else %}{% if get_env(name="AGENTS_HUB_PR_LINKS", default="") == "1" and not (commit.message is containing("](<REPO>/pull/")) %}<!-- pr-link:{{ commit.id }} -->{% endif %}{% endif %}
 {% endfor -%}
 {% endfor %}
 """
 trim = true
 postprocessors = [
   { pattern = '<REPO>', replace = "https://github.com/42ch-dev/agents-hub" },
+  # Resolve /pull/N links for squash commits without a `(#N)` subject suffix.
+  { pattern = '(?s).*', replace_command = "if [ -f tooling/release/pr-links.mjs ]; then node tooling/release/pr-links.mjs; else cat; fi" },
 ]
 
 [git]

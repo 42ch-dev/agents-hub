@@ -97,9 +97,12 @@ ignoring it.
 **5. Cross-mode model selection.** Admit `SessionOptions.model` and NSHM
 `ContractView.model` on both `Agentic` and `StructuredShot` sessions; reject
 `model` with `INVALID_INPUT` only on `PureReasoning`. `supports_model_selection()`
-returns `true` for `codex`, `omp-structured-shot`, `dsh`, and `claude`, and
-`false` for `acp`, `omp-rpc`, and `pi-rpc` (`opencode`/`kimi` ACP `configOptions`
-selection is deferred). `provider` is an optional exact catalog provider id;
+returns `true` for `codex`, `omp-structured-shot`, `dsh`, `claude`, `acp`, and
+`pi-rpc`, and `false` for `omp-rpc` (`opencode`/`kimi` ACP `configOptions`
+selection is deferred). `Session::advertised_models()` and
+`Session::current_model()` default methods (mirrored on NSHM `SessionView`)
+carry the session-advertised catalog contract; per-driver catalog wiring remains
+deferred. `provider` is an optional exact catalog provider id;
 `None` means the runtime default. Codex catalogs obtain real host provider IDs
 from `modelProvider/list` plus paginated `model/list`, with a `-32601` fallback to
 `config/read`; no synthetic `codex` provider is emitted. `ProfileBindingAdaptation`
@@ -142,7 +145,8 @@ Rejected in favor of SemVer caret ranges with CI checks.
 
 **Enable ACP `configOptions` model selection now.** Doing so for `opencode` and
 `kimi` would expand scope onto unstable/session-bound ACP configuration flows.
-Deferred beyond this release; `acp` keeps `supports_model_selection() == false`.
+Deferred beyond this release; `acp` returns `true` for `supports_model_selection()`
+and relies on the `Session::advertised_models()`/`current_model()` defaults.
 
 ## Consequences
 

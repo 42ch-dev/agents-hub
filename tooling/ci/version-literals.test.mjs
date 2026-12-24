@@ -283,3 +283,28 @@ test('comment detection keeps derefs and JS private fields in scope while skippi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('skips block-comment continuation lines containing ; = ( while checking Rust derefs', () => {
+  const dir = makeFixtureRepo();
+  try {
+    writeFileSync(
+      join(dir, 'crates/agents-hub/src/block_comment.rs'),
+      [
+        '/*',
+        ` * notes; use = (parens) with "${ver(7, 8, 9)}"`,
+        ` * target = "${ver(7, 8, 10)}";`,
+        ` * call(value); = "${ver(7, 8, 11)}"`,
+        ' */',
+        `* target = "${ver(1, 2, 3)}";`,
+        `* ptr = "${ver(1, 2, 4)}";`,
+        '',
+      ].join('\n'),
+    );
+    const v5 = checkVersionLiterals(dir).filter((v) => v.startsWith('V5:'));
+    assert.equal(v5.length, 2, v5.join('\n'));
+    assert.ok(v5.some((v) => v.includes('block_comment.rs:6:') && v.includes(ver(1, 2, 3))));
+    assert.ok(v5.some((v) => v.includes('block_comment.rs:7:') && v.includes(ver(1, 2, 4))));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
