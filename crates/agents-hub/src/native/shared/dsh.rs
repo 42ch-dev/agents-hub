@@ -41,6 +41,7 @@ const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const DUMP_CONFIG_BUDGET: Duration = Duration::from_secs(10);
 const DUMP_CONFIG_MAX_STDOUT_BYTES: usize = 1024 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 4096;
+const STDERR_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
@@ -349,6 +350,19 @@ async fn stop_stderr_task(task: Option<JoinHandle<()>>) {
     }
 }
 
+async fn flush_stderr_task(task: Option<JoinHandle<()>>) {
+    let Some(mut task) = task else {
+        return;
+    };
+    if tokio::time::timeout(STDERR_DRAIN_BUDGET, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 fn parse_yaml_kv(line: &str) -> Option<(&str, &str)> {
     for (idx, ch) in line.char_indices() {
         if ch == ':' {
@@ -632,7 +646,7 @@ async fn dump_dsh_default_model_with_budget(
         ReclaimReason::Shutdown
     };
     let proof = reclaim_tree(tree, reason).await;
-    stop_stderr_task(stderr_task.into_inner()).await;
+    flush_stderr_task(stderr_task.into_inner()).await;
     drop(attempt_dir);
     ensure_reclaimed(&proof)?;
 
