@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### agents-hub
 
-- Harden release automation, CI caches, docs drift, and prune brittle tests
+- Harden release automation, CI caches, docs drift, and prune brittle tests ([#72](https://github.com/42ch-dev/agents-hub/pull/72))
 - Harden core lifecycle, reclaim, and pure-reasoning instructions ([#73](https://github.com/42ch-dev/agents-hub/pull/73))
 
 ## [0.2.0] - 2026-12-23
