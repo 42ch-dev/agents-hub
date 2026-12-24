@@ -1710,13 +1710,13 @@ deepseek       bad model                 1M       1M       no        no\n",
              esac\n",
         );
         let runtime = verified_runtime(&script);
-        let invalid_flat = CliRecipe::new(vec!["invalid".to_owned()], CatalogParser::FlatModelLines)
-            .with_provider_kind(ProviderKind::HostManaged);
+        let invalid_flat =
+            CliRecipe::new(vec!["invalid".to_owned()], CatalogParser::FlatModelLines)
+                .with_provider_kind(ProviderKind::HostManaged);
         let banner_flat = CliRecipe::new(vec!["banner".to_owned()], CatalogParser::FlatModelLines)
             .with_provider_kind(ProviderKind::HostManaged);
         let unsafe_slash = CliRecipe::new(vec!["unsafe".to_owned()], CatalogParser::LinesSlash);
-        let pi_invalid =
-            CliRecipe::new(vec!["pi-invalid".to_owned()], CatalogParser::PiListModels);
+        let pi_invalid = CliRecipe::new(vec!["pi-invalid".to_owned()], CatalogParser::PiListModels);
         let good = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
         let catalog = list_cli_recipes(
             &runtime,
