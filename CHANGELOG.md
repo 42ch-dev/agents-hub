@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - 2026-12-24
 
+### Breaking
+
+- **`SessionOptions::default_cwd()` removed
+  ([#76](https://github.com/42ch-dev/agents-hub/pull/76)).**
+  The `agents_hub::SessionOptions::default_cwd()` helper introduced in 0.2.0 is
+  removed in this minor release; use `SessionOptions::default()` instead.
+  `agents-hub-nshm` has no breaking changes.
+
 ### Workbench and examples
 
 - **workbench:** Decouple model overrides and sync model discovery docs ([#77](https://github.com/42ch-dev/agents-hub/pull/77))
