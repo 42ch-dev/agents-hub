@@ -59,6 +59,13 @@ pub enum FrameView {
         /// Fixed status vocabulary.
         message: StatusMessage,
     },
+    /// A sanitized non-error plan or descriptive status update.
+    Plan {
+        /// Monotonic per-turn sequence number.
+        seq: u64,
+        /// Sanitized plan or status text.
+        text: String,
+    },
 }
 
 impl FrameView {
@@ -70,7 +77,8 @@ impl FrameView {
             | Self::Thought { seq, .. }
             | Self::ToolCall { seq, .. }
             | Self::ToolCallUpdate { seq, .. }
-            | Self::Status { seq, .. } => *seq,
+            | Self::Status { seq, .. }
+            | Self::Plan { seq, .. } => *seq,
         }
     }
 
@@ -86,6 +94,7 @@ impl FrameView {
                 .saturating_add(value_bytes(input)),
             Self::ToolCallUpdate { id, output, .. } => id.len().saturating_add(output.len()),
             Self::Status { .. } => 8,
+            Self::Plan { text, .. } => text.len(),
         }
     }
 }
@@ -209,6 +218,14 @@ impl FrameView {
                 )?;
                 host.set_field(object, "message", message.to_js(host)?.into_raw())?;
             }
+            Self::Plan { text, .. } => {
+                host.set_field(
+                    object,
+                    "kind",
+                    JsOwned::new(host, host.new_string("plan")?).into_raw(),
+                )?;
+                host.set_field(object, "text", text.to_js(host)?.into_raw())?;
+            }
         }
         Ok(owned)
     }
@@ -219,7 +236,7 @@ impl JsValue for FrameView {
         types.declare("FrameView", |types| {
             let common = "  seq: number;\n";
             format!(
-                "export type FrameView =\n  | {{ kind: \"text\";\n{common}  delta: string; }}\n  | {{ kind: \"thought\";\n{common}  delta: string; }}\n  | {{ kind: \"tool_call\";\n{common}  id: string;\n  name: string;\n  input: {}; }}\n  | {{ kind: \"tool_call_update\";\n{common}  id: string;\n  output: string; }}\n  | {{ kind: \"status\";\n{common}  message: {}; }}",
+                "export type FrameView =\n  | {{ kind: \"text\";\n{common}  delta: string; }}\n  | {{ kind: \"thought\";\n{common}  delta: string; }}\n  | {{ kind: \"tool_call\";\n{common}  id: string;\n  name: string;\n  input: {}; }}\n  | {{ kind: \"tool_call_update\";\n{common}  id: string;\n  output: string; }}\n  | {{ kind: \"status\";\n{common}  message: {}; }}\n  | {{ kind: \"plan\";\n{common}  text: string; }}",
                 Value::ts_type(types),
                 StatusMessage::ts_type(types),
             )
@@ -289,11 +306,22 @@ impl EventMapper {
                     "cancelling" => StatusMessage::Cancelling,
                     "completed" => StatusMessage::Completed,
                     "failed" => StatusMessage::Failed,
-                    _ => return failed(seq),
+                    _ => {
+                        // ACP Plan updates project through TurnFrame::Status in core; any
+                        // non-vocabulary text is a non-error frame, never a failure.
+                        return FrameView::Plan {
+                            seq,
+                            text: sanitize_plan_text(message),
+                        };
+                    }
                 };
                 FrameView::Status { seq, message }
             }
-            _ => failed(seq),
+            // Unknown non-error variants are preserved without fabricating a failure.
+            _ => FrameView::Plan {
+                seq,
+                text: "unmapped frame".to_owned(),
+            },
         }
     }
 }
@@ -306,11 +334,42 @@ fn failed(seq: u64) -> FrameView {
 }
 
 fn valid_tool_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_TOOL_NAME_BYTES
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    !name.is_empty() && name.len() <= MAX_TOOL_NAME_BYTES && !name.chars().any(char::is_control)
+}
+
+fn sanitize_plan_text(text: String) -> String {
+    let bounded = truncate_utf8(text, MAX_METADATA_BYTES);
+    if !unsafe_text(&bounded) {
+        return bounded;
+    }
+    let redacted = bounded
+        .split('\n')
+        .map(|line| {
+            if unsafe_text(line) {
+                "[redacted]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if unsafe_text(&redacted) {
+        "[redacted]".to_owned()
+    } else {
+        redacted
+    }
+}
+
+fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
 }
 
 fn validate_input(input: Value) -> Option<Value> {
@@ -499,7 +558,7 @@ mod tests {
         ));
         for frame in [
             TurnFrame::Status {
-                message: "working".to_owned(),
+                message: "failed".to_owned(),
             },
             TurnFrame::ToolCallUpdate {
                 id: "missing".to_owned(),
@@ -517,7 +576,7 @@ mod tests {
             },
             TurnFrame::ToolCall {
                 id: "bad-name".to_owned(),
-                name: "bad/name".to_owned(),
+                name: "bad\0name".to_owned(),
                 input: Value::Null,
             },
         ] {
@@ -557,12 +616,19 @@ mod tests {
     #[test]
     fn validates_and_preserves_custom_tool_names() {
         let mut mapper = EventMapper::default();
+        let max_length = "x".repeat(MAX_TOOL_NAME_BYTES);
         for name in [
             "read",
             "web_search",
             "mcp__github__create_issue",
             "custom-tool_2",
             "custom.tool-name",
+            "server:tool",
+            "mcp:github/create_issue",
+            "Run the fixture tool",
+            "工具名称",
+            "é",
+            max_length.as_str(),
         ] {
             assert!(matches!(
                 mapper.map(TurnFrame::ToolCall {
@@ -575,9 +641,11 @@ mod tests {
         }
         for name in [
             "".to_owned(),
-            "bad name".to_owned(),
-            "bad/name".to_owned(),
-            "é".to_owned(),
+            "bad\0name".to_owned(),
+            "bad\nname".to_owned(),
+            "bad\tname".to_owned(),
+            "bad\x7fname".to_owned(),
+            "bad\u{85}name".to_owned(),
             "x".repeat(MAX_TOOL_NAME_BYTES + 1),
         ] {
             assert!(matches!(
@@ -592,6 +660,120 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn tool_calls_with_colon_slash_and_space_resolve_updates() {
+        let mut mapper = EventMapper::default();
+        for (index, name) in ["mcp:github/create_issue", "Run the fixture tool", "a/b:c d"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("call-{index}");
+            let call = mapper.map(TurnFrame::ToolCall {
+                id: id.clone(),
+                name: name.to_owned(),
+                input: json!({"ok": true}),
+            });
+            assert!(matches!(&call, FrameView::ToolCall { name: actual, .. } if actual == name));
+            assert!(mapper.tool_calls.contains(&id));
+            let update = mapper.map(TurnFrame::ToolCallUpdate {
+                id: id.clone(),
+                output: format!("result-{index}"),
+            });
+            assert!(matches!(
+                update,
+                FrameView::ToolCallUpdate { id: actual_id, output, .. }
+                    if actual_id == id && output == format!("result-{index}")
+            ));
+        }
+    }
+
+    #[test]
+    fn preserves_plan_and_unknown_status_without_fabricating_failure() {
+        let mut mapper = EventMapper::default();
+        for (index, message) in ["1. Inspect the workspace\n2. Apply the fix", "working", ""]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                mapper.map(TurnFrame::Status {
+                    message: message.to_owned(),
+                }),
+                FrameView::Plan {
+                    seq: index as u64 + 1,
+                    text: message.to_owned(),
+                }
+            );
+        }
+        for (index, (raw, expected)) in [
+            ("starting", StatusMessage::Starting),
+            ("running", StatusMessage::Running),
+            ("cancelling", StatusMessage::Cancelling),
+            ("completed", StatusMessage::Completed),
+            ("failed", StatusMessage::Failed),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                mapper.map(TurnFrame::Status {
+                    message: raw.to_owned(),
+                }),
+                FrameView::Status {
+                    seq: 4 + index as u64,
+                    message: expected,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn sanitizes_plan_text_within_the_opaque_boundary() {
+        let mut mapper = EventMapper::default();
+        let mapped = mapper.map(TurnFrame::Status {
+            message: "read /Users/private/file\nkeep this step\napi_key=secret".to_owned(),
+        });
+        assert_eq!(
+            mapped,
+            FrameView::Plan {
+                seq: 1,
+                text: "[redacted]\nkeep this step\n[redacted]".to_owned(),
+            }
+        );
+        let FrameView::Plan { text, .. } = mapped else {
+            panic!("expected plan frame");
+        };
+        assert!(!text.contains("/Users/"));
+        assert!(!text.contains("api_key"));
+
+        assert_eq!(
+            mapper.map(TurnFrame::Status {
+                message: "https://user:pass@example.invalid/path".to_owned(),
+            }),
+            FrameView::Plan {
+                seq: 2,
+                text: "[redacted]".to_owned(),
+            }
+        );
+
+        let oversized = "é".repeat(MAX_METADATA_BYTES);
+        let mapped = mapper.map(TurnFrame::Status {
+            message: oversized.clone(),
+        });
+        let FrameView::Plan { text, .. } = mapped else {
+            panic!("expected plan frame");
+        };
+        assert!(text.len() <= MAX_METADATA_BYTES);
+        assert!(oversized.starts_with(&text));
+        assert!(text.is_char_boundary(text.len()));
+
+        let plan = FrameView::Plan {
+            seq: 7,
+            text: "abc".to_owned(),
+        };
+        assert_eq!(plan.seq(), 7);
+        assert_eq!(plan.budget_bytes(), 3);
     }
 
     #[test]

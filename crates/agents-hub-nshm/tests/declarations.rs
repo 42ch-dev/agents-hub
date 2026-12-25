@@ -349,7 +349,14 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
 #[test]
 fn frame_declarations_expose_only_exact_tagged_fields() {
     let dts = declarations().declarations;
-    for kind in ["text", "thought", "tool_call", "tool_call_update", "status"] {
+    for kind in [
+        "text",
+        "thought",
+        "tool_call",
+        "tool_call_update",
+        "status",
+        "plan",
+    ] {
         assert!(
             dts.contains(&format!("kind: \"{kind}\"")),
             "missing event kind {kind}:\n{dts}"
@@ -361,6 +368,7 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         "name: string",
         "input: unknown",
         "output: string",
+        "text: string",
     ] {
         assert!(dts.contains(field), "missing event field {field}:\n{dts}");
     }
@@ -380,7 +388,7 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         .split("\nexport interface ")
         .next()
         .expect("event union only");
-    assert_eq!(union.matches("seq: number;").count(), 5);
+    assert_eq!(union.matches("seq: number;").count(), 6);
     for forbidden in [
         "delta?:",
         "input_preview",

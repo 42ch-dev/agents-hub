@@ -1648,13 +1648,13 @@ mod tests {
             receiver.try_recv().expect("tool update"),
             FrameView::ToolCallUpdate { seq: 3, .. }
         ));
-        assert!(matches!(
+        assert_eq!(
             receiver.try_recv().expect("status"),
-            FrameView::Status {
+            FrameView::Plan {
                 seq: 4,
-                message: StatusMessage::Failed
+                text: "working".to_owned()
             }
-        ));
+        );
         assert_eq!(
             receiver.try_recv().expect("text frame"),
             FrameView::Text {

@@ -1404,6 +1404,17 @@ const PAIRS: &[Pair] = &[
                     ),
                 ]
             ),
+            // ACP Plan and non-vocabulary status text project from TurnFrame::Status
+            // into a sanitized FrameView::Plan arm.
+            tagged_variant!(
+                agents_hub::TurnFrame,
+                Status,
+                "plan",
+                &[
+                    method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
+                    payload_field!(agents_hub::TurnFrame, Status, message, "text: string"),
+                ]
+            ),
         ],
     ),
     Pair::dto(
@@ -2545,6 +2556,11 @@ fn rust_projection_sources_are_anchored() {
         }
         _ => {}
     };
+    let _ = |frame: agents_hub_nshm::FrameView| {
+        if let agents_hub_nshm::FrameView::Plan { seq, text } = frame {
+            let _: (u64, String) = (seq, text);
+        }
+    };
     let table_variants: BTreeSet<&str> = PAIRS
         .iter()
         .filter(|pair| pair.kind == PairKind::TaggedUnion)
@@ -3034,6 +3050,24 @@ fn diff_reports_an_omitted_event_payload() {
             "TurnFrame".to_owned(),
             "FrameView".to_owned(),
             "text.delta".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn diff_reports_an_omitted_plan_text() {
+    let mut surface = nshm_surface();
+    let Some(UnionDecl::Tagged(arms)) = surface.unions.get_mut("FrameView") else {
+        panic!("FrameView must be a tagged union");
+    };
+    arms.get_mut("plan").expect("plan arm").remove("text");
+    let gaps = diff(&rust_surface(), &surface, PAIRS, RUST_ONLY, NSHM_ONLY);
+    assert_eq!(
+        gaps,
+        vec![Gap::NshmFieldMismatch(
+            "TurnFrame".to_owned(),
+            "FrameView".to_owned(),
+            "plan.text".to_owned()
         )]
     );
 }
