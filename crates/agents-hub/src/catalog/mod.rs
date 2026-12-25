@@ -228,11 +228,6 @@ fn catalog_host_path_like(value: &str) -> bool {
     if lower.contains("$home/") || lower.contains("${home}/") {
         return true;
     }
-    let mut words = value.split_whitespace();
-    let single_word = words.next().is_some() && words.next().is_none();
-    if single_word && value.contains('/') {
-        return true;
-    }
     if value.contains("../") || value.contains("/../") || value.ends_with("/..") {
         return true;
     }
@@ -243,9 +238,10 @@ fn catalog_host_path_like(value: &str) -> bool {
         }
         let path_start = match index.checked_sub(1).map(|index| chars[index]) {
             None | Some('~') => true,
-            Some(prev) => {
-                !prev.is_ascii_alphanumeric() && !matches!(prev, '.' | '_' | '-' | '/' | ':')
-            }
+            Some(prev) if prev.is_whitespace() => chars
+                .get(index + 1)
+                .is_some_and(|next| !next.is_whitespace()),
+            Some(prev) => !prev.is_alphanumeric() && !matches!(prev, '.' | '_' | '-' | '/' | ':'),
         };
         if path_start {
             return true;
@@ -253,12 +249,13 @@ fn catalog_host_path_like(value: &str) -> bool {
     }
     value.split_whitespace().any(|part| {
         let bytes = part.as_bytes();
-        let trimmed = part.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric());
+        let trimmed = part.trim_start_matches(|ch: char| !ch.is_alphanumeric());
         let trimmed_bytes = trimmed.as_bytes();
-        part.starts_with('/')
+        (part.len() > 1 && part.starts_with('/'))
             || part.starts_with("~/")
             || part == ".."
             || part.starts_with("../")
+            || part.starts_with("./")
             || part.contains("/../")
             || part.ends_with("/..")
             || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
@@ -1152,6 +1149,10 @@ mod tests {
         assert!(safe_catalog_text("1M token context"));
         assert!(safe_catalog_text("Fast coding/reasoning model"));
         assert!(safe_catalog_text("..."));
+        assert!(safe_catalog_text("GPT-4o/mini"));
+        assert!(safe_catalog_text("Claude 3.5 / Sonnet"));
+        assert!(safe_catalog_text("中文/英文"));
+        assert!(safe_catalog_text("openai/gpt-5"));
         let too_long = "a".repeat(513);
         for value in [
             "",
@@ -1164,7 +1165,7 @@ mod tests {
             "Default (/Users/alice/.config)",
             "path=/Users/alice/.config",
             "Home is $HOME/.config/app",
-            "openai/gpt-5",
+            "~/.config/app",
             "../..",
             "C:\\Users\\alice",
             "See /Users/alice/.agy/README",

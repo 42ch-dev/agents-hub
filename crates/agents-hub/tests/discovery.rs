@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agents_hub::discovery::{Discovered, Discovery, PathEnrichment, ProbeEnv, ShellAnswer};
+use agents_hub::discovery::{
+    Discovered, Discovery, DiscoveryOptions, PathEnrichment, ProbeEnv, ProbeShell, ShellAnswer,
+};
 use agents_hub::manifest::Manifest;
 use agents_hub::{CatalogSource, RuntimeRegistry, SessionProfile, Transport};
 
@@ -460,7 +462,7 @@ async fn untrusted_and_non_executable_files_are_rejected() {
 }
 
 #[tokio::test]
-async fn missing_fish_records_gap_and_uses_fallback() {
+async fn login_shell_probe_uses_only_the_configured_shell_or_sh_fallback() {
     let fixture = Fixture::new();
     let report = Discovery::run_with_login_shell(
         &fixture.manifest(&["ke-never-installed"]),
@@ -468,22 +470,63 @@ async fn missing_fish_records_gap_and_uses_fallback() {
         &RuntimeRegistry::new(),
     )
     .await;
-    let fish_in_candidates = ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"]
-        .iter()
-        .any(|dir| Path::new(dir).join("fish").exists());
-    if !fish_in_candidates {
+    if Path::new("/bin/zsh").is_file() {
+        assert_eq!(report.answers.len(), 1, "{report:#?}");
+        assert!(
+            matches!(
+                &report.answers[0],
+                ShellAnswer::Clean(batch)
+                    if batch.shell == ProbeShell::Zsh && !batch.fallback
+            ),
+            "{report:#?}"
+        );
+    } else {
         assert!(report.answers.iter().any(|answer| matches!(
             answer,
-            agents_hub::discovery::ShellAnswer::Failed(agents_hub::discovery::ProbeFailure {
-                shell: agents_hub::discovery::ProbeShell::Fish,
-                ..
-            })
+            ShellAnswer::Failed(failure) if failure.shell == ProbeShell::Zsh
         )));
         assert!(report.answers.iter().any(|answer| matches!(
             answer,
-            agents_hub::discovery::ShellAnswer::Clean(batch) if batch.fallback
+            ShellAnswer::Clean(batch) if batch.fallback
         )));
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn login_shell_probe_runs_the_configured_shell_under_the_real_home() {
+    let fixture = Fixture::new();
+    let shell = fixture._root.path().join("sh");
+    let marker = fixture._root.path().join("shell-marker");
+    fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$HOME\" \"$PWD\" > '{}'\nexec /bin/sh \"$@\"\n",
+            marker.display()
+        ),
+    )
+    .expect("write custom shell");
+    set_mode(&shell, 0o755);
+    let report = Discovery::run_with_login_shell(
+        &fixture.manifest(&["ke-never-installed"]),
+        &fixture.env(shell.to_string_lossy().as_ref()),
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    assert_eq!(report.answers.len(), 1, "{report:#?}");
+    assert!(matches!(
+        &report.answers[0],
+        ShellAnswer::Clean(batch) if batch.shell == ProbeShell::Sh && !batch.fallback
+    ));
+    let recorded = fs::read_to_string(&marker).expect("shell marker");
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(lines, vec![
+        fixture.home.to_string_lossy().as_ref(),
+        fs::canonicalize(&fixture.home)
+            .expect("canonical home")
+            .to_string_lossy()
+            .as_ref(),
+    ]);
 }
 
 #[test]
@@ -501,13 +544,27 @@ fn path_enrichment_keeps_only_existing_directories_and_preserves_order() {
         .merge_path(std::ffi::OsStr::new("/caller/bin:/usr/bin"))
         .expect("path");
     let entries = std::env::split_paths(&merged).collect::<Vec<_>>();
-    assert_eq!(entries.first(), Some(&fixture.bin));
-    assert_eq!(entries.last(), Some(&PathBuf::from("/usr/bin")));
-    assert!(
-        entries
-            .iter()
-            .any(|entry| entry == &PathBuf::from("/caller/bin"))
+    assert_eq!(
+        entries.get(..2),
+        Some(&[PathBuf::from("/caller/bin"), PathBuf::from("/usr/bin")][..])
     );
+    assert_eq!(entries.get(2), Some(&fixture.bin));
+}
+
+#[tokio::test]
+async fn discover_with_options_accepts_extra_dirs_and_keeps_default_discovery() {
+    let directory = tempfile::tempdir().expect("cwd");
+    let hub = agents_hub::AgentsHub::with_drivers(Vec::new(), directory.path());
+    let options = DiscoveryOptions::new()
+        .with_extra_dirs(vec![directory.path().to_path_buf()])
+        .with_login_shell(false);
+    let report = hub
+        .discover_with_options(options)
+        .await
+        .expect("discover with options");
+    assert!(!report.candidates.is_empty());
+    assert!(matches!(report.answers.first(), Some(ShellAnswer::Clean(_))));
+    assert!(hub.discover_default().await.is_ok());
 }
 
 #[tokio::test]

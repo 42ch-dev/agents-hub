@@ -14,7 +14,20 @@ use crate::supervise::{
 };
 
 const MAX_PROBE_STDOUT_BYTES: usize = 1024 * 1024;
-const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
+const FORWARDED_ENV: [&str; 12] = [
+    "PATH",
+    "VOLTA_HOME",
+    "NVM_DIR",
+    "USER",
+    "XDG_STATE_HOME",
+    "NIX_PROFILES",
+    "CARGO_HOME",
+    "PNPM_HOME",
+    "BUN_INSTALL",
+    "FNM_DIR",
+    "MISE_DATA_DIR",
+    "ASDF_DATA_DIR",
+];
 
 #[cfg(test)]
 thread_local! {
@@ -110,10 +123,7 @@ impl ProbeEnv {
     pub fn current() -> Self {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
         let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
-        let env = ["PATH", "VOLTA_HOME", "NVM_DIR"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
-            .collect();
+        let env = forwarded_env(|key| std::env::var(key).ok());
         Self {
             shell: PathBuf::from(shell),
             home,
@@ -122,6 +132,13 @@ impl ProbeEnv {
             env,
         }
     }
+}
+
+fn forwarded_env(mut lookup: impl FnMut(&str) -> Option<String>) -> HashMap<String, String> {
+    FORWARDED_ENV
+        .into_iter()
+        .filter_map(|key| lookup(key).map(|value| (key.to_owned(), value)))
+        .collect()
 }
 
 /// One discovery batch, including an opt-in `/bin/sh` fallback.
@@ -197,8 +214,6 @@ impl ProbeShell {
             _ => None,
         }
     }
-
-    const ALL: [Self; 3] = [Self::Zsh, Self::Bash, Self::Fish];
 }
 
 impl ProbeShell {
@@ -231,7 +246,7 @@ impl Frame {
     }
 }
 
-/// Runs one login-shell batch and, when needed, a POSIX fallback batch.
+/// Runs one user login-shell batch and falls back to `/bin/sh` when the user shell is unusable.
 pub(crate) async fn probe(
     commands: &[String],
     env: &ProbeEnv,
@@ -239,18 +254,11 @@ pub(crate) async fn probe(
 ) -> Vec<ShellAnswer> {
     let requested = ProbeShell::from_path(&env.shell);
     let mut answers = Vec::new();
-    for shell in ProbeShell::ALL {
-        let resolved = resolve_shell(shell, env);
-        let Some(program) = resolved else {
-            answers.push(ShellAnswer::Failed(ProbeFailure {
-                shell,
-                detail: "shell unavailable; using /bin/sh fallback".to_owned(),
-            }));
-            continue;
-        };
-        match trusted_file(&program, env.uid) {
+    match requested {
+        Some(shell) if env.shell.is_absolute() => match trusted_file(&env.shell, env.uid) {
             Ok(_) => {
-                answers.push(run_batch(shell, false, &program, commands, env, supervisor).await)
+                answers.push(run_batch(shell, false, &env.shell, commands, env, supervisor).await);
+                return answers;
             }
             Err(detail) => answers.push(ShellAnswer::Failed(ProbeFailure {
                 shell,
@@ -258,32 +266,28 @@ pub(crate) async fn probe(
                     "shell is not a trusted executable: {detail}; using /bin/sh fallback"
                 ),
             })),
-        }
-    }
-    if requested.is_none() {
-        answers.push(ShellAnswer::Failed(ProbeFailure {
+        },
+        Some(shell) => answers.push(ShellAnswer::Failed(ProbeFailure {
+            shell,
+            detail: "login shell is not an absolute path; using /bin/sh fallback".to_owned(),
+        })),
+        None => answers.push(ShellAnswer::Failed(ProbeFailure {
             shell: ProbeShell::Sh,
             detail: "login shell is not a supported probe dialect; using /bin/sh fallback"
                 .to_owned(),
-        }));
+        })),
     }
-
-    let needs_fallback = answers
-        .iter()
-        .any(|answer| matches!(answer, ShellAnswer::Failed(_)));
-    if needs_fallback {
-        answers.push(
-            run_batch(
-                ProbeShell::Sh,
-                true,
-                Path::new("/bin/sh"),
-                commands,
-                env,
-                supervisor,
-            )
-            .await,
-        );
-    }
+    answers.push(
+        run_batch(
+            ProbeShell::Sh,
+            true,
+            Path::new("/bin/sh"),
+            commands,
+            env,
+            supervisor,
+        )
+        .await,
+    );
     answers
 }
 
@@ -302,15 +306,20 @@ async fn run_batch(
         Err(failure) => return ShellAnswer::Failed(failure),
     };
     let script = script_for(shell, commands, &frame);
-    let args: Vec<OsString> = if fallback {
+    let args: Vec<OsString> = if fallback || shell == ProbeShell::Sh {
         vec!["-c".into(), script.into()]
     } else {
         ProbeShell::login_args(&script)
     };
     let home = env.home.to_string_lossy().into_owned();
+    let path = env
+        .env
+        .get("PATH")
+        .cloned()
+        .unwrap_or_else(|| "/usr/bin:/bin".to_owned());
     let environment = [
         ("HOME".to_owned(), OsString::from(home)),
-        ("PATH".to_owned(), OsString::from("/usr/bin:/bin")),
+        ("PATH".to_owned(), OsString::from(path)),
         ("TERM".to_owned(), OsString::from("dumb")),
         ("LANG".to_owned(), OsString::from("en_US.UTF-8")),
     ];
@@ -320,6 +329,7 @@ async fn run_batch(
             args: &args,
             cwd: &env.home,
             env: &environment,
+            // Piped stdin is dropped immediately, so the shell reads EOF without the caller terminal.
             stdin: crate::supervise::StdioMode::Piped,
             stdout: crate::supervise::StdioMode::Piped,
             stderr: crate::supervise::StdioMode::Null,
@@ -342,7 +352,7 @@ async fn run_batch(
     let mut read_error: Option<String> = None;
     let mut read_done = false;
     let mut leader: Option<(Option<std::process::ExitStatus>, Option<String>)> = None;
-    let mut leader_exited_at: Option<Instant> = None;
+    let mut leader_exit_wait = super::LeaderExitWait::default();
     loop {
         if leader.is_none() {
             let state = {
@@ -362,15 +372,14 @@ async fn run_batch(
             match state {
                 LeaderState::Exited(status) => {
                     leader = Some((Some(status), None));
-                    leader_exited_at = Some(Instant::now());
+                    leader_exit_wait.mark_exited();
                 }
                 LeaderState::AlreadyReaped => {
                     leader = Some((None, Some("probe leader was already reaped".to_owned())));
-                    leader_exited_at = Some(Instant::now());
+                    leader_exit_wait.mark_exited();
                 }
                 LeaderState::ObservationFailed => {
                     leader = Some((None, Some("probe leader could not be observed".to_owned())));
-                    leader_exited_at = Some(Instant::now());
                 }
                 LeaderState::Alive => {}
             }
@@ -401,7 +410,7 @@ async fn run_batch(
             tokio::time::sleep(remaining.min(Duration::from_millis(5))).await;
             continue;
         }
-        if leader_exited_at.is_some_and(|at| at.elapsed() >= LEADER_EXIT_DRAIN_BUDGET) {
+        if leader_exit_wait.drained() {
             break;
         }
         let now = Instant::now();
@@ -547,7 +556,7 @@ fn script_for(shell: ProbeShell, commands: &[String], frame: &Frame) -> String {
             let quoted = quote(command);
             push_line(
                 &mut script,
-                &format!("unalias -- {quoted} 2>/dev/null; command -v {quoted} 2>/dev/null"),
+                &format!("unalias -- {quoted} 2>/dev/null"),
             );
             push_line(
                 &mut script,
@@ -598,32 +607,6 @@ fn parse_frame(
         }
     }
     Ok(found)
-}
-
-fn resolve_shell(shell: ProbeShell, env: &ProbeEnv) -> Option<PathBuf> {
-    let name = match shell {
-        ProbeShell::Zsh => "zsh",
-        ProbeShell::Bash => "bash",
-        ProbeShell::Fish => "fish",
-        ProbeShell::Sh => "sh",
-    };
-    let mut dirs: Vec<PathBuf> = env
-        .env
-        .get("PATH")
-        .map(|path| {
-            std::env::split_paths(path)
-                .filter(|dir| dir.is_absolute())
-                .collect()
-        })
-        .unwrap_or_default();
-    dirs.extend(
-        ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"]
-            .into_iter()
-            .map(PathBuf::from),
-    );
-    dirs.into_iter()
-        .map(|dir| dir.join(name))
-        .find(|path| trusted_file(path, env.uid).is_ok())
 }
 
 pub(super) fn quote(value: &str) -> String {
@@ -1058,64 +1041,85 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn resolve_shell_searches_env_path_then_fixed_directories() {
-        let dir = tempfile::tempdir().expect("temporary directory");
-        let first = dir.path().join("first");
-        let second = dir.path().join("second");
-        for dir in [&first, &second] {
-            fs::create_dir_all(dir).expect("candidate dir");
-        }
-        let first_fish = first.join("fish");
-        let second_fish = second.join("fish");
-        for path in [&first_fish, &second_fish] {
-            fs::write(path, "#!/bin/sh\nexit 0\n").expect("fake fish");
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("set mode");
-        }
-        let mut env = probe_env(dir.path(), Duration::from_secs(1));
-        env.env.insert(
-            "PATH".to_owned(),
-            format!("{}:{}", first.display(), second.display()),
-        );
-        assert_eq!(resolve_shell(ProbeShell::Fish, &env), Some(first_fish));
-
-        env.env
-            .insert("PATH".to_owned(), first.display().to_string());
-        let expected = ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+    fn forwarded_env_includes_all_discovery_variables() {
+        let values: HashMap<String, String> = FORWARDED_ENV
             .iter()
-            .map(|dir| Path::new(dir).join("sh"))
-            .find(|path| path.is_file())
-            .expect("system sh");
-        assert_eq!(resolve_shell(ProbeShell::Sh, &env), Some(expected));
+            .map(|key| ((*key).to_owned(), format!("value-{key}")))
+            .collect();
+        let forwarded = forwarded_env(|key| values.get(key).cloned());
+        assert_eq!(forwarded, values);
+        assert!(forwarded.contains_key("USER"));
+        assert!(forwarded.contains_key("XDG_STATE_HOME"));
+        assert!(forwarded.contains_key("NIX_PROFILES"));
+        assert!(forwarded.contains_key("CARGO_HOME"));
+        assert!(forwarded.contains_key("PNPM_HOME"));
+        assert!(forwarded.contains_key("BUN_INSTALL"));
+        assert!(forwarded.contains_key("FNM_DIR"));
+        assert!(forwarded.contains_key("MISE_DATA_DIR"));
+        assert!(forwarded.contains_key("ASDF_DATA_DIR"));
+        let missing = forwarded_env(|_| None);
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn non_fish_script_invokes_command_v_once_per_command() {
+        let script = script_for(ProbeShell::Bash, &commands(), &frame());
+        assert_eq!(script.matches("command -v 'ke-shell'").count(), 1, "{script}");
+        assert!(script.contains("unalias -- 'ke-shell' 2>/dev/null"), "{script}");
     }
 
     #[cfg(unix)]
-    #[test]
-    fn resolve_shell_skips_non_executable_and_untrusted_candidates() {
+    #[tokio::test]
+    async fn probe_runs_only_the_user_shell_under_the_real_home() {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let first = dir.path().join("first");
-        let second = dir.path().join("second");
-        for dir in [&first, &second] {
-            fs::create_dir_all(dir).expect("candidate dir");
-        }
-        let non_executable = first.join("fish");
-        let valid = second.join("fish");
-        fs::write(&non_executable, "#!/bin/sh\nexit 0\n").expect("non executable fish");
-        fs::set_permissions(&non_executable, fs::Permissions::from_mode(0o644)).expect("set mode");
-        fs::write(&valid, "#!/bin/sh\nexit 0\n").expect("valid fish");
-        fs::set_permissions(&valid, fs::Permissions::from_mode(0o755)).expect("set mode");
-        let mut env = probe_env(dir.path(), Duration::from_secs(1));
-        env.env.insert(
-            "PATH".to_owned(),
-            format!("{}:{}", first.display(), second.display()),
+        let shell = dir.path().join("sh");
+        let marker = dir.path().join("marker");
+        fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n%s\\n' \"$HOME\" \"$PWD\" > '{}'\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .expect("write shell");
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).expect("set mode");
+        let mut env = probe_env(dir.path(), Duration::from_secs(5));
+        env.shell = shell;
+        let answers = probe(&commands(), &env, &Supervisor::new()).await;
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert!(matches!(&answers[0], ShellAnswer::Failed(_)));
+        let recorded = fs::read_to_string(&marker).expect("marker");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines.len(), 2, "{recorded}");
+        assert_eq!(lines[0], env.home.to_string_lossy());
+        assert_eq!(
+            fs::canonicalize(lines[1]).expect("canonical pwd"),
+            fs::canonicalize(&env.home).expect("canonical home")
         );
-        assert_eq!(resolve_shell(ProbeShell::Fish, &env), Some(valid.clone()));
+    }
 
-        let untrusted = first.join("fish");
-        fs::write(&untrusted, "#!/bin/sh\nexit 0\n").expect("untrusted fish");
-        fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o777)).expect("set mode");
-        assert_eq!(resolve_shell(ProbeShell::Fish, &env), Some(valid));
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_falls_back_to_sh_when_the_user_shell_is_untrusted() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let shell = dir.path().join("zsh");
+        fs::write(&shell, "#!/bin/sh\nexit 0\n").expect("write shell");
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o777)).expect("set mode");
+        let mut env = probe_env(dir.path(), Duration::from_secs(5));
+        env.shell = shell;
+        let answers = probe(&commands(), &env, &Supervisor::new()).await;
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert!(matches!(
+            &answers[0],
+            ShellAnswer::Failed(failure)
+                if failure.shell == ProbeShell::Zsh
+                    && failure.detail.contains("not a trusted executable")
+        ));
+        assert!(matches!(
+            &answers[1],
+            ShellAnswer::Clean(batch) if batch.fallback && batch.shell == ProbeShell::Sh
+        ));
     }
 
     #[cfg(unix)]

@@ -10,6 +10,7 @@ use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
 use crate::catalog::{CatalogCwd, is_unicode_format};
+use crate::discovery_impl::{AbortOnDrop, LeaderExitWait, flush_task};
 use crate::manifest::{CatalogParser, CliRecipe};
 use crate::supervise::{
     AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec,
@@ -22,7 +23,6 @@ use crate::{
 
 const CLI_BUDGET: Duration = Duration::from_secs(30);
 const CLI_WAIT_BUDGET: Duration = Duration::from_secs(2);
-const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
 const MAX_CLI_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
 const MAX_CLI_LINES: usize = 4096;
@@ -78,6 +78,21 @@ fn strip_ansi_and_format_chars(input: &str) -> Cow<'_, str> {
                         }
                     }
                 }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('\\') => {
+                    chars.next();
+                }
                 Some(_) => {
                     chars.next();
                 }
@@ -105,65 +120,38 @@ fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
     }
 }
 
+#[derive(Default)]
+struct StderrTail {
+    bytes: VecDeque<u8>,
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend(chunk.iter().copied());
+        while self.bytes.len() > MAX_CLI_STDERR_BYTES {
+            self.bytes.pop_front();
+        }
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.bytes.iter().copied().collect()
+    }
+}
+
 async fn drain_stderr_tail(
     mut stderr: tokio::process::ChildStderr,
-    tail: Arc<Mutex<VecDeque<u8>>>,
+    tail: Arc<Mutex<StderrTail>>,
 ) {
     let mut chunk = [0_u8; 4096];
     loop {
         match stderr.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(count) => {
-                let mut tail = tail
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                tail.extend(chunk[..count].iter().copied());
-                while tail.len() > MAX_CLI_STDERR_BYTES {
-                    tail.pop_front();
-                }
+                tail.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(&chunk[..count]);
             }
         }
-    }
-}
-
-fn stderr_tail_bytes(tail: &Mutex<VecDeque<u8>>) -> Vec<u8> {
-    tail.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .copied()
-        .collect()
-}
-
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
-
-impl AbortOnDrop {
-    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-
-    fn into_inner(mut self) -> Option<tokio::task::JoinHandle<()>> {
-        self.0.take()
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
-async fn flush_stderr_task(task: Option<tokio::task::JoinHandle<()>>) {
-    let Some(mut task) = task else {
-        return;
-    };
-    if tokio::time::timeout(CLI_WAIT_BUDGET, &mut task)
-        .await
-        .is_err()
-    {
-        task.abort();
-        let _ = task.await;
     }
 }
 
@@ -231,7 +219,7 @@ async fn run_cli<S: AsRef<OsStr>>(
     let (mut tree, stdio) = spawned.into_parts();
     drop(stdio.stdin);
     let mut stdout = stdio.stdout;
-    let stderr_tail_state = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_tail_state = Arc::new(Mutex::new(StderrTail::default()));
     let stderr_task = stderr.map(|stderr| {
         AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
             stderr,
@@ -243,18 +231,18 @@ async fn run_cli<S: AsRef<OsStr>>(
         let mut buffer = [0_u8; 8192];
         let mut read_done = false;
         let mut status: Option<Result<std::process::ExitStatus, ()>> = None;
-        let mut leader_exited_at: Option<std::time::Instant> = None;
+        let mut leader_exit_wait = LeaderExitWait::default();
         loop {
             if status.is_none() {
                 match tree.leader() {
                     LeaderState::Exited(exit) => {
                         status = Some(Ok(exit));
-                        leader_exited_at = Some(std::time::Instant::now());
+                        leader_exit_wait.mark_exited();
                     }
                     LeaderState::Alive => {}
                     LeaderState::AlreadyReaped | LeaderState::ObservationFailed => {
                         status = Some(Err(()));
-                        leader_exited_at = Some(std::time::Instant::now());
+                        leader_exit_wait.mark_exited();
                     }
                 }
             }
@@ -265,7 +253,7 @@ async fn run_cli<S: AsRef<OsStr>>(
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 continue;
             }
-            if leader_exited_at.is_some_and(|at| at.elapsed() >= LEADER_EXIT_DRAIN_BUDGET) {
+            if leader_exit_wait.drained() {
                 break;
             }
             tokio::select! {
@@ -306,9 +294,14 @@ async fn run_cli<S: AsRef<OsStr>>(
     let proof = tree.reclaim(reclaim_request(reason)).await;
     let stderr_tail = if observed_exit {
         if let Some(task) = stderr_task.and_then(AbortOnDrop::into_inner) {
-            flush_stderr_task(Some(task)).await;
+            flush_task(Some(task), CLI_WAIT_BUDGET).await;
         }
-        Some(stderr_tail_bytes(&stderr_tail_state))
+        Some(
+            stderr_tail_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot(),
+        )
     } else {
         None
     };
@@ -1265,6 +1258,30 @@ mod tests {
         let tsv =
             parse_tsv_model_display("model-b\tModel\u{200b} B\n".as_bytes()).expect("tsv with Cf");
         assert_eq!(tsv[0].models[0].display_name.as_deref(), Some("Model B"));
+    }
+
+    #[test]
+    fn cli_decoding_strips_osc_escape_sequences() {
+        assert_eq!(
+            &*strip_ansi_and_format_chars(
+                "a\x1b]0;window title\x07b\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\c"
+            ),
+            "ablinkc"
+        );
+        assert_eq!(
+            &*strip_ansi_and_format_chars("\x1b]0;unterminated title"),
+            ""
+        );
+
+        let dash = parse_dash_model_display(
+            "\x1b]0;terminal title\x07\x1b[32mauto\x1b[0m - Auto Model\n".as_bytes(),
+        )
+        .expect("dash with OSC");
+        assert_eq!(dash[0].models[0].model_id, "auto");
+        assert_eq!(
+            dash[0].models[0].display_name.as_deref(),
+            Some("Auto Model")
+        );
     }
 
     #[test]

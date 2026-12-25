@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
-use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
+use crate::discovery::{Discovered, Discovery, DiscoveryOptions, DiscoveryReport, ProbeEnv};
 use crate::handles::{
     HostAuthStates, RuntimeHandle, RuntimeRegistry, VerifiedBinding, VerifiedCatalogBinding,
     VerifiedRuntime,
@@ -161,6 +161,19 @@ impl AgentsHub {
     /// Returns `INTERNAL` when the built-in manifest is invalid.
     pub async fn discover_default(&self) -> Result<DiscoveryReport, Refused> {
         self.discover(&ProbeEnv::current()).await
+    }
+
+    /// Runs discovery with explicit options using the current process environment.
+    ///
+    /// # Errors
+    /// Returns `INTERNAL` when the built-in manifest is invalid.
+    pub async fn discover_with_options(
+        &self,
+        options: DiscoveryOptions,
+    ) -> Result<DiscoveryReport, Refused> {
+        let manifest = self.manifest()?;
+        let env = ProbeEnv::current();
+        Ok(Discovery::run_with_options(&manifest, &env, &self.registry, &options).await)
     }
 
     /// Registers a custom ACP agent subprocess after validation and trust checks.
