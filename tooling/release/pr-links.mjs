@@ -7,7 +7,9 @@
  * when `AGENTS_HUB_PR_LINKS=1`; this postprocessor resolves the associated PR
  * through GitHub's `commits/{sha}/pulls` API and replaces the marker with the
  * link, or removes it when no PR is associated. Without markers the text is
- * passed through untouched, so fixture renders stay offline.
+ * passed through untouched, so fixture renders stay offline. With
+ * `AGENTS_HUB_PR_LINKS_STRICT=1` a missing token or failed lookup exits non-zero
+ * instead of omitting links silently.
  *
  * @module tooling/release/pr-links
  */
@@ -155,10 +157,10 @@ export async function lookupPullRequest({
  * Markers without an associated PR are removed.
  *
  * @param {string} text
- * @param {{ repo: string; lookup: (sha: string) => Promise<number | { number?: number } | null> }} options
+ * @param {{ repo: string; lookup: (sha: string) => Promise<number | { number?: number } | null>; strict?: boolean }} options
  * @returns {Promise<string>}
  */
-export async function applyPrLinks(text, { repo, lookup }) {
+export async function applyPrLinks(text, { repo, lookup, strict = false }) {
   if (!text.includes("<!-- pr-link:")) {
     return text;
   }
@@ -178,7 +180,11 @@ export async function applyPrLinks(text, { repo, lookup }) {
           : error?.name === "TimeoutError" || error?.name === "AbortError"
             ? "timeout"
             : "lookup error";
-        console.error(`pr-links: PR lookup for ${sha} failed (${status}); omitting link`);
+        const message = `pr-links: PR lookup for ${sha} failed (${status})`;
+        if (strict) {
+          throw new Error(message);
+        }
+        console.error(`${message}; omitting link`);
       }
       cache.set(sha, resolved);
     }
@@ -200,22 +206,38 @@ async function main() {
     process.stdout.write(text);
     return;
   }
+  const strict = process.env.AGENTS_HUB_PR_LINKS_STRICT === "1";
   const repo = resolveRepo();
   const token = repo ? resolveToken() : null;
   const apiBase = process.env.GITHUB_API_URL || "https://api.github.com";
+  if (strict && (!repo || !token)) {
+    console.error(
+      `pr-links: strict mode requires a repository and token (${repo ? "no token" : "no repository"})`,
+    );
+    process.exitCode = 1;
+    return;
+  }
   const skip = (sha) => {
     console.error(
       `pr-links: PR lookup for ${sha} skipped (${repo ? "no token" : "no repository"}); omitting link`,
     );
     return null;
   };
-  const linked = await applyPrLinks(text, {
-    repo: repo || "",
-    lookup:
-      repo && token
-        ? (sha) => lookupPullRequest({ apiBase, repo, sha, token })
-        : async (sha) => skip(sha),
-  });
+  let linked;
+  try {
+    linked = await applyPrLinks(text, {
+      repo: repo || "",
+      lookup:
+        repo && token
+          ? (sha) => lookupPullRequest({ apiBase, repo, sha, token })
+          : async (sha) => skip(sha),
+      strict,
+    });
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+    return;
+  }
   process.stdout.write(linked);
 }
 
