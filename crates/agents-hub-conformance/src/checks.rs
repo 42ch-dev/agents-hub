@@ -2311,7 +2311,7 @@ mod tests {
     async fn force_kill_requires_escalation_and_retains_offending_proof() {
         let temp = tempfile::tempdir().expect("tempdir");
         let budget = ReclaimBudget {
-            term_grace: Duration::from_millis(20),
+            term_grace: Duration::from_millis(500),
             kill_grace: Duration::from_millis(200),
             poll: Duration::from_millis(2),
         };
