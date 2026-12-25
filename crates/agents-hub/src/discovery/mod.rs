@@ -412,6 +412,7 @@ mod tests {
         assert_eq!(options.extra_dirs, vec![PathBuf::from("/extra/bin")]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn extra_dirs_prepend_before_the_caller_path() {
         let temp = tempfile::tempdir().expect("temporary directory");
