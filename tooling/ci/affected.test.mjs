@@ -533,7 +533,7 @@ test('PR CI expanded Rust lanes keep the docs-only guard and exact commands', ()
         'RUSTFLAGS: "-C link-arg=-fuse-ld=mold"',
         'tool: mold',
         `NSH_VERSION: "${nshVersion}"`,
-        'NSH_ARCHIVE_SHA256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6"',
+        'NSH_ARCHIVE_SHA256: "518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287"',
         'https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset',
         "printf '%s  %s\\n' \"$NSH_ARCHIVE_SHA256\" \"$archive\" | sha256sum -c -",
         '[ "$actual" = "${NSH_VERSION#v}" ]',
