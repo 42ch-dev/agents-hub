@@ -59,7 +59,6 @@ fn scripted_entry() -> Entry {
             ),
         ],
         None,
-        None,
     )
 }
 
@@ -74,7 +73,6 @@ fn latency_entry() -> Entry {
             vec![SessionProfile::Agentic],
             LatencyDriver::new().transport(),
         )],
-        None,
         None,
     )
 }
@@ -150,7 +148,6 @@ fn build_nshm_hub(
                     args: Vec::new(),
                 },
             )],
-            None,
             None,
         );
         let runtime = verify_entry(&entry, Path::new(&program)).map_err(refusal_to_js_error)?;

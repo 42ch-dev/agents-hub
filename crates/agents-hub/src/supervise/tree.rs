@@ -227,6 +227,7 @@ impl Supervisor {
                     code: Refusal::SpawnFailed,
                     message: "spawn_with_stderr requires piped stderr".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 });
             }
             let (mut child, id, job) = Self::spawn_child(spec, isolated).await?;
@@ -234,6 +235,7 @@ impl Supervisor {
                 code: Refusal::SpawnFailed,
                 message: "spawned process has no stderr pipe".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             })?;
             Ok((
                 SpawnedTree {
@@ -279,6 +281,7 @@ impl Supervisor {
                 code: Refusal::SpawnFailed,
                 message: format!("failed to spawn process: {error}"),
                 source: Some(Box::new(error)),
+                prompt_dispatched: false,
             })?;
         #[cfg(windows)]
         if let Err(error) = job.assign(&child) {
@@ -306,6 +309,7 @@ impl Supervisor {
             code: Refusal::SpawnFailed,
             message: format!("failed to spawn process: {error}"),
             source: Some(Box::new(error)),
+            prompt_dispatched: false,
         })?;
         #[cfg(windows)]
         if let Err(error) = job.assign(&child) {

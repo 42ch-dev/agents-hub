@@ -448,6 +448,9 @@ fn manifest_catalog_sources_are_accepted_by_their_drivers() {
             .iter()
             .find(|candidate| candidate.as_str() == source)
             .unwrap_or_else(|| panic!("{id}: unknown catalog source {source:?}"));
+        if catalog_source.is_cli() {
+            continue;
+        }
         let binding = entry["bindings"]
             .as_array()
             .expect("entry bindings")

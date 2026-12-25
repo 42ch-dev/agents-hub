@@ -6,7 +6,7 @@ mod probe;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use path_enrichment::PathEnrichment;
 pub use probe::{BatchProbe, ProbeEnv, ProbeFailure, ProbeShell, ShellAnswer};
@@ -50,6 +50,93 @@ impl DiscoveryReport {
     }
 }
 
+/// Options that control how one discovery run resolves runtimes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DiscoveryOptions {
+    /// Runs the user's login shell under the real home directory instead of a pure-Rust scan.
+    pub login_shell: bool,
+    /// Explicit directories prepended before the caller's `PATH`.
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+impl DiscoveryOptions {
+    /// Creates default options: pure-Rust scan with no extra directories.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets whether discovery runs the user's login shell.
+    #[must_use]
+    pub fn with_login_shell(mut self, login_shell: bool) -> Self {
+        self.login_shell = login_shell;
+        self
+    }
+
+    /// Replaces the explicit directories prepended before the caller's `PATH`.
+    #[must_use]
+    pub fn with_extra_dirs(mut self, extra_dirs: Vec<PathBuf>) -> Self {
+        self.extra_dirs = extra_dirs;
+        self
+    }
+}
+
+const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
+
+/// Tracks when a leader exited so readers can stop waiting for pipe EOF after a bounded drain.
+#[derive(Debug, Default)]
+pub(crate) struct LeaderExitWait {
+    exited_at: Option<Instant>,
+}
+
+impl LeaderExitWait {
+    /// Records that the leader exit was observed.
+    pub(crate) fn mark_exited(&mut self) {
+        self.exited_at = Some(Instant::now());
+    }
+
+    /// Returns whether the post-exit drain budget has elapsed.
+    pub(crate) fn drained(&self) -> bool {
+        self.exited_at
+            .is_some_and(|at| at.elapsed() >= LEADER_EXIT_DRAIN_BUDGET)
+    }
+}
+
+/// Aborts a spawned task when dropped unless it is handed over for flushing.
+pub(crate) struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    /// Wraps one spawned task.
+    pub(crate) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    /// Releases the task handle so the caller can flush it explicitly.
+    pub(crate) fn into_inner(mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Waits up to `budget` for a drain task, aborting it when the budget elapses.
+pub(crate) async fn flush_task(task: Option<tokio::task::JoinHandle<()>>, budget: Duration) {
+    let Some(mut task) = task else {
+        return;
+    };
+    if tokio::time::timeout(budget, &mut task).await.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 /// The three-layer discovery runtime.
 #[derive(Debug, Default)]
 pub struct Discovery;
@@ -69,13 +156,36 @@ impl Discovery {
         env: &ProbeEnv,
         registry: &RuntimeRegistry,
     ) -> DiscoveryReport {
+        Self::run_with_extra_dirs(manifest, env, registry, &[]).await
+    }
+
+    /// Runs discovery with explicit options, including optional login-shell probing.
+    pub(crate) async fn run_with_options(
+        manifest: &Manifest,
+        env: &ProbeEnv,
+        registry: &RuntimeRegistry,
+        options: &DiscoveryOptions,
+    ) -> DiscoveryReport {
+        if options.login_shell {
+            Self::run_with_login_shell_options(manifest, env, registry, &options.extra_dirs).await
+        } else {
+            Self::run_with_extra_dirs(manifest, env, registry, &options.extra_dirs).await
+        }
+    }
+
+    async fn run_with_extra_dirs(
+        manifest: &Manifest,
+        env: &ProbeEnv,
+        registry: &RuntimeRegistry,
+        extra_dirs: &[PathBuf],
+    ) -> DiscoveryReport {
         let started = Instant::now();
         let commands: Vec<String> = manifest
             .probe_commands()
             .into_iter()
             .map(|(_, command)| command)
             .collect();
-        let found = match scan_path(&commands, env) {
+        let found = match scan_path(&commands, env, extra_dirs) {
             Ok(found) => found,
             Err(failure) => return failed_report(manifest, failure),
         };
@@ -89,36 +199,43 @@ impl Discovery {
         report_from_answers(manifest, env, registry, answers)
     }
 
-    /// Runs the explicit opt-in login-shell probe with an isolated temporary `HOME`.
+    /// Runs the explicit opt-in login-shell probe with the user shell under the real `HOME`.
     pub async fn run_with_login_shell(
         manifest: &Manifest,
         env: &ProbeEnv,
         registry: &RuntimeRegistry,
     ) -> DiscoveryReport {
-        let path = match merged_path(env) {
+        Self::run_with_login_shell_options(manifest, env, registry, &[]).await
+    }
+
+    async fn run_with_login_shell_options(
+        manifest: &Manifest,
+        env: &ProbeEnv,
+        registry: &RuntimeRegistry,
+        extra_dirs: &[PathBuf],
+    ) -> DiscoveryReport {
+        let path = match merged_path(env, extra_dirs) {
             Ok(path) => path,
             Err(failure) => return failed_report(manifest, failure),
-        };
-        let staging = match StagingDir::new() {
-            Ok(staging) => staging,
-            Err(failure) => return failed_report(manifest, failure),
-        };
-        write_startup_files(staging.path(), &path);
-        let probe_env = ProbeEnv {
-            home: staging.path().to_path_buf(),
-            ..env.clone()
         };
         let commands: Vec<String> = manifest
             .probe_commands()
             .into_iter()
             .map(|(_, command)| command)
             .collect();
+        let mut probe_env = env.clone();
+        let mut shell_path = path.to_string_lossy().into_owned();
+        if !shell_path.is_empty() {
+            shell_path.push(':');
+        }
+        shell_path.push_str("/usr/bin:/bin");
+        probe_env.env.insert("PATH".to_owned(), shell_path);
         let answers = probe::probe(&commands, &probe_env, &Supervisor::new()).await;
         report_from_answers(manifest, env, registry, answers)
     }
 }
 
-fn merged_path(env: &ProbeEnv) -> Result<OsString, ProbeFailure> {
+fn merged_path(env: &ProbeEnv, extra_dirs: &[PathBuf]) -> Result<OsString, ProbeFailure> {
     let caller = env
         .env
         .get("PATH")
@@ -126,6 +243,7 @@ fn merged_path(env: &ProbeEnv) -> Result<OsString, ProbeFailure> {
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
     PathEnrichment::detect(&env.home, &env.env)
+        .with_extra_dirs(extra_dirs.to_vec())
         .merge_path(&caller)
         .map_err(|error| ProbeFailure {
             shell: ProbeShell::Sh,
@@ -133,14 +251,18 @@ fn merged_path(env: &ProbeEnv) -> Result<OsString, ProbeFailure> {
         })
 }
 
-fn scan_path(commands: &[String], env: &ProbeEnv) -> Result<Vec<(String, PathBuf)>, ProbeFailure> {
+fn scan_path(
+    commands: &[String],
+    env: &ProbeEnv,
+    extra_dirs: &[PathBuf],
+) -> Result<Vec<(String, PathBuf)>, ProbeFailure> {
     if let Some(command) = commands.iter().find(|command| !valid_command(command)) {
         return Err(ProbeFailure {
             shell: ProbeShell::Sh,
             detail: format!("invalid manifest command {command:?}"),
         });
     }
-    let merged = merged_path(env)?;
+    let merged = merged_path(env, extra_dirs)?;
     let dirs: Vec<PathBuf> = std::env::split_paths(&merged)
         .filter(|dir| dir.is_absolute())
         .collect();
@@ -277,110 +399,68 @@ fn failed_report(manifest: &Manifest, failure: ProbeFailure) -> DiscoveryReport 
     }
 }
 
-struct StagingDir(std::path::PathBuf);
-
-impl StagingDir {
-    fn new() -> Result<Self, ProbeFailure> {
-        Self::create_in(&std::env::temp_dir())
-    }
-
-    fn create_in(parent: &std::path::Path) -> Result<Self, ProbeFailure> {
-        let nonce = probe::Frame::random()?.begin;
-        let path = parent.join(format!("agents-hub-discovery-{nonce}"));
-        std::fs::create_dir(&path).map_err(|error| ProbeFailure {
-            shell: ProbeShell::Sh,
-            detail: format!("discovery staging directory failed: {error}"),
-        })?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for StagingDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn write_startup_files(home: &Path, path: &OsStr) {
-    let posix_path = format!("{}:/usr/bin:/bin", path.to_string_lossy());
-    let posix = format!("export PATH={}\n", probe::quote(&posix_path));
-    for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
-        let file = home.join(name);
-        if !file.exists() {
-            if let Some(parent) = file.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(file, posix.as_str());
-        }
-    }
-    let fish_path = std::env::split_paths(path)
-        .map(|dir| probe::quote(&dir.to_string_lossy()))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let fish = home.join(".config/fish/config.fish");
-    if !fish.exists() {
-        if let Some(parent) = fish.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(
-            fish,
-            format!("set -gx PATH {fish_path} /usr/bin /bin $PATH\n"),
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn staging_failure_returns_failed_answers_and_probe_failed_candidates() {
-        let parent = tempfile::tempdir().expect("temporary parent");
-        let missing = parent.path().join("missing");
-        let failure = match StagingDir::create_in(&missing) {
-            Err(failure) => failure,
-            Ok(_) => panic!("staging under a missing directory must fail"),
-        };
-        assert_eq!(failure.shell, ProbeShell::Sh);
-        assert!(
-            failure
-                .detail
-                .contains("discovery staging directory failed"),
-            "{failure:?}"
-        );
-        let manifest = Manifest::parse(
-            r#"{"version":2,"entries":[{"id":"ke-missing","command":"ke-missing","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
-        )
-        .expect("manifest");
-        let report = failed_report(&manifest, failure);
-        assert_eq!(report.answers.len(), 1);
-        assert!(matches!(
-            &report.answers[0],
-            ShellAnswer::Failed(failure) if failure.detail.contains("discovery staging directory failed")
-        ));
-        assert_eq!(report.candidates.len(), 1);
-        assert_eq!(report.candidates[0].0, "ke-missing");
-        assert!(matches!(report.candidates[0].1, Discovered::ProbeFailed(_)));
+    fn discovery_options_builders_preserve_defaults() {
+        let options = DiscoveryOptions::new();
+        assert!(!options.login_shell);
+        assert!(options.extra_dirs.is_empty());
+        let options = options
+            .with_login_shell(true)
+            .with_extra_dirs(vec![PathBuf::from("/extra/bin")]);
+        assert!(options.login_shell);
+        assert_eq!(options.extra_dirs, vec![PathBuf::from("/extra/bin")]);
     }
 
-    #[test]
-    fn login_startup_files_quote_paths_and_preserve_fish_path_list() {
-        let home = tempfile::tempdir().expect("temporary home");
-        let path = std::ffi::OsString::from("/caller/bin with space");
-        write_startup_files(home.path(), &path);
-        let fish = std::fs::read_to_string(home.path().join(".config/fish/config.fish"))
-            .expect("fish config");
-        assert!(fish.starts_with("set -gx PATH "), "{fish}");
-        assert!(fish.contains("'/caller/bin with space'"), "{fish}");
-        assert!(fish.ends_with(" /usr/bin /bin $PATH\n"), "{fish}");
-        let profile = std::fs::read_to_string(home.path().join(".profile")).expect("profile");
-        assert_eq!(
-            profile,
-            "export PATH='/caller/bin with space:/usr/bin:/bin'\n"
+    #[tokio::test]
+    async fn extra_dirs_prepend_before_the_caller_path() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let home = temp.path().join("home");
+        let caller_dir = temp.path().join("caller");
+        let extra_dir = temp.path().join("extra");
+        for dir in [&home, &caller_dir, &extra_dir] {
+            std::fs::create_dir_all(dir).expect("fixture dir");
+        }
+        let caller_tool = caller_dir.join("ke-extra");
+        std::fs::write(&caller_tool, "#!/bin/sh\nexit 0\n").expect("caller tool");
+        let extra_tool = extra_dir.join("ke-extra");
+        std::fs::write(&extra_tool, "#!/bin/sh\nexit 0\n").expect("extra tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&caller_tool, std::fs::Permissions::from_mode(0o777))
+                .expect("caller mode");
+            std::fs::set_permissions(&extra_tool, std::fs::Permissions::from_mode(0o755))
+                .expect("extra mode");
+        }
+        let manifest = Manifest::parse(
+            r#"{"version":2,"entries":[{"id":"ke-extra","command":"ke-extra","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
+        )
+        .expect("manifest");
+        let env = ProbeEnv::new(
+            "/bin/sh",
+            &home,
+            ProbeEnv::current().uid,
+            Duration::from_secs(5),
+            std::collections::HashMap::from([(
+                "PATH".to_owned(),
+                caller_dir.to_string_lossy().into_owned(),
+            )]),
+        );
+        let registry = RuntimeRegistry::new();
+        let report = Discovery::run_with_options(
+            &manifest,
+            &env,
+            &registry,
+            &DiscoveryOptions::new().with_extra_dirs(vec![extra_dir]),
+        )
+        .await;
+        assert!(
+            matches!(report.candidates[0].1, Discovered::Verified(_)),
+            "{report:#?}"
         );
     }
 }

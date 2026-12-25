@@ -14,9 +14,9 @@ use agents_hub::manifest::Manifest;
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
     Driver, DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelInfo,
-    PermissionMode, ProfileBinding, ProviderInfo, PureReasoning, PureReasoningSupport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnFrame, TurnRequest, classify,
+    ModelSelection, PermissionMode, ProfileBinding, ProviderInfo, PureReasoning,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, classify,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use agents_hub_dev::supervise::{
@@ -480,6 +480,9 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         driver.supported_profiles(),
         vec![SessionProfile::PureReasoning]
     );
+    assert!(!driver.supports_model_selection());
+    assert!(!driver.supports_reasoning_effort());
+    assert!(!driver.supports_service_tier());
     assert_eq!(
         driver.pure_reasoning_support(),
         PureReasoningSupport::all(CapabilitySupport::Supported)
@@ -533,6 +536,12 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
             SessionOptions::new(pure_caller.clone())
                 .with_profile(SessionProfile::PureReasoning)
                 .with_mcp_servers(vec![stdio.clone()]),
+        ),
+        (
+            "pure model",
+            SessionOptions::new(pure_caller.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_model(Some(ModelSelection::new("synthetic-model"))),
         ),
     ] {
         let error = driver
@@ -2008,8 +2017,8 @@ async fn consent_missing_and_unsupported_requests_refuse_without_spawning() {
     assert!(run_dirs(&dir).is_empty());
     let proof = session.close().await.expect("close without spawn");
     assert_eq!(proof.pgid, None);
-    assert_eq!(proof.cleanup, Cleanup::Skipped);
-    assert_eq!(proof.class(), ReclaimClass::Unverified);
+    assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
 }
 
 #[tokio::test]
@@ -2050,6 +2059,7 @@ async fn pre_prompt_seal_and_attestation_refusals_write_no_prompt() {
         .await;
         let error = result.expect_err("prelude refusal");
         assert_eq!(error.code, expected, "scenario {scenario}");
+        assert!(!error.prompt_dispatched, "scenario {scenario}");
         assert!(recorder.frames().is_empty(), "scenario {scenario}");
         assert_eq!(writes, 0, "scenario {scenario} wrote a prompt");
         let proof = session.close().await.expect("close after refusal");
@@ -2089,6 +2099,7 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
         .await;
         let error = result.expect_err("protocol refusal");
         assert_eq!(error.code, Refusal::ProtocolError, "scenario {scenario}");
+        assert!(!error.prompt_dispatched, "scenario {scenario}");
         assert!(recorder.frames().is_empty(), "scenario {scenario}");
         assert_eq!(writes, 0, "scenario {scenario} wrote a prompt");
         let proof = session.close().await.expect("close after protocol refusal");
@@ -2793,6 +2804,10 @@ async fn non_reading_peer_bounds_prompt_write_and_reclaims_tree() {
         .expect_err("non-reading peer must hit the write deadline");
     assert_eq!(error.code, Refusal::Timeout);
     assert!(
+        error.prompt_dispatched,
+        "partial prompt bytes reached the pipe before the deadline"
+    );
+    assert!(
         started.elapsed() < Duration::from_secs(2),
         "write deadline was unbounded: {:?}",
         started.elapsed()
@@ -2838,6 +2853,10 @@ async fn stalled_prompt_write_can_be_cancelled_and_retires_transport() {
         .expect("join turn")
         .expect_err("cancelled turn refuses");
     assert_eq!(error.code, Refusal::Cancelled);
+    assert!(
+        error.prompt_dispatched,
+        "partial prompt bytes reached the pipe before cancel"
+    );
     assert!(run_dirs(&dir).is_empty());
     let proof = session.close().await.expect("close");
     assert_eq!(proof.reason, ReclaimReason::Cancelled);
@@ -3314,4 +3333,27 @@ async fn streaming_message_update_deltas_and_usage_are_reported_without_duplicat
         ]
     );
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn post_prompt_failures_report_prompt_dispatched() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    for scenario in ["prompt-rejected", "agent-not-invoked", "result-failed"] {
+        let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
+        let mut recorder = Recorder::default();
+        let (result, writes) = observe_prompt_writes(
+            &dir,
+            session.turn(
+                TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+                &mut recorder,
+            ),
+        )
+        .await;
+        let error = result.expect_err("post-prompt refusal");
+        assert!(error.prompt_dispatched, "scenario {scenario}");
+        assert!(writes > 0, "scenario {scenario} did not write a prompt");
+        assert_clean_proof(&session.close().await.expect("close"));
+    }
 }

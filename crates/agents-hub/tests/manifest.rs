@@ -1,7 +1,7 @@
 //! Public manifest schema, normalization and override tests.
 
 use agents_hub::discovery::Discovery;
-use agents_hub::manifest::{Entry, Manifest, ManifestError, Overrides, Probe, ProbeShell, resolve};
+use agents_hub::manifest::{Entry, Manifest, ManifestError, Overrides, resolve};
 use agents_hub::{CatalogBinding, CatalogSource, ProfileBinding, Sdk, SessionProfile, Transport};
 use serde_json::json;
 
@@ -17,8 +17,7 @@ fn three_entries() -> Manifest {
                     "aliases": ["agent"],
                     "bindings": [
                         {"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": ["--acp"]}}}
-                    ],
-                    "probe": {"shells": ["posix", "fish"]}
+                    ]
                 },
                 {
                     "id": "codex",
@@ -731,7 +730,6 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
         vec!["preview".into()],
         vec![override_binding.clone()],
         Some(override_catalog.clone()),
-        Some(Probe::new(vec![ProbeShell::Sh])),
     );
 
     let merged = builtin.over(&override_).expect("matching ids");
@@ -740,9 +738,8 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
     assert_eq!(merged.aliases, vec!["preview"]);
     assert_eq!(merged.bindings, vec![override_binding]);
     assert_eq!(merged.catalog, Some(override_catalog));
-    assert_eq!(merged.probe.unwrap().shells, vec![ProbeShell::Sh]);
 
-    let empty = Entry::new(builtin.id.clone(), None, None, vec![], vec![], None, None);
+    let empty = Entry::new(builtin.id.clone(), None, None, vec![], vec![], None);
     assert_eq!(
         builtin.over(&empty).expect("empty override inherits"),
         builtin
@@ -756,7 +753,6 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
             None,
             vec![],
             vec![],
-            None,
             None,
         ))
         .expect("unset catalog inherits");
@@ -774,7 +770,6 @@ fn over_refuses_mismatched_ids() {
             vec![],
             builtin.bindings.clone(),
             builtin.catalog.clone(),
-            None,
         ))
         .expect_err("mismatched id must fail");
     assert!(matches!(
@@ -834,7 +829,6 @@ fn resolve_layers_app_then_user_over_builtin_field_by_field() {
             }
         )]
     );
-    assert_eq!(entry.probe, builtin.entries[0].probe);
 }
 
 #[test]

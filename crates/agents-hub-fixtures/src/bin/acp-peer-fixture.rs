@@ -50,21 +50,43 @@ struct Advertised {
     reject_resume: bool,
     reject_new: bool,
     model_config: bool,
+    thought_config: bool,
+    reject_thought: bool,
 }
 
-fn model_config_options(current: &str) -> Vec<SessionConfigOption> {
-    vec![
+fn session_config_options(
+    current_model: &str,
+    current_thought: &str,
+    advertised: Advertised,
+) -> Vec<SessionConfigOption> {
+    let mut options = vec![
         SessionConfigOption::select(
             "model-sel",
             "Model",
-            current.to_owned(),
+            current_model.to_owned(),
             vec![
                 SessionConfigSelectOption::new("fixture-model-a", "Model A"),
                 SessionConfigSelectOption::new("fixture-model-b", "Model B"),
             ],
         )
         .category(SessionConfigOptionCategory::Model),
-    ]
+    ];
+    if advertised.thought_config {
+        options.push(
+            SessionConfigOption::select(
+                "thought-sel",
+                "Thought level",
+                current_thought.to_owned(),
+                vec![
+                    SessionConfigSelectOption::new("low", "Low"),
+                    SessionConfigSelectOption::new("medium", "Medium"),
+                    SessionConfigSelectOption::new("high", "High"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+        );
+    }
+    options
 }
 
 fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
@@ -91,6 +113,8 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
                 advertised.reject_resume = tokens.contains(&"reject-resume");
                 advertised.reject_new = tokens.contains(&"reject-new");
                 advertised.model_config = tokens.contains(&"model-config");
+                advertised.thought_config = tokens.contains(&"thought-config");
+                advertised.reject_thought = tokens.contains(&"reject-thought-config");
                 Plan::Echo {
                     frames: 1,
                     bytes: 8,
@@ -487,6 +511,14 @@ async fn run() -> Result<()> {
     let load_requests = requests_file.clone();
     let resume_requests = requests_file.clone();
     let config_requests = requests_file;
+    let config_state = Arc::new(Mutex::new((
+        "fixture-model-a".to_owned(),
+        "medium".to_owned(),
+    )));
+    let new_config_state = Arc::clone(&config_state);
+    let load_config_state = Arc::clone(&config_state);
+    let resume_config_state = Arc::clone(&config_state);
+    let set_config_state = Arc::clone(&config_state);
     Agent
         .v1()
         .name("agents-hub-acp-fixture")
@@ -540,8 +572,11 @@ async fn run() -> Result<()> {
                     ))
                 } else {
                     let mut response = NewSessionResponse::new(SessionId::new("fixture-session"));
-                    if advertised.model_config {
-                        response = response.config_options(model_config_options("fixture-model-a"));
+                    if advertised.model_config || advertised.thought_config {
+                        let (model, thought) =
+                            new_config_state.lock().expect("config state").clone();
+                        response = response
+                            .config_options(session_config_options(&model, &thought, advertised));
                     }
                     responder.respond(response)
                 }
@@ -558,8 +593,11 @@ async fn run() -> Result<()> {
                     ))
                 } else {
                     let mut response = LoadSessionResponse::new();
-                    if advertised.model_config {
-                        response = response.config_options(model_config_options("fixture-model-a"));
+                    if advertised.model_config || advertised.thought_config {
+                        let (model, thought) =
+                            load_config_state.lock().expect("config state").clone();
+                        response = response
+                            .config_options(session_config_options(&model, &thought, advertised));
                     }
                     responder.respond(response)
                 }
@@ -576,8 +614,11 @@ async fn run() -> Result<()> {
                     ))
                 } else {
                     let mut response = ResumeSessionResponse::new();
-                    if advertised.model_config {
-                        response = response.config_options(model_config_options("fixture-model-a"));
+                    if advertised.model_config || advertised.thought_config {
+                        let (model, thought) =
+                            resume_config_state.lock().expect("config state").clone();
+                        response = response
+                            .config_options(session_config_options(&model, &thought, advertised));
                     }
                     responder.respond(response)
                 }
@@ -587,14 +628,28 @@ async fn run() -> Result<()> {
         .on_receive_request(
             async move |set_opt: SetSessionConfigOptionRequest, responder, _cx| {
                 record_request(&config_requests, "session/set_config_option", &set_opt);
-                let current = set_opt
-                    .value
-                    .as_value_id()
-                    .map(|id| id.0.as_ref())
-                    .unwrap_or("fixture-model-a");
-                responder.respond(SetSessionConfigOptionResponse::new(model_config_options(
-                    current,
-                )))
+                if set_opt.config_id.0.as_ref() == "thought-sel" && advertised.reject_thought {
+                    responder
+                        .respond_with_internal_error("fixture rejects thought level".to_owned())
+                } else {
+                    {
+                        let mut state = set_config_state.lock().expect("config state");
+                        let value = set_opt
+                            .value
+                            .as_value_id()
+                            .map(|id| id.0.as_ref())
+                            .unwrap_or("");
+                        match set_opt.config_id.0.as_ref() {
+                            "model-sel" => state.0 = value.to_owned(),
+                            "thought-sel" => state.1 = value.to_owned(),
+                            _ => {}
+                        }
+                    }
+                    let (model, thought) = set_config_state.lock().expect("config state").clone();
+                    responder.respond(SetSessionConfigOptionResponse::new(session_config_options(
+                        &model, &thought, advertised,
+                    )))
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )

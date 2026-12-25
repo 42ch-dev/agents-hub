@@ -111,12 +111,17 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!("{}/bin:/usr/bin:/bin", self.home.display()),
+        );
         ProbeEnv::new(
             PathBuf::from("/bin/zsh"),
             self.home.clone(),
             current_uid(),
             Duration::from_secs(5),
-            std::collections::HashMap::new(),
+            env,
         )
     }
 
@@ -519,7 +524,7 @@ async fn host_auth_cache_tracks_successful_turn() {
 }
 
 #[tokio::test]
-async fn delayed_model_list_and_thread_start_complete_handshake() {
+async fn delayed_thread_start_completes_handshake_without_model_list() {
     let _lock = lock_env();
     for plan in ["delayed-handshake", "delayed-thread-start"] {
         let fixture = Fixture::new(plan);
@@ -528,7 +533,7 @@ async fn delayed_model_list_and_thread_start_complete_handshake() {
         let session = open_handshake(&fixture).await.expect("delayed handshake");
         assert!(started.elapsed() < Duration::from_secs(10), "plan {plan}");
         let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
-        assert_eq!(requests.matches("model/list").count(), 1, "plan {plan}");
+        assert_eq!(requests.matches("model/list").count(), 0, "plan {plan}");
         assert_eq!(requests.matches("thread/start").count(), 1, "plan {plan}");
         session.close().await.expect("close");
         assert_no_group_members(fixture_pid(&fixture)).await;
@@ -680,7 +685,7 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
             true,
             vec![
                 fixture_model("fixture-visible", Some("fixture-visible")),
-                fixture_model("openai/gpt-5", None),
+                fixture_model("openai/gpt-5", Some("openai/gpt-5")),
             ]
         )]
     );
@@ -1210,30 +1215,29 @@ async fn assert_probe_failure_reclaims(
 #[tokio::test]
 async fn handshake_request_timeouts_reclaim_and_do_not_retry_thread_start() {
     let _lock = lock_env();
-    for plan in ["model-list-timeout", "thread-start-timeout"] {
-        let fixture = Fixture::new(plan);
-        let _env = FixtureEnv::set(&fixture, plan);
-        let started = std::time::Instant::now();
-        let error = tokio::time::timeout(Duration::from_secs(12), open_handshake(&fixture))
-            .await
-            .expect("handshake stayed within combined budget")
-            .err()
-            .expect("handshake must time out");
-        assert_eq!(error.code, Refusal::Timeout, "plan {plan}");
-        assert!(
-            started.elapsed() >= Duration::from_secs(5),
-            "request timed out before its bound: {plan}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(10), "plan {plan}");
-        let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
-        assert_eq!(requests.matches("model/list").count(), 1, "plan {plan}");
-        assert_eq!(
-            requests.matches("thread/start").count(),
-            if plan == "model-list-timeout" { 0 } else { 1 },
-            "ambiguous start must not be retried: {plan}"
-        );
-        assert_no_group_members(fixture_pid(&fixture)).await;
-    }
+    let plan = "thread-start-timeout";
+    let fixture = Fixture::new(plan);
+    let _env = FixtureEnv::set(&fixture, plan);
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(12), open_handshake(&fixture))
+        .await
+        .expect("handshake stayed within combined budget")
+        .err()
+        .expect("handshake must time out");
+    assert_eq!(error.code, Refusal::Timeout, "plan {plan}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "request timed out before its bound: {plan}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10), "plan {plan}");
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("model/list").count(), 0, "plan {plan}");
+    assert_eq!(
+        requests.matches("thread/start").count(),
+        1,
+        "ambiguous start must not be retried: {plan}"
+    );
+    assert_no_group_members(fixture_pid(&fixture)).await;
 }
 
 #[tokio::test]
@@ -2004,6 +2008,7 @@ async fn silent_peer_cancel_returns_timeout() {
     wait_for_text(&observed, "active").await;
     let result = session.cancel().await.expect_err("silent interrupt");
     assert_eq!(result.code, Refusal::Timeout);
+    assert!(result.prompt_dispatched);
     let outcome = turn.await.expect("join").expect("turn result");
     assert_eq!(outcome.stop, StopReason::Cancelled);
     session.close().await.expect("close");
@@ -2303,6 +2308,47 @@ async fn codex_model_selection_is_echoed() {
 }
 
 #[tokio::test]
+async fn codex_reasoning_effort_and_service_tier_round_trip_to_wire() {
+    let _lock = lock_env();
+    assert!(CodexDriver.supports_reasoning_effort());
+    assert!(CodexDriver.supports_service_tier());
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let selection = ModelSelection::new("requested-model".to_owned())
+        .with_provider(Some("requested-provider".to_owned()))
+        .with_reasoning_effort(Some("high".to_owned()))
+        .with_service_tier(Some("priority".to_owned()));
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_model(Some(selection)),
+        )
+        .await
+        .expect("open codex session with effort and tier");
+    let thread = params_witness(&fixture.home.join("requests.thread-start"));
+    assert_eq!(thread["serviceTier"], "priority");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "effort".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("effort turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let turn = params_witness(&fixture.home.join("requests.turn-start"));
+    assert_eq!(turn["effort"], "high");
+    assert_eq!(turn["serviceTier"], "priority");
+    session.close().await.expect("close");
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
 async fn codex_model_mismatch_is_capability_unproven() {
     let _lock = lock_env();
     for plan in ["model-mismatch", "provider-mismatch"] {
@@ -2364,6 +2410,99 @@ async fn codex_structured_shot_forwards_output_schema() {
     let params: serde_json::Value = serde_json::from_str(&params).expect("params json");
     assert_eq!(params["outputSchema"], schema);
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn codex_structured_shot_instructions_isolate_ephemeral_thread_and_map_invalid_params() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::StructuredShot),
+        )
+        .await
+        .expect("open structured shot session");
+    let schema = serde_json::json!({"type": "object"});
+    let mut recorder = Recorder::default();
+    let task = StructuredShotTask::new("first".to_owned(), schema.clone())
+        .with_instructions(Some("first instructions".to_owned()));
+    let outcome = session
+        .turn(TurnRequest::StructuredShot(task), &mut recorder)
+        .await
+        .expect("instructed turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let params = params_witness(&fixture.home.join("requests.thread-start"));
+    assert_eq!(params["ephemeral"], true);
+    assert_eq!(params["developerInstructions"], "first instructions");
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(
+        requests.matches("thread/start").count(),
+        2,
+        "initial thread plus one ephemeral turn thread"
+    );
+    assert_eq!(requests.matches("turn/start").count(), 1);
+
+    let outcome = session
+        .turn(
+            TurnRequest::StructuredShot(StructuredShotTask::new(
+                "second".to_owned(),
+                schema.clone(),
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect("plain turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(
+        requests.matches("thread/start").count(),
+        2,
+        "turn without instructions reuses the persistent thread"
+    );
+    assert_eq!(requests.matches("turn/start").count(), 2);
+    session.close().await.expect("close");
+    let closed = session
+        .turn(
+            TurnRequest::StructuredShot(StructuredShotTask::new(
+                "closed".to_owned(),
+                schema.clone(),
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect_err("closed session refuses");
+    assert_eq!(closed.code, Refusal::HandleClosed);
+    assert!(!closed.prompt_dispatched);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+
+    let fixture = Fixture::new("invalid-params");
+    let _env = FixtureEnv::set(&fixture, "invalid-params");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::StructuredShot),
+        )
+        .await
+        .expect("open invalid params session");
+    let error = session
+        .turn(
+            TurnRequest::StructuredShot(StructuredShotTask::new("bad".to_owned(), schema)),
+            &mut recorder,
+        )
+        .await
+        .expect_err("invalid params refuses");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(error.prompt_dispatched);
+    session.close().await.expect("close invalid params");
+    assert_no_group_members(fixture_pid(&fixture)).await;
 }
 
 #[tokio::test]
@@ -2467,6 +2606,10 @@ async fn timeout_during_turn_start_reclaims_submitted_turn() {
         .await
         .expect_err("startup timeout must not succeed");
     assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        error.prompt_dispatched,
+        "turn/start was sent before the hub timeout"
+    );
     assert!(started.elapsed() >= Duration::from_millis(300));
     assert!(
         fixture.home.join("turn-started").exists(),
@@ -2486,6 +2629,144 @@ async fn timeout_during_turn_start_reclaims_submitted_turn() {
         .expect_err("startup timeout must close the session");
     assert_eq!(second.code, Refusal::HandleClosed);
     session.close().await.expect("idempotent close");
+}
+
+#[tokio::test]
+async fn timeout_before_prompt_dispatch_defaults_to_dispatched() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("withhold-ephemeral-thread-start");
+    let _env = FixtureEnv::set(&fixture, "withhold-ephemeral-thread-start");
+    let session = open_hub_session(
+        &fixture,
+        SessionOptions::new(fixture.home.clone())
+            .with_profile(SessionProfile::StructuredShot)
+            .with_timeout(Some(Duration::from_millis(400))),
+    )
+    .await;
+    let mut recorder = Recorder::default();
+    let task = tokio::spawn(async move {
+        session
+            .turn(
+                TurnRequest::StructuredShot(
+                    StructuredShotTask::new(
+                        "withheld".to_owned(),
+                        serde_json::json!({"type": "object"}),
+                    )
+                    .with_instructions(Some("instructions".to_owned())),
+                ),
+                &mut recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    let error = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("turn must settle")
+        .expect("join turn")
+        .expect_err("pre-dispatch timeout must not succeed");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        error.prompt_dispatched,
+        "cancelled startup outcome defaults to dispatched at the hub deadline"
+    );
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("thread/start").count(), 2);
+    assert_eq!(requests.matches("turn/start").count(), 0);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
+async fn startup_cancel_returns_cancelled_outcome() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("withhold-turn-start");
+    let _env = FixtureEnv::set(&fixture, "withhold-turn-start");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = Arc::new(
+        fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(PermissionMode::DenyAll),
+            )
+            .await
+            .expect("open direct codex session"),
+    );
+    let mut recorder = Recorder::default();
+    let turn_session = Arc::clone(&session);
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "withheld".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    session.cancel().await.expect("startup cancel");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("turn settles")
+        .expect("join turn")
+        .expect("startup cancel returns cancelled outcome");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    assert_eq!(outcome.usage, None);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("turn/start").count(), 1);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+    session.close().await.expect("close retains reclaim proof");
+}
+
+#[tokio::test]
+async fn startup_cancel_before_dispatch_returns_cancelled_outcome() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("withhold-ephemeral-thread-start");
+    let _env = FixtureEnv::set(&fixture, "withhold-ephemeral-thread-start");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = Arc::new(
+        fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_profile(SessionProfile::StructuredShot)
+                    .with_permission_mode(PermissionMode::DenyAll),
+            )
+            .await
+            .expect("open direct codex session"),
+    );
+    let mut recorder = Recorder::default();
+    let turn_session = Arc::clone(&session);
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::StructuredShot(
+                    StructuredShotTask::new(
+                        "withheld".to_owned(),
+                        serde_json::json!({"type": "object"}),
+                    )
+                    .with_instructions(Some("instructions".to_owned())),
+                ),
+                &mut recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    session.cancel().await.expect("startup cancel");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("turn settles")
+        .expect("join turn")
+        .expect("startup cancel returns cancelled outcome");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("turn/start").count(), 0);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+    session.close().await.expect("close retains reclaim proof");
 }
 
 #[tokio::test]
@@ -2550,6 +2831,7 @@ async fn explicit_cancel_overlapping_timeout_settles_both_and_reclaims() {
         .expect("join turn");
     let error = turn_result.expect_err("overlapping timeout must return TIMEOUT");
     assert_eq!(error.code, Refusal::Timeout);
+    assert!(error.prompt_dispatched);
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert_eq!(requests.matches("turn/start").count(), 1);
     assert_no_group_members(pgid).await;
@@ -2753,11 +3035,12 @@ async fn resume_uses_thread_resume_with_token_and_skips_thread_start() {
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
     assert_eq!(requests.matches("thread/resume").count(), 1);
     assert_eq!(requests.matches("thread/start").count(), 0);
-    assert_eq!(requests.matches("model/list").count(), 1);
+    assert_eq!(requests.matches("model/list").count(), 0);
     let params = params_witness(&fixture.home.join("requests.thread-resume"));
     assert_eq!(params["threadId"], token);
     assert_eq!(params["cwd"], fixture.home.to_string_lossy().as_ref());
-    assert_eq!(params["approvalPolicy"], "on-request");
+    assert_eq!(params["approvalPolicy"], "never");
+    assert_eq!(params["approvalsReviewer"], "user");
     assert_eq!(params["model"], "requested-model");
     assert_eq!(params["modelProvider"], "requested-provider");
     assert!(params.get("config").is_none() || params["config"].is_null());
@@ -2773,6 +3056,151 @@ async fn resume_uses_thread_resume_with_token_and_skips_thread_start() {
         .expect("resumed turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn codex_permission_params_are_explicit_for_every_mode() {
+    let _lock = lock_env();
+    let registry = RuntimeRegistry::new();
+    for (mode, expected_policy) in [
+        (PermissionMode::DenyAll, "never"),
+        (PermissionMode::Default, "on-request"),
+        (PermissionMode::AllowAll, "on-request"),
+    ] {
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, "echo 1 1");
+        let runtime = fixture.verified_runtime(&registry);
+        let session = fixture.open(&registry, &runtime, Some(mode)).await;
+        let mut recorder = Recorder::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "policy".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect("policy turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        let start = params_witness(&fixture.home.join("requests.thread-start"));
+        assert_eq!(
+            start["approvalPolicy"], expected_policy,
+            "thread/start policy for {mode:?}"
+        );
+        assert_eq!(
+            start["approvalsReviewer"], "user",
+            "thread/start reviewer for {mode:?}"
+        );
+        let turn = params_witness(&fixture.home.join("requests.turn-start"));
+        assert_eq!(
+            turn["approvalPolicy"], expected_policy,
+            "turn/start policy for {mode:?}"
+        );
+        assert_eq!(
+            turn["approvalsReviewer"], "user",
+            "turn/start reviewer for {mode:?}"
+        );
+        session.close().await.expect("close");
+
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, "echo 1 1");
+        let runtime = fixture.verified_runtime(&registry);
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(mode)
+                    .with_resume(Some("thread-resume-token".to_owned())),
+            )
+            .await
+            .expect("resumed session");
+        let resume = params_witness(&fixture.home.join("requests.thread-resume"));
+        assert_eq!(
+            resume["approvalPolicy"], expected_policy,
+            "thread/resume policy for {mode:?}"
+        );
+        assert_eq!(
+            resume["approvalsReviewer"], "user",
+            "thread/resume reviewer for {mode:?}"
+        );
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn codex_deny_all_overrides_host_auto_review_configuration() {
+    let _lock = lock_env();
+    let registry = RuntimeRegistry::new();
+    for host_reviewer in ["auto_review", "guardian_subagent"] {
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, "echo 1 1");
+        let codex_home = fixture.home.join(".codex");
+        fs::create_dir_all(&codex_home).expect("codex home");
+        fs::write(
+            codex_home.join("config.toml"),
+            format!("approvals_reviewer = \"{host_reviewer}\"\napproval_policy = \"on-request\"\n"),
+        )
+        .expect("host config");
+        let codex_home_value = codex_home.to_string_lossy().into_owned();
+        let home_value = fixture.home.to_string_lossy().into_owned();
+        let _host_env = HostEnv::set(&[
+            ("CODEX_HOME", codex_home_value.as_str()),
+            ("HOME", home_value.as_str()),
+        ]);
+        let runtime = fixture.verified_runtime(&registry);
+        let session = fixture
+            .open(&registry, &runtime, Some(PermissionMode::DenyAll))
+            .await;
+        let start = params_witness(&fixture.home.join("requests.thread-start"));
+        assert_eq!(start["approvalPolicy"], "never", "host {host_reviewer}");
+        assert_eq!(start["approvalsReviewer"], "user", "host {host_reviewer}");
+        let mut recorder = Recorder::default();
+        session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "host config".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect("host config turn");
+        let turn = params_witness(&fixture.home.join("requests.turn-start"));
+        assert_eq!(turn["approvalPolicy"], "never", "host {host_reviewer}");
+        assert_eq!(turn["approvalsReviewer"], "user", "host {host_reviewer}");
+        session.close().await.expect("close");
+
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, "echo 1 1");
+        let codex_home = fixture.home.join(".codex");
+        fs::create_dir_all(&codex_home).expect("codex home");
+        fs::write(
+            codex_home.join("config.toml"),
+            format!("approvals_reviewer = \"{host_reviewer}\"\napproval_policy = \"on-request\"\n"),
+        )
+        .expect("host config");
+        let codex_home_value = codex_home.to_string_lossy().into_owned();
+        let home_value = fixture.home.to_string_lossy().into_owned();
+        let _host_env = HostEnv::set(&[
+            ("CODEX_HOME", codex_home_value.as_str()),
+            ("HOME", home_value.as_str()),
+        ]);
+        let runtime = fixture.verified_runtime(&registry);
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(PermissionMode::DenyAll)
+                    .with_resume(Some("thread-resume-token".to_owned())),
+            )
+            .await
+            .expect("resumed session");
+        let resume = params_witness(&fixture.home.join("requests.thread-resume"));
+        assert_eq!(resume["approvalPolicy"], "never", "host {host_reviewer}");
+        assert_eq!(resume["approvalsReviewer"], "user", "host {host_reviewer}");
+        session.close().await.expect("close");
+    }
 }
 
 #[tokio::test]
@@ -3285,6 +3713,178 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
     assert_eq!(env["DEEPSEEK_API_KEY"], "test-deepseek-key");
     assert_eq!(env["OPENAI_API_KEY"], "test-openai-key");
     session.close().await.expect("close explicit session");
+}
+
+#[tokio::test]
+async fn dsh_driver_sends_reasoning_effort_and_refuses_service_tier() {
+    let _lock = lock_env();
+    let _env = EnvGuard::set(&[
+        ("DEEPSEEK_API_KEY", "test-deepseek-key"),
+        ("STEPFUN_CN_API_KEY", "test-stepfun-key"),
+        ("OPENAI_API_KEY", "test-openai-key"),
+    ]);
+    let root = tempfile::tempdir().expect("temp root");
+    let exe = copy_fixture_bin(root.path(), "dsh", env!("CARGO_BIN_EXE_dsh-fixture"));
+    let registry = RuntimeRegistry::new();
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "dsh".to_owned(),
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Dsh,
+                args: Vec::new(),
+            },
+        )],
+        None,
+        &exe,
+    )
+    .expect("verified dsh fixture");
+    let handle = registry.issue(verified);
+    let driver = DshDriver::new();
+    assert!(driver.supports_reasoning_effort());
+    assert!(!driver.supports_service_tier());
+
+    let dir = root.path().join("effort");
+    fs::create_dir_all(&dir).expect("effort dir");
+    fs::write(dir.join("fixture-scenario"), "positive").expect("scenario");
+    let options = SessionOptions::new(&dir).with_model(Some(
+        ModelSelection::new("step-3.5-flash".to_owned())
+            .with_provider(Some("stepfun-cn".to_owned()))
+            .with_reasoning_effort(Some("high".to_owned())),
+    ));
+    let session = driver
+        .open(&handle, &registry, options)
+        .await
+        .expect("open dsh session with reasoning effort");
+    let mut recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("effort turn");
+    let init: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-init.json")).expect("fixture init"),
+    )
+    .expect("init json");
+    assert_eq!(init["reasoningEffort"], "high");
+    session.close().await.expect("close");
+
+    let tier_dir = root.path().join("tier");
+    fs::create_dir_all(&tier_dir).expect("tier dir");
+    let error = driver
+        .open(
+            &handle,
+            &registry,
+            SessionOptions::new(&tier_dir).with_model(Some(
+                ModelSelection::new("step-3.5-flash".to_owned())
+                    .with_provider(Some("stepfun-cn".to_owned()))
+                    .with_service_tier(Some("priority".to_owned())),
+            )),
+        )
+        .await
+        .err()
+        .expect("service tier must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+}
+
+#[tokio::test]
+async fn claude_driver_passes_effort_flag_and_rejects_unsupported_overrides() {
+    let _lock = lock_env();
+    assert!(ClaudeDriver.supports_reasoning_effort());
+    assert!(!ClaudeDriver.supports_service_tier());
+    let root = tempfile::tempdir().expect("temp root");
+    let exe = copy_fixture_bin(root.path(), "claude", env!("CARGO_BIN_EXE_claude-fixture"));
+    let registry = RuntimeRegistry::new();
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "claude".to_owned(),
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Claude,
+                args: Vec::new(),
+            },
+        )],
+        None,
+        &exe,
+    )
+    .expect("verified claude fixture");
+    let handle = registry.issue(verified);
+    let run_dir = root.path().join("run");
+    fs::create_dir_all(&run_dir).expect("run dir");
+    fs::write(run_dir.join("fixture-scenario"), "positive").expect("scenario");
+    let options = SessionOptions::new(&run_dir).with_model(Some(
+        ModelSelection::new("claude-sonnet-4-20250514".to_owned())
+            .with_reasoning_effort(Some("high".to_owned())),
+    ));
+    let session = ClaudeDriver
+        .open(&handle, &registry, options)
+        .await
+        .expect("open claude session with effort");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("effort turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let args: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(run_dir.join("fixture-args.json")).expect("fixture args"),
+    )
+    .expect("args json");
+    let args: Vec<&str> = args
+        .as_array()
+        .expect("args array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let idx = args
+        .iter()
+        .position(|arg| *arg == "--effort")
+        .expect("--effort flag passed to claude fixture");
+    assert_eq!(args.get(idx + 1).copied(), Some("high"));
+    session.close().await.expect("close claude session");
+
+    let tier_dir = root.path().join("run-tier");
+    fs::create_dir_all(&tier_dir).expect("tier dir");
+    let error = ClaudeDriver
+        .open(
+            &handle,
+            &registry,
+            SessionOptions::new(&tier_dir).with_model(Some(
+                ModelSelection::new("claude-sonnet-4-20250514".to_owned())
+                    .with_service_tier(Some("priority".to_owned())),
+            )),
+        )
+        .await
+        .err()
+        .expect("service tier must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+
+    let bad_dir = root.path().join("run-bad-effort");
+    fs::create_dir_all(&bad_dir).expect("bad dir");
+    let error = ClaudeDriver
+        .open(
+            &handle,
+            &registry,
+            SessionOptions::new(&bad_dir).with_model(Some(
+                ModelSelection::new("claude-sonnet-4-20250514".to_owned())
+                    .with_reasoning_effort(Some("bad effort".to_owned())),
+            )),
+        )
+        .await
+        .err()
+        .expect("invalid effort must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
 }
 
 #[tokio::test]

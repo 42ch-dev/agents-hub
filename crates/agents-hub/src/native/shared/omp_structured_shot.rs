@@ -61,10 +61,13 @@ const HEADLESS_SEALED_OPTIONS: &[&str] = &[
     "--no-title",
     "--config",
     "--model",
+    "--thinking",
     "--output-schema",
+    "--system-prompt",
 ];
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
+const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -121,6 +124,7 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
         code,
         message: message.into(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -188,6 +192,14 @@ fn validate_model_selection(model: &ModelSelection) -> Result<(), Refused> {
         return Err(refused(
             Refusal::InvalidInput,
             "omp headless model_id is invalid",
+        ));
+    }
+    if let Some(effort) = &model.reasoning_effort
+        && (!crate::catalog::safe_catalog_name(effort) || effort.starts_with('-'))
+    {
+        return Err(refused(
+            Refusal::InvalidInput,
+            "omp headless reasoning_effort is invalid",
         ));
     }
     Ok(())
@@ -371,7 +383,8 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
         if matches!(error.code, Refusal::ProtocolError | Refusal::ProbeFailed)
             && summary.as_deref() == Some("auth_error")
         {
-            return host_auth_unavailable(DriverId::OmpStructuredShot);
+            return host_auth_unavailable(DriverId::OmpStructuredShot)
+                .with_prompt_dispatched(error.prompt_dispatched);
         }
         error.message = match summary {
             Some(reason) => format!(
@@ -458,11 +471,12 @@ async fn write_prompt(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<(), Refused> {
+    let dispatched = AtomicBool::new(false);
     let write = async {
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .map_err(|_| protocol_error("omp headless prompt write failed"))
+        dispatched.store(true, Ordering::Release);
+        stdin.write_all(prompt.as_bytes()).await.map_err(|_| {
+            protocol_error("omp headless prompt write failed").with_prompt_dispatched(true)
+        })
     };
     tokio::pin!(write);
     loop {
@@ -470,7 +484,8 @@ async fn write_prompt(
             biased;
             _ = cancel_notify.notified() => {
                 if cancel_requested.load(Ordering::Acquire) {
-                    return Err(Refusal::Cancelled.into());
+                    return Err(Refused::from(Refusal::Cancelled)
+                        .with_prompt_dispatched(dispatched.load(Ordering::Acquire)));
                 }
             }
             result = &mut write => return result,
@@ -510,6 +525,8 @@ async fn next_line(
     reader: &mut BufReader<ChildStdout>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
+    leader_exited_at: &Mutex<Option<Instant>>,
+    leader_notify: &Notify,
 ) -> Result<Option<Vec<u8>>, Refused> {
     loop {
         if cancel_requested.load(Ordering::Acquire) {
@@ -517,6 +534,21 @@ async fn next_line(
         }
         let read = read_line_limited(reader);
         tokio::pin!(read);
+        let grace = async {
+            let exited_at = loop {
+                let observed = *leader_exited_at
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(at) = observed {
+                    break at;
+                }
+                leader_notify.notified().await;
+            };
+            if let Some(remaining) = LEADER_EXIT_DRAIN_BUDGET.checked_sub(exited_at.elapsed()) {
+                tokio::time::sleep(remaining).await;
+            }
+        };
+        tokio::pin!(grace);
         tokio::select! {
             biased;
             _ = cancel_notify.notified() => {
@@ -524,6 +556,7 @@ async fn next_line(
                     return Err(Refusal::Cancelled.into());
                 }
             }
+            () = &mut grace => return Ok(None),
             result = &mut read => return result.map_err(|_| protocol_error("omp headless NDJSON is invalid or too large")),
         }
     }
@@ -561,12 +594,22 @@ async fn read_transcript(
     stdout: ChildStdout,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
+    leader_exited_at: &Mutex<Option<Instant>>,
+    leader_notify: &Notify,
 ) -> Result<(Option<Value>, bool), Refused> {
     let mut reader = BufReader::new(stdout);
     let mut total_bytes = 0_usize;
     let mut yielded: Option<Result<Value, Refused>> = None;
     let mut agent_end = false;
-    while let Some(line) = next_line(&mut reader, cancel_requested, cancel_notify).await? {
+    while let Some(line) = next_line(
+        &mut reader,
+        cancel_requested,
+        cancel_notify,
+        leader_exited_at,
+        leader_notify,
+    )
+    .await?
+    {
         total_bytes = total_bytes.saturating_add(line.len().saturating_add(1));
         if total_bytes > MAX_TRANSCRIPT_BYTES {
             return Err(protocol_error("omp headless NDJSON exceeds the byte bound"));
@@ -617,14 +660,6 @@ async fn read_transcript(
     Ok((yielded, agent_end))
 }
 
-fn validate_close_proof(proof: &ReclaimProof) -> Result<ReclaimProof, Refused> {
-    if proof.pgid.is_none() && matches!(proof.cleanup, Cleanup::Skipped) {
-        return Ok(proof.clone());
-    }
-    ensure_reclaimed(proof)?;
-    Ok(proof.clone())
-}
-
 fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
     match error.code {
         Refusal::Cancelled => ReclaimReason::Cancelled,
@@ -636,13 +671,20 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
 fn with_reclaim_verdict<T>(result: Result<T, Refused>, proof: &ReclaimProof) -> Result<T, Refused> {
     match ensure_reclaimed(proof) {
         Ok(()) => result,
-        Err(reclaim) => Err(Refused {
-            code: reclaim.code,
-            message: reclaim.message,
-            source: result
-                .err()
-                .map(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
-        }),
+        Err(reclaim) => {
+            let prompt_dispatched = match &result {
+                Ok(_) => true,
+                Err(error) => error.prompt_dispatched,
+            };
+            Err(Refused {
+                code: reclaim.code,
+                message: reclaim.message,
+                source: result
+                    .err()
+                    .map(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+                prompt_dispatched,
+            })
+        }
     }
 }
 
@@ -777,6 +819,10 @@ impl Driver for OmpStructuredShotDriver {
         true
     }
 
+    fn supports_reasoning_effort(&self) -> bool {
+        true
+    }
+
     fn protocol_has_no_listing(&self) -> bool {
         true
     }
@@ -787,6 +833,16 @@ impl Driver for OmpStructuredShotDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         if profile != SessionProfile::StructuredShot {
             return Err(Refusal::Unsupported.into());
         }
@@ -794,7 +850,7 @@ impl Driver for OmpStructuredShotDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_matching(profile, None, &self.transport())
+            .binding_matching(profile, binding_id, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
@@ -860,66 +916,72 @@ impl Driver for OmpStructuredShotDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Result<Box<dyn Session>, Refused> = async {
-            if options.profile != SessionProfile::StructuredShot {
-                return Err(Refusal::Unsupported.into());
-            }
-            let verified = registry.resolve(runtime)?;
-            registry.revalidate(runtime)?;
-            let binding = verified
-                .binding_matching(
-                    options.profile,
-                    options.binding.as_deref(),
-                    &self.transport(),
-                )
-                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-            validate_transport(&binding.transport)?;
-            compose_launch_args(
-                HEADLESS_ARGS,
-                HEADLESS_SEALED_OPTIONS,
-                binding.transport.args(),
-                ExtraArgPolicy::Append,
-            )?;
-            let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
-                refused(
-                    Refusal::InvalidInput,
-                    "omp headless working directory is missing",
-                )
-            })?;
-            if !cwd.is_dir() {
-                return Err(refused(
-                    Refusal::InvalidInput,
-                    "omp headless working directory is not a directory",
-                ));
-            }
-            if let Some(model) = &options.model {
-                validate_model_selection(model)?;
-            }
-            Ok(Box::new(OmpStructuredShotSession {
-                handle: SessionHandle::mint(),
-                capabilities: declared_capabilities(),
-                program: verified.canonical.clone(),
-                args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
-                extra_args: binding.transport.args().to_vec(),
-                cwd,
-                model: options.model,
-                closed: AtomicBool::new(false),
-                active: AtomicBool::new(false),
-                cancel_requested: AtomicBool::new(false),
-                cancel_notify: Notify::new(),
-                turning: AsyncMutex::new(()),
-                process: AsyncMutex::new(None),
-                reclaim: ReclaimShared::new(),
-                #[cfg(test)]
-                spawn_barrier: None,
-                #[cfg(test)]
-                execute_barrier: None,
-                #[cfg(test)]
-                reclaim_proof_override: None,
-            }) as Box<dyn Session>)
+        let session = self.open_unbounded(runtime, registry, options).await?;
+        Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        if options.profile != SessionProfile::StructuredShot {
+            return Err(Refusal::Unsupported.into());
         }
-        .await;
-        Ok(crate::contracts::bound_session(session?, timeout))
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        let binding = verified
+            .binding_matching(
+                options.profile,
+                options.binding.as_deref(),
+                &self.transport(),
+            )
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
+        compose_launch_args(
+            HEADLESS_ARGS,
+            HEADLESS_SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
+        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+            refused(
+                Refusal::InvalidInput,
+                "omp headless working directory is missing",
+            )
+        })?;
+        if !cwd.is_dir() {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "omp headless working directory is not a directory",
+            ));
+        }
+        if let Some(model) = &options.model {
+            validate_model_selection(model)?;
+        }
+        Ok(Box::new(OmpStructuredShotSession {
+            handle: SessionHandle::mint(),
+            capabilities: declared_capabilities(),
+            program: verified.canonical.clone(),
+            args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            extra_args: binding.transport.args().to_vec(),
+            cwd,
+            model: options.model,
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
+            turning: AsyncMutex::new(()),
+            process: AsyncMutex::new(None),
+            reclaim: ReclaimShared::new(),
+            #[cfg(test)]
+            spawn_barrier: None,
+            #[cfg(test)]
+            execute_barrier: None,
+            #[cfg(test)]
+            reclaim_proof_override: None,
+        }) as Box<dyn Session>)
     }
 }
 
@@ -1031,7 +1093,7 @@ impl OmpStructuredShotSession {
                 leader_exit: LeaderExit::NotObserved,
                 tree_exit: TreeExit::Gone,
                 abort,
-                cleanup: Cleanup::Skipped,
+                cleanup: Cleanup::NotNeeded,
             },
         };
         self.reclaim.complete(proof.clone());
@@ -1048,10 +1110,27 @@ impl OmpStructuredShotSession {
         )
         .await?;
         drop(stdin);
-        let (yielded, agent_end) =
-            read_transcript(stdout, &self.cancel_requested, &self.cancel_notify).await?;
-        let code = self.wait_for_exit().await?;
+        let leader_exited_at = Mutex::new(None);
+        let leader_notify = Notify::new();
+        let read = read_transcript(
+            stdout,
+            &self.cancel_requested,
+            &self.cancel_notify,
+            &leader_exited_at,
+            &leader_notify,
+        );
+        let exit = async {
+            let code = self.wait_for_exit().await?;
+            *leader_exited_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
+            leader_notify.notify_one();
+            Ok::<_, Refused>(code)
+        };
+        let ((yielded, agent_end), code) =
+            tokio::try_join!(read, exit).map_err(|error| error.with_prompt_dispatched(true))?;
         outcome_for_exit(code, yielded, agent_end)
+            .map_err(|error| error.with_prompt_dispatched(true))
     }
 
     async fn run_turn(
@@ -1068,8 +1147,20 @@ impl OmpStructuredShotSession {
             args.push(OsString::from("--model"));
             args.push(OsString::from(format_model_arg(model)));
         }
+        if let Some(effort) = self
+            .model
+            .as_ref()
+            .and_then(|model| model.reasoning_effort.as_deref())
+        {
+            args.push(OsString::from("--thinking"));
+            args.push(OsString::from(effort));
+        }
         args.push(OsString::from("--output-schema"));
         args.push(OsString::from(guard.schema_path()));
+        if let Some(instructions) = &task.instructions {
+            args.push(OsString::from("--system-prompt"));
+            args.push(OsString::from(instructions));
+        }
         args.extend(self.extra_args.iter().map(OsString::from));
         let (stdio, stderr_state, stderr_task) = {
             let mut process = self.process.lock().await;
@@ -1107,7 +1198,11 @@ impl OmpStructuredShotSession {
             barrier.release.notified().await;
         }
         let result = if self.cancel_requested.load(Ordering::Acquire) {
-            Err(Refusal::Cancelled.into())
+            let prompt_dispatched = match &result {
+                Ok(_) => true,
+                Err(error) => error.prompt_dispatched,
+            };
+            Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(prompt_dispatched))
         } else {
             result
         };
@@ -1228,9 +1323,7 @@ impl Session for OmpStructuredShotSession {
         let proof = self
             .reclaim(ReclaimReason::Cancelled, AbortObservation::Requested)
             .await;
-        if !matches!(proof.cleanup, Cleanup::Skipped) {
-            ensure_reclaimed(&proof)?;
-        }
+        ensure_reclaimed(&proof)?;
         let _turning = tokio::time::timeout(CANCEL_JOIN_BUDGET, self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
@@ -1259,7 +1352,8 @@ impl Session for OmpStructuredShotSession {
         let _turning = tokio::time::timeout(CANCEL_JOIN_BUDGET, self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
-        validate_close_proof(&proof)
+        ensure_reclaimed(&proof)?;
+        Ok(proof)
     }
 }
 
@@ -1365,6 +1459,7 @@ exec sleep 60
         TurnRequest::StructuredShot(crate::StructuredShotTask {
             prompt,
             output_schema: serde_json::json!({"type": "object"}),
+            instructions: None,
         })
     }
 
@@ -1707,6 +1802,58 @@ exec sleep 60
             .await
             .expect("close settle budget")
             .expect("close session");
+        assert_clean_proof(&proof);
+    }
+
+    #[tokio::test]
+    async fn leader_exit_ends_transcript_without_stdout_eof() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n/bin/sleep 30 &\nexit 0\n"
+        );
+        write_executable(root.path(), &script);
+        let session = test_session(root.path(), None);
+        let mut recorder = Recorder::default();
+        let outcome = tokio::time::timeout(WAIT_BUDGET, session.turn(request(None), &mut recorder))
+            .await
+            .expect("turn must not wait for descendant-held stdout EOF")
+            .expect("leader exit yields the structured outcome");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        let frames = recorder.frames();
+        assert_eq!(frames.len(), 1, "only the yielded JSON may be framed");
+        let TurnFrame::Text { delta } = &frames[0] else {
+            panic!("expected one Text frame, got {:?}", frames[0]);
+        };
+        let emitted: Value = serde_json::from_str(delta).expect("yielded JSON text frame");
+        assert_eq!(emitted, serde_json::json!({"answer": 42}));
+        let proof = session.close().await.expect("close holder session");
+        assert_clean_proof(&proof);
+    }
+
+    #[tokio::test]
+    async fn leader_exit_drain_is_bounded_despite_descendant_chatter() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let noise = r#"{"type":"noise"}"#;
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n( i=0; while [ $i -lt 60 ]; do printf '%s\\n' '{noise}'; i=$((i+1)); sleep 0.05; done ) 2>/dev/null &\nexit 0\n"
+        );
+        write_executable(root.path(), &script);
+        let session = test_session(root.path(), None);
+        let mut recorder = Recorder::default();
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(WAIT_BUDGET, session.turn(request(None), &mut recorder))
+            .await
+            .expect("turn must end after the bounded leader-exit drain")
+            .expect("leader exit yields the structured outcome");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "descendant chatter extended the leader-exit drain: {:?}",
+            started.elapsed()
+        );
+        let frames = recorder.frames();
+        assert_eq!(frames.len(), 1, "only the yielded JSON may be framed");
+        let proof = session.close().await.expect("close chatter session");
         assert_clean_proof(&proof);
     }
 
@@ -2125,48 +2272,24 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     #[test]
     fn model_selection_validation_and_overlay_rendering() {
         assert!(
-            validate_model_selection(&ModelSelection {
-                provider: Some("stepfun-cn".to_owned()),
-                model_id: "step-2-16k".to_owned(),
-            })
+            validate_model_selection(
+                &ModelSelection::new("step-2-16k")
+                    .with_provider(Some("stepfun-cn".to_owned()))
+                    .with_reasoning_effort(Some("high".to_owned()))
+            )
             .is_ok()
         );
-        assert!(
-            validate_model_selection(&ModelSelection {
-                provider: None,
-                model_id: "openai/gpt-5".to_owned(),
-            })
-            .is_ok()
-        );
+        assert!(validate_model_selection(&ModelSelection::new("openai/gpt-5")).is_ok());
         for bad in [
-            ModelSelection {
-                provider: None,
-                model_id: String::new(),
-            },
-            ModelSelection {
-                provider: None,
-                model_id: "has space".to_owned(),
-            },
-            ModelSelection {
-                provider: None,
-                model_id: "bad\nline".to_owned(),
-            },
-            ModelSelection {
-                provider: None,
-                model_id: "-flag".to_owned(),
-            },
-            ModelSelection {
-                provider: Some(String::new()),
-                model_id: "m".to_owned(),
-            },
-            ModelSelection {
-                provider: Some("bad/provider".to_owned()),
-                model_id: "m".to_owned(),
-            },
-            ModelSelection {
-                provider: Some("bad\"quote".to_owned()),
-                model_id: "m".to_owned(),
-            },
+            ModelSelection::new(String::new()),
+            ModelSelection::new("has space"),
+            ModelSelection::new("bad\nline"),
+            ModelSelection::new("-flag"),
+            ModelSelection::new("m").with_provider(Some(String::new())),
+            ModelSelection::new("m").with_provider(Some("bad/provider".to_owned())),
+            ModelSelection::new("m").with_provider(Some("bad\"quote".to_owned())),
+            ModelSelection::new("m").with_reasoning_effort(Some("bad effort".to_owned())),
+            ModelSelection::new("m").with_reasoning_effort(Some("-flag".to_owned())),
         ] {
             assert_eq!(
                 validate_model_selection(&bad).unwrap_err().code,
@@ -2181,18 +2304,14 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         assert!(!base.contains("retry:"));
         assert!(!base.contains("providers:"));
 
-        let no_provider = render_overlay(Some(&ModelSelection {
-            provider: None,
-            model_id: "gpt-5".to_owned(),
-        }))
-        .expect("model overlay");
+        let no_provider =
+            render_overlay(Some(&ModelSelection::new("gpt-5"))).expect("model overlay");
         assert!(no_provider.contains("retry:\n  modelFallback: false\n"));
         assert!(!no_provider.contains("providers:"));
 
-        let with_provider = render_overlay(Some(&ModelSelection {
-            provider: Some("stepfun-cn".to_owned()),
-            model_id: "step-2-16k".to_owned(),
-        }))
+        let with_provider = render_overlay(Some(
+            &ModelSelection::new("step-2-16k").with_provider(Some("stepfun-cn".to_owned())),
+        ))
         .expect("provider overlay");
         assert!(with_provider.contains("retry:\n  modelFallback: false\n"));
         assert!(
@@ -2495,6 +2614,9 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let session = test_session(root.path(), None);
         let proof = session.close().await.expect("close idle session");
         assert_eq!(proof.abort, AbortObservation::NotRequested);
+        assert_eq!(proof.pgid, None);
+        assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+        assert_eq!(proof.class(), crate::ReclaimClass::Reclaimed);
         assert!(!session.cancel_requested.load(Ordering::Acquire));
     }
 
@@ -2616,5 +2738,75 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             Poll::Ready(())
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn prompt_dispatched_is_false_before_write_and_true_after() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let session = test_session(root.path(), None);
+        let mut recorder = Recorder::default();
+        let preflight = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "unsupported".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect_err("agentic request is unsupported");
+        assert_eq!(preflight.code, Refusal::Unsupported);
+        assert!(!preflight.prompt_dispatched);
+        let spawn = session
+            .turn(request(None), &mut recorder)
+            .await
+            .expect_err("missing executable fails to spawn");
+        assert_eq!(spawn.code, Refusal::SpawnFailed);
+        assert!(!spawn.prompt_dispatched);
+        session.close().await.expect("close");
+
+        let script = protocol_script("cat >/dev/null\nexit 2\n");
+        let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
+        let error = result.expect_err("post-write failure refuses");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert!(error.prompt_dispatched);
+        assert!(frames.is_empty());
+    }
+
+    #[tokio::test]
+    async fn instructions_pass_through_as_sealed_system_prompt() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let script = protocol_script(&format!(
+            "cat >/dev/null\nprintf '%s\\n' \"$@\" > args\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n"
+        ));
+        write_executable(root.path(), &script);
+        let session = test_session(root.path(), None);
+        let mut recorder = Recorder::default();
+        let task = crate::StructuredShotTask::new(
+            "deterministic prompt".to_owned(),
+            serde_json::json!({"type": "object"}),
+        )
+        .with_instructions(Some("be strict".to_owned()));
+        let outcome = session
+            .turn(TurnRequest::StructuredShot(task), &mut recorder)
+            .await
+            .expect("structured shot with instructions");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        session.close().await.expect("close");
+        assert_private_cleanup(root.path());
+        let args = fs::read_to_string(root.path().join("args")).expect("args witness");
+        let args: Vec<&str> = args.lines().collect();
+        let position = args
+            .iter()
+            .position(|arg| *arg == "--system-prompt")
+            .expect("system prompt flag");
+        assert_eq!(args.get(position + 1), Some(&"be strict"));
+        let rejected = compose_launch_args(
+            HEADLESS_ARGS,
+            HEADLESS_SEALED_OPTIONS,
+            &["--system-prompt".to_owned(), "x".to_owned()],
+            crate::contracts::ExtraArgPolicy::Append,
+        )
+        .expect_err("sealed system prompt rejects binding extras");
+        assert_eq!(rejected.code, Refusal::InvalidInput);
     }
 }

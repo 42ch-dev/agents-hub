@@ -146,27 +146,56 @@ impl ActiveDriver {
         }
     }
 
-    pub(crate) async fn probe(
+    pub(crate) async fn probe_binding(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
         _profile: SessionProfile,
+        _binding_id: Option<&str>,
     ) -> Result<ProbeReport, Refused> {
         match self {
             #[cfg(feature = "acp")]
-            Self::Acp(driver) => driver.probe(_runtime, _registry, _profile).await,
+            Self::Acp(driver) => {
+                driver
+                    .probe_binding(_runtime, _registry, _profile, _binding_id)
+                    .await
+            }
             #[cfg(feature = "claude")]
-            Self::Claude(driver) => driver.probe(_runtime, _registry, _profile).await,
+            Self::Claude(driver) => {
+                driver
+                    .probe_binding(_runtime, _registry, _profile, _binding_id)
+                    .await
+            }
             #[cfg(feature = "codex")]
-            Self::Codex(driver) => driver.probe(_runtime, _registry, _profile).await,
+            Self::Codex(driver) => {
+                driver
+                    .probe_binding(_runtime, _registry, _profile, _binding_id)
+                    .await
+            }
             #[cfg(feature = "dsh")]
-            Self::Dsh(driver) => driver.probe(_runtime, _registry, _profile).await,
+            Self::Dsh(driver) => {
+                driver
+                    .probe_binding(_runtime, _registry, _profile, _binding_id)
+                    .await
+            }
             #[cfg(feature = "omp-rpc")]
-            Self::OmpRpc(driver) => driver.probe(_runtime, _registry, _profile).await,
+            Self::OmpRpc(driver) => {
+                driver
+                    .probe_binding(_runtime, _registry, _profile, _binding_id)
+                    .await
+            }
             #[cfg(feature = "omp-structured-shot")]
-            Self::OmpStructuredShot(driver) => driver.probe(_runtime, _registry, _profile).await,
+            Self::OmpStructuredShot(driver) => {
+                driver
+                    .probe_binding(_runtime, _registry, _profile, _binding_id)
+                    .await
+            }
             #[cfg(feature = "pi-rpc")]
-            Self::PiRpc(driver) => driver.probe(_runtime, _registry, _profile).await,
+            Self::PiRpc(driver) => {
+                driver
+                    .probe_binding(_runtime, _registry, _profile, _binding_id)
+                    .await
+            }
             #[cfg(not(any(
                 feature = "acp",
                 feature = "claude",

@@ -1,6 +1,6 @@
 //! Codex app-server implementation using the native SDK for protocol access.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -101,6 +101,7 @@ fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, 
                     code: Refusal::Unsupported,
                     message: "Codex MCP config does not support HTTP transport".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 });
             }
             McpTransport::Sse { .. } => {
@@ -108,6 +109,7 @@ fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, 
                     code: Refusal::Unsupported,
                     message: "Codex MCP config does not support SSE transport".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 });
             }
         };
@@ -152,6 +154,7 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
     }
     let code = match error {
         codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
+        codex_codes::Error::JsonRpc { code: -32602, .. } => Refusal::InvalidInput,
         _ if stage == "thread/resume" => Refusal::CapabilityUnproven,
         _ => Refusal::ProtocolError,
     };
@@ -160,6 +163,7 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
         code,
         message: format!("Codex {stage} failed"),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -176,6 +180,7 @@ fn checked_thread(
             code: Refusal::ProtocolError,
             message: format!("Codex {stage} returned an empty thread id"),
             source: None,
+            prompt_dispatched: false,
         });
     }
     if let Some(expected) = expected_thread_id
@@ -185,6 +190,7 @@ fn checked_thread(
             code: Refusal::ProtocolError,
             message: format!("Codex {stage} returned a different thread id"),
             source: None,
+            prompt_dispatched: false,
         });
     }
     if let Some(selection) = requested_model {
@@ -254,11 +260,29 @@ impl Driver for CodexDriver {
         true
     }
 
+    fn supports_reasoning_effort(&self) -> bool {
+        true
+    }
+
+    fn supports_service_tier(&self) -> bool {
+        true
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let (mut client, tree) = spawn_app_client(
@@ -266,7 +290,7 @@ impl Driver for CodexDriver {
             registry,
             &std::env::temp_dir(),
             Some(profile),
-            None,
+            binding_id,
         )
         .await?;
         let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
@@ -342,43 +366,54 @@ impl Driver for CodexDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Result<Box<dyn Session>, Refused> = async {
-            let mcp_config = codex_mcp_config(&options.mcp_servers)?;
-            let connected = spawn_connected(
-                runtime,
-                registry,
-                &options.cwd,
-                options.permission_mode,
-                options.model.as_ref(),
-                options.resume.as_deref(),
-                mcp_config,
-                options.profile,
-                options.binding.as_deref(),
-            )
-            .await?;
-            Ok(Box::new(CodexSession {
-                client: AsyncMutex::new(Some(connected.client)),
-                client_release_requested: AtomicBool::new(false),
-                thread_id: connected.thread_id,
-                tree: AsyncMutex::new(Some(connected.tree)),
-                mode: connected.mode,
-                handle: SessionHandle::mint(),
-                capabilities: self.declared(),
-                closed: AtomicBool::new(false),
-                cancel_requested: AtomicBool::new(false),
-                startup: AtomicBool::new(false),
-                active_turn: AsyncMutex::new(None),
-                cancel_done: Arc::new(Notify::new()),
-                cancel_outcome: AsyncMutex::new(None),
-                interrupt_expired: AtomicBool::new(false),
-                turning: AsyncMutex::new(()),
-                close_notify: Arc::new(Notify::new()),
-                cancel_notify: Arc::new(Notify::new()),
-                close_proof: AsyncMutex::new(None),
-            }) as Box<dyn Session>)
-        }
-        .await;
-        Ok(crate::contracts::bound_session(session?, timeout))
+        let session = self.open_unbounded(runtime, registry, options).await?;
+        Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        let mcp_config = codex_mcp_config(&options.mcp_servers)?;
+        let thread_config = mcp_config.clone();
+        let connected = spawn_connected(
+            runtime,
+            registry,
+            &options.cwd,
+            options.permission_mode,
+            options.model.as_ref(),
+            options.resume.as_deref(),
+            mcp_config,
+            options.profile,
+            options.binding.as_deref(),
+        )
+        .await?;
+        Ok(Box::new(CodexSession {
+            client: AsyncMutex::new(Some(connected.client)),
+            client_release_requested: AtomicBool::new(false),
+            thread_id: connected.thread_id,
+            tree: AsyncMutex::new(Some(connected.tree)),
+            mode: connected.mode,
+            cwd: options.cwd.clone(),
+            model: options.model.clone(),
+            mcp_config: thread_config,
+            handle: SessionHandle::mint(),
+            capabilities: self.declared(),
+            closed: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            startup: AtomicBool::new(false),
+            active_turn: AsyncMutex::new(None),
+            cancel_done: Arc::new(Notify::new()),
+            cancel_outcome: AsyncMutex::new(None),
+            interrupt_expired: AtomicBool::new(false),
+            turning: AsyncMutex::new(()),
+            close_notify: Arc::new(Notify::new()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        }) as Box<dyn Session>)
     }
 }
 
@@ -387,6 +422,15 @@ pub struct Connected {
     thread_id: String,
     tree: TreeGuard,
     mode: PermissionMode,
+}
+
+fn approval_policy(mode: PermissionMode) -> codex_codes::AskForApproval {
+    match mode {
+        PermissionMode::DenyAll => codex_codes::AskForApproval::Never,
+        PermissionMode::Default | PermissionMode::AllowAll => {
+            codex_codes::AskForApproval::OnRequest
+        }
+    }
 }
 
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
@@ -490,17 +534,6 @@ pub(crate) async fn spawn_connected(
 
         read_host_auth(&mut client).await?;
 
-        tokio::time::timeout(
-            HANDSHAKE_REQUEST_BUDGET,
-            client.request::<_, ModelListResponse>(
-                codex_codes::protocol::methods::MODEL_LIST,
-                &ModelListParams::default(),
-            ),
-        )
-        .await
-        .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(sdk_error)?;
-
         let effective_model = model;
 
         // A timed-out start or resume may already have created/loaded a thread, so
@@ -511,10 +544,13 @@ pub(crate) async fn spawn_connected(
                 client.thread_resume(&ThreadResumeParams {
                     thread_id: token.to_owned(),
                     cwd: Some(cwd.to_string_lossy().into_owned()),
-                    approval_policy: Some(codex_codes::AskForApproval::OnRequest),
+                    approval_policy: Some(approval_policy(mode)),
+                    approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
                     model: effective_model.map(|selection| selection.model_id.clone()),
                     model_provider: effective_model
                         .and_then(|selection| selection.provider.clone()),
+                    service_tier: effective_model
+                        .and_then(|selection| selection.service_tier.clone()),
                     config: mcp_config,
                     ..Default::default()
                 }),
@@ -535,10 +571,13 @@ pub(crate) async fn spawn_connected(
                 HANDSHAKE_REQUEST_BUDGET,
                 client.thread_start(&ThreadStartParams {
                     cwd: Some(cwd.to_string_lossy().into_owned()),
-                    approval_policy: Some(codex_codes::AskForApproval::OnRequest),
+                    approval_policy: Some(approval_policy(mode)),
+                    approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
                     model: effective_model.map(|selection| selection.model_id.clone()),
                     model_provider: effective_model
                         .and_then(|selection| selection.provider.clone()),
+                    service_tier: effective_model
+                        .and_then(|selection| selection.service_tier.clone()),
                     config: mcp_config,
                     ..Default::default()
                 }),
@@ -694,6 +733,7 @@ async fn list_codex_models(
                         code: Refusal::ProtocolError,
                         message: "Codex modelProvider/list returned no safe providers".to_owned(),
                         source: None,
+                        prompt_dispatched: false,
                     });
                 }
                 (providers, data, default_provider)
@@ -731,6 +771,7 @@ async fn list_codex_models(
                         code: Refusal::ProtocolError,
                         message: "Codex model/list exceeded the page bound".to_owned(),
                         source: None,
+                        prompt_dispatched: false,
                     });
                 }
                 pages += 1;
@@ -776,6 +817,7 @@ async fn list_codex_models(
                         code: Refusal::ProtocolError,
                         message: "Codex model/list repeated its cursor".to_owned(),
                         source: None,
+                        prompt_dispatched: false,
                     });
                 }
                 cursor = Some(next);
@@ -849,10 +891,14 @@ pub struct CodexSession {
     thread_id: String,
     tree: AsyncMutex<Option<TreeGuard>>,
     mode: PermissionMode,
+    cwd: PathBuf,
+    model: Option<ModelSelection>,
+    mcp_config: Option<serde_json::Value>,
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
     cancel_requested: AtomicBool,
+    prompt_dispatched: AtomicBool,
     startup: AtomicBool,
     active_turn: AsyncMutex<Option<(String, String)>>,
     cancel_done: Arc<Notify>,
@@ -896,25 +942,13 @@ impl CodexSession {
             Some(tree) => tree,
             None => return Err(Refusal::HandleClosed.into()),
         };
-        let proof = tokio::time::timeout(
-            Duration::from_secs(2),
-            tree.reclaim(ReclaimRequest {
+        let proof = tree
+            .reclaim(ReclaimRequest {
                 reason: ReclaimReason::Shutdown,
                 abort: AbortObservation::NotRequested,
                 budget: RECLAIM_BUDGET,
-            }),
-        )
-        .await
-        .unwrap_or_else(|_| ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::NotObserved,
-            tree_exit: crate::supervise::TreeExit::Unverified,
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Failed {
-                detail: "reclaim deadline elapsed".to_owned(),
-            },
-        });
+            })
+            .await;
         *self.close_proof.lock().await = Some(proof.clone());
         self.release_client_now();
         ensure_reclaimed(proof.clone())?;
@@ -948,18 +982,19 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let (prompt, schema) = match request {
-            TurnRequest::Agentic { prompt } => (prompt, None),
+        let (prompt, schema, instructions) = match request {
+            TurnRequest::Agentic { prompt } => (prompt, None, None),
             TurnRequest::PureReasoning(_) => {
                 return Err(crate::native::pure::unsupported_turn());
             }
             TurnRequest::StructuredShot(StructuredShotTask {
                 prompt,
                 output_schema,
-                ..
-            }) => (prompt, Some(output_schema)),
+                instructions,
+            }) => (prompt, Some(output_schema), instructions),
         };
         self.cancel_requested.store(false, Ordering::Release);
+        self.prompt_dispatched.store(false, Ordering::Release);
         self.interrupt_expired.store(false, Ordering::Release);
         *self.cancel_outcome.lock().await = None;
         let mut client_guard = self.client.lock().await;
@@ -967,7 +1002,7 @@ impl Session for CodexSession {
             return Err(Refusal::HandleClosed.into());
         };
         enum Startup {
-            Done(Result<String, Refused>),
+            Done(Result<(String, String), Refused>),
             Close,
             Cancel,
         }
@@ -976,23 +1011,74 @@ impl Session for CodexSession {
                 let _active = self.active_turn.lock().await;
                 self.startup.store(true, Ordering::Release);
             }
-            let params = TurnStartParams {
-                thread_id: self.thread_id.clone(),
-                input: vec![UserInput::Text {
-                    text: prompt,
-                    text_elements: None,
-                }],
-                output_schema: schema,
-                ..Default::default()
+            let prepare = async {
+                let thread_id = if let Some(instructions) = instructions {
+                    let started = client
+                        .thread_start(&ThreadStartParams {
+                            cwd: Some(self.cwd.to_string_lossy().into_owned()),
+                            approval_policy: Some(approval_policy(self.mode)),
+                            approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
+                            model: self
+                                .model
+                                .as_ref()
+                                .map(|selection| selection.model_id.clone()),
+                            model_provider: self
+                                .model
+                                .as_ref()
+                                .and_then(|selection| selection.provider.clone()),
+                            service_tier: self
+                                .model
+                                .as_ref()
+                                .and_then(|selection| selection.service_tier.clone()),
+                            config: self.mcp_config.clone(),
+                            ephemeral: Some(true),
+                            developer_instructions: Some(instructions),
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(sdk_error)?;
+                    checked_thread(
+                        "thread/start",
+                        started.thread.id,
+                        &started.model,
+                        &started.model_provider,
+                        self.model.as_ref(),
+                        None,
+                    )?
+                } else {
+                    self.thread_id.clone()
+                };
+                let params = TurnStartParams {
+                    thread_id: thread_id.clone(),
+                    input: vec![UserInput::Text {
+                        text: prompt,
+                        text_elements: None,
+                    }],
+                    output_schema: schema,
+                    approval_policy: Some(approval_policy(self.mode)),
+                    approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
+                    effort: self
+                        .model
+                        .as_ref()
+                        .and_then(|selection| selection.reasoning_effort.clone())
+                        .map(codex_codes::ReasoningEffort),
+                    service_tier: self
+                        .model
+                        .as_ref()
+                        .and_then(|selection| selection.service_tier.clone()),
+                    ..Default::default()
+                };
+                self.prompt_dispatched.store(true, Ordering::Release);
+                let turn_id = client
+                    .turn_start(&params)
+                    .await
+                    .map(|response| response.turn.id)
+                    .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
+                Ok::<_, Refused>((thread_id, turn_id))
             };
-            let start = client.turn_start(&params);
-            tokio::pin!(start);
+            tokio::pin!(prepare);
             tokio::select! {
-                result = &mut start => Startup::Done(
-                    result
-                        .map(|response| response.turn.id)
-                        .map_err(sdk_error),
-                ),
+                result = &mut prepare => Startup::Done(result),
                 () = self.close_notify.notified() => Startup::Close,
                 () = async {
                     loop {
@@ -1004,13 +1090,13 @@ impl Session for CodexSession {
                 } => Startup::Cancel,
             }
         };
-        let turn_id = match startup {
-            Startup::Done(Ok(turn_id)) => {
+        let (turn_thread_id, turn_id) = match startup {
+            Startup::Done(Ok((thread_id, turn_id))) => {
                 let mut active = self.active_turn.lock().await;
-                *active = Some((self.thread_id.clone(), turn_id.clone()));
+                *active = Some((thread_id.clone(), turn_id.clone()));
                 self.startup.store(false, Ordering::Release);
                 drop(active);
-                turn_id
+                (thread_id, turn_id)
             }
             Startup::Done(Err(refusal)) => {
                 {
@@ -1024,6 +1110,7 @@ impl Session for CodexSession {
                         code: refusal.code,
                         message: refusal.message.clone(),
                         source: None,
+                        prompt_dispatched: refusal.prompt_dispatched,
                     }));
                     self.cancel_done.notify_one();
                 }
@@ -1039,6 +1126,7 @@ impl Session for CodexSession {
                 return Ok(cancelled_outcome());
             }
             Startup::Cancel => {
+                let prompt_dispatched = self.prompt_dispatched.load(Ordering::Acquire);
                 {
                     let _active = self.active_turn.lock().await;
                     self.startup.store(false, Ordering::Release);
@@ -1051,6 +1139,7 @@ impl Session for CodexSession {
                         code: error.code,
                         message: error.message.clone(),
                         source: None,
+                        prompt_dispatched,
                     }),
                 };
                 *self.cancel_outcome.lock().await = Some(cancel_result);
@@ -1077,7 +1166,7 @@ impl Session for CodexSession {
                 } => Phase::Cancel,
             };
             match phase {
-                Phase::Done(result) => result,
+                Phase::Done(result) => result.map_err(|error| error.with_prompt_dispatched(true)),
                 Phase::Close => Ok(cancelled_outcome()),
                 Phase::Cancel => {
                     *self.active_turn.lock().await = None;
@@ -1087,12 +1176,14 @@ impl Session for CodexSession {
                         let interrupt = async {
                             client
                                 .turn_interrupt(&TurnInterruptParams {
-                                    thread_id: self.thread_id.clone(),
+                                    thread_id: turn_thread_id.clone(),
                                     turn_id: turn_id.clone(),
                                 })
                                 .await
-                                .map_err(sdk_error)?;
-                            stream_turn(client, self.mode, sink).await
+                                .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
+                            stream_turn(client, self.mode, sink)
+                                .await
+                                .map_err(|error| error.with_prompt_dispatched(true))
                         };
                         tokio::select! {
                             result = tokio::time::timeout(CANCEL_DRAIN_BUDGET, interrupt) => {
@@ -1113,12 +1204,14 @@ impl Session for CodexSession {
         *self.active_turn.lock().await = None;
         if self.cancel_requested.load(Ordering::Acquire) {
             let cancel_result = if self.interrupt_expired.load(Ordering::Acquire) {
-                Err(Refusal::Timeout.into())
+                Err(Refused::from(Refusal::Timeout)
+                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
             } else {
                 result.as_ref().map(|_| ()).map_err(|error| Refused {
                     code: error.code,
                     message: error.message.clone(),
                     source: None,
+                    prompt_dispatched: error.prompt_dispatched,
                 })
             };
             *self.cancel_outcome.lock().await = Some(cancel_result);
@@ -1146,10 +1239,13 @@ impl Session for CodexSession {
         self.cancel_notify.notify_one();
         tokio::select! {
             () = &mut settled => self.cancel_outcome.lock().await.take()
-                .ok_or_else(|| Refused::from(Refusal::Timeout))
+                .ok_or_else(|| Refused::from(Refusal::Timeout)
+                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
                 .and_then(std::convert::identity),
-            () = self.close_notify.notified() => Err(Refusal::HandleClosed.into()),
-            () = tokio::time::sleep(CANCEL_WAIT_BUDGET) => Err(Refusal::Timeout.into()),
+            () = self.close_notify.notified() => Err(Refused::from(Refusal::HandleClosed)
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
+            () = tokio::time::sleep(CANCEL_WAIT_BUDGET) => Err(Refused::from(Refusal::Timeout)
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
         }
     }
 
@@ -1456,6 +1552,7 @@ fn host_auth_unavailable() -> Refused {
         code: Refusal::HostAuthUnavailable,
         message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -1534,15 +1631,18 @@ pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
     }
     let code = match error {
         codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
+        codex_codes::Error::JsonRpc { code: -32602, .. } => Refusal::InvalidInput,
         _ => Refusal::ProtocolError,
     };
     Refused {
         code,
         message: match code {
             Refusal::NotInstalled => "codex runtime is not installed".to_owned(),
+            Refusal::InvalidInput => "codex rejected the request parameters".to_owned(),
             _ => "codex SDK request failed".to_owned(),
         },
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -1552,6 +1652,33 @@ mod tests {
 
     fn refusal(code: Refusal) -> Refused {
         code.into()
+    }
+
+    #[test]
+    fn invalid_params_rpc_errors_map_to_invalid_input() {
+        let invalid = codex_codes::Error::JsonRpc {
+            code: -32602,
+            message: "InvalidParams".to_owned(),
+            data: None,
+        };
+        let refusal = sdk_error(invalid);
+        assert_eq!(refusal.code, Refusal::InvalidInput);
+        assert!(!refusal.prompt_dispatched);
+        let thread = thread_error(
+            "thread/start",
+            codex_codes::Error::JsonRpc {
+                code: -32602,
+                message: "InvalidParams".to_owned(),
+                data: None,
+            },
+        );
+        assert_eq!(thread.code, Refusal::InvalidInput);
+        let other = sdk_error(codex_codes::Error::JsonRpc {
+            code: -32603,
+            message: "internal".to_owned(),
+            data: None,
+        });
+        assert_eq!(other.code, Refusal::ProtocolError);
     }
 
     #[test]
@@ -2161,6 +2288,8 @@ mod tests {
         let selection = ModelSelection {
             provider: Some("codex".to_owned()),
             model_id: "gpt-5".to_owned(),
+            reasoning_effort: None,
+            service_tier: None,
         };
         assert_eq!(
             checked_thread(
@@ -2178,6 +2307,8 @@ mod tests {
         let selection = ModelSelection {
             provider: Some("openai".to_owned()),
             model_id: "gpt-5".to_owned(),
+            reasoning_effort: None,
+            service_tier: None,
         };
         assert!(
             checked_thread(
@@ -2359,10 +2490,14 @@ mod tests {
             thread_id: "thread-fixture".to_owned(),
             tree: AsyncMutex::new(tree),
             mode: PermissionMode::DenyAll,
+            cwd: PathBuf::new(),
+            model: None,
+            mcp_config: None,
             handle: SessionHandle::mint(),
             capabilities: CodexDriver.declared(),
             closed: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             startup: AtomicBool::new(false),
             active_turn: AsyncMutex::new(None),
             cancel_done: Arc::new(Notify::new()),

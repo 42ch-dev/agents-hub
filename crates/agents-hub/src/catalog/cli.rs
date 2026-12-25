@@ -10,6 +10,7 @@ use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
 use crate::catalog::{CatalogCwd, is_unicode_format};
+use crate::discovery_impl::{AbortOnDrop, LeaderExitWait, flush_task};
 use crate::manifest::{CatalogParser, CliRecipe};
 use crate::supervise::{
     AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec,
@@ -32,11 +33,22 @@ const STANDARD_AUTH_ERROR_MARKERS: [&str; 3] = [
     "authentication required",
 ];
 
+/// Production CLI deadline; `AGENTS_HUB_CATALOG_CLI_BUDGET_MS` injects a shorter
+/// budget for fixture tests that exercise the deadline.
+fn cli_budget() -> Duration {
+    std::env::var("AGENTS_HUB_CATALOG_CLI_BUDGET_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map_or(CLI_BUDGET, Duration::from_millis)
+}
+
 fn protocol_error(message: &str) -> Refused {
     Refused {
         code: Refusal::ProtocolError,
         message: message.to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -67,6 +79,21 @@ fn strip_ansi_and_format_chars(input: &str) -> Cow<'_, str> {
                         }
                     }
                 }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('\\') => {
+                    chars.next();
+                }
                 Some(_) => {
                     chars.next();
                 }
@@ -94,85 +121,35 @@ fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
     }
 }
 
-async fn read_bounded_stdout(
-    mut stdout: tokio::process::ChildStdout,
-    limit: usize,
-) -> Result<Vec<u8>, Refused> {
-    let mut output = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    loop {
-        match stdout.read(&mut buffer).await {
-            Ok(0) => return Ok(output),
-            Ok(count) => {
-                if output.len().saturating_add(count) > limit {
-                    return Err(protocol_error("catalog CLI output exceeded byte cap"));
-                }
-                output.extend_from_slice(&buffer[..count]);
-            }
-            Err(_) => return Err(protocol_error("catalog CLI output read failed")),
+#[derive(Default)]
+struct StderrTail {
+    bytes: VecDeque<u8>,
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend(chunk.iter().copied());
+        while self.bytes.len() > MAX_CLI_STDERR_BYTES {
+            self.bytes.pop_front();
         }
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.bytes.iter().copied().collect()
     }
 }
 
-async fn drain_stderr_tail(
-    mut stderr: tokio::process::ChildStderr,
-    tail: Arc<Mutex<VecDeque<u8>>>,
-) {
+async fn drain_stderr_tail(mut stderr: tokio::process::ChildStderr, tail: Arc<Mutex<StderrTail>>) {
     let mut chunk = [0_u8; 4096];
     loop {
         match stderr.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(count) => {
-                let mut tail = tail
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                tail.extend(chunk[..count].iter().copied());
-                while tail.len() > MAX_CLI_STDERR_BYTES {
-                    tail.pop_front();
-                }
+                tail.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(&chunk[..count]);
             }
         }
-    }
-}
-
-fn stderr_tail_bytes(tail: &Mutex<VecDeque<u8>>) -> Vec<u8> {
-    tail.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .copied()
-        .collect()
-}
-
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
-
-impl AbortOnDrop {
-    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-
-    fn into_inner(mut self) -> Option<tokio::task::JoinHandle<()>> {
-        self.0.take()
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
-async fn flush_stderr_task(task: Option<tokio::task::JoinHandle<()>>) {
-    let Some(mut task) = task else {
-        return;
-    };
-    if tokio::time::timeout(CLI_WAIT_BUDGET, &mut task)
-        .await
-        .is_err()
-    {
-        task.abort();
-        let _ = task.await;
     }
 }
 
@@ -194,6 +171,7 @@ fn cli_failure(tail: Option<&[u8]>, markers: &[String]) -> Refused {
             code: Refusal::HostAuthUnavailable,
             message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
             source: None,
+            prompt_dispatched: false,
         }
     } else {
         protocol_error("catalog CLI exited unsuccessfully")
@@ -204,6 +182,7 @@ async fn run_cli<S: AsRef<OsStr>>(
     runtime: &VerifiedRuntime,
     args: &[S],
     auth_error_markers: &[String],
+    budget: Duration,
 ) -> Result<Vec<u8>, Refused> {
     let cwd = CatalogCwd::new()?;
     let os_args: Vec<OsString> = args.iter().map(|arg| arg.as_ref().to_os_string()).collect();
@@ -225,6 +204,7 @@ async fn run_cli<S: AsRef<OsStr>>(
         code: Refusal::SpawnFailed,
         message: "catalog CLI process failed to start".to_owned(),
         source: Some(Box::new(error)),
+        prompt_dispatched: false,
     };
     let (spawned, stderr) = if read_stderr {
         let (spawned, stderr) = Supervisor::new()
@@ -238,30 +218,67 @@ async fn run_cli<S: AsRef<OsStr>>(
     };
     let (mut tree, stdio) = spawned.into_parts();
     drop(stdio.stdin);
-    let stdout = stdio.stdout;
-    let stderr_tail_state = Arc::new(Mutex::new(VecDeque::new()));
+    let mut stdout = stdio.stdout;
+    let stderr_tail_state = Arc::new(Mutex::new(StderrTail::default()));
     let stderr_task = stderr.map(|stderr| {
         AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
             stderr,
             Arc::clone(&stderr_tail_state),
         )))
     });
-    let outcome = tokio::time::timeout(CLI_BUDGET, async {
-        let output = read_bounded_stdout(stdout, MAX_CLI_STDOUT_BYTES).await;
-        let status = if output.is_ok() {
-            loop {
+    let outcome = tokio::time::timeout(budget, async {
+        let mut output = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        let mut read_done = false;
+        let mut status: Option<Result<std::process::ExitStatus, ()>> = None;
+        let mut leader_exit_wait = LeaderExitWait::default();
+        loop {
+            if status.is_none() {
                 match tree.leader() {
-                    LeaderState::Exited(status) => break Ok(status),
-                    LeaderState::Alive => {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    LeaderState::Exited(exit) => {
+                        status = Some(Ok(exit));
+                        leader_exit_wait.mark_exited();
                     }
-                    LeaderState::AlreadyReaped | LeaderState::ObservationFailed => break Err(()),
+                    LeaderState::Alive => {}
+                    LeaderState::AlreadyReaped | LeaderState::ObservationFailed => {
+                        status = Some(Err(()));
+                        leader_exit_wait.mark_exited();
+                    }
                 }
             }
-        } else {
-            Err(())
-        };
-        (output, status)
+            if read_done && status.is_some() {
+                break;
+            }
+            if read_done {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            if leader_exit_wait.drained() {
+                break;
+            }
+            tokio::select! {
+                read = stdout.read(&mut buffer) => match read {
+                    Ok(0) => read_done = true,
+                    Ok(count) => {
+                        if output.len().saturating_add(count) > MAX_CLI_STDOUT_BYTES {
+                            return (
+                                Err(protocol_error("catalog CLI output exceeded byte cap")),
+                                Err(()),
+                            );
+                        }
+                        output.extend_from_slice(&buffer[..count]);
+                    }
+                    Err(_) => {
+                        return (
+                            Err(protocol_error("catalog CLI output read failed")),
+                            Err(()),
+                        );
+                    }
+                },
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        (Ok(output), status.unwrap_or(Err(())))
     })
     .await;
     let reason = if outcome.is_err() {
@@ -277,9 +294,14 @@ async fn run_cli<S: AsRef<OsStr>>(
     let proof = tree.reclaim(reclaim_request(reason)).await;
     let stderr_tail = if observed_exit {
         if let Some(task) = stderr_task.and_then(AbortOnDrop::into_inner) {
-            flush_stderr_task(Some(task)).await;
+            flush_task(Some(task), CLI_WAIT_BUDGET).await;
         }
-        Some(stderr_tail_bytes(&stderr_tail_state))
+        Some(
+            stderr_tail_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot(),
+        )
     } else {
         None
     };
@@ -292,6 +314,7 @@ async fn run_cli<S: AsRef<OsStr>>(
                     code: Refusal::Timeout,
                     message: "catalog CLI deadline elapsed".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 },
             ));
         }
@@ -327,7 +350,13 @@ async fn run_cli<S: AsRef<OsStr>>(
 /// process fails or its output is not the expected JSON shape.
 pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<ModelCatalog, Refused> {
     let markers = standard_auth_error_markers();
-    let output = run_cli(runtime, &["provider", "list", "--json"], &markers).await?;
+    let output = run_cli(
+        runtime,
+        &["provider", "list", "--json"],
+        &markers,
+        cli_budget(),
+    )
+    .await?;
     let providers = parse_kimi(&output)?;
     Ok(ModelCatalog::readonly(
         CatalogSource::KimiProviderList,
@@ -345,7 +374,7 @@ pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<ModelCatalog,
 /// process fails or its output is not the expected line shape.
 pub(crate) async fn list_opencode(runtime: &VerifiedRuntime) -> Result<ModelCatalog, Refused> {
     let markers = standard_auth_error_markers();
-    let output = run_cli(runtime, &["models"], &markers).await?;
+    let output = run_cli(runtime, &["models"], &markers, cli_budget()).await?;
     let providers = parse_opencode(&output)?;
     Ok(ModelCatalog::readonly(
         CatalogSource::OpencodeModels,
@@ -396,6 +425,7 @@ pub(crate) async fn list_cli_recipes(
                 code: Refusal::Unsupported,
                 message: "no declarative CLI catalog recipe declared".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             }
         }
     }))
@@ -405,7 +435,13 @@ async fn run_recipe(
     runtime: &VerifiedRuntime,
     recipe: &CliRecipe,
 ) -> Result<Vec<ProviderInfo>, Refused> {
-    let output = run_cli(runtime, &recipe.args, &recipe.auth_error_markers).await?;
+    let output = run_cli(
+        runtime,
+        &recipe.args,
+        &recipe.auth_error_markers,
+        cli_budget(),
+    )
+    .await?;
     parse_output(recipe.parser, &output)
 }
 
@@ -804,6 +840,17 @@ fn parse_token_count(value: &str) -> Option<u64> {
     Some(total as u64)
 }
 
+fn utf16_column_byte_offset(line: &str, column: usize) -> usize {
+    let mut units = 0;
+    for (byte, ch) in line.char_indices() {
+        if units >= column {
+            return byte;
+        }
+        units += ch.len_utf16();
+    }
+    line.len()
+}
+
 fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
     let text = decode_cli_text(output, "pi catalog output is not UTF-8")?;
     let mut columns: Option<Vec<(usize, &str)>> = None;
@@ -820,7 +867,13 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         }
         saw_content = true;
         let Some(header) = columns.as_ref() else {
-            let tokens = token_positions(line);
+            let tokens: Vec<(usize, &str)> = token_positions(line)
+                .into_iter()
+                .map(|(byte, token)| {
+                    let column = line[..byte].chars().map(char::len_utf16).sum();
+                    (column, token)
+                })
+                .collect();
             let labels: Vec<&str> = tokens.iter().map(|(_, token)| *token).collect();
             let expected = [
                 "provider", "model", "context", "max-out", "thinking", "images",
@@ -837,15 +890,15 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             let Some((start, _)) = header.get(position) else {
                 return "";
             };
+            let start = utf16_column_byte_offset(line, *start);
             let end = header
                 .get(position + 1)
-                .map(|(next, _)| *next)
-                .unwrap_or(line.len())
-                .min(line.len());
-            if *start >= line.len() || end <= *start {
+                .map(|(next, _)| utf16_column_byte_offset(line, *next))
+                .unwrap_or(line.len());
+            if start >= line.len() || end <= start {
                 return "";
             }
-            line.get(*start..end).unwrap_or("").trim()
+            line.get(start..end).unwrap_or("").trim()
         };
         let provider = field(0);
         let model_id = field(1);
@@ -928,6 +981,7 @@ mod tests {
                     code: cause,
                     message: "primary".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 },
             );
             assert_eq!(error.code, Refusal::DescendantsAlive);
@@ -1210,6 +1264,30 @@ mod tests {
     }
 
     #[test]
+    fn cli_decoding_strips_osc_escape_sequences() {
+        assert_eq!(
+            &*strip_ansi_and_format_chars(
+                "a\x1b]0;window title\x07b\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\c"
+            ),
+            "ablinkc"
+        );
+        assert_eq!(
+            &*strip_ansi_and_format_chars("\x1b]0;unterminated title"),
+            ""
+        );
+
+        let dash = parse_dash_model_display(
+            "\x1b]0;terminal title\x07\x1b[32mauto\x1b[0m - Auto Model\n".as_bytes(),
+        )
+        .expect("dash with OSC");
+        assert_eq!(dash[0].models[0].model_id, "auto");
+        assert_eq!(
+            dash[0].models[0].display_name.as_deref(),
+            Some("Auto Model")
+        );
+    }
+
+    #[test]
     fn parse_tsv_model_display_reads_rest_of_line() {
         let providers = parse_tsv_model_display(
             b"model-a\tModel A\nmodel-b\tModel B trailing\nunsafe\tapi_key\nmodel-c\t\nmissing-tab\nbad model\tBad\n",
@@ -1476,6 +1554,58 @@ bad model - Bad\n";
         assert_eq!(model.max_output_tokens, Some(384_000));
         assert_eq!(model.capabilities, vec!["reasoning"]);
         assert!(model.input_modalities.is_empty());
+    }
+
+    #[test]
+    fn parse_pi_list_models_handles_cjk_and_wide_columns() {
+        let output = "provider       model                     context  max-out  thinking  images\n\
+深度求索           deepseek-flash            1M       384K     yes       yes   \n\
+deepseek       中文模型                      204.8K   131.1K   no        no    \n\
+moonshotai     模型-🚀-v1                  1.0M     1.0M     yes       no    \n";
+        let providers = parse_pi_list_models(output.as_bytes()).expect("pi cjk table");
+        assert_eq!(
+            providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["深度求索", "deepseek", "moonshotai"]
+        );
+        let cjk_provider = &providers[0].models[0];
+        assert_eq!(cjk_provider.model_id, "deepseek-flash");
+        assert_eq!(cjk_provider.context_window, Some(1_000_000));
+        assert_eq!(cjk_provider.max_output_tokens, Some(384_000));
+        assert_eq!(cjk_provider.capabilities, vec!["reasoning"]);
+        assert_eq!(cjk_provider.input_modalities, vec!["image"]);
+        let cjk_model = &providers[1].models[0];
+        assert_eq!(cjk_model.model_id, "中文模型");
+        assert_eq!(cjk_model.context_window, Some(204_800));
+        assert_eq!(cjk_model.max_output_tokens, Some(131_100));
+        assert!(cjk_model.capabilities.is_empty());
+        assert!(cjk_model.input_modalities.is_empty());
+        let wide_model = &providers[2].models[0];
+        assert_eq!(wide_model.model_id, "模型-🚀-v1");
+        assert_eq!(wide_model.context_window, Some(1_000_000));
+        assert_eq!(wide_model.capabilities, vec!["reasoning"]);
+        assert!(wide_model.input_modalities.is_empty());
+    }
+
+    #[test]
+    fn parse_pi_list_models_handles_empty_and_malformed_wide_rows() {
+        let header =
+            "provider       model                     context  max-out  thinking  images\n";
+        let providers = parse_pi_list_models(
+            format!(
+                "{header}深\n\
+deepseek       \n\
+abcdefghijklmn🚀                \n"
+            )
+            .as_bytes(),
+        )
+        .expect("malformed rows stay structurally parseable");
+        assert_eq!(providers.len(), 3);
+        assert_eq!(providers[0].id, "深");
+        assert_eq!(providers[0].models[0].model_id, "");
+        assert_eq!(providers[1].id, "deepseek");
+        assert_eq!(providers[1].models[0].model_id, "");
+        assert_eq!(providers[2].id, "abcdefghijklmn🚀");
+        assert_eq!(providers[2].models[0].model_id, "");
     }
 
     #[test]
@@ -1845,6 +1975,7 @@ exit 0
             &runtime,
             &[marker.to_str().expect("utf-8 marker path")],
             &[],
+            CLI_BUDGET,
         )
         .await
         .expect("normal path succeeds");
@@ -1853,6 +1984,40 @@ exit 0
             std::fs::read_to_string(&marker).expect("reclaim ordering marker"),
             "exited\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leader_exit_stops_waiting_for_stdout_eof() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{ProfileBinding, SessionProfile, Transport, VerifiedRuntime};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("catalog-cli-holder");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nset -eu\nprintf 'fixture\\n'\n/bin/sleep 30 &\nexit 0\n",
+        )
+        .expect("write fixture");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture");
+        let runtime = VerifiedRuntime::verify(
+            "fixture".to_owned(),
+            vec![ProfileBinding::new(
+                "acp".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp { args: Vec::new() },
+            )],
+            None,
+            &script,
+        )
+        .expect("verify fixture");
+
+        let output = run_cli(&runtime, &[] as &[&str], &[], Duration::from_secs(5))
+            .await
+            .expect("leader exit returns collected output without stdout EOF");
+        assert_eq!(String::from_utf8_lossy(&output), "fixture\n");
     }
 
     #[cfg(unix)]
@@ -1887,6 +2052,7 @@ exit 0
             code: Refusal::ProtocolError,
             message: "primary".to_owned(),
             source: None,
+            prompt_dispatched: false,
         };
         let error = classify_reclaim(
             proof(
@@ -1900,6 +2066,7 @@ exit 0
                 code: cause.code,
                 message: cause.message.clone(),
                 source: None,
+                prompt_dispatched: false,
             },
         );
         assert_eq!(error.code, cause.code);

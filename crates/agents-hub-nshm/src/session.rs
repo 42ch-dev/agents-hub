@@ -349,6 +349,7 @@ impl FrameSink for JsFrameSink {
                 code: Refusal::ProtocolError,
                 message: "frame channel is full".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             }),
         }
     }

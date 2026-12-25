@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
-use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
+use crate::discovery::{Discovered, Discovery, DiscoveryOptions, DiscoveryReport, ProbeEnv};
 use crate::handles::{
     HostAuthStates, RuntimeHandle, RuntimeRegistry, VerifiedBinding, VerifiedCatalogBinding,
     VerifiedRuntime,
@@ -15,7 +15,7 @@ use crate::manifest::{CliRecipe, Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
 use crate::{
     Attestation, Capabilities, CapabilitySupportSet, CatalogReason, CatalogSource, CatalogTier,
-    Driver, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ProbeReport,
+    Driver, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ModelSelection, ProbeReport,
     ProfileBindingAdaptation, PureReasoningSupport, Sdk, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
 };
@@ -143,6 +143,7 @@ impl AgentsHub {
             code: Refusal::Internal,
             message: error.to_string(),
             source: None,
+            prompt_dispatched: false,
         })
     }
 
@@ -161,6 +162,19 @@ impl AgentsHub {
     /// Returns `INTERNAL` when the built-in manifest is invalid.
     pub async fn discover_default(&self) -> Result<DiscoveryReport, Refused> {
         self.discover(&ProbeEnv::current()).await
+    }
+
+    /// Runs discovery with explicit options using the current process environment.
+    ///
+    /// # Errors
+    /// Returns `INTERNAL` when the built-in manifest is invalid.
+    pub async fn discover_with_options(
+        &self,
+        options: DiscoveryOptions,
+    ) -> Result<DiscoveryReport, Refused> {
+        let manifest = self.manifest()?;
+        let env = ProbeEnv::current();
+        Ok(Discovery::run_with_options(&manifest, &env, &self.registry, &options).await)
     }
 
     /// Registers a custom ACP agent subprocess after validation and trust checks.
@@ -221,7 +235,6 @@ impl AgentsHub {
                     aliases: Vec::new(),
                     bindings: bindings.clone(),
                     catalog: None,
-                    probe: None,
                 }],
             };
             let staging = RuntimeRegistry::new();
@@ -430,6 +443,31 @@ impl AgentsHub {
     ) -> Result<ProbeReport, Refused> {
         let (binding, driver) = self.resolve_profile_binding(runtime, profile, None)?;
         let result = driver.probe(runtime, &self.registry, profile).await;
+        match &result {
+            Ok(report) => self.record_host_auth(runtime, &binding.id, report.host_auth),
+            Err(error) if error.code == Refusal::HostAuthUnavailable => {
+                self.record_host_auth(runtime, &binding.id, HostAuthStatus::Unavailable);
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Performs the driver handshake for the named binding owning `profile`.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic probe refusal, `UNKNOWN_RUNTIME`,
+    /// `INVALID_INPUT` for a blank or unknown binding id, or `UNSUPPORTED`.
+    pub async fn probe_for_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        binding_id: &str,
+        profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        let (binding, driver) = self.resolve_profile_binding(runtime, profile, Some(binding_id))?;
+        let result = driver
+            .probe_binding(runtime, &self.registry, profile, Some(&binding.id))
+            .await;
         match &result {
             Ok(report) => self.record_host_auth(runtime, &binding.id, report.host_auth),
             Err(error) if error.code == Refusal::HostAuthUnavailable => {
@@ -664,7 +702,6 @@ impl AgentsHub {
                 selected_binding.transport.clone(),
             )],
             None,
-            None,
         );
         let adaptation = crate::classify(&entry, &Discovered::Verified(runtime.clone()), self);
         adaptation
@@ -724,14 +761,17 @@ impl AgentsHub {
             self.resolve_profile_binding(runtime, options.profile, options.binding.as_deref())?;
         options.cwd = cwd;
         let binding_id = binding.id;
-        crate::contracts::validate_admission(&*driver, &options)?;
-        let session = driver
-            .open(runtime, &self.registry, options)
-            .await
-            .inspect_err(|error| {
-                self.record_open_auth_failure(runtime, &binding_id, error);
-            })?;
-        Ok(Box::new(BoundedSession::new(session, None).with_auth(
+        let timeout = crate::contracts::admit(&*driver, &options)?;
+        let session = crate::contracts::hub_open(async {
+            driver
+                .open_unbounded(runtime, &self.registry, options)
+                .await
+        })
+        .await
+        .inspect_err(|error| {
+            self.record_open_auth_failure(runtime, &binding_id, error);
+        })?;
+        Ok(Box::new(BoundedSession::new(session, timeout).with_auth(
             Arc::clone(&self.host_auth),
             runtime.clone(),
             binding_id,
@@ -741,7 +781,8 @@ impl AgentsHub {
     /// Opens a session, runs one turn, and always closes the session.
     ///
     /// Returns the turn error if the turn fails and closing succeeds, the close
-    /// error if the turn succeeds and closing fails, or `(outcome, proof)`. If
+    /// error if the turn succeeds and closing fails, or `(outcome, proof)`. A
+    /// close error after a successful turn is marked as prompt-dispatched. If
     /// both the turn and close fail, the close error is returned with the turn
     /// error retained as message context and source.
     ///
@@ -760,8 +801,9 @@ impl AgentsHub {
         match (turn_result, close_result) {
             (Ok(outcome), Ok(proof)) => Ok((outcome, proof)),
             (Err(turn_error), Ok(_)) => Err(turn_error),
-            (Ok(_), Err(close_error)) => Err(close_error),
+            (Ok(_), Err(close_error)) => Err(close_error.with_prompt_dispatched(true)),
             (Err(turn_error), Err(mut close_error)) => {
+                close_error.prompt_dispatched |= turn_error.prompt_dispatched;
                 close_error.message = format!("{}; turn error: {turn_error}", close_error.message);
                 if close_error.source.is_none() {
                     close_error.source = Some(Box::new(turn_error));
@@ -883,6 +925,11 @@ impl Session for BoundedSession {
         Ok(model.and_then(crate::catalog::sanitize_model))
     }
 
+    async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+        crate::contracts::validate_model_switch(&selection)?;
+        self.inner.set_model(selection).await
+    }
+
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         self.inner.pure_reasoning_support()
     }
@@ -967,14 +1014,31 @@ impl Session for BoundedSession {
                 })
                 .await;
                 match joined {
-                    Ok((_, Some(Err(error))))
-                        if error.code == Refusal::HostAuthUnavailable =>
-                    {
-                        self.record_auth_failure(&error);
-                        return Err(error);
+                    Ok((cancel_result, turn_result)) => {
+                        let prompt_dispatched = match &turn_result {
+                            Some(Err(error)) => error.prompt_dispatched,
+                            _ => true,
+                        };
+                        if let Some(Err(error)) = turn_result
+                            && error.code == Refusal::HostAuthUnavailable
+                        {
+                            self.record_auth_failure(&error);
+                            return Err(error);
+                        }
+                        match cancel_result {
+                            Err(error) if error.code != Refusal::Timeout => {
+                                let dispatched = error.prompt_dispatched || prompt_dispatched;
+                                return Err(error.with_prompt_dispatched(dispatched));
+                            }
+                            _ => {
+                                return Err(Refused::from(Refusal::Timeout)
+                                    .with_prompt_dispatched(prompt_dispatched));
+                            }
+                        }
                     }
-                    Ok((Err(error), _)) if error.code != Refusal::Timeout => return Err(error),
-                    Ok(_) | Err(_) => return Err(Refusal::Timeout.into()),
+                    Err(_) => {
+                        return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true));
+                    }
                 }
             }
         }
@@ -995,6 +1059,7 @@ fn catalog_refusal(tier: CatalogTier, reason: CatalogReason) -> Refused {
         code: Refusal::Unsupported,
         message: format!("model catalog is {} ({})", tier.as_str(), reason.as_str()),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -1029,6 +1094,7 @@ fn missing_driver(transport: &Transport) -> Refused {
         code: Refusal::Unsupported,
         message,
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -1177,6 +1243,7 @@ mod tests {
                     code,
                     message: "stub probe".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 });
             }
             Ok(ProbeReport {
@@ -1217,6 +1284,7 @@ mod tests {
                     code,
                     message: "stub open".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 }),
                 None => Err(Refusal::Unsupported.into()),
             }
@@ -1276,6 +1344,81 @@ mod tests {
                 pure_reasoning_support: self.pure_reasoning_support(),
                 structured_shot_support: self.structured_shot_support(),
                 host_auth,
+                handshake: Duration::ZERO,
+            })
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    struct BindingProbeDriver {
+        seen: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for BindingProbeDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            acp_transport()
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn probe_binding(
+            &self,
+            runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            profile: SessionProfile,
+            binding_id: Option<&str>,
+        ) -> Result<ProbeReport, Refused> {
+            self.seen
+                .lock()
+                .expect("seen bindings")
+                .push(binding_id.map(str::to_owned));
+            let support = self.support();
+            Ok(ProbeReport {
+                runtime: runtime.clone(),
+                driver: self.id(),
+                profile,
+                negotiated: support.to_capabilities(),
+                support,
+                supported_profiles: self.supported_profiles(),
+                pure_reasoning_support: self.pure_reasoning_support(),
+                structured_shot_support: self.structured_shot_support(),
+                host_auth: if binding_id == Some("second") {
+                    HostAuthStatus::Ready
+                } else {
+                    HostAuthStatus::Unobserved
+                },
                 handshake: Duration::ZERO,
             })
         }
@@ -1447,6 +1590,7 @@ mod tests {
                     code,
                     message: "stub attestation".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 }),
                 None => Ok(Attestation {
                     session: None,
@@ -1589,6 +1733,74 @@ mod tests {
                 .code,
             Refusal::Unsupported
         );
+    }
+
+    #[tokio::test]
+    async fn probe_binding_forwards_binding_id_and_records_per_binding_host_auth() {
+        let driver = Arc::new(BindingProbeDriver {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let hub = AgentsHub::with_drivers(vec![driver.clone()], std::env::temp_dir());
+        let bindings = vec![
+            ProfileBinding::new(
+                "first".to_owned(),
+                vec![SessionProfile::Agentic],
+                acp_transport(),
+            ),
+            ProfileBinding::new(
+                "second".to_owned(),
+                vec![SessionProfile::Agentic],
+                acp_transport(),
+            ),
+        ];
+        let runtime = issue(&hub.registry, bindings, None);
+        let report = hub
+            .probe_for_binding(&runtime, "second", SessionProfile::Agentic)
+            .await
+            .expect("probe named binding");
+        assert_eq!(report.host_auth, HostAuthStatus::Ready);
+        assert_eq!(
+            *driver.seen.lock().expect("seen bindings"),
+            vec![Some("second".to_owned())]
+        );
+        assert_eq!(
+            hub.host_auth_status_for_binding(&runtime, "second", SessionProfile::Agentic)
+                .expect("second binding auth"),
+            HostAuthStatus::Ready
+        );
+        assert_eq!(
+            hub.host_auth_status_for_binding(&runtime, "first", SessionProfile::Agentic)
+                .expect("first binding auth"),
+            HostAuthStatus::Unobserved
+        );
+        for binding_id in ["missing", "  "] {
+            assert_eq!(
+                hub.probe_for_binding(&runtime, binding_id, SessionProfile::Agentic)
+                    .await
+                    .expect_err("invalid binding id refuses")
+                    .code,
+                Refusal::InvalidInput
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_binding_default_forwards_to_probe() {
+        let mut driver = rpc_driver(None);
+        driver.probe_auth = HostAuthStatus::Ready;
+        let registry = RuntimeRegistry::new();
+        let runtime = issue(&registry, bindings(), None);
+        let report = driver
+            .probe_binding(
+                &runtime,
+                &registry,
+                SessionProfile::PureReasoning,
+                Some("pure_reasoning"),
+            )
+            .await
+            .expect("default probe_binding forwarding");
+        assert_eq!(report.driver, DriverId::OmpRpc);
+        assert_eq!(report.host_auth, HostAuthStatus::Ready);
     }
 
     #[tokio::test]
@@ -1814,7 +2026,6 @@ mod tests {
                 transport: rpc_transport(),
             }],
             catalog: None,
-            probe: None,
         };
         let before = classify(&entry, &Discovered::Verified(runtime.clone()), &hub);
         assert_eq!(
@@ -2306,6 +2517,44 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn bounded_session_validates_and_forwards_set_model() {
+        let session = BoundedSession::new(
+            Box::new(AdvertisedModelsSession {
+                advertised: Vec::new(),
+                current: None,
+            }),
+            None,
+        );
+        assert_eq!(
+            session
+                .set_model(ModelSelection::new("safe-model"))
+                .await
+                .expect_err("default set_model is unsupported")
+                .code,
+            Refusal::Unsupported
+        );
+        assert_eq!(
+            session
+                .set_model(ModelSelection::new("bad model"))
+                .await
+                .expect_err("unsafe model id")
+                .code,
+            Refusal::InvalidInput
+        );
+        assert_eq!(
+            session
+                .set_model(
+                    ModelSelection::new("safe-model")
+                        .with_service_tier(Some("bad tier".to_owned()))
+                )
+                .await
+                .expect_err("unsafe service tier")
+                .code,
+            Refusal::InvalidInput
+        );
+    }
+
     #[test]
     fn invalidate_clears_matching_host_auth_entries() {
         let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
@@ -2328,5 +2577,149 @@ mod tests {
         assert!(!map.keys().any(|(handle, _)| handle == &runtime));
         assert_eq!(map.len(), 1);
         assert!(map.contains_key(&(other, "acp".to_owned())));
+    }
+
+    struct CloseFailureSession {
+        turn_fails: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Session for CloseFailureSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            if self.turn_fails {
+                Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true))
+            } else {
+                Ok(TurnOutcome {
+                    stop: StopReason::EndTurn,
+                    usage: None,
+                })
+            }
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::ReclaimUnverified.into())
+        }
+    }
+
+    struct CloseFailureDriver {
+        transport: Transport,
+        turn_fails: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for CloseFailureDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            self.transport.clone()
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Ok(Box::new(CloseFailureSession {
+                turn_fails: self.turn_fails,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn run_once_carries_turn_prompt_dispatched_onto_close_error() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(CloseFailureDriver {
+                transport: acp_transport(),
+                turn_fails: true,
+            })],
+            std::env::temp_dir(),
+        );
+        let runtime = issue(hub.registry(), bindings(), None);
+        let error = hub
+            .run_once(
+                &runtime,
+                SessionOptions::new(std::env::temp_dir()),
+                TurnRequest::Agentic {
+                    prompt: "prompt".to_owned(),
+                },
+                &mut (),
+            )
+            .await
+            .expect_err("both turn and close fail");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        assert!(error.prompt_dispatched);
+    }
+
+    #[tokio::test]
+    async fn run_once_marks_prompt_dispatched_when_close_fails_after_successful_turn() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(CloseFailureDriver {
+                transport: acp_transport(),
+                turn_fails: false,
+            })],
+            std::env::temp_dir(),
+        );
+        let runtime = issue(hub.registry(), bindings(), None);
+        let error = hub
+            .run_once(
+                &runtime,
+                SessionOptions::new(std::env::temp_dir()),
+                TurnRequest::Agentic {
+                    prompt: "prompt".to_owned(),
+                },
+                &mut (),
+            )
+            .await
+            .expect_err("close fails after successful turn");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        assert!(error.prompt_dispatched);
     }
 }

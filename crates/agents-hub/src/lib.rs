@@ -58,14 +58,14 @@ pub use contracts::{
 /// Documented discovery contract; implementation details stay crate-private.
 pub mod discovery {
     pub use crate::discovery_impl::{
-        BatchProbe, Discovered, Discovery, DiscoveryReport, PathEnrichment, ProbeEnv, ProbeFailure,
-        ProbeShell, ShellAnswer,
+        BatchProbe, Discovered, Discovery, DiscoveryOptions, DiscoveryReport, PathEnrichment,
+        ProbeEnv, ProbeFailure, ProbeShell, ShellAnswer,
     };
 }
 
 pub use discovery::{
-    BatchProbe, Discovered, Discovery, DiscoveryReport, PathEnrichment, ProbeEnv, ProbeFailure,
-    ProbeShell, ShellAnswer,
+    BatchProbe, Discovered, Discovery, DiscoveryOptions, DiscoveryReport, PathEnrichment, ProbeEnv,
+    ProbeFailure, ProbeShell, ShellAnswer,
 };
 pub use handles::{
     FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedBinding,

@@ -18,6 +18,8 @@ struct StubDriver {
     catalogs: Vec<CatalogSource>,
     model_selection: bool,
     model_provider: bool,
+    reasoning_effort: bool,
+    service_tier: bool,
 }
 
 #[async_trait::async_trait]
@@ -59,6 +61,14 @@ impl Driver for StubDriver {
 
     fn supports_model_provider(&self) -> bool {
         self.model_provider
+    }
+
+    fn supports_reasoning_effort(&self) -> bool {
+        self.reasoning_effort
+    }
+
+    fn supports_service_tier(&self) -> bool {
+        self.service_tier
     }
 
     async fn probe(
@@ -112,6 +122,8 @@ fn adaptation_classify_precedence_covers_five_rows() {
             catalogs: Vec::new(),
             model_selection: true,
             model_provider: true,
+            reasoning_effort: true,
+            service_tier: false,
         })],
         std::env::temp_dir(),
     );
@@ -129,6 +141,8 @@ fn adaptation_classify_precedence_covers_five_rows() {
                  driver: Option<DriverId>,
                  supports_model_selection: bool,
                  supports_model_provider: bool,
+                 supports_reasoning_effort: bool,
+                 supports_service_tier: bool,
                  support: CapabilitySupportSet,
                  supported_profiles: Vec<SessionProfile>,
                  pure_reasoning_support: PureReasoningSupport,
@@ -164,6 +178,8 @@ fn adaptation_classify_precedence_covers_five_rows() {
                     support,
                     supports_model_selection,
                     supports_model_provider,
+                    supports_reasoning_effort,
+                    supports_service_tier,
                     pure_reasoning_support,
                     structured_shot_support,
                     HostAuthStatus::Unobserved
@@ -187,6 +203,8 @@ fn adaptation_classify_precedence_covers_five_rows() {
         None,
         false,
         false,
+        false,
+        false,
         unobserved,
         Vec::new(),
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
@@ -201,6 +219,8 @@ fn adaptation_classify_precedence_covers_five_rows() {
             AdaptationReason::UntrustedFile,
         ),
         None,
+        false,
+        false,
         false,
         false,
         unobserved,
@@ -220,6 +240,8 @@ fn adaptation_classify_precedence_covers_five_rows() {
             None,
             false,
             false,
+            false,
+            false,
             unobserved,
             Vec::new(),
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
@@ -234,6 +256,8 @@ fn adaptation_classify_precedence_covers_five_rows() {
         Some(DriverId::Acp),
         true,
         true,
+        true,
+        false,
         stub_support,
         stub_profiles.clone(),
         stub_pure_reasoning,
@@ -247,6 +271,8 @@ fn adaptation_classify_precedence_covers_five_rows() {
         Some(DriverId::Acp),
         true,
         true,
+        true,
+        false,
         stub_support,
         stub_profiles,
         stub_pure_reasoning,
@@ -379,6 +405,8 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             catalogs: vec![CatalogSource::OmpRpcAvailableModels],
             model_selection: false,
             model_provider: false,
+            reasoning_effort: false,
+            service_tier: false,
         })],
         std::env::temp_dir(),
     );
@@ -402,6 +430,8 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             unobserved,
             false,
             false,
+            false,
+            false,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
             HostAuthStatus::Unobserved
@@ -418,6 +448,8 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             CapabilitySupportSet::all(CapabilitySupport::NotImplemented),
             false,
             false,
+            false,
+            false,
             PureReasoningSupport::all(CapabilitySupport::Supported),
             StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             HostAuthStatus::Unobserved
@@ -432,6 +464,8 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             AdaptationReason::DriverNotRegistered,
             None,
             unobserved,
+            false,
+            false,
             false,
             false,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
@@ -470,6 +504,8 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
             catalogs: vec![CatalogSource::OpencodeModels],
             model_selection: false,
             model_provider: false,
+            reasoning_effort: false,
+            service_tier: false,
         })],
         std::env::temp_dir(),
     );
@@ -488,6 +524,8 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
             catalogs: Vec::new(),
             model_selection: false,
             model_provider: false,
+            reasoning_effort: false,
+            service_tier: false,
         })],
         std::env::temp_dir(),
     );

@@ -31,7 +31,7 @@ impl Default for ReclaimBudget {
         Self {
             term_grace: Duration::from_secs(2),
             kill_grace: Duration::from_millis(500),
-            poll: Duration::from_millis(1),
+            poll: Duration::from_millis(10),
         }
     }
 }

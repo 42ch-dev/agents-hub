@@ -186,6 +186,15 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
     push("absolute traversal program", |spec| {
         spec.program = "/usr/bin/../bin/env".to_owned()
     });
+    push("windows traversal program", |spec| {
+        spec.program = "..\\..\\bin\\tool".to_owned()
+    });
+    push("windows absolute program", |spec| {
+        spec.program = "C:\\bin\\tool".to_owned()
+    });
+    push("backslash bare program", |spec| {
+        spec.program = "bin\\tool".to_owned()
+    });
     push("long program", |spec| spec.program = "p".repeat(257));
     push("nul in argv", |spec| {
         spec.argv = vec!["bad\0argv-marker".to_owned()]

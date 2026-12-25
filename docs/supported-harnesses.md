@@ -179,8 +179,8 @@ selects one binding on the same host and one `CatalogSource` value.
 |---|---|---|---|---|
 | `codex_model_list` | Codex app-server `modelProvider/list` plus paginated `model/list` after `initialize` | `codex` driver | `catalog` | Bound on `codex` (`agentic`); `codex` accepts it; returns a read-only catalog. |
 | `omp_rpc_available_models` | `omp --mode rpc` `get_available_models` | `omp-rpc` driver | `catalog` | Bound on `omp` (`pure_reasoning`); `omp-rpc` accepts it; returns a customizable catalog. |
-| `kimi_provider_list` | `kimi provider list --json` | hub CLI (`is_cli() == true`), driver-independent in hub; `acp` `supports_catalog` also lists it | `catalog` | Bound on `kimi` (`agentic`); returns a read-only catalog (`runtime_managed_destination`). Manifest `recipes` are not accepted: `Manifest::validate` rejects non-empty `recipes` with `kimi_provider_list does not accept declarative recipes`. |
-| `opencode_models` | `opencode models` | hub CLI (`is_cli() == true`), driver-independent in hub; `acp` `supports_catalog` also lists it | `catalog` | Bound on `opencode` (`agentic`); returns a read-only catalog (`runtime_managed_destination`). Manifest `recipes` are not accepted: `Manifest::validate` rejects non-empty `recipes` with `opencode_models does not accept declarative recipes`. |
+| `kimi_provider_list` | `kimi provider list --json` | hub CLI (`is_cli() == true`), driver-independent in hub | `catalog` | Bound on `kimi` (`agentic`); returns a read-only catalog (`runtime_managed_destination`). Manifest `recipes` are not accepted: `Manifest::validate` rejects non-empty `recipes` with `kimi_provider_list does not accept declarative recipes`. |
+| `opencode_models` | `opencode models` | hub CLI (`is_cli() == true`), driver-independent in hub | `catalog` | Bound on `opencode` (`agentic`); returns a read-only catalog (`runtime_managed_destination`). Manifest `recipes` are not accepted: `Manifest::validate` rejects non-empty `recipes` with `opencode_models does not accept declarative recipes`. |
 | `cli_recipe` | Manifest `recipes` argv run by the hub against the verified executable | hub CLI (`is_cli() == true`), driver-independent | `catalog` | Bound on `cursor-agent`, `qodercli`, and `agy` (`agentic`) with `host_managed` recipes; read-only (`host_managed_destination`). `Manifest::validate` rejects an empty `recipes` list (`cli_recipe requires at least one recipe`). |
 | `pi_rpc_available_models` | pi RPC available models | driver source (`pi-rpc`) | `catalog` | Bound on `pi` (`agentic`) with `--list-models` `recipes` (`pi_list_models` parser) fallback; `pi-rpc` accepts it and returns a customizable catalog. |
 | `dsh_dump_config` | dsh dumped configuration default destination | driver source (`dsh`) | `default_only` | Bound on `dsh` (`agentic`); `dsh` accepts it and returns a customizable catalog with the default destination. `tier()` is `default_only`, so adaptation reports `catalogTier: "default_only"`, `catalogReason: null`, `catalogAvailable: false`, and `catalogSource: Some("dsh_dump_config")`. Despite `catalogAvailable: false`, `hub.listModels(runtime)` resolves this default-destination catalog (`defaultProvider`/`defaultModel`), so the workbench loads `listModels` for `catalog` or `default_only` tiers (skipping only `session_advertised`/`unavailable`) and renders the default destination without an `UNSUPPORTED` banner. |
@@ -198,7 +198,7 @@ default provider without an override and additional providers with
 
 `Driver::supports_catalog(source)` declares accepted recipes:
 
-- `acp` accepts `kimi_provider_list` and `opencode_models`.
+- `acp` accepts none and refuses catalog reads with `UNSUPPORTED`.
 - `codex` accepts `codex_model_list`.
 - `omp-rpc` accepts `omp_rpc_available_models`.
 - `pi-rpc` accepts `pi_rpc_available_models`.
@@ -264,7 +264,7 @@ they do not make `Driver::list_models` headless-supported.
 
 | Feature | Transport | streaming | cancel | permission_policy | mcp_injection | resume | agentic | pure_reasoning | structured_shot | listModels | model_selection |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `acp` | `acp` | yes | yes | yes | yes | yes | yes | no | no | yes | yes |
+| `acp` | `acp` | yes | yes | yes | yes | yes | yes | no | no | no | yes |
 | `claude` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | no | yes |
 | `codex` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
 | `dsh` | `native_sdk` | yes | yes | no | no | yes | yes | no | no | yes | yes |

@@ -31,8 +31,8 @@ use claude_codes::io::{
     StreamEvent, ToolPermissionRequest,
 };
 use claude_codes::{
-    AsyncClient, ClaudeCliBuilder, ClaudeOutput, CliFlag, ContentBlock, Error as ClaudeError,
-    ToolResultContent,
+    AsyncClient, ClaudeCliBuilder, ClaudeOutput, CliFlag, ContentBlock, EffortLevel,
+    Error as ClaudeError, ToolResultContent,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
@@ -52,15 +52,16 @@ const SEALED_OPTIONS: &[&str] = &[
     "--mcp-config",
     "--resume",
     "--model",
+    "--effort",
     "--session-id",
     "--permission-prompt-tool",
     "--include-partial-messages",
     "--json-schema",
+    "--system-prompt",
 ];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
-const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -97,6 +98,7 @@ fn host_auth_unavailable() -> Refused {
         code: Refusal::HostAuthUnavailable,
         message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -162,6 +164,7 @@ fn invalid_config_path() -> Refused {
         code: Refusal::InvalidInput,
         message: "claude MCP config path must be valid UTF-8".to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -175,6 +178,7 @@ fn resolve_config_base(temp_dir: &Path, current_dir: Option<&Path>) -> Result<Pa
                 code: Refusal::Internal,
                 message: "claude MCP config base cannot be resolved".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             })?,
         };
         current_dir.join(temp_dir)
@@ -215,6 +219,7 @@ fn write_private_mcp_config_in(
         code: Refusal::Internal,
         message: "claude MCP config directory cannot be created".to_owned(),
         source: None,
+        prompt_dispatched: false,
     })?;
     let file = dir.join("mcp.json");
     let cli_path = match file.to_str() {
@@ -241,6 +246,7 @@ fn write_private_mcp_config_in(
             code: Refusal::Internal,
             message: "claude MCP config cannot be written".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
     }
     Ok(McpConfigGuard {
@@ -293,9 +299,11 @@ struct LaunchConfig<'a> {
     cwd: &'a Path,
     resume: Option<&'a str>,
     model: Option<&'a str>,
+    effort: Option<&'a EffortLevel>,
     mcp_config_path: Option<String>,
     mcp_config_guard: Option<McpConfigGuard>,
     json_schema: Option<&'a str>,
+    system_prompt: Option<&'a str>,
     enable_permission_routing: bool,
     enable_partial_messages: bool,
 }
@@ -310,6 +318,10 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
     };
     let builder = match config.model {
         Some(model_id) => builder.model(model_id),
+        None => builder,
+    };
+    let builder = match config.effort {
+        Some(level) => builder.effort(level.clone()),
         None => builder,
     };
     let builder = match config.mcp_config_path {
@@ -330,6 +342,9 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
     if let Some(schema_json) = config.json_schema {
         command.args(CliFlag::JsonSchema(schema_json.to_owned()).to_args());
     }
+    if let Some(system_prompt) = config.system_prompt {
+        command.args(CliFlag::SystemPrompt(system_prompt.to_owned()).to_args());
+    }
     // The SDK stores piped stderr without draining it.
     command.stderr(Stdio::null());
 
@@ -340,6 +355,7 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
             code: error.code,
             message: "claude runtime failed to start".to_owned(),
             source: Some(Box::new(error)),
+            prompt_dispatched: false,
         })?;
     let (child, tree) = spawned.hand_over();
     let mut client = match AsyncClient::new(child) {
@@ -366,6 +382,7 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
                 code: Refusal::Timeout,
                 message: "claude tool approval handshake timed out".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             }),
         };
         if let Some(primary) = init_error {
@@ -387,6 +404,19 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
     })
 }
 
+fn validate_effort(raw: &str) -> Result<EffortLevel, Refused> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(Refused::new(
+            Refusal::InvalidInput,
+            "claude reasoning_effort is invalid",
+        ));
+    }
+    Ok(EffortLevel::from(raw))
+}
+
 fn validate_model_id(raw: &str) -> Result<&str, Refused> {
     if raw.is_empty()
         || raw.starts_with('-')
@@ -396,6 +426,7 @@ fn validate_model_id(raw: &str) -> Result<&str, Refused> {
             code: Refusal::InvalidInput,
             message: "claude model_id is invalid".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
     }
     Ok(raw)
@@ -430,6 +461,10 @@ impl Driver for ClaudeDriver {
         true
     }
 
+    fn supports_reasoning_effort(&self) -> bool {
+        true
+    }
+
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
@@ -444,11 +479,21 @@ impl Driver for ClaudeDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_matching(profile, None, &self.transport())
+            .binding_matching(profile, binding_id, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         validate_binding_args(&binding.transport)?;
@@ -458,9 +503,11 @@ impl Driver for ClaudeDriver {
             cwd: &temp_dir,
             resume: None,
             model: None,
+            effort: None,
             mcp_config_path: None,
             mcp_config_guard: None,
             json_schema: None,
+            system_prompt: None,
             enable_permission_routing: false,
             enable_partial_messages: false,
         })
@@ -504,80 +551,96 @@ impl Driver for ClaudeDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Result<Box<dyn Session>, Refused> = async {
-            let verified = registry.resolve(runtime)?;
-            registry.revalidate(runtime)?;
-            let binding = verified
-                .binding_matching(
-                    options.profile,
-                    options.binding.as_deref(),
-                    &self.transport(),
-                )
-                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-            validate_transport(&binding.transport)?;
-            validate_binding_args(&binding.transport)?;
-            let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
-                Some(config) => Some(write_private_mcp_config(&config)?),
-                None => None,
-            };
-            let cwd = std::fs::canonicalize(&options.cwd)
-                .map_err(|_| Refused::from(Refusal::InvalidInput))?;
-            if !cwd.is_dir() {
-                return Err(Refusal::InvalidInput.into());
-            }
-            let model = match options.model.as_ref() {
-                Some(selection) => Some(validate_model_id(&selection.model_id)?.to_owned()),
-                None => None,
-            };
-            let (client, tree, mcp_config_guard) = match options.profile {
-                SessionProfile::Agentic => {
-                    let mcp_config_path = mcp_config_guard
-                        .as_ref()
-                        .map(|guard| guard.cli_path.clone());
-                    let connected = spawn_connected(LaunchConfig {
-                        executable: &verified.canonical,
-                        cwd: &cwd,
-                        resume: options.resume.as_deref(),
-                        model: model.as_deref(),
-                        mcp_config_path,
-                        mcp_config_guard,
-                        json_schema: None,
-                        enable_permission_routing: true,
-                        enable_partial_messages: true,
-                    })
-                    .await?;
-                    (
-                        Some(connected.client),
-                        Some(connected.tree),
-                        connected.mcp_config_guard,
-                    )
-                }
-                SessionProfile::StructuredShot => (None, None, mcp_config_guard),
-                SessionProfile::PureReasoning => return Err(Refusal::Unsupported.into()),
-            };
-            Ok(Box::new(ClaudeSession {
-                client: AsyncMutex::new(client),
-                tree: AsyncMutex::new(tree),
-                mcp_config_guard: AsyncMutex::new(mcp_config_guard),
-                profile: options.profile,
-                permission_mode: options.permission_mode,
-                executable: verified.canonical.clone(),
-                cwd,
-                model,
-                handle: SessionHandle::mint(),
-                capabilities: self.declared(),
-                closed: AtomicBool::new(false),
-                active_turn: AtomicBool::new(false),
-                cancel_requested: AtomicBool::new(false),
-                cancel_complete: AsyncMutex::new(None),
-                turning: AsyncMutex::new(()),
-                cancel_notify: Arc::new(Notify::new()),
-                close_notify: Arc::new(Notify::new()),
-                close_proof: AsyncMutex::new(None),
-            }) as Box<dyn Session>)
+        let session = self.open_unbounded(runtime, registry, options).await?;
+        Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        let binding = verified
+            .binding_matching(
+                options.profile,
+                options.binding.as_deref(),
+                &self.transport(),
+            )
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
+        validate_binding_args(&binding.transport)?;
+        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
+            Some(config) => Some(write_private_mcp_config(&config)?),
+            None => None,
+        };
+        let cwd = std::fs::canonicalize(&options.cwd)
+            .map_err(|_| Refused::from(Refusal::InvalidInput))?;
+        if !cwd.is_dir() {
+            return Err(Refusal::InvalidInput.into());
         }
-        .await;
-        Ok(crate::contracts::bound_session(session?, timeout))
+        let model = match options.model.as_ref() {
+            Some(selection) => Some(validate_model_id(&selection.model_id)?.to_owned()),
+            None => None,
+        };
+        let effort = options
+            .model
+            .as_ref()
+            .and_then(|selection| selection.reasoning_effort.as_deref())
+            .map(validate_effort)
+            .transpose()?;
+        let (client, tree, mcp_config_guard) = match options.profile {
+            SessionProfile::Agentic => {
+                let mcp_config_path = mcp_config_guard
+                    .as_ref()
+                    .map(|guard| guard.cli_path.clone());
+                let connected = spawn_connected(LaunchConfig {
+                    executable: &verified.canonical,
+                    cwd: &cwd,
+                    resume: options.resume.as_deref(),
+                    model: model.as_deref(),
+                    effort: effort.as_ref(),
+                    mcp_config_path,
+                    mcp_config_guard,
+                    json_schema: None,
+                    system_prompt: None,
+                    enable_permission_routing: true,
+                    enable_partial_messages: true,
+                })
+                .await?;
+                (
+                    Some(connected.client),
+                    Some(connected.tree),
+                    connected.mcp_config_guard,
+                )
+            }
+            SessionProfile::StructuredShot => (None, None, mcp_config_guard),
+            SessionProfile::PureReasoning => return Err(Refusal::Unsupported.into()),
+        };
+        Ok(Box::new(ClaudeSession {
+            client: AsyncMutex::new(client),
+            tree: AsyncMutex::new(tree),
+            mcp_config_guard: AsyncMutex::new(mcp_config_guard),
+            profile: options.profile,
+            permission_mode: options.permission_mode,
+            executable: verified.canonical.clone(),
+            cwd,
+            model,
+            effort,
+            handle: SessionHandle::mint(),
+            capabilities: self.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        }) as Box<dyn Session>)
     }
 }
 
@@ -667,6 +730,7 @@ fn process_output(
                         code: Refusal::ProtocolError,
                         message: "claude protocol failed".to_owned(),
                         source: None,
+                        prompt_dispatched: false,
                     });
                 }
                 _ => {}
@@ -771,6 +835,7 @@ fn process_output(
                             code: Refusal::ProtocolError,
                             message: "claude structured output missing".to_owned(),
                             source: None,
+                            prompt_dispatched: false,
                         });
                     };
                     sink.push(TurnFrame::Text {
@@ -796,6 +861,7 @@ fn process_output(
                     code: Refusal::ProtocolError,
                     message: "claude structured output retry limit exceeded".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 })
             } else {
                 Err(Refusal::ProtocolError.into())
@@ -898,28 +964,12 @@ async fn drain_until_result(client: &mut AsyncClient) -> Result<(), Refused> {
 }
 
 async fn reclaim_tree(tree: TreeGuard, reason: ReclaimReason) -> ReclaimProof {
-    match tokio::time::timeout(
-        RECLAIM_DEADLINE,
-        tree.reclaim(ReclaimRequest {
-            reason,
-            abort: AbortObservation::NotRequested,
-            budget: RECLAIM_BUDGET,
-        }),
-    )
+    tree.reclaim(ReclaimRequest {
+        reason,
+        abort: AbortObservation::NotRequested,
+        budget: RECLAIM_BUDGET,
+    })
     .await
-    {
-        Ok(proof) => proof,
-        Err(_) => ReclaimProof {
-            pgid: None,
-            reason,
-            leader_exit: LeaderExit::NotObserved,
-            tree_exit: TreeExit::Unverified,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Failed {
-                detail: "reclaim deadline elapsed".to_owned(),
-            },
-        },
-    }
 }
 
 fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
@@ -971,6 +1021,7 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
             _ => "claude protocol failed".to_owned(),
         },
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -985,12 +1036,14 @@ pub struct ClaudeSession {
     executable: PathBuf,
     cwd: PathBuf,
     model: Option<String>,
+    effort: Option<EffortLevel>,
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
     active_turn: AtomicBool,
     cancel_requested: AtomicBool,
-    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
+    prompt_dispatched: AtomicBool,
+    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refused>>>,
     turning: AsyncMutex<()>,
     cancel_notify: Arc<Notify>,
     close_notify: Arc<Notify>,
@@ -1014,6 +1067,7 @@ impl ClaudeSession {
             return Err(Refusal::HandleClosed.into());
         };
         let closed = {
+            self.prompt_dispatched.store(true, Ordering::Release);
             let query = client.query_stream(prompt);
             tokio::pin!(query);
             tokio::select! {
@@ -1027,7 +1081,8 @@ impl ClaudeSession {
                     }
                 } => true,
                 result = &mut query => {
-                    result.map_err(sdk_error)?;
+                    result
+                        .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
                     false
                 }
             }
@@ -1049,15 +1104,20 @@ impl ClaudeSession {
         )
         .await;
         match phase {
-            StreamPhase::Done(result) => result,
+            StreamPhase::Done(result) => result.map_err(|error| error.with_prompt_dispatched(true)),
             StreamPhase::Closed => Ok(cancelled_outcome()),
             StreamPhase::Cancelled => {
                 if self.closed.load(Ordering::Acquire) {
                     return Ok(cancelled_outcome());
                 }
                 let interrupted = tokio::time::timeout(CANCEL_DRAIN_BUDGET, async {
-                    client.interrupt().await.map_err(sdk_error)?;
-                    drain_until_result(client).await
+                    client
+                        .interrupt()
+                        .await
+                        .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
+                    drain_until_result(client)
+                        .await
+                        .map_err(|error| error.with_prompt_dispatched(true))
                 })
                 .await;
                 match interrupted {
@@ -1065,9 +1125,9 @@ impl ClaudeSession {
                     Err(_) => {
                         self.closed.store(true, Ordering::Release);
                         self.close_notify.notify_one();
-                        Err(Refusal::Timeout.into())
+                        Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true))
                     }
-                    Ok(Err(error)) => Err(error),
+                    Ok(Err(error)) => Err(error.with_prompt_dispatched(true)),
                 }
             }
         }
@@ -1116,16 +1176,18 @@ impl Session for ClaudeSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let (prompt, schema_json) = match (self.profile, request) {
-            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (prompt, None),
+        self.prompt_dispatched.store(false, Ordering::Release);
+        let (prompt, schema_json, instructions) = match (self.profile, request) {
+            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (prompt, None, None),
             (SessionProfile::StructuredShot, TurnRequest::StructuredShot(task)) => {
                 let schema_json =
                     serde_json::to_string(&task.output_schema).map_err(|_| Refused {
                         code: Refusal::InvalidInput,
                         message: "claude output schema must be valid JSON".to_owned(),
                         source: None,
+                        prompt_dispatched: false,
                     })?;
-                (task.prompt, Some(schema_json))
+                (task.prompt, Some(schema_json), task.instructions)
             }
             _ => return Err(Refusal::Unsupported.into()),
         };
@@ -1136,9 +1198,11 @@ impl Session for ClaudeSession {
                 cwd: &self.cwd,
                 resume: None,
                 model: self.model.as_deref(),
+                effort: self.effort.as_ref(),
                 mcp_config_path: None,
                 mcp_config_guard: None,
                 json_schema: Some(schema_json),
+                system_prompt: instructions.as_deref(),
                 enable_permission_routing: true,
                 enable_partial_messages: true,
             })
@@ -1178,9 +1242,9 @@ impl Session for ClaudeSession {
                     Ok(())
                 };
                 let cancel_result = if let Err(reclaim) = &reclaim_result {
-                    Err(reclaim.code)
+                    Err(Refused::from(reclaim.code).with_prompt_dispatched(true))
                 } else if was_cancelled && outcome.stop != StopReason::Cancelled {
-                    Err(Refusal::InvalidInput)
+                    Err(Refused::from(Refusal::InvalidInput).with_prompt_dispatched(true))
                 } else {
                     Ok(())
                 };
@@ -1199,14 +1263,18 @@ impl Session for ClaudeSession {
                     Some(proof) => ensure_reclaimed(proof),
                     None => Ok(()),
                 };
-                let cancel_result = match &result {
-                    Ok(()) => Err(error.code),
-                    Err(reclaim) => Err(reclaim.code),
+                let cancel_code = match &result {
+                    Ok(()) => error.code,
+                    Err(reclaim) => reclaim.code,
                 };
+                let cancel_result =
+                    Err(Refused::from(cancel_code).with_prompt_dispatched(error.prompt_dispatched));
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
-                result?;
+                if let Err(reclaim) = result {
+                    return Err(reclaim.with_prompt_dispatched(error.prompt_dispatched));
+                }
                 Err(error)
             }
         }
@@ -1225,15 +1293,29 @@ impl Session for ClaudeSession {
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(result) = *self.cancel_complete.lock().await {
-                return result.map_err(Refused::from);
+            let stored = {
+                let guard = self.cancel_complete.lock().await;
+                guard.as_ref().map(|result| match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                        prompt_dispatched: error.prompt_dispatched,
+                    }),
+                })
+            };
+            if let Some(result) = stored {
+                return result;
             }
             if !self.active_turn.load(Ordering::Acquire) {
-                return Err(Refusal::HandleClosed.into());
+                return Err(Refused::from(Refusal::HandleClosed)
+                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Refusal::Timeout.into());
+                return Err(Refused::from(Refusal::Timeout)
+                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -1268,22 +1350,25 @@ impl Session for ClaudeSession {
             None => self.close_proof.lock().await.clone(),
         };
         let _ = self.mcp_config_guard.lock().await.take();
-        let Some(proof) = proof else {
-            // A turn still holding `turning` may be inside a structured-shot
-            // spawn that has not published its tree yet. Returning a synthetic
-            // success here would hide a live process; fail honestly and let a
-            // repeat close return the proof that turn caches after it wakes.
-            if turning.is_none() {
-                return Err(Refusal::Timeout.into());
+        let proof = match proof {
+            Some(proof) => proof,
+            None => {
+                // A turn still holding `turning` may be inside a structured-shot
+                // spawn that has not published its tree yet. Returning a synthetic
+                // success here would hide a live process; fail honestly and let a
+                // repeat close return the proof that turn caches after it wakes.
+                if turning.is_none() {
+                    return Err(Refusal::Timeout.into());
+                }
+                ReclaimProof {
+                    pgid: None,
+                    reason: ReclaimReason::Shutdown,
+                    leader_exit: LeaderExit::NotObserved,
+                    tree_exit: TreeExit::Gone,
+                    abort: AbortObservation::NotRequested,
+                    cleanup: Cleanup::NotNeeded,
+                }
             }
-            return Ok(ReclaimProof {
-                pgid: None,
-                reason: ReclaimReason::Shutdown,
-                leader_exit: LeaderExit::NotObserved,
-                tree_exit: TreeExit::Gone,
-                abort: AbortObservation::NotRequested,
-                cleanup: Cleanup::Skipped,
-            });
         };
         *self.close_proof.lock().await = Some(proof.clone());
         ensure_reclaimed(proof.clone())?;
@@ -1297,6 +1382,13 @@ mod tests {
 
     use super::*;
     use crate::VerifiedRuntime;
+
+    #[test]
+    fn system_prompt_is_a_sealed_option() {
+        assert!(SEALED_OPTIONS.contains(&"--system-prompt"));
+        assert!(SEALED_OPTIONS.contains(&"--effort"));
+        assert!(SEALED_ARGS.iter().all(|arg| !arg.contains("system-prompt")));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1333,9 +1425,11 @@ mod tests {
             cwd: root.path(),
             resume: None,
             model: None,
+            effort: None,
             mcp_config_path: Some(config_path),
             mcp_config_guard: Some(guard),
             json_schema: None,
+            system_prompt: None,
             enable_permission_routing: true,
             enable_partial_messages: true,
         })
@@ -1505,11 +1599,13 @@ mod tests {
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
@@ -1587,9 +1683,11 @@ exec sleep 15
             cwd: root.path(),
             resume: None,
             model: None,
+            effort: None,
             mcp_config_path: None,
             mcp_config_guard: None,
             json_schema: None,
+            system_prompt: None,
             enable_permission_routing: true,
             enable_partial_messages: true,
         })
@@ -1604,11 +1702,13 @@ exec sleep 15
             executable: verified.canonical.clone(),
             cwd: root.path().to_path_buf(),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
@@ -1639,11 +1739,13 @@ exec sleep 15
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(true),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
@@ -1752,11 +1854,13 @@ exec sleep 15
             executable: verified.canonical.clone(),
             cwd: root.path().to_path_buf(),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
@@ -1798,6 +1902,41 @@ exec sleep 15
         assert!(session.tree.lock().await.is_none());
     }
 
+    #[tokio::test]
+    async fn structured_shot_idle_close_is_reclaimed_not_needed() {
+        let session = ClaudeSession {
+            client: AsyncMutex::new(None),
+            tree: AsyncMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            permission_mode: PermissionMode::DenyAll,
+            executable: PathBuf::from("/bin/true"),
+            cwd: PathBuf::from("/"),
+            model: None,
+            effort: None,
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        };
+        let proof = session
+            .close()
+            .await
+            .expect("idle structured shot close needs no cleanup");
+        assert_eq!(proof.pgid, None);
+        assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+        assert_eq!(proof.class(), crate::ReclaimClass::Reclaimed);
+        let again = session.close().await.expect("repeat idle close");
+        assert_eq!(again, proof);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn close_refuses_synthetic_proof_while_turn_is_in_flight() {
         let session = ClaudeSession {
@@ -1809,11 +1948,13 @@ exec sleep 15
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),

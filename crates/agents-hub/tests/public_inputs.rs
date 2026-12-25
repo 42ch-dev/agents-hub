@@ -127,7 +127,6 @@ fn external_crates_construct_public_inputs_manifests_and_drivers() {
         vec!["external".to_owned()],
         vec![binding],
         Some(catalog),
-        None,
     );
     let manifest = Manifest::new(2, vec![entry]);
     let encoded = serde_json::to_string(&manifest).expect("serialize external manifest");

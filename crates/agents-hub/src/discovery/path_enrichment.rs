@@ -5,25 +5,37 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Existing absolute directories prepended to a caller's `PATH`.
+/// Existing absolute directories appended after or prepended before a caller's `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PathEnrichment {
-    /// Directories in deterministic login-equivalent order.
+    /// Heuristic directories in deterministic login-equivalent order.
     pub dirs: Vec<PathBuf>,
+    /// Explicit directories prepended before the caller's `PATH`.
+    pub extra_dirs: Vec<PathBuf>,
 }
 
 impl PathEnrichment {
-    /// Creates an explicit directory list.
+    /// Creates a heuristic directory list.
     #[must_use]
     pub fn new(dirs: Vec<PathBuf>) -> Self {
-        Self { dirs }
+        Self {
+            dirs,
+            extra_dirs: Vec::new(),
+        }
     }
 
-    /// Replaces the directory list.
+    /// Replaces the heuristic directory list.
     #[must_use]
     pub fn with_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.dirs = dirs;
+        self
+    }
+
+    /// Replaces the explicit directories prepended before the caller's `PATH`.
+    #[must_use]
+    pub fn with_extra_dirs(mut self, extra_dirs: Vec<PathBuf>) -> Self {
+        self.extra_dirs = extra_dirs;
         self
     }
 
@@ -66,7 +78,10 @@ impl PathEnrichment {
 
         candidates.extend([home.join("Library/pnpm"), home.join(".local/share/pnpm")]);
         candidates.push(home.join(".yarn/bin"));
+        candidates.extend(nix_profile_dirs(home, env));
 
+        #[cfg(target_os = "macos")]
+        candidates.extend(macos_system_paths());
         #[cfg(target_os = "macos")]
         candidates.extend([
             PathBuf::from("/opt/homebrew/bin"),
@@ -83,26 +98,86 @@ impl PathEnrichment {
                 dirs.push(candidate);
             }
         }
-        Self { dirs }
+        Self {
+            dirs,
+            extra_dirs: Vec::new(),
+        }
     }
 
-    /// Prepends missing directories while preserving the caller's entry order.
+    /// Prepends explicit directories, then appends heuristic directories, preserving caller order.
     ///
     /// # Errors
     /// Returns [`std::env::JoinPathsError`] when a directory contains the platform's
     /// path-list separator or the supplied path cannot be joined losslessly.
     pub fn merge_path(&self, path: &OsStr) -> Result<OsString, std::env::JoinPathsError> {
-        let existing: Vec<_> = std::env::split_paths(path)
+        let existing: Vec<PathBuf> = std::env::split_paths(path)
             .filter(|entry| entry.as_os_str() != OsStr::new(""))
             .collect();
-        let mut entries: Vec<OsString> = self
-            .dirs
-            .iter()
-            .filter(|dir| !existing.contains(dir))
-            .map(|dir| dir.clone().into_os_string())
-            .collect();
-        entries.extend(existing.into_iter().map(|entry| entry.into_os_string()));
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for dir in &self.extra_dirs {
+            if !existing.contains(dir) && !entries.contains(dir) {
+                entries.push(dir.clone());
+            }
+        }
+        entries.extend(existing.iter().cloned());
+        for dir in &self.dirs {
+            if !entries.contains(dir) {
+                entries.push(dir.clone());
+            }
+        }
         std::env::join_paths(entries)
+    }
+}
+
+fn nix_profile_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        home.join(".nix-profile/bin"),
+        home.join(".local/state/nix/profile/bin"),
+    ];
+    if let Some(user) = env.get("USER").filter(|user| {
+        !user.is_empty() && *user != "." && !user.contains('/') && !user.contains("..")
+    }) {
+        dirs.push(PathBuf::from(format!("/etc/profiles/per-user/{user}/bin")));
+    }
+    dirs.push(PathBuf::from("/nix/var/nix/profiles/default/bin"));
+    dirs.push(PathBuf::from("/run/current-system/sw/bin"));
+    dirs
+}
+
+#[cfg(target_os = "macos")]
+fn macos_system_paths() -> Vec<PathBuf> {
+    macos_system_paths_from(Path::new("/etc/paths"), Path::new("/etc/paths.d"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_system_paths_from(paths_file: &Path, paths_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    read_path_list(paths_file, &mut dirs);
+    if let Ok(entries) = fs::read_dir(paths_dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        files.sort();
+        for file in files {
+            read_path_list(&file, &mut dirs);
+        }
+    }
+    dirs
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn read_path_list(file: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(contents) = fs::read_to_string(file) else {
+        return;
+    };
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        out.push(PathBuf::from(line));
     }
 }
 
@@ -219,5 +294,93 @@ mod tests {
                 assert!(detected.dirs.contains(&directory), "{directory:?}");
             }
         }
+    }
+
+    #[test]
+    fn merge_path_prepends_extra_dirs_and_appends_heuristic_dirs() {
+        let enrichment = PathEnrichment::new(vec![
+            PathBuf::from("/heuristic/a"),
+            PathBuf::from("/heuristic/b"),
+        ])
+        .with_extra_dirs(vec![
+            PathBuf::from("/extra/a"),
+            PathBuf::from("/caller/one"),
+        ]);
+        let merged = enrichment
+            .merge_path(OsStr::new("/caller/one:/caller/two"))
+            .expect("merged path");
+        let entries: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(
+            entries,
+            vec![
+                PathBuf::from("/extra/a"),
+                PathBuf::from("/caller/one"),
+                PathBuf::from("/caller/two"),
+                PathBuf::from("/heuristic/a"),
+                PathBuf::from("/heuristic/b"),
+            ]
+        );
+
+        let deduplicated = PathEnrichment::new(vec![PathBuf::from("/caller/two")])
+            .with_extra_dirs(vec![PathBuf::from("/caller/one")]);
+        let merged = deduplicated
+            .merge_path(OsStr::new("/caller/one:/caller/two"))
+            .expect("deduplicated path");
+        let entries: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(
+            entries,
+            vec![PathBuf::from("/caller/one"), PathBuf::from("/caller/two")]
+        );
+    }
+
+    #[test]
+    fn detect_includes_nix_profile_dirs_and_per_user_candidate() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let home = temp.path().join("home");
+        for relative in [".nix-profile/bin", ".local/state/nix/profile/bin"] {
+            fs::create_dir_all(home.join(relative)).expect("nix profile dir");
+        }
+        let env = HashMap::from([("USER".to_owned(), "alice".to_owned())]);
+        let detected = PathEnrichment::detect(&home, &env);
+        assert!(detected.dirs.contains(&home.join(".nix-profile/bin")));
+        assert!(
+            detected
+                .dirs
+                .contains(&home.join(".local/state/nix/profile/bin"))
+        );
+        let candidates = nix_profile_dirs(&home, &env);
+        assert!(candidates.contains(&PathBuf::from("/etc/profiles/per-user/alice/bin")));
+        assert!(candidates.contains(&PathBuf::from("/nix/var/nix/profiles/default/bin")));
+        assert!(candidates.contains(&PathBuf::from("/run/current-system/sw/bin")));
+        for rejected in ["..", "../root", "a/b", "."] {
+            let env = HashMap::from([("USER".to_owned(), rejected.to_owned())]);
+            let candidates = nix_profile_dirs(&home, &env);
+            assert!(
+                !candidates
+                    .iter()
+                    .any(|candidate| candidate.starts_with("/etc/profiles/per-user")),
+                "unsafe USER {rejected:?} produced {candidates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_path_lists_ignore_blanks_comments_and_sort_paths_d() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let paths_file = temp.path().join("paths");
+        fs::write(&paths_file, "/usr/local/bin\n\n# comment\n/bin\n").expect("paths file");
+        let paths_dir = temp.path().join("paths.d");
+        fs::create_dir_all(&paths_dir).expect("paths.d");
+        fs::write(paths_dir.join("20-second"), "/opt/second\n").expect("second list");
+        fs::write(paths_dir.join("10-first"), "/opt/first\n").expect("first list");
+        assert_eq!(
+            macos_system_paths_from(&paths_file, &paths_dir),
+            vec![
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/opt/first"),
+                PathBuf::from("/opt/second"),
+            ]
+        );
     }
 }

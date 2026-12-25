@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::supervise::{
-    AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
-    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
+    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
+    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
@@ -37,14 +37,15 @@ use crate::refusal::host_auth_unavailable;
 
 const SEALED_ARGS: &[&str] = &["--profile", "sdk"];
 const SEALED_OPTIONS: &[&str] = &["--profile"];
-const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
+const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
 const DUMP_CONFIG_BUDGET: Duration = Duration::from_secs(10);
 const DUMP_CONFIG_MAX_STDOUT_BYTES: usize = 1024 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 4096;
 const STDERR_DRAIN_BUDGET: Duration = Duration::from_secs(2);
+const STDERR_CLASSIFY_BUDGET: Duration = Duration::from_millis(100);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
-const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
+const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -60,6 +61,7 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
         code,
         message: message.into(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -136,12 +138,13 @@ fn sdk_error(error: DshError) -> Refused {
             _ => "DSH protocol failed".to_owned(),
         },
         source: None,
+        prompt_dispatched: false,
     }
 }
 
 fn client_timeouts(timeouts: Timeouts) -> ClientTimeouts {
     ClientTimeouts {
-        initialize_timeout: Some(INITIALIZE_BUDGET),
+        initialize_timeout: Some(timeouts.initialize),
         request_timeout: Some(timeouts.request),
         shutdown_timeout: Duration::from_secs(1),
         eof_grace: Duration::from_secs(1),
@@ -155,13 +158,18 @@ fn client_timeouts(timeouts: Timeouts) -> ClientTimeouts {
 pub struct DshTimeouts {
     /// Bound for one SDK request.
     pub request: Duration,
+    /// Bound for the SDK initialize handshake.
+    pub initialize: Duration,
 }
 
 impl DshTimeouts {
     /// Creates explicit protocol-step budgets.
     #[must_use]
     pub fn new(request: Duration) -> Self {
-        Self { request }
+        Self {
+            request,
+            initialize: INITIALIZE_BUDGET,
+        }
     }
 
     /// Replaces the SDK request budget.
@@ -170,17 +178,26 @@ impl DshTimeouts {
         self.request = request;
         self
     }
+
+    /// Replaces the SDK initialize handshake budget.
+    #[must_use]
+    pub fn with_initialize(mut self, initialize: Duration) -> Self {
+        self.initialize = initialize;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Timeouts {
     request: Duration,
+    initialize: Duration,
 }
 
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
             request: REQUEST_BUDGET,
+            initialize: INITIALIZE_BUDGET,
         }
     }
 }
@@ -240,6 +257,7 @@ impl DshDriver {
         Self {
             timeouts: Timeouts {
                 request: timeouts.request,
+                initialize: timeouts.initialize,
             },
         }
     }
@@ -562,31 +580,55 @@ fn parse_dsh_default_model(yaml: &str) -> Option<(String, String)> {
     current.and_then(ItemState::finish)
 }
 
-async fn read_bounded_stdout(mut stdout: ChildStdout, limit: usize) -> Result<Vec<u8>, ()> {
+async fn read_stdout_until_leader_exit(
+    tree: &mut ProcessTree,
+    mut stdout: ChildStdout,
+    limit: usize,
+) -> (Result<Vec<u8>, ()>, Result<std::process::ExitStatus, ()>) {
     let mut output = Vec::new();
     let mut buffer = [0_u8; 8192];
+    let mut read_done = false;
+    let mut status: Option<Result<std::process::ExitStatus, ()>> = None;
+    let mut leader_exited_at: Option<Instant> = None;
     loop {
-        match stdout.read(&mut buffer).await {
-            Ok(0) => return Ok(output),
-            Ok(read) => {
-                if output.len().saturating_add(read) > limit {
-                    return Err(());
+        if status.is_none() {
+            match tree.leader() {
+                LeaderState::Exited(exit) => {
+                    status = Some(Ok(exit));
+                    leader_exited_at = Some(Instant::now());
                 }
-                output.extend_from_slice(&buffer[..read]);
+                LeaderState::Alive => {}
+                LeaderState::AlreadyReaped | LeaderState::ObservationFailed => {
+                    status = Some(Err(()));
+                    leader_exited_at = Some(Instant::now());
+                }
             }
-            Err(_) => return Err(()),
+        }
+        if read_done && status.is_some() {
+            break;
+        }
+        if read_done {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            continue;
+        }
+        if leader_exited_at.is_some_and(|at| at.elapsed() >= LEADER_EXIT_DRAIN_BUDGET) {
+            break;
+        }
+        tokio::select! {
+            read = stdout.read(&mut buffer) => match read {
+                Ok(0) => read_done = true,
+                Ok(count) => {
+                    if output.len().saturating_add(count) > limit {
+                        return (Err(()), Err(()));
+                    }
+                    output.extend_from_slice(&buffer[..count]);
+                }
+                Err(_) => return (Err(()), Err(())),
+            },
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
     }
-}
-
-async fn wait_for_leader_exit(tree: &mut ProcessTree) -> Result<std::process::ExitStatus, ()> {
-    loop {
-        match tree.leader() {
-            LeaderState::Exited(status) => return Ok(status),
-            LeaderState::Alive => tokio::time::sleep(Duration::from_millis(5)).await,
-            LeaderState::AlreadyReaped | LeaderState::ObservationFailed => return Err(()),
-        }
-    }
+    (Ok(output), status.unwrap_or(Err(())))
 }
 
 async fn dump_dsh_default_model(verified: &VerifiedRuntime) -> Result<(String, String), Refused> {
@@ -630,14 +672,10 @@ async fn dump_dsh_default_model_with_budget(
     let stdout = stdio.stdout;
     drop(stdin);
 
-    let outcome = tokio::time::timeout(budget, async {
-        let bytes = match read_bounded_stdout(stdout, DUMP_CONFIG_MAX_STDOUT_BYTES).await {
-            Ok(bytes) => bytes,
-            Err(()) => return (Err(()), Err(())),
-        };
-        let status = wait_for_leader_exit(&mut tree).await;
-        (Ok(bytes), status)
-    })
+    let outcome = tokio::time::timeout(
+        budget,
+        read_stdout_until_leader_exit(&mut tree, stdout, DUMP_CONFIG_MAX_STDOUT_BYTES),
+    )
     .await;
 
     let reason = if outcome.is_err() {
@@ -740,6 +778,7 @@ struct Client {
     incoming: mpsc::Receiver<Incoming>,
     reader: JoinHandle<()>,
     stderr_task: Option<JoinHandle<()>>,
+    stderr_tail: Arc<std::sync::Mutex<StderrTail>>,
     timeouts: ClientTimeouts,
     next_id: u64,
     notifications: std::collections::VecDeque<(deepseek_harness_sdk::Notification, usize)>,
@@ -747,17 +786,21 @@ struct Client {
     session_id: String,
     provider: String,
     model: String,
+    reasoning_effort: Option<String>,
 }
 
 impl Client {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         stdout: ChildStdout,
         stdin: ChildStdin,
         stderr_task: JoinHandle<()>,
+        stderr_tail: Arc<std::sync::Mutex<StderrTail>>,
         timeouts: ClientTimeouts,
         session_id: impl Into<String>,
         provider: impl Into<String>,
         model: impl Into<String>,
+        reasoning_effort: Option<String>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let reader = tokio::spawn(async move {
@@ -785,6 +828,7 @@ impl Client {
             incoming: rx,
             reader,
             stderr_task: Some(stderr_task),
+            stderr_tail,
             timeouts,
             next_id: 0,
             notifications: std::collections::VecDeque::new(),
@@ -792,11 +836,35 @@ impl Client {
             session_id: session_id.into(),
             provider: provider.into(),
             model: model.into(),
+            reasoning_effort,
         }
     }
 
     async fn stop_stderr(&mut self) {
         stop_stderr_task(self.stderr_task.take()).await;
+    }
+
+    async fn classify_error(&mut self, error: Refused) -> Refused {
+        if error.code != Refusal::ProtocolError {
+            return error;
+        }
+        if let Some(mut task) = self.stderr_task.take()
+            && tokio::time::timeout(STDERR_CLASSIFY_BUDGET, &mut task)
+                .await
+                .is_err()
+        {
+            self.stderr_task = Some(task);
+        }
+        if self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_auth_failure()
+        {
+            host_auth_unavailable(DriverId::Dsh).with_prompt_dispatched(error.prompt_dispatched)
+        } else {
+            error
+        }
     }
 
     async fn write(
@@ -828,18 +896,27 @@ impl Client {
         capture_notifications: bool,
     ) -> Result<Value, Refused> {
         let timeout = if method == "initialize" {
-            self.timeouts.initialize_timeout.unwrap_or(REQUEST_BUDGET)
+            self.timeouts
+                .initialize_timeout
+                .unwrap_or(INITIALIZE_BUDGET)
         } else {
             self.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET)
         };
         let deadline = Instant::now() + timeout;
-        let id = self.write(method, params, deadline).await?;
-        tokio::time::timeout(
+        let id = match self.write(method, params, deadline).await {
+            Ok(id) => id,
+            Err(error) => return Err(self.classify_error(error).await),
+        };
+        match tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
             self.await_response(id, capture_notifications),
         )
         .await
-        .map_err(|_| refused(Refusal::Timeout, "DSH request deadline elapsed"))?
+        {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(self.classify_error(error).await),
+            Err(_) => Err(refused(Refusal::Timeout, "DSH request deadline elapsed")),
+        }
     }
 
     async fn await_response(
@@ -909,7 +986,12 @@ impl Client {
     }
 
     async fn initialize(&mut self, cwd: &Path) -> Result<InitializeResult, Refused> {
-        let params = initialize_params(cwd, &self.provider, &self.model);
+        let params = initialize_params(
+            cwd,
+            &self.provider,
+            &self.model,
+            self.reasoning_effort.as_deref(),
+        );
         let value = self
             .request(
                 "initialize",
@@ -965,7 +1047,7 @@ impl Client {
                 }
             }
             Some(Incoming::Closed) | None => Ok(None),
-            Some(Incoming::Failed(error)) => Err(error),
+            Some(Incoming::Failed(error)) => Err(self.classify_error(error).await),
         }
     }
 }
@@ -1025,12 +1107,17 @@ struct Connected {
     tree: ProcessTree,
 }
 
-fn initialize_params(cwd: &Path, provider: &str, model: &str) -> InitializeParams {
+fn initialize_params(
+    cwd: &Path,
+    provider: &str,
+    model: &str,
+    reasoning_effort: Option<&str>,
+) -> InitializeParams {
     InitializeParams {
         cwd: cwd.to_string_lossy().into_owned(),
         provider: provider.to_owned(),
         model: model.to_owned(),
-        reasoning_effort: None,
+        reasoning_effort: reasoning_effort.map(str::to_owned),
         max_tokens: None,
     }
 }
@@ -1041,6 +1128,7 @@ async fn spawn_connected(
     session_id: impl Into<String>,
     timeouts: ClientTimeouts,
     resolved: (&str, &str),
+    reasoning_effort: Option<&str>,
     launch_args: &[String],
 ) -> Result<Connected, Refused> {
     let (resolved_provider, resolved_model) = resolved;
@@ -1062,47 +1150,34 @@ async fn spawn_connected(
             code: error.code,
             message: "DSH runtime failed to start".to_owned(),
             source: Some(Box::new(error)),
+            prompt_dispatched: false,
         })?;
     let (tree, pipes) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-    let stderr_task = tokio::spawn(drain_stderr(stderr, stderr_tail));
+    let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail)));
     Ok(Connected {
         client: Client::new(
             pipes.stdout,
             pipes.stdin,
             stderr_task,
+            stderr_tail,
             timeouts,
             session_id,
             resolved_provider,
             resolved_model,
+            reasoning_effort.map(str::to_owned),
         ),
         tree,
     })
 }
 
 async fn reclaim_tree(tree: ProcessTree, reason: ReclaimReason) -> ReclaimProof {
-    match tokio::time::timeout(
-        RECLAIM_DEADLINE,
-        tree.reclaim(ReclaimRequest {
-            reason,
-            abort: AbortObservation::NotRequested,
-            budget: RECLAIM_BUDGET,
-        }),
-    )
+    tree.reclaim(ReclaimRequest {
+        reason,
+        abort: AbortObservation::NotRequested,
+        budget: RECLAIM_BUDGET,
+    })
     .await
-    {
-        Ok(proof) => proof,
-        Err(_) => ReclaimProof {
-            pgid: None,
-            reason,
-            leader_exit: LeaderExit::NotObserved,
-            tree_exit: TreeExit::Unverified,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Failed {
-                detail: "reclaim deadline elapsed".to_owned(),
-            },
-        },
-    }
 }
 
 fn reclaim_reason(error: &Refused) -> ReclaimReason {
@@ -1150,6 +1225,10 @@ impl Driver for DshDriver {
         true
     }
 
+    fn supports_reasoning_effort(&self) -> bool {
+        true
+    }
+
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         matches!(source, CatalogSource::DshDumpConfig)
     }
@@ -1180,11 +1259,21 @@ impl Driver for DshDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_matching(profile, None, &self.transport())
+            .binding_matching(profile, binding_id, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
@@ -1202,6 +1291,7 @@ impl Driver for DshDriver {
             session_id,
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
+            None,
             &launch_args,
         )
         .await?;
@@ -1239,11 +1329,19 @@ impl Driver for DshDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self
-            .open_session(runtime, registry, options)
+        let session = self.open_unbounded(runtime, registry, options).await?;
+        Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.open_session(runtime, registry, options)
             .await
-            .map(|session| Box::new(session) as Box<dyn Session>);
-        Ok(crate::contracts::bound_session(session?, timeout))
+            .map(|session| Box::new(session) as Box<dyn Session>)
     }
 }
 
@@ -1286,12 +1384,17 @@ impl DshDriver {
         };
         let (resolved_provider, resolved_model) =
             resolve_model(&verified, options.model.as_ref()).await?;
+        let reasoning_effort = options
+            .model
+            .as_ref()
+            .and_then(|selection| selection.reasoning_effort.as_deref());
         let connected = spawn_connected(
             &verified,
             &cwd,
             session_id,
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
+            reasoning_effort,
             &launch_args,
         )
         .await?;
@@ -1434,6 +1537,7 @@ async fn run_turn(
     client: &mut Client,
     prompt: &str,
     sink: &mut dyn FrameSink,
+    dispatched: &AtomicBool,
 ) -> Result<TurnOutcome, Refused> {
     let session_id = client.session_id.clone();
     let params = SessionPromptParams {
@@ -1442,60 +1546,65 @@ async fn run_turn(
             text: prompt.to_owned(),
         }],
     };
+    let params = serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?;
+    dispatched.store(true, Ordering::Release);
     let value = client
-        .request(
-            "session/prompt",
-            serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?,
-            true,
-        )
-        .await?;
-    let receipt: SessionPromptResult = serde_json::from_value(value)
-        .map_err(|_| protocol_error("session prompt receipt is invalid"))?;
-    if receipt.message_id.is_empty() {
-        return Err(protocol_error("session prompt message id is empty"));
-    }
-    let mut receipt_seen = false;
-    loop {
-        let Some(notification) = client.next_event().await? else {
-            return Err(protocol_error(
-                "DSH transport closed before turn completion",
-            ));
-        };
-        match notification.method.as_str() {
-            "session.event" => {
-                let event: deepseek_harness_sdk::SessionEventNotification = notification
-                    .session_event()
-                    .ok_or_else(|| protocol_error("invalid session event method"))?
-                    .map_err(|_| protocol_error("session event shape is invalid"))?;
-                if event.session_id != session_id {
-                    continue;
-                }
-                validate_event_shape(&event.event)?;
-                if !receipt_seen {
-                    if is_inbox_receipt(&event.event, &receipt.message_id) {
-                        receipt_seen = true;
+        .request("session/prompt", params, true)
+        .await
+        .map_err(|error| error.with_prompt_dispatched(true))?;
+    let result = async {
+        let receipt: SessionPromptResult = serde_json::from_value(value)
+            .map_err(|_| protocol_error("session prompt receipt is invalid"))?;
+        if receipt.message_id.is_empty() {
+            return Err(protocol_error("session prompt message id is empty"));
+        }
+        let mut receipt_seen = false;
+        loop {
+            let Some(notification) = client.next_event().await? else {
+                return Err(client
+                    .classify_error(protocol_error(
+                        "DSH transport closed before turn completion",
+                    ))
+                    .await);
+            };
+            match notification.method.as_str() {
+                "session.event" => {
+                    let event: deepseek_harness_sdk::SessionEventNotification = notification
+                        .session_event()
+                        .ok_or_else(|| protocol_error("invalid session event method"))?
+                        .map_err(|_| protocol_error("session event shape is invalid"))?;
+                    if event.session_id != session_id {
+                        continue;
                     }
-                    continue;
+                    validate_event_shape(&event.event)?;
+                    if !receipt_seen {
+                        if is_inbox_receipt(&event.event, &receipt.message_id) {
+                            receipt_seen = true;
+                        }
+                        continue;
+                    }
+                    if let Some(outcome) = map_event(&event.event, sink)? {
+                        return Ok(outcome);
+                    }
                 }
-                if let Some(outcome) = map_event(&event.event, sink)? {
-                    return Ok(outcome);
+                "session.status" => {
+                    let status: deepseek_harness_sdk::SessionStatusNotification = notification
+                        .session_status()
+                        .ok_or_else(|| protocol_error("invalid session status method"))?
+                        .map_err(|_| protocol_error("session status shape is invalid"))?;
+                    if status.session_id == session_id && status.status == "idle" && receipt_seen {
+                        return Ok(TurnOutcome {
+                            stop: StopReason::EndTurn,
+                            usage: None,
+                        });
+                    }
                 }
+                _ => {}
             }
-            "session.status" => {
-                let status: deepseek_harness_sdk::SessionStatusNotification = notification
-                    .session_status()
-                    .ok_or_else(|| protocol_error("invalid session status method"))?
-                    .map_err(|_| protocol_error("session status shape is invalid"))?;
-                if status.session_id == session_id && status.status == "idle" && receipt_seen {
-                    return Ok(TurnOutcome {
-                        stop: StopReason::EndTurn,
-                        usage: None,
-                    });
-                }
-            }
-            _ => {}
         }
     }
+    .await;
+    result.map_err(|error| error.with_prompt_dispatched(true))
 }
 
 /// A resident supervised DeepSeek Harness session.
@@ -1534,9 +1643,11 @@ impl DshSession {
         if *cancelled.borrow_and_update() {
             return Err(refused(Refusal::Cancelled, "DSH turn cancelled"));
         }
+        let dispatched = AtomicBool::new(false);
         tokio::select! {
             biased;
-            _ = cancelled.changed() => Err(refused(Refusal::Cancelled, "DSH turn cancelled")),
+            _ = cancelled.changed() => Err(refused(Refusal::Cancelled, "DSH turn cancelled")
+                .with_prompt_dispatched(dispatched.load(Ordering::Acquire))),
             result = async {
                 if !self.initialized.load(Ordering::Acquire) {
                     client.initialize(&self.cwd).await?;
@@ -1546,7 +1657,7 @@ impl DshSession {
                     client.resume_session().await?;
                     self.resume_pending.store(false, Ordering::Release);
                 }
-                run_turn(client, prompt, sink).await
+                run_turn(client, prompt, sink, &dispatched).await
             } => result,
         }
     }
@@ -1594,6 +1705,11 @@ impl Session for DshSession {
         drop(client);
         let cancelled_requested = self.cancel_requested.load(Ordering::Acquire);
         let closed_requested = self.closed.load(Ordering::Acquire);
+        let prompt_dispatched = result.is_ok()
+            || result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.prompt_dispatched);
         let mut turn_result = result;
         let close_reason = match &turn_result {
             Ok(outcome) if outcome.stop == StopReason::Cancelled => Some(ReclaimReason::Cancelled),
@@ -1610,7 +1726,7 @@ impl Session for DshSession {
                 *self.close_proof.lock().await = Some(proof.clone());
                 let reclaim = ensure_reclaimed(&proof);
                 if let Err(error) = reclaim {
-                    turn_result = Err(error);
+                    turn_result = Err(error.with_prompt_dispatched(prompt_dispatched));
                 }
             }
             if let Err(error) = &turn_result
@@ -1695,6 +1811,7 @@ impl Session for DshSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supervise::{Cleanup, LeaderExit, TreeExit};
 
     #[cfg(unix)]
     fn verified_script_with_catalog(
@@ -1785,6 +1902,24 @@ mod tests {
     }
 
     #[test]
+    fn initialize_budget_is_aligned_with_request_budget_and_configurable() {
+        assert_eq!(INITIALIZE_BUDGET, REQUEST_BUDGET);
+        let defaults = client_timeouts(Timeouts::default());
+        assert_eq!(defaults.initialize_timeout, Some(INITIALIZE_BUDGET));
+        assert_eq!(defaults.request_timeout, Some(REQUEST_BUDGET));
+
+        let driver = DshDriver::with_timeouts(
+            DshTimeouts::new(Duration::from_secs(3)).with_initialize(Duration::from_millis(750)),
+        );
+        let timeouts = client_timeouts(driver.timeouts);
+        assert_eq!(
+            timeouts.initialize_timeout,
+            Some(Duration::from_millis(750))
+        );
+        assert_eq!(timeouts.request_timeout, Some(Duration::from_secs(3)));
+    }
+
+    #[test]
     fn parse_dsh_default_model_handles_quotes_comments_indentation_and_boundaries() {
         let basic = "\
 - id: agent-default-model
@@ -1872,6 +2007,8 @@ other:
         let selection = ModelSelection {
             provider: Some("custom-provider".to_owned()),
             model_id: "custom-model".to_owned(),
+            reasoning_effort: None,
+            service_tier: None,
         };
         let resolved = resolve_model(&verified, Some(&selection))
             .await
@@ -1911,6 +2048,8 @@ EOF
         let model_only = ModelSelection {
             provider: None,
             model_id: "override-model".to_owned(),
+            reasoning_effort: None,
+            service_tier: None,
         };
         let merged = resolve_model(&verified, Some(&model_only))
             .await
@@ -2256,6 +2395,23 @@ EOF
         assert!(error.message.contains("timed out"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dump_config_observes_leader_exit_before_stdout_eof() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(
+            dir.path(),
+            "dsh-holder",
+            "#!/bin/sh\n/bin/sleep 30 &\ncat <<'EOF'\n- id: agent-default-model\n  config:\n    provider: fixture-provider\n    model: fixture-model\nEOF\nexit 0\n",
+        );
+        let (provider, model) =
+            dump_dsh_default_model_with_budget(&verified, Duration::from_secs(5))
+                .await
+                .expect("leader exit returns dump-config output without stdout EOF");
+        assert_eq!(provider, "fixture-provider");
+        assert_eq!(model, "fixture-model");
+    }
+
     #[cfg(all(unix, test))]
     #[tokio::test]
     async fn close_retains_failed_proof_for_retry() {
@@ -2274,10 +2430,12 @@ EOF
             client_child.stdout.take().expect("client stdout"),
             client_child.stdin.take().expect("client stdin"),
             stderr_task,
+            Arc::new(std::sync::Mutex::new(StderrTail::default())),
             client_timeouts(Timeouts::default()),
             mint_session_id().expect("session id"),
             "loopback",
             "loopback-model",
+            None,
         );
         let failed = ReclaimProof {
             tree_exit: TreeExit::Unverified,
@@ -2326,6 +2484,85 @@ EOF
     }
 
     #[cfg(unix)]
+    const CANCELLED_TURN_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        request = json.loads(line)
+    except ValueError:
+        continue
+    method = request.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": request.get("id"), "result": {"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "fixture"}}}), flush=True)
+    elif method == "session/prompt":
+        session_id = request.get("params", {}).get("sessionId", "")
+        print(json.dumps({"jsonrpc": "2.0", "id": request.get("id"), "result": {"messageId": "msg-1"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {"sessionId": session_id, "event": {"type": "agent/inbox/spliced", "data": {"inserted": [{"id": "msg-1"}]}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {"sessionId": session_id, "event": {"type": "turn/end", "data": {"reason": {"kind": "cancelled"}}}}}), flush=True)
+"#;
+
+    #[cfg(unix)]
+    async fn reaped_tree(dir: &Path) -> ProcessTree {
+        use rustix::process::{Pid, WaitOptions, waitpid};
+
+        let spawned = Supervisor::new()
+            .spawn_isolated(SpawnSpec {
+                program: Path::new("/bin/sh"),
+                args: &["-c".into(), "exit 0".into()],
+                cwd: dir,
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .expect("spawn reclaim fixture");
+        let (tree, _stdio) = spawned.into_parts();
+        let pid = Pid::from_raw(tree.id().pid as i32).expect("fixture pid");
+        let _ = waitpid(Some(pid), WaitOptions::empty()).expect("reap fixture leader");
+        tree
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_marks_prompt_dispatched_when_reclaim_fails_after_successful_turn() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(dir.path(), "dsh-cancelled-turn", CANCELLED_TURN_SCRIPT);
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = DshDriver::new();
+        let model =
+            ModelSelection::new("fixture-model").with_provider(Some("fixture-provider".to_owned()));
+        let session = driver
+            .open_session(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path()).with_model(Some(model)),
+            )
+            .await
+            .expect("open session");
+        let original = session.tree.lock().await.take().expect("session tree");
+        *session.tree.lock().await = Some(reaped_tree(dir.path()).await);
+        let mut frames = Vec::new();
+        let result = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut frames,
+            )
+            .await;
+        let proof = reclaim_tree(original, ReclaimReason::Shutdown).await;
+        ensure_reclaimed(&proof).expect("reclaim original session tree");
+        let error = result.expect_err("failed reclaim after successful turn must refuse");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        assert!(error.prompt_dispatched);
+    }
+
+    #[cfg(unix)]
     async fn notification_test_client(
         capacity: usize,
     ) -> (
@@ -2348,6 +2585,7 @@ EOF
             incoming: rx,
             reader: tokio::spawn(async {}),
             stderr_task: None,
+            stderr_tail: Arc::new(std::sync::Mutex::new(StderrTail::default())),
             timeouts: client_timeouts(Timeouts::default()),
             next_id: 0,
             notifications: std::collections::VecDeque::new(),
@@ -2355,6 +2593,7 @@ EOF
             session_id: "test-session".to_owned(),
             provider: "test".to_owned(),
             model: "test".to_owned(),
+            reasoning_effort: None,
         };
         (client, tx, child)
     }

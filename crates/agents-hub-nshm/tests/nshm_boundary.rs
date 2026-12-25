@@ -123,7 +123,6 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
             transport,
         )],
         None,
-        None,
     );
     let adaptation = agents_hub::classify(&entry, &Discovered::NotInstalled, &hub);
     let json = to_json(&agents_hub_nshm::AdaptationView::from(adaptation));
@@ -191,6 +190,8 @@ fn binding_view_projects_model_selection_capability() {
             CapabilitySupportSet::all(CapabilitySupport::Unobserved),
             supported,
             !supported,
+            false,
+            false,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
             CoreHostAuthStatus::Unobserved,

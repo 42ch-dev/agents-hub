@@ -380,7 +380,6 @@ fn fixture_runtime(dir: &std::path::Path) -> (Entry, VerifiedRuntime) {
         Vec::new(),
         bindings.clone(),
         None,
-        None,
     );
     let runtime = VerifiedRuntime::verify("fixture-discovery".to_owned(), bindings, None, &script)
         .expect("verify fixture runtime");

@@ -374,5 +374,6 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         .expect_err("attest without a consent-bound process must stay honest");
     assert_eq!(refusal.code, Refusal::ConsentMissing);
     let proof = pure.close().await.expect("close pure session");
-    assert!(matches!(proof.cleanup, Cleanup::Skipped), "{proof:?}");
+    assert!(matches!(proof.cleanup, Cleanup::NotNeeded), "{proof:?}");
+    assert_eq!(proof.class(), agents_hub::ReclaimClass::Reclaimed);
 }

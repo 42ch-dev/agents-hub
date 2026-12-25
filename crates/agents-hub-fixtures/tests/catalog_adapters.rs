@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use agents_hub::{
-    AcpDriver, CatalogBinding, CatalogSource, Driver, ModelCatalog, ModelInfo, ProfileBinding,
-    ProviderInfo, Refusal, Refused, RuntimeRegistry, SessionProfile, Transport, VerifiedRuntime,
+    AcpDriver, AgentsHub, CatalogBinding, CatalogSource, Driver, ModelCatalog, ModelInfo,
+    ProfileBinding, ProviderInfo, Refusal, Refused, SessionProfile, Transport, VerifiedRuntime,
     readonly_reason,
 };
 
@@ -47,6 +47,34 @@ impl Drop for EnvSentinels {
             // SAFETY: every test in this binary holds ENV_LOCK while these variables exist.
             unsafe {
                 std::env::remove_var(key);
+            }
+        }
+    }
+}
+
+struct EnvOverride {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvOverride {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
+        // SAFETY: every test in this binary holds ENV_LOCK while this variable exists.
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvOverride {
+    fn drop(&mut self) {
+        // SAFETY: every test in this binary holds ENV_LOCK while this variable exists.
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
             }
         }
     }
@@ -124,7 +152,6 @@ async fn list_models(
     source: CatalogSource,
     script: &Path,
 ) -> Result<ModelCatalog, Refused> {
-    let registry = RuntimeRegistry::new();
     let bindings = vec![ProfileBinding::new(
         "catalog".to_owned(),
         vec![SessionProfile::Agentic],
@@ -133,8 +160,12 @@ async fn list_models(
     let catalog = Some(CatalogBinding::new("catalog".to_owned(), source));
     let verified = VerifiedRuntime::verify(entry_id.to_owned(), bindings, catalog, script)
         .expect("verify fixture script");
-    let runtime = registry.issue(verified);
-    AcpDriver::new().list_models(&runtime, &registry).await
+    let hub = AgentsHub::with_drivers(
+        vec![std::sync::Arc::new(AcpDriver::new())],
+        std::env::temp_dir(),
+    );
+    let runtime = hub.registry().issue(verified);
+    hub.list_models(&runtime).await
 }
 
 fn acp_transport() -> Transport {
@@ -521,8 +552,10 @@ async fn opencode_adapter_refuses_nonzero_exit_and_oversized_output() {
 #[tokio::test]
 async fn adapter_deadline_refuses_with_timeout() {
     let _env = EnvSentinels::install();
+    let _budget = EnvOverride::set("AGENTS_HUB_CATALOG_CLI_BUDGET_MS", "250");
     let root = tempfile::tempdir().expect("temp root");
     let slow = write_script(root.path(), "kimi-slow", "exec sleep 60\n");
+    let started = std::time::Instant::now();
     let refused = list_models(
         "kimi",
         acp_transport(),
@@ -532,40 +565,22 @@ async fn adapter_deadline_refuses_with_timeout() {
     .await
     .expect_err("deadline refuses");
     assert_eq!(refused.code, Refusal::Timeout);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "injected deadline budget was not honored: {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
-async fn acp_dispatch_requires_acp_transport_and_uses_catalog_source() {
+async fn acp_driver_accepts_no_catalog_sources_and_hub_cli_catalogs_are_driver_independent() {
     let _env = EnvSentinels::install();
     let root = tempfile::tempdir().expect("temp root");
 
     let driver = AcpDriver::new();
-    assert!(driver.supports_catalog(CatalogSource::KimiProviderList));
-    assert!(driver.supports_catalog(CatalogSource::OpencodeModels));
+    assert!(!driver.supports_catalog(CatalogSource::KimiProviderList));
+    assert!(!driver.supports_catalog(CatalogSource::OpencodeModels));
     assert!(!driver.supports_catalog(CatalogSource::CodexModelList));
-
-    let non_acp_marker = root.path().join("non-acp-spawned");
-    let non_acp = write_script(
-        root.path(),
-        "kimi",
-        &format!(
-            "printf spawned > '{}'\ncat <<'KIMI_JSON'\n{KIMI_JSON}\nKIMI_JSON\n",
-            non_acp_marker.display()
-        ),
-    );
-    let refused = list_models(
-        "kimi",
-        Transport::Rpc {
-            protocol: "omp-rpc".to_owned(),
-            args: Vec::new(),
-        },
-        CatalogSource::KimiProviderList,
-        &non_acp,
-    )
-    .await
-    .expect_err("non-ACP transport refuses");
-    assert_eq!(refused.code, Refusal::Unsupported);
-    assert!(!non_acp_marker.exists(), "non-ACP transport must not spawn");
 
     let other_record = root.path().join("other-record");
     let output = format!("cat <<'KIMI_JSON'\n{KIMI_JSON}\nKIMI_JSON");

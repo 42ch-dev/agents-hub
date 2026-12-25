@@ -22,10 +22,10 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelSelection, ProbeReport, ProviderInfo,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage, VerifiedRuntime,
+    DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ModelSelection, ProbeReport,
+    ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
+    TurnRequest, Usage, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -63,6 +63,7 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
         code,
         message: message.into(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -321,6 +322,7 @@ fn new_session(stdin: ChildStdin, process: Process, timeouts: Timeouts) -> PiRpc
         closed: AtomicBool::new(false),
         active: AtomicBool::new(false),
         cancel_requested: AtomicBool::new(false),
+        prompt_dispatched: AtomicBool::new(false),
         cancel_complete: AsyncMutex::new(None),
         pending_abort: AsyncMutex::new(Vec::new()),
         turning: AsyncMutex::new(()),
@@ -330,6 +332,14 @@ fn new_session(stdin: ChildStdin, process: Process, timeouts: Timeouts) -> PiRpc
         process: AsyncMutex::new(Some(process)),
         close_shared: Arc::new(CloseShared::new()),
     }
+}
+
+fn session_destination(model: Option<&Map<String, Value>>) -> Option<(String, String)> {
+    let model = model?;
+    let provider = model.get("provider").and_then(Value::as_str)?;
+    let id = model.get("id").and_then(Value::as_str)?;
+    (safe_catalog_name(provider) && safe_catalog_model_id(id))
+        .then(|| (provider.to_owned(), id.to_owned()))
 }
 
 fn apply_default_destination(
@@ -411,6 +421,7 @@ async fn read_catalog(
                     code: reclaim.code,
                     message: reclaim.message,
                     source: Some(Box::new(error)),
+                    prompt_dispatched: false,
                 });
             }
             Err(error)
@@ -465,11 +476,21 @@ impl Driver for PiRpcDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_matching(profile, None, &self.transport())
+            .binding_matching(profile, binding_id, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
@@ -522,6 +543,7 @@ impl Driver for PiRpcDriver {
                         code: reclaim.code,
                         message: reclaim.message,
                         source: Some(Box::new(error)),
+                        prompt_dispatched: false,
                     });
                 }
                 Err(error)
@@ -536,59 +558,65 @@ impl Driver for PiRpcDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Result<Box<dyn Session>, Refused> = async {
-            let verified = registry.resolve(runtime)?;
-            registry.revalidate(runtime)?;
-            let binding = verified
-                .binding_matching(
-                    options.profile,
-                    options.binding.as_deref(),
-                    &self.transport(),
-                )
-                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-            validate_transport(&binding.transport)?;
-            let base_args = build_launch_args(options.resume.as_deref(), options.model.as_ref())?;
-            let base_refs: Vec<&str> = base_args.iter().map(String::as_str).collect();
-            let launch_args = compose_launch_args(
-                &base_refs,
-                RPC_SEALED_OPTIONS,
-                binding.transport.args(),
-                ExtraArgPolicy::Append,
-            )?;
-            let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
-                refused(Refusal::InvalidInput, "pi RPC working directory is missing")
-            })?;
-            if !cwd.is_dir() {
-                return Err(refused(
-                    Refusal::InvalidInput,
-                    "pi RPC working directory is not a directory",
-                ));
-            }
-            let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
-            let session = new_session(stdin, process, self.timeouts);
-            if let Err(error) = session.handshake(options.model.as_ref()).await {
-                let _ = session.stdin.lock().await.take();
-                if let Some(process) = session.process.lock().await.take() {
-                    let proof = reclaim_process(
-                        process,
-                        reclaim_reason_for(&error),
-                        AbortObservation::NotRequested,
-                    )
-                    .await;
-                    if let Err(reclaim) = ensure_reclaimed(&proof) {
-                        return Err(Refused {
-                            code: reclaim.code,
-                            message: reclaim.message,
-                            source: Some(Box::new(error)),
-                        });
-                    }
-                }
-                return Err(error);
-            }
-            Ok(Box::new(session) as Box<dyn Session>)
+        let session = self.open_unbounded(runtime, registry, options).await?;
+        Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        let binding = verified
+            .binding_matching(
+                options.profile,
+                options.binding.as_deref(),
+                &self.transport(),
+            )
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
+        let base_args = build_launch_args(options.resume.as_deref(), options.model.as_ref())?;
+        let base_refs: Vec<&str> = base_args.iter().map(String::as_str).collect();
+        let launch_args = compose_launch_args(
+            &base_refs,
+            RPC_SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
+        let cwd = fs::canonicalize(&options.cwd)
+            .map_err(|_| refused(Refusal::InvalidInput, "pi RPC working directory is missing"))?;
+        if !cwd.is_dir() {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "pi RPC working directory is not a directory",
+            ));
         }
-        .await;
-        Ok(crate::contracts::bound_session(session?, timeout))
+        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
+        let session = new_session(stdin, process, self.timeouts);
+        if let Err(error) = session.handshake(options.model.as_ref()).await {
+            let _ = session.stdin.lock().await.take();
+            if let Some(process) = session.process.lock().await.take() {
+                let proof = reclaim_process(
+                    process,
+                    reclaim_reason_for(&error),
+                    AbortObservation::NotRequested,
+                )
+                .await;
+                if let Err(reclaim) = ensure_reclaimed(&proof) {
+                    return Err(Refused {
+                        code: reclaim.code,
+                        message: reclaim.message,
+                        source: Some(Box::new(error)),
+                        prompt_dispatched: false,
+                    });
+                }
+            }
+            return Err(error);
+        }
+        Ok(Box::new(session) as Box<dyn Session>)
     }
 
     async fn list_models(
@@ -712,6 +740,7 @@ async fn spawn_process(
                 code: Refusal::SpawnFailed,
                 message: "pi RPC process failed to start".to_owned(),
                 source: Some(Box::new(error)),
+                prompt_dispatched: false,
             });
         }
     };
@@ -829,6 +858,7 @@ async fn request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_prompt(
     stdin: &AsyncMutex<Option<ChildStdin>>,
     process: &mut Process,
@@ -837,199 +867,210 @@ async fn send_prompt(
     message: &str,
     sink: &mut dyn FrameSink,
     timeouts: Timeouts,
+    dispatched: &AtomicBool,
 ) -> Result<TurnOutcome, Refused> {
     let mut fields = Map::new();
     fields.insert("id".to_owned(), Value::String(id.to_owned()));
     fields.insert("type".to_owned(), Value::String("prompt".to_owned()));
     fields.insert("message".to_owned(), Value::String(message.to_owned()));
-    write_command(stdin, &Value::Object(fields), timeouts.command).await?;
-    let ack_deadline = Instant::now() + timeouts.command;
-    let mut accepted = false;
-    let mut turn_usage: Option<Usage> = None;
-    let mut saw_message_end_usage = false;
-    loop {
-        let deadline = (!accepted).then_some(ack_deadline);
-        let frame = next_frame(&mut process.frames, deadline).await?;
-        let Some(kind) = frame.get("type").and_then(Value::as_str) else {
-            return Err(protocol_error("pi RPC record type is missing or invalid"));
-        };
-        match kind {
-            "error" => return Err(pi_error(&frame, "pi RPC returned an error")),
-            "response" => match frame.get("command").and_then(Value::as_str) {
-                Some("prompt") => {
-                    if frame.get("id").and_then(Value::as_str) != Some(id) {
-                        return Err(protocol_error("pi RPC prompt response id does not match"));
-                    }
-                    if frame.get("success").and_then(Value::as_bool) != Some(true) {
-                        return Err(pi_error(&frame, "pi RPC prompt was rejected"));
-                    }
-                    if accepted {
-                        return Err(protocol_error("pi RPC duplicate prompt response"));
-                    }
-                    let disposition = frame
-                        .get("data")
-                        .and_then(Value::as_object)
-                        .and_then(|data| data.get("disposition"))
-                        .and_then(Value::as_str);
-                    match disposition {
-                        Some("started" | "queued") => accepted = true,
-                        Some("handled") => {
-                            return Ok(TurnOutcome {
-                                stop: StopReason::EndTurn,
-                                usage: None,
-                            });
+    dispatched.store(true, Ordering::Release);
+    write_command(stdin, &Value::Object(fields), timeouts.command)
+        .await
+        .map_err(|error| error.with_prompt_dispatched(true))?;
+    let result = async {
+        let ack_deadline = Instant::now() + timeouts.command;
+        let mut accepted = false;
+        let mut turn_usage: Option<Usage> = None;
+        let mut saw_message_end_usage = false;
+        loop {
+            let deadline = (!accepted).then_some(ack_deadline);
+            let frame = next_frame(&mut process.frames, deadline).await?;
+            let Some(kind) = frame.get("type").and_then(Value::as_str) else {
+                return Err(protocol_error("pi RPC record type is missing or invalid"));
+            };
+            match kind {
+                "error" => return Err(pi_error(&frame, "pi RPC returned an error")),
+                "response" => match frame.get("command").and_then(Value::as_str) {
+                    Some("prompt") => {
+                        if frame.get("id").and_then(Value::as_str) != Some(id) {
+                            return Err(protocol_error("pi RPC prompt response id does not match"));
                         }
-                        _ => {
-                            return Err(protocol_error(
-                                "pi RPC prompt disposition is missing or invalid",
-                            ));
+                        if frame.get("success").and_then(Value::as_bool) != Some(true) {
+                            return Err(pi_error(&frame, "pi RPC prompt was rejected"));
+                        }
+                        if accepted {
+                            return Err(protocol_error("pi RPC duplicate prompt response"));
+                        }
+                        let disposition = frame
+                            .get("data")
+                            .and_then(Value::as_object)
+                            .and_then(|data| data.get("disposition"))
+                            .and_then(Value::as_str);
+                        match disposition {
+                            Some("started" | "queued") => accepted = true,
+                            Some("handled") => {
+                                return Ok(TurnOutcome {
+                                    stop: StopReason::EndTurn,
+                                    usage: None,
+                                });
+                            }
+                            _ => {
+                                return Err(protocol_error(
+                                    "pi RPC prompt disposition is missing or invalid",
+                                ));
+                            }
                         }
                     }
-                }
-                Some("abort") => {
-                    let mut pending = pending_abort.lock().await;
-                    let Some(position) = frame
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .and_then(|id| pending.iter().position(|expected| expected == id))
-                    else {
-                        return Err(protocol_error("pi RPC abort response id does not match"));
+                    Some("abort") => {
+                        let mut pending = pending_abort.lock().await;
+                        let Some(position) = frame
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| pending.iter().position(|expected| expected == id))
+                        else {
+                            return Err(protocol_error("pi RPC abort response id does not match"));
+                        };
+                        pending.remove(position);
+                        if frame.get("success").and_then(Value::as_bool) != Some(true) {
+                            return Err(protocol_error("pi RPC abort was not successful"));
+                        }
+                    }
+                    _ => return Err(protocol_error("pi RPC returned an unexpected response")),
+                },
+                "agent_settled" => {
+                    if !accepted {
+                        return Err(protocol_error(
+                            "pi RPC settled before the prompt was accepted",
+                        ));
+                    }
+                    let aborted =
+                        frame
+                            .get("aborted")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(|| {
+                                protocol_error("pi RPC settled record is missing aborted")
+                            })?;
+                    let stop = if aborted {
+                        StopReason::Cancelled
+                    } else {
+                        StopReason::EndTurn
                     };
-                    pending.remove(position);
-                    if frame.get("success").and_then(Value::as_bool) != Some(true) {
-                        return Err(protocol_error("pi RPC abort was not successful"));
+                    let usage = frame.get("usage").and_then(parse_usage).or(turn_usage);
+                    return Ok(TurnOutcome { stop, usage });
+                }
+                "message_end" => {
+                    if let Some(message) = frame.get("message").and_then(Value::as_object)
+                        && message.get("role").and_then(Value::as_str) == Some("assistant")
+                        && let Some(usage) = message.get("usage").and_then(parse_usage)
+                    {
+                        saw_message_end_usage = true;
+                        add_usage(&mut turn_usage, usage);
                     }
                 }
-                _ => return Err(protocol_error("pi RPC returned an unexpected response")),
-            },
-            "agent_settled" => {
-                if !accepted {
-                    return Err(protocol_error(
-                        "pi RPC settled before the prompt was accepted",
-                    ));
-                }
-                let aborted = frame
-                    .get("aborted")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| protocol_error("pi RPC settled record is missing aborted"))?;
-                let stop = if aborted {
-                    StopReason::Cancelled
-                } else {
-                    StopReason::EndTurn
-                };
-                let usage = frame.get("usage").and_then(parse_usage).or(turn_usage);
-                return Ok(TurnOutcome { stop, usage });
-            }
-            "message_end" => {
-                if let Some(message) = frame.get("message").and_then(Value::as_object)
-                    && message.get("role").and_then(Value::as_str) == Some("assistant")
-                    && let Some(usage) = message.get("usage").and_then(parse_usage)
-                {
-                    saw_message_end_usage = true;
-                    add_usage(&mut turn_usage, usage);
-                }
-            }
-            "agent_end" => {
-                if !saw_message_end_usage
-                    && let Some(messages) = frame.get("messages").and_then(Value::as_array)
-                {
-                    for message in messages {
-                        if let Some(object) = message.as_object()
-                            && object.get("role").and_then(Value::as_str) == Some("assistant")
-                            && let Some(usage) = object.get("usage").and_then(parse_usage)
-                        {
-                            add_usage(&mut turn_usage, usage);
+                "agent_end" => {
+                    if !saw_message_end_usage
+                        && let Some(messages) = frame.get("messages").and_then(Value::as_array)
+                    {
+                        for message in messages {
+                            if let Some(object) = message.as_object()
+                                && object.get("role").and_then(Value::as_str) == Some("assistant")
+                                && let Some(usage) = object.get("usage").and_then(parse_usage)
+                            {
+                                add_usage(&mut turn_usage, usage);
+                            }
                         }
                     }
                 }
-            }
-            "tool_execution_start" => {
-                let call_id = frame
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        protocol_error("pi RPC tool_execution_start is missing toolCallId")
-                    })?;
-                let name = frame
-                    .get("toolName")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        protocol_error("pi RPC tool_execution_start is missing toolName")
-                    })?;
-                let input = frame
-                    .get("args")
-                    .cloned()
-                    .unwrap_or_else(|| Value::Object(Map::new()));
-                sink.push(TurnFrame::ToolCall {
-                    id: call_id.to_owned(),
-                    name: name.to_owned(),
-                    input,
-                })?;
-            }
-            "tool_execution_update" => {
-                let call_id = frame
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        protocol_error("pi RPC tool_execution_update is missing toolCallId")
-                    })?;
-                sink.push(TurnFrame::ToolCallUpdate {
-                    id: call_id.to_owned(),
-                    output: extract_tool_output(frame.get("partialResult")),
-                })?;
-            }
-            "tool_execution_end" => {
-                let call_id = frame
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        protocol_error("pi RPC tool_execution_end is missing toolCallId")
-                    })?;
-                sink.push(TurnFrame::ToolCallUpdate {
-                    id: call_id.to_owned(),
-                    output: extract_tool_output(frame.get("result")),
-                })?;
-            }
-            "message_update" => {
-                let event = frame
-                    .get("assistantMessageEvent")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| {
-                        protocol_error("pi RPC message_update is missing assistantMessageEvent")
-                    })?;
-                let event_type = event
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| protocol_error("pi RPC assistant event type is invalid"))?;
-                match event_type {
-                    "text_delta" => {
-                        let delta = event
-                            .get("delta")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| protocol_error("pi RPC text delta is missing"))?;
-                        sink.push(TurnFrame::Text {
-                            delta: delta.to_owned(),
+                "tool_execution_start" => {
+                    let call_id = frame
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            protocol_error("pi RPC tool_execution_start is missing toolCallId")
                         })?;
-                    }
-                    "thinking_delta" => {
-                        let delta = event
-                            .get("delta")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| protocol_error("pi RPC thinking delta is missing"))?;
-                        sink.push(TurnFrame::Thought {
-                            delta: delta.to_owned(),
+                    let name = frame
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            protocol_error("pi RPC tool_execution_start is missing toolName")
                         })?;
-                    }
-                    _ => {}
+                    let input = frame
+                        .get("args")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    sink.push(TurnFrame::ToolCall {
+                        id: call_id.to_owned(),
+                        name: name.to_owned(),
+                        input,
+                    })?;
                 }
+                "tool_execution_update" => {
+                    let call_id = frame
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            protocol_error("pi RPC tool_execution_update is missing toolCallId")
+                        })?;
+                    sink.push(TurnFrame::ToolCallUpdate {
+                        id: call_id.to_owned(),
+                        output: extract_tool_output(frame.get("partialResult")),
+                    })?;
+                }
+                "tool_execution_end" => {
+                    let call_id = frame
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            protocol_error("pi RPC tool_execution_end is missing toolCallId")
+                        })?;
+                    sink.push(TurnFrame::ToolCallUpdate {
+                        id: call_id.to_owned(),
+                        output: extract_tool_output(frame.get("result")),
+                    })?;
+                }
+                "message_update" => {
+                    let event = frame
+                        .get("assistantMessageEvent")
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| {
+                            protocol_error("pi RPC message_update is missing assistantMessageEvent")
+                        })?;
+                    let event_type = event
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| protocol_error("pi RPC assistant event type is invalid"))?;
+                    match event_type {
+                        "text_delta" => {
+                            let delta = event
+                                .get("delta")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| protocol_error("pi RPC text delta is missing"))?;
+                            sink.push(TurnFrame::Text {
+                                delta: delta.to_owned(),
+                            })?;
+                        }
+                        "thinking_delta" => {
+                            let delta =
+                                event.get("delta").and_then(Value::as_str).ok_or_else(|| {
+                                    protocol_error("pi RPC thinking delta is missing")
+                                })?;
+                            sink.push(TurnFrame::Thought {
+                                delta: delta.to_owned(),
+                            })?;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
+    .await;
+    result.map_err(|error| error.with_prompt_dispatched(true))
 }
 
 fn missing_proof(reason: ReclaimReason, abort: AbortObservation) -> ReclaimProof {
@@ -1143,7 +1184,8 @@ pub struct PiRpcSession {
     closed: AtomicBool,
     active: AtomicBool,
     cancel_requested: AtomicBool,
-    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
+    prompt_dispatched: AtomicBool,
+    cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
     pending_abort: AsyncMutex<Vec<String>>,
     turning: AsyncMutex<()>,
     close_notify: Notify,
@@ -1215,13 +1257,37 @@ impl PiRpcSession {
                 return Err(Refusal::CapabilityUnproven.into());
             }
         }
-        let destination = model.and_then(|model| {
-            let provider = model.get("provider").and_then(Value::as_str)?;
-            let id = model.get("id").and_then(Value::as_str)?;
-            (safe_catalog_name(provider) && safe_catalog_model_id(id))
-                .then(|| (provider.to_owned(), id.to_owned()))
-        });
-        Ok(destination)
+        Ok(session_destination(model))
+    }
+
+    async fn current_destination(&self) -> Result<Option<(String, String)>, Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let id = self.next_id("state");
+        let mut guard = self.process.lock().await;
+        let Some(process) = guard.as_mut() else {
+            return Err(protocol_error("pi RPC process is not running"));
+        };
+        let data = request(
+            &self.stdin,
+            process,
+            &id,
+            "get_state",
+            Map::new(),
+            self.timeouts.command,
+        )
+        .await?;
+        let state = data
+            .as_object()
+            .ok_or_else(|| protocol_error("pi RPC get_state data is missing or invalid"))?;
+        Ok(session_destination(
+            state.get("model").and_then(Value::as_object),
+        ))
     }
 
     async fn available_models_raw(&self) -> Result<Vec<ProviderInfo>, Refused> {
@@ -1374,8 +1440,10 @@ impl PiRpcSession {
                 &prompt,
                 sink,
                 self.timeouts,
+                &self.prompt_dispatched,
             ) => result,
-            () = self.close_notify.notified() => Err(Refusal::HandleClosed.into()),
+            () = self.close_notify.notified() => Err(Refused::from(Refusal::HandleClosed)
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
         }
     }
 
@@ -1390,7 +1458,12 @@ impl PiRpcSession {
         let _ = self.stdin.lock().await.take();
         let process = self.process.lock().await.take();
         let Some(process) = process else {
-            *self.cancel_complete.lock().await = Some(Err(error.code));
+            *self.cancel_complete.lock().await = Some(Err(Refused {
+                code: error.code,
+                message: error.message.clone(),
+                source: None,
+                prompt_dispatched: error.prompt_dispatched,
+            }));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
             return;
@@ -1404,10 +1477,15 @@ impl PiRpcSession {
         self.close_shared.complete(proof.clone());
         self.closed.store(true, Ordering::Release);
         let reclaim = ensure_reclaimed(&proof);
-        let cancel_result = match &reclaim {
-            Err(reclaim) => Err(reclaim.code),
+        let cancel_result = match reclaim {
+            Err(reclaim) => Err(reclaim.with_prompt_dispatched(error.prompt_dispatched)),
             Ok(()) if cancelled => Ok(()),
-            Ok(()) => Err(error.code),
+            Ok(()) => Err(Refused {
+                code: error.code,
+                message: error.message.clone(),
+                source: None,
+                prompt_dispatched: error.prompt_dispatched,
+            }),
         };
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
@@ -1427,6 +1505,37 @@ impl Session for PiRpcSession {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
+        let providers = self.available_models().await?;
+        Ok(providers
+            .into_iter()
+            .flat_map(|provider| provider.models)
+            .collect())
+    }
+
+    async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
+        Ok(self
+            .current_destination()
+            .await?
+            .map(|(_, model_id)| ModelInfo::new(model_id, None, None)))
+    }
+
+    async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+        if selection.reasoning_effort.is_some() {
+            return Err(refused(
+                Refusal::Unsupported,
+                "pi RPC set_model does not accept a reasoning effort override",
+            ));
+        }
+        if selection.service_tier.is_some() {
+            return Err(refused(
+                Refusal::Unsupported,
+                "pi RPC set_model does not accept a service tier override",
+            ));
+        }
+        PiRpcSession::set_model(self, &selection).await
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
@@ -1451,6 +1560,7 @@ impl Session for PiRpcSession {
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
         self.cancel_requested.store(false, Ordering::Release);
+        self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
         let result = self.run_turn(prompt, sink).await;
@@ -1459,7 +1569,10 @@ impl Session for PiRpcSession {
                 let cancel_result = if self.cancel_requested.load(Ordering::Acquire)
                     && outcome.stop != StopReason::Cancelled
                 {
-                    Some(Err(Refusal::ProtocolError))
+                    Some(Err(Refused::from(Refusal::ProtocolError)
+                        .with_prompt_dispatched(
+                            self.prompt_dispatched.load(Ordering::Acquire),
+                        )))
                 } else {
                     Some(Ok(()))
                 };
@@ -1471,8 +1584,10 @@ impl Session for PiRpcSession {
             Err(error) => error,
         };
         self.reclaim_after_failure(&error).await;
-        if let Some(proof) = self.close_shared.proof() {
-            ensure_reclaimed(&proof)?;
+        if let Some(proof) = self.close_shared.proof()
+            && let Err(reclaim) = ensure_reclaimed(&proof)
+        {
+            return Err(reclaim.with_prompt_dispatched(error.prompt_dispatched));
         }
         Err(error)
     }
@@ -1497,23 +1612,26 @@ impl Session for PiRpcSession {
         {
             self.pending_abort.lock().await.retain(|value| value != &id);
             self.cancel_requested.store(false, Ordering::Release);
-            return Err(error);
+            return Err(
+                error.with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))
+            );
         }
         let deadline = Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
-            if let Some(result) = *self.cancel_complete.lock().await {
-                return result.map_err(Refused::from);
+            if let Some(result) = self.cancel_complete.lock().await.take() {
+                return result;
             }
+            let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
             if !self.active.load(Ordering::Acquire) {
                 return if self.closed.load(Ordering::Acquire) {
-                    Err(Refused::from(Refusal::HandleClosed))
+                    Err(Refused::from(Refusal::HandleClosed).with_prompt_dispatched(dispatched))
                 } else {
-                    Err(Refused::from(Refusal::Timeout))
+                    Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched))
                 };
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(Refused::from(Refusal::Timeout));
+                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -1789,6 +1907,7 @@ done
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             pending_abort: AsyncMutex::new(Vec::new()),
             turning: AsyncMutex::new(()),
@@ -1798,6 +1917,57 @@ done
             process: AsyncMutex::new(None),
             close_shared: Arc::new(CloseShared::new()),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_timeout_and_stored_outcome_report_dispatched_prompt() {
+        let spawn_stub = || {
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 10"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn fixture");
+            let stdin = child.stdin.take().expect("fixture stdin");
+            (child, stdin)
+        };
+
+        let (mut child, stdin) = spawn_stub();
+        let session = test_session();
+        *session.stdin.lock().await = Some(stdin);
+        session.active.store(true, Ordering::Release);
+        session.prompt_dispatched.store(true, Ordering::Release);
+        let error = session
+            .cancel()
+            .await
+            .expect_err("unsettled abort must time out");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(
+            error.prompt_dispatched,
+            "cancel timeout lost the dispatched prompt flag"
+        );
+        let _ = child.kill().await;
+
+        let (mut child, stdin) = spawn_stub();
+        let session = test_session();
+        *session.stdin.lock().await = Some(stdin);
+        session.active.store(true, Ordering::Release);
+        session.prompt_dispatched.store(true, Ordering::Release);
+        *session.cancel_complete.lock().await = Some(Err(
+            Refused::from(Refusal::ProtocolError).with_prompt_dispatched(true)
+        ));
+        let error = session
+            .cancel()
+            .await
+            .expect_err("stored cancel failure must surface");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(
+            error.prompt_dispatched,
+            "stored cancel outcome lost the dispatched prompt flag"
+        );
+        let _ = child.kill().await;
     }
 
     #[tokio::test]

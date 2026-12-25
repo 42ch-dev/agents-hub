@@ -137,6 +137,7 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
         code,
         message: message.into(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -558,6 +559,7 @@ async fn read_catalog(
     registry: &RuntimeRegistry,
     timeouts: Timeouts,
     listing: bool,
+    binding_id: Option<&str>,
 ) -> Result<ModelCatalog, Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
@@ -569,7 +571,7 @@ async fn read_catalog(
             .clone()
     } else {
         verified
-            .binding_matching(SessionProfile::PureReasoning, None, &rpc_transport())
+            .binding_matching(SessionProfile::PureReasoning, binding_id, &rpc_transport())
             .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no PureReasoning binding"))?
             .transport
             .clone()
@@ -611,6 +613,7 @@ async fn read_catalog(
             code: Refusal::SpawnFailed,
             message: "omp RPC catalog process failed to start".to_owned(),
             source: Some(Box::new(error)),
+            prompt_dispatched: false,
         })?;
     let (tree, stdio) = spawned.into_parts();
     let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
@@ -794,6 +797,16 @@ impl Driver for OmpRpcDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         if profile != SessionProfile::PureReasoning {
             return Err(refused(
                 Refusal::Unsupported,
@@ -801,7 +814,7 @@ impl Driver for OmpRpcDriver {
             ));
         }
         let started = Instant::now();
-        read_catalog(runtime, registry, self.timeouts, false).await?;
+        read_catalog(runtime, registry, self.timeouts, false, binding_id).await?;
         let support = self.support();
         Ok(ProbeReport {
             runtime: runtime.clone(),
@@ -822,7 +835,7 @@ impl Driver for OmpRpcDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        read_catalog(runtime, registry, self.timeouts, true).await
+        read_catalog(runtime, registry, self.timeouts, true, None).await
     }
 
     async fn open(
@@ -832,8 +845,17 @@ impl Driver for OmpRpcDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_session(runtime, registry, options)?;
+        let session = self.open_unbounded(runtime, registry, options).await?;
         Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.open_session(runtime, registry, options)
     }
 }
 
@@ -1345,47 +1367,59 @@ async fn write_line(
     deadline: Instant,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
+    prompt: bool,
 ) -> Result<(), Refused> {
     let Some(stdin) = stdin.as_mut() else {
         return Err(protocol_error("omp RPC stdin is closed"));
     };
-    let mut bytes = line.as_bytes();
+    let bytes = line.as_bytes();
+    let mut written = 0usize;
     let sleep = tokio::time::sleep(deadline.saturating_duration_since(Instant::now()));
     tokio::pin!(sleep);
-    while !bytes.is_empty() {
+    while written < bytes.len() {
+        let body = prompt && written > 0;
         tokio::select! {
             biased;
             _ = cancel_notify.notified() => {
                 if cancel_requested.load(Ordering::Acquire) {
-                    return Err(Refused::from(Refusal::Cancelled));
+                    return Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(body));
                 }
             }
-            _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
-            result = stdin.write_all(bytes) => {
-                result.map_err(|_| protocol_error("omp RPC write failed"))?;
-                bytes = &[];
+            _ = &mut sleep => {
+                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(body));
+            }
+            result = stdin.write(&bytes[written..]) => {
+                let accepted = result.map_err(|_| {
+                    protocol_error("omp RPC write failed").with_prompt_dispatched(body)
+                })?;
+                if accepted == 0 {
+                    return Err(protocol_error("omp RPC write failed").with_prompt_dispatched(body));
+                }
+                written += accepted;
             }
         }
+    }
+    // The line body is written; only newline and flush can still fail.
+    let post_write = |error: Refused| error.with_prompt_dispatched(prompt);
+    tokio::select! {
+        biased;
+        _ = cancel_notify.notified() => {
+            if cancel_requested.load(Ordering::Acquire) {
+                return Err(post_write(Refused::from(Refusal::Cancelled)));
+            }
+        }
+        _ = &mut sleep => return Err(post_write(Refused::from(Refusal::Timeout))),
+        result = stdin.write_all(b"\n") => result.map_err(|_| post_write(protocol_error("omp RPC write failed")))?,
     }
     tokio::select! {
         biased;
         _ = cancel_notify.notified() => {
             if cancel_requested.load(Ordering::Acquire) {
-                return Err(Refused::from(Refusal::Cancelled));
+                return Err(post_write(Refused::from(Refusal::Cancelled)));
             }
         }
-        _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
-        result = stdin.write_all(b"\n") => result.map_err(|_| protocol_error("omp RPC write failed"))?,
-    }
-    tokio::select! {
-        biased;
-        _ = cancel_notify.notified() => {
-            if cancel_requested.load(Ordering::Acquire) {
-                return Err(Refused::from(Refusal::Cancelled));
-            }
-        }
-        _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
-        result = stdin.flush() => result.map_err(|_| protocol_error("omp RPC write failed"))?,
+        _ = &mut sleep => return Err(post_write(Refused::from(Refusal::Timeout))),
+        result = stdin.flush() => result.map_err(|_| post_write(protocol_error("omp RPC write failed")))?,
     }
     Ok(())
 }
@@ -1417,6 +1451,7 @@ async fn request(
         deadline,
         cancel_requested,
         cancel_notify,
+        false,
     )
     .await?;
     let frame = process
@@ -1592,80 +1627,85 @@ async fn send_prompt(
         deadline,
         cancel_requested,
         cancel_notify,
+        true,
     )
     .await?;
-    let response = process
-        .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
-        .await?;
-    if response.get("type").and_then(Value::as_str) != Some("response") {
-        return Err(protocol_error(
-            "omp RPC prompt returned an unexpected reply",
-        ));
+    let result = async {
+        let response = process
+            .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
+            .await?;
+        if response.get("type").and_then(Value::as_str) != Some("response") {
+            return Err(protocol_error(
+                "omp RPC prompt returned an unexpected reply",
+            ));
+        }
+        if response.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
+            return Err(protocol_error("omp RPC prompt response id does not match"));
+        }
+        if response.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(failed_response_error(
+                &response,
+                "omp RPC prompt was not successful",
+            ));
+        }
+        if response
+            .get("data")
+            .and_then(Value::as_object)
+            .and_then(|data| data.get("agentInvoked"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            return Err(protocol_error("omp RPC prompt did not invoke the agent"));
+        }
+        let (result, streamed_text) = process
+            .next_frame_streaming(None, cancel_requested, cancel_notify, consent, Some(sink))
+            .await?;
+        if result.get("type").and_then(Value::as_str) != Some("prompt_result") {
+            return Err(protocol_error("omp RPC prompt result is missing"));
+        }
+        if result.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
+            return Err(protocol_error("omp RPC prompt result id does not match"));
+        }
+        if result.get("status").and_then(Value::as_str) != Some("completed") {
+            return Err(protocol_error("omp RPC prompt did not complete"));
+        }
+        if result.get("sessionSettled").and_then(Value::as_bool) != Some(true) {
+            return Err(protocol_error("omp RPC session did not settle"));
+        }
+        if !process.matched_assistant {
+            return Err(protocol_error("omp RPC assistant identity is missing"));
+        }
+        let usage = result
+            .get("usage")
+            .and_then(parse_usage)
+            .or(process.turn_usage);
+        if !streamed_text {
+            let text_data = request(
+                process,
+                "text",
+                "get_last_assistant_text",
+                Map::new(),
+                timeouts.command,
+                cancel_requested,
+                cancel_notify,
+                consent,
+            )
+            .await?;
+            let text = text_data
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| protocol_error("omp RPC assistant text is missing"))?;
+            sink.push(TurnFrame::Text {
+                delta: text.to_owned(),
+            })?;
+        }
+        Ok(TurnOutcome {
+            stop: StopReason::EndTurn,
+            usage,
+        })
     }
-    if response.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
-        return Err(protocol_error("omp RPC prompt response id does not match"));
-    }
-    if response.get("success").and_then(Value::as_bool) != Some(true) {
-        return Err(failed_response_error(
-            &response,
-            "omp RPC prompt was not successful",
-        ));
-    }
-    if response
-        .get("data")
-        .and_then(Value::as_object)
-        .and_then(|data| data.get("agentInvoked"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
-        return Err(protocol_error("omp RPC prompt did not invoke the agent"));
-    }
-    let (result, streamed_text) = process
-        .next_frame_streaming(None, cancel_requested, cancel_notify, consent, Some(sink))
-        .await?;
-    if result.get("type").and_then(Value::as_str) != Some("prompt_result") {
-        return Err(protocol_error("omp RPC prompt result is missing"));
-    }
-    if result.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
-        return Err(protocol_error("omp RPC prompt result id does not match"));
-    }
-    if result.get("status").and_then(Value::as_str) != Some("completed") {
-        return Err(protocol_error("omp RPC prompt did not complete"));
-    }
-    if result.get("sessionSettled").and_then(Value::as_bool) != Some(true) {
-        return Err(protocol_error("omp RPC session did not settle"));
-    }
-    if !process.matched_assistant {
-        return Err(protocol_error("omp RPC assistant identity is missing"));
-    }
-    let usage = result
-        .get("usage")
-        .and_then(parse_usage)
-        .or(process.turn_usage);
-    if !streamed_text {
-        let text_data = request(
-            process,
-            "text",
-            "get_last_assistant_text",
-            Map::new(),
-            timeouts.command,
-            cancel_requested,
-            cancel_notify,
-            consent,
-        )
-        .await?;
-        let text = text_data
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| protocol_error("omp RPC assistant text is missing"))?;
-        sink.push(TurnFrame::Text {
-            delta: text.to_owned(),
-        })?;
-    }
-    Ok(TurnOutcome {
-        stop: StopReason::EndTurn,
-        usage,
-    })
+    .await;
+    result.map_err(|error| error.with_prompt_dispatched(true))
 }
 
 fn render_overlay(consent: &Destination) -> String {
@@ -1742,11 +1782,15 @@ async fn reclaim_process(
 fn with_reclaim_verdict(error: Refused, reclaim: Result<(), Refused>) -> Refused {
     match reclaim {
         Ok(()) => error,
-        Err(reclaim) => Refused {
-            code: reclaim.code,
-            message: reclaim.message,
-            source: Some(Box::new(error)),
-        },
+        Err(reclaim) => {
+            let prompt_dispatched = error.prompt_dispatched;
+            Refused {
+                code: reclaim.code,
+                message: reclaim.message,
+                source: Some(Box::new(error)),
+                prompt_dispatched,
+            }
+        }
     }
 }
 
@@ -1809,13 +1853,6 @@ pub struct OmpRpcSession {
 }
 
 impl OmpRpcSession {
-    fn validate_close_proof(proof: ReclaimProof) -> Result<ReclaimProof, Refused> {
-        if proof.cleanup == Cleanup::Skipped && proof.pgid.is_none() {
-            return Ok(proof);
-        }
-        ensure_reclaimed(proof.clone()).map(|()| proof)
-    }
-
     /// Returns the last reclaim proof once the process tree was reclaimed.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
         self.close_proof.lock().await.clone()
@@ -1897,6 +1934,7 @@ impl OmpRpcSession {
                     code: Refusal::SpawnFailed,
                     message: "omp RPC process failed to start".to_owned(),
                     source: Some(Box::new(error)),
+                    prompt_dispatched: false,
                 })?;
         let (tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
@@ -2125,7 +2163,8 @@ impl Session for OmpRpcSession {
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         if let Some(proof) = self.close_proof.lock().await.clone() {
-            return Self::validate_close_proof(proof);
+            ensure_reclaimed(proof.clone())?;
+            return Ok(proof);
         }
         self.closed.store(true, Ordering::Release);
         self.cancel_requested.store(true, Ordering::Release);
@@ -2134,35 +2173,30 @@ impl Session for OmpRpcSession {
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
         if let Some(proof) = self.close_proof.lock().await.clone() {
-            return Self::validate_close_proof(proof);
+            ensure_reclaimed(proof.clone())?;
+            return Ok(proof);
         }
         let process = self.process.lock().await.take();
-        let (proof, had_process) = match process {
-            Some(process) => (
+        let proof = match process {
+            Some(process) => {
                 reclaim_process(
                     process,
                     ReclaimReason::Shutdown,
                     AbortObservation::NotRequested,
                 )
-                .await,
-                true,
-            ),
-            None => (
-                ReclaimProof {
-                    pgid: None,
-                    reason: ReclaimReason::Shutdown,
-                    leader_exit: LeaderExit::NotObserved,
-                    tree_exit: TreeExit::Gone,
-                    abort: AbortObservation::NotRequested,
-                    cleanup: Cleanup::Skipped,
-                },
-                false,
-            ),
+                .await
+            }
+            None => ReclaimProof {
+                pgid: None,
+                reason: ReclaimReason::Shutdown,
+                leader_exit: LeaderExit::NotObserved,
+                tree_exit: TreeExit::Gone,
+                abort: AbortObservation::NotRequested,
+                cleanup: Cleanup::NotNeeded,
+            },
         };
         *self.close_proof.lock().await = Some(proof.clone());
-        if had_process {
-            ensure_reclaimed(proof.clone())?;
-        }
+        ensure_reclaimed(proof.clone())?;
         Ok(proof)
     }
 }
@@ -2306,13 +2340,14 @@ mod tests {
             leader_exit: LeaderExit::NotObserved,
             tree_exit: TreeExit::Gone,
             abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Skipped,
+            cleanup: Cleanup::NotNeeded,
         };
         let session = session_with_proof(proof.clone());
         *session.close_proof.lock().await = None;
         session.closed.store(false, super::Ordering::Release);
         assert_eq!(session.close().await.expect("first no-spawn close"), proof);
         assert_eq!(session.close().await.expect("second no-spawn close"), proof);
+        assert_eq!(proof.class(), crate::ReclaimClass::Reclaimed);
         assert_eq!(session.reclaim_proof().await, Some(proof));
     }
 
@@ -3018,5 +3053,81 @@ mod tests {
             .err()
             .expect("mismatched binding must refuse");
         assert_eq!(mismatched.code, crate::Refusal::Unsupported);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_line_pre_write_failures_report_not_dispatched() {
+        let cancel_requested = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        let mut closed: Option<tokio::process::ChildStdin> = None;
+        let error = super::write_line(
+            &mut closed,
+            "{\"type\":\"prompt\"}",
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &cancel_requested,
+            &cancel_notify,
+            true,
+        )
+        .await
+        .expect_err("closed stdin must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(!error.prompt_dispatched);
+
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fixture");
+        let mut stdin = child.stdin.take();
+        cancel_requested.store(true, super::Ordering::Release);
+        cancel_notify.notify_one();
+        let error = super::write_line(
+            &mut stdin,
+            "{\"type\":\"prompt\"}",
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &cancel_requested,
+            &cancel_notify,
+            true,
+        )
+        .await
+        .expect_err("cancel before write must refuse");
+        assert_eq!(error.code, Refusal::Cancelled);
+        assert!(!error.prompt_dispatched);
+        let _ = child.kill().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_line_partial_body_timeout_reports_dispatched() {
+        let cancel_requested = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fixture");
+        let mut stdin = child.stdin.take();
+        let line = format!("{{\"blob\":\"{}\"}}", "x".repeat(1024 * 1024));
+        let error = super::write_line(
+            &mut stdin,
+            &line,
+            std::time::Instant::now() + std::time::Duration::from_millis(200),
+            &cancel_requested,
+            &cancel_notify,
+            true,
+        )
+        .await
+        .expect_err("pipe-full body write must time out");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(
+            error.prompt_dispatched,
+            "partial body prefix reached the pipe before the deadline"
+        );
+        let _ = child.kill().await;
     }
 }

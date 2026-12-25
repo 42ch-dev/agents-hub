@@ -274,10 +274,11 @@ pub enum PermissionMode {
     /// Use the driver family's default permission behavior.
     ///
     /// ACP fails closed by selecting a reject option, or cancelling when no
-    /// reject option is offered. Codex sets `approval_policy: OnRequest` and
-    /// declines/denies requests under both `DenyAll` and `Default`; only
-    /// `AllowAll` accepts. Drivers without permission routing preserve their
-    /// host/SDK default behavior.
+    /// reject option is offered. Codex sends an explicit
+    /// `approvals_reviewer: User` with `approval_policy: Never` under
+    /// `DenyAll` and `approval_policy: OnRequest` under `Default` and
+    /// `AllowAll`; only `AllowAll` accepts. Drivers without permission routing
+    /// preserve their host/SDK default behavior.
     Default,
 }
 
@@ -367,6 +368,10 @@ pub struct ModelSelection {
     pub provider: Option<String>,
     /// Exact model identifier.
     pub model_id: String,
+    /// Optional exact reasoning effort override; the runtime default applies when absent.
+    pub reasoning_effort: Option<String>,
+    /// Optional exact service tier override; the runtime default applies when absent.
+    pub service_tier: Option<String>,
 }
 
 impl ModelSelection {
@@ -376,6 +381,8 @@ impl ModelSelection {
         Self {
             provider: None,
             model_id: model_id.into(),
+            reasoning_effort: None,
+            service_tier: None,
         }
     }
 
@@ -390,6 +397,20 @@ impl ModelSelection {
     #[must_use]
     pub fn with_model_id(mut self, model_id: impl Into<String>) -> Self {
         self.model_id = model_id.into();
+        self
+    }
+
+    /// Replaces the optional reasoning effort override.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
+        self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    /// Replaces the optional service tier override.
+    #[must_use]
+    pub fn with_service_tier(mut self, service_tier: Option<String>) -> Self {
+        self.service_tier = service_tier;
         self
     }
 }
@@ -453,6 +474,8 @@ pub struct StructuredShotTask {
     pub prompt: String,
     /// JSON Schema required for the result.
     pub output_schema: serde_json::Value,
+    /// Optional system or developer instructions scoped to this task.
+    pub instructions: Option<String>,
 }
 
 impl StructuredShotTask {
@@ -462,6 +485,7 @@ impl StructuredShotTask {
         Self {
             prompt: prompt.into(),
             output_schema,
+            instructions: None,
         }
     }
 
@@ -476,6 +500,13 @@ impl StructuredShotTask {
     #[must_use]
     pub fn with_output_schema(mut self, output_schema: serde_json::Value) -> Self {
         self.output_schema = output_schema;
+        self
+    }
+
+    /// Replaces the task-scoped instructions.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: Option<String>) -> Self {
+        self.instructions = instructions;
         self
     }
 
@@ -756,6 +787,7 @@ pub(crate) fn validate_binding_extras(
                     code: Refusal::InvalidInput,
                     message: format!("binding argument redefines sealed option {option}"),
                     source: None,
+                    prompt_dispatched: false,
                 });
             }
         }
@@ -765,6 +797,7 @@ pub(crate) fn validate_binding_extras(
             code: Refusal::Unsupported,
             message: "driver does not accept binding arguments".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
     }
     Ok(())
@@ -1096,6 +1129,7 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
                 code: Refusal::Unsupported,
                 message: "driver does not accept a model provider override".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             });
         }
         if model
@@ -1107,7 +1141,40 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
                 code: Refusal::InvalidInput,
                 message: "model provider must be an exact catalog provider id".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             });
+        }
+        if model.reasoning_effort.is_some() && !driver.supports_reasoning_effort() {
+            return Err(Refused::new(
+                Refusal::Unsupported,
+                "driver does not accept a reasoning effort override",
+            ));
+        }
+        if model
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|effort| !crate::catalog::safe_catalog_name(effort))
+        {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "model reasoning_effort must be an exact catalog name",
+            ));
+        }
+        if model.service_tier.is_some() && !driver.supports_service_tier() {
+            return Err(Refused::new(
+                Refusal::Unsupported,
+                "driver does not accept a service tier override",
+            ));
+        }
+        if model
+            .service_tier
+            .as_deref()
+            .is_some_and(|tier| !crate::catalog::safe_catalog_name(tier))
+        {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "model service_tier must be an exact catalog name",
+            ));
         }
     }
     let support = driver.support();
@@ -1116,6 +1183,7 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
             code: Refusal::Unsupported,
             message: "driver does not implement resume".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
     }
     if !options.mcp_servers.is_empty() && support.mcp_injection != CapabilitySupport::Supported {
@@ -1123,7 +1191,31 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
             code: Refusal::Unsupported,
             message: "driver does not implement MCP injection".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
+    }
+    Ok(())
+}
+
+/// Validates a model selection supplied to [`Session::set_model`].
+pub(crate) fn validate_model_switch(selection: &ModelSelection) -> Result<(), Refused> {
+    if !crate::catalog::safe_catalog_name(&selection.model_id) {
+        return Err(Refused::new(
+            Refusal::InvalidInput,
+            "model_id must be an exact catalog name",
+        ));
+    }
+    for (label, value) in [
+        ("provider", selection.provider.as_deref()),
+        ("reasoning_effort", selection.reasoning_effort.as_deref()),
+        ("service_tier", selection.service_tier.as_deref()),
+    ] {
+        if value.is_some_and(|value| !crate::catalog::safe_catalog_name(value)) {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                format!("model {label} must be an exact catalog name"),
+            ));
+        }
     }
     Ok(())
 }
@@ -1736,6 +1828,21 @@ pub trait Driver: Send + Sync {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused>;
+    /// Performs a handshake for the named binding when given, otherwise [`Driver::probe`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when probing fails.
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
+        let _ = binding_id;
+        self.probe(runtime, registry, profile).await
+    }
     /// Returns whether this driver can read a catalog from `source`.
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         let _ = source;
@@ -1755,6 +1862,14 @@ pub trait Driver: Send + Sync {
     }
     /// Returns whether the driver can carry an exact catalog provider override.
     fn supports_model_provider(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver accepts a reasoning effort override.
+    fn supports_reasoning_effort(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver accepts a service tier override.
+    fn supports_service_tier(&self) -> bool {
         false
     }
     /// Lists the models a runtime reports, without sending a prompt.
@@ -1785,11 +1900,41 @@ pub trait Driver: Send + Sync {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused>;
+
+    /// Opens the raw session without shared admission or timeout wrapping.
+    ///
+    /// Internal seam for the hub and built-in drivers. Custom drivers normally
+    /// keep the default, which delegates to [`Driver::open`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when the session cannot be opened.
+    #[doc(hidden)]
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.open(runtime, registry, options).await
+    }
+}
+
+tokio::task_local! {
+    static HUB_OPEN: ();
+}
+
+/// Runs a hub open so custom [`open_bounded`] drivers return the raw session
+/// and the hub applies the single bounded wrapper.
+pub(crate) async fn hub_open<F: Future>(future: F) -> F::Output {
+    HUB_OPEN.scope((), future).await
 }
 
 /// Admits options, applies the shared timeout and wraps the returned session.
 ///
 /// Custom [`Driver`] implementations can use this helper from their [`Driver::open`].
+/// When the hub opens the session it owns the single bounded wrapper, so this
+/// helper returns the raw session instead.
 ///
 /// # Errors
 ///
@@ -1804,6 +1949,9 @@ where
     F: FnOnce(SessionOptions) -> Fut,
     Fut: Future<Output = Result<Box<dyn Session>, Refused>>,
 {
+    if HUB_OPEN.try_with(|()| ()).is_ok() {
+        return raw(options).await;
+    }
     let timeout = admit(driver, &options)?;
     let session = raw(options).await?;
     Ok(bound_session(session, timeout))
@@ -1853,6 +2001,16 @@ pub trait Session: Send + Sync {
     /// Returns the session's deterministic refusal when the protocol read fails.
     async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
         Ok(None)
+    }
+    /// Switches the model of an open session in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNSUPPORTED` when the session cannot switch models in place,
+    /// or a deterministic refusal when the switch is rejected.
+    async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+        let _ = selection;
+        Err(Refusal::Unsupported.into())
     }
     /// Returns PureReasoning-scoped seal and attestation support levels.
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -2022,6 +2180,8 @@ mod tests {
         structured_shot: StructuredShotSupport,
         model_selection: bool,
         model_provider: bool,
+        reasoning_effort: bool,
+        service_tier: bool,
     }
 
     #[async_trait]
@@ -2052,6 +2212,14 @@ mod tests {
 
         fn supports_model_provider(&self) -> bool {
             self.model_provider
+        }
+
+        fn supports_reasoning_effort(&self) -> bool {
+            self.reasoning_effort
+        }
+
+        fn supports_service_tier(&self) -> bool {
+            self.service_tier
         }
 
         async fn probe(
@@ -2085,6 +2253,8 @@ mod tests {
             structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             model_selection: true,
             model_provider: false,
+            reasoning_effort: false,
+            service_tier: false,
         };
         let selected = SessionOptions::new(".").with_model(Some(
             ModelSelection::new("model-1").with_provider(Some("openai".to_owned())),
@@ -2107,6 +2277,79 @@ mod tests {
         assert_eq!(
             validate_admission(&capable, &invalid)
                 .expect_err("invalid provider id")
+                .code,
+            Refusal::InvalidInput
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_and_service_tier_require_capability_and_safe_values() {
+        let base = ProfileStub {
+            declared: super::super::Capabilities {
+                streaming: true,
+                cancel: true,
+                ..super::super::Capabilities::default()
+            },
+            pure_reasoning: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+            structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            model_selection: true,
+            model_provider: false,
+            reasoning_effort: false,
+            service_tier: false,
+        };
+        let effort = SessionOptions::new(".").with_model(Some(
+            ModelSelection::new("model-1").with_reasoning_effort(Some("high".to_owned())),
+        ));
+        assert_eq!(
+            validate_admission(&base, &effort)
+                .expect_err("unsupported reasoning effort")
+                .code,
+            Refusal::Unsupported
+        );
+        let tier = SessionOptions::new(".").with_model(Some(
+            ModelSelection::new("model-1").with_service_tier(Some("priority".to_owned())),
+        ));
+        assert_eq!(
+            validate_admission(&base, &tier)
+                .expect_err("unsupported service tier")
+                .code,
+            Refusal::Unsupported
+        );
+        let capable = ProfileStub {
+            reasoning_effort: true,
+            service_tier: true,
+            ..base
+        };
+        assert!(validate_admission(&capable, &effort).is_ok());
+        assert!(validate_admission(&capable, &tier).is_ok());
+        let bad_effort = SessionOptions::new(".").with_model(Some(
+            ModelSelection::new("model-1").with_reasoning_effort(Some("bad effort".to_owned())),
+        ));
+        assert_eq!(
+            validate_admission(&capable, &bad_effort)
+                .expect_err("invalid reasoning effort")
+                .code,
+            Refusal::InvalidInput
+        );
+        let bad_tier = SessionOptions::new(".").with_model(Some(
+            ModelSelection::new("model-1").with_service_tier(Some("../tier".to_owned())),
+        ));
+        assert_eq!(
+            validate_admission(&capable, &bad_tier)
+                .expect_err("invalid service tier")
+                .code,
+            Refusal::InvalidInput
+        );
+        let pure = ProfileStub {
+            pure_reasoning: PureReasoningSupport::all(CapabilitySupport::Supported),
+            ..capable
+        };
+        let pure_model = SessionOptions::new(".")
+            .with_profile(SessionProfile::PureReasoning)
+            .with_model(Some(ModelSelection::new("model-1")));
+        assert_eq!(
+            validate_admission(&pure, &pure_model)
+                .expect_err("PureReasoning rejects model selection")
                 .code,
             Refusal::InvalidInput
         );
@@ -2175,6 +2418,8 @@ mod tests {
                 structured_shot,
                 model_selection: false,
                 model_provider: false,
+                reasoning_effort: false,
+                service_tier: false,
             };
             assert_eq!(driver.supported_profiles(), expected);
         }

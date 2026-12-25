@@ -707,6 +707,69 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
 }
 
 #[tokio::test]
+async fn host_auth_stderr_tail_is_classified_in_probe_open_and_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let executable = fixture.home.join("bin/dsh");
+    fs::remove_file(&executable).expect("remove fixture binary");
+    fs::write(
+        &executable,
+        "#!/bin/sh\n\
+for arg in \"$@\"; do\n\
+  if [ \"$arg\" = \"--dump-config\" ]; then\n\
+    printf '%s\\n' '- id: agent-default-model' '  config:' '    provider: fixture-provider' '    model: fixture-model'\n\
+    exit 0\n\
+  fi\n\
+done\n\
+printf '401 Unauthorized: API_KEY=sentinel-dsh-key /private/dsh/config.yml\\n' >&2\n\
+exit 1\n",
+    )
+    .expect("auth runtime script");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("script mode");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let expected = "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration or the caller environment";
+    let forbidden = [
+        "sentinel-dsh-key",
+        "API_KEY",
+        "/private/dsh",
+        "config.yml",
+        "Unauthorized",
+    ];
+    let error = DshDriver::default()
+        .probe(&runtime, &registry, SessionProfile::Agentic)
+        .await
+        .expect_err("probe auth refusal");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_eq!(error.message, expected);
+    assert_error_chain_redacted(&error, &forbidden);
+
+    let dir = fixture.run_dir("auth-stderr");
+    let session = DshDriver::default()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open DSH session");
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("turn auth refusal");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_eq!(error.message, expected);
+    assert_error_chain_redacted(&error, &forbidden);
+}
+
+#[tokio::test]
 async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir() {
     let _lock = lock_env();
     let fixture = Fixture::new();
@@ -2038,4 +2101,40 @@ async fn pure_reasoning_and_missing_runtime_refuse_without_disturbing_session() 
         Err(error) => error,
     };
     assert_eq!(error.code, Refusal::UnknownRuntime);
+}
+
+#[tokio::test]
+async fn prompt_dispatched_tracks_prompt_send_boundary() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture
+        .open(&registry, &runtime, "wrong-prompt-shape")
+        .await;
+    let mut recorder = Recorder::default();
+    let preflight = session
+        .turn(
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "unsupported".to_owned(),
+                json!({"type": "object"}),
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect_err("structured shot is unsupported");
+    assert_eq!(preflight.code, Refusal::Unsupported);
+    assert!(!preflight.prompt_dispatched);
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("bad prompt receipt refuses");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(error.prompt_dispatched);
+    let _ = session.close().await;
 }
