@@ -845,6 +845,17 @@ fn parse_token_count(value: &str) -> Option<u64> {
     Some(total as u64)
 }
 
+fn utf16_column_byte_offset(line: &str, column: usize) -> usize {
+    let mut units = 0;
+    for (byte, ch) in line.char_indices() {
+        if units >= column {
+            return byte;
+        }
+        units += ch.len_utf16();
+    }
+    line.len()
+}
+
 fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
     let text = decode_cli_text(output, "pi catalog output is not UTF-8")?;
     let mut columns: Option<Vec<(usize, &str)>> = None;
@@ -861,7 +872,13 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         }
         saw_content = true;
         let Some(header) = columns.as_ref() else {
-            let tokens = token_positions(line);
+            let tokens: Vec<(usize, &str)> = token_positions(line)
+                .into_iter()
+                .map(|(byte, token)| {
+                    let column = line[..byte].chars().map(char::len_utf16).sum();
+                    (column, token)
+                })
+                .collect();
             let labels: Vec<&str> = tokens.iter().map(|(_, token)| *token).collect();
             let expected = [
                 "provider", "model", "context", "max-out", "thinking", "images",
@@ -878,15 +895,15 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             let Some((start, _)) = header.get(position) else {
                 return "";
             };
+            let start = utf16_column_byte_offset(line, *start);
             let end = header
                 .get(position + 1)
-                .map(|(next, _)| *next)
-                .unwrap_or(line.len())
-                .min(line.len());
-            if *start >= line.len() || end <= *start {
+                .map(|(next, _)| utf16_column_byte_offset(line, *next))
+                .unwrap_or(line.len());
+            if start >= line.len() || end <= start {
                 return "";
             }
-            line.get(*start..end).unwrap_or("").trim()
+            line.get(start..end).unwrap_or("").trim()
         };
         let provider = field(0);
         let model_id = field(1);
@@ -1517,6 +1534,57 @@ bad model - Bad\n";
         assert_eq!(model.max_output_tokens, Some(384_000));
         assert_eq!(model.capabilities, vec!["reasoning"]);
         assert!(model.input_modalities.is_empty());
+    }
+
+    #[test]
+    fn parse_pi_list_models_handles_cjk_and_wide_columns() {
+        let output = "provider       model                     context  max-out  thinking  images\n\
+深度求索           deepseek-flash            1M       384K     yes       yes   \n\
+deepseek       中文模型                      204.8K   131.1K   no        no    \n\
+moonshotai     模型-🚀-v1                  1.0M     1.0M     yes       no    \n";
+        let providers = parse_pi_list_models(output.as_bytes()).expect("pi cjk table");
+        assert_eq!(
+            providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["深度求索", "deepseek", "moonshotai"]
+        );
+        let cjk_provider = &providers[0].models[0];
+        assert_eq!(cjk_provider.model_id, "deepseek-flash");
+        assert_eq!(cjk_provider.context_window, Some(1_000_000));
+        assert_eq!(cjk_provider.max_output_tokens, Some(384_000));
+        assert_eq!(cjk_provider.capabilities, vec!["reasoning"]);
+        assert_eq!(cjk_provider.input_modalities, vec!["image"]);
+        let cjk_model = &providers[1].models[0];
+        assert_eq!(cjk_model.model_id, "中文模型");
+        assert_eq!(cjk_model.context_window, Some(204_800));
+        assert_eq!(cjk_model.max_output_tokens, Some(131_100));
+        assert!(cjk_model.capabilities.is_empty());
+        assert!(cjk_model.input_modalities.is_empty());
+        let wide_model = &providers[2].models[0];
+        assert_eq!(wide_model.model_id, "模型-🚀-v1");
+        assert_eq!(wide_model.context_window, Some(1_000_000));
+        assert_eq!(wide_model.capabilities, vec!["reasoning"]);
+        assert!(wide_model.input_modalities.is_empty());
+    }
+
+    #[test]
+    fn parse_pi_list_models_handles_empty_and_malformed_wide_rows() {
+        let header = "provider       model                     context  max-out  thinking  images\n";
+        let providers = parse_pi_list_models(
+            format!(
+                "{header}深\n\
+deepseek       \n\
+abcdefghijklmn🚀                \n"
+            )
+            .as_bytes(),
+        )
+        .expect("malformed rows stay structurally parseable");
+        assert_eq!(providers.len(), 3);
+        assert_eq!(providers[0].id, "深");
+        assert_eq!(providers[0].models[0].model_id, "");
+        assert_eq!(providers[1].id, "deepseek");
+        assert_eq!(providers[1].models[0].model_id, "");
+        assert_eq!(providers[2].id, "abcdefghijklmn🚀");
+        assert_eq!(providers[2].models[0].model_id, "");
     }
 
     #[test]

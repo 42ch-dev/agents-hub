@@ -178,7 +178,7 @@ fn cancelled_precedence_retains_survivor_evidence() {
     let defaults = ReclaimBudget::default();
     assert_eq!(defaults.term_grace, Duration::from_secs(2));
     assert_eq!(defaults.kill_grace, Duration::from_millis(500));
-    assert_eq!(defaults.poll, Duration::from_millis(1));
+    assert_eq!(defaults.poll, Duration::from_millis(10));
 }
 
 #[tokio::test]

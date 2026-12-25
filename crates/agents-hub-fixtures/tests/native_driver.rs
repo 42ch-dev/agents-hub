@@ -519,7 +519,7 @@ async fn host_auth_cache_tracks_successful_turn() {
 }
 
 #[tokio::test]
-async fn delayed_model_list_and_thread_start_complete_handshake() {
+async fn delayed_thread_start_completes_handshake_without_model_list() {
     let _lock = lock_env();
     for plan in ["delayed-handshake", "delayed-thread-start"] {
         let fixture = Fixture::new(plan);
@@ -528,7 +528,7 @@ async fn delayed_model_list_and_thread_start_complete_handshake() {
         let session = open_handshake(&fixture).await.expect("delayed handshake");
         assert!(started.elapsed() < Duration::from_secs(10), "plan {plan}");
         let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
-        assert_eq!(requests.matches("model/list").count(), 1, "plan {plan}");
+        assert_eq!(requests.matches("model/list").count(), 0, "plan {plan}");
         assert_eq!(requests.matches("thread/start").count(), 1, "plan {plan}");
         session.close().await.expect("close");
         assert_no_group_members(fixture_pid(&fixture)).await;
@@ -1210,30 +1210,29 @@ async fn assert_probe_failure_reclaims(
 #[tokio::test]
 async fn handshake_request_timeouts_reclaim_and_do_not_retry_thread_start() {
     let _lock = lock_env();
-    for plan in ["model-list-timeout", "thread-start-timeout"] {
-        let fixture = Fixture::new(plan);
-        let _env = FixtureEnv::set(&fixture, plan);
-        let started = std::time::Instant::now();
-        let error = tokio::time::timeout(Duration::from_secs(12), open_handshake(&fixture))
-            .await
-            .expect("handshake stayed within combined budget")
-            .err()
-            .expect("handshake must time out");
-        assert_eq!(error.code, Refusal::Timeout, "plan {plan}");
-        assert!(
-            started.elapsed() >= Duration::from_secs(5),
-            "request timed out before its bound: {plan}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(10), "plan {plan}");
-        let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
-        assert_eq!(requests.matches("model/list").count(), 1, "plan {plan}");
-        assert_eq!(
-            requests.matches("thread/start").count(),
-            if plan == "model-list-timeout" { 0 } else { 1 },
-            "ambiguous start must not be retried: {plan}"
-        );
-        assert_no_group_members(fixture_pid(&fixture)).await;
-    }
+    let plan = "thread-start-timeout";
+    let fixture = Fixture::new(plan);
+    let _env = FixtureEnv::set(&fixture, plan);
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(12), open_handshake(&fixture))
+        .await
+        .expect("handshake stayed within combined budget")
+        .err()
+        .expect("handshake must time out");
+    assert_eq!(error.code, Refusal::Timeout, "plan {plan}");
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "request timed out before its bound: {plan}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10), "plan {plan}");
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("model/list").count(), 0, "plan {plan}");
+    assert_eq!(
+        requests.matches("thread/start").count(),
+        1,
+        "ambiguous start must not be retried: {plan}"
+    );
+    assert_no_group_members(fixture_pid(&fixture)).await;
 }
 
 #[tokio::test]
@@ -2753,7 +2752,7 @@ async fn resume_uses_thread_resume_with_token_and_skips_thread_start() {
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
     assert_eq!(requests.matches("thread/resume").count(), 1);
     assert_eq!(requests.matches("thread/start").count(), 0);
-    assert_eq!(requests.matches("model/list").count(), 1);
+    assert_eq!(requests.matches("model/list").count(), 0);
     let params = params_witness(&fixture.home.join("requests.thread-resume"));
     assert_eq!(params["threadId"], token);
     assert_eq!(params["cwd"], fixture.home.to_string_lossy().as_ref());

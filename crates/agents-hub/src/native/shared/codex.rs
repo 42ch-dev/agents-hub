@@ -490,17 +490,6 @@ pub(crate) async fn spawn_connected(
 
         read_host_auth(&mut client).await?;
 
-        tokio::time::timeout(
-            HANDSHAKE_REQUEST_BUDGET,
-            client.request::<_, ModelListResponse>(
-                codex_codes::protocol::methods::MODEL_LIST,
-                &ModelListParams::default(),
-            ),
-        )
-        .await
-        .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(sdk_error)?;
-
         let effective_model = model;
 
         // A timed-out start or resume may already have created/loaded a thread, so

@@ -142,6 +142,7 @@ pub(crate) fn valid_program(program: &str) -> bool {
         || program == "."
         || program == ".."
         || program.contains('\0')
+        || program.contains('\\')
     {
         return false;
     }

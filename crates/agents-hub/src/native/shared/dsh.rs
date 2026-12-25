@@ -42,6 +42,7 @@ const DUMP_CONFIG_BUDGET: Duration = Duration::from_secs(10);
 const DUMP_CONFIG_MAX_STDOUT_BYTES: usize = 1024 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 4096;
 const STDERR_DRAIN_BUDGET: Duration = Duration::from_secs(2);
+const STDERR_CLASSIFY_BUDGET: Duration = Duration::from_millis(100);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
@@ -776,6 +777,7 @@ struct Client {
     incoming: mpsc::Receiver<Incoming>,
     reader: JoinHandle<()>,
     stderr_task: Option<JoinHandle<()>>,
+    stderr_tail: Arc<std::sync::Mutex<StderrTail>>,
     timeouts: ClientTimeouts,
     next_id: u64,
     notifications: std::collections::VecDeque<(deepseek_harness_sdk::Notification, usize)>,
@@ -786,10 +788,12 @@ struct Client {
 }
 
 impl Client {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         stdout: ChildStdout,
         stdin: ChildStdin,
         stderr_task: JoinHandle<()>,
+        stderr_tail: Arc<std::sync::Mutex<StderrTail>>,
         timeouts: ClientTimeouts,
         session_id: impl Into<String>,
         provider: impl Into<String>,
@@ -821,6 +825,7 @@ impl Client {
             incoming: rx,
             reader,
             stderr_task: Some(stderr_task),
+            stderr_tail,
             timeouts,
             next_id: 0,
             notifications: std::collections::VecDeque::new(),
@@ -833,6 +838,29 @@ impl Client {
 
     async fn stop_stderr(&mut self) {
         stop_stderr_task(self.stderr_task.take()).await;
+    }
+
+    async fn classify_error(&mut self, error: Refused) -> Refused {
+        if error.code != Refusal::ProtocolError {
+            return error;
+        }
+        if let Some(mut task) = self.stderr_task.take()
+            && tokio::time::timeout(STDERR_CLASSIFY_BUDGET, &mut task)
+                .await
+                .is_err()
+        {
+            self.stderr_task = Some(task);
+        }
+        if self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_auth_failure()
+        {
+            host_auth_unavailable(DriverId::Dsh)
+        } else {
+            error
+        }
     }
 
     async fn write(
@@ -871,13 +899,20 @@ impl Client {
             self.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET)
         };
         let deadline = Instant::now() + timeout;
-        let id = self.write(method, params, deadline).await?;
-        tokio::time::timeout(
+        let id = match self.write(method, params, deadline).await {
+            Ok(id) => id,
+            Err(error) => return Err(self.classify_error(error).await),
+        };
+        match tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
             self.await_response(id, capture_notifications),
         )
         .await
-        .map_err(|_| refused(Refusal::Timeout, "DSH request deadline elapsed"))?
+        {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(self.classify_error(error).await),
+            Err(_) => Err(refused(Refusal::Timeout, "DSH request deadline elapsed")),
+        }
     }
 
     async fn await_response(
@@ -1003,7 +1038,7 @@ impl Client {
                 }
             }
             Some(Incoming::Closed) | None => Ok(None),
-            Some(Incoming::Failed(error)) => Err(error),
+            Some(Incoming::Failed(error)) => Err(self.classify_error(error).await),
         }
     }
 }
@@ -1103,12 +1138,13 @@ async fn spawn_connected(
         })?;
     let (tree, pipes) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-    let stderr_task = tokio::spawn(drain_stderr(stderr, stderr_tail));
+    let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail)));
     Ok(Connected {
         client: Client::new(
             pipes.stdout,
             pipes.stdin,
             stderr_task,
+            stderr_tail,
             timeouts,
             session_id,
             resolved_provider,
@@ -1495,9 +1531,11 @@ async fn run_turn(
     let mut receipt_seen = false;
     loop {
         let Some(notification) = client.next_event().await? else {
-            return Err(protocol_error(
-                "DSH transport closed before turn completion",
-            ));
+            return Err(client
+                .classify_error(protocol_error(
+                    "DSH transport closed before turn completion",
+                ))
+                .await);
         };
         match notification.method.as_str() {
             "session.event" => {
@@ -2347,6 +2385,7 @@ EOF
             client_child.stdout.take().expect("client stdout"),
             client_child.stdin.take().expect("client stdin"),
             stderr_task,
+            Arc::new(std::sync::Mutex::new(StderrTail::default())),
             client_timeouts(Timeouts::default()),
             mint_session_id().expect("session id"),
             "loopback",
@@ -2421,6 +2460,7 @@ EOF
             incoming: rx,
             reader: tokio::spawn(async {}),
             stderr_task: None,
+            stderr_tail: Arc::new(std::sync::Mutex::new(StderrTail::default())),
             timeouts: client_timeouts(Timeouts::default()),
             next_id: 0,
             notifications: std::collections::VecDeque::new(),
