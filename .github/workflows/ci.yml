@@ -436,12 +436,12 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      NSH_VERSION: "v0.10.1"
+      NSH_VERSION: "v0.11.0"
       # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
       # `nsh-linux-x86_64.tar.gz.sha256` asset next to it. The downloaded bytes
       # must match this file before anything is extracted, so a re-tagged or
       # altered release fails the lane instead of running.
-      NSH_ARCHIVE_SHA256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6"
+      NSH_ARCHIVE_SHA256: "518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -696,8 +696,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      NSH_VERSION: "v0.10.1"
-      NSH_ARCHIVE_SHA256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6"
+      NSH_VERSION: "v0.11.0"
+      NSH_ARCHIVE_SHA256: "518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

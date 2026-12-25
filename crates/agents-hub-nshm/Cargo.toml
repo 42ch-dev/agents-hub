@@ -30,12 +30,12 @@ all-drivers = ["acp", "claude", "codex", "dsh", "omp-rpc", "omp-structured-shot"
 [dependencies]
 agents-hub.workspace = true
 async-trait.workspace = true
-nsh-core = "0.10.1"
+nsh-core = "0.11.0"
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 agents-hub-dev = { path = "../agents-hub-dev" }
-nsh-core = { version = "0.10.1", features = ["declarations"] }
+nsh-core = { version = "0.11.0", features = ["declarations"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
