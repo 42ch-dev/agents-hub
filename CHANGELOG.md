@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0-rc.1] - 2026-12-25
+
+### Dependencies
+
+- **deps:** Upgrade NSH to 0.11.0 ([#82](https://github.com/42ch-dev/agents-hub/pull/82))
+- **deps:** Bump claude-codes from 2.1.357 to 2.1.358 ([#85](https://github.com/42ch-dev/agents-hub/pull/85))
+
+### Workbench and examples
+
+- **workbench:** Repair Workbench UX and align docs with v0.4 contracts ([#87](https://github.com/42ch-dev/agents-hub/pull/87))
+
+### agents-hub
+
+- **kernel:** Core fixes, safety hardening and v0.4.0 Rust core contracts ([#84](https://github.com/42ch-dev/agents-hub/pull/84))
+- **kernel:** Restore Windows build, accept "/" in set_model, and restore NSHM payload fidelity ([#88](https://github.com/42ch-dev/agents-hub/pull/88))
+
+### agents-hub-nshm
+
+- **nshm:** NSHM P0 fixes, v0.4.0 contract exposure, breaking DX upgrade and example refresh ([#86](https://github.com/42ch-dev/agents-hub/pull/86))
+
 ## [0.3.0] - 2026-12-24
 
 ### Breaking
