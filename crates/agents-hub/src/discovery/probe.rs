@@ -251,7 +251,8 @@ impl Frame {
 /// Falls back to `/bin/sh` when the configured user shell is missing,
 /// unsupported, relative, or untrusted. A trusted user shell that runs but
 /// fails its batch is reported as [`ShellAnswer::Failed`] without a `/bin/sh`
-/// fallback.
+/// fallback. `sh` (user-configured or `/bin/sh` fallback) uses `-c` because
+/// POSIX sh/dash does not support `-l`; Bash, Zsh and Fish use `-lic`.
 pub(crate) async fn probe(
     commands: &[String],
     env: &ProbeEnv,
@@ -311,7 +312,7 @@ async fn run_batch(
         Err(failure) => return ShellAnswer::Failed(failure),
     };
     let script = script_for(shell, commands, &frame);
-    let args: Vec<OsString> = if fallback {
+    let args: Vec<OsString> = if fallback || shell == ProbeShell::Sh {
         vec!["-c".into(), script.into()]
     } else {
         ProbeShell::login_args(&script)
@@ -1110,7 +1111,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn user_sh_shell_uses_login_args_while_fallback_uses_dash_c() {
+    async fn user_sh_shell_and_fallback_both_use_dash_c() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let shell = dir.path().join("sh");
         let marker = dir.path().join("marker");
@@ -1127,7 +1128,7 @@ mod tests {
         env.shell = shell;
         let answers = probe(&commands(), &env, &Supervisor::new()).await;
         assert_eq!(answers.len(), 1, "{answers:?}");
-        assert_eq!(fs::read_to_string(&marker).expect("marker"), "-lic");
+        assert_eq!(fs::read_to_string(&marker).expect("marker"), "-c");
 
         let fallback_marker = dir.path().join("fallback-marker");
         let program = dir.path().join("fallback-recorder");
