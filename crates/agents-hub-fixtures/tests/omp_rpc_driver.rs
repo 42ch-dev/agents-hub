@@ -2804,8 +2804,8 @@ async fn non_reading_peer_bounds_prompt_write_and_reclaims_tree() {
         .expect_err("non-reading peer must hit the write deadline");
     assert_eq!(error.code, Refusal::Timeout);
     assert!(
-        !error.prompt_dispatched,
-        "prompt line was never fully written"
+        error.prompt_dispatched,
+        "partial prompt bytes reached the pipe before the deadline"
     );
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -2854,8 +2854,8 @@ async fn stalled_prompt_write_can_be_cancelled_and_retires_transport() {
         .expect_err("cancelled turn refuses");
     assert_eq!(error.code, Refusal::Cancelled);
     assert!(
-        !error.prompt_dispatched,
-        "prompt line was never fully written"
+        error.prompt_dispatched,
+        "partial prompt bytes reached the pipe before cancel"
     );
     assert!(run_dirs(&dir).is_empty());
     let proof = session.close().await.expect("close");

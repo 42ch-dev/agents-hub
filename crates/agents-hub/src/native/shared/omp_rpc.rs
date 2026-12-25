@@ -1372,21 +1372,30 @@ async fn write_line(
     let Some(stdin) = stdin.as_mut() else {
         return Err(protocol_error("omp RPC stdin is closed"));
     };
-    let mut bytes = line.as_bytes();
+    let bytes = line.as_bytes();
+    let mut written = 0usize;
     let sleep = tokio::time::sleep(deadline.saturating_duration_since(Instant::now()));
     tokio::pin!(sleep);
-    while !bytes.is_empty() {
+    while written < bytes.len() {
+        let body = prompt && written > 0;
         tokio::select! {
             biased;
             _ = cancel_notify.notified() => {
                 if cancel_requested.load(Ordering::Acquire) {
-                    return Err(Refused::from(Refusal::Cancelled));
+                    return Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(body));
                 }
             }
-            _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
-            result = stdin.write_all(bytes) => {
-                result.map_err(|_| protocol_error("omp RPC write failed"))?;
-                bytes = &[];
+            _ = &mut sleep => {
+                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(body));
+            }
+            result = stdin.write(&bytes[written..]) => {
+                let accepted = result.map_err(|_| {
+                    protocol_error("omp RPC write failed").with_prompt_dispatched(body)
+                })?;
+                if accepted == 0 {
+                    return Err(protocol_error("omp RPC write failed").with_prompt_dispatched(body));
+                }
+                written += accepted;
             }
         }
     }
@@ -3087,6 +3096,38 @@ mod tests {
         .expect_err("cancel before write must refuse");
         assert_eq!(error.code, Refusal::Cancelled);
         assert!(!error.prompt_dispatched);
+        let _ = child.kill().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_line_partial_body_timeout_reports_dispatched() {
+        let cancel_requested = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fixture");
+        let mut stdin = child.stdin.take();
+        let line = format!("{{\"blob\":\"{}\"}}", "x".repeat(1024 * 1024));
+        let error = super::write_line(
+            &mut stdin,
+            &line,
+            std::time::Instant::now() + std::time::Duration::from_millis(200),
+            &cancel_requested,
+            &cancel_notify,
+            true,
+        )
+        .await
+        .expect_err("pipe-full body write must time out");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(
+            error.prompt_dispatched,
+            "partial body prefix reached the pipe before the deadline"
+        );
         let _ = child.kill().await;
     }
 }

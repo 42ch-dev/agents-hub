@@ -322,6 +322,7 @@ fn new_session(stdin: ChildStdin, process: Process, timeouts: Timeouts) -> PiRpc
         closed: AtomicBool::new(false),
         active: AtomicBool::new(false),
         cancel_requested: AtomicBool::new(false),
+        prompt_dispatched: AtomicBool::new(false),
         cancel_complete: AsyncMutex::new(None),
         pending_abort: AsyncMutex::new(Vec::new()),
         turning: AsyncMutex::new(()),
@@ -1183,7 +1184,8 @@ pub struct PiRpcSession {
     closed: AtomicBool,
     active: AtomicBool,
     cancel_requested: AtomicBool,
-    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
+    prompt_dispatched: AtomicBool,
+    cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
     pending_abort: AsyncMutex<Vec<String>>,
     turning: AsyncMutex<()>,
     close_notify: Notify,
@@ -1429,7 +1431,6 @@ impl PiRpcSession {
         let Some(process) = guard.as_mut() else {
             return Err(protocol_error("pi RPC process is not running"));
         };
-        let dispatched = AtomicBool::new(false);
         tokio::select! {
             result = send_prompt(
                 &self.stdin,
@@ -1439,10 +1440,10 @@ impl PiRpcSession {
                 &prompt,
                 sink,
                 self.timeouts,
-                &dispatched,
+                &self.prompt_dispatched,
             ) => result,
             () = self.close_notify.notified() => Err(Refused::from(Refusal::HandleClosed)
-                .with_prompt_dispatched(dispatched.load(Ordering::Acquire))),
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
         }
     }
 
@@ -1457,7 +1458,12 @@ impl PiRpcSession {
         let _ = self.stdin.lock().await.take();
         let process = self.process.lock().await.take();
         let Some(process) = process else {
-            *self.cancel_complete.lock().await = Some(Err(error.code));
+            *self.cancel_complete.lock().await = Some(Err(Refused {
+                code: error.code,
+                message: error.message.clone(),
+                source: None,
+                prompt_dispatched: error.prompt_dispatched,
+            }));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
             return;
@@ -1471,10 +1477,15 @@ impl PiRpcSession {
         self.close_shared.complete(proof.clone());
         self.closed.store(true, Ordering::Release);
         let reclaim = ensure_reclaimed(&proof);
-        let cancel_result = match &reclaim {
-            Err(reclaim) => Err(reclaim.code),
+        let cancel_result = match reclaim {
+            Err(reclaim) => Err(reclaim.with_prompt_dispatched(error.prompt_dispatched)),
             Ok(()) if cancelled => Ok(()),
-            Ok(()) => Err(error.code),
+            Ok(()) => Err(Refused {
+                code: error.code,
+                message: error.message.clone(),
+                source: None,
+                prompt_dispatched: error.prompt_dispatched,
+            }),
         };
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
@@ -1549,6 +1560,7 @@ impl Session for PiRpcSession {
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
         self.cancel_requested.store(false, Ordering::Release);
+        self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
         let result = self.run_turn(prompt, sink).await;
@@ -1557,7 +1569,10 @@ impl Session for PiRpcSession {
                 let cancel_result = if self.cancel_requested.load(Ordering::Acquire)
                     && outcome.stop != StopReason::Cancelled
                 {
-                    Some(Err(Refusal::ProtocolError))
+                    Some(Err(Refused::from(Refusal::ProtocolError)
+                        .with_prompt_dispatched(
+                            self.prompt_dispatched.load(Ordering::Acquire),
+                        )))
                 } else {
                     Some(Ok(()))
                 };
@@ -1597,23 +1612,26 @@ impl Session for PiRpcSession {
         {
             self.pending_abort.lock().await.retain(|value| value != &id);
             self.cancel_requested.store(false, Ordering::Release);
-            return Err(error);
+            return Err(
+                error.with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))
+            );
         }
         let deadline = Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
-            if let Some(result) = *self.cancel_complete.lock().await {
-                return result.map_err(Refused::from);
+            if let Some(result) = self.cancel_complete.lock().await.take() {
+                return result;
             }
+            let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
             if !self.active.load(Ordering::Acquire) {
                 return if self.closed.load(Ordering::Acquire) {
-                    Err(Refused::from(Refusal::HandleClosed))
+                    Err(Refused::from(Refusal::HandleClosed).with_prompt_dispatched(dispatched))
                 } else {
-                    Err(Refused::from(Refusal::Timeout))
+                    Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched))
                 };
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(Refused::from(Refusal::Timeout));
+                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -1889,6 +1907,7 @@ done
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             pending_abort: AsyncMutex::new(Vec::new()),
             turning: AsyncMutex::new(()),
@@ -1898,6 +1917,57 @@ done
             process: AsyncMutex::new(None),
             close_shared: Arc::new(CloseShared::new()),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_timeout_and_stored_outcome_report_dispatched_prompt() {
+        let spawn_stub = || {
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 10"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn fixture");
+            let stdin = child.stdin.take().expect("fixture stdin");
+            (child, stdin)
+        };
+
+        let (mut child, stdin) = spawn_stub();
+        let session = test_session();
+        *session.stdin.lock().await = Some(stdin);
+        session.active.store(true, Ordering::Release);
+        session.prompt_dispatched.store(true, Ordering::Release);
+        let error = session
+            .cancel()
+            .await
+            .expect_err("unsettled abort must time out");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(
+            error.prompt_dispatched,
+            "cancel timeout lost the dispatched prompt flag"
+        );
+        let _ = child.kill().await;
+
+        let (mut child, stdin) = spawn_stub();
+        let session = test_session();
+        *session.stdin.lock().await = Some(stdin);
+        session.active.store(true, Ordering::Release);
+        session.prompt_dispatched.store(true, Ordering::Release);
+        *session.cancel_complete.lock().await = Some(Err(
+            Refused::from(Refusal::ProtocolError).with_prompt_dispatched(true)
+        ));
+        let error = session
+            .cancel()
+            .await
+            .expect_err("stored cancel failure must surface");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(
+            error.prompt_dispatched,
+            "stored cancel outcome lost the dispatched prompt flag"
+        );
+        let _ = child.kill().await;
     }
 
     #[tokio::test]

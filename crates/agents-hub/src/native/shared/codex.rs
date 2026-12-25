@@ -1144,9 +1144,7 @@ impl Session for CodexSession {
                 };
                 *self.cancel_outcome.lock().await = Some(cancel_result);
                 self.cancel_done.notify_one();
-                return Err(
-                    Refused::from(Refusal::Cancelled).with_prompt_dispatched(prompt_dispatched)
-                );
+                return Ok(cancelled_outcome());
             }
         };
         let result = {

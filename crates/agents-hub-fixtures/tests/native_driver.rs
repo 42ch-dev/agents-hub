@@ -2632,7 +2632,7 @@ async fn timeout_during_turn_start_reclaims_submitted_turn() {
 }
 
 #[tokio::test]
-async fn timeout_before_prompt_dispatch_reports_not_dispatched() {
+async fn timeout_before_prompt_dispatch_defaults_to_dispatched() {
     let _lock = lock_env();
     let fixture = Fixture::new("withhold-ephemeral-thread-start");
     let _env = FixtureEnv::set(&fixture, "withhold-ephemeral-thread-start");
@@ -2666,13 +2666,107 @@ async fn timeout_before_prompt_dispatch_reports_not_dispatched() {
         .expect_err("pre-dispatch timeout must not succeed");
     assert_eq!(error.code, Refusal::Timeout);
     assert!(
-        !error.prompt_dispatched,
-        "turn/start was never sent before the hub timeout"
+        error.prompt_dispatched,
+        "cancelled startup outcome defaults to dispatched at the hub deadline"
     );
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert_eq!(requests.matches("thread/start").count(), 2);
     assert_eq!(requests.matches("turn/start").count(), 0);
     assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
+async fn startup_cancel_returns_cancelled_outcome() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("withhold-turn-start");
+    let _env = FixtureEnv::set(&fixture, "withhold-turn-start");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = Arc::new(
+        fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(PermissionMode::DenyAll),
+            )
+            .await
+            .expect("open direct codex session"),
+    );
+    let mut recorder = Recorder::default();
+    let turn_session = Arc::clone(&session);
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "withheld".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    session.cancel().await.expect("startup cancel");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("turn settles")
+        .expect("join turn")
+        .expect("startup cancel returns cancelled outcome");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    assert_eq!(outcome.usage, None);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("turn/start").count(), 1);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+    session.close().await.expect("close retains reclaim proof");
+}
+
+#[tokio::test]
+async fn startup_cancel_before_dispatch_returns_cancelled_outcome() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("withhold-ephemeral-thread-start");
+    let _env = FixtureEnv::set(&fixture, "withhold-ephemeral-thread-start");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = Arc::new(
+        fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_profile(SessionProfile::StructuredShot)
+                    .with_permission_mode(PermissionMode::DenyAll),
+            )
+            .await
+            .expect("open direct codex session"),
+    );
+    let mut recorder = Recorder::default();
+    let turn_session = Arc::clone(&session);
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::StructuredShot(
+                    StructuredShotTask::new(
+                        "withheld".to_owned(),
+                        serde_json::json!({"type": "object"}),
+                    )
+                    .with_instructions(Some("instructions".to_owned())),
+                ),
+                &mut recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    session.cancel().await.expect("startup cancel");
+    let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("turn settles")
+        .expect("join turn")
+        .expect("startup cancel returns cancelled outcome");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("turn/start").count(), 0);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+    session.close().await.expect("close retains reclaim proof");
 }
 
 #[tokio::test]
