@@ -136,7 +136,8 @@ to branch on `refusal.code === "UNSUPPORTED"`, then fall back by tier:
 
 `ModelCatalogView.providers` rows (`ProviderView`) expose `id`, `models`
 (`ModelView[]`), `kind` (`"real"` or `"host_managed"`), `displayName`, `providerType`,
-`baseUrl`, `isDefault`, and `canEdit`. `ModelView` entries carry `modelId`, `api`,
+`baseUrl`, `isDefault`, and `canEdit`. `ModelView` entries carry `modelId`,
+`provider?: string | null`, `api`,
 `baseUrl`, `displayName`, `description`, `isDefault`, `contextWindow`,
 `maxOutputTokens`, `capabilities`, `inputModalities`, `reasoningEfforts`,
 `defaultReasoningEffort`, `serviceTiers`, and `upgrade`. `defaultProvider` never

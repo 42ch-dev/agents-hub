@@ -537,7 +537,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `supports_reasoning_effort`/`supportsReasoningEffort` and
   `supports_service_tier`/`supportsServiceTier`; consumers read those flags rather
   than guessing from driver names. `Session::set_model` is validated by
-  `validate_model_switch` (`INVALID_INPUT` when a field fails `safe_catalog_name`)
+  `validate_model_switch` (`INVALID_INPUT` when `model_id` fails
+  `safe_catalog_model_id`, which accepts `/`-containing advertised model IDs as
+  exact identifiers, or when optional `provider`/`reasoning_effort`/`service_tier`
+  fails `safe_catalog_name`)
   and switches only `acp` and `pi-rpc`; other drivers return `UNSUPPORTED`.
 - **Zero kernel credential handling and caller-environment inheritance.** No
   production spawn calls `env_clear()` or filters names through an allowlist; a
