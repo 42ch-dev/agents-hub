@@ -311,7 +311,7 @@ async fn run_batch(
         Err(failure) => return ShellAnswer::Failed(failure),
     };
     let script = script_for(shell, commands, &frame);
-    let args: Vec<OsString> = if fallback || shell == ProbeShell::Sh {
+    let args: Vec<OsString> = if fallback {
         vec!["-c".into(), script.into()]
     } else {
         ProbeShell::login_args(&script)
@@ -1105,6 +1105,53 @@ mod tests {
         assert_eq!(
             fs::canonicalize(lines[1]).expect("canonical pwd"),
             fs::canonicalize(&env.home).expect("canonical home")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn user_sh_shell_uses_login_args_while_fallback_uses_dash_c() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let shell = dir.path().join("sh");
+        let marker = dir.path().join("marker");
+        fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .expect("write shell");
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).expect("set mode");
+        let mut env = probe_env(dir.path(), Duration::from_secs(5));
+        env.shell = shell;
+        let answers = probe(&commands(), &env, &Supervisor::new()).await;
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(fs::read_to_string(&marker).expect("marker"), "-lic");
+
+        let fallback_marker = dir.path().join("fallback-marker");
+        let program = dir.path().join("fallback-recorder");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nexit 0\n",
+                fallback_marker.display()
+            ),
+        )
+        .expect("write fallback program");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("set mode");
+        let _ = run_batch(
+            ProbeShell::Sh,
+            true,
+            &program,
+            &commands(),
+            &env,
+            &Supervisor::new(),
+        )
+        .await;
+        assert_eq!(
+            fs::read_to_string(&fallback_marker).expect("fallback marker"),
+            "-c"
         );
     }
 

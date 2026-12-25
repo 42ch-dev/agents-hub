@@ -1705,10 +1705,11 @@ impl Session for DshSession {
         drop(client);
         let cancelled_requested = self.cancel_requested.load(Ordering::Acquire);
         let closed_requested = self.closed.load(Ordering::Acquire);
-        let prompt_dispatched = result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.prompt_dispatched);
+        let prompt_dispatched = result.is_ok()
+            || result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.prompt_dispatched);
         let mut turn_result = result;
         let close_reason = match &turn_result {
             Ok(outcome) if outcome.stop == StopReason::Cancelled => Some(ReclaimReason::Cancelled),
@@ -2480,6 +2481,85 @@ EOF
             assert_eq!(session.reclaim_proof().await, Some(failed.clone()));
         }
         let _ = client_child;
+    }
+
+    #[cfg(unix)]
+    const CANCELLED_TURN_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        request = json.loads(line)
+    except ValueError:
+        continue
+    method = request.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": request.get("id"), "result": {"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "fixture"}}}), flush=True)
+    elif method == "session/prompt":
+        session_id = request.get("params", {}).get("sessionId", "")
+        print(json.dumps({"jsonrpc": "2.0", "id": request.get("id"), "result": {"messageId": "msg-1"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {"sessionId": session_id, "event": {"type": "agent/inbox/spliced", "data": {"inserted": [{"id": "msg-1"}]}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session.event", "params": {"sessionId": session_id, "event": {"type": "turn/end", "data": {"reason": {"kind": "cancelled"}}}}}), flush=True)
+"#;
+
+    #[cfg(unix)]
+    async fn reaped_tree(dir: &Path) -> ProcessTree {
+        use rustix::process::{Pid, WaitOptions, waitpid};
+
+        let spawned = Supervisor::new()
+            .spawn_isolated(SpawnSpec {
+                program: Path::new("/bin/sh"),
+                args: &["-c".into(), "exit 0".into()],
+                cwd: dir,
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .expect("spawn reclaim fixture");
+        let (tree, _stdio) = spawned.into_parts();
+        let pid = Pid::from_raw(tree.id().pid as i32).expect("fixture pid");
+        let _ = waitpid(Some(pid), WaitOptions::empty()).expect("reap fixture leader");
+        tree
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_marks_prompt_dispatched_when_reclaim_fails_after_successful_turn() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(dir.path(), "dsh-cancelled-turn", CANCELLED_TURN_SCRIPT);
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = DshDriver::new();
+        let model =
+            ModelSelection::new("fixture-model").with_provider(Some("fixture-provider".to_owned()));
+        let session = driver
+            .open_session(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path()).with_model(Some(model)),
+            )
+            .await
+            .expect("open session");
+        let original = session.tree.lock().await.take().expect("session tree");
+        *session.tree.lock().await = Some(reaped_tree(dir.path()).await);
+        let mut frames = Vec::new();
+        let result = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut frames,
+            )
+            .await;
+        let proof = reclaim_tree(original, ReclaimReason::Shutdown).await;
+        ensure_reclaimed(&proof).expect("reclaim original session tree");
+        let error = result.expect_err("failed reclaim after successful turn must refuse");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        assert!(error.prompt_dispatched);
     }
 
     #[cfg(unix)]

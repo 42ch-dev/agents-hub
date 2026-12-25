@@ -781,7 +781,8 @@ impl AgentsHub {
     /// Opens a session, runs one turn, and always closes the session.
     ///
     /// Returns the turn error if the turn fails and closing succeeds, the close
-    /// error if the turn succeeds and closing fails, or `(outcome, proof)`. If
+    /// error if the turn succeeds and closing fails, or `(outcome, proof)`. A
+    /// close error after a successful turn is marked as prompt-dispatched. If
     /// both the turn and close fail, the close error is returned with the turn
     /// error retained as message context and source.
     ///
@@ -800,7 +801,7 @@ impl AgentsHub {
         match (turn_result, close_result) {
             (Ok(outcome), Ok(proof)) => Ok((outcome, proof)),
             (Err(turn_error), Ok(_)) => Err(turn_error),
-            (Ok(_), Err(close_error)) => Err(close_error),
+            (Ok(_), Err(close_error)) => Err(close_error.with_prompt_dispatched(true)),
             (Err(turn_error), Err(mut close_error)) => {
                 close_error.prompt_dispatched |= turn_error.prompt_dispatched;
                 close_error.message = format!("{}; turn error: {turn_error}", close_error.message);
@@ -2578,10 +2579,12 @@ mod tests {
         assert!(map.contains_key(&(other, "acp".to_owned())));
     }
 
-    struct DoubleFailureSession;
+    struct CloseFailureSession {
+        turn_fails: bool,
+    }
 
     #[async_trait::async_trait]
-    impl Session for DoubleFailureSession {
+    impl Session for CloseFailureSession {
         fn id(&self) -> SessionHandle {
             SessionHandle::mint()
         }
@@ -2603,7 +2606,14 @@ mod tests {
             _request: TurnRequest,
             _sink: &mut dyn FrameSink,
         ) -> Result<TurnOutcome, Refused> {
-            Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true))
+            if self.turn_fails {
+                Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true))
+            } else {
+                Ok(TurnOutcome {
+                    stop: StopReason::EndTurn,
+                    usage: None,
+                })
+            }
         }
 
         async fn cancel(&self) -> Result<(), Refused> {
@@ -2615,12 +2625,13 @@ mod tests {
         }
     }
 
-    struct DoubleFailureDriver {
+    struct CloseFailureDriver {
         transport: Transport,
+        turn_fails: bool,
     }
 
     #[async_trait::async_trait]
-    impl Driver for DoubleFailureDriver {
+    impl Driver for CloseFailureDriver {
         fn id(&self) -> DriverId {
             DriverId::Acp
         }
@@ -2656,15 +2667,18 @@ mod tests {
             _registry: &RuntimeRegistry,
             _options: SessionOptions,
         ) -> Result<Box<dyn Session>, Refused> {
-            Ok(Box::new(DoubleFailureSession))
+            Ok(Box::new(CloseFailureSession {
+                turn_fails: self.turn_fails,
+            }))
         }
     }
 
     #[tokio::test]
     async fn run_once_carries_turn_prompt_dispatched_onto_close_error() {
         let hub = AgentsHub::with_drivers(
-            vec![Arc::new(DoubleFailureDriver {
+            vec![Arc::new(CloseFailureDriver {
                 transport: acp_transport(),
+                turn_fails: true,
             })],
             std::env::temp_dir(),
         );
@@ -2680,6 +2694,31 @@ mod tests {
             )
             .await
             .expect_err("both turn and close fail");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        assert!(error.prompt_dispatched);
+    }
+
+    #[tokio::test]
+    async fn run_once_marks_prompt_dispatched_when_close_fails_after_successful_turn() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(CloseFailureDriver {
+                transport: acp_transport(),
+                turn_fails: false,
+            })],
+            std::env::temp_dir(),
+        );
+        let runtime = issue(hub.registry(), bindings(), None);
+        let error = hub
+            .run_once(
+                &runtime,
+                SessionOptions::new(std::env::temp_dir()),
+                TurnRequest::Agentic {
+                    prompt: "prompt".to_owned(),
+                },
+                &mut (),
+            )
+            .await
+            .expect_err("close fails after successful turn");
         assert_eq!(error.code, Refusal::ReclaimUnverified);
         assert!(error.prompt_dispatched);
     }
