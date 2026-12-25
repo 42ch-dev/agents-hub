@@ -123,7 +123,6 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
             transport,
         )],
         None,
-        None,
     );
     let adaptation = agents_hub::classify(&entry, &Discovered::NotInstalled, &hub);
     let json = to_json(&agents_hub_nshm::AdaptationView::from(adaptation));

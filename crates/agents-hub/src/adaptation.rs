@@ -482,7 +482,6 @@ mod tests {
                     transport: Transport::Acp { args: Vec::new() },
                 }],
                 catalog: None,
-                probe: None,
             }],
         }
     }
@@ -583,7 +582,6 @@ mod tests {
                 "pure_reasoning".to_owned(),
                 CatalogSource::OmpRpcAvailableModels,
             )),
-            probe: None,
         }
     }
 
@@ -790,7 +788,6 @@ mod tests {
                 transport: Transport::Acp { args: Vec::new() },
             }],
             catalog,
-            probe: None,
         }
     }
 

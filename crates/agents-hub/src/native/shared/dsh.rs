@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::supervise::{
-    AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
-    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
+    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
+    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
@@ -46,7 +46,6 @@ const STDERR_CLASSIFY_BUDGET: Duration = Duration::from_millis(100);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
-const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -1155,28 +1154,12 @@ async fn spawn_connected(
 }
 
 async fn reclaim_tree(tree: ProcessTree, reason: ReclaimReason) -> ReclaimProof {
-    match tokio::time::timeout(
-        RECLAIM_DEADLINE,
-        tree.reclaim(ReclaimRequest {
-            reason,
-            abort: AbortObservation::NotRequested,
-            budget: RECLAIM_BUDGET,
-        }),
-    )
+    tree.reclaim(ReclaimRequest {
+        reason,
+        abort: AbortObservation::NotRequested,
+        budget: RECLAIM_BUDGET,
+    })
     .await
-    {
-        Ok(proof) => proof,
-        Err(_) => ReclaimProof {
-            pgid: None,
-            reason,
-            leader_exit: LeaderExit::NotObserved,
-            tree_exit: TreeExit::Unverified,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Failed {
-                detail: "reclaim deadline elapsed".to_owned(),
-            },
-        },
-    }
 }
 
 fn reclaim_reason(error: &Refused) -> ReclaimReason {
@@ -1313,11 +1296,19 @@ impl Driver for DshDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self
-            .open_session(runtime, registry, options)
+        let session = self.open_unbounded(runtime, registry, options).await?;
+        Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.open_session(runtime, registry, options)
             .await
-            .map(|session| Box::new(session) as Box<dyn Session>);
-        Ok(crate::contracts::bound_session(session?, timeout))
+            .map(|session| Box::new(session) as Box<dyn Session>)
     }
 }
 
@@ -1771,6 +1762,7 @@ impl Session for DshSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supervise::{Cleanup, LeaderExit, TreeExit};
 
     #[cfg(unix)]
     fn verified_script_with_catalog(

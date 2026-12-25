@@ -234,7 +234,6 @@ impl AgentsHub {
                     aliases: Vec::new(),
                     bindings: bindings.clone(),
                     catalog: None,
-                    probe: None,
                 }],
             };
             let staging = RuntimeRegistry::new();
@@ -677,7 +676,6 @@ impl AgentsHub {
                 selected_binding.transport.clone(),
             )],
             None,
-            None,
         );
         let adaptation = crate::classify(&entry, &Discovered::Verified(runtime.clone()), self);
         adaptation
@@ -737,14 +735,17 @@ impl AgentsHub {
             self.resolve_profile_binding(runtime, options.profile, options.binding.as_deref())?;
         options.cwd = cwd;
         let binding_id = binding.id;
-        crate::contracts::validate_admission(&*driver, &options)?;
-        let session = driver
-            .open(runtime, &self.registry, options)
-            .await
-            .inspect_err(|error| {
-                self.record_open_auth_failure(runtime, &binding_id, error);
-            })?;
-        Ok(Box::new(BoundedSession::new(session, None).with_auth(
+        let timeout = crate::contracts::admit(&*driver, &options)?;
+        let session = crate::contracts::hub_open(async {
+            driver
+                .open_unbounded(runtime, &self.registry, options)
+                .await
+        })
+        .await
+        .inspect_err(|error| {
+            self.record_open_auth_failure(runtime, &binding_id, error);
+        })?;
+        Ok(Box::new(BoundedSession::new(session, timeout).with_auth(
             Arc::clone(&self.host_auth),
             runtime.clone(),
             binding_id,
@@ -1827,7 +1828,6 @@ mod tests {
                 transport: rpc_transport(),
             }],
             catalog: None,
-            probe: None,
         };
         let before = classify(&entry, &Discovered::Verified(runtime.clone()), &hub);
         assert_eq!(

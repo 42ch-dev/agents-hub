@@ -60,7 +60,6 @@ const SEALED_OPTIONS: &[&str] = &[
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
-const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -504,80 +503,86 @@ impl Driver for ClaudeDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Result<Box<dyn Session>, Refused> = async {
-            let verified = registry.resolve(runtime)?;
-            registry.revalidate(runtime)?;
-            let binding = verified
-                .binding_matching(
-                    options.profile,
-                    options.binding.as_deref(),
-                    &self.transport(),
-                )
-                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-            validate_transport(&binding.transport)?;
-            validate_binding_args(&binding.transport)?;
-            let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
-                Some(config) => Some(write_private_mcp_config(&config)?),
-                None => None,
-            };
-            let cwd = std::fs::canonicalize(&options.cwd)
-                .map_err(|_| Refused::from(Refusal::InvalidInput))?;
-            if !cwd.is_dir() {
-                return Err(Refusal::InvalidInput.into());
-            }
-            let model = match options.model.as_ref() {
-                Some(selection) => Some(validate_model_id(&selection.model_id)?.to_owned()),
-                None => None,
-            };
-            let (client, tree, mcp_config_guard) = match options.profile {
-                SessionProfile::Agentic => {
-                    let mcp_config_path = mcp_config_guard
-                        .as_ref()
-                        .map(|guard| guard.cli_path.clone());
-                    let connected = spawn_connected(LaunchConfig {
-                        executable: &verified.canonical,
-                        cwd: &cwd,
-                        resume: options.resume.as_deref(),
-                        model: model.as_deref(),
-                        mcp_config_path,
-                        mcp_config_guard,
-                        json_schema: None,
-                        enable_permission_routing: true,
-                        enable_partial_messages: true,
-                    })
-                    .await?;
-                    (
-                        Some(connected.client),
-                        Some(connected.tree),
-                        connected.mcp_config_guard,
-                    )
-                }
-                SessionProfile::StructuredShot => (None, None, mcp_config_guard),
-                SessionProfile::PureReasoning => return Err(Refusal::Unsupported.into()),
-            };
-            Ok(Box::new(ClaudeSession {
-                client: AsyncMutex::new(client),
-                tree: AsyncMutex::new(tree),
-                mcp_config_guard: AsyncMutex::new(mcp_config_guard),
-                profile: options.profile,
-                permission_mode: options.permission_mode,
-                executable: verified.canonical.clone(),
-                cwd,
-                model,
-                handle: SessionHandle::mint(),
-                capabilities: self.declared(),
-                closed: AtomicBool::new(false),
-                active_turn: AtomicBool::new(false),
-                cancel_requested: AtomicBool::new(false),
-                cancel_complete: AsyncMutex::new(None),
-                turning: AsyncMutex::new(()),
-                cancel_notify: Arc::new(Notify::new()),
-                close_notify: Arc::new(Notify::new()),
-                close_proof: AsyncMutex::new(None),
-            }) as Box<dyn Session>)
+        let session = self.open_unbounded(runtime, registry, options).await?;
+        Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        let binding = verified
+            .binding_matching(
+                options.profile,
+                options.binding.as_deref(),
+                &self.transport(),
+            )
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
+        validate_binding_args(&binding.transport)?;
+        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
+            Some(config) => Some(write_private_mcp_config(&config)?),
+            None => None,
+        };
+        let cwd = std::fs::canonicalize(&options.cwd)
+            .map_err(|_| Refused::from(Refusal::InvalidInput))?;
+        if !cwd.is_dir() {
+            return Err(Refusal::InvalidInput.into());
         }
-        .await;
-        Ok(crate::contracts::bound_session(session?, timeout))
+        let model = match options.model.as_ref() {
+            Some(selection) => Some(validate_model_id(&selection.model_id)?.to_owned()),
+            None => None,
+        };
+        let (client, tree, mcp_config_guard) = match options.profile {
+            SessionProfile::Agentic => {
+                let mcp_config_path = mcp_config_guard
+                    .as_ref()
+                    .map(|guard| guard.cli_path.clone());
+                let connected = spawn_connected(LaunchConfig {
+                    executable: &verified.canonical,
+                    cwd: &cwd,
+                    resume: options.resume.as_deref(),
+                    model: model.as_deref(),
+                    mcp_config_path,
+                    mcp_config_guard,
+                    json_schema: None,
+                    enable_permission_routing: true,
+                    enable_partial_messages: true,
+                })
+                .await?;
+                (
+                    Some(connected.client),
+                    Some(connected.tree),
+                    connected.mcp_config_guard,
+                )
+            }
+            SessionProfile::StructuredShot => (None, None, mcp_config_guard),
+            SessionProfile::PureReasoning => return Err(Refusal::Unsupported.into()),
+        };
+        Ok(Box::new(ClaudeSession {
+            client: AsyncMutex::new(client),
+            tree: AsyncMutex::new(tree),
+            mcp_config_guard: AsyncMutex::new(mcp_config_guard),
+            profile: options.profile,
+            permission_mode: options.permission_mode,
+            executable: verified.canonical.clone(),
+            cwd,
+            model,
+            handle: SessionHandle::mint(),
+            capabilities: self.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        }) as Box<dyn Session>)
     }
 }
 
@@ -898,28 +903,12 @@ async fn drain_until_result(client: &mut AsyncClient) -> Result<(), Refused> {
 }
 
 async fn reclaim_tree(tree: TreeGuard, reason: ReclaimReason) -> ReclaimProof {
-    match tokio::time::timeout(
-        RECLAIM_DEADLINE,
-        tree.reclaim(ReclaimRequest {
-            reason,
-            abort: AbortObservation::NotRequested,
-            budget: RECLAIM_BUDGET,
-        }),
-    )
+    tree.reclaim(ReclaimRequest {
+        reason,
+        abort: AbortObservation::NotRequested,
+        budget: RECLAIM_BUDGET,
+    })
     .await
-    {
-        Ok(proof) => proof,
-        Err(_) => ReclaimProof {
-            pgid: None,
-            reason,
-            leader_exit: LeaderExit::NotObserved,
-            tree_exit: TreeExit::Unverified,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Failed {
-                detail: "reclaim deadline elapsed".to_owned(),
-            },
-        },
-    }
 }
 
 fn reclaim_reason_for(error: &Refused) -> ReclaimReason {

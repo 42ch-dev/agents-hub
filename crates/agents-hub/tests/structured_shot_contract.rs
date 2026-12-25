@@ -418,7 +418,6 @@ async fn hub_probe_and_adaptation_expose_structured_shot_support() {
         Vec::new(),
         vec![binding],
         None,
-        None,
     );
     let adaptation = classify(&entry, &Discovered::Verified(RuntimeHandle::mint()), &hub);
     assert_eq!(adaptation.profile_bindings.len(), 1);

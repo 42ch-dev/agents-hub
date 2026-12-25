@@ -536,59 +536,64 @@ impl Driver for PiRpcDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Result<Box<dyn Session>, Refused> = async {
-            let verified = registry.resolve(runtime)?;
-            registry.revalidate(runtime)?;
-            let binding = verified
-                .binding_matching(
-                    options.profile,
-                    options.binding.as_deref(),
-                    &self.transport(),
-                )
-                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-            validate_transport(&binding.transport)?;
-            let base_args = build_launch_args(options.resume.as_deref(), options.model.as_ref())?;
-            let base_refs: Vec<&str> = base_args.iter().map(String::as_str).collect();
-            let launch_args = compose_launch_args(
-                &base_refs,
-                RPC_SEALED_OPTIONS,
-                binding.transport.args(),
-                ExtraArgPolicy::Append,
-            )?;
-            let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
-                refused(Refusal::InvalidInput, "pi RPC working directory is missing")
-            })?;
-            if !cwd.is_dir() {
-                return Err(refused(
-                    Refusal::InvalidInput,
-                    "pi RPC working directory is not a directory",
-                ));
-            }
-            let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
-            let session = new_session(stdin, process, self.timeouts);
-            if let Err(error) = session.handshake(options.model.as_ref()).await {
-                let _ = session.stdin.lock().await.take();
-                if let Some(process) = session.process.lock().await.take() {
-                    let proof = reclaim_process(
-                        process,
-                        reclaim_reason_for(&error),
-                        AbortObservation::NotRequested,
-                    )
-                    .await;
-                    if let Err(reclaim) = ensure_reclaimed(&proof) {
-                        return Err(Refused {
-                            code: reclaim.code,
-                            message: reclaim.message,
-                            source: Some(Box::new(error)),
-                        });
-                    }
-                }
-                return Err(error);
-            }
-            Ok(Box::new(session) as Box<dyn Session>)
+        let session = self.open_unbounded(runtime, registry, options).await?;
+        Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        let binding = verified
+            .binding_matching(
+                options.profile,
+                options.binding.as_deref(),
+                &self.transport(),
+            )
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
+        let base_args = build_launch_args(options.resume.as_deref(), options.model.as_ref())?;
+        let base_refs: Vec<&str> = base_args.iter().map(String::as_str).collect();
+        let launch_args = compose_launch_args(
+            &base_refs,
+            RPC_SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
+        let cwd = fs::canonicalize(&options.cwd)
+            .map_err(|_| refused(Refusal::InvalidInput, "pi RPC working directory is missing"))?;
+        if !cwd.is_dir() {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "pi RPC working directory is not a directory",
+            ));
         }
-        .await;
-        Ok(crate::contracts::bound_session(session?, timeout))
+        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
+        let session = new_session(stdin, process, self.timeouts);
+        if let Err(error) = session.handshake(options.model.as_ref()).await {
+            let _ = session.stdin.lock().await.take();
+            if let Some(process) = session.process.lock().await.take() {
+                let proof = reclaim_process(
+                    process,
+                    reclaim_reason_for(&error),
+                    AbortObservation::NotRequested,
+                )
+                .await;
+                if let Err(reclaim) = ensure_reclaimed(&proof) {
+                    return Err(Refused {
+                        code: reclaim.code,
+                        message: reclaim.message,
+                        source: Some(Box::new(error)),
+                    });
+                }
+            }
+            return Err(error);
+        }
+        Ok(Box::new(session) as Box<dyn Session>)
     }
 
     async fn list_models(

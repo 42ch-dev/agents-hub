@@ -832,8 +832,17 @@ impl Driver for OmpRpcDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_session(runtime, registry, options)?;
+        let session = self.open_unbounded(runtime, registry, options).await?;
         Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.open_session(runtime, registry, options)
     }
 }
 

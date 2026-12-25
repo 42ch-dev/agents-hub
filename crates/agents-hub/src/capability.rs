@@ -485,10 +485,7 @@ mod tests {
                 vec![SessionProfile::Agentic],
                 none,
                 no_shot,
-                vec![
-                    CatalogSource::KimiProviderList,
-                    CatalogSource::OpencodeModels,
-                ],
+                Vec::new(),
                 &acp,
             ),
             (

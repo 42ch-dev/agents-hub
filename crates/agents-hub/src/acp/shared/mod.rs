@@ -17,10 +17,10 @@ use crate::supervise::{
     SpawnSpec, StdioMode, Supervisor, TreeStdio, ensure_reclaimed,
 };
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, PermissionMode, ProbeReport,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
+    FrameSink, HostAuthStatus, ModelInfo, PermissionMode, ProbeReport, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -851,7 +851,6 @@ impl AcpDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
-        crate::contracts::validate_admission(self, &options)?;
         let deadlines = Deadlines::new();
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
             &self.supervisor,
@@ -1157,13 +1156,6 @@ impl Driver for AcpDriver {
         true
     }
 
-    fn supports_catalog(&self, source: CatalogSource) -> bool {
-        matches!(
-            source,
-            CatalogSource::KimiProviderList | CatalogSource::OpencodeModels
-        )
-    }
-
     fn advertises_session_models(&self) -> bool {
         true
     }
@@ -1287,29 +1279,6 @@ impl Driver for AcpDriver {
         })
     }
 
-    async fn list_models(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-    ) -> Result<ModelCatalog, Refused> {
-        let verified = registry.resolve(runtime)?;
-        registry.revalidate(runtime)?;
-        let Some(catalog) = verified.catalog_binding() else {
-            return Err(Refusal::Unsupported.into());
-        };
-        if !matches!(&catalog.transport, Transport::Acp { .. }) {
-            return Err(refused(
-                Refusal::Unsupported,
-                "runtime transport is not ACP",
-            ));
-        }
-        match catalog.source {
-            CatalogSource::KimiProviderList => crate::catalog::cli::list_kimi(&verified).await,
-            CatalogSource::OpencodeModels => crate::catalog::cli::list_opencode(&verified).await,
-            _ => Err(Refusal::Unsupported.into()),
-        }
-    }
-
     async fn open(
         &self,
         runtime: &RuntimeHandle,
@@ -1317,9 +1286,17 @@ impl Driver for AcpDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Box<dyn Session> =
-            Box::new(self.open_session(runtime, registry, options).await?);
+        let session = self.open_unbounded(runtime, registry, options).await?;
         Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        Ok(Box::new(self.open_session(runtime, registry, options).await?) as Box<dyn Session>)
     }
 }
 

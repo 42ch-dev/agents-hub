@@ -1785,11 +1785,41 @@ pub trait Driver: Send + Sync {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused>;
+
+    /// Opens the raw session without shared admission or timeout wrapping.
+    ///
+    /// Internal seam for the hub and built-in drivers. Custom drivers normally
+    /// keep the default, which delegates to [`Driver::open`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when the session cannot be opened.
+    #[doc(hidden)]
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.open(runtime, registry, options).await
+    }
+}
+
+tokio::task_local! {
+    static HUB_OPEN: ();
+}
+
+/// Runs a hub open so custom [`open_bounded`] drivers return the raw session
+/// and the hub applies the single bounded wrapper.
+pub(crate) async fn hub_open<F: Future>(future: F) -> F::Output {
+    HUB_OPEN.scope((), future).await
 }
 
 /// Admits options, applies the shared timeout and wraps the returned session.
 ///
 /// Custom [`Driver`] implementations can use this helper from their [`Driver::open`].
+/// When the hub opens the session it owns the single bounded wrapper, so this
+/// helper returns the raw session instead.
 ///
 /// # Errors
 ///
@@ -1804,6 +1834,9 @@ where
     F: FnOnce(SessionOptions) -> Fut,
     Fut: Future<Output = Result<Box<dyn Session>, Refused>>,
 {
+    if HUB_OPEN.try_with(|()| ()).is_ok() {
+        return raw(options).await;
+    }
     let timeout = admit(driver, &options)?;
     let session = raw(options).await?;
     Ok(bound_session(session, timeout))

@@ -14,22 +14,14 @@
 
 #[cfg(feature = "codex")]
 mod agentic;
-#[cfg(any(
-    feature = "claude",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "omp-structured-shot",
-    feature = "pi-rpc"
-))]
-mod providers;
 #[cfg(any(feature = "codex", feature = "dsh", feature = "omp-rpc"))]
 mod pure;
 #[cfg(feature = "claude")]
-pub use providers::claude::{ClaudeDriver, ClaudeSession};
+pub use drivers::claude::{ClaudeDriver, ClaudeSession};
 #[cfg(feature = "dsh")]
-pub use providers::dsh::DshTimeouts;
+pub use drivers::dsh::DshTimeouts;
 #[cfg(feature = "dsh")]
-pub use providers::dsh::{DshDriver, DshSession};
+pub use drivers::dsh::{DshDriver, DshSession};
 #[cfg(any(
     feature = "claude",
     feature = "dsh",
@@ -44,14 +36,14 @@ pub(crate) mod drivers;
 mod shared;
 
 #[cfg(feature = "omp-rpc")]
-pub use providers::omp_rpc::OmpRpcTimeouts;
+pub use drivers::omp_rpc::OmpRpcTimeouts;
 #[cfg(feature = "omp-rpc")]
-pub use providers::omp_rpc::{OmpRpcDriver, OmpRpcSession};
+pub use drivers::omp_rpc::{OmpRpcDriver, OmpRpcSession};
 #[cfg(feature = "omp-structured-shot")]
-pub use providers::omp_structured_shot::{OmpStructuredShotDriver, OmpStructuredShotSession};
+pub use drivers::omp_structured_shot::{OmpStructuredShotDriver, OmpStructuredShotSession};
 #[cfg(feature = "pi-rpc")]
-pub use providers::pi_rpc::PiRpcTimeouts;
+pub use drivers::pi_rpc::PiRpcTimeouts;
 #[cfg(feature = "pi-rpc")]
-pub use providers::pi_rpc::{PiRpcDriver, PiRpcSession};
+pub use drivers::pi_rpc::{PiRpcDriver, PiRpcSession};
 #[cfg(feature = "codex")]
 pub use shared::{CodexDriver, CodexSession};

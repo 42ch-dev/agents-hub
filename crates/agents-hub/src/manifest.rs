@@ -43,9 +43,6 @@ pub struct Entry {
     /// Optional host-level read-only catalog binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogBinding>,
-    /// Shells used for batch discovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe: Option<Probe>,
 }
 
 /// One ordered profile binding and its transport recipe.
@@ -109,16 +106,6 @@ pub enum CatalogParser {
     DashModelDisplay,
     /// Column-aligned `pi` list-models table.
     PiListModels,
-}
-
-/// Shell selection for discovery; empty means all supported shells.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-#[non_exhaustive]
-pub struct Probe {
-    /// Shells to probe, in order.
-    #[serde(default)]
-    pub shells: Vec<ProbeShell>,
 }
 
 impl ProfileBinding {
@@ -212,34 +199,6 @@ impl CatalogBinding {
         self.source = source;
         self
     }
-}
-
-impl Probe {
-    /// Creates explicit discovery shell options.
-    #[must_use]
-    pub fn new(shells: Vec<ProbeShell>) -> Self {
-        Self { shells }
-    }
-
-    /// Replaces the discovery shells.
-    #[must_use]
-    pub fn with_shells(mut self, shells: Vec<ProbeShell>) -> Self {
-        self.shells = shells;
-        self
-    }
-}
-
-/// A shell dialect supported by batch discovery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ProbeShell {
-    /// POSIX shell syntax.
-    Posix,
-    /// Fish shell syntax.
-    Fish,
-    /// The system `/bin/sh` fallback.
-    Sh,
 }
 
 /// User and application manifests layered over built-in entries.
@@ -577,7 +536,6 @@ impl Entry {
         aliases: Vec<String>,
         bindings: Vec<ProfileBinding>,
         catalog: Option<CatalogBinding>,
-        probe: Option<Probe>,
     ) -> Self {
         Self {
             id,
@@ -586,7 +544,6 @@ impl Entry {
             aliases,
             bindings,
             catalog,
-            probe,
         }
     }
 
@@ -632,13 +589,6 @@ impl Entry {
         self
     }
 
-    /// Replaces the discovery probe options.
-    #[must_use]
-    pub fn with_probe(mut self, probe: Option<Probe>) -> Self {
-        self.probe = probe;
-        self
-    }
-
     /// Layers set fields from `override_` over this entry.
     ///
     /// `None` options and empty vectors inherit the existing value; the override bindings replace
@@ -673,7 +623,6 @@ impl Entry {
                 override_.bindings.clone()
             },
             catalog: override_.catalog.clone().or_else(|| self.catalog.clone()),
-            probe: override_.probe.clone().or_else(|| self.probe.clone()),
         })
     }
 }
@@ -958,9 +907,6 @@ mod tests {
                 "agentic".to_owned(),
                 CatalogSource::KimiProviderList,
             )),
-            probe: Some(Probe {
-                shells: vec![ProbeShell::Posix],
-            }),
         };
         let override_ = Entry {
             id: "host".to_owned(),
@@ -969,7 +915,6 @@ mod tests {
             aliases: Vec::new(),
             bindings: Vec::new(),
             catalog: None,
-            probe: None,
         };
         assert_eq!(base.over(&override_).expect("inherit"), base);
 
@@ -985,9 +930,6 @@ mod tests {
                     "other".to_owned(),
                     CatalogSource::CodexModelList,
                 )),
-                probe: Some(Probe {
-                    shells: vec![ProbeShell::Sh],
-                }),
             })
             .expect("layer");
         assert_eq!(layered.display_name.as_deref(), Some("Override"));
@@ -998,7 +940,6 @@ mod tests {
             layered.catalog.as_ref().map(|catalog| catalog.source),
             Some(CatalogSource::CodexModelList)
         );
-        assert_eq!(layered.probe.expect("probe").shells, vec![ProbeShell::Sh]);
 
         let error = base
             .over(&Entry {

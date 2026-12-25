@@ -1248,7 +1248,6 @@ mod tests {
                 Transport::Acp { args: Vec::new() },
             )],
             None,
-            None,
         );
         let adaptation = Adaptation::new(
             entry.id.clone(),

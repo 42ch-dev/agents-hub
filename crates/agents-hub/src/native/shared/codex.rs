@@ -342,43 +342,49 @@ impl Driver for CodexDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Result<Box<dyn Session>, Refused> = async {
-            let mcp_config = codex_mcp_config(&options.mcp_servers)?;
-            let connected = spawn_connected(
-                runtime,
-                registry,
-                &options.cwd,
-                options.permission_mode,
-                options.model.as_ref(),
-                options.resume.as_deref(),
-                mcp_config,
-                options.profile,
-                options.binding.as_deref(),
-            )
-            .await?;
-            Ok(Box::new(CodexSession {
-                client: AsyncMutex::new(Some(connected.client)),
-                client_release_requested: AtomicBool::new(false),
-                thread_id: connected.thread_id,
-                tree: AsyncMutex::new(Some(connected.tree)),
-                mode: connected.mode,
-                handle: SessionHandle::mint(),
-                capabilities: self.declared(),
-                closed: AtomicBool::new(false),
-                cancel_requested: AtomicBool::new(false),
-                startup: AtomicBool::new(false),
-                active_turn: AsyncMutex::new(None),
-                cancel_done: Arc::new(Notify::new()),
-                cancel_outcome: AsyncMutex::new(None),
-                interrupt_expired: AtomicBool::new(false),
-                turning: AsyncMutex::new(()),
-                close_notify: Arc::new(Notify::new()),
-                cancel_notify: Arc::new(Notify::new()),
-                close_proof: AsyncMutex::new(None),
-            }) as Box<dyn Session>)
-        }
-        .await;
-        Ok(crate::contracts::bound_session(session?, timeout))
+        let session = self.open_unbounded(runtime, registry, options).await?;
+        Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        let mcp_config = codex_mcp_config(&options.mcp_servers)?;
+        let connected = spawn_connected(
+            runtime,
+            registry,
+            &options.cwd,
+            options.permission_mode,
+            options.model.as_ref(),
+            options.resume.as_deref(),
+            mcp_config,
+            options.profile,
+            options.binding.as_deref(),
+        )
+        .await?;
+        Ok(Box::new(CodexSession {
+            client: AsyncMutex::new(Some(connected.client)),
+            client_release_requested: AtomicBool::new(false),
+            thread_id: connected.thread_id,
+            tree: AsyncMutex::new(Some(connected.tree)),
+            mode: connected.mode,
+            handle: SessionHandle::mint(),
+            capabilities: self.declared(),
+            closed: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            startup: AtomicBool::new(false),
+            active_turn: AsyncMutex::new(None),
+            cancel_done: Arc::new(Notify::new()),
+            cancel_outcome: AsyncMutex::new(None),
+            interrupt_expired: AtomicBool::new(false),
+            turning: AsyncMutex::new(()),
+            close_notify: Arc::new(Notify::new()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        }) as Box<dyn Session>)
     }
 }
 
@@ -885,25 +891,13 @@ impl CodexSession {
             Some(tree) => tree,
             None => return Err(Refusal::HandleClosed.into()),
         };
-        let proof = tokio::time::timeout(
-            Duration::from_secs(2),
-            tree.reclaim(ReclaimRequest {
+        let proof = tree
+            .reclaim(ReclaimRequest {
                 reason: ReclaimReason::Shutdown,
                 abort: AbortObservation::NotRequested,
                 budget: RECLAIM_BUDGET,
-            }),
-        )
-        .await
-        .unwrap_or_else(|_| ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::NotObserved,
-            tree_exit: crate::supervise::TreeExit::Unverified,
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Failed {
-                detail: "reclaim deadline elapsed".to_owned(),
-            },
-        });
+            })
+            .await;
         *self.close_proof.lock().await = Some(proof.clone());
         self.release_client_now();
         ensure_reclaimed(proof.clone())?;

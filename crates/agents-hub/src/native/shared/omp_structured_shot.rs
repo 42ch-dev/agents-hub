@@ -873,66 +873,72 @@ impl Driver for OmpStructuredShotDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session: Result<Box<dyn Session>, Refused> = async {
-            if options.profile != SessionProfile::StructuredShot {
-                return Err(Refusal::Unsupported.into());
-            }
-            let verified = registry.resolve(runtime)?;
-            registry.revalidate(runtime)?;
-            let binding = verified
-                .binding_matching(
-                    options.profile,
-                    options.binding.as_deref(),
-                    &self.transport(),
-                )
-                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-            validate_transport(&binding.transport)?;
-            compose_launch_args(
-                HEADLESS_ARGS,
-                HEADLESS_SEALED_OPTIONS,
-                binding.transport.args(),
-                ExtraArgPolicy::Append,
-            )?;
-            let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
-                refused(
-                    Refusal::InvalidInput,
-                    "omp headless working directory is missing",
-                )
-            })?;
-            if !cwd.is_dir() {
-                return Err(refused(
-                    Refusal::InvalidInput,
-                    "omp headless working directory is not a directory",
-                ));
-            }
-            if let Some(model) = &options.model {
-                validate_model_selection(model)?;
-            }
-            Ok(Box::new(OmpStructuredShotSession {
-                handle: SessionHandle::mint(),
-                capabilities: declared_capabilities(),
-                program: verified.canonical.clone(),
-                args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
-                extra_args: binding.transport.args().to_vec(),
-                cwd,
-                model: options.model,
-                closed: AtomicBool::new(false),
-                active: AtomicBool::new(false),
-                cancel_requested: AtomicBool::new(false),
-                cancel_notify: Notify::new(),
-                turning: AsyncMutex::new(()),
-                process: AsyncMutex::new(None),
-                reclaim: ReclaimShared::new(),
-                #[cfg(test)]
-                spawn_barrier: None,
-                #[cfg(test)]
-                execute_barrier: None,
-                #[cfg(test)]
-                reclaim_proof_override: None,
-            }) as Box<dyn Session>)
+        let session = self.open_unbounded(runtime, registry, options).await?;
+        Ok(crate::contracts::bound_session(session, timeout))
+    }
+
+    async fn open_unbounded(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        if options.profile != SessionProfile::StructuredShot {
+            return Err(Refusal::Unsupported.into());
         }
-        .await;
-        Ok(crate::contracts::bound_session(session?, timeout))
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        let binding = verified
+            .binding_matching(
+                options.profile,
+                options.binding.as_deref(),
+                &self.transport(),
+            )
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
+        compose_launch_args(
+            HEADLESS_ARGS,
+            HEADLESS_SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
+        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+            refused(
+                Refusal::InvalidInput,
+                "omp headless working directory is missing",
+            )
+        })?;
+        if !cwd.is_dir() {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "omp headless working directory is not a directory",
+            ));
+        }
+        if let Some(model) = &options.model {
+            validate_model_selection(model)?;
+        }
+        Ok(Box::new(OmpStructuredShotSession {
+            handle: SessionHandle::mint(),
+            capabilities: declared_capabilities(),
+            program: verified.canonical.clone(),
+            args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            extra_args: binding.transport.args().to_vec(),
+            cwd,
+            model: options.model,
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
+            turning: AsyncMutex::new(()),
+            process: AsyncMutex::new(None),
+            reclaim: ReclaimShared::new(),
+            #[cfg(test)]
+            spawn_barrier: None,
+            #[cfg(test)]
+            execute_barrier: None,
+            #[cfg(test)]
+            reclaim_proof_override: None,
+        }) as Box<dyn Session>)
     }
 }
 

@@ -1843,12 +1843,12 @@ async fn session_new_load_resume_advertise_model_config_options() {
         let harness = Harness::new(plan).await;
         assert!(harness.driver.advertises_session_models());
         assert!(
-            harness
+            !harness
                 .driver
                 .supports_catalog(CatalogSource::KimiProviderList)
         );
         assert!(
-            harness
+            !harness
                 .driver
                 .supports_catalog(CatalogSource::OpencodeModels)
         );
