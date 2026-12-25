@@ -498,46 +498,51 @@ fn local_scheme(scheme: &str) -> bool {
 }
 
 fn has_credential_query_name(value: &str) -> bool {
-    for (index, character) in value.char_indices() {
-        if !matches!(character, '?' | '&' | ';' | '#') {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !matches!(bytes[index], b'?' | b'&' | b';' | b'#') {
+            index += 1;
             continue;
         }
-        let tail = &value[index + character.len_utf8()..];
-        // Bound each delimiter's scan so dense '?' input stays linear; names are short.
-        let mut limit = tail.len().min(64);
-        while !tail.is_char_boundary(limit) {
-            limit -= 1;
+        // Every delimiter terminates a candidate, so candidate scans never overlap.
+        let start = index + 1;
+        let mut end = start;
+        while end < bytes.len() && !matches!(bytes[end], b'=' | b'?' | b'&' | b';' | b'#') {
+            end += 1;
         }
-        let name = percent_decode(
-            tail[..limit]
-                .split(['=', '&', ';', '#'])
-                .next()
-                .unwrap_or_default(),
-        )
-        .trim()
-        .to_ascii_lowercase();
-        if [
-            "sig",
-            "signature",
-            "token",
-            "key",
-            "secret",
-            "password",
-            "passwd",
-            "api_key",
-            "apikey",
-            "authorization",
-            "auth",
-            "credential",
-            "credentials",
-        ]
-        .contains(&name.as_str())
-            || credential_word(&name)
-        {
+        let name = percent_decode(&value[start..end])
+            .trim()
+            .to_ascii_lowercase();
+        if credential_query_name(&name) {
             return true;
         }
+        index = end;
     }
     false
+}
+
+fn credential_query_name(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "sig",
+        "signature",
+        "token",
+        "key",
+        "secret",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "authorization",
+        "auth",
+        "credential",
+        "credentials",
+    ];
+    NAMES.contains(&name)
+        || credential_word(name)
+        || name
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|part| NAMES.contains(&part))
 }
 
 fn unsafe_plan_text(value: &str) -> bool {
@@ -1504,7 +1509,7 @@ mod tests {
 
     #[test]
     fn credential_query_scan_is_bounded_on_dense_delimiters() {
-        let dense = "?".repeat(65_536);
+        let dense = "?".repeat(32_768);
         let started = std::time::Instant::now();
         assert!(!unsafe_plan_text(&dense));
         let elapsed = started.elapsed();
@@ -1512,13 +1517,46 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "dense query scan took {elapsed:?}"
         );
-        assert!(unsafe_plan_text(&format!("{dense}?token=secret")));
-        assert!(unsafe_plan_text(&format!("{dense}&api_key=secret")));
+        assert_eq!(sanitize_metadata(dense.clone()), Some(dense.clone()));
+        // Percent-encoded 'sig' is recognized only by the query-name scanner.
+        let encoded = format!("{dense}%73ig=canary");
+        assert!(encoded.len() < MAX_METADATA_BYTES);
+        assert!(unsafe_plan_text(&encoded));
         assert_eq!(
-            sanitize_metadata(format!("{dense}?sig=secret")),
+            sanitize_metadata(encoded),
             None,
             "dense credential query accepted"
         );
+    }
+
+    #[test]
+    fn detects_padded_and_percent_encoded_credential_query_names() {
+        let long_prefix = "ab-".repeat(30);
+        for value in [
+            format!("?{long_prefix}%74oken=canary"),
+            format!("?{}sig=canary", " ".repeat(70)),
+            format!("?{long_prefix}%73ig=canary"),
+            format!("?{}%61pi_key=canary", "pad-".repeat(20)),
+            format!("&{}%74oken=canary", "x_".repeat(40)),
+            format!(";{}sig=canary", "p-".repeat(40)),
+            format!("#{}%74oken=canary", "z-".repeat(40)),
+        ] {
+            assert!(
+                unsafe_plan_text(&value),
+                "padded credential query accepted: {value}"
+            );
+            assert_eq!(
+                sanitize_metadata(value.clone()),
+                None,
+                "padded credential query metadata accepted: {value}"
+            );
+        }
+        let benign = format!("https://example.invalid/x?{long_prefix}value=full");
+        assert!(
+            !unsafe_plan_text(&benign),
+            "benign query rejected: {benign}"
+        );
+        assert_eq!(sanitize_metadata(benign.clone()), Some(benign));
     }
 
     #[test]

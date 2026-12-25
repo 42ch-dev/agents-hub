@@ -2304,12 +2304,16 @@ mod acp_frame_boundary {
     #[tokio::test]
     async fn session_turn_rejects_unsafe_tool_ids_without_leaking_metadata() {
         let long_run = "a".repeat(48);
+        let padded_token = format!("?{}%74oken=canary", "ab-".repeat(30));
+        let spaced_sig = format!("?{}sig=canary", " ".repeat(70));
         let unsafe_ids = [
             "/opt/tool/config",
             "cwd=C:/data/config.json",
             "password: hunter2",
             "gho_abcdefghijklmnopqrstuvwxyz",
             long_run.as_str(),
+            padded_token.as_str(),
+            spaced_sig.as_str(),
         ];
         let benign_ids = [
             "call/../x",
@@ -2361,26 +2365,27 @@ mod acp_frame_boundary {
         .expect("turn");
         assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
         let frames = host.frames();
-        assert_eq!(frames.len(), 16);
+        assert_eq!(frames.len(), unsafe_ids.len() + benign_ids.len() * 2 + 1);
         let serialized = serde_json::Value::Array(frames.clone()).to_string();
         for id in unsafe_ids {
             assert!(!serialized.contains(id), "unsafe id leaked: {id}");
         }
-        for (index, frame) in frames[..5].iter().enumerate() {
+        for (index, frame) in frames[..unsafe_ids.len()].iter().enumerate() {
             assert_eq!(frame["kind"], "status");
             assert_eq!(frame["message"], "failed");
             assert_eq!(frame["seq"].as_f64(), Some(index as f64 + 1.0));
         }
         for (index, id) in benign_ids.into_iter().enumerate() {
-            let call = &frames[5 + index * 2];
+            let call = &frames[unsafe_ids.len() + index * 2];
             assert_eq!(call["kind"], "tool_call");
             assert_eq!(call["id"], id);
-            let update = &frames[6 + index * 2];
+            let update = &frames[unsafe_ids.len() + index * 2 + 1];
             assert_eq!(update["kind"], "tool_call_update");
             assert_eq!(update["id"], id);
         }
-        assert_eq!(frames[15]["kind"], "status");
-        assert_eq!(frames[15]["message"], "failed");
+        let last = &frames[frames.len() - 1];
+        assert_eq!(last["kind"], "status");
+        assert_eq!(last["message"], "failed");
         let proof = Session::close(session).await.expect("close session");
         assert_eq!(proof.survivors, 0);
         AgentsHub::close(instance).await.expect("close hub");
@@ -2505,6 +2510,12 @@ mod acp_frame_boundary {
                 message: "file://server/share/file".to_owned(),
             },
             TurnFrame::Status {
+                message: format!("?{}%74oken=canary", "ab-".repeat(30)),
+            },
+            TurnFrame::Status {
+                message: format!("?{}sig=canary", " ".repeat(70)),
+            },
+            TurnFrame::Status {
                 message: "ask-the-user-to-confirm-before-proceeding".to_owned(),
             },
             TurnFrame::Status {
@@ -2538,7 +2549,7 @@ mod acp_frame_boundary {
             .into_iter()
             .map(|frame| frame["text"].as_str().expect("plan frame text").to_owned())
             .collect();
-        let mut expected = vec!["[redacted]".to_owned(); 23];
+        let mut expected = vec!["[redacted]".to_owned(); 25];
         expected.push("ask-the-user-to-confirm-before-proceeding".to_owned());
         expected.push("keep this step".to_owned());
         expected.push("https://example.invalid/docs?view=full".to_owned());
