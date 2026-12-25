@@ -608,8 +608,9 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   }
 
   async function selectAdvertisedModel(model: ModelView) {
-    if (disposed) return;
-    if (session && sessionOpen() && !closing()) {
+    if (disposed || closing()) return;
+    setOverride({ ...effectiveConsent(), modelId: model.modelId });
+    if (session && sessionOpen()) {
       const info = sessionInfo();
       const adaptation = info ? adaptationFor(discovery(), info.entry) : null;
       const driver = bindingForProfile(
@@ -628,12 +629,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
           if (!disposed && session === activeSession) setTurnRefusal(toRefusal(error));
         }
       }
-      return;
     }
-    if (sessionOpen() || opening() || closing() || mode() !== "real" || !selectedRuntime()) {
-      return;
-    }
-    setOverride({ ...effectiveConsent(), modelId: model.modelId });
   }
 
   function toggleCustomize() {

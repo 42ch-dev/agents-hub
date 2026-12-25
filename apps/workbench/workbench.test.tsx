@@ -5875,6 +5875,79 @@ test("track4 session_advertised skips fake refusal and preserves/selects models 
   unavailableStore.dispose();
 });
 
+test("track4 advertised click fills override on closed click, ACP setModel success and refusal fallback", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c6", entry: "opencode" };
+  const m1 = makeModel({ modelId: "provider/model-one" });
+  const m2 = makeModel({ modelId: "alibaba/deepseek-v4-flash-0731" });
+  const m3 = makeModel({ modelId: "provider/model-three" });
+  const setModelCalls: string[] = [];
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("opencode", {
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        profileBindings: [
+          makeBinding("opencode", "agentic", {
+            binding: "agentic",
+            driver: "acp",
+            supportsModelSelection: true,
+          }),
+        ],
+      }),
+    ],
+    spellings: [{ spelling: "opencode", entry: "opencode" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async () => ({
+        turn: async () => ({ stop: { reason: "end_turn" } }),
+        advertisedModels: async () => [m1, m2, m3],
+        currentModel: async () => m1,
+        setModel: async (selection) => {
+          setModelCalls.push(selection.modelId);
+          if (selection.modelId === m3.modelId) {
+            throw { code: "INVALID_INPUT", message: "unsafe catalog name", promptDispatched: false };
+          }
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle(16);
+
+  await store.selectAdvertisedModel(m1);
+  expect(store.override()?.modelId).toBe(m1.modelId);
+  expect(store.effectiveConsent().modelId).toBe(m1.modelId);
+  expect(setModelCalls).toEqual([]);
+
+  await store.openSession();
+  await settle(16);
+  expect(store.sessionOpen()).toBe(true);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
+
+  await store.selectAdvertisedModel(m2);
+  expect(setModelCalls).toEqual([m2.modelId]);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
+  expect(store.effectiveConsent().modelId).toBe(m2.modelId);
+  expect(store.turnRefusal()).toBe(null);
+
+  await store.selectAdvertisedModel(m3);
+  expect(setModelCalls).toEqual([m2.modelId, m3.modelId]);
+  expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(store.turnRefusal()?.message).toBe("unsafe catalog name");
+  expect(store.override()?.modelId).toBe(m3.modelId);
+  expect(store.effectiveConsent().modelId).toBe(m3.modelId);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
+
+  store.dispose();
+});
+
 test("track4 Console sends custom outputSchema/instructions and refuses invalid JSON before send", async () => {
   const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c5", entry: "codex" };
   const requests: Record<string, unknown>[] = [];
@@ -5982,13 +6055,21 @@ test("track4 UI shows amber session_advertised tier, clickable preserved models 
 
   await app.press("id:open-session");
   await app.waitFor("id:session-advertised-models", { timeout: 15_000 });
+  await app.press("id:session-advertised-model-adv-model-2");
+  await app.waitUntil(
+    () => (app.accessibility("id:catalog-target-summary")?.name ?? "").includes("adv-model-2"),
+    { timeout: 5_000 },
+  );
+  expect(app.accessibility("id:catalog-session-current-model")?.name).toContain("adv-model-1");
+
   await app.press("id:close-session");
   await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
   expect(app.shows("id:session-advertised-models")).toBe(true);
   expect(app.shows("id:inspector-session-models")).toBe(true);
 
-  await app.press("id:session-advertised-model-adv-model-2");
-  await app.waitUntil(() => app.value("id:consent-modelId") === "adv-model-2", { timeout: 5_000 });
+  await app.press("id:session-advertised-model-adv-model-1");
+  await app.waitUntil(() => app.value("id:consent-modelId") === "adv-model-1", { timeout: 5_000 });
+  expect(app.accessibility("id:catalog-target-summary")?.name).toContain("adv-model-1");
 
   const pickerApp = await launchHarness("layered-catalog");
   await pickerApp.waitFor("id:catalog-search", { timeout: 30_000 });

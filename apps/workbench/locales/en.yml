@@ -132,7 +132,7 @@ catalog:
   defaultModel: "Default model: %{model}"
   droppedCount: "Omitted by sanitization: %{count}"
   sourceManual: "Manual input"
-  advertisedModelHint: "Click an advertised model to apply it to an open session or fill the Model ID override."
+  advertisedModelHint: "Click an advertised model to fill the Model ID override and apply it to an open ACP or pi-rpc session when supported."
   modelMeta:
     contextWindow: "Context: %{tokens}"
     capabilities: "Capabilities: %{capabilities}"

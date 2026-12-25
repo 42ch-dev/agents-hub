@@ -132,7 +132,7 @@ catalog:
   defaultModel: "默认模型：%{model}"
   droppedCount: "因脱敏省略：%{count} 项"
   sourceManual: "手动输入"
-  advertisedModelHint: "点击通告模型可应用到已打开的会话，或填入 Model ID 覆盖值。"
+  advertisedModelHint: "点击通告模型填入 Model ID 覆盖值，并在支持时在已打开的 ACP 或 pi-rpc 会话中应用。"
   modelMeta:
     contextWindow: "上下文：%{tokens}"
     capabilities: "能力：%{capabilities}"
