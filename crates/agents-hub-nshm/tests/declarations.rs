@@ -36,12 +36,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
     );
     for field in [
         "entry: string;",
-        "status: string;",
-        "reason: string;",
+        "status: AdaptationStatus;",
+        "reason: AdaptationReason;",
         "supportedProfiles: (SessionProfileView)[];",
         "profileBindings: (ProfileBindingView)[];",
         "catalogAvailable: boolean;",
-        "catalogSource?: string | null;",
+        "catalogSource?: CatalogSource | null;",
     ] {
         assert!(
             dts.contains(field),
@@ -65,15 +65,20 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
     }
     for signature in [
         "static open(options?: OpenOptions | null): Promise<AgentsHub>",
-        "discover(): Promise<DiscoveryView>",
+        "discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>",
         "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
+        "inspectProfileBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): ProfileBindingView",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
+        "probeForBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
         "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<RunOnceResultView>",
         "registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>",
         "close(): Promise<void>",
         "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
+        "id(): string",
+        "capabilities(): CapabilityView",
+        "setModel(selection: ModelSelectionView): Promise<void>",
         "cancel(): Promise<void>",
         "close(): Promise<ReclaimProofView>",
         "advertisedModels(): Promise<(ModelView)[]>",
@@ -113,9 +118,31 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("permissionMode?: PermissionMode | null;"),
         "missing ContractView permission mode field:\n{dts}"
     );
+    for declaration in [
+        "export type AdaptationStatus = \"ready\" | \"unadapted\" | \"probe_failed\";",
+        "export type AdaptationReason = \"none\" | \"not_installed\" | \"driver_not_registered\" | \"untrusted_file\" | \"discovery_probe_failed\";",
+        "export type DriverId = \"acp\" | \"claude\" | \"codex\" | \"dsh\" | \"omp_rpc\" | \"omp_structured_shot\" | \"pi_rpc\";",
+        "export type StopReason = \"end_turn\" | \"max_turns\" | \"cancelled\";",
+        "export type CatalogSource = \"codex_model_list\" | \"omp_rpc_available_models\" | \"kimi_provider_list\" | \"opencode_models\" | \"pi_rpc_available_models\" | \"dsh_dump_config\" | \"cli_recipe\";",
+        "export type ReclaimReason = \"cancelled\" | \"timeout\" | \"shutdown\";",
+        "export type LeaderExit = \"not_observed\" | \"exited\" | \"gone\";",
+        "export type TreeExit = \"gone\" | \"zombies_only\" | \"alive\" | \"unverified\";",
+        "export type AbortObservation = \"not_requested\" | \"requested\" | \"observed\";",
+        "export type Cleanup = \"done\" | \"failed\" | \"skipped\" | \"not_needed\";",
+        "export type ReclaimClass = \"reclaimed\" | \"cancelled\" | \"timeout\" | \"descendants_alive\" | \"unverified\";",
+        "export type McpServerView =",
+        "| { transport: \"stdio\"; name: string; program: string; args: (string)[]; envKeys: (string)[] }",
+        "| { transport: \"http\"; name: string; url: string }",
+        "| { transport: \"sse\"; name: string; url: string };",
+    ] {
+        assert!(
+            dts.contains(declaration),
+            "missing declaration {declaration}:\n{dts}"
+        );
+    }
     assert!(
-        dts.contains("export type McpTransportView = \"stdio\" | \"http\" | \"sse\";"),
-        "missing McpTransportView union declaration:\n{dts}"
+        !dts.contains("export interface McpServerView"),
+        "McpServerView must be a tagged union, not an interface:\n{dts}"
     );
     assert!(
         dts.contains("export type ProviderKind = \"real\" | \"host_managed\";"),
@@ -151,7 +178,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 19] = [
+    let expectations: [(&str, &[&str]); 22] = [
         ("SpellingView", &["spelling: string;", "entry: string;"]),
         (
             "CapabilityView",
@@ -167,12 +194,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             "AdaptationView",
             &[
                 "entry: string;",
-                "status: string;",
-                "reason: string;",
+                "status: AdaptationStatus;",
+                "reason: AdaptationReason;",
                 "supportedProfiles: (SessionProfileView)[];",
                 "profileBindings: (ProfileBindingView)[];",
                 "catalogAvailable: boolean;",
-                "catalogSource?: string | null;",
+                "catalogSource?: CatalogSource | null;",
                 "catalogTier: CatalogTier;",
                 "catalogReason?: CatalogReason | null;",
             ],
@@ -182,12 +209,14 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             &[
                 "binding: string;",
                 "profile: SessionProfileView;",
-                "status: string;",
-                "reason: string;",
-                "driver?: string | null;",
+                "status: AdaptationStatus;",
+                "reason: AdaptationReason;",
+                "driver?: DriverId | null;",
                 "capabilities: CapabilityView;",
                 "supportsModelSelection: boolean;",
                 "supportsModelProvider: boolean;",
+                "supportsReasoningEffort: boolean;",
+                "supportsServiceTier: boolean;",
                 "support: CapabilitySupportView;",
                 "pureReasoningSupport: PureReasoningSupportView;",
                 "structuredShotSupport: StructuredShotSupportView;",
@@ -202,7 +231,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             "ProbeView",
             &[
                 "runtime: RuntimeView;",
-                "driver: string;",
+                "driver: DriverId;",
                 "profile: SessionProfileView;",
                 "negotiated: CapabilityView;",
                 "support: CapabilitySupportView;",
@@ -234,7 +263,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             "ModelCatalogView",
             &[
                 "providers: (ProviderView)[];",
-                "source: string;",
+                "source: CatalogSource;",
                 "customizable: boolean;",
                 "readonlyReason?: string | null;",
                 "harnessId: string;",
@@ -277,7 +306,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         ),
         (
             "ModelSelectionView",
-            &["modelId: string;", "provider?: string | null;"],
+            &[
+                "modelId: string;",
+                "provider?: string | null;",
+                "reasoningEffort?: string | null;",
+                "serviceTier?: string | null;",
+            ],
         ),
         ("ClientInfoView", &["name: string;", "version: string;"]),
         (
@@ -285,19 +319,34 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             &[
                 "id: string;",
                 "program: string;",
-                "argv: (string)[];",
+                "argv?: (string)[] | null;",
                 "clientInfo?: ClientInfoView | null;",
             ],
         ),
         (
-            "McpServerView",
+            "DiscoveryOptionsView",
+            &["loginShell?: boolean;", "extraDirs?: (string)[];"],
+        ),
+        (
+            "RefusalView",
             &[
-                "name: string;",
-                "transport: McpTransportView;",
-                "program?: string | null;",
-                "args?: (string)[] | null;",
-                "envKeys?: (string)[] | null;",
-                "url?: string | null;",
+                "code: RefusalCode;",
+                "message: string;",
+                "promptDispatched: boolean;",
+            ],
+        ),
+        ("StopView", &["reason: StopReason;"]),
+        (
+            "ReclaimProofView",
+            &[
+                "reason: ReclaimReason;",
+                "leaderExit: LeaderExit;",
+                "treeExit: TreeExit;",
+                "survivors: number;",
+                "abort: AbortObservation;",
+                "cleanup: Cleanup;",
+                "escalatedToKill: boolean;",
+                "class: ReclaimClass;",
             ],
         ),
         (

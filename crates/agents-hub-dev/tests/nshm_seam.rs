@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use agents_hub_dev::{DevAgentsHub, DevSession, HubFake};
 use agents_hub_nshm::{
-    ContractView, DestinationView, DiscoveryView, RuntimeView, SessionProfileView, TurnRequestView,
+    AdaptationReason, AdaptationStatus, CatalogSource, ContractView, DestinationView,
+    DiscoveryOptionsView, DiscoveryView, DriverId, ModelSelectionView, ReclaimClass, RuntimeView,
+    SessionProfileView, StopReason, TreeExit, TurnRequestView,
 };
 use nsh_core::element::Instance;
 use nsh_core::fake::Fake;
@@ -66,7 +68,9 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
         .expect("structured events plan");
 
     let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
-    let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover");
     let scripted = runtime(&discovery, "fixture-scripted");
 
     let adaptation = discovery
@@ -75,7 +79,10 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
         .find(|adaptation| adaptation.entry == "fixture-scripted")
         .expect("scripted adaptation");
     assert!(adaptation.catalog_available);
-    assert_eq!(adaptation.catalog_source.as_deref(), Some("fixture"));
+    assert_eq!(
+        adaptation.catalog_source,
+        Some(CatalogSource::KimiProviderList)
+    );
     assert_eq!(adaptation.supported_profiles.len(), 3);
 
     let probed =
@@ -83,7 +90,7 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
             .await
             .expect("probe scripted runtime");
     assert_eq!(probed.runtime.entry, "fixture-scripted");
-    assert_eq!(probed.driver, "acp");
+    assert_eq!(probed.driver, DriverId::Acp);
 
     let inspected = DevAgentsHub::inspect_profile(
         hub.clone(),
@@ -99,7 +106,7 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
     let catalog = DevAgentsHub::list_models(hub.clone(), scripted.clone())
         .await
         .expect("list fixture catalog");
-    assert_eq!(catalog.source, "fixture");
+    assert_eq!(catalog.source, CatalogSource::KimiProviderList);
     assert_eq!(catalog.providers[0].id, "fixture");
     assert_eq!(catalog.providers[0].models[0].model_id, "fixture-model");
 
@@ -135,11 +142,11 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
     )
     .await
     .expect("run fixture turn");
-    assert_eq!(outcome.stop.reason, "end_turn");
+    assert_eq!(outcome.stop.reason, StopReason::EndTurn);
     let proof = DevSession::close(session)
         .await
         .expect("close fixture session");
-    assert_eq!(proof.class, "unverified");
+    assert_eq!(proof.class, ReclaimClass::Unverified);
     DevAgentsHub::close(hub).await.expect("close dev hub");
     HubFake.install();
 }
@@ -149,7 +156,9 @@ async fn structured_shot_without_a_plan_returns_unsupported() {
     let _guard = TEST_LOCK.lock().await;
     HubFake.install();
     let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
-    let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover");
     let scripted = runtime(&discovery, "fixture-scripted");
     let session = Instance::new(
         DevAgentsHub::open_session(hub.clone(), scripted, structured_shot_contract(100))
@@ -172,7 +181,9 @@ async fn structured_shot_uses_the_session_timeout_through_the_dev_seam() {
     HubFake.call("script", &[json!("hang")]).expect("hang plan");
 
     let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
-    let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover");
     let scripted = runtime(&discovery, "fixture-scripted");
     let session = Instance::new(
         DevAgentsHub::open_session(hub.clone(), scripted, structured_shot_contract(20))
@@ -203,7 +214,9 @@ async fn missing_latency_helper_is_reported_as_not_installed() {
             .await
             .expect("open dev hub"),
     );
-    let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover");
     assert!(
         discovery
             .runtimes
@@ -221,8 +234,8 @@ async fn missing_latency_helper_is_reported_as_not_installed() {
         .iter()
         .find(|adaptation| adaptation.entry == "fixture-latency-process")
         .expect("latency adaptation");
-    assert_eq!(adaptation.status.as_str(), "unadapted");
-    assert_eq!(adaptation.reason.as_str(), "not_installed");
+    assert_eq!(adaptation.status, AdaptationStatus::Unadapted);
+    assert_eq!(adaptation.reason, AdaptationReason::NotInstalled);
     DevAgentsHub::close(hub).await.expect("close hub");
 }
 
@@ -236,7 +249,9 @@ async fn close_during_streaming_settles_the_turn_without_panicking() {
                 .call("script", &[json!("stream 20 1 5")])
                 .expect("stream plan");
             let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
-            let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
+            let discovery = DevAgentsHub::discover(hub.clone(), None)
+                .await
+                .expect("discover");
             let scripted = runtime(&discovery, "fixture-scripted");
             let session = Instance::new(
                 DevAgentsHub::open_session(hub.clone(), scripted, pure_reasoning_contract())
@@ -253,9 +268,9 @@ async fn close_during_streaming_settles_the_turn_without_panicking() {
             let proof = DevSession::close(session)
                 .await
                 .expect("close during stream");
-            assert_eq!(proof.class, "unverified");
+            assert_eq!(proof.class, ReclaimClass::Unverified);
             let outcome = turn.await.expect("turn task").expect("turn settles");
-            assert_eq!(outcome.stop.reason, "end_turn");
+            assert_eq!(outcome.stop.reason, StopReason::EndTurn);
             DevAgentsHub::close(hub).await.expect("close hub");
             HubFake.install();
         })
@@ -270,7 +285,9 @@ async fn latency_driver_reports_measured_frames_through_the_dev_session() {
             .await
             .expect("open latency dev hub"),
     );
-    let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover");
     let latency = runtime(&discovery, "fixture-latency-process");
     let session = Instance::new(
         DevAgentsHub::open_session(hub.clone(), latency, agentic_contract())
@@ -288,7 +305,7 @@ async fn latency_driver_reports_measured_frames_through_the_dev_session() {
     )
     .await
     .expect("latency turn");
-    assert_eq!(outcome.stop.reason, "end_turn");
+    assert_eq!(outcome.stop.reason, StopReason::EndTurn);
     DevSession::ack_latency_frame(session.clone(), 1);
     DevSession::ack_latency_frame(session.clone(), 2);
     let report = DevSession::take_latency_report(session.clone()).expect("latency report");
@@ -307,7 +324,9 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
     let _guard = TEST_LOCK.lock().await;
     HubFake.install();
     let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
-    let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover");
     let scripted = runtime(&discovery, "fixture-scripted");
 
     // 1. Ordered multi-binding exposed in adaptation (primary + fallback).
@@ -323,10 +342,10 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         .collect();
     assert_eq!(agentic_bindings.len(), 2);
     assert_eq!(agentic_bindings[0].binding, "fixture");
-    assert_eq!(agentic_bindings[0].driver.as_deref(), Some("acp"));
+    assert_eq!(agentic_bindings[0].driver, Some(DriverId::Acp));
     assert!(!agentic_bindings[0].supports_model_provider);
     assert_eq!(agentic_bindings[1].binding, "fixture-fallback");
-    assert_eq!(agentic_bindings[1].driver.as_deref(), Some("pi_rpc"));
+    assert_eq!(agentic_bindings[1].driver, Some(DriverId::PiRpc));
     assert!(agentic_bindings[1].supports_model_provider);
 
     // 2. hostAuth transitions: unobserved -> ready -> unavailable.
@@ -364,11 +383,11 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
     )
     .await
     .expect("run_once usage");
-    assert_eq!(result.outcome.stop.reason, "end_turn");
+    assert_eq!(result.outcome.stop.reason, StopReason::EndTurn);
     let usage = result.outcome.usage.expect("usage view");
     assert_eq!(usage.input_tokens, 11);
     assert_eq!(usage.output_tokens, 22);
-    assert_eq!(result.proof.tree_exit, "gone");
+    assert_eq!(result.proof.tree_exit, TreeExit::Gone);
     assert_eq!(
         HubFake.call("last_binding", &[]).expect("last binding"),
         json!("fixture-fallback")
@@ -388,7 +407,7 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
     )
     .await
     .expect("run_once default permission");
-    assert_eq!(result.outcome.stop.reason, "end_turn");
+    assert_eq!(result.outcome.stop.reason, StopReason::EndTurn);
     assert_eq!(
         HubFake
             .call("last_permission_mode", &[])
@@ -423,5 +442,84 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
     );
 
     DevAgentsHub::close(hub).await.expect("close hub");
+    HubFake.install();
+}
+
+#[tokio::test]
+async fn dev_hub_exposes_binding_session_helpers_and_handle_closed() {
+    let _guard = TEST_LOCK.lock().await;
+    HubFake.install();
+    let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
+    let discovery = DevAgentsHub::discover(hub.clone(), Some(DiscoveryOptionsView::default()))
+        .await
+        .expect("discover with default options");
+    let scripted = runtime(&discovery, "fixture-scripted");
+    let row = DevAgentsHub::inspect_profile_binding(
+        hub.clone(),
+        scripted.clone(),
+        "fixture-fallback".to_owned(),
+        SessionProfileView::Agentic,
+    )
+    .expect("inspect named binding");
+    assert_eq!(row.binding, "fixture-fallback");
+    assert_eq!(row.driver, Some(DriverId::PiRpc));
+    let probed = DevAgentsHub::probe_for_binding(
+        hub.clone(),
+        scripted.clone(),
+        "fixture-fallback".to_owned(),
+        SessionProfileView::Agentic,
+    )
+    .await
+    .expect("probe named binding");
+    assert_eq!(probed.driver, DriverId::PiRpc);
+    let error = DevAgentsHub::probe_for_binding(
+        hub.clone(),
+        scripted.clone(),
+        "missing".to_owned(),
+        SessionProfileView::Agentic,
+    )
+    .await
+    .expect_err("unknown binding");
+    assert_eq!(error.code(), Some("INVALID_INPUT"));
+
+    let session = Instance::new(
+        DevAgentsHub::open_session(hub.clone(), scripted, agentic_contract())
+            .await
+            .expect("open fixture session"),
+    );
+    let id = DevSession::id(session.clone()).expect("dev session id");
+    assert!(id.starts_with("ses_"));
+    let capabilities = DevSession::capabilities(session.clone()).expect("dev session capabilities");
+    assert!(capabilities.streaming);
+    let error = DevSession::set_model(
+        session.clone(),
+        ModelSelectionView::new("bad model".to_owned()),
+    )
+    .await
+    .expect_err("invalid model selection");
+    assert_eq!(error.code(), Some("INVALID_INPUT"));
+    let error = DevSession::set_model(
+        session.clone(),
+        ModelSelectionView::new("fixture-model".to_owned()),
+    )
+    .await
+    .expect_err("scripted session does not switch models");
+    assert_eq!(error.code(), Some("UNSUPPORTED"));
+    DevSession::close(session.clone())
+        .await
+        .expect("close fixture session");
+    let error = DevSession::id(session.clone()).expect_err("disposed dev session id");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error =
+        DevSession::capabilities(session.clone()).expect_err("disposed dev session capabilities");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+
+    DevAgentsHub::close(hub.clone())
+        .await
+        .expect("close dev hub");
+    let error = DevAgentsHub::discover(hub, None)
+        .await
+        .expect_err("disposed dev hub discover");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
     HubFake.install();
 }

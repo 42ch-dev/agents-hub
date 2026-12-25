@@ -224,8 +224,7 @@ impl ScriptedDriver {
                 "fixture_managed_destination",
             )
         };
-        let mut view: agents_hub_nshm::ModelCatalogView = catalog.sanitized().into();
-        view.source = "fixture".to_owned();
+        let view: agents_hub_nshm::ModelCatalogView = catalog.sanitized().into();
         Ok(view)
     }
 }
@@ -834,7 +833,10 @@ mod tests {
         let (_runtime, _directory) = verified_runtime(&hub);
 
         let catalog = ScriptedDriver::catalog_view().expect("default catalog");
-        assert_eq!(catalog.source, "fixture");
+        assert_eq!(
+            catalog.source,
+            agents_hub_nshm::CatalogSource::KimiProviderList
+        );
         assert!(!catalog.customizable);
 
         HubFake

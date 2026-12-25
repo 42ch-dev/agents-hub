@@ -16,8 +16,8 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_TURN};
 use crate::views::{
-    ModelView, ReclaimProofView, SessionProfileView, TurnOutcomeView, TurnRequestView,
-    refusal_to_js_error,
+    CapabilityView, ModelSelectionView, ModelView, ReclaimProofView, SessionProfileView,
+    TurnOutcomeView, TurnRequestView, handle_closed, refusal_to_js_error,
 };
 
 struct CancelState {
@@ -179,11 +179,14 @@ impl Session {
                 )
             }
             SessionProfileView::StructuredShot => {
-                if request.consent.is_some() || request.instructions.is_some() {
+                if request.consent.is_some() {
                     return Err(invalid());
                 }
                 let output_schema = request.output_schema.ok_or_else(invalid)?;
-                TurnRequest::StructuredShot(StructuredShotTask::new(request.prompt, output_schema))
+                TurnRequest::StructuredShot(
+                    StructuredShotTask::new(request.prompt, output_schema)
+                        .with_instructions(request.instructions),
+                )
             }
         };
         if let TurnRequest::PureReasoning(pure) = &request
@@ -213,20 +216,42 @@ impl Session {
         #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
     ) -> Result<TurnOutcomeView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("Session is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let (session, profile) = this.with(|value| (value.session.clone(), value.profile));
         let request = Self::prepare_turn(&session, profile, request).await?;
         stream_turn(session, request, on_frame.as_ref()).await
     }
 
+    /// Returns the opaque session identifier without host details.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` after the session is disposed.
+    pub fn id(this: Instance<Self>) -> Result<String, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        Ok(this.with(|value| value.session.id().as_str().to_owned()))
+    }
+
+    /// Returns the measured narrowed capabilities of the open session.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` after the session is disposed.
+    pub fn capabilities(this: Instance<Self>) -> Result<CapabilityView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        Ok(this.with(|value| value.session.capabilities()).into())
+    }
+
     /// Returns models advertised by the open session.
     ///
     /// # Errors
-    /// Returns the driver's deterministic refusal or a disposal type error.
+    /// Returns the driver's deterministic refusal or `HANDLE_CLOSED` after disposal.
     pub async fn advertised_models(this: Instance<Self>) -> Result<Vec<ModelView>, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("Session is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let session = this.with(|value| value.session.clone());
         let models = join_refusal(
@@ -239,16 +264,33 @@ impl Session {
     /// Returns the model currently selected by the open session, when reported.
     ///
     /// # Errors
-    /// Returns the driver's deterministic refusal or a disposal type error.
+    /// Returns the driver's deterministic refusal or `HANDLE_CLOSED` after disposal.
     pub async fn current_model(this: Instance<Self>) -> Result<Option<ModelView>, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("Session is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let session = this.with(|value| value.session.clone());
         let model =
             join_refusal(BackgroundTask::spawn(async move { session.current_model().await }).await)
                 .map_err(refusal_to_js_error)?;
         Ok(model.map(ModelView::from))
+    }
+
+    /// Switches the model of the open session in place.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic refusal or `HANDLE_CLOSED` after disposal.
+    pub async fn set_model(
+        this: Instance<Self>,
+        selection: ModelSelectionView,
+    ) -> Result<(), JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let session = this.with(|value| value.session.clone());
+        let selection: agents_hub::ModelSelection = selection.into();
+        join_refusal(BackgroundTask::spawn(async move { session.set_model(selection).await }).await)
+            .map_err(refusal_to_js_error)
     }
 
     /// Requests cancellation and waits for the active turn to settle.
@@ -258,7 +300,7 @@ impl Session {
     /// the five-second cancellation deadline elapses.
     pub async fn cancel(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("Session is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let session = this.with(|value| value.session.clone());
         let cancel = this.with(|value| value.cancel.clone());
@@ -302,7 +344,7 @@ impl Session {
     /// Returns a deterministic refusal when reclaim cannot be proven.
     pub async fn close(this: Instance<Self>) -> Result<ReclaimProofView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("Session is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let session = this.with(|value| value.session.clone());
         let cancel = this.with(|value| value.cancel.clone());
@@ -414,6 +456,7 @@ impl FrameSink for JsFrameSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::views::{Cleanup as CleanupView, ReclaimClass, TreeExit as TreeExitView};
     use agents_hub::{
         AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
     };
@@ -532,10 +575,10 @@ mod tests {
         let proof = Session::close(instance.clone())
             .await
             .expect("zombies_only close");
-        assert_eq!(proof.tree_exit, "zombies_only");
-        assert_eq!(proof.class, "reclaimed");
+        assert_eq!(proof.tree_exit, TreeExitView::ZombiesOnly);
+        assert_eq!(proof.class, ReclaimClass::Reclaimed);
         assert_eq!(proof.survivors, 0);
-        assert_eq!(proof.cleanup, "done");
+        assert_eq!(proof.cleanup, CleanupView::Done);
         assert!(instance.is_disposed());
     }
 
@@ -569,7 +612,7 @@ mod tests {
                 cancel_entered.notified().await;
                 release_close.notify_one();
                 let proof = close.await.expect("close task").expect("close proof");
-                assert_eq!(proof.tree_exit, "gone");
+                assert_eq!(proof.tree_exit, TreeExitView::Gone);
                 release_cancel.notify_one();
                 cancel
                     .await
@@ -654,7 +697,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_turn_forwards_pure_instructions_and_rejects_other_profiles() {
+    async fn prepare_turn_forwards_pure_and_structured_shot_instructions() {
         let driver = || {
             Arc::new(GatedDriver {
                 cancel_entered: Arc::new(Notify::new()),
@@ -684,21 +727,35 @@ mod tests {
         };
         assert_eq!(pure.instructions.as_deref(), Some("caller @ instruction"));
 
-        for profile in [
-            SessionProfileView::Agentic,
-            SessionProfileView::StructuredShot,
-        ] {
-            let request = TurnRequestView {
-                profile: Some(profile),
-                consent: None,
-                prompt: r#"{"task":true}"#.to_owned(),
-                output_schema: Some(json!({"type": "object"})),
-                instructions: Some("nope".to_owned()),
-            };
-            let error = Session::prepare_turn(&driver(), profile, request)
+        let structured = TurnRequestView {
+            profile: Some(SessionProfileView::StructuredShot),
+            consent: None,
+            prompt: r#"{"task":true}"#.to_owned(),
+            output_schema: Some(json!({"type": "object"})),
+            instructions: Some("structured @ instruction".to_owned()),
+        };
+        let prepared =
+            Session::prepare_turn(&driver(), SessionProfileView::StructuredShot, structured)
                 .await
-                .expect_err("instructions are rejected outside PureReasoning");
-            assert_eq!(error.code(), Some("INVALID_INPUT"));
-        }
+                .expect("structured-shot request with instructions prepares");
+        let TurnRequest::StructuredShot(task) = prepared else {
+            panic!("expected StructuredShot request");
+        };
+        assert_eq!(
+            task.instructions.as_deref(),
+            Some("structured @ instruction")
+        );
+
+        let agentic = TurnRequestView {
+            profile: Some(SessionProfileView::Agentic),
+            consent: None,
+            prompt: "hello".to_owned(),
+            output_schema: None,
+            instructions: Some("nope".to_owned()),
+        };
+        let error = Session::prepare_turn(&driver(), SessionProfileView::Agentic, agentic)
+            .await
+            .expect_err("instructions are rejected for agentic turns");
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
     }
 }

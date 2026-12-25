@@ -98,6 +98,33 @@ fn structured_shot_declarations_expose_only_the_new_contract() {
 }
 
 #[test]
+fn structured_shot_turn_request_accepts_optional_instructions() {
+    let request: TurnRequestView = nsh_core::element::from_json(&json!({
+        "profile": "structured_shot",
+        "prompt": "task",
+        "outputSchema": {"type": "object"},
+        "instructions": "caller @ instruction"
+    }))
+    .expect("structured-shot request with instructions");
+    assert_eq!(
+        request.instructions.as_deref(),
+        Some("caller @ instruction")
+    );
+    let without: TurnRequestView = nsh_core::element::from_json(&json!({
+        "profile": "structured_shot",
+        "prompt": "task",
+        "outputSchema": {"type": "object"}
+    }))
+    .expect("structured-shot request without instructions");
+    assert_eq!(without.instructions, None);
+    let dts = declarations().declarations;
+    assert!(
+        interface_fields(&dts, "TurnRequestView").contains("instructions?: string | null;"),
+        "missing optional instructions field:\n{dts}"
+    );
+}
+
+#[test]
 fn structured_shot_turn_request_rejects_the_removed_deadline_field() {
     for invalid in [json!(null), json!(1_500), json!(0), json!(-1), json!(1.5)] {
         let error = nsh_core::element::from_json::<TurnRequestView>(&json!({

@@ -13,10 +13,11 @@ use agents_hub::{
     Driver, ProfileBinding, Refusal, Refused, SessionProfile, Transport, VerifiedRuntime,
 };
 use agents_hub_nshm::{
-    AcpAgentSpecView, AdaptationView, AgentsHub, ContractView, DiscoveryView, FrameView,
-    ModelCatalogView, ModelView, OpenOptions, ProbeView, ProfileBindingView, RefusalCode,
-    RefusalProbe, RefusalView, RunOnceResultView, RuntimeView, Session, SessionProfileView,
-    TurnOutcomeView, TurnRequestView, refusal_to_js_error,
+    AcpAgentSpecView, AdaptationView, AgentsHub, CapabilityView, CatalogSource, ContractView,
+    DiscoveryOptionsView, DiscoveryView, FrameView, ModelCatalogView, ModelSelectionView,
+    ModelView, OpenOptions, ProbeView, ProfileBindingView, RefusalCode, RefusalProbe, RefusalView,
+    RunOnceResultView, RuntimeView, Session, SessionProfileView, TurnOutcomeView, TurnRequestView,
+    refusal_to_js_error,
 };
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
 
@@ -39,6 +40,10 @@ pub use fixture::{HubFake, ScriptedDriver, ScriptedFallbackDriver};
 pub use fixture_process::{LatencyDriver, PROTOCOL as LATENCY_PROTOCOL};
 pub use latency::{FrameMeasurement, LatencyFrameView, LatencyState, LatencyTurnView};
 pub use omp_rpc::{OmpRpcCatalogDriver, OmpRpcLoopbackConfig, OmpRpcLoopbackDriver};
+
+fn handle_closed() -> JsError {
+    refusal_to_js_error(Refused::from(Refusal::HandleClosed))
+}
 
 fn scripted_entry() -> Entry {
     Entry::new(
@@ -108,7 +113,7 @@ fn build_nshm_hub(
         vec![Arc::new(ScriptedDriver), Arc::new(ScriptedFallbackDriver)];
     let mut runtimes = vec![
         agents_hub_nshm::ExtraRuntime::new(scripted_entry, scripted_runtime)
-            .with_catalog_source(Some("fixture".to_owned())),
+            .with_catalog_source(Some(CatalogSource::KimiProviderList)),
     ];
     let mut missing_latency = None;
     if let Some(helper) = helper {
@@ -231,13 +236,16 @@ impl DevAgentsHub {
     }
 
     /// Discovers built-in and development-only verified runtimes.
-    pub async fn discover(this: Instance<Self>) -> Result<DiscoveryView, JsError> {
+    pub async fn discover(
+        this: Instance<Self>,
+        options: Option<DiscoveryOptionsView>,
+    ) -> Result<DiscoveryView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let (hub, missing_latency) =
             this.with(|value| (value.hub.clone(), value.missing_latency.clone()));
-        let mut view = AgentsHub::discover(hub).await?;
+        let mut view = AgentsHub::discover(hub, options).await?;
         if let Some(entry) = missing_latency {
             view.not_installed.push(entry.id.clone());
             let driver_hub = agents_hub::AgentsHub::with_drivers(
@@ -257,7 +265,7 @@ impl DevAgentsHub {
         spec: AcpAgentSpecView,
     ) -> Result<RuntimeView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
         AgentsHub::register_acp_agent(hub, spec).await
@@ -270,10 +278,24 @@ impl DevAgentsHub {
         profile: SessionProfileView,
     ) -> Result<ProfileBindingView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
         AgentsHub::inspect_profile(hub, runtime, profile)
+    }
+
+    /// Returns one unified inspection row for the named binding owning `profile`.
+    pub fn inspect_profile_binding(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+        binding: String,
+        profile: SessionProfileView,
+    ) -> Result<ProfileBindingView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let hub = this.with(|value| value.hub.clone());
+        AgentsHub::inspect_profile_binding(hub, runtime, binding, profile)
     }
 
     /// Performs a handshake for one profile without sending a model prompt.
@@ -283,10 +305,24 @@ impl DevAgentsHub {
         profile: SessionProfileView,
     ) -> Result<ProbeView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
         AgentsHub::probe_for(hub, runtime, profile).await
+    }
+
+    /// Performs a handshake for the named binding owning `profile` without sending a prompt.
+    pub async fn probe_for_binding(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+        binding: String,
+        profile: SessionProfileView,
+    ) -> Result<ProbeView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let hub = this.with(|value| value.hub.clone());
+        AgentsHub::probe_for_binding(hub, runtime, binding, profile).await
     }
 
     /// Lists the models reported by a runtime without sending a prompt.
@@ -295,7 +331,7 @@ impl DevAgentsHub {
         runtime: RuntimeView,
     ) -> Result<ModelCatalogView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let (hub, scripted_handle) =
             this.with(|value| (value.hub.clone(), value.scripted_handle.clone()));
@@ -312,7 +348,7 @@ impl DevAgentsHub {
         contract: ContractView,
     ) -> Result<DevSession, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
         let session = AgentsHub::open_session(hub, runtime, contract).await?;
@@ -328,7 +364,7 @@ impl DevAgentsHub {
         #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
     ) -> Result<RunOnceResultView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
         AgentsHub::run_once(hub, runtime, contract, request, on_frame).await
@@ -337,7 +373,7 @@ impl DevAgentsHub {
     /// Releases this development hub boundary.
     pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
         AgentsHub::close(hub).await?;
@@ -371,7 +407,7 @@ impl DevSession {
         #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
     ) -> Result<TurnOutcomeView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevSession is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let (session, latency) = this.with(|value| (value.session.clone(), value.latency.clone()));
         let result = Session::turn(session, request, on_frame).await;
@@ -379,13 +415,31 @@ impl DevSession {
         result
     }
 
+    /// Returns the opaque session identifier without host details.
+    pub fn id(this: Instance<Self>) -> Result<String, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let session = this.with(|value| value.session.clone());
+        Session::id(session)
+    }
+
+    /// Returns the measured narrowed capabilities of the open session.
+    pub fn capabilities(this: Instance<Self>) -> Result<CapabilityView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let session = this.with(|value| value.session.clone());
+        Session::capabilities(session)
+    }
+
     /// Returns models advertised by the open session.
     ///
     /// # Errors
-    /// Returns the driver's deterministic refusal or a disposal type error.
+    /// Returns the driver's deterministic refusal or `HANDLE_CLOSED` after disposal.
     pub async fn advertised_models(this: Instance<Self>) -> Result<Vec<ModelView>, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevSession is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let session = this.with(|value| value.session.clone());
         Session::advertised_models(session).await
@@ -394,19 +448,31 @@ impl DevSession {
     /// Returns the model currently selected by the open session, when reported.
     ///
     /// # Errors
-    /// Returns the driver's deterministic refusal or a disposal type error.
+    /// Returns the driver's deterministic refusal or `HANDLE_CLOSED` after disposal.
     pub async fn current_model(this: Instance<Self>) -> Result<Option<ModelView>, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevSession is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let session = this.with(|value| value.session.clone());
         Session::current_model(session).await
     }
 
+    /// Switches the model of the open session in place.
+    pub async fn set_model(
+        this: Instance<Self>,
+        selection: ModelSelectionView,
+    ) -> Result<(), JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let session = this.with(|value| value.session.clone());
+        Session::set_model(session, selection).await
+    }
+
     /// Requests cancellation and waits for the active turn to settle.
     pub async fn cancel(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevSession is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let (session, latency) = this.with(|value| (value.session.clone(), value.latency.clone()));
         latency.cancel_started();
@@ -418,7 +484,7 @@ impl DevSession {
     /// Starts a development-only monotonic clock for the next turn.
     pub fn begin_latency_turn(this: Instance<Self>) -> Result<u64, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevSession is disposed".to_owned()));
+            return Err(handle_closed());
         }
         this.with(|value| value.latency.begin())
             .map_err(refusal_to_js_error)
@@ -443,7 +509,7 @@ impl DevSession {
     /// Reclaims the session and returns the driver's real proof.
     pub async fn close(this: Instance<Self>) -> Result<agents_hub_nshm::ReclaimProofView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("DevSession is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let session = this.with(|value| value.session.clone());
         let proof = Session::close(session).await?;

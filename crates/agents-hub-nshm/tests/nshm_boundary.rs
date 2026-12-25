@@ -70,11 +70,19 @@ fn declarations_are_opaque_and_forbid_host_control() {
         "static capabilityNames(): (string)[];",
         "static parseRuntime(token: string): RuntimeView | null",
         "static parseRefusal(error: unknown): RefusalView | null",
+        "discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
+        "inspectProfileBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): ProfileBindingView",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
+        "probeForBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): Promise<ProbeView>",
+        "id(): string",
+        "capabilities(): CapabilityView",
+        "setModel(selection: ModelSelectionView): Promise<void>",
         "supportsModelSelection: boolean;",
         "supportsModelProvider: boolean;",
+        "supportsReasoningEffort: boolean;",
+        "supportsServiceTier: boolean;",
     ] {
         assert!(
             set.declarations.contains(signature),
@@ -148,6 +156,8 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
                 },
                 "supportsModelSelection": false,
                 "supportsModelProvider": false,
+                "supportsReasoningEffort": false,
+                "supportsServiceTier": false,
                 "support": {
                     "streaming": "unobserved",
                     "cancel": "unobserved",
@@ -190,15 +200,20 @@ fn binding_view_projects_model_selection_capability() {
             CapabilitySupportSet::all(CapabilitySupport::Unobserved),
             supported,
             !supported,
-            false,
-            false,
+            !supported,
+            supported,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
             CoreHostAuthStatus::Unobserved,
         );
-        let json = to_json(&agents_hub_nshm::ProfileBindingView::from(adaptation));
+        let view = agents_hub_nshm::ProfileBindingView::from(adaptation);
+        assert_eq!(view.status, agents_hub_nshm::AdaptationStatus::Ready);
+        assert_eq!(view.reason, agents_hub_nshm::AdaptationReason::None);
+        let json = to_json(&view);
         assert_eq!(json["supportsModelSelection"], supported);
         assert_eq!(json["supportsModelProvider"], !supported);
+        assert_eq!(json["supportsReasoningEffort"], !supported);
+        assert_eq!(json["supportsServiceTier"], supported);
     }
 }
 
@@ -331,27 +346,27 @@ fn session_options_and_structured_shot_views_parse_strictly() {
 
 #[test]
 fn contract_view_parses_resume_and_mcp_servers_strictly() {
+    use agents_hub_nshm::McpServerView;
+
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<agents_hub_nshm::McpServerView>();
-    assert_send_sync::<agents_hub_nshm::McpTransportView>();
+    assert_send_sync::<McpServerView>();
     let declarations = declarations().declarations;
-    for field in [
-        "export interface McpServerView {",
-        "transport: McpTransportView;",
-        "program?: string | null;",
-        "args?: (string)[] | null;",
-        "envKeys?: (string)[] | null;",
-        "url?: string | null;",
+    for declaration in [
+        "export type McpServerView =",
+        "| { transport: \"stdio\"; name: string; program: string; args: (string)[]; envKeys: (string)[] }",
+        "| { transport: \"http\"; name: string; url: string }",
+        "| { transport: \"sse\"; name: string; url: string };",
         "resume?: string | null;",
         "mcpServers?: (McpServerView)[] | null;",
     ] {
         assert!(
-            declarations.contains(field),
-            "missing MCP declaration {field}:\n{declarations}"
+            declarations.contains(declaration),
+            "missing MCP declaration {declaration}:\n{declarations}"
         );
     }
     assert!(
-        declarations.contains("export type McpTransportView = \"stdio\" | \"http\" | \"sse\";")
+        !declarations.contains("export interface McpServerView"),
+        "McpServerView must be a tagged union:\n{declarations}"
     );
     let contract: agents_hub_nshm::ContractView =
         nsh_core::element::from_json(&serde_json::json!({
@@ -373,15 +388,34 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
     assert_eq!(contract.resume.as_deref(), Some("resume-token"));
     let views = contract.mcp_servers.expect("mcp servers");
     assert_eq!(views.len(), 3);
-    assert_eq!(views[0].name, "stdio");
-    assert_eq!(views[0].transport, agents_hub_nshm::McpTransportView::Stdio);
-    assert_eq!(views[0].program.as_deref(), Some("fixture-mcp"));
-    assert_eq!(views[0].args, Some(vec!["--stdio".to_owned()]));
-    assert_eq!(views[0].env_keys, Some(vec!["CUSTOM_MODE".to_owned()]));
-    assert_eq!(views[0].url, None);
-    assert_eq!(views[1].transport, agents_hub_nshm::McpTransportView::Http);
-    assert_eq!(views[1].url.as_deref(), Some("https://fixture.invalid/mcp"));
-    assert_eq!(views[2].transport, agents_hub_nshm::McpTransportView::Sse);
+    match &views[0] {
+        McpServerView::Stdio {
+            name,
+            program,
+            args,
+            env_keys,
+        } => {
+            assert_eq!(name, "stdio");
+            assert_eq!(program, "fixture-mcp");
+            assert_eq!(args, &["--stdio"]);
+            assert_eq!(env_keys, &["CUSTOM_MODE"]);
+        }
+        other => panic!("expected stdio arm, got {other:?}"),
+    }
+    match &views[1] {
+        McpServerView::Http { name, url } => {
+            assert_eq!(name, "http");
+            assert_eq!(url, "https://fixture.invalid/mcp");
+        }
+        other => panic!("expected http arm, got {other:?}"),
+    }
+    match &views[2] {
+        McpServerView::Sse { name, url } => {
+            assert_eq!(name, "sse");
+            assert_eq!(url, "https://fixture.invalid/sse");
+        }
+        other => panic!("expected sse arm, got {other:?}"),
+    }
     let converted: Vec<agents_hub::McpServer> = views.into_iter().map(Into::into).collect();
     assert_eq!(
         converted[0],
@@ -406,27 +440,85 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
             url: "https://fixture.invalid/sse".into(),
         }
     );
+    for (label, server, expected) in [
+        (
+            "stdio with url",
+            serde_json::json!({
+                "name": "bad",
+                "transport": "stdio",
+                "program": "fixture-mcp",
+                "args": [],
+                "envKeys": [],
+                "url": "https://fixture.invalid/mcp"
+            }),
+            "url",
+        ),
+        (
+            "http with program",
+            serde_json::json!({
+                "name": "bad",
+                "transport": "http",
+                "url": "https://fixture.invalid/mcp",
+                "program": "fixture-mcp"
+            }),
+            "program",
+        ),
+        (
+            "stdio missing program",
+            serde_json::json!({
+                "name": "bad",
+                "transport": "stdio",
+                "args": [],
+                "envKeys": []
+            }),
+            "program",
+        ),
+        (
+            "http missing url",
+            serde_json::json!({"name": "bad", "transport": "http"}),
+            "url",
+        ),
+        (
+            "http unknown field",
+            serde_json::json!({
+                "name": "bad",
+                "transport": "http",
+                "url": "https://fixture.invalid/mcp",
+                "envValues": ["x"]
+            }),
+            "envValues",
+        ),
+    ] {
+        let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
+            &serde_json::json!({"profile": "agentic", "mcpServers": [server]}),
+        )
+        .expect_err("mismatched transport fields must fail loudly");
+        assert!(
+            error.0.contains(expected) || error.0.contains("unknown"),
+            "{label}: unexpected error {}",
+            error.0
+        );
+    }
     let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(&serde_json::json!({
         "profile": "agentic",
         "mcpServers": [{"name": "bad", "transport": "websocket"}]
     }))
     .expect_err("unknown transport must fail");
     assert!(error.0.contains("transport"), "unexpected: {}", error.0);
-    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(&serde_json::json!({
-        "profile": "agentic",
-        "mcpServers": [{
-            "name": "bad",
-            "transport": "http",
-            "url": "https://fixture.invalid/mcp",
-            "envValues": ["x"]
-        }]
-    }))
-    .expect_err("unknown field must fail");
-    assert!(
-        error.0.contains("envValues") || error.0.contains("unknown"),
-        "unexpected: {}",
-        error.0
-    );
+    let constructed: Vec<agents_hub::McpServer> = vec![
+        McpServerView::stdio(
+            "stdio".to_owned(),
+            "fixture-mcp".to_owned(),
+            vec!["--stdio".to_owned()],
+            vec!["CUSTOM_MODE".to_owned()],
+        ),
+        McpServerView::http("http".to_owned(), "https://fixture.invalid/mcp".to_owned()),
+        McpServerView::sse("sse".to_owned(), "https://fixture.invalid/sse".to_owned()),
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    assert_eq!(constructed, converted);
 }
 
 #[tokio::test]
@@ -488,6 +580,8 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
     let mut conflicting = spec;
     conflicting
         .argv
+        .as_mut()
+        .expect("argv set")
         .push("--conflicting-argv-marker".to_owned());
     let error = AgentsHub::register_acp_agent(instance.clone(), conflicting)
         .await
@@ -558,7 +652,7 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     });
     push("long program", |spec| spec.program = "p".repeat(257));
     push("nul in argv", |spec| {
-        spec.argv = vec!["safe-arg".to_owned(), "bad\0argv-marker".to_owned()]
+        spec.argv = Some(vec!["safe-arg".to_owned(), "bad\0argv-marker".to_owned()])
     });
     push("empty client name", |spec| {
         spec.client_info = Some(ClientInfoView::new(String::new(), "1".to_owned()));
@@ -594,7 +688,7 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     for (label, spec) in cases {
         let id = spec.id.clone();
         let program = spec.program.clone();
-        let argv: Vec<String> = spec.argv.clone();
+        let argv: Vec<String> = spec.argv.clone().unwrap_or_default();
         let error = AgentsHub::register_acp_agent(instance.clone(), spec)
             .await
             .expect_err(label);
@@ -798,7 +892,7 @@ async fn register_acp_agent_fixture_round_trip() {
         .expect("probe fixture");
     assert_eq!(probed.runtime.handle, view.handle);
     assert_eq!(probed.runtime.entry, "nshm-acp-roundtrip");
-    assert_eq!(probed.driver, "acp");
+    assert_eq!(probed.driver, agents_hub_nshm::DriverId::Acp);
     assert_eq!(probed.profile, SessionProfileView::Agentic);
     assert!(probed.negotiated.streaming);
     let session = AgentsHub::open_session(
@@ -818,17 +912,23 @@ async fn register_acp_agent_fixture_round_trip() {
         .await
         .expect("close and reclaim");
     assert!(
-        matches!(proof.class.as_str(), "reclaimed" | "cancelled"),
-        "unexpected reclaim class: {}",
+        matches!(
+            proof.class,
+            agents_hub_nshm::ReclaimClass::Reclaimed | agents_hub_nshm::ReclaimClass::Cancelled
+        ),
+        "unexpected reclaim class: {:?}",
         proof.class
     );
     assert_eq!(proof.survivors, 0);
     assert!(
-        matches!(proof.tree_exit.as_str(), "gone" | "zombies_only"),
-        "unexpected tree exit: {}",
+        matches!(
+            proof.tree_exit,
+            agents_hub_nshm::TreeExit::Gone | agents_hub_nshm::TreeExit::ZombiesOnly
+        ),
+        "unexpected tree exit: {:?}",
         proof.tree_exit
     );
-    assert_eq!(proof.cleanup, "done");
+    assert_eq!(proof.cleanup, agents_hub_nshm::Cleanup::Done);
     AgentsHub::close(instance).await.expect("close hub");
 }
 
@@ -903,16 +1003,35 @@ fn refusal_probes_require_a_known_code_and_message() {
     let view = AgentsHub::parse_refusal(agents_hub_nshm::RefusalProbe {
         code: Some("UNKNOWN_RUNTIME".to_owned()),
         message: Some("unknown runtime handle".to_owned()),
+        prompt_dispatched: false,
     })
     .expect("known refusal");
     assert_eq!(view.code, RefusalCode::UnknownRuntime);
     assert_eq!(view.message, "unknown runtime handle");
+    assert!(!view.prompt_dispatched);
     assert!(
         AgentsHub::parse_refusal(agents_hub_nshm::RefusalProbe {
             code: Some("NOT_A_CODE".to_owned()),
             message: Some("detail".to_owned()),
+            prompt_dispatched: false,
         })
         .is_none()
+    );
+    let dispatched = AgentsHub::parse_refusal(agents_hub_nshm::RefusalProbe {
+        code: Some("PROTOCOL_ERROR".to_owned()),
+        message: Some("post-send failure".to_owned()),
+        prompt_dispatched: true,
+    })
+    .expect("post-send refusal");
+    assert!(dispatched.prompt_dispatched);
+    let json = to_json(&dispatched);
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "code": "PROTOCOL_ERROR",
+            "message": "post-send failure",
+            "promptDispatched": true,
+        })
     );
 }
 
@@ -970,6 +1089,290 @@ fn refusal_conversion_preserves_code_and_detail() {
         fields.field("code"),
         Some(&serde_json::json!("INVALID_INPUT"))
     );
+    assert_eq!(
+        fields.field("promptDispatched"),
+        Some(&serde_json::json!(false))
+    );
+
+    let error = agents_hub_nshm::refusal_to_js_error(
+        agents_hub::Refused::from(Refusal::ProtocolError).with_prompt_dispatched(true),
+    );
+    assert_eq!(
+        error.message(),
+        "harness broke its protocol or ended unexpectedly"
+    );
+    let nsh_core::element::JsError::Fields(fields) = error else {
+        panic!("post-send refusal conversion must attach fields");
+    };
+    assert_eq!(
+        fields.field("code"),
+        Some(&serde_json::json!("PROTOCOL_ERROR"))
+    );
+    assert_eq!(
+        fields.field("promptDispatched"),
+        Some(&serde_json::json!(true))
+    );
+}
+
+#[test]
+fn parse_refusal_defaults_prompt_dispatched_false_and_preserves_true() {
+    use agents_hub_nshm::RefusalProbe;
+
+    let plain: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": "UNKNOWN_RUNTIME",
+        "message": "unknown runtime handle"
+    }))
+    .expect("plain refusal object");
+    let parsed = AgentsHub::parse_refusal(plain).expect("plain refusal");
+    assert_eq!(parsed.code, RefusalCode::UnknownRuntime);
+    assert!(!parsed.prompt_dispatched);
+
+    let dispatched: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": "PROTOCOL_ERROR",
+        "message": "post-send failure",
+        "promptDispatched": true
+    }))
+    .expect("dispatched refusal object");
+    let parsed = AgentsHub::parse_refusal(dispatched).expect("dispatched refusal");
+    assert_eq!(parsed.code, RefusalCode::ProtocolError);
+    assert!(parsed.prompt_dispatched);
+    assert_eq!(to_json(&parsed)["promptDispatched"], true);
+}
+
+#[tokio::test]
+async fn disposed_hub_methods_throw_parseable_handle_closed() {
+    use agents_hub_nshm::{
+        AcpAgentSpecView, ContractView, RefusalProbe, RuntimeView, SessionProfileView,
+        TurnRequestView,
+    };
+    use nsh_core::prelude::Instance;
+
+    let hub = Instance::new(AgentsHub::open(None).await.expect("open hub"));
+    let runtime = RuntimeView {
+        handle: "rt_00000000000000000000000000000000".to_owned(),
+        entry: "unknown".to_owned(),
+    };
+    let contract = ContractView::new(SessionProfileView::Agentic);
+    let request = TurnRequestView::new("hello".to_owned());
+    hub.dispose();
+
+    let error = AgentsHub::discover(hub.clone(), None)
+        .await
+        .expect_err("disposed discover");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::register_acp_agent(
+        hub.clone(),
+        AcpAgentSpecView::new("custom".to_owned(), "ls".to_owned()),
+    )
+    .await
+    .expect_err("disposed register");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error =
+        AgentsHub::inspect_profile(hub.clone(), runtime.clone(), SessionProfileView::Agentic)
+            .expect_err("disposed inspect");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::inspect_profile_binding(
+        hub.clone(),
+        runtime.clone(),
+        "agentic".to_owned(),
+        SessionProfileView::Agentic,
+    )
+    .expect_err("disposed inspect binding");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::probe_for(hub.clone(), runtime.clone(), SessionProfileView::Agentic)
+        .await
+        .expect_err("disposed probe");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::probe_for_binding(
+        hub.clone(),
+        runtime.clone(),
+        "agentic".to_owned(),
+        SessionProfileView::Agentic,
+    )
+    .await
+    .expect_err("disposed probe binding");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::list_models(hub.clone(), runtime.clone())
+        .await
+        .expect_err("disposed list models");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = match AgentsHub::open_session(hub.clone(), runtime.clone(), contract.clone()).await
+    {
+        Ok(_) => panic!("disposed open must refuse"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::run_once(hub.clone(), runtime, contract, request, None)
+        .await
+        .expect_err("disposed run once");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::close(hub).await.expect_err("disposed close");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    assert_eq!(error.message(), "handle is closed");
+
+    let nsh_core::element::JsError::Fields(fields) = &error else {
+        panic!("disposed refusal must attach fields");
+    };
+    let probe: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+        "message": fields.message,
+        "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+    .expect("handle closed probe");
+    let parsed = AgentsHub::parse_refusal(probe).expect("handle closed parsed");
+    assert_eq!(parsed.code, RefusalCode::HandleClosed);
+    assert!(!parsed.prompt_dispatched);
+}
+
+#[test]
+fn closed_enum_wire_literals_match_core() {
+    use agents_hub::{
+        AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit,
+    };
+    use agents_hub_nshm::{
+        AbortObservation as ViewAbortObservation, Cleanup as ViewCleanup,
+        LeaderExit as ViewLeaderExit, ReclaimClass as ViewReclaimClass,
+        ReclaimReason as ViewReclaimReason, TreeExit as ViewTreeExit,
+    };
+
+    for (view, literal) in [
+        (ViewReclaimReason::Shutdown, "shutdown"),
+        (ViewReclaimReason::Cancelled, "cancelled"),
+        (ViewReclaimReason::Timeout, "timeout"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    for (view, literal) in [
+        (ViewLeaderExit::NotObserved, "not_observed"),
+        (ViewLeaderExit::Exited, "exited"),
+        (ViewLeaderExit::Gone, "gone"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    for (view, literal) in [
+        (ViewAbortObservation::NotRequested, "not_requested"),
+        (ViewAbortObservation::Requested, "requested"),
+        (ViewAbortObservation::Observed, "observed"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    for (view, literal) in [
+        (ViewReclaimClass::Reclaimed, "reclaimed"),
+        (ViewReclaimClass::Cancelled, "cancelled"),
+        (ViewReclaimClass::Timeout, "timeout"),
+        (ViewReclaimClass::DescendantsAlive, "descendants_alive"),
+        (ViewReclaimClass::Unverified, "unverified"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    assert_eq!(
+        to_json(&ViewReclaimReason::from(ReclaimReason::Shutdown)),
+        serde_json::json!("shutdown")
+    );
+    assert_eq!(
+        to_json(&ViewLeaderExit::from(LeaderExit::Gone)),
+        serde_json::json!("gone")
+    );
+    assert_eq!(
+        to_json(&ViewAbortObservation::from(AbortObservation::Observed)),
+        serde_json::json!("observed")
+    );
+    assert_eq!(
+        to_json(&ViewReclaimClass::from(ReclaimClass::Reclaimed)),
+        serde_json::json!("reclaimed")
+    );
+    for (core, view, literal) in [
+        (TreeExit::Gone, ViewTreeExit::Gone, "gone"),
+        (
+            TreeExit::ZombiesOnly,
+            ViewTreeExit::ZombiesOnly,
+            "zombies_only",
+        ),
+        (
+            TreeExit::Alive {
+                survivors: Vec::new(),
+            },
+            ViewTreeExit::Alive,
+            "alive",
+        ),
+        (TreeExit::Unverified, ViewTreeExit::Unverified, "unverified"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+        assert_eq!(
+            to_json(&ViewTreeExit::from(&core)),
+            serde_json::json!(literal)
+        );
+    }
+    for (core, view, literal) in [
+        (
+            Cleanup::Done {
+                escalated_to_kill: false,
+            },
+            ViewCleanup::Done,
+            "done",
+        ),
+        (
+            Cleanup::Failed {
+                detail: String::new(),
+            },
+            ViewCleanup::Failed,
+            "failed",
+        ),
+        (Cleanup::Skipped, ViewCleanup::Skipped, "skipped"),
+        (Cleanup::NotNeeded, ViewCleanup::NotNeeded, "not_needed"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+        assert_eq!(
+            to_json(&ViewCleanup::from(&core)),
+            serde_json::json!(literal)
+        );
+    }
+
+    let proof = agents_hub::ReclaimProof::new(
+        None,
+        ReclaimReason::Shutdown,
+        LeaderExit::Gone,
+        TreeExit::Gone,
+        AbortObservation::NotRequested,
+        Cleanup::NotNeeded,
+    );
+    let view = agents_hub_nshm::ReclaimProofView::from(proof);
+    assert_eq!(view.reason, ViewReclaimReason::Shutdown);
+    assert_eq!(view.leader_exit, ViewLeaderExit::Gone);
+    assert_eq!(view.tree_exit, ViewTreeExit::Gone);
+    assert_eq!(view.abort, ViewAbortObservation::NotRequested);
+    assert_eq!(view.cleanup, ViewCleanup::NotNeeded);
+    assert_eq!(view.class, ViewReclaimClass::Reclaimed);
+    assert!(!view.escalated_to_kill);
+    let json = to_json(&view);
+    assert_eq!(json["cleanup"], "not_needed");
+    assert_eq!(json["class"], "reclaimed");
+    assert_eq!(json["survivors"].as_f64(), Some(0.0));
+}
+
+#[test]
+fn acp_agent_spec_view_argv_is_optional_and_defaults_empty() {
+    use agents_hub_nshm::AcpAgentSpecView;
+
+    let omitted: AcpAgentSpecView = nsh_core::element::from_json(&serde_json::json!({
+        "id": "custom-acp",
+        "program": "ls"
+    }))
+    .expect("argv omitted");
+    assert_eq!(omitted.argv, None);
+    let spec: agents_hub::AcpAgentSpec = omitted.into();
+    assert!(spec.argv.is_empty());
+    let explicit: AcpAgentSpecView = nsh_core::element::from_json(&serde_json::json!({
+        "id": "custom-acp",
+        "program": "ls",
+        "argv": ["--flag"]
+    }))
+    .expect("argv explicit");
+    assert_eq!(explicit.argv, Some(vec!["--flag".to_owned()]));
+    let built = AcpAgentSpecView::new("custom-acp".to_owned(), "ls".to_owned());
+    assert_eq!(built.argv, None);
+    let built = built.with_argv(vec!["--flag".to_owned()]);
+    assert_eq!(built.argv, Some(vec!["--flag".to_owned()]));
 }
 
 #[derive(Clone)]
@@ -1234,7 +1637,7 @@ fn probe_view_serializes_support_levels_without_host_details() {
             handle: "rt_0123456789abcdef0123456789abcdef".to_owned(),
             entry: "test-runtime".to_owned(),
         },
-        "acp".to_owned(),
+        agents_hub_nshm::DriverId::Acp,
         SessionProfileView::PureReasoning,
         negotiated.into(),
         CapabilitySupportView::from(support),
@@ -1325,7 +1728,7 @@ fn model_catalog_view_serializes_without_host_details() {
                 Some("https://test.invalid".to_owned()),
             )],
         )],
-        "test".to_owned(),
+        agents_hub_nshm::CatalogSource::OmpRpcAvailableModels,
         false,
         Some("test_managed_destination".to_owned()),
     );
@@ -1337,7 +1740,7 @@ fn model_catalog_view_serializes_without_host_details() {
         json["providers"][0]["models"][0]["baseUrl"],
         "https://test.invalid"
     );
-    assert_eq!(json["source"], "test");
+    assert_eq!(json["source"], "omp_rpc_available_models");
     assert_eq!(json["customizable"], false);
     assert_eq!(json["readonlyReason"], "test_managed_destination");
 
@@ -1811,7 +2214,7 @@ mod acp_frame_boundary {
             vec![ExtraRuntime::new(entry, runtime)],
         );
         let instance = Instance::new(hub);
-        let discovery = AgentsHub::discover(instance.clone())
+        let discovery = AgentsHub::discover(instance.clone(), None)
             .await
             .expect("discover frame runtime");
         let runtime = discovery
@@ -1877,7 +2280,10 @@ mod acp_frame_boundary {
         )
         .await
         .expect("run once");
-        assert_eq!(result.outcome.stop.reason, "end_turn");
+        assert_eq!(
+            result.outcome.stop.reason,
+            agents_hub_nshm::StopReason::EndTurn
+        );
         assert_eq!(result.proof.survivors, 0);
         assert_eq!(
             host.frames(),
@@ -1923,7 +2329,7 @@ mod acp_frame_boundary {
         )
         .await
         .expect("turn");
-        assert_eq!(outcome.stop.reason, "end_turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
         let frames = host.frames();
         assert_eq!(
             frames,
@@ -2128,7 +2534,7 @@ mod offload_boundary {
             vec![ExtraRuntime::new(entry, runtime)],
         );
         let instance = Instance::new(hub);
-        let discovery = AgentsHub::discover(instance.clone())
+        let discovery = AgentsHub::discover(instance.clone(), None)
             .await
             .expect("discover offload runtime");
         let runtime = discovery
@@ -2204,9 +2610,15 @@ mod offload_boundary {
                     .expect("run_once result")
             })
             .await;
-        assert_eq!(outcome.outcome.stop.reason, "end_turn");
+        assert_eq!(
+            outcome.outcome.stop.reason,
+            agents_hub_nshm::StopReason::EndTurn
+        );
         assert_eq!(outcome.proof.survivors, 0);
-        assert_eq!(outcome.proof.class, "reclaimed");
+        assert_eq!(
+            outcome.proof.class,
+            agents_hub_nshm::ReclaimClass::Reclaimed
+        );
         assert_eq!(host.frames(), expected_frames());
         let driver_thread = turn_thread
             .lock()
@@ -2282,7 +2694,7 @@ mod offload_boundary {
                     .expect("turn outcome")
             })
             .await;
-        assert_eq!(outcome.stop.reason, "end_turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
         assert_eq!(host.frames(), expected_frames());
         let driver_thread = turn_thread
             .lock()
@@ -2300,7 +2712,7 @@ mod offload_boundary {
         );
         let proof = Session::close(session).await.expect("close session");
         assert_eq!(proof.survivors, 0);
-        assert_eq!(proof.class, "reclaimed");
+        assert_eq!(proof.class, agents_hub_nshm::ReclaimClass::Reclaimed);
         AgentsHub::close(instance).await.expect("close hub");
     }
 }
