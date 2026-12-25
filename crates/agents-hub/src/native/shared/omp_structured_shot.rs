@@ -163,16 +163,6 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     }
 }
 
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
-}
-
 fn validate_model_selection(model: &ModelSelection) -> Result<(), Refused> {
     if let Some(provider) = &model.provider
         && !crate::catalog::safe_catalog_name(provider)
@@ -265,7 +255,7 @@ impl TurnGuard {
                 "omp-structured-shot-{}-{nonce}",
                 std::process::id()
             ));
-            match create_private_dir(&path) {
+            match crate::catalog::create_private_dir(&path) {
                 Ok(()) => {
                     guard = Some(Self { path });
                     break;

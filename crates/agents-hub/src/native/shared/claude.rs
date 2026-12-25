@@ -200,13 +200,7 @@ fn write_private_mcp_config_in(
     for _ in 0..100 {
         let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
         let candidate = base.join(format!("claude-mcp-{}-{nonce}", std::process::id()));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&candidate) {
+        match crate::catalog::create_private_dir(&candidate) {
             Ok(()) => {
                 dir = Some(candidate);
                 break;
@@ -1381,6 +1375,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    #[cfg(unix)]
     use crate::VerifiedRuntime;
 
     #[test]

@@ -623,6 +623,7 @@ pub(crate) fn trusted_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), S
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;

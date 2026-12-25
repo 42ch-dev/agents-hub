@@ -2463,6 +2463,7 @@ mod tests {
             Some("bad api value".to_owned()),
             Some("https://user:pass@gateway.example/v1".to_owned()),
         )
+        .with_provider(Some(crate::ProviderInfo::HOST_MANAGED_ID.to_owned()))
         .with_display_name(Some("/Users/alice/.config/app".to_owned()))
         .with_description(Some("../..".to_owned()))
         .with_capabilities(vec!["chat".to_owned(), "api_key".to_owned()])
@@ -2483,6 +2484,7 @@ mod tests {
             .expect("advertised models");
         assert_eq!(advertised.len(), 1);
         assert_eq!(advertised[0].model_id, "safe-model");
+        assert!(advertised[0].provider.is_none());
         assert!(advertised[0].api.is_none());
         assert!(advertised[0].base_url.is_none());
         assert!(advertised[0].display_name.is_none());
@@ -2496,6 +2498,7 @@ mod tests {
             .expect("current model")
             .expect("sanitized current model");
         assert_eq!(current.model_id, "safe-model");
+        assert!(current.provider.is_none());
         assert!(current.api.is_none());
         assert!(current.base_url.is_none());
         assert!(current.display_name.is_none());
@@ -2552,6 +2555,74 @@ mod tests {
                 .expect_err("unsafe service tier")
                 .code,
             Refusal::InvalidInput
+        );
+        assert_eq!(
+            session
+                .set_model(ModelSelection::new("alibaba/deepseek-v4-flash-0731"))
+                .await
+                .expect_err("default set_model is unsupported")
+                .code,
+            Refusal::Unsupported
+        );
+    }
+
+    struct CapturingModelSwitchSession {
+        captured: Arc<std::sync::Mutex<Option<ModelSelection>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Session for CapturingModelSwitchSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+            *self.captured.lock().expect("captured selection") = Some(selection);
+            Ok(())
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_session_forwards_slash_model_id() {
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let session = BoundedSession::new(
+            Box::new(CapturingModelSwitchSession {
+                captured: Arc::clone(&captured),
+            }),
+            None,
+        );
+        let selection = ModelSelection::new("alibaba/deepseek-v4-flash-0731");
+        session
+            .set_model(selection.clone())
+            .await
+            .expect("slash model id forwarded");
+        assert_eq!(
+            captured.lock().expect("captured selection").as_ref(),
+            Some(&selection)
         );
     }
 

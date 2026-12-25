@@ -719,6 +719,7 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
                 "id": "provider-fixture",
                 "models": [{
                     "model_id": "model-fixture",
+                    "provider": null,
                     "api": "responses",
                     "base_url": "https://fixture.invalid/v1",
                     "display_name": null,

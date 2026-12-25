@@ -1,7 +1,9 @@
 //! Reclaim proof facts and the platform reclaim ladder.
 
+#[cfg(unix)]
+use super::Survivor;
 use super::tree::TreeJob;
-use super::{Cleanup, LeaderExit, ReclaimProof, ReclaimRequest, Survivor, TreeExit};
+use super::{Cleanup, LeaderExit, ReclaimProof, ReclaimRequest, TreeExit};
 
 pub(crate) fn kill_now(id: crate::supervise::TreeId) -> Result<(), String> {
     #[cfg(unix)]

@@ -1199,10 +1199,10 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
 
 /// Validates a model selection supplied to [`Session::set_model`].
 pub(crate) fn validate_model_switch(selection: &ModelSelection) -> Result<(), Refused> {
-    if !crate::catalog::safe_catalog_name(&selection.model_id) {
+    if !crate::catalog::safe_catalog_model_id(&selection.model_id) {
         return Err(Refused::new(
             Refusal::InvalidInput,
-            "model_id must be an exact catalog name",
+            "model_id must be an exact catalog model identifier",
         ));
     }
     for (label, value) in [
@@ -1497,6 +1497,9 @@ impl ProviderInfo {
 pub struct ModelInfo {
     /// Exact model identifier.
     pub model_id: String,
+    /// Provider that advertises this model; absent when the runtime omits it.
+    #[serde(default)]
+    pub provider: Option<String>,
     /// API protocol identifier; absent when the runtime owns it.
     pub api: Option<String>,
     /// Upstream base URL; absent when the runtime owns it.
@@ -1542,6 +1545,7 @@ impl ModelInfo {
     pub fn new(model_id: impl Into<String>, api: Option<String>, base_url: Option<String>) -> Self {
         Self {
             model_id: model_id.into(),
+            provider: None,
             api,
             base_url,
             display_name: None,
@@ -1556,6 +1560,13 @@ impl ModelInfo {
             service_tiers: Vec::new(),
             upgrade: None,
         }
+    }
+
+    /// Replaces the provider that advertises this model.
+    #[must_use]
+    pub fn with_provider(mut self, provider: Option<String>) -> Self {
+        self.provider = provider;
+        self
     }
 
     /// Replaces the model display name.
@@ -2351,6 +2362,37 @@ mod tests {
             validate_admission(&pure, &pure_model)
                 .expect_err("PureReasoning rejects model selection")
                 .code,
+            Refusal::InvalidInput
+        );
+    }
+
+    #[test]
+    fn validate_model_switch_accepts_slash_model_ids_and_rejects_unsafe_values() {
+        for model_id in [
+            "alibaba/deepseek-v4-flash-0731",
+            "provider:scoped/model@latest",
+            "openai/gpt-5",
+        ] {
+            assert!(
+                validate_model_switch(&ModelSelection::new(model_id)).is_ok(),
+                "slash model id rejected: {model_id}"
+            );
+        }
+        for model_id in ["bad model", "../escape", "/absolute", "sk-proj-abcdef"] {
+            assert_eq!(
+                validate_model_switch(&ModelSelection::new(model_id))
+                    .expect_err("unsafe model id")
+                    .code,
+                Refusal::InvalidInput,
+                "unsafe model id accepted: {model_id}"
+            );
+        }
+        assert_eq!(
+            validate_model_switch(
+                &ModelSelection::new("openai/gpt-5").with_provider(Some("bad provider".to_owned()))
+            )
+            .expect_err("unsafe provider")
+            .code,
             Refusal::InvalidInput
         );
     }

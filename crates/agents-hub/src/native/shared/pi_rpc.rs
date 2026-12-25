@@ -1511,7 +1511,13 @@ impl Session for PiRpcSession {
         let providers = self.available_models().await?;
         Ok(providers
             .into_iter()
-            .flat_map(|provider| provider.models)
+            .flat_map(|provider| {
+                let provider_id = provider.id;
+                provider
+                    .models
+                    .into_iter()
+                    .map(move |model| model.with_provider(Some(provider_id.clone())))
+            })
             .collect())
     }
 
@@ -1519,7 +1525,9 @@ impl Session for PiRpcSession {
         Ok(self
             .current_destination()
             .await?
-            .map(|(_, model_id)| ModelInfo::new(model_id, None, None)))
+            .map(|(provider, model_id)| {
+                ModelInfo::new(model_id, None, None).with_provider(Some(provider))
+            }))
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
@@ -1786,6 +1794,100 @@ mod tests {
             apply_default_destination(catalog, None).default_provider,
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advertised_and_current_models_preserve_provider_and_set_model_round_trip() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("pi fixture dir");
+        let program = dir.path().join("pi");
+        let script = r#"#!/bin/sh
+provider=alpha
+model=a1
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"isStreaming":false,"model":{"provider":"%s","id":"%s"}}}\n' "$id" "$provider" "$model"
+      ;;
+    *'"type":"get_available_models"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{"models":[{"provider":"alpha","id":"a1"},{"provider":"alpha","id":"a2"},{"provider":"beta","id":"b1"}]}}\n' "$id"
+      ;;
+    *'"type":"set_model"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      provider=$(printf '%s' "$line" | sed -E 's/.*"provider":"([^"]+)".*/\1/')
+      model=$(printf '%s' "$line" | sed -E 's/.*"modelId":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"set_model","success":true,"data":{}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&program, script).expect("write pi fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("pi fixture mode");
+        let verified = VerifiedRuntime::verify(
+            "pi".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: PiRpcDriver::new().transport(),
+            }],
+            None,
+            &program,
+        )
+        .expect("verify pi fixture");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
+            handshake: Duration::from_secs(5),
+            command: Duration::from_secs(5),
+        });
+        let session = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path()).with_profile(SessionProfile::Agentic),
+            )
+            .await
+            .expect("open pi fixture");
+        let advertised = session
+            .advertised_models()
+            .await
+            .expect("advertised models");
+        let providers: Vec<(&str, Option<&str>)> = advertised
+            .iter()
+            .map(|model| (model.model_id.as_str(), model.provider.as_deref()))
+            .collect();
+        assert_eq!(
+            providers,
+            [
+                ("a1", Some("alpha")),
+                ("a2", Some("alpha")),
+                ("b1", Some("beta")),
+            ]
+        );
+        let current = session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("initial model");
+        assert_eq!(current.model_id, "a1");
+        assert_eq!(current.provider.as_deref(), Some("alpha"));
+        session
+            .set_model(ModelSelection::new("a2").with_provider(Some("alpha".to_owned())))
+            .await
+            .expect("set_model round-trip");
+        let current = session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("switched model");
+        assert_eq!(current.model_id, "a2");
+        assert_eq!(current.provider.as_deref(), Some("alpha"));
+        assert_clean_proof(&session.close().await.expect("close session"));
     }
 
     #[test]

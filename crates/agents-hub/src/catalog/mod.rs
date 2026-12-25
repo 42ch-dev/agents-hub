@@ -557,6 +557,11 @@ pub(crate) fn sanitize_model(mut model: crate::ModelInfo) -> Option<crate::Model
     if !safe_catalog_model_id(&model.model_id) {
         return None;
     }
+    if model.provider.as_deref().is_some_and(|value| {
+        !safe_catalog_name(value) || value == crate::ProviderInfo::HOST_MANAGED_ID
+    }) {
+        model.provider = None;
+    }
     if model
         .api
         .as_deref()
@@ -731,6 +736,18 @@ pub(crate) fn sanitize_catalog(mut catalog: crate::ModelCatalog) -> crate::Model
     catalog
 }
 
+/// Creates one owner-private directory (mode 0700 on Unix).
+#[cfg_attr(not(unix), allow(unused_mut))]
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
 /// A fresh private working directory for one headless catalog call.
 pub(crate) struct CatalogCwd(PathBuf);
 
@@ -741,13 +758,7 @@ impl CatalogCwd {
         for _ in 0..100 {
             let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = base.join(format!("agents-hub-catalog-{}-{nonce}", std::process::id()));
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&path) {
+            match create_private_dir(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => break,
@@ -1209,6 +1220,33 @@ mod tests {
         let model = &catalog.providers[0].models[0];
         assert_eq!(model.display_name.as_deref(), Some("gpt-token"));
         assert!(model.description.is_none());
+    }
+
+    #[test]
+    fn catalog_sanitizer_validates_model_provider() {
+        use crate::ModelInfo;
+
+        let kept = sanitize_model(
+            ModelInfo::new("base-model".to_owned(), None, None)
+                .with_provider(Some("acme".to_owned())),
+        )
+        .expect("safe base model");
+        assert_eq!(kept.provider.as_deref(), Some("acme"));
+
+        for unsafe_provider in [
+            crate::ProviderInfo::HOST_MANAGED_ID,
+            "bad provider",
+            "../escape",
+            "https://host/v1",
+            "sk-proj-abcdefghijklmnopqrstuvwxyz",
+        ] {
+            let scrubbed = sanitize_model(
+                ModelInfo::new("base-model".to_owned(), None, None)
+                    .with_provider(Some(unsafe_provider.to_owned())),
+            )
+            .expect("safe base model");
+            assert!(scrubbed.provider.is_none(), "{unsafe_provider}");
+        }
     }
 
     #[test]
