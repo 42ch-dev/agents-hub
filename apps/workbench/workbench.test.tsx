@@ -6260,3 +6260,15 @@ test("track4 Console renders plan frames with their text", async () => {
   expect(app.shows("id:turn-refusal")).toBe(false);
   expect(app.texts()).toContain("stop.reason: end_turn");
 });
+
+test("track4 Console renders promptDispatched true for post-send turn refusals", async () => {
+  const app = await launchHarness("refusal-dispatched");
+  await app.waitFor("id:open-session", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:open-session"), { timeout: 15_000 });
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.press("id:send-button");
+  await app.waitFor("id:turn-refusal-prompt-dispatched", { timeout: 15_000 });
+  expect(app.accessibility("id:turn-refusal-prompt-dispatched")?.name).toContain("true");
+  expect(app.shows("id:turn-refusal")).toBe(true);
+});
