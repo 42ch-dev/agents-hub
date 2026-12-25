@@ -96,7 +96,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS
   `/etc/paths` plus sorted `/etc/paths.d/*` entries. `DiscoveryOptions` (`login_shell`,
   `extra_dirs`; `::new()`, `with_login_shell`, `with_extra_dirs`) drives
-  `Discovery::run_with_options` and `AgentsHub::discover_with_options`; a
+  `AgentsHub::discover_with_options`; `Discovery::run_with_login_shell` is the
+  explicit direct-manifest login-shell entry point. A
   login-shell probe exists only as an explicit opt-in, runs isolated with a
   temporary `HOME`, and quotes the `fish` `set -gx PATH` list correctly.
   `ProbeEnv::current()` and `AgentsHub::discover_default()` supply the caller

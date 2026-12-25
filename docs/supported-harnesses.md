@@ -61,9 +61,11 @@ directories (`~/.nix-profile/bin`, `~/.local/state/nix/profile/bin`,
 `/run/current-system/sw/bin`) and, on macOS, `/etc/paths` plus sorted
 `/etc/paths.d/*` entries. `DiscoveryOptions` (`login_shell`, `extra_dirs`) carries
 `::new()`, `with_login_shell(bool)` and `with_extra_dirs(Vec<PathBuf>)` for
-`Discovery::run_with_options` and `AgentsHub::discover_with_options`; the default
-remains a pure-Rust scan with no extra directories, and an isolated login-shell
-probe is available only as an explicit opt-in. Discovery verifies one executable
+`AgentsHub::discover_with_options` (and `hub.discover_with_options(options)`);
+`Discovery::run_with_login_shell` is the explicit direct-manifest login-shell
+entry point. The default remains a pure-Rust scan with no extra directories, and
+an isolated login-shell probe is available only as an explicit opt-in. Discovery
+verifies one executable
 trust chain per host and issues one opaque runtime handle per verified host. The
 handle carries the host's ordered profile bindings and resolved catalog binding.
 A verified handle proves discovery and trust, not capability or conformance.
