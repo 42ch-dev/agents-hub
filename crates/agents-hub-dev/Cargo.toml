@@ -12,7 +12,7 @@ description = "Non-published loopback and fixture development drivers for agents
 agents-hub = { path = "../agents-hub", default-features = false, features = ["all-drivers"] }
 agents-hub-nshm = { path = "../agents-hub-nshm", default-features = false }
 async-trait.workspace = true
-nsh-core = "0.10.1"
+nsh-core = "0.11.0"
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

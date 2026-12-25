@@ -17,7 +17,7 @@ choices, platform support, CI triggers, development tooling, and workspace layou
 | agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
 | agents-hub-nshm default features | `none` |
 | agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
-| nsh-core | `0.10.1` |
+| nsh-core | `0.11.0` |
 
 Each crate declares its own `rust-version`, and CI checks each manifest separately.
 `agents-hub` enables `all-drivers` by default. Pass `default-features = false` for a
