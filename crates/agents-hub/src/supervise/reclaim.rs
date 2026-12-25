@@ -1,7 +1,9 @@
 //! Reclaim proof facts and the platform reclaim ladder.
 
+#[cfg(unix)]
+use super::Survivor;
 use super::tree::TreeJob;
-use super::{Cleanup, LeaderExit, ReclaimProof, ReclaimRequest, Survivor, TreeExit};
+use super::{Cleanup, LeaderExit, ReclaimProof, ReclaimRequest, TreeExit};
 
 pub(crate) fn kill_now(id: crate::supervise::TreeId) -> Result<(), String> {
     #[cfg(unix)]
@@ -806,7 +808,7 @@ pub(crate) use unix::run;
 #[cfg(windows)]
 pub(crate) async fn run(
     id: crate::supervise::TreeId,
-    mut leader: Option<&mut tokio::process::Child>,
+    leader: Option<&mut tokio::process::Child>,
     leader_reaped: bool,
     _leader_observation_failed: bool,
     request: ReclaimRequest,
@@ -826,7 +828,7 @@ pub(crate) async fn run(
 
     let leader_exit = if leader_reaped {
         LeaderExit::Gone
-    } else if let Some(child) = leader.as_deref_mut() {
+    } else if let Some(child) = leader {
         let start = Instant::now();
         let mut observed = LeaderExit::NotObserved;
         loop {
@@ -849,14 +851,14 @@ pub(crate) async fn run(
         LeaderExit::NotObserved
     };
 
-    ReclaimProof {
-        pgid: None,
-        reason: request.reason,
+    ReclaimProof::new(
+        None,
+        request.reason,
         leader_exit,
-        tree_exit: TreeExit::Unverified,
-        abort: request.abort,
+        TreeExit::Unverified,
+        request.abort,
         cleanup,
-    }
+    )
 }
 
 #[cfg(windows)]
@@ -882,12 +884,12 @@ pub(crate) async fn run(
     _job: &mut TreeJob,
 ) -> ReclaimProof {
     let _ = (leader, leader_reaped, leader_observation_failed);
-    ReclaimProof {
-        pgid: Some(id.pgid),
-        reason: request.reason,
-        leader_exit: LeaderExit::NotObserved,
-        tree_exit: TreeExit::Unverified,
-        abort: request.abort,
-        cleanup: Cleanup::Skipped,
-    }
+    ReclaimProof::new(
+        Some(id.pgid),
+        request.reason,
+        LeaderExit::NotObserved,
+        TreeExit::Unverified,
+        request.abort,
+        Cleanup::Skipped,
+    )
 }

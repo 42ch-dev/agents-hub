@@ -2225,6 +2225,13 @@ mod tests {
     /// Builds an in-process ACP session whose agent leaves prompts pending and
     /// forwards `session/cancel` notifications to the returned receiver.
     async fn live_session(session_id: &str) -> (AcpSession, mpsc::UnboundedReceiver<SessionId>) {
+        live_session_with_models(session_id, ModelSnapshot::default()).await
+    }
+
+    async fn live_session_with_models(
+        session_id: &str,
+        models: ModelSnapshot,
+    ) -> (AcpSession, mpsc::UnboundedReceiver<SessionId>) {
         use agent_client_protocol::v1::schema::ContentChunk;
 
         let session_id = SessionId::new(session_id);
@@ -2235,7 +2242,7 @@ mod tests {
             switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active: watch::channel(false).0,
-            models: Mutex::new(ModelSnapshot::default()),
+            models: Mutex::new(models),
         });
         let notify_shared = shared.clone();
         let (client_channel, agent_channel) = agent_client_protocol::Channel::duplex();
@@ -2257,6 +2264,16 @@ mod tests {
                             std::future::pending::<Result<(), AcpError>>().await
                         })?;
                         Ok(())
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_request: SetSessionConfigOptionRequest, responder, _cx| {
+                        responder.respond(
+                            agent_client_protocol::v1::schema::SetSessionConfigOptionResponse::new(
+                                Vec::new(),
+                            ),
+                        )
                     },
                     on_receive_request!(),
                 )
@@ -2311,6 +2328,54 @@ mod tests {
                 .expect("cancel notification delivered"),
             Some(SessionId::new("sess_1"))
         );
+    }
+
+    #[tokio::test]
+    async fn set_model_accepts_slash_model_id_and_updates_current_model() {
+        let config_options: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([{
+            "id": "model-sel",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "alibaba/deepseek-v4-flash-0731",
+            "options": [
+                {"value": "alibaba/deepseek-v4-flash-0731", "name": "DeepSeek V4"},
+                {"value": "openai/gpt-5", "name": "GPT-5"}
+            ]
+        }]))
+        .expect("model config options");
+        let (advertised, current) = parse_model_config_options(Some(&config_options));
+        let (session, _cancel_rx) = live_session_with_models(
+            "sess_1",
+            ModelSnapshot {
+                advertised,
+                current,
+                config_options: Some(config_options),
+            },
+        )
+        .await;
+        let models = session
+            .advertised_models()
+            .await
+            .expect("advertised models");
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["alibaba/deepseek-v4-flash-0731", "openai/gpt-5"]
+        );
+        session
+            .set_model(ModelSelection::new("openai/gpt-5"))
+            .await
+            .expect("slash model id accepted");
+        let current = session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("selected model");
+        assert_eq!(current.model_id, "openai/gpt-5");
+        assert_eq!(current.provider, None);
     }
 
     #[tokio::test]

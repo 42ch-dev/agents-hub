@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use agents_hub::{
     Attestation, Capabilities, CatalogSource, Destination, DriverId, FrameSink, McpServer,
-    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProfileBinding,
-    ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    SessionHandle, SessionOptions, SessionProfile, SessionSeal, StructuredShotSupport,
-    StructuredShotTask, Transport, TurnFrame, TurnHandle, readonly_reason, validate_mcp_server,
+    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProviderInfo,
+    PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionHandle,
+    SessionOptions, SessionProfile, SessionSeal, StructuredShotSupport, StructuredShotTask,
+    Transport, TurnFrame, TurnHandle, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -182,7 +182,7 @@ fn capabilities_cover_every_required_field_independently() {
 #[cfg(unix)]
 #[test]
 fn runtime_trust_pins_canonical_registration_retargeting_and_changed_identity() {
-    use agents_hub::VerifiedRuntime;
+    use agents_hub::{ProfileBinding, VerifiedRuntime};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let root = tempfile::tempdir().expect("temporary directory");
@@ -552,7 +552,7 @@ fn verified_runtime_constructor_registers_through_public_ingress() {
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
-    use agents_hub::VerifiedRuntime;
+    use agents_hub::{ProfileBinding, VerifiedRuntime};
 
     let directory = tempfile::tempdir().expect("create fixture directory");
     let executable = directory.path().join("fixture");
@@ -719,6 +719,7 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
                 "id": "provider-fixture",
                 "models": [{
                     "model_id": "model-fixture",
+                    "provider": null,
                     "api": "responses",
                     "base_url": "https://fixture.invalid/v1",
                     "display_name": null,

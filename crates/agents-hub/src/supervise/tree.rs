@@ -38,10 +38,11 @@ impl TreeJob {
     fn create() -> Result<Self, Refused> {
         Win32Job::create()
             .map(|job| Self { job: Some(job) })
-            .map_err(|error| Refused {
-                code: Refusal::SpawnFailed,
-                message: format!("failed to create job object: {error}"),
-                source: None,
+            .map_err(|error| {
+                Refused::new(
+                    Refusal::SpawnFailed,
+                    format!("failed to create job object: {error}"),
+                )
             })
     }
 
@@ -58,20 +59,18 @@ impl TreeJob {
     /// inheritance.
     #[cfg(windows)]
     fn assign(&self, child: &Child) -> Result<(), Refused> {
-        let job = self.job.as_ref().ok_or_else(|| Refused {
-            code: Refusal::SpawnFailed,
-            message: "job object was not created".to_owned(),
-            source: None,
-        })?;
-        let handle = child.raw_handle().ok_or_else(|| Refused {
-            code: Refusal::SpawnFailed,
-            message: "spawned process has no handle".to_owned(),
-            source: None,
-        })?;
-        job.assign(handle).map_err(|error| Refused {
-            code: Refusal::SpawnFailed,
-            message: format!("failed to assign process to job object: {error}"),
-            source: None,
+        let job = self
+            .job
+            .as_ref()
+            .ok_or_else(|| Refused::new(Refusal::SpawnFailed, "job object was not created"))?;
+        let handle = child
+            .raw_handle()
+            .ok_or_else(|| Refused::new(Refusal::SpawnFailed, "spawned process has no handle"))?;
+        job.assign(handle).map_err(|error| {
+            Refused::new(
+                Refusal::SpawnFailed,
+                format!("failed to assign process to job object: {error}"),
+            )
         })
     }
 

@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import type { App, LayoutTreeNode } from "nsh/test";
-import { setLocale } from "nsh/i18n";
+import { setLocale, t } from "nsh/i18n";
 import { AgentsHub } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
 import enLocaleUrl from "./locales/en.yml?url";
@@ -1638,6 +1638,47 @@ test("successful close during sending clears sending and ignores late turn settl
   expect(store.sending()).toBe(false);
   expect(store.outcome()).toBe(null);
   expect(store.frames().length).toBe(1);
+  store.dispose();
+});
+
+test("cancelTurn during an in-progress closeSession is a no-op", async () => {
+  const turnGate = deferred<void>();
+  const closeGate = deferred<ReclaimProofView>();
+  let cancelCalls = 0;
+  const session: FakeSession = {
+    turn: async () => {
+      await turnGate.promise;
+      return { stop: { reason: "end_turn" }, usage: null };
+    },
+    cancel: async () => {
+      cancelCalls += 1;
+    },
+    close: () => closeGate.promise,
+  };
+  const store = createStore(async () =>
+    fakeHub(readyDiscovery(), { openSession: async () => session }),
+  );
+  store.chooseMode("loopback");
+  await store.discover();
+  await settle();
+  await store.openSession();
+
+  const turnRun = store.sendPrompt();
+  expect(store.sending()).toBe(true);
+  const closingRun = store.closeSession();
+  expect(store.closing()).toBe(true);
+
+  await store.cancelTurn();
+  expect(cancelCalls).toBe(0);
+  expect(store.cancelling()).toBe(false);
+
+  closeGate.resolve(RECLAIM_PROOF);
+  await closingRun;
+  turnGate.resolve();
+  await turnRun;
+  expect(store.sessionOpen()).toBe(false);
+  expect(store.sending()).toBe(false);
+  expect(store.cancelling()).toBe(false);
   store.dispose();
 });
 
@@ -5571,6 +5612,17 @@ test("catalog tier, reason and provider kind helpers map en and zh-CN copy", () 
   }
 });
 
+test("invalidOutputSchema copy requires a JSON object in en and zh-CN", () => {
+  try {
+    setLocale("en");
+    expect(t("console.invalidOutputSchema")).toBe("Output schema must be a valid JSON object.");
+    setLocale("zh-CN");
+    expect(t("console.invalidOutputSchema")).toBe("输出 Schema 必须是有效的 JSON 对象。");
+  } finally {
+    setLocale("en");
+  }
+});
+
 test("layered catalog renders tier/reason, host_managed vs real providers, metadata and droppedCount", async () => {
   const app = await launchHarness("layered-catalog");
   try {
@@ -6139,6 +6191,82 @@ test("track4 pi_rpc advertised click forwards trimmed provider or only fills ove
   store.dispose();
 });
 
+test("pi_rpc advertised click prefers model.provider and syncs override.provider", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c9", entry: "pi" };
+  const m1 = makeModel({ modelId: "pi-model-1", provider: "openai" });
+  const m2 = makeModel({ modelId: "pi-model-2", provider: "anthropic" });
+  const m3 = makeModel({ modelId: "pi-model-3" });
+  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("pi", {
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        profileBindings: [
+          makeBinding("pi", "agentic", {
+            binding: "agentic",
+            driver: "pi_rpc",
+            supportsModelSelection: true,
+            supportsModelProvider: true,
+          }),
+        ],
+      }),
+    ],
+    spellings: [{ spelling: "pi", entry: "pi" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async () => ({
+        turn: async () => ({ stop: { reason: "end_turn" } }),
+        advertisedModels: async () => [m1, m2, m3],
+        currentModel: async () => m1,
+        setModel: async (selection) => {
+          setModelCalls.push(selection);
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle(16);
+
+  store.consent.set({ ...store.consent(), provider: "" });
+  store.override.set(null);
+  await store.selectAdvertisedModel(m2);
+  expect(store.override()?.provider).toBe("anthropic");
+  expect(store.effectiveConsent().provider).toBe("anthropic");
+  expect(setModelCalls).toEqual([]);
+
+  store.consent.set({ ...store.consent(), provider: "openai" });
+  store.override.set(null);
+  await store.openSession();
+  await settle(16);
+  expect(store.sessionOpen()).toBe(true);
+
+  await store.selectAdvertisedModel(m2);
+  expect(setModelCalls).toEqual([{ provider: "anthropic", modelId: m2.modelId }]);
+  expect(store.effectiveConsent().provider).toBe("anthropic");
+  expect(store.override()?.provider).toBe("anthropic");
+  expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
+  expect(store.turnRefusal()).toBe(null);
+
+  store.consent.set({ ...store.consent(), provider: "openai" });
+  store.override.set(null);
+  await store.selectAdvertisedModel(m3);
+  expect(store.effectiveConsent().provider).toBe("openai");
+  expect(setModelCalls).toEqual([
+    { provider: "anthropic", modelId: m2.modelId },
+    { provider: "openai", modelId: m3.modelId },
+  ]);
+
+  store.dispose();
+});
+
 test("track4 advertised click skips setModel while sending and clears turnRefusal on success", async () => {
   const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c8", entry: "opencode" };
   const m1 = makeModel({ modelId: "adv-a" });
@@ -6255,6 +6383,7 @@ test("track4 Console sends custom outputSchema/instructions and refuses invalid 
   await store.sendPrompt();
   expect(requests.length).toBe(1);
   expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(store.turnRefusal()?.message).toBe("Output schema must be a valid JSON object.");
   expect(store.turnRefusal()?.promptDispatched).toBe(false);
 
   for (const nonObject of ["null", "[]", "[1,2]", '"text"', "42", "true"]) {
@@ -6262,6 +6391,7 @@ test("track4 Console sends custom outputSchema/instructions and refuses invalid 
     await store.sendPrompt();
     expect(requests.length).toBe(1);
     expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+    expect(store.turnRefusal()?.message).toBe("Output schema must be a valid JSON object.");
     expect(store.turnRefusal()?.promptDispatched).toBe(false);
   }
 

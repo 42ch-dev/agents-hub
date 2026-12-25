@@ -609,7 +609,12 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   async function selectAdvertisedModel(model: ModelView) {
     if (disposed || closing()) return;
     const effective = effectiveConsent();
-    setOverride({ ...effective, modelId: model.modelId });
+    const modelProvider = model.provider?.trim() ?? "";
+    setOverride(
+      modelProvider !== ""
+        ? { ...effective, modelId: model.modelId, provider: modelProvider }
+        : { ...effective, modelId: model.modelId },
+    );
     if (sending() || !session || !sessionOpen()) return;
     const info = sessionInfo();
     const adaptation = info ? adaptationFor(discovery(), info.entry) : null;
@@ -622,7 +627,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (driver === "acp") {
       selection = { modelId: model.modelId };
     } else if (driver === "pi_rpc") {
-      const provider = effective.provider.trim();
+      const provider = modelProvider !== "" ? modelProvider : effective.provider.trim();
       if (provider !== "" && provider !== "host_managed") {
         selection = { provider, modelId: model.modelId };
       }
@@ -932,7 +937,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   }
 
   async function cancelTurn() {
-    if (!session || !sending() || cancelling()) return;
+    if (!session || !sending() || cancelling() || closing()) return;
     const activeSession = session;
     const token = turnToken;
     setCancelling(true);

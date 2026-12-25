@@ -338,9 +338,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `ses_…` handle and `Session.capabilities()` returns the measured narrowed
   `CapabilityView`. `FrameView` is a tagged union with `"text"`, `"thought"`,
   `"tool_call"`, `"tool_call_update"`, `"status"` and `"plan"` (the last carries
-  `seq` and sanitized `text`). `RefusalView` and refusal-shaped errors carry
-  `promptDispatched: boolean`; `AgentsHub.parseRefusal` preserves it and defaults
-  plain `{ code, message }` objects to `false`. `AcpAgentSpecView.argv` is optional
+  `seq` and payload-faithful `text` bounded only to the metadata byte limit).
+  `RefusalView` and refusal-shaped errors carry `promptDispatched: boolean`;
+  `AgentsHub.parseRefusal` preserves it and defaults plain `{ code, message }`
+  objects to `false`. `AcpAgentSpecView.argv` is optional
   and defaults to an empty list.
   `PermissionMode` is `denyAll | allowAll | default`. `TurnRequestView` accepts
   `profile?`, `consent?`, `prompt`, `outputSchema?` and `instructions?` with no
@@ -536,7 +537,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `supports_reasoning_effort`/`supportsReasoningEffort` and
   `supports_service_tier`/`supportsServiceTier`; consumers read those flags rather
   than guessing from driver names. `Session::set_model` is validated by
-  `validate_model_switch` (`INVALID_INPUT` when a field fails `safe_catalog_name`)
+  `validate_model_switch` (`INVALID_INPUT` when `model_id` fails
+  `safe_catalog_model_id`, which accepts `/`-containing advertised model IDs as
+  exact identifiers, or when optional `provider`/`reasoning_effort`/`service_tier`
+  fails `safe_catalog_name`)
   and switches only `acp` and `pi-rpc`; other drivers return `UNSUPPORTED`.
 - **Zero kernel credential handling and caller-environment inheritance.** No
   production spawn calls `env_clear()` or filters names through an allowlist; a

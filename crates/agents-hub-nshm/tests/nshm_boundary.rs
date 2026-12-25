@@ -2302,47 +2302,50 @@ mod acp_frame_boundary {
     }
 
     #[tokio::test]
-    async fn session_turn_rejects_unsafe_tool_ids_without_leaking_metadata() {
+    async fn session_turn_preserves_tool_ids_and_rejects_structural_metadata() {
+        let invalid_ids = vec![
+            "x".repeat(65 * 1024),
+            "bad\nid".to_owned(),
+            "bad\u{202e}id".to_owned(),
+            "bad\u{2028}id".to_owned(),
+        ];
         let long_run = "a".repeat(48);
         let padded_token = format!("?{}%74oken=canary", "ab-".repeat(30));
         let spaced_sig = format!("?{}sig=canary", " ".repeat(70));
-        let unsafe_ids = [
-            "/opt/tool/config",
-            "cwd=C:/data/config.json",
-            "password: hunter2",
-            "gho_abcdefghijklmnopqrstuvwxyz",
-            long_run.as_str(),
-            padded_token.as_str(),
-            spaced_sig.as_str(),
-        ];
-        let benign_ids = [
-            "call/../x",
-            "a:1",
-            "toolu_01A09q90qw90lq917835lq9",
-            "call_abc123",
-            "550e8400-e29b-41d4-a716-446655440000",
+        let payload_ids = vec![
+            "/opt/tool/config".to_owned(),
+            "password: hunter2".to_owned(),
+            "gho_abcdefghijklmnopqrstuvwxyz".to_owned(),
+            long_run,
+            padded_token,
+            spaced_sig,
+            "call/../x".to_owned(),
+            "a:1".to_owned(),
+            "toolu_01A09q90qw90lq917835lq9".to_owned(),
+            "call_abc123".to_owned(),
+            "550e8400-e29b-41d4-a716-446655440000".to_owned(),
         ];
         let mut frames = Vec::new();
-        for id in unsafe_ids {
+        for id in &invalid_ids {
             frames.push(TurnFrame::ToolCall {
-                id: id.to_owned(),
+                id: id.clone(),
                 name: "read".to_owned(),
                 input: json!({}),
             });
         }
-        for id in benign_ids {
+        for id in &payload_ids {
             frames.push(TurnFrame::ToolCall {
-                id: id.to_owned(),
+                id: id.clone(),
                 name: "read".to_owned(),
                 input: json!({}),
             });
             frames.push(TurnFrame::ToolCallUpdate {
-                id: id.to_owned(),
+                id: id.clone(),
                 output: "ok".to_owned(),
             });
         }
         frames.push(TurnFrame::ToolCallUpdate {
-            id: "/opt/tool/config".to_owned(),
+            id: "bad\nid".to_owned(),
             output: "ok".to_owned(),
         });
         let (instance, runtime, _directory) = frame_hub(frames).await;
@@ -2365,21 +2368,17 @@ mod acp_frame_boundary {
         .expect("turn");
         assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
         let frames = host.frames();
-        assert_eq!(frames.len(), unsafe_ids.len() + benign_ids.len() * 2 + 1);
-        let serialized = serde_json::Value::Array(frames.clone()).to_string();
-        for id in unsafe_ids {
-            assert!(!serialized.contains(id), "unsafe id leaked: {id}");
-        }
-        for (index, frame) in frames[..unsafe_ids.len()].iter().enumerate() {
+        assert_eq!(frames.len(), invalid_ids.len() + payload_ids.len() * 2 + 1);
+        for (index, frame) in frames[..invalid_ids.len()].iter().enumerate() {
             assert_eq!(frame["kind"], "status");
             assert_eq!(frame["message"], "failed");
             assert_eq!(frame["seq"].as_f64(), Some(index as f64 + 1.0));
         }
-        for (index, id) in benign_ids.into_iter().enumerate() {
-            let call = &frames[unsafe_ids.len() + index * 2];
+        for (index, id) in payload_ids.into_iter().enumerate() {
+            let call = &frames[invalid_ids.len() + index * 2];
             assert_eq!(call["kind"], "tool_call");
             assert_eq!(call["id"], id);
-            let update = &frames[unsafe_ids.len() + index * 2 + 1];
+            let update = &frames[invalid_ids.len() + index * 2 + 1];
             assert_eq!(update["kind"], "tool_call_update");
             assert_eq!(update["id"], id);
         }
@@ -2392,168 +2391,58 @@ mod acp_frame_boundary {
     }
 
     #[tokio::test]
-    async fn session_turn_redacts_plan_text_within_the_opaque_boundary() {
-        let frames = vec![
-            TurnFrame::Status {
-                message: "read /Users/private/file\nkeep this step".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "api_key=secret".to_owned(),
-            },
+    async fn session_turn_preserves_plan_text_payloads_within_the_opaque_boundary() {
+        let messages = [
+            "## Token budget\n- 40k tokens",
+            "## Key risks\n- release hold",
+            "edit ./Cargo.toml",
+            "https://example.invalid/docs?sort-key=asc#key-concepts",
+            "password: hunter2",
+            "auth: token-value",
+            "/opt/tool/config",
+            "see /etc/passwd",
+            "C:/data/config.json",
+            "read ../secret",
+            "gho_abcdefghijklmnopqrstuvwxyz",
+            "sk-live-4f9a2c7b8d1e6f0a",
+            "https://user:pass@example.invalid/path",
         ];
-        let (instance, runtime, _directory) = frame_hub(frames).await;
-        let session = AgentsHub::open_session(
-            instance.clone(),
-            runtime,
-            ContractView::new(SessionProfileView::Agentic),
-        )
-        .await
-        .expect("open session");
-        let session = Instance::new(session);
-        let host = JsonTestHost::new();
-        let callback = recording_callback(&host);
-        let outcome = Session::turn(
-            session.clone(),
-            TurnRequestView::new("hello".to_owned()),
-            Some(callback),
-        )
-        .await
-        .expect("turn");
-        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
-        let frames = host.frames();
-        assert_eq!(
-            frames,
-            vec![
-                json!({"seq": 1.0, "kind": "plan", "text": "[redacted]\nkeep this step"}),
-                json!({"seq": 2.0, "kind": "plan", "text": "[redacted]"}),
-            ]
-        );
-        let serialized = serde_json::Value::Array(frames).to_string();
-        assert!(!serialized.contains("/Users/"));
-        assert!(!serialized.contains("api_key"));
-        assert!(!serialized.contains("failed"));
-        let proof = Session::close(session).await.expect("close session");
-        assert_eq!(proof.survivors, 0);
-        AgentsHub::close(instance).await.expect("close hub");
-    }
-
-    #[tokio::test]
-    async fn session_turn_redacts_host_paths_and_credentials_within_the_opaque_boundary() {
-        let frames = vec![
-            TurnFrame::Status {
-                message: "/opt/tool/config".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "see /etc/passwd".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "C:/data/config.json".to_owned(),
-            },
-            TurnFrame::Status {
-                message: r"\\server\share\file".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "read ../secret".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "password: hunter2".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "Bearer\tabcdefghijklmnopqrstuvwx".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "https://example.invalid/x?%74oken=secret".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "gho_abcdefghijklmnopqrstuvwxyz".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "ghu_abcdefghijklmnopqrstuvwxyz".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "ghs_abcdefghijklmnopqrstuvwxyz".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "ASIAabcdefghijklmnopqrst".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "AIzaabcdefghijklmnopqrstuv".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "ya29.abcdefghijklmnopqrstuv".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "cwd=C:/data/config.json".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "path:/opt/tool/config".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "a".repeat(48),
-            },
-            TurnFrame::Status {
-                message: "sk-live-4f9a2c7b8d1e6f0a".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "https://example.invalid/x#sig=secret".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "file:///opt/tool/config".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "file:///C:/data/config.json".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "file://server/share/file".to_owned(),
-            },
-            TurnFrame::Status {
-                message: format!("?{}%74oken=canary", "ab-".repeat(30)),
-            },
-            TurnFrame::Status {
-                message: format!("?{}sig=canary", " ".repeat(70)),
-            },
-            TurnFrame::Status {
-                message: "ask-the-user-to-confirm-before-proceeding".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "keep this step".to_owned(),
-            },
-            TurnFrame::Status {
-                message: "https://example.invalid/docs?view=full".to_owned(),
-            },
-        ];
-        let (instance, runtime, _directory) = frame_hub(frames).await;
-        let session = AgentsHub::open_session(
-            instance.clone(),
-            runtime,
-            ContractView::new(SessionProfileView::Agentic),
-        )
-        .await
-        .expect("open session");
-        let session = Instance::new(session);
-        let host = JsonTestHost::new();
-        let callback = recording_callback(&host);
-        let outcome = Session::turn(
-            session.clone(),
-            TurnRequestView::new("hello".to_owned()),
-            Some(callback),
-        )
-        .await
-        .expect("turn");
-        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
-        let texts: Vec<String> = host
-            .frames()
-            .into_iter()
-            .map(|frame| frame["text"].as_str().expect("plan frame text").to_owned())
+        let frames: Vec<TurnFrame> = messages
+            .iter()
+            .map(|message| TurnFrame::Status {
+                message: (*message).to_owned(),
+            })
             .collect();
-        let mut expected = vec!["[redacted]".to_owned(); 25];
-        expected.push("ask-the-user-to-confirm-before-proceeding".to_owned());
-        expected.push("keep this step".to_owned());
-        expected.push("https://example.invalid/docs?view=full".to_owned());
-        assert_eq!(texts, expected);
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        let expected: Vec<serde_json::Value> = messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                json!({"seq": index as f64 + 1.0, "kind": "plan", "text": message})
+            })
+            .collect();
+        assert_eq!(host.frames(), expected);
+        let serialized = serde_json::Value::Array(host.frames()).to_string();
+        assert!(!serialized.contains("[redacted]"));
+        assert!(!serialized.contains("\"failed\""));
         let proof = Session::close(session).await.expect("close session");
         assert_eq!(proof.survivors, 0);
         AgentsHub::close(instance).await.expect("close hub");

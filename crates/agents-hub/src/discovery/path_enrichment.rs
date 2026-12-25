@@ -298,6 +298,8 @@ mod tests {
 
     #[test]
     fn merge_path_prepends_extra_dirs_and_appends_heuristic_dirs() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let caller_path = format!("/caller/one{sep}/caller/two");
         let enrichment = PathEnrichment::new(vec![
             PathBuf::from("/heuristic/a"),
             PathBuf::from("/heuristic/b"),
@@ -307,7 +309,7 @@ mod tests {
             PathBuf::from("/caller/one"),
         ]);
         let merged = enrichment
-            .merge_path(OsStr::new("/caller/one:/caller/two"))
+            .merge_path(OsStr::new(&caller_path))
             .expect("merged path");
         let entries: Vec<PathBuf> = std::env::split_paths(&merged).collect();
         assert_eq!(
@@ -324,7 +326,7 @@ mod tests {
         let deduplicated = PathEnrichment::new(vec![PathBuf::from("/caller/two")])
             .with_extra_dirs(vec![PathBuf::from("/caller/one")]);
         let merged = deduplicated
-            .merge_path(OsStr::new("/caller/one:/caller/two"))
+            .merge_path(OsStr::new(&caller_path))
             .expect("deduplicated path");
         let entries: Vec<PathBuf> = std::env::split_paths(&merged).collect();
         assert_eq!(

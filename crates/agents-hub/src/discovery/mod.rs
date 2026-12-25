@@ -299,17 +299,14 @@ fn executable_candidate(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
 }
 
@@ -415,6 +412,7 @@ mod tests {
         assert_eq!(options.extra_dirs, vec![PathBuf::from("/extra/bin")]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn extra_dirs_prepend_before_the_caller_path() {
         let temp = tempfile::tempdir().expect("temporary directory");

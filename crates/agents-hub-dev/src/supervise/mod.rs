@@ -20,6 +20,9 @@ mod request;
 mod spawn;
 #[path = "../../../agents-hub/src/supervise/tree.rs"]
 mod tree;
+#[cfg(windows)]
+#[path = "../../../agents-hub/src/supervise/win32_job.rs"]
+mod win32_job;
 
 pub use request::{ReclaimBudget, ReclaimRequest};
 pub use spawn::{SpawnSpec, StdioMode, detached_command};

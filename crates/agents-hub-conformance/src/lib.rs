@@ -1,4 +1,16 @@
 //! Black-box conformance suite for agents-hub drivers.
+#![cfg_attr(
+    not(any(
+        feature = "acp",
+        feature = "claude",
+        feature = "codex",
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        feature = "pi-rpc"
+    )),
+    allow(dead_code, unused_variables)
+)]
 
 use std::path::PathBuf;
 use std::time::Duration;

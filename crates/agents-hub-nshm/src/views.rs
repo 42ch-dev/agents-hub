@@ -1705,6 +1705,8 @@ pub struct ProviderView {
 pub struct ModelView {
     /// Exact model identifier.
     pub model_id: String,
+    /// Provider that advertises this model when the runtime reports one.
+    pub provider: Option<String>,
     /// API protocol identifier when the runtime reports one.
     pub api: Option<String>,
     /// Upstream base URL when the runtime reports one.
@@ -1779,6 +1781,7 @@ impl ModelView {
     pub fn new(model_id: String, api: Option<String>, base_url: Option<String>) -> Self {
         Self {
             model_id,
+            provider: None,
             api,
             base_url,
             display_name: None,
@@ -1822,6 +1825,7 @@ impl From<ModelInfo> for ModelView {
     fn from(model: ModelInfo) -> Self {
         Self {
             model_id: model.model_id,
+            provider: model.provider,
             api: model.api,
             base_url: model.base_url,
             display_name: model.display_name,

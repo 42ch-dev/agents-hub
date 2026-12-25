@@ -289,6 +289,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             "ModelView",
             &[
                 "modelId: string;",
+                "provider?: string | null;",
                 "api?: string | null;",
                 "baseUrl?: string | null;",
                 "displayName?: string | null;",

@@ -238,7 +238,7 @@ console:
   sessionOpenBinding: "绑定：%{binding}"
   outputSchema: "输出 Schema（JSON）"
   instructions: "附加指令（可选）"
-  invalidOutputSchema: "输出 Schema 必须是有效的 JSON。"
+  invalidOutputSchema: "输出 Schema 必须是有效的 JSON 对象。"
   plan: "计划"
   binding: "绑定"
   usageSummary: "输入 %{inputTokens} · 输出 %{outputTokens}"

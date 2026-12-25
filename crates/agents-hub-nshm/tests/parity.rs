@@ -1293,6 +1293,7 @@ const PAIRS: &[Pair] = &[
         "ModelView",
         &[
             field!(agents_hub::ModelInfo, model_id, "modelId: string"),
+            field!(agents_hub::ModelInfo, provider, "provider?: string | null"),
             field!(agents_hub::ModelInfo, api, "api?: string | null"),
             field!(agents_hub::ModelInfo, base_url, "baseUrl?: string | null"),
             field!(
@@ -2714,6 +2715,7 @@ fn rust_projection_sources_are_anchored() {
     };
     let _ = |model: &agents_hub::ModelInfo| {
         let _: &String = &model.model_id;
+        let _: &Option<String> = &model.provider;
         let _: &Option<String> = &model.api;
         let _: &Option<String> = &model.base_url;
         let _: &Option<String> = &model.display_name;

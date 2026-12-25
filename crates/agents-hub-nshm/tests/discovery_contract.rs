@@ -78,6 +78,7 @@ fn nshm_declarations_export_discovery_surface() {
         &dts,
         "ModelView",
         &[
+            "provider?: string | null;",
             "displayName?: string | null;",
             "description?: string | null;",
             "isDefault: boolean;",
@@ -126,6 +127,7 @@ fn rich_model(id: &str) -> ModelInfo {
         Some("openai-completions".to_owned()),
         Some("https://api.example/v1".to_owned()),
     )
+    .with_provider(Some("acme".to_owned()))
     .with_display_name(Some("Acme Chat".to_owned()))
     .with_description(Some("General chat model".to_owned()))
     .with_is_default(true)
@@ -172,6 +174,7 @@ fn catalog_views_mirror_rich_fields_and_provider_kinds() {
     assert!(provider.can_edit);
     let model = &provider.models[0];
     assert_eq!(model.model_id, "acme-chat");
+    assert_eq!(model.provider.as_deref(), Some("acme"));
     assert_eq!(model.api.as_deref(), Some("openai-completions"));
     assert_eq!(model.base_url.as_deref(), Some("https://api.example/v1"));
     assert_eq!(model.display_name.as_deref(), Some("Acme Chat"));

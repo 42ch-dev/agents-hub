@@ -208,16 +208,7 @@ fn create_run_dir() -> Result<PathBuf, Refused> {
     for _ in 0..100 {
         let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = base.join(format!("dsh-attempt-{}-{nonce}", std::process::id()));
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = std::fs::DirBuilder::new();
-            builder.mode(0o700);
-            builder
-        };
-        #[cfg(not(unix))]
-        let builder = std::fs::DirBuilder::new();
-        match builder.create(&dir) {
+        match crate::catalog::create_private_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => break,
@@ -1811,6 +1802,7 @@ impl Session for DshSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::supervise::{Cleanup, LeaderExit, TreeExit};
 
     #[cfg(unix)]

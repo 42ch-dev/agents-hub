@@ -67,7 +67,7 @@ Use these methods to inspect a host before you open a session:
 - `await hub.discover(options?)` returns `DiscoveryView` with opaque `runtimes` (`{ handle, entry }`), `notInstalled`, `probeFailed`, `untrusted`, `adaptations`, and `spellings`. `options` is optional `DiscoveryOptionsView` (`{ loginShell?: boolean; extraDirs?: string[] }`); omitted options keep the pure-Rust scan. Each `AdaptationView` row in `adaptations` includes `catalogAvailable`, `catalogSource`, `catalogTier`, and `catalogReason`. Executable paths never cross the boundary.
 - `hub.inspectProfile(runtime, profile)` is synchronous and returns `ProfileBindingView`; `hub.inspectProfileBinding(runtime, binding, profile)` selects one named binding. Read `capabilities`, `support`, `pureReasoningSupport`, `structuredShotSupport`, `supportsModelSelection`, `supportsModelProvider`, `supportsReasoningEffort`, `supportsServiceTier`, and `hostAuth`.
 - `await hub.probeFor(runtime, profile)` and `await hub.probeForBinding(runtime, binding, profile)` perform the driver handshake without sending a prompt and return `ProbeView` (`driver`, `profile`, `negotiated`, `support`, `hostAuth`, `handshakeMs`, and related capability fields).
-- `await hub.runOnce(runtime, contract, request, onFrame?)` opens a session, runs one turn streaming sanitized frames, and always closes the session, returning `RunOnceResultView` (`{ outcome, proof }`).
+- `await hub.runOnce(runtime, contract, request, onFrame?)` opens a session, runs one turn streaming validated frames (payload-faithful; no semantic redaction), and always closes the session, returning `RunOnceResultView` (`{ outcome, proof }`).
 - `await hub.listModels(runtime)` returns the host-level `ModelCatalogView` (`providers`, `source`, `customizable`, `readonlyReason`, `harnessId`, `defaultProvider`, `defaultModel`, `droppedCount`) independently of the active profile.
 - `session.id()` returns the opaque `ses_…` session handle and `session.capabilities()` returns the measured narrowed `CapabilityView`; both throw `HANDLE_CLOSED` after disposal.
 
@@ -136,7 +136,8 @@ to branch on `refusal.code === "UNSUPPORTED"`, then fall back by tier:
 
 `ModelCatalogView.providers` rows (`ProviderView`) expose `id`, `models`
 (`ModelView[]`), `kind` (`"real"` or `"host_managed"`), `displayName`, `providerType`,
-`baseUrl`, `isDefault`, and `canEdit`. `ModelView` entries carry `modelId`, `api`,
+`baseUrl`, `isDefault`, and `canEdit`. `ModelView` entries carry `modelId`,
+`provider?: string | null`, `api`,
 `baseUrl`, `displayName`, `description`, `isDefault`, `contextWindow`,
 `maxOutputTokens`, `capabilities`, `inputModalities`, `reasoningEfforts`,
 `defaultReasoningEffort`, `serviceTiers`, and `upgrade`. `defaultProvider` never
@@ -191,7 +192,7 @@ A typical NSHM lifecycle is:
 - `"tool_call"` carries `seq`, `id`, `name`, and `input`.
 - `"tool_call_update"` carries `seq`, `id`, and `output`.
 - `"status"` carries `seq` and `message` from `"starting"`, `"running"`, `"cancelling"`, `"completed"`, or `"failed"`.
-- `"plan"` carries `seq` and sanitized `text` for ACP plan or non-error descriptive updates (never downgraded to a failed status).
+- `"plan"` carries `seq` and bounded `text` (payload-faithful, truncated only to the metadata byte limit, never semantically redacted) for ACP plan or non-error descriptive updates (never downgraded to a failed status).
 
 Model text, structured output, and tool payloads pass through faithfully, and only opaque metadata is validated at the boundary. `TurnOutcomeView` is `{ stop: { reason }, usage? }` with `reason` equal to `"end_turn"`, `"max_turns"`, or `"cancelled"` and optional `usage` (`inputTokens`, `outputTokens`).
 
