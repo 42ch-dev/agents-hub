@@ -281,7 +281,6 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (mode() !== "real") return false;
     const currentProfile = profile();
     if (currentProfile === "pure_reasoning") return inputsEditable();
-    if (currentProfile !== "agentic" && currentProfile !== "structured_shot") return false;
     const binding = bindingForProfile(
       selectionAdaptationFor(discovery(), selected()),
       currentProfile,
@@ -413,7 +412,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (!activeHub) throw new Error("hub unavailable");
     const adaptation = adaptationFor(discovery(), runtime.entry);
     const binding = bindingForProfile(adaptation, targetProfile, selectedBinding());
-    if (binding && typeof activeHub.inspectProfileBinding === "function") {
+    if (binding) {
       return activeHub.inspectProfileBinding(runtime, binding.binding, targetProfile);
     }
     return activeHub.inspectProfile(runtime, targetProfile);
@@ -475,7 +474,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const runtime = selectedRuntime();
     syncSelectedBinding(runtime ? adaptationFor(discovery(), runtime.entry) : null, next);
     loadConsoleCapabilities(runtime, next);
-    if (hub && runtime) loadInspectorCapabilities(runtime, profileFilter());
+    if (runtime) loadInspectorCapabilities(runtime, profileFilter());
   }
 
   function setBinding(next: string | null) {
@@ -484,7 +483,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const runtime = selectedRuntime();
     if (!runtime) return;
     loadConsoleCapabilities(runtime, profile());
-    if (hub) loadInspectorCapabilities(runtime, profileFilter());
+    loadInspectorCapabilities(runtime, profileFilter());
   }
 
   function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
@@ -609,26 +608,35 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   async function selectAdvertisedModel(model: ModelView) {
     if (disposed || closing()) return;
-    setOverride({ ...effectiveConsent(), modelId: model.modelId });
-    if (session && sessionOpen()) {
-      const info = sessionInfo();
-      const adaptation = info ? adaptationFor(discovery(), info.entry) : null;
-      const driver = bindingForProfile(
-        adaptation,
-        info?.profile ?? profile(),
-        info?.binding,
-      )?.driver;
-      if ((driver === "acp" || driver === "pi_rpc") && typeof session.setModel === "function") {
-        const activeSession = session;
-        try {
-          await activeSession.setModel({ modelId: model.modelId });
-          if (!disposed && session === activeSession && sessionOpen()) {
-            setSessionCurrentModel(model);
-          }
-        } catch (error) {
-          if (!disposed && session === activeSession) setTurnRefusal(toRefusal(error));
-        }
+    const effective = effectiveConsent();
+    setOverride({ ...effective, modelId: model.modelId });
+    if (sending() || !session || !sessionOpen()) return;
+    const info = sessionInfo();
+    const adaptation = info ? adaptationFor(discovery(), info.entry) : null;
+    const driver = bindingForProfile(
+      adaptation,
+      info?.profile ?? profile(),
+      info?.binding,
+    )?.driver;
+    let selection: Parameters<Session["setModel"]>[0] | null = null;
+    if (driver === "acp") {
+      selection = { modelId: model.modelId };
+    } else if (driver === "pi_rpc") {
+      const provider = effective.provider.trim();
+      if (provider !== "" && provider !== "host_managed") {
+        selection = { provider, modelId: model.modelId };
       }
+    }
+    if (!selection) return;
+    const activeSession = session;
+    try {
+      await activeSession.setModel(selection);
+      if (!disposed && session === activeSession && sessionOpen()) {
+        setSessionCurrentModel(model);
+        setTurnRefusal(null);
+      }
+    } catch (error) {
+      if (!disposed && session === activeSession) setTurnRefusal(toRefusal(error));
     }
   }
 
@@ -880,9 +888,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       request.outputSchema = { type: "object" };
       if (instructionsText) request.instructions = instructionsText;
     } else if (requestedProfile === "structured_shot") {
+      let parsed: unknown = null;
       try {
-        request.outputSchema = JSON.parse(outputSchema());
+        parsed = JSON.parse(outputSchema());
       } catch {
+        parsed = null;
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
         setTurnRefusal({
           code: "INVALID_INPUT",
           message: t("console.invalidOutputSchema"),
@@ -890,6 +902,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         });
         return;
       }
+      request.outputSchema = parsed;
       if (instructionsText) request.instructions = instructionsText;
     }
     const token = ++turnToken;

@@ -5944,11 +5944,159 @@ test("track4 advertised click fills override on closed click, ACP setModel succe
   expect(store.override()?.modelId).toBe(m3.modelId);
   expect(store.effectiveConsent().modelId).toBe(m3.modelId);
   expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
+  store.dispose();
+});
+
+test("track4 pi_rpc advertised click forwards trimmed provider or only fills override", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c7", entry: "pi" };
+  const m1 = makeModel({ modelId: "pi-model-1" });
+  const m2 = makeModel({ modelId: "pi-model-2" });
+  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("pi", {
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        profileBindings: [
+          makeBinding("pi", "agentic", {
+            binding: "agentic",
+            driver: "pi_rpc",
+            supportsModelSelection: true,
+            supportsModelProvider: true,
+          }),
+        ],
+      }),
+    ],
+    spellings: [{ spelling: "pi", entry: "pi" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async () => ({
+        turn: async () => ({ stop: { reason: "end_turn" } }),
+        advertisedModels: async () => [m1, m2],
+        currentModel: async () => m1,
+        setModel: async (selection) => {
+          setModelCalls.push(selection);
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle(16);
+  await store.openSession();
+  await settle(16);
+  expect(store.sessionOpen()).toBe(true);
+
+  const setProvider = (provider: string) => {
+    store.consent.set({ ...store.consent(), provider });
+    store.override.set(null);
+  };
+
+  setProvider("");
+  await store.selectAdvertisedModel(m2);
+  expect(store.override()?.modelId).toBe(m2.modelId);
+  expect(setModelCalls).toEqual([]);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
+
+  setProvider("   ");
+  await store.selectAdvertisedModel(m2);
+  expect(store.override()?.modelId).toBe(m2.modelId);
+  expect(setModelCalls).toEqual([]);
+
+  setProvider("host_managed");
+  await store.selectAdvertisedModel(m2);
+  expect(setModelCalls).toEqual([]);
+
+  setProvider("  openai  ");
+  await store.selectAdvertisedModel(m2);
+  expect(setModelCalls).toEqual([{ provider: "openai", modelId: m2.modelId }]);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
+  expect(store.turnRefusal()).toBe(null);
 
   store.dispose();
 });
 
-test("track4 Console sends custom outputSchema/instructions and refuses invalid JSON before send", async () => {
+test("track4 advertised click skips setModel while sending and clears turnRefusal on success", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c8", entry: "opencode" };
+  const m1 = makeModel({ modelId: "adv-a" });
+  const m2 = makeModel({ modelId: "adv-b" });
+  const mBad = makeModel({ modelId: "bad/id" });
+  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
+  const turnGate = deferred<void>();
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("opencode", {
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        profileBindings: [
+          makeBinding("opencode", "agentic", {
+            binding: "agentic",
+            driver: "acp",
+            supportsModelSelection: true,
+          }),
+        ],
+      }),
+    ],
+    spellings: [{ spelling: "opencode", entry: "opencode" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async () => ({
+        turn: async () => {
+          await turnGate.promise;
+          return { stop: { reason: "end_turn" } };
+        },
+        advertisedModels: async () => [m1, m2, mBad],
+        currentModel: async () => m1,
+        setModel: async (selection) => {
+          setModelCalls.push(selection);
+          if (selection.modelId === mBad.modelId) {
+            throw { code: "INVALID_INPUT", message: "refused switch", promptDispatched: false };
+          }
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle(16);
+  await store.openSession();
+  await settle(16);
+
+  const sendingPromise = store.sendPrompt();
+  expect(store.sending()).toBe(true);
+  await store.selectAdvertisedModel(m2);
+  expect(store.effectiveConsent().modelId).toBe(m2.modelId);
+  expect(setModelCalls).toEqual([]);
+  turnGate.resolve(undefined);
+  await sendingPromise;
+  expect(store.sending()).toBe(false);
+
+  await store.selectAdvertisedModel(mBad);
+  expect(setModelCalls).toEqual([{ modelId: mBad.modelId }]);
+  expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
+
+  await store.selectAdvertisedModel(m2);
+  expect(setModelCalls).toEqual([{ modelId: mBad.modelId }, { modelId: m2.modelId }]);
+  expect(store.turnRefusal()).toBe(null);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
+
+  store.dispose();
+});
+
+test("track4 Console sends custom outputSchema/instructions and refuses invalid or non-object JSON before send", async () => {
   const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c5", entry: "codex" };
   const requests: Record<string, unknown>[] = [];
   const discovery: DiscoveryView = {
@@ -5991,6 +6139,14 @@ test("track4 Console sends custom outputSchema/instructions and refuses invalid 
   expect(requests.length).toBe(1);
   expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
   expect(store.turnRefusal()?.promptDispatched).toBe(false);
+
+  for (const nonObject of ["null", "[]", "[1,2]", '"text"', "42", "true"]) {
+    store.outputSchema.set(nonObject);
+    await store.sendPrompt();
+    expect(requests.length).toBe(1);
+    expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+    expect(store.turnRefusal()?.promptDispatched).toBe(false);
+  }
 
   store.outputSchema.set('{"type":"object"}');
   store.instructions.set("   ");

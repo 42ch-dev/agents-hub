@@ -160,8 +160,9 @@ any prior runtime handle, session results, catalog target, and loopback autofill
 ### Runtime inspector and probe
 
 The Inspector reads `hub.inspectProfileBinding(runtime, binding, profile)` (falling
-back to `hub.inspectProfile(runtime, profile)` only on adapters without that method)
-and `AdaptationView.profileBindings` for the selected binding and profile. It renders
+back to `hub.inspectProfile(runtime, profile)` when there is no selected binding or
+the selected binding is not a candidate of the Inspector profile) and
+`AdaptationView.profileBindings` for the selected binding and profile. It renders
 per-profile capability rows from `capabilities` and `support` plus the profile-scoped
 `pureReasoningSupport` or `structuredShotSupport` metadata. You can still inspect an
 `unadapted` binding on a multi-binding host through the binding selector without
@@ -184,9 +185,12 @@ signals are preserved across `closeSession` (whether close succeeds or refuses) 
 are cleared only by `resetTarget` (host, runtime, or mode switch, including discovery
 Refresh). The Inspector renders them as summary text, and Provider & Models lists
 them interactively under `id:session-advertised-models` with clickable rows named
-`id:session-advertised-model-<modelId>`: on an open `acp` or `pi_rpc` (`pi-rpc`) session
-clicking calls `session.setModel({ modelId })` and updates the observed current model,
-and otherwise in Real mode clicking fills the `modelId` override.
+`id:session-advertised-model-<modelId>`: clicking always fills the `modelId` override.
+Unless `sending()` is true, an open `acp` session also calls
+`session.setModel({ modelId })`, and an open `pi_rpc` (`pi-rpc`) session calls
+`session.setModel({ provider, modelId })` when `effectiveConsent().provider` trimmed is
+non-blank and not `"host_managed"` (otherwise override fill only, no `setModel`). A
+successful `setModel` updates the observed current model and clears `turnRefusal`.
 
 Deadline enforcement belongs to the session `timeoutMs` setting and is not a
 capability row. Each row shows a localized category tag and keeps technical capability
