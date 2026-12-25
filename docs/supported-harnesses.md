@@ -113,8 +113,8 @@ A verified handle proves discovery and trust, not capability or conformance.
 ## Runtime manifest and discovery queries
 
 Manifest and input types are public constructible data. `Manifest`, `Entry`,
-`ProfileBinding`, `CatalogBinding`, and `Probe` expose constructors or public
-fields, and `Destination`, `ModelSelection`, `StructuredShotTask`, `AcpAgentSpec`,
+`ProfileBinding`, and `CatalogBinding` expose constructors or public fields, and
+`Destination`, `ModelSelection`, `StructuredShotTask`, `AcpAgentSpec`,
 `ClientInfo`, `McpServer`, `ProbeEnv`, and `SessionOptions` provide `::new()` and
 `with_*()` builders.
 
@@ -140,7 +140,8 @@ UI.
 
 Each `profileBindings` entry is a `ProfileBindingView` with `binding`, `profile`,
 `status` (`ready`, `unadapted`, or `probe_failed`), `reason`, `driver`,
-`capabilities`, `supportsModelSelection`, `supportsModelProvider`, `support`,
+`capabilities`, `supportsModelSelection`, `supportsModelProvider`,
+`supportsReasoningEffort`, `supportsServiceTier`, `support`,
 `pureReasoningSupport`, `structuredShotSupport`, and `hostAuth`.
 
 - When no driver is registered for a binding transport, `support` reports `unobserved` for all five core levels and profile-scoped levels stay unobserved.

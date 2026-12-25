@@ -143,7 +143,8 @@ binding selector when more than one binding owns the active profile, per-binding
 `denyAll` (default) and `allowAll`, and `outcome.usage` summaries. Sessions pass an
 explicit `timeoutMs` of `30_000` and have no request-level deadline field.
 Inspection uses `hub.inspectProfileBinding(runtime, binding, profile)` (falling back
-to `hub.inspectProfile(runtime, profile)` only on adapters without it) for
+to `hub.inspectProfile(runtime, profile)` when there is no selected binding or the
+selected binding is not a candidate of the Inspector profile) for
 capabilities, support levels, `supportsModelSelection`, `supportsModelProvider`,
 `supportsReasoningEffort`, `supportsServiceTier`, and `hostAuth`, and refreshes when
 the selected binding or profile changes. In Real `pure_reasoning` mode with a
@@ -154,12 +155,17 @@ and refusal, unknown ids and `harnessId` pass through, `"host_managed"` is omitt
 The Provider & Models card does not fabricate an `UNSUPPORTED` refusal for skipped
 `session_advertised`/`unavailable` tiers (amber tier label; red only for a real
 `listModels` refusal), preserves observed `sessionAdvertisedModels`/`sessionCurrentModel`
-across session close (cleared only on host/runtime/mode switch or Refresh), and lets
-advertised models be selected in place through `session.setModel()` on open `acp` or
-`pi-rpc` sessions or as a `modelId` override otherwise. The Console adds editable
-`outputSchema` and optional `instructions` inputs, renders `FrameView::Plan` frames,
-shows `promptDispatched` on refusals, and keeps `close-session` clickable while a turn
-is sending.
+across session close (cleared only on host/runtime/mode switch or the Discovery-panel
+Refresh (`discover()`), not the Provider & Models catalog Refresh), and makes
+advertised models clickable: a click always fills the `modelId` override; unless a
+turn is sending, an open `acp` session also calls `session.setModel({ modelId })`, and
+an open `pi-rpc` session also calls `session.setModel({ provider, modelId })` when a
+trimmed provider override other than `"host_managed"` is present (PiRPC requires an
+explicit provider; otherwise the click fills the override only). A successful
+`setModel` updates the observed current model and clears `turnRefusal`. The Console adds
+editable `outputSchema` (must be a JSON object) and optional `instructions` inputs,
+renders `FrameView::Plan` frames, shows `promptDispatched` on refusals, and keeps
+`close-session` clickable while a turn is sending.
 
 The Provider & Models card consumes `AdaptationView.catalogTier` (`catalog`,
 `default_only`, `session_advertised`, `unavailable`) and `catalogReason` for its

@@ -110,7 +110,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   through `same_transport`, and then requires
   `driver.supported_profiles().contains(&profile)`. Missing binding, driver or
   admission returns `UNSUPPORTED` without spawning; a missing-driver refusal names
-  the Cargo feature that supplies one.   `inspect_profile(runtime, profile)` and
+  the Cargo feature that supplies one. `inspect_profile(runtime, profile)` and
   `inspect_profile_binding(runtime, binding_id, profile)` return one unified
   `ProfileBindingAdaptation` row (NSHM `inspectProfile` / `inspectProfileBinding`
   delegate directly to Rust). `probe_for_binding(runtime, binding_id, profile)`
@@ -151,7 +151,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `[Agentic, StructuredShot]` for Claude and Codex; `[PureReasoning]` for omp RPC;
   and `[StructuredShot]` for omp StructuredShot. `supports_model_selection()` is
   `true` for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot` and `pi-rpc`,
-  and `false` for `omp-rpc`.   `supports_model_provider()` is `true` for `codex`,
+  and `false` for `omp-rpc`. `supports_model_provider()` is `true` for `codex`,
   `dsh`, `omp-structured-shot` and `pi-rpc`; a driver that cannot carry a provider
   override refuses `provider: Some(_)` with `UNSUPPORTED` instead of ignoring it.
   `supports_reasoning_effort()` is `true` for `acp`, `claude`, `codex`, `dsh` and
@@ -449,7 +449,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   admission and direct driver opens share one validator before any spawn:
   resume/MCP on non-agentic profiles return `INVALID_INPUT`, resume/MCP return
   `UNSUPPORTED` unless the driver's `support().resume` / `support().mcp_injection`
-  is `Supported`;   `PermissionMode::AllowAll` on an agentic session requires
+  is `Supported`; `PermissionMode::AllowAll` on an agentic session requires
   `permission_policy`, and `PermissionMode::Default` is accepted for every profile;
   ACP fails closed by rejecting or cancelling; Codex sets `AskForApproval::Never`
   under `DenyAll` and `AskForApproval::OnRequest` under `Default`/`AllowAll` with
@@ -660,7 +660,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `readonly_reason::HOST_MANAGED_DESTINATION` (`host_managed_destination`), while
   `real` recipes return `ModelCatalog::customizable`. `ModelCatalog` carries
   `harness_id` (set by hub `list_models` to the manifest entry id), `default_provider`,
-  `default_model` and `dropped_count`.   `ModelCatalog::sanitized()` is the single sanitize authority: drivers sanitize
+  `default_model` and `dropped_count`. `ModelCatalog::sanitized()` is the single sanitize authority: drivers sanitize
   their own catalogs through it, so a direct `Driver::list_models` call returns a
   truthful `dropped_count`, and `AgentsHub::list_models` sets `harness_id` and
   sanitizes again idempotently. It filters unsafe provider, model, API and URL
@@ -674,7 +674,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   (falling back to a surviving `Real` `is_default` provider, else `None`) and
   `default_model` only for a surviving model (falling back to a surviving
   `is_default` model, else `None`), and reports only the `dropped_count` count (no
-  dropped names or values).   `Session::advertised_models` (default `Ok(Vec::new())`), `Session::current_model`
+  dropped names or values). `Session::advertised_models` (default `Ok(Vec::new())`), `Session::current_model`
   (default `Ok(None)`) and `Session::set_model` (default `Err(UNSUPPORTED)`) read
   and switch open-session models independently of headless `list_models`; NSHM
   projects them as `session.advertisedModels()`, `session.currentModel()` and
