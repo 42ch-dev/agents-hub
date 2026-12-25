@@ -155,7 +155,9 @@ impl Fixture {
         .expect("fish config");
         if let Some(binary) = binary {
             let executable = bin.join("omp");
-            fs::copy(binary, &executable).expect("copy fixture binary");
+            if fs::hard_link(binary, &executable).is_err() {
+                fs::copy(binary, &executable).expect("copy fixture binary");
+            }
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
                 .expect("fixture executable mode");
@@ -1631,19 +1633,21 @@ async fn catalog_timeout_uses_configured_catalog_budget() {
 #[tokio::test]
 async fn catalog_budget_above_command_budget_is_not_clamped() {
     let models = r#"{"models":[{"provider":"alpha","id":"slow-model","api":"responses","baseUrl":"https://alpha.example/v1"}]}"#;
-    let fixture = Fixture::with_launcher(&catalog_script(models, "/bin/sleep 10.2"));
+    let fixture = Fixture::with_launcher(&catalog_script(models, "/bin/sleep 0.5"));
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let catalog_home = tempfile::tempdir().expect("catalog home");
     let started = Instant::now();
-    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
-        .with_catalog_timeout(Duration::from_secs(13))
-        .list_models(&runtime, &registry)
-        .await
-        .expect("catalog budget above COMMAND_BUDGET");
+    let catalog = OmpRpcDriver::with_timeouts(OmpRpcTimeouts::new(
+        Duration::from_millis(200),
+        Duration::from_secs(5),
+    ))
+    .with_catalog_timeout(Duration::from_secs(6))
+    .list_models(&runtime, &registry)
+    .await
+    .expect("catalog budget above command budget");
     assert_eq!(catalog.providers[0].models[0].model_id, "slow-model");
-    assert!(started.elapsed() >= Duration::from_secs(10));
-    assert!(started.elapsed() < Duration::from_secs(13));
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    assert!(started.elapsed() < Duration::from_secs(6));
 }
 
 #[tokio::test]
@@ -2173,11 +2177,40 @@ async fn invalid_bracketed_host_is_prelude_model_unreadable_and_writes_no_prompt
 }
 
 #[tokio::test]
-async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
-    let fixture = Fixture::new();
+async fn slow_turn_succeeds_under_session_timeout_and_shorter_timeout_reclaims() {
+    let script = r#"#!/bin/sh
+scenario=$(cat fixture-scenario 2>/dev/null)
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+  case "$line" in
+    *'"negotiate_protocol"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+    *'"set_fast_mode"'*|*'"set_auto_compaction"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"enabled":false}}\n' "$id" ;;
+    *'"clear_context"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+    *'"get_state"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"systemPrompt":[],"dumpTools":[],"messageCount":0,"model":{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}}}\n' "$id" ;;
+    *'"get_available_models"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"models":[{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}]}}\n' "$id" ;;
+    *'"prompt"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"agentInvoked":true}}\n' "$id"
+      if [ "$scenario" = "timeout-result" ]; then
+        exec /bin/sleep 30
+      fi
+      /bin/sleep 2
+      printf '{"type":"message_end","message":{"role":"assistant","provider":"loopback","model":"synthetic-model"}}\n'
+      printf '{"type":"prompt_result","id":"%s","status":"completed","sessionSettled":true}\n' "$id" ;;
+    *'"get_last_assistant_text"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"text":"slow-turn"}}\n' "$id" ;;
+  esac
+done
+"#;
+    let fixture = Fixture::with_launcher(script);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let dir = fixture.run_dir("slow-turn-45s");
+    let dir = fixture.run_dir("slow-turn");
     let session = OmpRpcDriver::new()
         .open(
             &runtime,
@@ -2185,7 +2218,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
             SessionOptions::new(dir.clone())
                 .with_profile(SessionProfile::PureReasoning)
                 .with_permission_mode(PermissionMode::DenyAll)
-                .with_timeout(Some(Duration::from_secs(120))),
+                .with_timeout(Some(Duration::from_secs(10))),
         )
         .await
         .expect("open bounded omp session");
@@ -2197,8 +2230,8 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
             &mut recorder,
         )
         .await
-        .expect("45s omp turn must succeed under 120s timeout");
-    assert!(started.elapsed() >= Duration::from_secs(40));
+        .expect("slow omp turn must succeed under the session timeout");
+    assert!(started.elapsed() >= Duration::from_secs(1));
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_clean_proof(&session.close().await.expect("close"));
     let dir = fixture.run_dir("timeout-result");

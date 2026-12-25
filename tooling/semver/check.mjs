@@ -13,9 +13,9 @@
 // warning. The release gate is where the diff has to block.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
@@ -28,30 +28,128 @@ import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
 // (`publish = false`) and are not checked here.
 export const PUBLISHABLE = ['agents-hub', 'agents-hub-nshm'];
 
-// Source files that define the published Rust surface. Private modules may
-// contain public implementation types, so only these documented boundaries are
-// audited; new exported types belong in one of these files or this list grows.
-const PUBLIC_API_SOURCES = {
-  'agents-hub': [
-    'src/acp_agent.rs',
-    'src/adaptation.rs',
-    'src/capability.rs',
-    'src/contracts.rs',
-    'src/discovery/mod.rs',
-    'src/discovery/path_enrichment.rs',
-    'src/discovery/probe.rs',
-    'src/handles.rs',
-    'src/hub.rs',
-    'src/lib.rs',
-    'src/manifest.rs',
-    'src/native/shared/dsh.rs',
-    'src/native/shared/omp_rpc.rs',
-    'src/native/shared/pi_rpc.rs',
-    'src/refusal.rs',
-    'src/supervise/proof.rs',
-  ],
-  'agents-hub-nshm': ['src/events.rs', 'src/lib.rs', 'src/views.rs'],
-};
+function walkRustSources(dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkRustSources(full, out);
+    } else if (entry.isFile() && entry.name.endsWith('.rs')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+// Resolve the directory a module's child modules live in, following Rust's
+// `foo.rs` + `foo/` and `foo/mod.rs` layouts.
+function moduleDirFor(srcDir, file) {
+  if (file === join(srcDir, 'lib.rs')) return srcDir;
+  const dir = dirname(file);
+  return basename(file) === 'mod.rs' ? dir : join(dir, basename(file, '.rs'));
+}
+
+// Resolve a module path (`foo`, `crate::foo`, `self::foo`, `super::foo`) from
+// the file that declares the `pub use` to its module file(s).
+function resolveModuleFiles(srcDir, fromFile, modulePath) {
+  const segments = modulePath.split('::').filter(Boolean);
+  if (segments.length === 0) return [];
+  let base;
+  let index = 0;
+  if (segments[0] === 'crate') {
+    base = srcDir;
+    index = 1;
+  } else {
+    base = moduleDirFor(srcDir, fromFile);
+  }
+  while (index < segments.length && (segments[index] === 'self' || segments[index] === 'super')) {
+    if (segments[index] === 'super') base = dirname(base);
+    index += 1;
+  }
+  if (index >= segments.length) return [];
+  const target = join(base, ...segments.slice(index));
+  return [`${target}.rs`, join(target, 'mod.rs')].filter((path) => existsSync(path));
+}
+
+// Source files that define the published Rust surface. The crate root is always
+// audited; every other file under `src` qualifies when it declares an item
+// re-exported through a `pub use`, covering exported driver and session modules
+// while leaving crate-private modules alone. Private modules may contain public
+// implementation types, so only exported items mark a file as public. `self`
+// and glob re-exports select the referenced module tree; an unresolved module
+// falls back to every source file rather than silently skipping the surface.
+function publicApiSources(rootDir, crate) {
+  const crateDir = join(rootDir, 'crates', crate);
+  const srcDir = join(crateDir, 'src');
+  if (!existsSync(srcDir)) return [];
+  const files = walkRustSources(srcDir);
+  const exported = new Set();
+  const moduleSelectors = [];
+  for (const path of files) {
+    const source = maskNonCode(readFileSync(path, 'utf8'));
+    for (const match of source.matchAll(/\bpub\s+use\s+([^;]+);/g)) {
+      const statement = match[1].trim();
+      const brace = statement.indexOf('{');
+      const prefix = brace === -1 ? null : statement.slice(0, brace).replace(/::\s*$/, '').trim();
+      const collect = (raw) => {
+        const target = raw.trim().split(/\s+as\s+/)[0].trim();
+        if (!target) return;
+        if (target === '*' || target === 'self') {
+          if (prefix) moduleSelectors.push({ path, module: prefix });
+          return;
+        }
+        const name = target.split('::').pop();
+        if (/^[A-Za-z_]\w*$/.test(name)) exported.add(name);
+      };
+      if (brace === -1) {
+        if (statement.endsWith('::*')) {
+          const module = statement.slice(0, -3).replace(/::\s*$/, '').trim();
+          if (module) moduleSelectors.push({ path, module });
+        } else {
+          collect(statement);
+        }
+      } else {
+        const body = statement.slice(brace + 1, statement.lastIndexOf('}'));
+        for (const raw of body.split(',')) collect(raw);
+      }
+    }
+  }
+  const selected = new Set();
+  for (const { path, module } of moduleSelectors) {
+    const resolved = resolveModuleFiles(srcDir, path, module);
+    if (resolved.length === 0) {
+      for (const file of files) selected.add(file);
+      continue;
+    }
+    for (const file of resolved) {
+      selected.add(file);
+      const dir =
+        basename(file) === 'mod.rs' ? dirname(file) : join(dirname(file), basename(file, '.rs'));
+      if (existsSync(dir)) {
+        for (const nested of walkRustSources(dir)) selected.add(nested);
+      }
+    }
+  }
+  for (const path of files) {
+    const relPath = relative(crateDir, path).split(sep).join('/');
+    if (relPath === 'src/lib.rs' || exported.size === 0 || selected.has(path)) {
+      selected.add(path);
+      continue;
+    }
+    const source = readFileSync(path, 'utf8');
+    if (
+      [...exported].some((name) =>
+        new RegExp(`\\bpub\\s+(?:enum|struct|type|trait|fn|const|static)\\s+${name}\\b`).test(
+          source,
+        ),
+      )
+    ) {
+      selected.add(path);
+    }
+  }
+  return files
+    .filter((path) => selected.has(path))
+    .map((path) => relative(crateDir, path).split(sep).join('/'));
+}
 
 // Closed wire/data shapes whose literals are the contract. They do not evolve
 // by adding fields; capability rows mirror Capabilities::NAMES, seal/usage/stop
@@ -270,8 +368,8 @@ function declarationParts(source, start) {
 // to construct and cannot break through field addition.
 export function checkPublicApiEvolution(rootDir) {
   const errors = [];
-  for (const [crate, files] of Object.entries(PUBLIC_API_SOURCES)) {
-    for (const file of files) {
+  for (const crate of PUBLISHABLE) {
+    for (const file of publicApiSources(rootDir, crate)) {
       const path = join(rootDir, 'crates', crate, file);
       if (!existsSync(path)) continue;
       const source = maskNonCode(readFileSync(path, 'utf8'));

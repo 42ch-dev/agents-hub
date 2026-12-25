@@ -319,9 +319,9 @@ test('accepts a clean publishable workspace', () => {
 });
 
 const apiSource = (root, crate, file, source) => {
-  const dir = join(root, 'crates', crate, 'src');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, file), source);
+  const path = join(root, 'crates', crate, 'src', file);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, source);
 };
 
 test('rejects a public enum without non_exhaustive', () => {
@@ -372,6 +372,47 @@ test('masks Rust char literals before string masking', () => {
     checkPublicApiEvolution(root)[0],
     /public enum Evolving must be #\[non_exhaustive\]/,
   );
+});
+
+test('scans files that declare publicly re-exported items and skips crate-private modules', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'lib.rs', 'pub use driver::Driver;\n');
+  apiSource(root, 'agents-hub', 'driver.rs', 'pub struct Driver { pub prompt: String }\n');
+  apiSource(root, 'agents-hub', 'internal.rs', 'pub struct Internal { pub prompt: String }\n');
+  const errors = checkPublicApiEvolution(root);
+  assert.equal(errors.length, 1, errors.join('\n'));
+  assert.match(errors[0], /driver\.rs:1: public struct Driver must be #\[non_exhaustive\]/);
+});
+
+test('selects files behind nested-path pub use segments', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'lib.rs', 'pub use driver::Driver;\npub use foo::{bar::Baz};\n');
+  apiSource(root, 'agents-hub', 'driver.rs', 'pub struct Driver { prompt: String }\n');
+  apiSource(root, 'agents-hub', 'foo/bar.rs', 'pub struct Baz { pub prompt: String }\n');
+  const errors = checkPublicApiEvolution(root);
+  assert.equal(errors.length, 1, errors.join('\n'));
+  assert.match(errors[0], /foo\/bar\.rs:1: public struct Baz must be #\[non_exhaustive\]/);
+});
+
+test('selects the referenced module for pub use self re-exports', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'lib.rs', 'pub use driver::Driver;\npub use foo::{self};\n');
+  apiSource(root, 'agents-hub', 'driver.rs', 'pub struct Driver { prompt: String }\n');
+  apiSource(root, 'agents-hub', 'foo.rs', 'pub struct Foo { pub prompt: String }\n');
+  const errors = checkPublicApiEvolution(root);
+  assert.equal(errors.length, 1, errors.join('\n'));
+  assert.match(errors[0], /foo\.rs:1: public struct Foo must be #\[non_exhaustive\]/);
+});
+
+test('selects the referenced module tree for glob pub use re-exports', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'lib.rs', 'pub use driver::Driver;\npub use foo::*;\n');
+  apiSource(root, 'agents-hub', 'driver.rs', 'pub struct Driver { prompt: String }\n');
+  apiSource(root, 'agents-hub', 'foo/mod.rs', 'pub mod nested;\n');
+  apiSource(root, 'agents-hub', 'foo/nested.rs', 'pub struct Nested { pub prompt: String }\n');
+  const errors = checkPublicApiEvolution(root);
+  assert.equal(errors.length, 1, errors.join('\n'));
+  assert.match(errors[0], /foo\/nested\.rs:1: public struct Nested must be #\[non_exhaustive\]/);
 });
 
 test('leaves a private crate unchecked, including its versionless path dependencies', () => {

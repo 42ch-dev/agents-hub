@@ -631,6 +631,24 @@ describe("release workflow", () => {
     );
   });
 
+  it("passes GH_TOKEN and enables strict PR-link resolution in the release bump step", () => {
+    const workflow = readFileSync(
+      join(SCRIPT_DIR, "../../.github/workflows/new-release.yml"),
+      "utf8",
+    );
+    const lines = workflow.split("\n");
+    const start = lines.findIndex(
+      (line) => line.trim() === "- name: Create release branch and bump",
+    );
+    assert.notEqual(start, -1, "new-release.yml must keep the release bump step");
+    const next = lines.findIndex(
+      (line, index) => index > start && line.trim().startsWith("- name: "),
+    );
+    const step = lines.slice(start, next === -1 ? undefined : next).join("\n");
+    assert.match(step, /^\s+GH_TOKEN: \$\{\{ github\.token \}\}$/m);
+    assert.match(step, /^\s+AGENTS_HUB_PR_LINKS_STRICT:\s*"?1"?$/m);
+  });
+
 });
 
 /**
@@ -2132,6 +2150,31 @@ _No user-visible changes._
   });
 });
 
+/**
+ * @param {Record<string, string>} env
+ * @param {string} input
+ * @returns {Promise<{ status: number | null; stdout: string; stderr: string }>}
+ */
+function runPrLinks(env, input) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(SCRIPT_DIR, "pr-links.mjs")], {
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+    child.stdin.end(input);
+  });
+}
+
 describe("pr-links", () => {
   it("resolves a token from env, gh auth, then a git credential extraheader", () => {
     assert.equal(
@@ -2301,6 +2344,152 @@ describe("pr-links", () => {
     } finally {
       server.close();
     }
+  });
+
+  it("fails loudly in strict mode when no GitHub token is available", async () => {
+    const sha = "5".repeat(40);
+    const emptyPath = mkdtempSync(join(tmpdir(), "agents-hub-pr-links-no-tools-"));
+    tempDirs.push(emptyPath);
+    const result = await runPrLinks(
+      {
+        ...process.env,
+        PATH: emptyPath,
+        GITHUB_REPOSITORY: "42ch-dev/agents-hub",
+        GITHUB_TOKEN: "",
+        GH_TOKEN: "",
+        AGENTS_HUB_PR_LINKS_STRICT: "1",
+      },
+      `- Entry<!-- pr-link:${sha} -->\n`,
+    );
+    assert.notEqual(result.status, 0, "strict mode must fail without a token");
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /strict mode requires a repository and token \(no token\)/);
+  });
+
+  it("fails loudly in strict mode when the PR lookup returns non-2xx", async () => {
+    const sha = "6".repeat(40);
+    const server = createServer((_request, response) => {
+      response.writeHead(500, { "content-type": "application/json" });
+      response.end("{}");
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address();
+      const result = await runPrLinks(
+        {
+          ...process.env,
+          GITHUB_REPOSITORY: "42ch-dev/agents-hub",
+          GITHUB_API_URL: `http://127.0.0.1:${port}`,
+          GITHUB_TOKEN: "fixture-token",
+          GH_TOKEN: "",
+          AGENTS_HUB_PR_LINKS_STRICT: "1",
+        },
+        `- Entry<!-- pr-link:${sha} -->\n`,
+      );
+      assert.notEqual(result.status, 0, "strict mode must fail on API errors");
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, new RegExp(`${sha}.*HTTP 500`));
+      assert.doesNotMatch(result.stderr, /fixture-token/);
+    } finally {
+      server.close();
+    }
+  });
+
+  for (const [status, hex] of [
+    [404, "a"],
+    [422, "b"],
+  ]) {
+    it(`fails loudly in strict mode when the PR lookup returns HTTP ${status}`, async () => {
+      const sha = hex.repeat(40);
+      const server = createServer((_request, response) => {
+        response.writeHead(status, { "content-type": "application/json" });
+        response.end("{}");
+      });
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const { port } = server.address();
+        const result = await runPrLinks(
+          {
+            ...process.env,
+            GITHUB_REPOSITORY: "42ch-dev/agents-hub",
+            GITHUB_API_URL: `http://127.0.0.1:${port}`,
+            GITHUB_TOKEN: "fixture-token",
+            GH_TOKEN: "",
+            AGENTS_HUB_PR_LINKS_STRICT: "1",
+          },
+          `- Entry<!-- pr-link:${sha} -->\n`,
+        );
+        assert.notEqual(result.status, 0, `strict mode must fail on HTTP ${status}`);
+        assert.equal(result.stdout, "");
+        assert.match(result.stderr, new RegExp(`${sha}.*HTTP ${status}`));
+        assert.doesNotMatch(result.stderr, /fixture-token/);
+      } finally {
+        server.close();
+      }
+    });
+  }
+
+  it("treats HTTP 404 and 422 as no associated PR in non-strict mode", async () => {
+    const sha = "c".repeat(40);
+    for (const status of [404, 422]) {
+      const result = await lookupPullRequest({
+        repo: "42ch-dev/agents-hub",
+        sha,
+        fetchImpl: async () => ({ ok: false, status, json: async () => ({}) }),
+      });
+      assert.equal(result, null);
+    }
+  });
+
+  it("resolves links in strict mode when the PR lookup succeeds", async () => {
+    const sha = "7".repeat(40);
+    const server = createServer((_request, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify([{ number: 77, merged_at: null }]));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address();
+      const result = await runPrLinks(
+        {
+          ...process.env,
+          GITHUB_REPOSITORY: "42ch-dev/agents-hub",
+          GITHUB_API_URL: `http://127.0.0.1:${port}`,
+          GITHUB_TOKEN: "fixture-token",
+          GH_TOKEN: "",
+          AGENTS_HUB_PR_LINKS_STRICT: "1",
+        },
+        `- Entry<!-- pr-link:${sha} -->\n`,
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(
+        result.stdout,
+        "- Entry ([#77](https://github.com/42ch-dev/agents-hub/pull/77))\n",
+      );
+    } finally {
+      server.close();
+    }
+  });
+
+  it("keeps fail-soft behavior when strict mode is unset and no token exists", async () => {
+    const sha = "8".repeat(40);
+    const emptyPath = mkdtempSync(join(tmpdir(), "agents-hub-pr-links-no-tools-"));
+    tempDirs.push(emptyPath);
+    const result = await runPrLinks(
+      {
+        ...process.env,
+        PATH: emptyPath,
+        GITHUB_REPOSITORY: "42ch-dev/agents-hub",
+        GITHUB_TOKEN: "",
+        GH_TOKEN: "",
+        AGENTS_HUB_PR_LINKS_STRICT: "",
+      },
+      `- Entry<!-- pr-link:${sha} -->\n`,
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "- Entry\n");
+    assert.doesNotMatch(result.stdout, /pr-link/);
+    assert.match(result.stderr, new RegExp(`${sha}.*no token`));
   });
 });
 

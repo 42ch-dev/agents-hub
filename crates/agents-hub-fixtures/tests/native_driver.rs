@@ -95,12 +95,15 @@ impl Fixture {
         )
         .expect("fish config");
         let executable = bin.join("codex");
-        fs::copy(
-            env!("CARGO_BIN_EXE_codex-app-server-fixture"),
-            root.path().join("codex-fixture"),
-        )
-        .expect("copy fixture binary");
-        fs::rename(root.path().join("codex-fixture"), &executable).expect("install fixture binary");
+        if fs::hard_link(env!("CARGO_BIN_EXE_codex-app-server-fixture"), &executable).is_err() {
+            fs::copy(
+                env!("CARGO_BIN_EXE_codex-app-server-fixture"),
+                root.path().join("codex-fixture"),
+            )
+            .expect("copy fixture binary");
+            fs::rename(root.path().join("codex-fixture"), &executable)
+                .expect("install fixture binary");
+        }
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("fixture executable mode");
@@ -1016,6 +1019,7 @@ async fn catalog_model_page_budget_is_shared_across_providers() {
 async fn codex_catalog_from_script(script: &str) -> Result<agents_hub::ModelCatalog, Refused> {
     let fixture = Fixture::new("script");
     let executable = fixture.home.join("bin/codex");
+    fs::remove_file(&executable).expect("remove fixture binary");
     fs::write(&executable, script).expect("install codex script");
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("script mode");
@@ -3176,7 +3180,9 @@ fn copy_fixture_bin(dir: &Path, name: &str, src: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let path = dir.join(name);
-    fs::copy(src, &path).expect("copy fixture binary");
+    if fs::hard_link(src, &path).is_err() {
+        fs::copy(src, &path).expect("copy fixture binary");
+    }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fixture binary");
     path
 }

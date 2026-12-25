@@ -99,7 +99,10 @@ impl Fixture {
         )
         .expect("fish config");
         let executable = bin.join("pi");
-        fs::copy(env!("CARGO_BIN_EXE_pi-rpc-fixture"), &executable).expect("copy fixture binary");
+        if fs::hard_link(env!("CARGO_BIN_EXE_pi-rpc-fixture"), &executable).is_err() {
+            fs::copy(env!("CARGO_BIN_EXE_pi-rpc-fixture"), &executable)
+                .expect("copy fixture binary");
+        }
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("fixture executable mode");
@@ -845,6 +848,7 @@ async fn custom_command_timeout_bounds_prompt_write() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     let executable = fixture.home.join("bin/pi");
+    fs::remove_file(&executable).expect("remove fixture binary");
     fs::write(
         &executable,
         "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' '{\"type\":\"response\",\"id\":\"state-1\",\"command\":\"get_state\",\"success\":true,\"data\":{\"isStreaming\":false}}'\nexec /bin/sleep 30\n",
@@ -883,19 +887,44 @@ async fn custom_command_timeout_bounds_prompt_write() {
 }
 
 #[tokio::test]
-async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
+async fn slow_turn_succeeds_under_session_timeout_and_shorter_timeout_reclaims() {
     let _env = lock_env();
     let fixture = Fixture::new();
+    let script = r#"#!/bin/sh
+scenario=$(cat fixture-scenario 2>/dev/null)
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"isStreaming":false}}\n' "$id"
+      ;;
+    *'"type":"get_available_models"'*)
+      printf '{"type":"response","id":"%s","command":"get_available_models","success":true,"data":{"models":[{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}]}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
+      if [ "$scenario" = "hang-turn" ]; then
+        exec /bin/sleep 30
+      fi
+      /bin/sleep 2
+      printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"slow-turn"}}\n'
+      printf '{"type":"agent_end","messages":[],"willRetry":false}\n'
+      printf '{"type":"agent_settled","aborted":false}\n'
+      ;;
+  esac
+done
+"#;
+    install_pi_script(&fixture, script);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let dir = fixture.run_dir("slow-turn-45s");
+    let dir = fixture.run_dir("slow-turn");
     let session = PiRpcDriver::new()
         .open(
             &runtime,
             &registry,
             SessionOptions::new(dir.clone())
                 .with_permission_mode(PermissionMode::DenyAll)
-                .with_timeout(Some(Duration::from_secs(120))),
+                .with_timeout(Some(Duration::from_secs(10))),
         )
         .await
         .expect("open bounded pi session");
@@ -909,8 +938,8 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
             &mut recorder,
         )
         .await
-        .expect("45s pi turn must succeed under 120s timeout");
-    assert!(started.elapsed() >= Duration::from_secs(40));
+        .expect("slow pi turn must succeed under the session timeout");
+    assert!(started.elapsed() >= Duration::from_secs(1));
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_clean_proof(&session.close().await.expect("close"));
     let dir = fixture.run_dir("hang-turn");
@@ -1332,6 +1361,7 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
 fn install_pi_script(fixture: &Fixture, script: &str) {
     use std::os::unix::fs::PermissionsExt;
     let program = fixture.home.join("bin/pi");
+    let _ = fs::remove_file(&program);
     fs::write(&program, script).expect("write pi script");
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("pi script mode");
 }

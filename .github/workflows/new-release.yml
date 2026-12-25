@@ -119,6 +119,8 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           PRERELEASE: ${{ inputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+          AGENTS_HUB_PR_LINKS_STRICT: "1"
         run: |
           set -euo pipefail
           BRANCH="release/${VERSION}"

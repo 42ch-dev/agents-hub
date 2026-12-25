@@ -22,6 +22,7 @@ use tokio::time::{Duration, timeout};
 const RUN_TIMEOUT: Duration = Duration::from_secs(25);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "macos")]
 const SANDBOX_PROFILE: &str = "(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip \"localhost:*\"))";
 
 struct PrivateHome {

@@ -1127,22 +1127,34 @@ mod tests {
         let program = dir.path().join("eof-ignoring-shell.sh");
         fs::write(
             &program,
-            "#!/bin/sh\necho $$ > leader.pid\nexec 1>/dev/null\n/bin/sleep 30\n",
+            "#!/bin/sh\necho $$ > leader.pid\nwhile [ ! -f release ]; do /bin/sleep 0.01; done\nexec 1>/dev/null\n/bin/sleep 30\n",
         )
         .expect("write probe shell");
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
             .expect("chmod probe shell");
         let env = probe_env(dir.path(), Duration::from_secs(3));
+        let commands = commands();
+        let supervisor = Supervisor::new();
         let started = Instant::now();
-        let answer = run_batch(
-            ProbeShell::Sh,
-            true,
-            &program,
-            &commands(),
-            &env,
-            &Supervisor::new(),
-        )
-        .await;
+        let batch = run_batch(ProbeShell::Sh, true, &program, &commands, &env, &supervisor);
+        tokio::pin!(batch);
+        let mut leader = None;
+        let answer = loop {
+            tokio::select! {
+                answer = &mut batch => break answer,
+                () = tokio::time::sleep(Duration::from_millis(2)) => {
+                    if leader.is_none()
+                        && let Ok(text) = fs::read_to_string(dir.path().join("leader.pid"))
+                        && let Ok(pid) = text.trim().parse::<u32>()
+                    {
+                        leader = Some(pid);
+                        fs::write(dir.path().join("release"), b"1")
+                            .expect("release probe shell");
+                    }
+                }
+            }
+        };
+        let leader = leader.expect("leader pid recorded before the deadline");
         assert!(started.elapsed() < Duration::from_secs(8));
         match answer {
             ShellAnswer::Failed(failure) => {
@@ -1150,15 +1162,11 @@ mod tests {
                     failure.detail.contains("probe exceeded deadline"),
                     "{failure:?}"
                 );
+                assert!(failure.detail.contains("waiting for leader"), "{failure:?}");
                 assert!(failure.detail.contains("reclaim cleanup="), "{failure:?}");
             }
             ShellAnswer::Clean(probe) => panic!("leader timeout must fail: {probe:?}"),
         }
-        let leader = fs::read_to_string(dir.path().join("leader.pid"))
-            .expect("leader pid recorded")
-            .trim()
-            .parse::<u32>()
-            .expect("numeric leader pid");
         match observe_descendant_alive(leader) {
             Ok(alive) => {
                 if alive {

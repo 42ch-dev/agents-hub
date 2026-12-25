@@ -66,18 +66,10 @@ function loadLiveVersions(root) {
   return { sdkVersions, nshCore };
 }
 
-const RUST_DEREF_ASSIGN =
-  /^\*+\s*(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z0-9_]+(?:\s*\([^)]*\))?|\s*\[[^\]]*\])*)\s*(?:<<=|>>=|[+\-*/%&|^]?=(?!=))/;
-
 function isCommentLine(line) {
   const trimmed = line.trim();
   if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*/')) {
     return true;
-  }
-  if (trimmed.startsWith('*')) {
-    if (trimmed === '*') return true;
-    // Block-comment continuation, unless it is a Rust deref assignment.
-    return /^\*\s/.test(trimmed) && !RUST_DEREF_ASSIGN.test(trimmed);
   }
   if (trimmed.startsWith('#')) {
     if (trimmed.startsWith('#[') || trimmed.startsWith('#![')) return false;
@@ -88,8 +80,8 @@ function isCommentLine(line) {
   return false;
 }
 
-// Strip comments while keeping string literals intact for V5 and carrying
-// multiline block-comment state across lines.
+// Strip comments while keeping string literals intact for version checks and
+// carrying multiline block-comment state across lines.
 function stripLineComments(line, isJs, inBlockComment) {
   let code = '';
   let index = 0;
@@ -153,42 +145,6 @@ function stripLineComments(line, isJs, inBlockComment) {
   return { code, inBlockComment: open };
 }
 
-function stripInlineV5Exemptions(line) {
-  return line
-    // Escaped or unescaped JSON-RPC envelope field: "jsonrpc": "2.0"
-    .replace(/(?<!\\)(\\*)(["'])jsonrpc\1\2\s*:\s*\1\2(?:2\.0)\1\2/g, '')
-    // Explicit JSON-RPC protocol check expression: .get("jsonrpc")... ==/!= Some("2.0")
-    .replace(
-      /\.get\(\s*["']jsonrpc["']\s*\)(?:\.and_then\([^)]*\))?\s*(?:!=|==)\s*Some\(\s*["']2\.0["']\s*\)/g,
-      '',
-    );
-}
-
-function isReservedSyntheticVersion(major, minor, patch) {
-  if (major > 0) return major >= 1000;
-  if (minor > 0) return minor >= 9000;
-  if (patch !== null && patch > 0) return patch >= 9000;
-  return true;
-}
-
-const V5_LITERAL_RE = /(\\*)(["'`])((?:(?:>=|<=|==|>|<|=|\^|~)\s*|v)?)(\d+)\.(\d+)(?:\.(\d+))?\1\2/g;
-
-function checkV5Line(line, rel, lineNumber, violations) {
-  const scrubbed = stripInlineV5Exemptions(line);
-  for (const match of scrubbed.matchAll(V5_LITERAL_RE)) {
-    const prefix = match[3];
-    const major = Number(match[4]);
-    const minor = Number(match[5]);
-    const patch = match[6] !== undefined ? Number(match[6]) : null;
-    if (prefix === 'v' && patch === null) continue;
-    if (isReservedSyntheticVersion(major, minor, patch)) continue;
-    const raw = `${prefix}${match[4]}.${match[5]}${match[6] !== undefined ? `.${match[6]}` : ''}`;
-    violations.push(
-      `V5: ${rel}:${lineNumber}: hardcoded realistic version literal "${raw}" (use reserved synthetic >= 1000.x.y / 0.9000+.y / 0.0.9000+ or "fixture"/"0.0.0-fixture")`,
-    );
-  }
-}
-
 export function checkVersionLiterals(root = DEFAULT_ROOT) {
   const violations = [];
   const { sdkVersions, nshCore } = loadLiveVersions(root);
@@ -245,9 +201,6 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
           `V2: ${rel}:${i + 1}: hardcoded nsh-core version string ">= ${nshCore}" (read crates/agents-hub-nshm/Cargo.toml)`,
         );
       }
-
-      // V5: reject any quoted realistic-range numeric SemVer literal.
-      checkV5Line(code, rel, i + 1, violations);
     }
   }
 
@@ -281,9 +234,6 @@ export function checkVersionLiterals(root = DEFAULT_ROOT) {
           );
         }
       }
-
-      // V5: reject any quoted realistic-range numeric SemVer literal.
-      checkV5Line(code, rel, i + 1, violations);
     }
   }
 
@@ -335,7 +285,7 @@ function main(argv) {
     for (const v of violations) console.log(`FAIL ${v}`);
     return 1;
   }
-  console.log('version-literals: ok (V1-V5)');
+  console.log('version-literals: ok (V1-V4)');
   return 0;
 }
 

@@ -127,7 +127,10 @@ impl Fixture {
         )
         .expect("fish config");
         let executable = bin.join("claude");
-        fs::copy(env!("CARGO_BIN_EXE_claude-fixture"), &executable).expect("copy fixture binary");
+        if fs::hard_link(env!("CARGO_BIN_EXE_claude-fixture"), &executable).is_err() {
+            fs::copy(env!("CARGO_BIN_EXE_claude-fixture"), &executable)
+                .expect("copy fixture binary");
+        }
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("fixture executable mode");
