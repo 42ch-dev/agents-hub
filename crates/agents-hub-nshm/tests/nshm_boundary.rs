@@ -2302,6 +2302,91 @@ mod acp_frame_boundary {
     }
 
     #[tokio::test]
+    async fn session_turn_rejects_unsafe_tool_ids_without_leaking_metadata() {
+        let long_run = "a".repeat(48);
+        let unsafe_ids = [
+            "/opt/tool/config",
+            "cwd=C:/data/config.json",
+            "password: hunter2",
+            "gho_abcdefghijklmnopqrstuvwxyz",
+            long_run.as_str(),
+        ];
+        let benign_ids = [
+            "call/../x",
+            "a:1",
+            "toolu_01A09q90qw90lq917835lq9",
+            "call_abc123",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ];
+        let mut frames = Vec::new();
+        for id in unsafe_ids {
+            frames.push(TurnFrame::ToolCall {
+                id: id.to_owned(),
+                name: "read".to_owned(),
+                input: json!({}),
+            });
+        }
+        for id in benign_ids {
+            frames.push(TurnFrame::ToolCall {
+                id: id.to_owned(),
+                name: "read".to_owned(),
+                input: json!({}),
+            });
+            frames.push(TurnFrame::ToolCallUpdate {
+                id: id.to_owned(),
+                output: "ok".to_owned(),
+            });
+        }
+        frames.push(TurnFrame::ToolCallUpdate {
+            id: "/opt/tool/config".to_owned(),
+            output: "ok".to_owned(),
+        });
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        let frames = host.frames();
+        assert_eq!(frames.len(), 16);
+        let serialized = serde_json::Value::Array(frames.clone()).to_string();
+        for id in unsafe_ids {
+            assert!(!serialized.contains(id), "unsafe id leaked: {id}");
+        }
+        for (index, frame) in frames[..5].iter().enumerate() {
+            assert_eq!(frame["kind"], "status");
+            assert_eq!(frame["message"], "failed");
+            assert_eq!(frame["seq"].as_f64(), Some(index as f64 + 1.0));
+        }
+        for (index, id) in benign_ids.into_iter().enumerate() {
+            let call = &frames[5 + index * 2];
+            assert_eq!(call["kind"], "tool_call");
+            assert_eq!(call["id"], id);
+            let update = &frames[6 + index * 2];
+            assert_eq!(update["kind"], "tool_call_update");
+            assert_eq!(update["id"], id);
+        }
+        assert_eq!(frames[15]["kind"], "status");
+        assert_eq!(frames[15]["message"], "failed");
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
     async fn session_turn_redacts_plan_text_within_the_opaque_boundary() {
         let frames = vec![
             TurnFrame::Status {
@@ -2420,6 +2505,9 @@ mod acp_frame_boundary {
                 message: "file://server/share/file".to_owned(),
             },
             TurnFrame::Status {
+                message: "ask-the-user-to-confirm-before-proceeding".to_owned(),
+            },
+            TurnFrame::Status {
                 message: "keep this step".to_owned(),
             },
             TurnFrame::Status {
@@ -2451,6 +2539,7 @@ mod acp_frame_boundary {
             .map(|frame| frame["text"].as_str().expect("plan frame text").to_owned())
             .collect();
         let mut expected = vec!["[redacted]".to_owned(); 23];
+        expected.push("ask-the-user-to-confirm-before-proceeding".to_owned());
         expected.push("keep this step".to_owned());
         expected.push("https://example.invalid/docs?view=full".to_owned());
         assert_eq!(texts, expected);

@@ -460,22 +460,13 @@ fn unsafe_metadata_text(value: &str) -> bool {
     }
     has_unsafe_url(value)
         || has_credential_query_name(value)
-        || ["sk-", "ghp_", "github_pat_", "xoxb-", "AKIA"]
-            .iter()
-            .any(|prefix| credential_suffix(value, prefix))
+        || credential_prefixed(value)
+        || credential_label(value)
+        || credential_word(value)
+        || long_unbroken_alnum_metadata(value)
+        || host_path_like_metadata(&mask_urls(value))
         || contains_ignore_ascii_case(value, "pid=")
         || contains_ignore_ascii_case(value, "pid:")
-}
-
-fn credential_suffix(value: &str, prefix: &str) -> bool {
-    value.match_indices(prefix).any(|(index, _)| {
-        value[index + prefix.len()..]
-            .bytes()
-            .take(20)
-            .filter(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-            .count()
-            == 20
-    })
 }
 
 fn has_unsafe_url(value: &str) -> bool {
@@ -511,8 +502,14 @@ fn has_credential_query_name(value: &str) -> bool {
         if !matches!(character, '?' | '&' | ';' | '#') {
             continue;
         }
+        let tail = &value[index + character.len_utf8()..];
+        // Bound each delimiter's scan so dense '?' input stays linear; names are short.
+        let mut limit = tail.len().min(64);
+        while !tail.is_char_boundary(limit) {
+            limit -= 1;
+        }
         let name = percent_decode(
-            value[index + character.len_utf8()..]
+            tail[..limit]
                 .split(['=', '&', ';', '#'])
                 .next()
                 .unwrap_or_default(),
@@ -544,12 +541,7 @@ fn has_credential_query_name(value: &str) -> bool {
 }
 
 fn unsafe_plan_text(value: &str) -> bool {
-    unsafe_metadata_text(value)
-        || credential_prefixed(value)
-        || credential_label(value)
-        || credential_word(value)
-        || long_unbroken_alnum(value)
-        || host_path_like(&mask_urls(value))
+    unsafe_metadata_text(value) || long_unbroken_alnum(value) || host_path_like(&mask_urls(value))
 }
 
 fn percent_decode(input: &str) -> String {
@@ -588,6 +580,9 @@ fn percent_decode(input: &str) -> String {
 fn credential_prefixed(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     if lower.match_indices("sk-").any(|(index, _)| {
+        if index > 0 && value.as_bytes()[index - 1].is_ascii_alphanumeric() {
+            return false;
+        }
         let rest = &value[index + 3..];
         let lower_rest = &lower[index + 3..];
         let token_len = rest
@@ -636,6 +631,14 @@ fn credential_prefixed(value: &str) -> bool {
 }
 
 fn long_unbroken_alnum(value: &str) -> bool {
+    alnum_run_exceeds(value, true)
+}
+
+fn long_unbroken_alnum_metadata(value: &str) -> bool {
+    alnum_run_exceeds(value, false)
+}
+
+fn alnum_run_exceeds(value: &str, mixed_rule: bool) -> bool {
     let mut run = 0_usize;
     let mut upper = false;
     let mut lower = false;
@@ -646,7 +649,9 @@ fn long_unbroken_alnum(value: &str) -> bool {
             upper |= byte.is_ascii_uppercase();
             lower |= byte.is_ascii_lowercase();
             digit |= byte.is_ascii_digit();
-            if run >= MAX_UNBROKEN_ALNUM || (run >= MAX_MIXED_ALNUM && upper && lower && digit) {
+            if run >= MAX_UNBROKEN_ALNUM
+                || (mixed_rule && run >= MAX_MIXED_ALNUM && upper && lower && digit)
+            {
                 return true;
             }
         } else {
@@ -799,6 +804,14 @@ fn mask_urls(value: &str) -> String {
 }
 
 fn host_path_like(value: &str) -> bool {
+    host_path_like_with(value, true)
+}
+
+fn host_path_like_metadata(value: &str) -> bool {
+    host_path_like_with(value, false)
+}
+
+fn host_path_like_with(value: &str, traversal: bool) -> bool {
     if value.contains('\\') {
         return true;
     }
@@ -806,7 +819,7 @@ fn host_path_like(value: &str) -> bool {
     if lower.contains("$home/") || lower.contains("${home}/") {
         return true;
     }
-    if value.contains("../") || value.contains("/../") || value.ends_with("/..") {
+    if traversal && (value.contains("../") || value.contains("/../") || value.ends_with("/..")) {
         return true;
     }
     let chars: Vec<char> = value.chars().collect();
@@ -834,16 +847,17 @@ fn host_path_like(value: &str) -> bool {
         let trimmed_bytes = trimmed.as_bytes();
         (part.len() > 1 && part.starts_with('/'))
             || part.starts_with("~/")
-            || part == ".."
-            || part.starts_with("../")
-            || part.starts_with("./")
-            || part.contains("/../")
-            || part.ends_with("/..")
-            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || (traversal
+                && (part == ".."
+                    || part.starts_with("../")
+                    || part.starts_with("./")
+                    || part.contains("/../")
+                    || part.ends_with("/..")
+                    || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')))
             || (trimmed_bytes.len() >= 3
                 && trimmed_bytes[0].is_ascii_alphabetic()
                 && trimmed_bytes[1] == b':'
-                && trimmed_bytes[2] == b'/')
+                && matches!(trimmed_bytes[2], b'/' | b'\\'))
     })
 }
 
@@ -992,7 +1006,7 @@ mod tests {
     fn validates_and_preserves_custom_tool_names() {
         let mut mapper = EventMapper::default();
         let max_length = "x".repeat(MAX_TOOL_NAME_BYTES);
-        for name in [
+        for (index, name) in [
             "read",
             "web_search",
             "mcp__github__create_issue",
@@ -1005,10 +1019,13 @@ mod tests {
             "工具名称",
             "é",
             max_length.as_str(),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(matches!(
                 mapper.map(TurnFrame::ToolCall {
-                    id: format!("call-{name}"),
+                    id: format!("call-{index}"),
                     name: name.to_owned(),
                     input: Value::Null,
                 }),
@@ -1207,6 +1224,8 @@ mod tests {
             "「https://example.invalid/x」",
             "🚀https://example.invalid/x",
             "ws://example.invalid/socket",
+            "ask-the-user-to-confirm-before-proceeding",
+            "task-management-system-with-a-long-name",
         ] {
             assert!(
                 matches!(
@@ -1422,6 +1441,84 @@ mod tests {
                 "unsafe id accepted: {id}"
             );
         }
+    }
+
+    #[test]
+    fn metadata_rejects_host_paths_and_credentials_without_breaking_benign_ids() {
+        for id in [
+            "/opt/tool/config".to_owned(),
+            "cwd=C:/data/config.json".to_owned(),
+            "path:/opt/tool/config".to_owned(),
+            "C:/data/config.json".to_owned(),
+            r"\\server\share\file".to_owned(),
+            "file:///opt/tool/config".to_owned(),
+            "password: hunter2".to_owned(),
+            "gho_abcdefghijklmnopqrstuvwxyz".to_owned(),
+            "a".repeat(48),
+        ] {
+            assert_eq!(
+                sanitize_metadata(id.clone()),
+                None,
+                "unsafe metadata accepted: {id}"
+            );
+        }
+        let long_mixed = "AbCdEfGhIjKlMnOpQrStUvWxYz012345".to_owned();
+        assert!(unsafe_plan_text(&long_mixed));
+        assert_eq!(sanitize_metadata(long_mixed.clone()), Some(long_mixed));
+        for id in [
+            "call/../x".to_owned(),
+            "a:1".to_owned(),
+            "toolu_01A09q90qw90lq917835lq9".to_owned(),
+            "toolu_01A09q90qw90lq917835lq9ABCDEFGH".to_owned(),
+            "call_abc123".to_owned(),
+            "550e8400-e29b-41d4-a716-446655440000".to_owned(),
+        ] {
+            assert_eq!(
+                sanitize_metadata(id.clone()),
+                Some(id.clone()),
+                "benign id rejected: {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn sk_prefix_requires_a_non_alphanumeric_boundary() {
+        for line in [
+            "ask-the-user-to-confirm-before-proceeding",
+            "task-management-system-with-a-long-name",
+            "risk-assessment-checklist-for-the-release",
+            "disk-usage-report-from-the-production-cluster",
+        ] {
+            assert!(!unsafe_plan_text(line), "kebab-case slug rejected: {line}");
+        }
+        for line in [
+            "sk-live-4f9a2c7b8d1e6f0a",
+            "sk-abcdefghijklmnopqrst",
+            "x sk-abcdefghijklmnopqrst",
+        ] {
+            assert!(unsafe_plan_text(line), "sk secret accepted: {line}");
+            assert_eq!(sanitize_metadata(line.to_owned()), None);
+        }
+        assert!(!unsafe_plan_text("sk-short"));
+    }
+
+    #[test]
+    fn credential_query_scan_is_bounded_on_dense_delimiters() {
+        let dense = "?".repeat(65_536);
+        let started = std::time::Instant::now();
+        assert!(!unsafe_plan_text(&dense));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "dense query scan took {elapsed:?}"
+        );
+        assert!(unsafe_plan_text(&format!("{dense}?token=secret")));
+        assert!(unsafe_plan_text(&format!("{dense}&api_key=secret")));
+        assert_eq!(
+            sanitize_metadata(format!("{dense}?sig=secret")),
+            None,
+            "dense credential query accepted"
+        );
     }
 
     #[test]
