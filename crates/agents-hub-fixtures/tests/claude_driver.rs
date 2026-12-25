@@ -1162,6 +1162,7 @@ async fn mcp_config_is_removed_on_early_error_and_turn_error() {
 
 #[tokio::test]
 async fn direct_open_validates_resume_and_mcp_before_spawn() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
