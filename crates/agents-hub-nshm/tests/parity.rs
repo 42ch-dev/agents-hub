@@ -1643,6 +1643,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust convenience wrapper over discover with ProbeEnv::current; NSHM uses discover()",
     ),
     (
+        "AgentsHub::discover_with_options",
+        "Rust-only discovery entry accepting DiscoveryOptions; NSHM discover() exposure deferred",
+    ),
+    (
         "open_bounded",
         "Rust-only admission and timeout wrapper for custom Driver::open implementations",
     ),
@@ -1689,6 +1693,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("BatchProbe", "Rust-only discovery batch evidence"),
     ("Discovery", "Rust-only discovery runtime"),
     ("DiscoveryReport", "Rust-only discovery report"),
+    (
+        "DiscoveryOptions",
+        "Rust-only discovery option builder; NSHM discover() exposure deferred",
+    ),
     ("PathEnrichment", "Rust-only PATH enrichment"),
     ("ProbeEnv", "Rust-only discovery environment"),
     ("ProbeFailure", "Rust-only discovery failure detail"),
@@ -1822,6 +1830,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "core binding-scoped inspection helper; NSHM exposes single-profile inspectProfile",
     ),
     (
+        "AgentsHub::probe_for_binding",
+        "Rust-only binding-scoped probe helper; NSHM probe exposure deferred",
+    ),
+    (
         "ProfileBinding",
         "Rust-only manifest profile binding declaration",
     ),
@@ -1862,6 +1874,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
     (
         "Session::attest",
         "Rust-only prelude attestation collection",
+    ),
+    (
+        "Session::set_model",
+        "Rust core session model selection method; NSHM setModel exposure deferred",
     ),
 ];
 
