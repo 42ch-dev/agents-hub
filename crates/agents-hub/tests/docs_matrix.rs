@@ -103,11 +103,7 @@ fn table(document: &str, heading: &str) -> (Vec<String>, Vec<Vec<String>>) {
 }
 
 fn yes_no(value: bool) -> &'static str {
-    if value {
-        "yes"
-    } else {
-        "no"
-    }
+    if value { "yes" } else { "no" }
 }
 
 fn yes_no_base<'a>(cell: &'a str, context: &str) -> &'a str {
