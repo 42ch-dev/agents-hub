@@ -39,6 +39,4 @@ jobs:
       # acp_handshake_probes and handles are `#![cfg(unix)]`; discovery, hub and
       # structured_shot_contract exercise Unix shells or executable trust,
       # which fails closed on non-Unix platforms.
-      - run: |
-          cargo test --locked -p agents-hub --all-features --lib \
-            --test adaptation --test contracts --test docs_matrix --test manifest --test public_inputs
+      - run: cargo test --locked -p agents-hub --all-features --lib --test adaptation --test contracts --test docs_matrix --test manifest --test public_inputs
