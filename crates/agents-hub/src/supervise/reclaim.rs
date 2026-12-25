@@ -808,7 +808,7 @@ pub(crate) use unix::run;
 #[cfg(windows)]
 pub(crate) async fn run(
     id: crate::supervise::TreeId,
-    mut leader: Option<&mut tokio::process::Child>,
+    leader: Option<&mut tokio::process::Child>,
     leader_reaped: bool,
     _leader_observation_failed: bool,
     request: ReclaimRequest,
@@ -828,7 +828,7 @@ pub(crate) async fn run(
 
     let leader_exit = if leader_reaped {
         LeaderExit::Gone
-    } else if let Some(child) = leader.as_deref_mut() {
+    } else if let Some(child) = leader {
         let start = Instant::now();
         let mut observed = LeaderExit::NotObserved;
         loop {

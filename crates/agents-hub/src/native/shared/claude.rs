@@ -1643,6 +1643,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     const HANDSHAKE_THEN_HANG: &str = r#"#!/bin/sh
 IFS= read -r line
 id=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]+)".*/\1/')

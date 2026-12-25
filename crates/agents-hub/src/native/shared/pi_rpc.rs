@@ -1708,7 +1708,7 @@ impl Session for PiRpcSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn assert_clean_proof(proof: &ReclaimProof) {
     assert!(matches!(
         proof.tree_exit,
