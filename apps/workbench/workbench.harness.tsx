@@ -67,7 +67,7 @@ function makeCatalog(overrides: Partial<ModelCatalogView> = {}): ModelCatalogVie
   };
 }
 
-function catalog381(source = "fixture"): ModelCatalogView {
+function catalog381(source = "codex_model_list"): ModelCatalogView {
   const counts = [128, 128, 125];
   return makeCatalog({
     providers: counts.map((count, providerIndex) =>
@@ -1386,7 +1386,7 @@ function createScenarioHub(): AgentsHub {
             makeAdaptation(row.entry, {
               supportedProfiles: ["agentic"],
               catalogAvailable: row.tier === "catalog",
-              catalogSource: row.entry === "codex" ? "codex_model_list" : "fixture",
+              catalogSource: row.entry === "codex" ? "codex_model_list" : "cli_recipe",
               catalogTier: row.tier,
               catalogReason: row.reason,
               profileBindings: [

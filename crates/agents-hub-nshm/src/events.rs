@@ -334,30 +334,62 @@ fn failed(seq: u64) -> FrameView {
 }
 
 fn valid_tool_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= MAX_TOOL_NAME_BYTES && !name.chars().any(char::is_control)
+    !name.trim().is_empty()
+        && name.len() <= MAX_TOOL_NAME_BYTES
+        && !name.chars().any(|ch| {
+            ch.is_control() || is_unicode_format(ch) || matches!(ch, '\u{2028}' | '\u{2029}')
+        })
+}
+
+fn is_unicode_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 fn sanitize_plan_text(text: String) -> String {
-    let bounded = truncate_utf8(text, MAX_METADATA_BYTES);
-    if !unsafe_text(&bounded) {
-        return bounded;
-    }
-    let redacted = bounded
-        .split('\n')
-        .map(|line| {
-            if unsafe_text(line) {
-                "[redacted]"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if unsafe_text(&redacted) {
-        "[redacted]".to_owned()
+    let redacted = if !unsafe_text(&text) {
+        text
     } else {
-        redacted
-    }
+        let redacted = text
+            .split('\n')
+            .map(|line| {
+                if unsafe_text(line) {
+                    "[redacted]"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if unsafe_text(&redacted) {
+            "[redacted]".to_owned()
+        } else {
+            redacted
+        }
+    };
+    truncate_utf8(redacted, MAX_METADATA_BYTES)
 }
 
 fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
@@ -429,11 +461,14 @@ fn unsafe_text(value: &str) -> bool {
         if !matches!(character, '?' | '&' | ';') {
             continue;
         }
-        let name = value[index + character.len_utf8()..]
-            .split(['=', '&', ';', '#'])
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let name = percent_decode(
+            value[index + character.len_utf8()..]
+                .split(['=', '&', ';', '#'])
+                .next()
+                .unwrap_or_default(),
+        )
+        .trim()
+        .to_ascii_lowercase();
         if [
             "sig",
             "signature",
@@ -450,25 +485,268 @@ fn unsafe_text(value: &str) -> bool {
             "credentials",
         ]
         .contains(&name.as_str())
+            || credential_word(&name)
         {
             return true;
         }
     }
-    ["sk-", "ghp_", "github_pat_", "xoxb-", "AKIA"]
-        .iter()
-        .any(|prefix| credential_suffix(value, prefix))
+    credential_prefixed(value)
+        || credential_label(value)
+        || credential_word(value)
+        || host_path_like(&mask_urls(value))
         || contains_ignore_ascii_case(value, "pid=")
         || contains_ignore_ascii_case(value, "pid:")
 }
 
-fn credential_suffix(value: &str, prefix: &str) -> bool {
-    value.match_indices(prefix).any(|(index, _)| {
-        value[index + prefix.len()..]
-            .bytes()
-            .take(20)
-            .filter(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+fn percent_decode(input: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(index + 1).copied().and_then(hex),
+                bytes.get(index + 2).copied().and_then(hex),
+            )
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+        } else {
+            decoded.push(if bytes[index] == b'+' {
+                b' '
+            } else {
+                bytes[index]
+            });
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn credential_prefixed(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if lower.match_indices("sk-").any(|(index, _)| {
+        let rest = &value[index + 3..];
+        let lower_rest = &lower[index + 3..];
+        lower_rest.starts_with("proj-")
+            || lower_rest.starts_with("ant-")
+            || rest
+                .bytes()
+                .take(20)
+                .filter(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count()
+                == 20
+    }) {
+        return true;
+    }
+    if [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "xoxc-",
+        "xoxe-",
+    ]
+    .iter()
+    .any(|prefix| lower.contains(prefix))
+    {
+        return true;
+    }
+    if value.contains("AKIA")
+        || value.contains("ASIA")
+        || value.contains("AIza")
+        || value.contains("ya29.")
+    {
+        return true;
+    }
+    value.match_indices("eyJ").any(|(index, _)| {
+        value[index + 3..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
             .count()
-            == 20
+            >= 14
+    })
+}
+
+fn credential_word(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if matches!(
+        compact.as_str(),
+        "apikey"
+            | "privatekey"
+            | "accesskey"
+            | "secretkey"
+            | "sessionkey"
+            | "accesstoken"
+            | "authtoken"
+            | "authsecret"
+            | "authkey"
+            | "refreshtoken"
+            | "idtoken"
+            | "token"
+            | "auth"
+            | "key"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "authorization"
+    ) {
+        return true;
+    }
+    let parts: Vec<&str> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| {
+        matches!(
+            *part,
+            "secret"
+                | "password"
+                | "passwd"
+                | "credential"
+                | "credentials"
+                | "bearer"
+                | "authorization"
+        )
+    }) {
+        return true;
+    }
+    parts.windows(2).any(|pair| {
+        matches!(
+            (pair[0], pair[1]),
+            ("api", "key")
+                | ("private", "key")
+                | ("access", "key")
+                | ("secret", "key")
+                | ("session", "key")
+                | ("access", "token")
+                | ("auth", "token")
+                | ("auth", "secret")
+                | ("auth", "key")
+                | ("refresh", "token")
+                | ("id", "token")
+        )
+    })
+}
+
+fn credential_label(value: &str) -> bool {
+    let chars: Vec<char> = value.chars().collect();
+    for (index, &ch) in chars.iter().enumerate() {
+        if !matches!(ch, ':' | '=') {
+            continue;
+        }
+        if ch == ':' && chars.get(index + 1) == Some(&'/') {
+            continue;
+        }
+        let mut end = index;
+        while end > 0 && chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        let mut begin = end;
+        while begin > 0
+            && (chars[begin - 1].is_ascii_alphanumeric() || matches!(chars[begin - 1], '_' | '-'))
+        {
+            begin -= 1;
+        }
+        if begin == end {
+            continue;
+        }
+        let label: String = chars[begin..end].iter().collect();
+        if credential_word(&label) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mask_urls(value: &str) -> String {
+    let mut masked = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < value.len() {
+        let Some(offset) = value[index..].find("://") else {
+            masked.push_str(&value[index..]);
+            break;
+        };
+        let marker = index + offset;
+        let scheme_start = value[index..marker]
+            .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
+            .map_or(index, |rel| index + rel + 1);
+        masked.push_str(&value[index..scheme_start]);
+        let after = marker + 3;
+        let end = value[after..]
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ')' | '>' | '"' | '\'' | ','))
+            .map_or(value.len(), |rel| after + rel);
+        let span_chars = value[scheme_start..end].chars().count();
+        masked.push_str(&" ".repeat(span_chars));
+        index = end;
+    }
+    masked
+}
+
+fn host_path_like(value: &str) -> bool {
+    if value.contains('\\') {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("$home/") || lower.contains("${home}/") {
+        return true;
+    }
+    if value.contains("../") || value.contains("/../") || value.ends_with("/..") {
+        return true;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    for (index, &ch) in chars.iter().enumerate() {
+        if ch != '/' {
+            continue;
+        }
+        let path_start = match index.checked_sub(1).map(|index| chars[index]) {
+            None | Some('~') => true,
+            Some(prev) if prev.is_whitespace() => chars
+                .get(index + 1)
+                .is_some_and(|next| !next.is_whitespace()),
+            Some(prev) => !prev.is_alphanumeric() && !matches!(prev, '.' | '_' | '-' | '/' | ':'),
+        };
+        if path_start {
+            return true;
+        }
+    }
+    value.split_whitespace().any(|part| {
+        let bytes = part.as_bytes();
+        let trimmed = part.trim_start_matches(|ch: char| !ch.is_alphanumeric());
+        let trimmed_bytes = trimmed.as_bytes();
+        (part.len() > 1 && part.starts_with('/'))
+            || part.starts_with("~/")
+            || part == ".."
+            || part.starts_with("../")
+            || part.starts_with("./")
+            || part.contains("/../")
+            || part.ends_with("/..")
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || (trimmed_bytes.len() >= 3
+                && trimmed_bytes[0].is_ascii_alphabetic()
+                && trimmed_bytes[1] == b':'
+                && trimmed_bytes[2] == b'/')
     })
 }
 
@@ -626,6 +904,7 @@ mod tests {
             "server:tool",
             "mcp:github/create_issue",
             "Run the fixture tool",
+            "server/tool:v1",
             "工具名称",
             "é",
             max_length.as_str(),
@@ -646,6 +925,12 @@ mod tests {
             "bad\tname".to_owned(),
             "bad\x7fname".to_owned(),
             "bad\u{85}name".to_owned(),
+            "bad\u{2028}name".to_owned(),
+            "bad\u{2029}name".to_owned(),
+            "bad\u{202e}name".to_owned(),
+            "bad\u{200b}name".to_owned(),
+            "   ".to_owned(),
+            " \t ".to_owned(),
             "x".repeat(MAX_TOOL_NAME_BYTES + 1),
         ] {
             assert!(matches!(
@@ -774,6 +1059,74 @@ mod tests {
         };
         assert_eq!(plan.seq(), 7);
         assert_eq!(plan.budget_bytes(), 3);
+    }
+
+    #[test]
+    fn sanitizes_plan_paths_and_credentials_like_the_kernel_boundary() {
+        let mut mapper = EventMapper::default();
+        for line in [
+            "/opt/tool/config",
+            "see /etc/passwd",
+            "C:/data/config.json",
+            r"\\server\share\file",
+            "read ../secret",
+            "password: hunter2",
+            "Bearer\tabcdefghijklmnopqrstuvwx",
+            "https://example.invalid/x?%74oken=secret",
+            "https://example.invalid/x?api%5Fkey=secret",
+            "gho_abcdefghijklmnopqrstuvwxyz",
+            "ghu_abcdefghijklmnopqrstuvwxyz",
+            "ghs_abcdefghijklmnopqrstuvwxyz",
+            "ASIAabcdefghijklmnopqrst",
+            "AIzaabcdefghijklmnopqrstuv",
+            "ya29.abcdefghijklmnopqrstuv",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+        ] {
+            assert!(
+                matches!(
+                    mapper.map(TurnFrame::Status {
+                        message: line.to_owned(),
+                    }),
+                    FrameView::Plan { text, .. } if text == "[redacted]"
+                ),
+                "unsafe plan text leaked: {line}"
+            );
+        }
+        for line in [
+            "keep this step",
+            "read/write 1/2",
+            "https://example.invalid/docs?view=full",
+        ] {
+            assert!(
+                matches!(
+                    mapper.map(TurnFrame::Status {
+                        message: line.to_owned(),
+                    }),
+                    FrameView::Plan { text, .. } if text == line
+                ),
+                "safe plan text redacted: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitizes_plan_text_before_truncating_at_the_boundary() {
+        let mut mapper = EventMapper::default();
+        for secret in [
+            "api_key=secret",
+            "sk-abcdefghijklmnopqrst",
+            "password: hunter2",
+        ] {
+            let mut message = "a".repeat(MAX_METADATA_BYTES - 4);
+            message.push_str(secret);
+            let FrameView::Plan { text, .. } = mapper.map(TurnFrame::Status { message }) else {
+                panic!("expected plan frame");
+            };
+            assert!(text.len() <= MAX_METADATA_BYTES);
+            assert!(!text.contains("api_key"), "leaked api_key: {text}");
+            assert!(!text.contains("sk-"), "leaked sk- prefix: {text}");
+            assert!(!text.contains("password"), "leaked password: {text}");
+        }
     }
 
     #[test]

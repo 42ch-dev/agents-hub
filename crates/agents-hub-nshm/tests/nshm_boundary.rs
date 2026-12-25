@@ -2346,6 +2346,94 @@ mod acp_frame_boundary {
         assert_eq!(proof.survivors, 0);
         AgentsHub::close(instance).await.expect("close hub");
     }
+
+    #[tokio::test]
+    async fn session_turn_redacts_host_paths_and_credentials_within_the_opaque_boundary() {
+        let frames = vec![
+            TurnFrame::Status {
+                message: "/opt/tool/config".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "see /etc/passwd".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "C:/data/config.json".to_owned(),
+            },
+            TurnFrame::Status {
+                message: r"\\server\share\file".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "read ../secret".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "password: hunter2".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "Bearer\tabcdefghijklmnopqrstuvwx".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "https://example.invalid/x?%74oken=secret".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "gho_abcdefghijklmnopqrstuvwxyz".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "ghu_abcdefghijklmnopqrstuvwxyz".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "ghs_abcdefghijklmnopqrstuvwxyz".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "ASIAabcdefghijklmnopqrst".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "AIzaabcdefghijklmnopqrstuv".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "ya29.abcdefghijklmnopqrstuv".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "keep this step".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "https://example.invalid/docs?view=full".to_owned(),
+            },
+        ];
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        let texts: Vec<String> = host
+            .frames()
+            .into_iter()
+            .map(|frame| frame["text"].as_str().expect("plan frame text").to_owned())
+            .collect();
+        let mut expected = vec!["[redacted]".to_owned(); 15];
+        expected.push("keep this step".to_owned());
+        expected.push("https://example.invalid/docs?view=full".to_owned());
+        assert_eq!(texts, expected);
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
 }
 
 #[cfg(unix)]

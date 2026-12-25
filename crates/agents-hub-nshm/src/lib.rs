@@ -492,7 +492,8 @@ impl AgentsHub {
     ///
     /// Returns the turn error when the turn fails and the session closes, the close
     /// error when closing fails (retaining a failed turn error as context), or
-    /// `{ outcome, proof }`.
+    /// `{ outcome, proof }`. A close error after a successful turn is marked as
+    /// prompt-dispatched.
     ///
     /// # Errors
     /// Returns any deterministic refusal from opening, running the turn, or closing.
@@ -528,7 +529,9 @@ impl AgentsHub {
                 proof: ReclaimProofView::from(proof),
             }),
             (Err(turn_error), Ok(_)) => Err(turn_error),
-            (Ok(_), Err(close_error)) => Err(refusal_to_js_error(close_error)),
+            (Ok(_), Err(close_error)) => Err(refusal_to_js_error(
+                close_error.with_prompt_dispatched(true),
+            )),
             (Err(turn_error), Err(close_error)) => {
                 Err(merge_close_error(close_error, &turn_error, "turn error"))
             }
@@ -538,7 +541,7 @@ impl AgentsHub {
     /// Releases this hub boundary.
     ///
     /// # Errors
-    /// Returns a disposal type error on reuse.
+    /// Returns `HANDLE_CLOSED` when the hub is already closed.
     pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
             return Err(handle_closed());
@@ -2039,10 +2042,15 @@ mod tests {
         ) -> Result<TurnOutcome, Refused> {
             if self.state.hang.load(Ordering::SeqCst) {
                 std::future::pending::<Result<TurnOutcome, Refused>>().await
-            } else {
-                let refused: Refused = self.state.turn_error.unwrap_or(Refusal::Unsupported).into();
+            } else if let Some(error) = self.state.turn_error {
+                let refused: Refused = error.into();
                 Err(refused
                     .with_prompt_dispatched(self.state.turn_dispatched.load(Ordering::SeqCst)))
+            } else {
+                Ok(TurnOutcome {
+                    stop: agents_hub::StopReason::EndTurn,
+                    usage: None,
+                })
             }
         }
         async fn cancel(&self) -> Result<(), Refused> {
@@ -2235,6 +2243,41 @@ mod tests {
             "missing prepare code: {}",
             error.message()
         );
+    }
+
+    #[tokio::test]
+    async fn run_once_marks_prompt_dispatched_when_turn_succeeds_and_close_fails() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, _state, _dir) = register_boundary_driver_with(
+            &hub,
+            "run-once-close-failure",
+            true,
+            None,
+            Some(Refusal::DescendantsAlive),
+        );
+        let error = AgentsHub::run_once(
+            Instance::new(hub),
+            runtime,
+            agentic_contract(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+        )
+        .await
+        .expect_err("close failure after a successful turn must refuse");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+        assert_eq!(prompt_dispatched(&error), Some(true));
+        let JsError::Fields(fields) = &error else {
+            panic!("close refusal must attach fields");
+        };
+        let probe = nsh_core::element::from_json::<RefusalProbe>(&json!({
+            "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+            "message": fields.message,
+            "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+        .expect("refusal probe");
+        let parsed = AgentsHub::parse_refusal(probe).expect("parsed close refusal");
+        assert_eq!(parsed.code, RefusalCode::DescendantsAlive);
+        assert!(parsed.prompt_dispatched);
     }
 
     fn prompt_dispatched(error: &JsError) -> Option<bool> {

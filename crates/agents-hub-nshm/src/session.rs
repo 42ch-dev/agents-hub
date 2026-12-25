@@ -79,7 +79,7 @@ pub(crate) async fn stream_turn(
     on_frame: Option<&Callback<FrameView, ()>>,
 ) -> Result<TurnOutcomeView, JsError> {
     let (sender, mut receiver) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
-    let mut task = BackgroundTask::spawn(async move {
+    let task = BackgroundTask::spawn(async move {
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -87,7 +87,18 @@ pub(crate) async fn stream_turn(
         };
         session.turn(request, &mut sink).await
     });
-    let result = loop {
+    pump_frames(task, &mut receiver, on_frame)
+        .await
+        .map(TurnOutcomeView::from)
+        .map_err(refusal_to_js_error)
+}
+
+async fn pump_frames<T>(
+    mut task: BackgroundTask<Result<T, Refused>>,
+    receiver: &mut mpsc::Receiver<FrameView>,
+    on_frame: Option<&Callback<FrameView, ()>>,
+) -> Result<T, Refused> {
+    loop {
         tokio::select! {
             biased;
             joined = &mut task => {
@@ -100,18 +111,16 @@ pub(crate) async fn stream_turn(
                 }
                 break result;
             }
-            frame = receiver.recv() => {
-                if let Some(frame) = frame
-                    && let Some(on_frame) = on_frame
-                {
-                    on_frame.post(frame);
+            frame = receiver.recv() => match frame {
+                Some(frame) => {
+                    if let Some(on_frame) = on_frame {
+                        on_frame.post(frame);
+                    }
                 }
-            }
+                None => break join_refusal((&mut task).await),
+            },
         }
-    };
-    result
-        .map(TurnOutcomeView::from)
-        .map_err(refusal_to_js_error)
+    }
 }
 
 /// Opaque live session with streaming and cancellation.
@@ -209,7 +218,7 @@ impl Session {
     /// Streams one turn, posting sanitized frames before resolving the outcome.
     ///
     /// # Errors
-    /// Returns a deterministic refusal or a disposal type error.
+    /// Returns a deterministic refusal or `HANDLE_CLOSED` after disposal.
     pub async fn turn(
         this: Instance<Self>,
         request: TurnRequestView,
@@ -564,6 +573,24 @@ mod tests {
                 },
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn pump_frames_awaits_task_when_channel_closes_first() {
+        let (sender, mut receiver) = mpsc::channel::<FrameView>(4);
+        sender
+            .try_send(FrameView::Plan {
+                seq: 1,
+                text: "first".to_owned(),
+            })
+            .expect("queued frame");
+        drop(sender);
+        let task = BackgroundTask::spawn(async {
+            tokio::task::yield_now().await;
+            Ok::<_, Refused>(7_u32)
+        });
+        let outcome = pump_frames(task, &mut receiver, None).await;
+        assert_eq!(outcome.expect("turn outcome"), 7);
     }
 
     #[tokio::test]

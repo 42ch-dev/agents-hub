@@ -973,7 +973,7 @@ pub struct TurnRequestView {
     pub prompt: String,
     /// Consumer output schema for a sealed or structured-shot turn.
     pub output_schema: Option<Value>,
-    /// Optional caller-supplied instructions for a pure-reasoning turn.
+    /// Optional caller-supplied instructions for a pure-reasoning or structured-shot turn.
     pub instructions: Option<String>,
 }
 
