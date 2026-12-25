@@ -634,6 +634,7 @@ impl Driver for ClaudeDriver {
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
@@ -1041,7 +1042,8 @@ pub struct ClaudeSession {
     closed: AtomicBool,
     active_turn: AtomicBool,
     cancel_requested: AtomicBool,
-    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
+    prompt_dispatched: AtomicBool,
+    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refused>>>,
     turning: AsyncMutex<()>,
     cancel_notify: Arc<Notify>,
     close_notify: Arc<Notify>,
@@ -1065,6 +1067,7 @@ impl ClaudeSession {
             return Err(Refusal::HandleClosed.into());
         };
         let closed = {
+            self.prompt_dispatched.store(true, Ordering::Release);
             let query = client.query_stream(prompt);
             tokio::pin!(query);
             tokio::select! {
@@ -1173,6 +1176,7 @@ impl Session for ClaudeSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
+        self.prompt_dispatched.store(false, Ordering::Release);
         let (prompt, schema_json, instructions) = match (self.profile, request) {
             (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (prompt, None, None),
             (SessionProfile::StructuredShot, TurnRequest::StructuredShot(task)) => {
@@ -1238,9 +1242,9 @@ impl Session for ClaudeSession {
                     Ok(())
                 };
                 let cancel_result = if let Err(reclaim) = &reclaim_result {
-                    Err(reclaim.code)
+                    Err(Refused::from(reclaim.code).with_prompt_dispatched(true))
                 } else if was_cancelled && outcome.stop != StopReason::Cancelled {
-                    Err(Refusal::InvalidInput)
+                    Err(Refused::from(Refusal::InvalidInput).with_prompt_dispatched(true))
                 } else {
                     Ok(())
                 };
@@ -1259,10 +1263,12 @@ impl Session for ClaudeSession {
                     Some(proof) => ensure_reclaimed(proof),
                     None => Ok(()),
                 };
-                let cancel_result = match &result {
-                    Ok(()) => Err(error.code),
-                    Err(reclaim) => Err(reclaim.code),
+                let cancel_code = match &result {
+                    Ok(()) => error.code,
+                    Err(reclaim) => reclaim.code,
                 };
+                let cancel_result =
+                    Err(Refused::from(cancel_code).with_prompt_dispatched(error.prompt_dispatched));
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
@@ -1287,15 +1293,29 @@ impl Session for ClaudeSession {
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(result) = *self.cancel_complete.lock().await {
-                return result.map_err(Refused::from);
+            let stored = {
+                let guard = self.cancel_complete.lock().await;
+                guard.as_ref().map(|result| match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                        prompt_dispatched: error.prompt_dispatched,
+                    }),
+                })
+            };
+            if let Some(result) = stored {
+                return result;
             }
             if !self.active_turn.load(Ordering::Acquire) {
-                return Err(Refusal::HandleClosed.into());
+                return Err(Refused::from(Refusal::HandleClosed)
+                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Refusal::Timeout.into());
+                return Err(Refused::from(Refusal::Timeout)
+                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -1585,6 +1605,7 @@ mod tests {
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
@@ -1687,6 +1708,7 @@ exec sleep 15
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
@@ -1723,6 +1745,7 @@ exec sleep 15
             closed: AtomicBool::new(true),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
@@ -1837,6 +1860,7 @@ exec sleep 15
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
@@ -1895,6 +1919,7 @@ exec sleep 15
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
@@ -1929,6 +1954,7 @@ exec sleep 15
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),

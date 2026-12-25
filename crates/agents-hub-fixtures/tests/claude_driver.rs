@@ -908,6 +908,7 @@ async fn unconfirmed_interrupt_times_out_and_retires_stream() {
         .await
         .expect_err("unconfirmed interrupt must time out");
     assert_eq!(error.code, Refusal::Timeout);
+    assert!(error.prompt_dispatched);
     assert!(
         started.elapsed() >= Duration::from_millis(900)
             && started.elapsed() < Duration::from_secs(4),
@@ -919,6 +920,7 @@ async fn unconfirmed_interrupt_times_out_and_retires_stream() {
         .expect("join turn")
         .expect_err("turn must report interrupt timeout");
     assert_eq!(error.code, Refusal::Timeout);
+    assert!(error.prompt_dispatched);
     let mut next = Recorder::default();
     let error = session
         .turn(

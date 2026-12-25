@@ -246,7 +246,12 @@ impl Frame {
     }
 }
 
-/// Runs one user login-shell batch and falls back to `/bin/sh` when the user shell is unusable.
+/// Runs one user login-shell batch.
+///
+/// Falls back to `/bin/sh` when the configured user shell is missing,
+/// unsupported, relative, or untrusted. A trusted user shell that runs but
+/// fails its batch is reported as [`ShellAnswer::Failed`] without a `/bin/sh`
+/// fallback.
 pub(crate) async fn probe(
     commands: &[String],
     env: &ProbeEnv,

@@ -51,6 +51,7 @@ struct Advertised {
     reject_new: bool,
     model_config: bool,
     thought_config: bool,
+    reject_thought: bool,
 }
 
 fn session_config_options(
@@ -113,6 +114,7 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
                 advertised.reject_new = tokens.contains(&"reject-new");
                 advertised.model_config = tokens.contains(&"model-config");
                 advertised.thought_config = tokens.contains(&"thought-config");
+                advertised.reject_thought = tokens.contains(&"reject-thought-config");
                 Plan::Echo {
                     frames: 1,
                     bytes: 8,
@@ -626,23 +628,28 @@ async fn run() -> Result<()> {
         .on_receive_request(
             async move |set_opt: SetSessionConfigOptionRequest, responder, _cx| {
                 record_request(&config_requests, "session/set_config_option", &set_opt);
-                {
-                    let mut state = set_config_state.lock().expect("config state");
-                    let value = set_opt
-                        .value
-                        .as_value_id()
-                        .map(|id| id.0.as_ref())
-                        .unwrap_or("");
-                    match set_opt.config_id.0.as_ref() {
-                        "model-sel" => state.0 = value.to_owned(),
-                        "thought-sel" => state.1 = value.to_owned(),
-                        _ => {}
+                if set_opt.config_id.0.as_ref() == "thought-sel" && advertised.reject_thought {
+                    responder
+                        .respond_with_internal_error("fixture rejects thought level".to_owned())
+                } else {
+                    {
+                        let mut state = set_config_state.lock().expect("config state");
+                        let value = set_opt
+                            .value
+                            .as_value_id()
+                            .map(|id| id.0.as_ref())
+                            .unwrap_or("");
+                        match set_opt.config_id.0.as_ref() {
+                            "model-sel" => state.0 = value.to_owned(),
+                            "thought-sel" => state.1 = value.to_owned(),
+                            _ => {}
+                        }
                     }
+                    let (model, thought) = set_config_state.lock().expect("config state").clone();
+                    responder.respond(SetSessionConfigOptionResponse::new(session_config_options(
+                        &model, &thought, advertised,
+                    )))
                 }
-                let (model, thought) = set_config_state.lock().expect("config state").clone();
-                responder.respond(SetSessionConfigOptionResponse::new(session_config_options(
-                    &model, &thought, advertised,
-                )))
             },
             agent_client_protocol::on_receive_request!(),
         )

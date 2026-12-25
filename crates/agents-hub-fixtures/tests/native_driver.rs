@@ -2008,6 +2008,7 @@ async fn silent_peer_cancel_returns_timeout() {
     wait_for_text(&observed, "active").await;
     let result = session.cancel().await.expect_err("silent interrupt");
     assert_eq!(result.code, Refusal::Timeout);
+    assert!(result.prompt_dispatched);
     let outcome = turn.await.expect("join").expect("turn result");
     assert_eq!(outcome.stop, StopReason::Cancelled);
     session.close().await.expect("close");
@@ -2605,6 +2606,10 @@ async fn timeout_during_turn_start_reclaims_submitted_turn() {
         .await
         .expect_err("startup timeout must not succeed");
     assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        error.prompt_dispatched,
+        "turn/start was sent before the hub timeout"
+    );
     assert!(started.elapsed() >= Duration::from_millis(300));
     assert!(
         fixture.home.join("turn-started").exists(),
@@ -2624,6 +2629,50 @@ async fn timeout_during_turn_start_reclaims_submitted_turn() {
         .expect_err("startup timeout must close the session");
     assert_eq!(second.code, Refusal::HandleClosed);
     session.close().await.expect("idempotent close");
+}
+
+#[tokio::test]
+async fn timeout_before_prompt_dispatch_reports_not_dispatched() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("withhold-ephemeral-thread-start");
+    let _env = FixtureEnv::set(&fixture, "withhold-ephemeral-thread-start");
+    let session = open_hub_session(
+        &fixture,
+        SessionOptions::new(fixture.home.clone())
+            .with_profile(SessionProfile::StructuredShot)
+            .with_timeout(Some(Duration::from_millis(400))),
+    )
+    .await;
+    let mut recorder = Recorder::default();
+    let task = tokio::spawn(async move {
+        session
+            .turn(
+                TurnRequest::StructuredShot(
+                    StructuredShotTask::new(
+                        "withheld".to_owned(),
+                        serde_json::json!({"type": "object"}),
+                    )
+                    .with_instructions(Some("instructions".to_owned())),
+                ),
+                &mut recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    let error = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("turn must settle")
+        .expect("join turn")
+        .expect_err("pre-dispatch timeout must not succeed");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        !error.prompt_dispatched,
+        "turn/start was never sent before the hub timeout"
+    );
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("thread/start").count(), 2);
+    assert_eq!(requests.matches("turn/start").count(), 0);
+    assert_no_group_members(fixture_pid(&fixture)).await;
 }
 
 #[tokio::test]
@@ -2688,6 +2737,7 @@ async fn explicit_cancel_overlapping_timeout_settles_both_and_reclaims() {
         .expect("join turn");
     let error = turn_result.expect_err("overlapping timeout must return TIMEOUT");
     assert_eq!(error.code, Refusal::Timeout);
+    assert!(error.prompt_dispatched);
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert_eq!(requests.matches("turn/start").count(), 1);
     assert_no_group_members(pgid).await;

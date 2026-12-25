@@ -802,6 +802,7 @@ impl AgentsHub {
             (Err(turn_error), Ok(_)) => Err(turn_error),
             (Ok(_), Err(close_error)) => Err(close_error),
             (Err(turn_error), Err(mut close_error)) => {
+                close_error.prompt_dispatched |= turn_error.prompt_dispatched;
                 close_error.message = format!("{}; turn error: {turn_error}", close_error.message);
                 if close_error.source.is_none() {
                     close_error.source = Some(Box::new(turn_error));
@@ -1012,14 +1013,31 @@ impl Session for BoundedSession {
                 })
                 .await;
                 match joined {
-                    Ok((_, Some(Err(error))))
-                        if error.code == Refusal::HostAuthUnavailable =>
-                    {
-                        self.record_auth_failure(&error);
-                        return Err(error);
+                    Ok((cancel_result, turn_result)) => {
+                        let prompt_dispatched = match &turn_result {
+                            Some(Err(error)) => error.prompt_dispatched,
+                            _ => true,
+                        };
+                        if let Some(Err(error)) = turn_result
+                            && error.code == Refusal::HostAuthUnavailable
+                        {
+                            self.record_auth_failure(&error);
+                            return Err(error);
+                        }
+                        match cancel_result {
+                            Err(error) if error.code != Refusal::Timeout => {
+                                let dispatched = error.prompt_dispatched || prompt_dispatched;
+                                return Err(error.with_prompt_dispatched(dispatched));
+                            }
+                            _ => {
+                                return Err(Refused::from(Refusal::Timeout)
+                                    .with_prompt_dispatched(prompt_dispatched));
+                            }
+                        }
                     }
-                    Ok((Err(error), _)) if error.code != Refusal::Timeout => return Err(error),
-                    Ok(_) | Err(_) => return Err(Refusal::Timeout.into()),
+                    Err(_) => {
+                        return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true));
+                    }
                 }
             }
         }
@@ -2558,5 +2576,111 @@ mod tests {
         assert!(!map.keys().any(|(handle, _)| handle == &runtime));
         assert_eq!(map.len(), 1);
         assert!(map.contains_key(&(other, "acp".to_owned())));
+    }
+
+    struct DoubleFailureSession;
+
+    #[async_trait::async_trait]
+    impl Session for DoubleFailureSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true))
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::ReclaimUnverified.into())
+        }
+    }
+
+    struct DoubleFailureDriver {
+        transport: Transport,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for DoubleFailureDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            self.transport.clone()
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Ok(Box::new(DoubleFailureSession))
+        }
+    }
+
+    #[tokio::test]
+    async fn run_once_carries_turn_prompt_dispatched_onto_close_error() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(DoubleFailureDriver {
+                transport: acp_transport(),
+            })],
+            std::env::temp_dir(),
+        );
+        let runtime = issue(hub.registry(), bindings(), None);
+        let error = hub
+            .run_once(
+                &runtime,
+                SessionOptions::new(std::env::temp_dir()),
+                TurnRequest::Agentic {
+                    prompt: "prompt".to_owned(),
+                },
+                &mut (),
+            )
+            .await
+            .expect_err("both turn and close fail");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        assert!(error.prompt_dispatched);
     }
 }

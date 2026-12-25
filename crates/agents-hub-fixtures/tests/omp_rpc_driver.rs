@@ -2804,6 +2804,10 @@ async fn non_reading_peer_bounds_prompt_write_and_reclaims_tree() {
         .expect_err("non-reading peer must hit the write deadline");
     assert_eq!(error.code, Refusal::Timeout);
     assert!(
+        !error.prompt_dispatched,
+        "prompt line was never fully written"
+    );
+    assert!(
         started.elapsed() < Duration::from_secs(2),
         "write deadline was unbounded: {:?}",
         started.elapsed()
@@ -2849,6 +2853,10 @@ async fn stalled_prompt_write_can_be_cancelled_and_retires_transport() {
         .expect("join turn")
         .expect_err("cancelled turn refuses");
     assert_eq!(error.code, Refusal::Cancelled);
+    assert!(
+        !error.prompt_dispatched,
+        "prompt line was never fully written"
+    );
     assert!(run_dirs(&dir).is_empty());
     let proof = session.close().await.expect("close");
     assert_eq!(proof.reason, ReclaimReason::Cancelled);

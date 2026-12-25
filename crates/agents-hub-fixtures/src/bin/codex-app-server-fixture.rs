@@ -495,6 +495,12 @@ async fn run() {
             }
             methods::THREAD_START => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);
+                if plan == "withhold-ephemeral-thread-start" && !thread_id.is_empty() {
+                    if let Some(path) = &plan_file {
+                        std::fs::write(path, "withheld").expect("write turn readiness");
+                    }
+                    continue;
+                }
                 tokio::time::sleep(handshake_delay(&plan, methods::THREAD_START)).await;
                 if let (Some(path), Some(params)) = (&requests_file, &request.params) {
                     fs::write(

@@ -694,6 +694,7 @@ async fn cancel_returns_timeout_when_turn_ignores_cancel() {
         .expect_err("ignored cancel must time out");
     let elapsed = started.elapsed();
     assert_eq!(refusal.code, Refusal::Timeout);
+    assert!(refusal.prompt_dispatched);
     assert!(
         elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
         "cancel wait elapsed {elapsed:?}"
@@ -2039,6 +2040,46 @@ async fn session_set_model_switches_config_option_and_rejects_invalid_paths() {
         .expect("turn task join");
     assert_eq!(joined.expect("turn outcome").stop, StopReason::Cancelled);
     hanging.close().await.expect("close hanging session");
+}
+
+#[tokio::test]
+async fn session_set_model_partial_effort_failure_keeps_confirmed_model() {
+    let harness = Harness::new("caps model-config thought-config reject-thought-config").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open config session");
+    assert_eq!(
+        session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("initial model")
+            .model_id,
+        "fixture-model-a"
+    );
+    let error = session
+        .set_model(
+            ModelSelection::new("fixture-model-b").with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect_err("rejected thought level must fail the switch");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_eq!(
+        session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("confirmed model")
+            .model_id,
+        "fixture-model-b"
+    );
+    session.close().await.expect("close");
 }
 
 #[tokio::test]

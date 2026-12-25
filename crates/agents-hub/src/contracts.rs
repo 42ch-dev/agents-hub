@@ -274,10 +274,11 @@ pub enum PermissionMode {
     /// Use the driver family's default permission behavior.
     ///
     /// ACP fails closed by selecting a reject option, or cancelling when no
-    /// reject option is offered. Codex sets `approval_policy: OnRequest` and
-    /// declines/denies requests under both `DenyAll` and `Default`; only
-    /// `AllowAll` accepts. Drivers without permission routing preserve their
-    /// host/SDK default behavior.
+    /// reject option is offered. Codex sends an explicit
+    /// `approvals_reviewer: User` with `approval_policy: Never` under
+    /// `DenyAll` and `approval_policy: OnRequest` under `Default` and
+    /// `AllowAll`; only `AllowAll` accepts. Drivers without permission routing
+    /// preserve their host/SDK default behavior.
     Default,
 }
 

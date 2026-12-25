@@ -1367,6 +1367,7 @@ async fn write_line(
     deadline: Instant,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
+    prompt: bool,
 ) -> Result<(), Refused> {
     let Some(stdin) = stdin.as_mut() else {
         return Err(protocol_error("omp RPC stdin is closed"));
@@ -1389,25 +1390,27 @@ async fn write_line(
             }
         }
     }
+    // The line body is written; only newline and flush can still fail.
+    let post_write = |error: Refused| error.with_prompt_dispatched(prompt);
     tokio::select! {
         biased;
         _ = cancel_notify.notified() => {
             if cancel_requested.load(Ordering::Acquire) {
-                return Err(Refused::from(Refusal::Cancelled));
+                return Err(post_write(Refused::from(Refusal::Cancelled)));
             }
         }
-        _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
-        result = stdin.write_all(b"\n") => result.map_err(|_| protocol_error("omp RPC write failed"))?,
+        _ = &mut sleep => return Err(post_write(Refused::from(Refusal::Timeout))),
+        result = stdin.write_all(b"\n") => result.map_err(|_| post_write(protocol_error("omp RPC write failed")))?,
     }
     tokio::select! {
         biased;
         _ = cancel_notify.notified() => {
             if cancel_requested.load(Ordering::Acquire) {
-                return Err(Refused::from(Refusal::Cancelled));
+                return Err(post_write(Refused::from(Refusal::Cancelled)));
             }
         }
-        _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
-        result = stdin.flush() => result.map_err(|_| protocol_error("omp RPC write failed"))?,
+        _ = &mut sleep => return Err(post_write(Refused::from(Refusal::Timeout))),
+        result = stdin.flush() => result.map_err(|_| post_write(protocol_error("omp RPC write failed")))?,
     }
     Ok(())
 }
@@ -1439,6 +1442,7 @@ async fn request(
         deadline,
         cancel_requested,
         cancel_notify,
+        false,
     )
     .await?;
     let frame = process
@@ -1614,9 +1618,9 @@ async fn send_prompt(
         deadline,
         cancel_requested,
         cancel_notify,
+        true,
     )
-    .await
-    .map_err(|error| error.with_prompt_dispatched(true))?;
+    .await?;
     let result = async {
         let response = process
             .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
@@ -3040,5 +3044,49 @@ mod tests {
             .err()
             .expect("mismatched binding must refuse");
         assert_eq!(mismatched.code, crate::Refusal::Unsupported);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_line_pre_write_failures_report_not_dispatched() {
+        let cancel_requested = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        let mut closed: Option<tokio::process::ChildStdin> = None;
+        let error = super::write_line(
+            &mut closed,
+            "{\"type\":\"prompt\"}",
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &cancel_requested,
+            &cancel_notify,
+            true,
+        )
+        .await
+        .expect_err("closed stdin must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(!error.prompt_dispatched);
+
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fixture");
+        let mut stdin = child.stdin.take();
+        cancel_requested.store(true, super::Ordering::Release);
+        cancel_notify.notify_one();
+        let error = super::write_line(
+            &mut stdin,
+            "{\"type\":\"prompt\"}",
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &cancel_requested,
+            &cancel_notify,
+            true,
+        )
+        .await
+        .expect_err("cancel before write must refuse");
+        assert_eq!(error.code, Refusal::Cancelled);
+        assert!(!error.prompt_dispatched);
+        let _ = child.kill().await;
     }
 }

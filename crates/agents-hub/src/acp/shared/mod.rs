@@ -1411,6 +1411,19 @@ impl AcpSession {
         Ok(())
     }
 
+    fn publish_models(&self, config_options: Option<Vec<SessionConfigOption>>) {
+        let (advertised, current) = parse_model_config_options(config_options.as_deref());
+        *self
+            .shared
+            .models
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = ModelSnapshot {
+            advertised,
+            current,
+            config_options,
+        };
+    }
+
     async fn switch_model(&self, selection: ModelSelection) -> Result<(), Refused> {
         if selection.provider.is_some() {
             return Err(refused(
@@ -1468,24 +1481,20 @@ impl AcpSession {
         } else {
             None
         };
+        let effort = match (thought_option_id, selection.reasoning_effort.as_deref()) {
+            (Some(option_id), Some(effort)) => Some((option_id, effort)),
+            _ => None,
+        };
         self.set_config_option(model_option_id, &selection.model_id, &mut config_options)
             .await?;
-        if let (Some(option_id), Some(effort)) =
-            (thought_option_id, selection.reasoning_effort.as_deref())
-        {
+        if let Some((option_id, effort)) = effort {
+            // Publish the server-confirmed model before applying effort so a
+            // rejected effort never leaves the snapshot reporting the old model.
+            self.publish_models(config_options.clone());
             self.set_config_option(option_id, effort, &mut config_options)
                 .await?;
         }
-        let (advertised, current) = parse_model_config_options(config_options.as_deref());
-        *self
-            .shared
-            .models
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = ModelSnapshot {
-            advertised,
-            current,
-            config_options,
-        };
+        self.publish_models(config_options);
         Ok(())
     }
 
@@ -1717,16 +1726,16 @@ impl Session for AcpSession {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Refusal::HandleClosed.into());
         }
+        let mut active = self.shared.active.subscribe();
         self.connection
             .send_notification_to(Agent, CancelNotification::new(self.session_id.clone()))
-            .map_err(map_acp_error)?;
-        let mut active = self.shared.active.subscribe();
+            .map_err(|error| map_acp_error(error).with_prompt_dispatched(*active.borrow()))?;
         if *active.borrow()
             && tokio::time::timeout(CANCEL_WAIT_BUDGET, active.wait_for(|active| !*active))
                 .await
                 .is_err()
         {
-            return Err(Refusal::Timeout.into());
+            return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true));
         }
         Ok(())
     }

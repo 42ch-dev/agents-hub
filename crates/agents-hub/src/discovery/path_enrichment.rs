@@ -134,10 +134,9 @@ fn nix_profile_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> 
         home.join(".nix-profile/bin"),
         home.join(".local/state/nix/profile/bin"),
     ];
-    if let Some(user) = env
-        .get("USER")
-        .filter(|user| !user.is_empty() && !user.contains('/'))
-    {
+    if let Some(user) = env.get("USER").filter(|user| {
+        !user.is_empty() && *user != "." && !user.contains('/') && !user.contains("..")
+    }) {
         dirs.push(PathBuf::from(format!("/etc/profiles/per-user/{user}/bin")));
     }
     dirs.push(PathBuf::from("/nix/var/nix/profiles/default/bin"));
@@ -353,6 +352,16 @@ mod tests {
         assert!(candidates.contains(&PathBuf::from("/etc/profiles/per-user/alice/bin")));
         assert!(candidates.contains(&PathBuf::from("/nix/var/nix/profiles/default/bin")));
         assert!(candidates.contains(&PathBuf::from("/run/current-system/sw/bin")));
+        for rejected in ["..", "../root", "a/b", "."] {
+            let env = HashMap::from([("USER".to_owned(), rejected.to_owned())]);
+            let candidates = nix_profile_dirs(&home, &env);
+            assert!(
+                !candidates
+                    .iter()
+                    .any(|candidate| candidate.starts_with("/etc/profiles/per-user")),
+                "unsafe USER {rejected:?} produced {candidates:?}"
+            );
+        }
     }
 
     #[test]

@@ -403,6 +403,7 @@ impl Driver for CodexDriver {
             capabilities: self.declared(),
             closed: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             startup: AtomicBool::new(false),
             active_turn: AsyncMutex::new(None),
             cancel_done: Arc::new(Notify::new()),
@@ -897,6 +898,7 @@ pub struct CodexSession {
     capabilities: Capabilities,
     closed: AtomicBool,
     cancel_requested: AtomicBool,
+    prompt_dispatched: AtomicBool,
     startup: AtomicBool,
     active_turn: AsyncMutex<Option<(String, String)>>,
     cancel_done: Arc<Notify>,
@@ -992,6 +994,7 @@ impl Session for CodexSession {
             }) => (prompt, Some(output_schema), instructions),
         };
         self.cancel_requested.store(false, Ordering::Release);
+        self.prompt_dispatched.store(false, Ordering::Release);
         self.interrupt_expired.store(false, Ordering::Release);
         *self.cancel_outcome.lock().await = None;
         let mut client_guard = self.client.lock().await;
@@ -1065,6 +1068,7 @@ impl Session for CodexSession {
                         .and_then(|selection| selection.service_tier.clone()),
                     ..Default::default()
                 };
+                self.prompt_dispatched.store(true, Ordering::Release);
                 let turn_id = client
                     .turn_start(&params)
                     .await
@@ -1122,6 +1126,7 @@ impl Session for CodexSession {
                 return Ok(cancelled_outcome());
             }
             Startup::Cancel => {
+                let prompt_dispatched = self.prompt_dispatched.load(Ordering::Acquire);
                 {
                     let _active = self.active_turn.lock().await;
                     self.startup.store(false, Ordering::Release);
@@ -1134,12 +1139,14 @@ impl Session for CodexSession {
                         code: error.code,
                         message: error.message.clone(),
                         source: None,
-                        prompt_dispatched: false,
+                        prompt_dispatched,
                     }),
                 };
                 *self.cancel_outcome.lock().await = Some(cancel_result);
                 self.cancel_done.notify_one();
-                return Ok(cancelled_outcome());
+                return Err(
+                    Refused::from(Refusal::Cancelled).with_prompt_dispatched(prompt_dispatched)
+                );
             }
         };
         let result = {
@@ -1199,7 +1206,8 @@ impl Session for CodexSession {
         *self.active_turn.lock().await = None;
         if self.cancel_requested.load(Ordering::Acquire) {
             let cancel_result = if self.interrupt_expired.load(Ordering::Acquire) {
-                Err(Refusal::Timeout.into())
+                Err(Refused::from(Refusal::Timeout)
+                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
             } else {
                 result.as_ref().map(|_| ()).map_err(|error| Refused {
                     code: error.code,
@@ -1233,10 +1241,13 @@ impl Session for CodexSession {
         self.cancel_notify.notify_one();
         tokio::select! {
             () = &mut settled => self.cancel_outcome.lock().await.take()
-                .ok_or_else(|| Refused::from(Refusal::Timeout))
+                .ok_or_else(|| Refused::from(Refusal::Timeout)
+                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
                 .and_then(std::convert::identity),
-            () = self.close_notify.notified() => Err(Refusal::HandleClosed.into()),
-            () = tokio::time::sleep(CANCEL_WAIT_BUDGET) => Err(Refusal::Timeout.into()),
+            () = self.close_notify.notified() => Err(Refused::from(Refusal::HandleClosed)
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
+            () = tokio::time::sleep(CANCEL_WAIT_BUDGET) => Err(Refused::from(Refusal::Timeout)
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
         }
     }
 
@@ -2488,6 +2499,7 @@ mod tests {
             capabilities: CodexDriver.declared(),
             closed: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             startup: AtomicBool::new(false),
             active_turn: AsyncMutex::new(None),
             cancel_done: Arc::new(Notify::new()),

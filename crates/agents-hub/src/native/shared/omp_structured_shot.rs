@@ -525,7 +525,7 @@ async fn next_line(
     reader: &mut BufReader<ChildStdout>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
-    leader_exited: &AtomicBool,
+    leader_exited_at: &Mutex<Option<Instant>>,
     leader_notify: &Notify,
 ) -> Result<Option<Vec<u8>>, Refused> {
     loop {
@@ -535,10 +535,18 @@ async fn next_line(
         let read = read_line_limited(reader);
         tokio::pin!(read);
         let grace = async {
-            if !leader_exited.load(Ordering::Acquire) {
+            let exited_at = loop {
+                let observed = *leader_exited_at
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(at) = observed {
+                    break at;
+                }
                 leader_notify.notified().await;
+            };
+            if let Some(remaining) = LEADER_EXIT_DRAIN_BUDGET.checked_sub(exited_at.elapsed()) {
+                tokio::time::sleep(remaining).await;
             }
-            tokio::time::sleep(LEADER_EXIT_DRAIN_BUDGET).await;
         };
         tokio::pin!(grace);
         tokio::select! {
@@ -548,8 +556,8 @@ async fn next_line(
                     return Err(Refusal::Cancelled.into());
                 }
             }
-            result = &mut read => return result.map_err(|_| protocol_error("omp headless NDJSON is invalid or too large")),
             () = &mut grace => return Ok(None),
+            result = &mut read => return result.map_err(|_| protocol_error("omp headless NDJSON is invalid or too large")),
         }
     }
 }
@@ -586,7 +594,7 @@ async fn read_transcript(
     stdout: ChildStdout,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
-    leader_exited: &AtomicBool,
+    leader_exited_at: &Mutex<Option<Instant>>,
     leader_notify: &Notify,
 ) -> Result<(Option<Value>, bool), Refused> {
     let mut reader = BufReader::new(stdout);
@@ -597,7 +605,7 @@ async fn read_transcript(
         &mut reader,
         cancel_requested,
         cancel_notify,
-        leader_exited,
+        leader_exited_at,
         leader_notify,
     )
     .await?
@@ -1102,18 +1110,20 @@ impl OmpStructuredShotSession {
         )
         .await?;
         drop(stdin);
-        let leader_exited = AtomicBool::new(false);
+        let leader_exited_at = Mutex::new(None);
         let leader_notify = Notify::new();
         let read = read_transcript(
             stdout,
             &self.cancel_requested,
             &self.cancel_notify,
-            &leader_exited,
+            &leader_exited_at,
             &leader_notify,
         );
         let exit = async {
             let code = self.wait_for_exit().await?;
-            leader_exited.store(true, Ordering::Release);
+            *leader_exited_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
             leader_notify.notify_one();
             Ok::<_, Refused>(code)
         };
@@ -1817,6 +1827,33 @@ exec sleep 60
         let emitted: Value = serde_json::from_str(delta).expect("yielded JSON text frame");
         assert_eq!(emitted, serde_json::json!({"answer": 42}));
         let proof = session.close().await.expect("close holder session");
+        assert_clean_proof(&proof);
+    }
+
+    #[tokio::test]
+    async fn leader_exit_drain_is_bounded_despite_descendant_chatter() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let noise = r#"{"type":"noise"}"#;
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n( i=0; while [ $i -lt 60 ]; do printf '%s\\n' '{noise}'; i=$((i+1)); sleep 0.05; done ) 2>/dev/null &\nexit 0\n"
+        );
+        write_executable(root.path(), &script);
+        let session = test_session(root.path(), None);
+        let mut recorder = Recorder::default();
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(WAIT_BUDGET, session.turn(request(None), &mut recorder))
+            .await
+            .expect("turn must end after the bounded leader-exit drain")
+            .expect("leader exit yields the structured outcome");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "descendant chatter extended the leader-exit drain: {:?}",
+            started.elapsed()
+        );
+        let frames = recorder.frames();
+        assert_eq!(frames.len(), 1, "only the yielded JSON may be framed");
+        let proof = session.close().await.expect("close chatter session");
         assert_clean_proof(&proof);
     }
 
