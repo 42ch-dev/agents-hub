@@ -104,8 +104,8 @@ There are no JavaScript permission callbacks.
 Driver-specific behavior:
 
 - **ACP** selects an option by kind. `DenyAll` and `Default` prefer `reject_once` and then `reject_always`. `AllowAll` prefers `allow_once` and then `allow_always`. When no matching option kind is offered, ACP responds `Cancelled`, so `Default` fails closed.
-- **Claude** routes tool permission requests: `AllowAll` allows requests, while `DenyAll` and `Default` deny them.
-- **Codex** sets `approval_policy: OnRequest` at thread start and resume. It answers command-execution, file-change, apply-patch, and exec-command approval requests. Both `DenyAll` and `Default` decline or deny requests, and only `AllowAll` accepts. This setting is request-only and does not override an existing `danger-full-access` configuration. Unsupported server requests receive fixed safe responses or errors.
+- **Claude** routes tool permission requests: `AllowAll` allows requests, while `DenyAll` and `Default` deny them with the session permission policy reason.
+- **Codex** sets `AskForApproval::Never` for `DenyAll` and `AskForApproval::OnRequest` for `Default` and `AllowAll` at thread start and resume, and sets `ApprovalsReviewer::User` on thread start, resume and structured-shot turn start so host `auto_review` configuration cannot widen the client policy. It answers command-execution, file-change, apply-patch, and exec-command approval requests. Only `AllowAll` accepts requests; `Default` declines or denies them. This setting is request-only and does not override an existing `danger-full-access` configuration. Unsupported server requests receive fixed safe responses or errors.
 - **Drivers without permission routing** are `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`. Their `permission_policy` level is unsupported. `AllowAll` is refused on `agentic`, while `DenyAll` and `Default` are accepted. Under `Default`, these drivers preserve the host or SDK default behavior.
 
 `permissionMode` is an `agentic`-only override. On `pure_reasoning` and
@@ -151,15 +151,31 @@ and `omp-structured-shot`, and `ProtocolUnsupported` for every other built-in dr
 `dsh`, `omp-structured-shot`, and `pi-rpc` report `supports_model_selection() == true`,
 while `omp-rpc` reports `false`. A `Some` provider override additionally requires
 `supports_model_provider()`, which `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`
-report. Admission requires the target binding's `supportsModelProvider` (Rust
-`supports_model_provider()`) and a `safe_catalog_name`-valid provider string; the
-kernel does not require that provider ID to appear in the host catalog, and the
-driver adjudicates the requested model/provider pair. Hosts and clients should
-pass a real provider ID (`ProviderInfo.kind == Real` / `ProviderView.kind == "real"`)
-when they have one. Admission rejects unsafe provider strings with `INVALID_INPUT`
-through `safe_catalog_name` (non-empty bounded ASCII token, no surrounding whitespace,
+report. `ModelSelection` also carries optional `reasoning_effort` and `service_tier`
+overrides (`with_reasoning_effort`, `with_service_tier`): `supports_reasoning_effort()`
+is true for `acp`, `claude`, `codex`, `dsh`, and `omp-structured-shot`, while
+`supports_service_tier()` is true for `codex` only; unsupported overrides return
+`UNSUPPORTED`, and values failing `safe_catalog_name` return `INVALID_INPUT`. Both
+flags are exposed on `ProfileBindingAdaptation` and `ProfileBindingView` as
+`supports_reasoning_effort`/`supportsReasoningEffort` and
+`supports_service_tier`/`supportsServiceTier`. Admission requires the target
+binding's `supportsModelProvider` (Rust `supports_model_provider()`) and a
+`safe_catalog_name`-valid provider string; the kernel does not require that
+provider ID to appear in the host catalog, and the driver adjudicates the requested
+model/provider pair. Hosts and clients should pass a real provider ID
+(`ProviderInfo.kind == Real` / `ProviderView.kind == "real"`) when they have one.
+Admission rejects unsafe provider strings with `INVALID_INPUT` through
+`safe_catalog_name` (non-empty bounded ASCII token, no surrounding whitespace,
 path separators, `..`, `://`, or credential-like segments), and an unsafe name is
-never rewritten into an alias.
+never rewritten into an alias. `Session::set_model(selection)` switches an open
+session in place: `acp` updates its advertised model config option (rejecting
+`provider` and `service_tier` with `UNSUPPORTED`, requiring an advertised
+thought-level option for `reasoning_effort`, and refusing during an active turn with
+`INVALID_INPUT`), `pi-rpc` forwards `set_model` with an explicit `provider`, and
+other drivers return `UNSUPPORTED`. `Session::advertised_models()` and
+`Session::current_model()` read open-session model data independently of headless
+`list_models`, and `Session::id()`/`Session::capabilities()` expose the opaque
+`ses_…` handle and measured narrowed capabilities.
 
 Never fake a provider for `host_managed` destinations. A `host_managed` provider
 (`ProviderKind::HostManaged` / `"host_managed"`) is the host account's single managed
@@ -246,7 +262,7 @@ Native Shell `ContractView` has `profile`, `binding`, `permissionMode`, `cwd`,
 - **Single turn deadline.** `SessionOptions.timeout` (Native Shell `timeoutMs`) is the only whole-turn deadline. Shared admission and the session timeout wrapper enforce it once for hub calls and direct `Driver::open` calls. Zero or unrepresentable timeouts return `INVALID_INPUT`. Any positive `Duration` is accepted with no fixed upper cap, and Native Shell `timeoutMs` must be positive and representable.
 - **StructuredShot timeout.** `StructuredShotTask` and `TurnRequestView` have no per-task deadline field. A `structured_shot` turn uses the session timeout when set and runs without a deadline when unset. Drivers keep only protocol-step budgets for handshake, cancellation, reclaim, and close.
 - **Validated open.** `Driver::open` is the public validated open entry. Custom `Driver` implementations call `open_bounded(driver, options, raw)` from inside their `open` implementation to run shared admission and apply the session timeout wrapper.
-- **Model override.** `ModelSelection` (built with `ModelSelection::new(model_id).with_provider(...)`) is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()`, and a `Some(provider)` requires `supports_model_provider()`. An unsafe provider ID fails `safe_catalog_name` and returns `INVALID_INPUT`, and an unsupported model or provider override returns `UNSUPPORTED` before spawn. Provider overrides do not require a catalog or a customizable catalog: pass a real provider ID when known, never pass `"host_managed"`, and omit `provider` for a `host_managed`-only catalog or when using the runtime default provider (or omit `model` for the runtime default).
+- **Model override.** `ModelSelection` (built with `ModelSelection::new(model_id)` plus `with_provider`, `with_reasoning_effort`, and `with_service_tier`) is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()`, and a `Some(provider)` requires `supports_model_provider()`; optional `reasoning_effort`/`service_tier` require `supports_reasoning_effort()`/`supports_service_tier()`. An unsafe value fails `safe_catalog_name` and returns `INVALID_INPUT`, and an unsupported model, provider, effort or tier override returns `UNSUPPORTED` before spawn. Provider overrides do not require a catalog or a customizable catalog: pass a real provider ID when known, never pass `"host_managed"`, and omit `provider` for a `host_managed`-only catalog or when using the runtime default provider (or omit `model` for the runtime default).
 - **Failure channel and outcomes.** A turn that exceeds its bound is cancelled and reclaimed, then returns `TIMEOUT`. Failures arrive as `Result::Err(Refused)` in Rust and as a rejected Promise carrying `error.code` and `error.message` in Native Shell. Successful turns return `TurnOutcome { stop, usage }` with `StopReason` values `EndTurn`, `MaxTurns`, or `Cancelled` and optional `Usage { input_tokens, output_tokens }`. Native Shell `TurnOutcomeView` exposes `stop.reason` and optional `usage`.
 
 For the Codex catalog recipe, `codex_model_list` calls `modelProvider/list` after
@@ -256,7 +272,7 @@ providers. A `-32601` response falls back once to `config/read`, using
 
 ## Discovery and executable trust
 
-- **Pure-Rust `PATH` scan.** `Discovery::run`, `hub.discover(&env)`, and `hub.discover_default()` scan the merged caller `PATH` (or `ProbeEnv.env["PATH"]` when you supply one) without spawning a shell. `PathEnrichment` adds locations such as `/usr/local/bin` and `/usr/local/sbin` on Linux and macOS, home-managed tool directories, and `VOLTA_HOME` or `NVM_DIR` paths. `ProbeEnv::current()` captures process identity, `HOME`, `SHELL`, and discovery variables.
+- **Pure-Rust `PATH` scan.** `Discovery::run`, `hub.discover(&env)`, and `hub.discover_default()` scan the merged caller `PATH` (or `ProbeEnv.env["PATH"]` when you supply one) without spawning a shell. Heuristic `PathEnrichment` directories are appended after the caller's `PATH`, while explicit `extra_dirs` are prepended before it. Candidates include `/usr/local/bin` and `/usr/local/sbin` on Linux and macOS, home-managed tool directories, `VOLTA_HOME` or `NVM_DIR` paths, Nix profile directories (`~/.nix-profile/bin`, `~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`, `/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS `/etc/paths` plus sorted `/etc/paths.d/*` entries. `DiscoveryOptions` (`login_shell`, `extra_dirs`) and `AgentsHub::discover_with_options` (NSHM `hub.discover({ loginShell?, extraDirs? })`) carry explicit overrides; `ProbeEnv::current()` captures process identity, `HOME`, `SHELL`, and discovery variables.
 - **Login-shell opt-in.** `Discovery::run_with_login_shell(&manifest, &env, hub.registry())` probes `zsh`, `bash`, and `fish` with `/bin/sh` fallback in an isolated temporary `HOME`. It quotes paths and uses fish `set -gx PATH` syntax. It does not probe PowerShell or `cmd`.
 - **Executable trust.** Before issuing a runtime handle, discovery verifies each candidate's canonical identity, owner and permission trust, and bounded shebang chain. Chains allow at most four files and 4096-byte shebang lines, trim `\r` from CRLF lines, and require an absolute interpreter path. World-writable mode `0o002` files are rejected, while a user-private-group `0o020` file is not treated as world-writable. Trust is revalidated before launch. Failures return `UNTRUSTED_FILE` and appear in the `untrusted` bucket.
 - **Sealed launch arguments.** Each driver owns its sealed arguments and composes launch arguments once as `sealed_args ++ binding_extra_args`. Admission rejects a binding extra that names a sealed option in `--flag value` or `--flag=value` form with `INVALID_INPUT`. A driver without passthrough support refuses extras with `UNSUPPORTED`. This protects seals such as `pi-rpc` `--mode rpc --no-session`, DSH `--profile sdk`, and the headless `omp` flags.
@@ -281,10 +297,10 @@ builds of a production driver therefore behave the same.
 
 - **Frame stream.** `Session::turn(&self, request, sink)` streams ordered `TurnFrame` values: `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output }`, and `Status { message }`. `FrameSink` requires `Send` and is implemented for `()`, `Vec<TurnFrame>`, `FnMut(TurnFrame) -> Result<(), Refused> + Send`, `Mutex<Vec<TurnFrame>>`, and `Arc<Mutex<Vec<TurnFrame>>>`. Native Shell `session.turn(request, onFrame?)` takes an optional callback and delivers frames in order with a per-turn monotonic `seq`.
 - **Payload fidelity.** Model text, thought text, structured-shot data, tool names, and tool inputs and outputs pass through faithfully. The Native Shell mapper validates opaque metadata and tool-name character sets, but it does not rewrite model text or tool paths. A valid JSON escape, `api_key` text, or a large text payload is not converted into a failed status.
-- **Turn requests.** `TurnRequest` is `#[non_exhaustive]` with `Agentic { prompt }`, `PureReasoning(PureReasoning)`, and `StructuredShot(StructuredShotTask)` variants. Build a StructuredShot request with `StructuredShotTask::new(prompt, output_schema)` and `with_prompt` or `with_output_schema`. Native Shell `TurnRequestView` has optional `profile`, optional `consent`, required `prompt`, optional `outputSchema`, and optional `instructions`. An omitted `profile` means the session's bound profile, and a conflicting profile returns `INVALID_INPUT`. `profile: "pure_reasoning"` requires `consent`, and `structured_shot` requires `outputSchema`. Optional `instructions` (native `PureReasoning::with_instructions(Option<String>)`, Native Shell `TurnRequestView.instructions`) applies only to `pure_reasoning`: omitted or `null` sends an empty wire string, and supplying it on `agentic` or `structured_shot` returns `INVALID_INPUT`. The eight-step prelude seal is unchanged.
+- **Turn requests.** `TurnRequest` is `#[non_exhaustive]` with `Agentic { prompt }`, `PureReasoning(PureReasoning)`, and `StructuredShot(StructuredShotTask)` variants. Build a StructuredShot request with `StructuredShotTask::new(prompt, output_schema)` and `with_prompt`, `with_output_schema`, or `with_instructions`. Native Shell `TurnRequestView` has optional `profile`, optional `consent`, required `prompt`, optional `outputSchema`, and optional `instructions`. An omitted `profile` means the session's bound profile, and a conflicting profile returns `INVALID_INPUT`. `profile: "pure_reasoning"` requires `consent`, and `structured_shot` requires `outputSchema`. Optional `instructions` applies to `pure_reasoning` and `structured_shot` turns and is rejected with `INVALID_INPUT` on `agentic`: `omp-structured-shot` and `claude` pass it as the sealed `--system-prompt` argument for each ephemeral process, and `codex` starts an ephemeral per-turn thread with `developer_instructions`. Codex maps JSON-RPC `-32602` structured-schema rejections to `INVALID_INPUT`; portable schemas use the strict-object subset (`type: "object"`, `additionalProperties: false`, all properties in `required`, nullable `["<type>", "null"]`, no `oneOf` + `const`). Omitted `instructions` on `pure_reasoning` sends an empty wire string; the eight-step prelude seal is unchanged.
 - **Opaque boundary.** Native Shell exposes only the `AgentsHub` and `Session` classes plus opaque `RuntimeView { handle, entry }` values. Manifests and views reject fields such as `command`, `shell`, `path`, `exec`, `spawn`, `environ`, `credential`, and `pid`. Runtime tokens are lowercase 32-hex strings with an `rt_` prefix, minted by the kernel registry. An unissued handle returns `UNKNOWN_RUNTIME`.
-- **Refusals.** `Refusal` is a `SCREAMING_SNAKE_CASE` enum exposed as Native Shell `RefusalCode`. `Refused { code, message, source }` pairs a stable code with sanitized caller-facing detail. `Refusal::ALL`, `Refusal::as_str`, `Refusal::parse`, and `AgentsHub.refusalCodes()` expose the full vocabulary.
-- **Tolerant refusal parsing.** `AgentsHub.parseRefusal(error)` (and the module-level `parseRefusal`) reads `{ code, message }` from a thrown value without throwing. It returns `null` for plain JavaScript `Error` objects, non-objects, missing or non-string `code` or `message` fields, and unknown refusal codes.
+- **Refusals.** `Refusal` is a `SCREAMING_SNAKE_CASE` enum exposed as Native Shell `RefusalCode` (including `HANDLE_CLOSED`). `Refused { code, message, source, prompt_dispatched }` pairs a stable code with sanitized caller-facing detail and records whether prompt bytes had already been written or sent (`promptDispatched` on Native Shell `RefusalView`); preflight, admission, seal and spawn refusals are `false`. `Refusal::ALL`, `Refusal::as_str`, `Refusal::parse`, and `AgentsHub.refusalCodes()` expose the full vocabulary.
+- **Tolerant refusal parsing.** `AgentsHub.parseRefusal(error)` (and the module-level `parseRefusal`) reads `{ code, message, promptDispatched }` from a thrown value without throwing. It returns `null` for plain JavaScript `Error` objects, non-objects, missing or non-string `code` or `message` fields, and unknown refusal codes, and defaults `promptDispatched` to `false` when absent.
 
 ## Supervision, cancellation and reclaim
 
@@ -292,7 +308,7 @@ Driver child processes run in supervised process groups. `cancel()` is cooperati
 and a turn timeout or session close runs a bounded termination ladder with `SIGKILL`
 escalation when needed.
 
-- `session.close().await` returns `ReclaimProof` (Native Shell `ReclaimProofView`). Inspect `reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()` instead of assuming cleanup succeeded. `class()` returns `Reclaimed`, `Cancelled`, `Timeout`, `DescendantsAlive`, or `Unverified`.
+- `session.close().await` returns `ReclaimProof` (Native Shell `ReclaimProofView`). Inspect `reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()` instead of assuming cleanup succeeded. `Cleanup` is `Done`, `Failed`, `Skipped`, or `NotNeeded` (`not_needed` when a lazy driver never spawned a process, which still classifies as `Reclaimed`). `class()` returns `Reclaimed`, `Cancelled`, `Timeout`, `DescendantsAlive`, or `Unverified`. Native Shell `FrameView` adds `"plan"` (`seq`, sanitized `text`), `Session.id()`/`capabilities()` expose the opaque handle and measured narrowed capabilities, and disposed hub or session calls reject with `HANDLE_CLOSED`.
 - A synchronous `Drop` safety net on `ProcessTree` and `TreeGuard` sends `killpg(pgid, SIGKILL)` (or the platform equivalent) when a tree was not reclaimed. It covers early returns, panics, and JavaScript disposal paths, and it never replaces the explicit proof.
 - Every close, cancel, and timeout path evaluates the reclaim proof. If a turn fails and reclaim also fails, both are reported.
 

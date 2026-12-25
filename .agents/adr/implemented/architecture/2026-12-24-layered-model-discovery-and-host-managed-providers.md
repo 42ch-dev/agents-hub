@@ -1,6 +1,6 @@
 # ADR: Layered model discovery and host-managed providers
 
-Status: implemented — a catalog now names the harness it belongs to and says whether each provider is real or account-managed, a refused model listing names one of three discovery tiers with a closed reason, and read-only CLI listing recipes are manifest data that the hub runs itself instead of a closed driver-owned vocabulary
+Status: implemented — a catalog now names the harness it belongs to and says whether each provider is real or account-managed, a refused model listing names one of four catalog tiers with a closed reason, and read-only CLI listing recipes are manifest data that the hub runs itself instead of a closed driver-owned vocabulary
 
 Date: 2026-12-24
 
@@ -165,7 +165,7 @@ The NSHM views mirror every field in camelCase (`Option<T>` is an optional
 style of `HostAuthStatus`: `#[non_exhaustive]`, snake_case values, an unknown
 upstream variant mapping to `Real`, `Unavailable` and `NoRecipe` respectively.
 
-**3. Three discovery tiers.** Two closed enums in `contracts.rs` describe what a
+**3. Four catalog tiers.** Two closed enums in `contracts.rs` describe what a
 host can list, and `Adaptation` carries them without spawning anything:
 
 ```rust
@@ -231,10 +231,12 @@ keeps its `Result<ModelCatalog, Refused>` signature and resolves in this order:
 5. The returned catalog gets `harness_id = entry_id`, then `sanitized()`.
 
 `ModelCatalog.source` names what actually produced the catalog: the declared
-source, or `CliRecipe` when a fallback recipe answered. Drivers keep discarding
-plainly unsafe values while parsing; `AgentsHub::list_models` is the boundary
-that completes defaults and counts what was dropped, so `dropped_count` from a
-direct `Driver::list_models` call stays `0`.
+source, or `CliRecipe` when a fallback recipe answered. `ModelCatalog::sanitized()`
+is the single sanitize authority: drivers sanitize their catalogs at their own
+boundary through it (including the built-in CLI recipes), so a direct
+`Driver::list_models` call returns a truthful `dropped_count`. `AgentsHub::list_models`
+sets `harness_id` and calls `sanitized()` again; sanitization is idempotent and
+preserves an existing count.
 
 **5. Declarative CLI recipes.** `CatalogBinding` gains one field and `manifest.rs`
 gains two types:
@@ -297,9 +299,9 @@ their output names no provider; and `json_provider_models`, `lines_slash` or
 "never fake a provider" a manifest rule. The manifest schema version stays `2`
 because every addition is optional.
 
-Track A declares the three `cli_recipe` hosts in the built-in `harnesses.json`
-(the unchanged `display_name`, `command`, `aliases` and `bindings` of each entry
-are omitted):
+The built-in `harnesses.json` declares the three `cli_recipe` hosts (the
+unchanged `display_name`, `command`, `aliases` and `bindings` of each entry are
+omitted):
 
 ```json
 { "id": "cursor-agent", "catalog": { "binding": "agentic", "source": "cli_recipe", "recipes": [
@@ -314,13 +316,14 @@ are omitted):
 ```
 
 The `pi` (`pi_rpc_available_models` with `--list-models` `pi_list_models` `recipes`
-fallback) and `dsh` (`dsh_dump_config`) catalog entries are now declared in the
-built-in `harnesses.json` (delivered by the driver follow-up): `PiRpcDriver` and
-`DshDriver` accept their sources through `supports_catalog` and serve
-`list_models`.
+fallback) and `dsh` (`dsh_dump_config`) catalog entries are declared in the
+built-in `harnesses.json`: `PiRpcDriver` and `DshDriver` accept their sources
+through `supports_catalog` and serve `list_models`.
 
-The `auth_error_markers` values are a provisional set: none of the three CLIs
-was observed failing to sign in. The three `host_managed` recipes are read-only
+The `auth_error_markers` values on the three `host_managed` recipes are a
+provisional set: none of the three CLIs was observed failing to sign in; the
+built-in `kimi` and `opencode` recipes use the standard marker set
+unconditionally. The three `host_managed` recipes are read-only
 and produce `ModelCatalog::readonly(CatalogSource::CliRecipe, providers, readonly_reason::HOST_MANAGED_DESTINATION)`;
 `Real` recipes produce `ModelCatalog::customizable`. `kilo`, `kiro-cli` and
 `goose` declare no recipe until their real output is verified; the schema
@@ -355,21 +358,25 @@ hub's entry points for the two built-in recipes.
 `#[cfg(feature = "acp")]` from the module and the feature conditions on
 `CatalogCwd` and its imports. The runner keeps its bounds and reclaim contract:
 a fresh private `CatalogCwd` working directory, the inherited caller
-environment with no `env_clear()` and no allowlist, `stdin` null, a 10 s
-deadline, a 2 s wait after reclaim, at most 4 MiB of stdout, a `ReclaimProof` on
+environment with no `env_clear()` and no allowlist, `stdin` null, a 30 s
+deadline (`AGENTS_HUB_CATALOG_CLI_BUDGET_MS` injects a shorter test budget), a
+2 s wait after reclaim, at most 4 MiB of stdout, a `ReclaimProof` on
 every exit path, and a failed proof taking precedence while keeping the primary
 refusal as its cause. The 4 MiB stdout cap applies to every recipe; the
 4096-line cap is parser-specific for the line-oriented parsers, and
 `json_provider_models` has only the byte cap.
 
-stderr is read only when a recipe declares `auth_error_markers`, and then piped
-and drained to at most 64 KiB. It exists only to classify one failure: when the
-process exits unsuccessfully and the lowercased tail contains any marker as a
-substring, the refusal is `HOST_AUTH_UNAVAILABLE` with the constant message
-`catalog host authentication is unavailable` and `source: None`. The tail is
-never stored, logged or copied into a `Refused`, and the classification changes
-only that refusal: it does not write `HostAuthStatus`, which stays orthogonal to
-catalog support.
+stderr is read when a recipe declares `auth_error_markers`, and then piped and
+drained to at most 64 KiB. The built-in `kimi` and `opencode` recipes always
+supply the standard marker set (`not logged in`, `not authenticated`,
+`authentication required`), so their stderr auth check is unconditional; other
+recipes read stderr only when they declare markers. It exists only to classify
+one failure: when the process exits unsuccessfully and the lowercased tail
+contains any marker as a substring, the refusal is `HOST_AUTH_UNAVAILABLE` with
+the constant message `catalog host authentication is unavailable` and
+`source: None`. The tail is never stored, logged or copied into a `Refused`,
+and the classification changes only that refusal: it does not write
+`HostAuthStatus`, which stays orthogonal to catalog support.
 
 **6. Session-advertised models.** `Session` gains two default methods for
 protocols that publish models only after a session exists:
@@ -402,8 +409,16 @@ signature. It now treats an entry and its optional fields differently:
 
 `dropped_count` accumulates removed providers and models and never names them.
 `safe_catalog_text` is a crate-private check for free text: non-empty, at most
-512 bytes, no control character, no `://`, no `/`, `\` or `..`, no userinfo,
-no credential prefix, no credential word and no high-entropy alphanumeric run.
+512 bytes, no control or Unicode format character, no `://`, no userinfo, no
+host-path pattern, no credential label, word or prefix, and no high-entropy
+alphanumeric run; each whitespace token, trimmed of surrounding punctuation,
+must also avoid userinfo and credential prefixes. Slashes embedded in ordinary
+text such as `GPT-4o/mini`, `Claude 3.5 / Sonnet`, `中文/英文` or `openai/gpt-5`
+are allowed. It rejects `\`, `$HOME/`/`${HOME}/`, `..` path segments (`../`,
+`/../`, trailing `/..`), tokens starting with `/`, `~/`, `../` or `./`, drive
+letters (`C:`, `C:/`), and a slash that starts a path-like segment at the start
+of the string, after whitespace or `~`, or after a non-alphanumeric character
+other than `.`, `_`, `-`, `/` or `:`.
 
 At the end of a pass the sanitizer completes and repairs the defaults: a
 `default_provider` or `default_model` that names a removed entry becomes `None`;
@@ -591,9 +606,10 @@ and `list_models` reports what actually happened.
   parser row is taken from one read-only run of each CLI and from the `pi`
   list command's own source; unit tests pin those shapes, and a CLI that changes
   its output turns into `PROTOCOL_ERROR`, never into fabricated models. The
-  three `auth_error_markers` lists are provisional until a signed-out run
-  records the real text, and a marker that matches an unrelated failure only
-  changes a refusal code.
+  `host_managed` recipes' `auth_error_markers` lists are provisional until a
+  signed-out run records the real text, and a marker that matches an unrelated
+  failure only changes a refusal code; the built-in `kimi` and `opencode`
+  recipes use the standard marker set unconditionally.
 - **A wider name filter with the same red lines.** Prefix, userinfo, credential
   query and path refusals are unchanged and stay under test; the behavior change
   is limited to compound names and lowercase runs of 32–47 alphanumerics.

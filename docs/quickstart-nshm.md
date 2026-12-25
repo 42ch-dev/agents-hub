@@ -1,6 +1,6 @@
 # Quickstart: Native Shell (`agents-hub-nshm`)
 
-This guide shows you how to run an agentic turn from a Native Shell app and then use discovery, inspection, permission modes, model selection, MCP servers, and custom ACP agents. The TypeScript boundary exposes only the `AgentsHub` and `Session` classes.
+This guide shows you how to run an agentic turn from a Native Shell app and then use discovery, inspection, permission modes, model selection, MCP servers, and custom ACP agents. The TypeScript boundary exposes only the `AgentsHub` and `Session` classes. The crate targets Native Shell 0.10 and `nsh-core` 0.11.0.
 
 ## Run your first agentic turn
 
@@ -64,11 +64,12 @@ Opening a profile whose driver feature is disabled rejects with `UNSUPPORTED` an
 
 Use these methods to inspect a host before you open a session:
 
-- `await hub.discover()` returns `DiscoveryView` with opaque `runtimes` (`{ handle, entry }`), `notInstalled`, `probeFailed`, `untrusted`, `adaptations`, and `spellings`. Each `AdaptationView` row in `adaptations` includes `catalogAvailable`, `catalogSource`, `catalogTier`, and `catalogReason`. Executable paths never cross the boundary.
-- `hub.inspectProfile(runtime, profile)` is synchronous and returns `ProfileBindingView`. Use it to read `capabilities`, `support`, `pureReasoningSupport`, `structuredShotSupport`, `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`.
-- `await hub.probeFor(runtime, profile)` performs the driver handshake without sending a prompt and returns `ProbeView` (`driver`, `profile`, `negotiated`, `support`, `hostAuth`, `handshakeMs`, and related capability fields).
+- `await hub.discover(options?)` returns `DiscoveryView` with opaque `runtimes` (`{ handle, entry }`), `notInstalled`, `probeFailed`, `untrusted`, `adaptations`, and `spellings`. `options` is optional `DiscoveryOptionsView` (`{ loginShell?: boolean; extraDirs?: string[] }`); omitted options keep the pure-Rust scan. Each `AdaptationView` row in `adaptations` includes `catalogAvailable`, `catalogSource`, `catalogTier`, and `catalogReason`. Executable paths never cross the boundary.
+- `hub.inspectProfile(runtime, profile)` is synchronous and returns `ProfileBindingView`; `hub.inspectProfileBinding(runtime, binding, profile)` selects one named binding. Read `capabilities`, `support`, `pureReasoningSupport`, `structuredShotSupport`, `supportsModelSelection`, `supportsModelProvider`, `supportsReasoningEffort`, `supportsServiceTier`, and `hostAuth`.
+- `await hub.probeFor(runtime, profile)` and `await hub.probeForBinding(runtime, binding, profile)` perform the driver handshake without sending a prompt and return `ProbeView` (`driver`, `profile`, `negotiated`, `support`, `hostAuth`, `handshakeMs`, and related capability fields).
 - `await hub.runOnce(runtime, contract, request, onFrame?)` opens a session, runs one turn streaming sanitized frames, and always closes the session, returning `RunOnceResultView` (`{ outcome, proof }`).
 - `await hub.listModels(runtime)` returns the host-level `ModelCatalogView` (`providers`, `source`, `customizable`, `readonlyReason`, `harnessId`, `defaultProvider`, `defaultModel`, `droppedCount`) independently of the active profile.
+- `session.id()` returns the opaque `ses_…` session handle and `session.capabilities()` returns the measured narrowed `CapabilityView`; both throw `HANDLE_CLOSED` after disposal.
 
 Use optional `ContractView.binding` when a host declares more than one binding for the same profile (for example, `dsh` declares `"agentic"` over `native_sdk` and `"acp"` as a fallback).
 
@@ -78,10 +79,10 @@ Use optional `ContractView.binding` when a host declares more than one binding f
 
 ## Choose a profile and turn request
 
-`ContractView.profile` is required and takes `"agentic"`, `"pure_reasoning"`, or `"structured_shot"`. A `TurnRequestView` carries `prompt` (required), optional `profile`, optional `consent` (`{ provider, modelId, api, baseUrl }`), optional `outputSchema`, and optional `instructions` (`string | null`, `pure_reasoning` only).
+`ContractView.profile` is required and takes `"agentic"`, `"pure_reasoning"`, or `"structured_shot"`. A `TurnRequestView` carries `prompt` (required), optional `profile`, optional `consent` (`{ provider, modelId, api, baseUrl }`), optional `outputSchema`, and optional `instructions` (`string | null` on `pure_reasoning` and `structured_shot`).
 
 - On `agentic` sessions, pass `{ prompt }`. Supplying `consent`, `outputSchema`, or `instructions` throws `INVALID_INPUT`.
-- On `structured_shot` sessions, pass `{ prompt, outputSchema }`. `outputSchema` is required, `consent` or `instructions` throws `INVALID_INPUT`, and there is no request-level deadline field.
+- On `structured_shot` sessions, pass `{ prompt, outputSchema }`. `outputSchema` is required, `consent` throws `INVALID_INPUT`, optional `instructions` supplies task-scoped instructions, and there is no request-level deadline field.
 - On `pure_reasoning` sessions, pass `{ prompt, consent }`. Plain-text prompts are accepted, while a blank prompt throws `INVALID_INPUT`. Missing or blank consent fields throw `CONSENT_MISSING`. Optional `instructions` supplies caller instructions for the pure-reasoning frame: omitted or `null` sends an empty wire string (`""`). In the prelude seal, `baseUrl` must match the session's model base URL exactly. Omitted `outputSchema` defaults to JSON `null`. The sealed 8-step prelude check runs before any prompt write and fails closed on mismatch.
 
 If `request.profile` is present and differs from the session's bound profile, `session.turn` throws `INVALID_INPUT`. See [concepts and security](concepts-and-security.md) for profile support levels and the PureReasoning seal contract.
@@ -92,7 +93,7 @@ If `request.profile` is present and differs from the session's bound profile, `s
 
 - `"denyAll"` rejects every permission request the driver routes.
 - `"allowAll"` on an `agentic` session requires `capabilities.permissionPolicy` (`acp`, `claude`, and `codex` support it) and otherwise throws `UNSUPPORTED` before spawn.
-- `"default"` fails closed on ACP by selecting a reject option, or cancelling when no reject option is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `"denyAll"` and `"default"`. Only `"allowAll"` accepts Codex permission requests. Drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults.
+- `"default"` fails closed on ACP by selecting a reject option, or cancelling when no reject option is offered. Codex sets `AskForApproval::Never` under `"denyAll"` and `AskForApproval::OnRequest` under `"default"` and `"allowAll"`, with `ApprovalsReviewer::User` on thread start, resume and structured-shot turns; only `"allowAll"` accepts Codex approval requests, while `"default"` declines or denies them. Claude routes tool permission requests and denies them under `"denyAll"` and `"default"` with the session permission policy reason; only `"allowAll"` allows them. Drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults.
 
 On non-agentic profiles, `"allowAll"`, `resume`, and `mcpServers` throw `INVALID_INPUT`, while `"denyAll"` and `"default"` are accepted. There are no JavaScript permission callbacks. Read the [permission mode rules](concepts-and-security.md#permission-modes) for details.
 
@@ -100,14 +101,17 @@ On non-agentic profiles, `"allowAll"`, `resume`, and `mcpServers` throw `INVALID
 
 `timeoutMs` in `ContractView` sets the only overall turn deadline. It must be positive and representable as `u64`. Zero or unrepresentable values throw `INVALID_INPUT`, and there is no fixed upper cap. Omit `timeoutMs` to run without an overall deadline. Drivers still enforce their own protocol-step budgets for handshake, cancel, and close.
 
-`model` in `ContractView` has the shape `{ modelId: "model-id", provider?: "catalog-provider" }`:
+`model` in `ContractView` has the shape `{ modelId: "model-id", provider?: "catalog-provider", reasoningEffort?: "high", serviceTier?: "priority" }`:
 
 - It is admitted on `agentic` and `structured_shot` and throws `INVALID_INPUT` on `pure_reasoning`.
 - It requires `supportsModelSelection` on the binding row, which is true for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`.
 - An omitted `provider` uses the runtime default provider. Kernel admission of `provider` requires `supportsModelProvider` on the binding row (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`; drivers without it throw `UNSUPPORTED`) and a string accepted by `safe_catalog_name` validation (unsafe or malformed strings throw `INVALID_INPUT`). The kernel does not require that ID to appear in the host catalog, and the driver adjudicates the requested model/provider pair. Pass a real provider ID (`ProviderView.kind === "real"`) when you have one.
+- Optional `reasoningEffort` and `serviceTier` require `supportsReasoningEffort` (`acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`) and `supportsServiceTier` (`codex` only) on the binding row, returning `UNSUPPORTED` when unsupported and `INVALID_INPUT` when the value fails `safe_catalog_name`.
 - Never pass the `"host_managed"` sentinel as `provider`: `host_managed` is the host account's single fixed destination (`id: "host_managed"`, `ProviderView.kind === "host_managed"`, `canEdit: false`, `isDefault: false`), not a selectable provider ID. Omit `provider` when the catalog is `host_managed`-only or marks that provider `host_managed`.
 - Provider overrides are independent of `customizable` and `catalogAvailable`: a loaded `catalog` or `default_only` catalog (`catalogTier` `"catalog"` or `"default_only"`) with `kind === "real"` providers can supply `provider`, including a read-only catalog (`customizable: false`, e.g. `codex`) or `dsh` `default_only`. With no catalog (no catalog binding, a `session_advertised`/`unavailable` `catalogTier`, or a catalog refusal), callers may still pass a typed provider ID — including an unknown ID — for kernel/driver adjudication; the reference Workbench forwards such typed non-`"host_managed"` IDs rather than filtering to catalog entries. Pass only `{ modelId }` (omit `provider`) when you want the runtime default provider or have no real provider ID (with `supportsModelSelection` true), or omit `model` for the runtime default model and provider. `api`/`baseUrl` overrides in the workbench remain gated by `customizable && customize()`.
 - Codex catalogs list real host provider IDs through `modelProvider/list` and paginated `model/list`, with a `-32601` fallback to `config/read`.
+
+For `structured_shot` turns, `TurnRequestView.instructions` is optional and task-scoped: `omp-structured-shot` and `claude` pass it as the sealed `--system-prompt` argument for each ephemeral process, and `codex` starts an ephemeral per-turn thread with `developer_instructions`. Codex maps a JSON-RPC `-32602` (`InvalidParams`) structured-schema rejection to `INVALID_INPUT`. Keep `outputSchema` values inside the portable strict-object JSON Schema subset accepted by all three drivers: `type: "object"`, `additionalProperties: false`, every declared property listed in `required`, nullable fields expressed as `["<type>", "null"]`, and no `oneOf` + `const` discriminator idioms. There are no per-keyword schema dialect capability flags.
 
 ## Read model catalogs and session models
 
@@ -157,10 +161,25 @@ try {
   const advertised = await session.advertisedModels().catch(() => []);
   const current = await session.currentModel().catch(() => null);
   console.log("catalog:", models?.defaultModel ?? null, "session models:", advertised.length, current?.modelId);
+  await session.setModel({ modelId: "my-model", provider: "openai" });
+  console.log("switched:", await session.currentModel());
 } finally {
   await session.close();
 }
 ```
+
+## NSHM lifecycle and Tier-1 exact destination
+
+A typical NSHM lifecycle is:
+
+1. `await AgentsHub.open({ cwd })` opens the boundary; `hub.close()` disposes it. Any call on a disposed hub or session fails with `HANDLE_CLOSED` (async methods reject; synchronous methods throw).
+2. `await hub.discover(options?)` returns `DiscoveryView`. Each `AdaptationView` row carries `catalogTier` (`"catalog" | "default_only" | "session_advertised" | "unavailable"`), `catalogReason`, `catalogAvailable`, `catalogSource`, `supportedProfiles`, and `profileBindings`; closed enums are generated as `PropEnum` string-literal unions.
+3. `hub.inspectProfileBinding(runtime, binding, profile)` / `hub.inspectProfile(runtime, profile)` return `ProfileBindingView`; `await hub.probeForBinding(runtime, binding, profile)` / `await hub.probeFor(runtime, profile)` run a prompt-free handshake and return `ProbeView`.
+4. `await hub.listModels(runtime)` reads `ModelCatalogView`. `providers[].kind` is `ProviderKind` (`"real" | "host_managed"`), and `defaultProvider` / `defaultModel` name the runtime's default destination (a `host_managed` provider never supplies `defaultProvider`).
+5. `await hub.openSession(runtime, contract)` returns a `Session`. `session.id()` is the opaque `ses_…` handle, `session.capabilities()` is the measured narrowed `CapabilityView`, and `session.turn(request, onFrame?)` streams `FrameView` values (including `kind: "plan"` with `text`).
+6. Open sessions expose `await session.advertisedModels()`, `await session.currentModel()`, and `await session.setModel({ modelId, provider?, reasoningEffort?, serviceTier? })`. `setModel` switches in place on `acp` and `pi-rpc` sessions (ACP rejects `provider` and `serviceTier`; PiRPC requires an explicit `provider`); other drivers return `UNSUPPORTED`. Refusals carry `promptDispatched`, and `session.close()` returns a `ReclaimProofView` whose `cleanup` can be `"not_needed"` for a lazy driver that never spawned a process.
+
+**Tier-1 exact-destination check.** For a `pure_reasoning` destination, treat it as an exact Tier-1 destination only when `binding.pureReasoningSupport.destinationAttestation === "supported"`, the selected catalog provider has `provider.kind === "real"`, and both `api` and `baseUrl` are non-empty (a complete `provider`/`modelId`/`api`/`baseUrl` quadruple). There is deliberately no separate `exactDestination` boolean: `pureReasoningSupport.destinationAttestation` plus the four-field `Destination` validation already express it. A `host_managed` provider or a blank destination field never qualifies.
 
 ## Stream frames and handle refusals
 
@@ -172,6 +191,7 @@ try {
 - `"tool_call"` carries `seq`, `id`, `name`, and `input`.
 - `"tool_call_update"` carries `seq`, `id`, and `output`.
 - `"status"` carries `seq` and `message` from `"starting"`, `"running"`, `"cancelling"`, `"completed"`, or `"failed"`.
+- `"plan"` carries `seq` and sanitized `text` for ACP plan or non-error descriptive updates (never downgraded to a failed status).
 
 Model text, structured output, and tool payloads pass through faithfully, and only opaque metadata is validated at the boundary. `TurnOutcomeView` is `{ stop: { reason }, usage? }` with `reason` equal to `"end_turn"`, `"max_turns"`, or `"cancelled"` and optional `usage` (`inputTokens`, `outputTokens`).
 
@@ -189,13 +209,13 @@ try {
 }
 ```
 
-`AgentsHub.parseRefusal` returns `{ code, message } | null` and never throws on a plain `Error`, `TypeError`, `null`, or unrecognized shape. You can also call `AgentsHub.refusalCodes()` and `AgentsHub.capabilityNames()` for the stable string vocabularies.
+`AgentsHub.parseRefusal` returns `{ code, message, promptDispatched } | null` and never throws on a plain `Error`, `TypeError`, `null`, or unrecognized shape; `promptDispatched` is `true` only when prompt bytes had already been sent before the refusal, and defaults to `false` for plain `{ code, message }` objects. You can also call `AgentsHub.refusalCodes()` and `AgentsHub.capabilityNames()` for the stable string vocabularies. Closed enum values are typed as `PropEnum` string-literal unions (for example `Cleanup` includes `"not_needed"` and `RefusalCode` includes `"HANDLE_CLOSED"`).
 
 ## Cancel and close sessions
 
-Call `await session.cancel()` during an active turn to request cooperative cancellation. Always `await session.close()` and inspect the returned `ReclaimProofView` (`reason`, `leaderExit`, `treeExit`, `survivors`, `abort`, `cleanup`, `escalatedToKill`, and `class`).
+Call `await session.cancel()` during an active turn to request cooperative cancellation. Always `await session.close()` and inspect the returned `ReclaimProofView` (`reason`, `leaderExit`, `treeExit`, `survivors`, `abort`, `cleanup`, `escalatedToKill`, and `class`). `cleanup` is `"done"`, `"failed"`, `"skipped"`, or `"not_needed"` (a lazy driver that never spawned a process); `survivors` stays `0` for a reclaimed proof.
 
-Closing a session does not close the hub. Call `await hub.close()` when your app is finished with the boundary. If a process tree was never reclaimed, the kernel's `Drop` safety net terminates the process group on disposal, but `close()` is the only way to obtain a `ReclaimProofView`.
+Closing a session does not close the hub. Call `await hub.close()` when your app is finished with the boundary. After a hub or session is disposed, its methods reject with the `HANDLE_CLOSED` refusal instead of throwing a bare error. If a process tree was never reclaimed, the kernel's `Drop` safety net terminates the process group on disposal, but `close()` is the only way to obtain a `ReclaimProofView`.
 
 ## Resume sessions and attach MCP servers
 
@@ -206,13 +226,13 @@ import type { McpServerView } from "agents-hub";
 
 const servers: McpServerView[] = [
   {
-    name: "files",
     transport: "stdio",
+    name: "files",
     program: "mcp-server-files",
     args: ["--read-only"],
     envKeys: ["MCP_WORKSPACE"],
   },
-  { name: "docs", transport: "http", url: "http://127.0.0.1:8080/mcp" },
+  { transport: "http", name: "docs", url: "http://127.0.0.1:8080/mcp" },
 ];
 
 const session = await hub.openSession(runtime, {
@@ -223,7 +243,7 @@ const session = await hub.openSession(runtime, {
 ```
 
 - `resume` must be 1 to 512 ASCII graphic bytes (`0x21..=0x7e`) and requires the driver's `resume` support level to be `"supported"`. `acp`, `claude`, `codex`, `dsh`, and `pi-rpc` support resume.
-- `McpServerView.transport` is `"stdio"`, `"http"`, or `"sse"`. Stdio servers use `program`, `args`, and `envKeys`. HTTP and SSE servers use `url`.
+- `McpServerView` is a tagged discriminated union on `transport`: `{ transport: "stdio", name, program, args, envKeys }`, `{ transport: "http", name, url }`, or `{ transport: "sse", name, url }`. Mismatched fields fail loudly at compile time and runtime.
 - `envKeys` carries variable names only, and values are read from the hub process for that MCP child at spawn. Values never cross the Native Shell boundary.
 - Limits match the Rust kernel: at most 16 unique lowercase names matching `[a-z0-9][a-z0-9-_]*`, bounded args and URLs, bare program names or trust-verified absolute paths, and URLs without userinfo or fragments. Format and limit violations throw `INVALID_INPUT`; an absolute program that is not trust-verified throws `UNTRUSTED_FILE`.
 - A driver whose `mcp_injection` support is not `"supported"` throws `UNSUPPORTED` when `mcpServers` is non-empty. Codex accepts stdio MCP only, and `dsh` does not support MCP injection. Check [driver capability support levels](supported-harnesses.md#driver-capability-support-levels) before enabling these options.
@@ -243,7 +263,7 @@ const custom: RuntimeView = await hub.registerAcpAgent({
 });
 ```
 
-`AcpAgentSpecView` requires `id`, `program`, and `argv`, and accepts optional `clientInfo`. `program` is a bare name resolved on the caller `PATH` or a trust-verified absolute path. The `id` must not collide with a built-in manifest entry or spelling. The method resolves and verifies the executable and returns an opaque `RuntimeView`.
+`AcpAgentSpecView` requires `id` and `program`, accepts optional `argv` (defaults to an empty list) and optional `clientInfo`. `program` is a bare name resolved on the caller `PATH` or a trust-verified absolute path. The `id` must not collide with a built-in manifest entry or spelling. The method resolves and verifies the executable and returns an opaque `RuntimeView`.
 
 ## Security and environment
 
