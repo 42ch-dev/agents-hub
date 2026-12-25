@@ -190,10 +190,9 @@ jobs:
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # Every event runs the selected binaries as two disjoint nextest partitions
-    # in parallel; both legs build the same selection. Pull requests and merge
-    # queue entries use affected-package selection, while main and schedule use
-    # the full workspace. The leg name is also the artifact suffix.
+    # Every event runs the workspace binaries as two disjoint nextest partitions
+    # in parallel; both legs build the same selection. The leg name is also the
+    # artifact suffix.
     strategy:
       # A failing partition must not cancel its sibling: a red run should show
       # both halves, and the aggregate consumes the matrix job's result.
@@ -215,12 +214,10 @@ jobs:
         with:
           persist-credentials: false
           # Check out the base first; the preparation step creates the exact
-          # synthetic merge commit that both the selector and tests will use.
+          # synthetic merge commit that tests will run.
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.sha }}
-          # The affected-package classifier needs the merge base of the head
-          # and the base, and the base commit itself must carry its own copy of
-          # tooling/ci/affected.mjs. Main and schedule pay for the deeper clone
-          # to keep one checkout shape.
+          # The merge tree needs the base and head histories; every event keeps
+          # one checkout shape.
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -273,116 +270,49 @@ jobs:
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: nextest@0.9.152
-      # The classifier is read from the BASE commit, which is still main's copy
-      # while this gate is being rolled out, and only ever narrows a pull
-      # request or merge-queue run. HEAD_SHA is the synthetic merge commit the
-      # checkout tests, not the raw pull-request head, so the diff describes the
-      # tree that actually runs; a missing merge commit makes merge-base fail
-      # and fall back to --workspace.
-      - name: Select affected packages
-        id: affected
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-        env:
-          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ steps.prepare-merge.outputs.sha }}
-        run: |
-          set -uo pipefail
-          selection=--workspace
-          work=$(mktemp -d) || exit 1
-          trap 'rm -rf "$work"' EXIT
-          if git show "${BASE_SHA}:tooling/ci/affected.mjs" >"$work/affected.mjs" 2>/dev/null; then
-            if output=$(node "$work/affected.mjs" "$BASE_SHA" "$HEAD_SHA"); then
-              if [[ "$output" =~ ^--workspace$ ]] ||
-                [[ "$output" =~ ^-p\ [A-Za-z0-9_-]{1,64}(\ -p\ [A-Za-z0-9_-]{1,64})*$ ]]; then
-                selection=$output
-              fi
-            fi
-          else
-            echo "affected: the base commit carries no tooling/ci/affected.mjs; running the full workspace"
-          fi
-          printf 'args=%s\n' "$selection" >> "$GITHUB_OUTPUT"
-      # Build the selected binaries under the compile budget before nextest's
+      # Build the workspace binaries under the compile budget before nextest's
       # process-per-test execution, so a cold compile cannot consume its wall.
-      # Features follow the selection; enabling every feature at once would also
-      # enable loopback's real-binaries and conformance's tier2 suites.
+      # The explicit feature groups enable driver tests without loopback's
+      # real-binaries and conformance's tier2 suites.
       - name: Build workspace tests
         id: build-tests
-        env:
-          AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
         run: |
           set -euo pipefail
-          args=--workspace
-          if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
-          read -r -a cargo_args <<< "$args"
-          groups=()
-          case " $args " in
-            *" --workspace "* | *" -p agents-hub "*) groups+=(agents-hub/all-drivers) ;;
-          esac
-          case " $args " in
-            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/all-drivers) ;;
-          esac
-          features=()
-          if (( ${#groups[@]} )); then features=(--features "$(IFS=,; echo "${groups[*]}")"); fi
-          bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" "${features[@]}" --profile ci --no-run
+          bash tooling/ci/test-supervisor.sh cargo nextest run --locked --workspace \
+            --features agents-hub/all-drivers,agents-hub-nshm/all-drivers --profile ci --no-run
       # Process-per-test: a hung test is killed by the ci profile's 360s bound
       # instead of the supervisor ending the whole lane. Nextest also stops
       # after a failure by default, which is why the profile disables fail-fast.
-      # Each leg executes one disjoint `slice:` half of the same selection, so
+      # Each leg executes one disjoint `slice:` half of the same workspace, so
       # the two runs together cover what the single leg used to run.
       - name: Workspace tests
         env:
-          AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
           LEG: ${{ matrix.leg }}
         run: |
           set -euo pipefail
-          # Step output is data, never interpolated into this script.
-          args=--workspace
-          if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
-          read -r -a cargo_args <<< "$args"
-          groups=()
-          case " $args " in
-            *" --workspace "* | *" -p agents-hub "*) groups+=(agents-hub/all-drivers) ;;
-          esac
-          case " $args " in
-            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/all-drivers) ;;
-          esac
-          features=()
-          if (( ${#groups[@]} )); then features=(--features "$(IFS=,; echo "${groups[*]}")"); fi
-          # The leg name is the half of the two-way partition it executes. A
-          # selection small enough to land entirely in one slice leaves the
-          # other empty. Build and selection errors fail their own steps; the
-          # first leg keeps --no-tests=fail so a broken selection turns red.
+          # The leg name is the half of the two-way partition it executes.
+          # Build errors fail their own steps; the first leg keeps
+          # --no-tests=fail so a broken selection turns red.
           case "$LEG" in
             shard-1) partition=1/2; empty=--no-tests=fail ;;
             shard-2) partition=2/2; empty=--no-tests=pass ;;
             *) echo "::error::unexpected test leg $LEG"; exit 1 ;;
           esac
           run_args=(--profile ci --no-fail-fast "$empty" --partition "slice:$partition")
-          bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" "${features[@]}" "${run_args[@]}"
-      # nextest cannot run doctests; this keeps the selected packages' doctests
-      # in the lane. It runs after a nextest failure (a red test must still show
+          bash tooling/ci/test-supervisor.sh cargo nextest run --locked --workspace \
+            --features agents-hub/all-drivers,agents-hub-nshm/all-drivers "${run_args[@]}"
+      # nextest cannot run doctests; this keeps the workspace doctests in the
+      # lane. It runs after a nextest failure (a red test must still show
       # doctest results). The build step's default success condition already
       # covers setup and selection.
       - name: Doctests
-        if: always() && !cancelled() && steps.build-tests.outcome == 'success' && matrix.leg == 'shard-1' && (github.event_name != 'pull_request' && github.event_name != 'merge_group' || steps.affected.outcome == 'success')
+        if: always() && !cancelled() && steps.build-tests.outcome == 'success' && matrix.leg == 'shard-1'
         env:
-          AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
           CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/agents-hub-test-diagnostics-doctests
         run: |
           set -euo pipefail
-          args=--workspace
-          if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
-          read -r -a cargo_args <<< "$args"
-          groups=()
-          case " $args " in
-            *" --workspace "* | *" -p agents-hub "*) groups+=(agents-hub/all-drivers) ;;
-          esac
-          case " $args " in
-            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/all-drivers) ;;
-          esac
-          features=()
-          if (( ${#groups[@]} )); then features=(--features "$(IFS=,; echo "${groups[*]}")"); fi
-          bash tooling/ci/test-supervisor.sh cargo test --locked --doc "${cargo_args[@]}" "${features[@]}"
+          bash tooling/ci/test-supervisor.sh cargo test --locked --doc --workspace \
+            --features agents-hub/all-drivers,agents-hub-nshm/all-drivers
 
       # Runs after a failure or cancellation, when the supervisor's diagnostics
       # directory holds the useful evidence. `runner.temp` is RUNNER_TEMP, the
@@ -834,7 +764,7 @@ jobs:
           # The corpus job provisions Rust; the real-Cargo preflight test must
           # run rather than skip.
           REQUIRE_CARGO: "1"
-        run: node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/ci/version-literals.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs
+        run: node --test tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/ci/version-literals.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
       - name: Upload supervisor fixture diagnostics

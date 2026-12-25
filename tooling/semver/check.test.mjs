@@ -374,6 +374,16 @@ test('masks Rust char literals before string masking', () => {
   );
 });
 
+test('scans files that declare publicly re-exported items and skips crate-private modules', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'lib.rs', 'pub use driver::Driver;\n');
+  apiSource(root, 'agents-hub', 'driver.rs', 'pub struct Driver { pub prompt: String }\n');
+  apiSource(root, 'agents-hub', 'internal.rs', 'pub struct Internal { pub prompt: String }\n');
+  const errors = checkPublicApiEvolution(root);
+  assert.equal(errors.length, 1, errors.join('\n'));
+  assert.match(errors[0], /driver\.rs:1: public struct Driver must be #\[non_exhaustive\]/);
+});
+
 test('leaves a private crate unchecked, including its versionless path dependencies', () => {
   const root = fixture(cleanFixture);
   crateToml(root, 'agents-hub-conformance', {

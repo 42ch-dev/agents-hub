@@ -13,9 +13,9 @@
 // warning. The release gate is where the diff has to block.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
@@ -28,30 +28,64 @@ import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
 // (`publish = false`) and are not checked here.
 export const PUBLISHABLE = ['agents-hub', 'agents-hub-nshm'];
 
-// Source files that define the published Rust surface. Private modules may
-// contain public implementation types, so only these documented boundaries are
-// audited; new exported types belong in one of these files or this list grows.
-const PUBLIC_API_SOURCES = {
-  'agents-hub': [
-    'src/acp_agent.rs',
-    'src/adaptation.rs',
-    'src/capability.rs',
-    'src/contracts.rs',
-    'src/discovery/mod.rs',
-    'src/discovery/path_enrichment.rs',
-    'src/discovery/probe.rs',
-    'src/handles.rs',
-    'src/hub.rs',
-    'src/lib.rs',
-    'src/manifest.rs',
-    'src/native/shared/dsh.rs',
-    'src/native/shared/omp_rpc.rs',
-    'src/native/shared/pi_rpc.rs',
-    'src/refusal.rs',
-    'src/supervise/proof.rs',
-  ],
-  'agents-hub-nshm': ['src/events.rs', 'src/lib.rs', 'src/views.rs'],
-};
+function walkRustSources(dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkRustSources(full, out);
+    } else if (entry.isFile() && entry.name.endsWith('.rs')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+// Source files that define the published Rust surface. The crate root is always
+// audited; every other file under `src` qualifies when it declares an item
+// re-exported through a `pub use`, covering exported driver and session modules
+// while leaving crate-private modules alone. Private modules may contain public
+// implementation types, so only exported items mark a file as public.
+function publicApiSources(rootDir, crate) {
+  const crateDir = join(rootDir, 'crates', crate);
+  const srcDir = join(crateDir, 'src');
+  if (!existsSync(srcDir)) return [];
+  const files = walkRustSources(srcDir);
+  const exported = new Set();
+  for (const path of files) {
+    const source = maskNonCode(readFileSync(path, 'utf8'));
+    for (const match of source.matchAll(/\bpub\s+use\s+([^;]+);/g)) {
+      const statement = match[1];
+      const brace = statement.indexOf('{');
+      const names =
+        brace === -1
+          ? [statement.trim().split('::').pop()]
+          : statement.slice(brace + 1, statement.lastIndexOf('}')).split(',');
+      for (const raw of names) {
+        const name = raw.trim().split(/\s+as\s+/)[0].trim();
+        if (/^[A-Za-z_]\w*$/.test(name) && name !== 'self') exported.add(name);
+      }
+    }
+  }
+  const selected = [];
+  for (const path of files) {
+    const relPath = relative(crateDir, path).split(sep).join('/');
+    if (relPath === 'src/lib.rs' || exported.size === 0) {
+      selected.push(relPath);
+      continue;
+    }
+    const source = readFileSync(path, 'utf8');
+    if (
+      [...exported].some((name) =>
+        new RegExp(`\\bpub\\s+(?:enum|struct|type|trait|fn|const|static)\\s+${name}\\b`).test(
+          source,
+        ),
+      )
+    ) {
+      selected.push(relPath);
+    }
+  }
+  return selected;
+}
 
 // Closed wire/data shapes whose literals are the contract. They do not evolve
 // by adding fields; capability rows mirror Capabilities::NAMES, seal/usage/stop
@@ -270,8 +304,8 @@ function declarationParts(source, start) {
 // to construct and cannot break through field addition.
 export function checkPublicApiEvolution(rootDir) {
   const errors = [];
-  for (const [crate, files] of Object.entries(PUBLIC_API_SOURCES)) {
-    for (const file of files) {
+  for (const crate of PUBLISHABLE) {
+    for (const file of publicApiSources(rootDir, crate)) {
       const path = join(rootDir, 'crates', crate, file);
       if (!existsSync(path)) continue;
       const source = maskNonCode(readFileSync(path, 'utf8'));
