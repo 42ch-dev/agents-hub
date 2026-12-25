@@ -27,10 +27,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: windows-${{ hashFiles('Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - run: cargo check --locked -p agents-hub --all-targets --all-features
-      - run: cargo test --locked -p agents-hub --lib
+      - run: cargo clippy --locked -p agents-hub --all-targets --all-features -- -D warnings
+      - run: cargo check --locked -p agents-hub-nshm --all-targets --all-features
+      # Explicit cross-platform integration targets only: acp_agent,
+      # acp_handshake_probes and handles are `#![cfg(unix)]`; discovery, hub and
+      # structured_shot_contract exercise Unix shells or executable trust,
+      # which fails closed on non-Unix platforms.
+      - run: |
+          cargo test --locked -p agents-hub --all-features --lib \
+            --test adaptation --test contracts --test docs_matrix --test manifest --test public_inputs

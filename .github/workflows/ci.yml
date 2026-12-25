@@ -184,6 +184,16 @@ jobs:
       # which need real harness binaries on the runner. The explicit groups keep
       # those suites compiled out.
       - run: cargo clippy --locked --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/all-drivers -- -D warnings
+      # The conformance fixture tests use /bin/zsh as the probe shell, which
+      # the Ubuntu runner image lacks.
+      - name: Install zsh
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zsh
+      - name: Conformance all-features tests
+        run: cargo test --locked -p agents-hub-conformance --all-features
+      - name: Loopback all-features clippy
+        run: cargo clippy --locked -p agents-hub-loopback --all-features --all-targets -- -D warnings
 
   tests:
     needs: docs-only
@@ -313,6 +323,16 @@ jobs:
           set -euo pipefail
           bash tooling/ci/test-supervisor.sh cargo test --locked --doc --workspace \
             --features agents-hub/all-drivers,agents-hub-nshm/all-drivers
+      # Runs after a nextest failure so a red workspace does not hide the
+      # conformance suite's result. A separate diagnostics directory keeps the
+      # workspace run's artifacts intact.
+      - name: Conformance all-features tests
+        if: always() && !cancelled() && steps.build-tests.outcome == 'success' && matrix.leg == 'shard-1'
+        env:
+          CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/agents-hub-test-diagnostics-conformance
+        run: |
+          set -euo pipefail
+          bash tooling/ci/test-supervisor.sh cargo test --locked -p agents-hub-conformance --all-features
 
       # Runs after a failure or cancellation, when the supervisor's diagnostics
       # directory holds the useful evidence. `runner.temp` is RUNNER_TEMP, the
@@ -327,6 +347,7 @@ jobs:
           path: |
             ${{ runner.temp }}/agents-hub-test-diagnostics
             ${{ runner.temp }}/agents-hub-test-diagnostics-doctests
+            ${{ runner.temp }}/agents-hub-test-diagnostics-conformance
           retention-days: 7
       # Per-test timings, also from a red run.
       - name: Upload nextest report
@@ -522,8 +543,20 @@ jobs:
         include:
           - crate: agents-hub
             manifest: crates/agents-hub/Cargo.toml
+            label: default
+            args: ""
+          - crate: agents-hub
+            manifest: crates/agents-hub/Cargo.toml
+            label: no-default-features
+            args: "--no-default-features"
           - crate: agents-hub-nshm
             manifest: crates/agents-hub-nshm/Cargo.toml
+            label: default
+            args: ""
+          - crate: agents-hub-nshm
+            manifest: crates/agents-hub-nshm/Cargo.toml
+            label: all-drivers
+            args: "--features all-drivers"
     env:
       CRATE: ${{ matrix.crate }}
     steps:
@@ -556,10 +589,10 @@ jobs:
           toolchain: ${{ steps.msrv.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # One cache per crate leg; rust-cache hashes the MSRV toolchain too.
-          shared-key: msrv-${{ matrix.crate }}
+          # One cache per crate and feature leg; rust-cache hashes the MSRV toolchain too.
+          shared-key: msrv-${{ matrix.crate }}-${{ matrix.label }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo check --locked -p "$CRATE" --all-targets
+      - run: cargo check --locked -p "$CRATE" --all-targets ${{ matrix.args }}
 
   clippy-features:
     needs: docs-only
@@ -605,8 +638,9 @@ jobs:
       # Workbench runs its headless debug suite (CARGO_PROFILE_DEV_DEBUG=0 and
       # CARGO_PROFILE_TEST_DEBUG=0); none of its UI/contract tests assert
       # release-only behavior, and avoiding --release trims cold/incremental
-      # compile overhead. The examples only type-check. One command per consumer
-      # avoids paying for a second full build.
+      # compile overhead. The workbench leg also type-checks (`nsh check`) and
+      # checks its derived design fixture; the examples only type-check. One
+      # command per consumer avoids paying for a second full build.
       matrix:
         include:
           - consumer: apps/workbench
@@ -632,6 +666,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: matrix.slug == 'workbench'
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -688,6 +727,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-nsh-consumer-${{ matrix.slug }}-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles(format('{0}/nsh.json', matrix.consumer), format('{0}/nsh.lock', matrix.consumer)) }}-
             ${{ runner.os }}-nsh-consumer-${{ matrix.slug }}-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
+      - name: Check workbench design fixture
+        if: matrix.slug == 'workbench'
+        run: node apps/workbench/scripts/derive-design-fixture.mjs --check
+      - name: Type-check workbench
+        if: matrix.slug == 'workbench'
+        working-directory: ${{ matrix.consumer }}
+        run: nsh check
       - name: Run consumer
         working-directory: ${{ matrix.consumer }}
         run: ${{ matrix.command }}

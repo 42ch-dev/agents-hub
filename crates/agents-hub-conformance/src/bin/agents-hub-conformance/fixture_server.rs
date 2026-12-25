@@ -1322,6 +1322,11 @@ fn run_claude() {
                     .get("request_id")
                     .and_then(Value::as_str)
                     .unwrap_or("interrupt");
+                let subtype = parsed
+                    .get("request")
+                    .and_then(|request| request.get("subtype"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 write_json_line(
                     &mut out,
                     &json!({
@@ -1329,7 +1334,11 @@ fn run_claude() {
                         "response": {"subtype": "success", "request_id": request_id}
                     }),
                 );
-                claude_result(&mut out);
+                // initialize is consumed by the SDK handshake before the turn
+                // starts; an early result would end the first turn with no frames.
+                if subtype != "initialize" {
+                    claude_result(&mut out);
+                }
             }
             _ => {}
         }

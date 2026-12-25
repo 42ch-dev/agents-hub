@@ -32,4 +32,8 @@ jobs:
           shared-key: macos-${{ hashFiles('Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - run: cargo test --locked -p agents-hub -p agents-hub-fixtures
+      - name: Install nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: nextest@0.9.152
+      - run: cargo nextest run --locked --profile ci -p agents-hub -p agents-hub-fixtures -p agents-hub-nshm -p agents-hub-conformance -p agents-hub-dev

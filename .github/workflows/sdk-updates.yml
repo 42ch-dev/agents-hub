@@ -100,7 +100,7 @@ jobs:
     needs: [scan]
     if: needs.scan.outputs.has-updates == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
@@ -157,12 +157,37 @@ jobs:
         if: steps.existing.outputs.skip != 'true'
         with:
           toolchain: stable
+          components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.existing.outputs.skip != 'true'
         with:
           prefix-key: sdk-update-${{ matrix.sdk.crate }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The fixture integration tests use /bin/zsh as the probe shell, which
+      # the Ubuntu runner image lacks.
+      - name: Install zsh
+        if: steps.existing.outputs.skip != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zsh
+
+      - name: Install MSRV toolchains
+        id: msrv
+        if: steps.existing.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          metadata="$(cargo metadata --no-deps --format-version 1)"
+          HUB_MSRV="$(printf '%s' "$metadata" | jq -r '.packages[] | select(.name == "agents-hub") | .rust_version')"
+          NSHM_MSRV="$(printf '%s' "$metadata" | jq -r '.packages[] | select(.name == "agents-hub-nshm") | .rust_version')"
+          for toolchain in "$HUB_MSRV" "$NSHM_MSRV"; do
+            rustup toolchain install "$toolchain" --profile minimal
+          done
+          {
+            echo "hub=${HUB_MSRV}"
+            echo "nshm=${NSHM_MSRV}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Apply manifest bump and refresh Cargo.lock
         id: apply
@@ -202,12 +227,18 @@ jobs:
         env:
           FEATURE: ${{ matrix.sdk.feature }}
           LOCK_OK: ${{ steps.apply.outputs.lock_ok }}
+          HUB_MSRV: ${{ steps.msrv.outputs.hub }}
+          NSHM_MSRV: ${{ steps.msrv.outputs.nshm }}
         run: |
           set -euo pipefail
           CHECK_OK=false
           FIXTURES_OK=false
           TEST_OK=false
+          FIXTURES_TESTS_OK=false
+          CLIPPY_OK=false
+          MSRV_OK=false
           VERLINT_OK=false
+          DOCS_DRIFT_OK=false
           SDK_TEST_OK=false
           if [ "$LOCK_OK" = "true" ]; then
             if cargo check -p agents-hub --no-default-features --features "$FEATURE" --all-targets > "${RUNNER_TEMP}/check-driver.log" 2>&1; then
@@ -226,12 +257,33 @@ jobs:
               fi
               cat "${RUNNER_TEMP}/test-driver.log"
             fi
+
+            if cargo test -p agents-hub-fixtures --tests > "${RUNNER_TEMP}/fixtures-tests.log" 2>&1; then
+              FIXTURES_TESTS_OK=true
+            fi
+            cat "${RUNNER_TEMP}/fixtures-tests.log"
+
+            if cargo clippy --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/all-drivers -- -D warnings > "${RUNNER_TEMP}/clippy.log" 2>&1; then
+              CLIPPY_OK=true
+            fi
+            cat "${RUNNER_TEMP}/clippy.log"
+
+            if cargo +"$HUB_MSRV" check --locked -p agents-hub --no-default-features --features "$FEATURE" --all-targets > "${RUNNER_TEMP}/msrv.log" 2>&1 \
+              && cargo +"$NSHM_MSRV" check --locked -p agents-hub-nshm --all-features --all-targets >> "${RUNNER_TEMP}/msrv.log" 2>&1; then
+              MSRV_OK=true
+            fi
+            cat "${RUNNER_TEMP}/msrv.log"
           fi
 
           if node tooling/ci/version-literals.mjs > "${RUNNER_TEMP}/version-literals.log" 2>&1; then
             VERLINT_OK=true
           fi
           cat "${RUNNER_TEMP}/version-literals.log"
+
+          if node tooling/ci/docs-drift.mjs > "${RUNNER_TEMP}/docs-drift.log" 2>&1; then
+            DOCS_DRIFT_OK=true
+          fi
+          cat "${RUNNER_TEMP}/docs-drift.log"
 
           if node --test tooling/ci/sdk-updates.test.mjs > "${RUNNER_TEMP}/sdk-updates-test.log" 2>&1; then
             SDK_TEST_OK=true
@@ -242,9 +294,13 @@ jobs:
             echo "check_ok=${CHECK_OK}"
             echo "fixtures_ok=${FIXTURES_OK}"
             echo "test_ok=${TEST_OK}"
+            echo "fixtures_tests_ok=${FIXTURES_TESTS_OK}"
+            echo "clippy_ok=${CLIPPY_OK}"
+            echo "msrv_ok=${MSRV_OK}"
             echo "verlint_ok=${VERLINT_OK}"
+            echo "docs_drift_ok=${DOCS_DRIFT_OK}"
             echo "sdk_test_ok=${SDK_TEST_OK}"
-            if [ "$LOCK_OK" = "true" ] && [ "$CHECK_OK" = "true" ] && [ "$FIXTURES_OK" = "true" ] && [ "$TEST_OK" = "true" ] && [ "$VERLINT_OK" = "true" ] && [ "$SDK_TEST_OK" = "true" ]; then
+            if [ "$LOCK_OK" = "true" ] && [ "$CHECK_OK" = "true" ] && [ "$FIXTURES_OK" = "true" ] && [ "$TEST_OK" = "true" ] && [ "$FIXTURES_TESTS_OK" = "true" ] && [ "$CLIPPY_OK" = "true" ] && [ "$MSRV_OK" = "true" ] && [ "$VERLINT_OK" = "true" ] && [ "$DOCS_DRIFT_OK" = "true" ] && [ "$SDK_TEST_OK" = "true" ]; then
               echo "all_ok=true"
             else
               echo "all_ok=false"
@@ -261,7 +317,11 @@ jobs:
           CHECK_OK: ${{ steps.verify.outputs.check_ok }}
           FIXTURES_OK: ${{ steps.verify.outputs.fixtures_ok }}
           TEST_OK: ${{ steps.verify.outputs.test_ok }}
+          FIXTURES_TESTS_OK: ${{ steps.verify.outputs.fixtures_tests_ok }}
+          CLIPPY_OK: ${{ steps.verify.outputs.clippy_ok }}
+          MSRV_OK: ${{ steps.verify.outputs.msrv_ok }}
           VERLINT_OK: ${{ steps.verify.outputs.verlint_ok }}
+          DOCS_DRIFT_OK: ${{ steps.verify.outputs.docs_drift_ok }}
           SDK_TEST_OK: ${{ steps.verify.outputs.sdk_test_ok }}
         run: |
           set -euo pipefail
@@ -272,7 +332,11 @@ jobs:
             echo "- \`cargo check -p agents-hub --features ...\`: ${CHECK_OK}"
             echo "- \`cargo check -p agents-hub-fixtures\`: ${FIXTURES_OK}"
             echo "- \`cargo test -p agents-hub --lib\`: ${TEST_OK}"
+            echo "- \`cargo test -p agents-hub-fixtures --tests\`: ${FIXTURES_TESTS_OK}"
+            echo "- \`cargo clippy --workspace --all-targets ...\`: ${CLIPPY_OK}"
+            echo "- MSRV checks: ${MSRV_OK}"
             echo "- \`node tooling/ci/version-literals.mjs\`: ${VERLINT_OK}"
+            echo "- \`node tooling/ci/docs-drift.mjs\`: ${DOCS_DRIFT_OK}"
             echo "- \`node --test tooling/ci/sdk-updates.test.mjs\`: ${SDK_TEST_OK}"
             echo ""
             echo '```diff'
@@ -294,7 +358,11 @@ jobs:
           CHECK_OK: ${{ steps.verify.outputs.check_ok }}
           FIXTURES_OK: ${{ steps.verify.outputs.fixtures_ok }}
           TEST_OK: ${{ steps.verify.outputs.test_ok }}
+          FIXTURES_TESTS_OK: ${{ steps.verify.outputs.fixtures_tests_ok }}
+          CLIPPY_OK: ${{ steps.verify.outputs.clippy_ok }}
+          MSRV_OK: ${{ steps.verify.outputs.msrv_ok }}
           VERLINT_OK: ${{ steps.verify.outputs.verlint_ok }}
+          DOCS_DRIFT_OK: ${{ steps.verify.outputs.docs_drift_ok }}
           SDK_TEST_OK: ${{ steps.verify.outputs.sdk_test_ok }}
           ALL_OK: ${{ steps.verify.outputs.all_ok }}
         run: |
@@ -327,13 +395,17 @@ jobs:
             echo "| \`cargo check -p agents-hub --no-default-features --features ${FEATURE} --all-targets\` | $([ "$CHECK_OK" = "true" ] && echo "pass" || echo "**fail**") |"
             echo "| \`cargo check -p agents-hub-fixtures --all-targets\` | $([ "$FIXTURES_OK" = "true" ] && echo "pass" || echo "**fail**") |"
             echo "| \`cargo test -p agents-hub --no-default-features --features ${FEATURE} --lib\` | $([ "$TEST_OK" = "true" ] && echo "pass" || echo "**fail**") |"
+            echo "| \`cargo test -p agents-hub-fixtures --tests\` | $([ "$FIXTURES_TESTS_OK" = "true" ] && echo "pass" || echo "**fail**") |"
+            echo "| \`cargo clippy --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/all-drivers -- -D warnings\` | $([ "$CLIPPY_OK" = "true" ] && echo "pass" || echo "**fail**") |"
+            echo "| MSRV checks (\`agents-hub\`, \`agents-hub-nshm\`) | $([ "$MSRV_OK" = "true" ] && echo "pass" || echo "**fail**") |"
             echo "| \`node tooling/ci/version-literals.mjs\` | $([ "$VERLINT_OK" = "true" ] && echo "pass" || echo "**fail**") |"
+            echo "| \`node tooling/ci/docs-drift.mjs\` | $([ "$DOCS_DRIFT_OK" = "true" ] && echo "pass" || echo "**fail**") |"
             echo "| \`node --test tooling/ci/sdk-updates.test.mjs\` | $([ "$SDK_TEST_OK" = "true" ] && echo "pass" || echo "**fail**") |"
             echo ""
             if [ "$ALL_OK" != "true" ]; then
               echo "> **Draft PR**: One or more verification checks failed. See the workflow run logs above for full diagnostics."
               echo ""
-              for log in cargo-update.log check-driver.log check-fixtures.log test-driver.log version-literals.log sdk-updates-test.log; do
+              for log in cargo-update.log check-driver.log check-fixtures.log test-driver.log fixtures-tests.log clippy.log msrv.log version-literals.log docs-drift.log sdk-updates-test.log; do
                 if [ -f "${RUNNER_TEMP}/${log}" ]; then
                   echo "<details><summary>${log} (last 40 lines)</summary>"
                   echo ""
