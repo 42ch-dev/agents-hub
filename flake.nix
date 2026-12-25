@@ -28,10 +28,15 @@
             export npm_config_globalconfig=/dev/null
             export NPM_CONFIG_USERCONFIG=/dev/null
             export NPM_CONFIG_GLOBALCONFIG=/dev/null
-            # Child environments are rebuilt with env -i and private HOME by
-            # the runner; no host npmrc, SSH agent or provider key is mounted.
+            # Fixed Rust/Node development shell for the real-binary matrix.
+            # It does not preinstall the 26 harness CLIs: the runner discovers
+            # harness binaries already present on the host or Nix profile and
+            # symlinks them into its private HOME. Child environments are
+            # rebuilt with env -i and private HOME; no host npmrc, SSH agent or
+            # provider key is mounted.
             unset SSH_AUTH_SOCK
             printf '%s\n' 'Run: bash scripts/real-binary-matrix.sh --mode container --matrix scripts/real-binary-matrix.json --output <file>'
+            printf '%s\n' 'Container mode uses harness binaries available on the host/Nix profile; it does not provision them.'
           '';
         };
       });

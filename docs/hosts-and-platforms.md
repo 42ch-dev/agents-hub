@@ -62,7 +62,15 @@ runtime discovery remain fail-closed (`UNTRUSTED_FILE`) and are a future follow-
 so Windows runtime sessions are not supported yet.
 
 Discovery scans the merged caller `PATH` (or an explicit `ProbeEnv` `PATH` override)
-in pure Rust and applies cross-platform `PathEnrichment`. Login-shell probing through
+in pure Rust and applies cross-platform `PathEnrichment`: heuristic directories are
+appended after the caller's `PATH`, while explicit `extra_dirs` are prepended before
+it. Heuristic candidates include home-managed tool directories, `VOLTA_HOME` or
+`NVM_DIR` paths, Nix profile directories (`~/.nix-profile/bin`,
+`~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`,
+`/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS
+`/etc/paths` plus sorted `/etc/paths.d/*` entries. `DiscoveryOptions` (`login_shell`,
+`extra_dirs`) and `AgentsHub::discover_with_options` (NSHM `hub.discover(options?)`)
+carry explicit overrides. Login-shell probing through
 `Discovery::run_with_login_shell` is an explicit opt-in. It probes `zsh`, `bash`, and
 `fish` with `/bin/sh` fallback in an isolated temporary `HOME`. Discovery runs no
 login shell by default and has no PowerShell or `cmd` probe. On Windows,
@@ -72,12 +80,18 @@ executable ACL trust is not implemented, so verification refuses with
 ### Optional Nix container-mode tooling
 
 `flake.nix` pins a fenix Rust `1.97.0` toolchain source and commits a `flake.lock`
-that locks its inputs. The dedicated off-PR `.github/workflows/nix.yml` workflow runs
-on pushes to `main`, the daily `schedule`, and `workflow_dispatch`; on `ubuntu-latest`
-it validates `nix flake metadata --no-update-lock-file --no-write-lock-file --json`
+that locks its inputs. Its devShell provides that Rust toolchain, Node, and basic
+POSIX/build tools (`bash`, `jq`, `pkg-config`, `openssl`, `coreutils`, `gnugrep`,
+`findutils`, `curl`, `gnutar`, `gzip`, `xz`) for the fixed Rust/Node development
+environment; it does **not** preinstall the 26 harness CLIs. The dedicated off-PR
+`.github/workflows/nix.yml` workflow runs on pushes to `main`, the daily `schedule`,
+and `workflow_dispatch`; on `ubuntu-latest` it validates
+`nix flake metadata --no-update-lock-file --no-write-lock-file --json`
 (with `git diff --exit-code flake.lock`), `nix flake check --no-build`, and
-the locked `nix develop` shell. The `container` mode of the real-binary matrix uses
-`nix develop` and remains optional tooling outside PR CI.
+the locked `nix develop` shell (`rustc --version && node --version`). The
+`container` mode of the real-binary matrix requires `nix develop` and discovers
+host/Nix-profile harness binaries through the runner's private symlink `HOME`; it
+remains optional tooling outside PR CI.
 
 ## Verification evidence
 
@@ -128,8 +142,30 @@ binding selector when more than one binding owns the active profile, per-binding
 `hostAuth` badges, the `PermissionMode::Default` (`default`) policy option alongside
 `denyAll` (default) and `allowAll`, and `outcome.usage` summaries. Sessions pass an
 explicit `timeoutMs` of `30_000` and have no request-level deadline field.
-Inspection uses `hub.inspectProfile(runtime, profile)` for capabilities, support
-levels, `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`.
+Inspection uses `hub.inspectProfileBinding(runtime, binding, profile)` (falling back
+to `hub.inspectProfile(runtime, profile)` when there is no selected binding or the
+selected binding is not a candidate of the Inspector profile) for
+capabilities, support levels, `supportsModelSelection`, `supportsModelProvider`,
+`supportsReasoningEffort`, `supportsServiceTier`, and `hostAuth`, and refreshes when
+the selected binding or profile changes. In Real `pure_reasoning` mode with a
+customizable catalog, Customize enables the `provider` and `modelId` overrides (Loopback
+stays locked); `agentic`/`structured_shot` provider override uses
+`effectiveProviderOverride`/`providerOverridePermitted` (independent of catalog tier
+and refusal, unknown ids and `harnessId` pass through, `"host_managed"` is omitted).
+The Provider & Models card does not fabricate an `UNSUPPORTED` refusal for skipped
+`session_advertised`/`unavailable` tiers (amber tier label; red only for a real
+`listModels` refusal), preserves observed `sessionAdvertisedModels`/`sessionCurrentModel`
+across session close (cleared only on host/runtime/mode switch or the Discovery-panel
+Refresh (`discover()`), not the Provider & Models catalog Refresh), and makes
+advertised models clickable: a click always fills the `modelId` override; unless a
+turn is sending, an open `acp` session also calls `session.setModel({ modelId })`, and
+an open `pi-rpc` session also calls `session.setModel({ provider, modelId })` when a
+trimmed provider override other than `"host_managed"` is present (PiRPC requires an
+explicit provider; otherwise the click fills the override only). A successful
+`setModel` updates the observed current model and clears `turnRefusal`. The Console adds
+editable `outputSchema` (must be a JSON object) and optional `instructions` inputs,
+renders `FrameView::Plan` frames, shows `promptDispatched` on refusals, and keeps
+`close-session` clickable while a turn is sending.
 
 The Provider & Models card consumes `AdaptationView.catalogTier` (`catalog`,
 `default_only`, `session_advertised`, `unavailable`) and `catalogReason` for its
@@ -183,9 +219,12 @@ warm across runs (`nsh` target directories and `~/.cache/nsh`) keyed by toolchai
 | `crates/agents-hub-loopback` | no (`publish = false`) | Test-only deterministic OpenAI and Anthropic loopback fixture crate. |
 
 Published packages contain no test-only Cargo feature, fixture binary, or mock
-driver. Development crates reach the kernel only through public extension points
-such as `Driver`, `AgentsHub::with_drivers`, `AgentsHub::register_driver`, manifest
-types, and `VerifiedRuntime::verify`.
+driver. `crates/agents-hub/Cargo.toml` uses an explicit `include` allowlist for the
+published package, so `examples/readonly_catalog.rs` (a QA-only example) and other
+untracked examples are excluded from the crate package while
+`examples/discover_and_run.rs` is included. Development crates reach the kernel only
+through public extension points such as `Driver`, `AgentsHub::with_drivers`,
+`AgentsHub::register_driver`, manifest types, and `VerifiedRuntime::verify`.
 
 ## Examples and fixtures
 
@@ -198,7 +237,7 @@ types, and `VerifiedRuntime::verify`.
 ## Known limitations and roadmap
 
 - **Local-only testing crate:** Native Shell testing helpers live in the non-published workspace crate `crates/agents-hub-dev` (`publish = false`); no standalone testing crate is published to crates.io.
-- **Optional Nix container tooling:** `flake.lock` is committed and the off-PR `nix.yml` workflow validates it; `nix develop` remains optional tooling outside PR CI. This does not affect crate publishing.
+- **Optional Nix container tooling:** `flake.lock` is committed and the off-PR `nix.yml` workflow validates it; `nix develop` provides pinned Rust/Node development tooling (not the harness CLIs) and remains optional tooling outside PR CI. This does not affect crate publishing.
 - **Windows runtime:** compilation and Win32 Job Object supervision/`Drop` reclaim are verified off-PR, but runtime sessions remain unsupported because ACL executable trust and discovery fail closed with `UNTRUSTED_FILE`.
 - **Dated verification:** installed-host observations and limits are recorded per date in [CHANGELOG.md](../CHANGELOG.md) rather than generalized as current guarantees.
 - **Terminal UI:** There is no PTY or TUI transport.

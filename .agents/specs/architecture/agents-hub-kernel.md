@@ -32,22 +32,33 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `AllowAll` and `Default`; NSHM literals are `denyAll`, `allowAll` and `default`,
   with no JavaScript permission callback. `Default` is accepted by every driver:
   ACP fails closed by selecting a reject option, or cancelling when no reject option
-  is offered; Codex sets `approval_policy: OnRequest` and declines or denies requests
-  under both `DenyAll` and `Default`; drivers without permission routing preserve
-  host/SDK default behavior. `SessionProfile` is
-  closed to `Agentic`,
-  `PureReasoning` and `StructuredShot`, with `SessionProfile::ALL` in that
-  order and stable snake_case literals `agentic`, `pure_reasoning` and
-  `structured_shot`. `ModelSelection` carries `model_id` and an optional `provider`
-  override id (`None` uses the runtime default provider; provider selection is not
-  gated by catalog `customizable`). `SessionOptions` carries
-  `profile`, `binding`, `permission_mode`, `cwd`, `timeout`, `model`, `resume` and
-  `mcp_servers`; `SessionOptions::new(cwd)` defaults to Agentic/DenyAll with no
-  explicit binding, timeout, model, resume token or MCP servers and complete
-  `with_*()` builders (including `with_binding`).
+  is offered; Codex sets `AskForApproval::Never` for `DenyAll` and
+  `AskForApproval::OnRequest` for `Default` and `AllowAll`, and sets
+  `ApprovalsReviewer::User` on thread start, resume and structured-shot turn start,
+  with only `AllowAll` accepting approval requests while `Default` declines or
+  denies them; Claude routes tool permission requests and denies them under
+  `DenyAll` and `Default` with the session permission policy reason (only `AllowAll`
+  allows); drivers without permission routing preserve host/SDK default behavior.
+  `SessionProfile` is closed to `Agentic`, `PureReasoning` and `StructuredShot`, with
+  `SessionProfile::ALL` in that order and stable snake_case literals `agentic`,
+  `pure_reasoning` and `structured_shot`. `ModelSelection` carries `model_id` and
+  optional `provider`, `reasoning_effort` and `service_tier` overrides (builders
+  `with_provider`, `with_reasoning_effort`, `with_service_tier`; omitted values use
+  runtime defaults; provider selection is not gated by catalog `customizable`).
+  `SessionOptions` carries `profile`, `binding`, `permission_mode`, `cwd`, `timeout`,
+  `model`, `resume` and `mcp_servers`; `SessionOptions::new(cwd)` defaults to
+  Agentic/DenyAll with no explicit binding, timeout, model, resume token or MCP
+  servers and complete `with_*()` builders (including `with_binding`).
   `SessionOptions.timeout` is the sole overall turn deadline.
-  `StructuredShotTask { prompt, output_schema }` is carried by
-  `TurnRequest::StructuredShot`; no per-task deadline field exists.
+  `StructuredShotTask { prompt, output_schema, instructions }` is carried by
+  `TurnRequest::StructuredShot`; `instructions: Option<String>` is built with
+  `with_instructions(Option<String>)`, and no per-task deadline field exists.
+  The `Session` trait exposes `id()` (`ses_…`), `capabilities()` (measured narrowed
+  capabilities), `advertised_models()` / `current_model()` (default `Ok(Vec::new())`
+  / `Ok(None)`), `set_model(selection)` (default `Err(UNSUPPORTED)`), and
+  `Refused.prompt_dispatched` (`bool`, `with_prompt_dispatched`). `Cleanup` has
+  `Done`, `Failed`, `Skipped` and `NotNeeded`; a lazy driver that never spawned a
+  process reports `NotNeeded` and still classifies as `Reclaimed`.
   `StructuredShotSupport { output_schema }` is the only StructuredShot-scoped
   support shape; `all(level)` sets that field and `is_supported()` checks only it.
   Public input and extension structs carrying `#[non_exhaustive]` provide `::new()`
@@ -63,20 +74,32 @@ fixture test plans and raw measurement logs live with the code or local evidence
 - **Manifest and discovery.** The embedded `harnesses.json` uses schema version 2:
   `Manifest { version: 2, entries: Vec<Entry> }`, ordered
   `bindings: Vec<ProfileBinding>`, optional host-level `catalog`, and
-  `Transport::{Acp, NativeSdk, Rpc, Headless}`. `Headless { protocol, args }`
-  compares identity by protocol while ignoring launch args. The built-in manifest
-  declares 26 hosts and 29 execution-profile bindings: 23 ACP, 3 native SDK, 2 RPC
-  and 1 headless. `dsh` declares ordered multi-binding routing with a primary
-  `native_sdk` (`dsh`) binding and an `acp` fallback (`--profile acp`). `omp` has
-  three bindings on one verified handle: ACP `agentic`, `omp-rpc` `pure_reasoning`,
-  and `omp-headless` `structured_shot`. Driver-owned
-  sealed flags are not carried in manifest bindings; binding `args` are extra
-  arguments appended after sealed args. Discovery spawns no login shell by default:
-  it scans the caller process `PATH` — or `ProbeEnv.env["PATH"]` when supplied — in
-  pure Rust with cross-platform `PathEnrichment` (`/usr/local/bin` and
-  `/usr/local/sbin` on Linux and macOS) and verifies the file trust chain of every
-  candidate. A login-shell probe exists only as an explicit opt-in, runs isolated
-  with a temporary `HOME`, and quotes the `fish` `set -gx PATH` list correctly.
+  `Transport::{Acp, NativeSdk, Rpc, Headless}`. `Entry` carries `id`, optional
+  `display_name`, optional `command`, `aliases`, ordered `bindings` and optional
+  `catalog`; the former dead `probe` field and `manifest::Probe`/`ProbeShell` types
+  are removed. `Headless { protocol, args }` compares identity by protocol while
+  ignoring launch args. The built-in manifest declares 26 hosts and 29
+  execution-profile bindings: 23 ACP, 3 native SDK, 2 RPC and 1 headless. `dsh`
+  declares ordered multi-binding routing with a primary `native_sdk` (`dsh`) binding
+  and an `acp` fallback (`--profile acp`). `omp` has three bindings on one verified
+  handle: ACP `agentic`, `omp-rpc` `pure_reasoning`, and `omp-headless`
+  `structured_shot`. Driver-owned sealed flags are not carried in manifest bindings;
+  binding `args` are extra arguments appended after sealed args. Discovery spawns no
+  login shell by default: it scans the caller process `PATH` — or
+  `ProbeEnv.env["PATH"]` when supplied — in pure Rust with cross-platform
+  `PathEnrichment` and verifies the file trust chain of every candidate. Heuristic
+  `PathEnrichment` directories are appended after the caller `PATH` while explicit
+  `extra_dirs` are prepended before it; candidates include `/usr/local/bin` and
+  `/usr/local/sbin` on Linux and macOS, home-managed tool directories, `VOLTA_HOME`
+  or `NVM_DIR` paths, Nix profile directories (`~/.nix-profile/bin`,
+  `~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`,
+  `/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS
+  `/etc/paths` plus sorted `/etc/paths.d/*` entries. `DiscoveryOptions` (`login_shell`,
+  `extra_dirs`; `::new()`, `with_login_shell`, `with_extra_dirs`) drives
+  `AgentsHub::discover_with_options`; `Discovery::run_with_login_shell` is the
+  explicit direct-manifest login-shell entry point. A
+  login-shell probe exists only as an explicit opt-in, runs isolated with a
+  temporary `HOME`, and quotes the `fish` `set -gx PATH` list correctly.
   `ProbeEnv::current()` and `AgentsHub::discover_default()` supply the caller
   environment. When an opt-in probe batch exceeds `ProbeEnv.deadline`, `run_batch`
   captures the `ReclaimProof` from process reclaim and records its cleanup/proof
@@ -90,7 +113,16 @@ fixture test plans and raw measurement logs live with the code or local evidence
   admission returns `UNSUPPORTED` without spawning; a missing-driver refusal names
   the Cargo feature that supplies one. `inspect_profile(runtime, profile)` and
   `inspect_profile_binding(runtime, binding_id, profile)` return one unified
-  `ProfileBindingAdaptation` row (NSHM `inspectProfile` delegates directly to Rust).
+  `ProfileBindingAdaptation` row (NSHM `inspectProfile` / `inspectProfileBinding`
+  delegate directly to Rust). `probe_for_binding(runtime, binding_id, profile)`
+  selects the named binding for the handshake and records `host_auth` for that
+  binding (`probe_for` keeps first-runnable-binding behavior). `Session::set_model`
+  switches an open session in place through `validate_model_switch`; ACP rejects
+  `provider` and `service_tier` with `UNSUPPORTED`, rejects a switch during an active
+  turn with `INVALID_INPUT`, and requires an advertised thought-level option for
+  `reasoning_effort`; PiRPC requires an explicit `provider` (`INVALID_INPUT` when
+  missing) and rejects `reasoning_effort`/`service_tier` with `UNSUPPORTED`; other
+  built-in drivers return `UNSUPPORTED`.
   `run_once` (NSHM `runOnce`, returning `RunOnceResultView { outcome, proof }`)
   opens a session, runs one turn, and always closes it. `supported_profiles(runtime)` reports only
   verified binding profiles admitted by registered drivers in `SessionProfile::ALL`
@@ -123,6 +155,19 @@ fixture test plans and raw measurement logs live with the code or local evidence
   and `false` for `omp-rpc`. `supports_model_provider()` is `true` for `codex`,
   `dsh`, `omp-structured-shot` and `pi-rpc`; a driver that cannot carry a provider
   override refuses `provider: Some(_)` with `UNSUPPORTED` instead of ignoring it.
+  `supports_reasoning_effort()` is `true` for `acp`, `claude`, `codex`, `dsh` and
+  `omp-structured-shot`, and `supports_service_tier()` is `true` for `codex` only;
+  both flags project onto `ProfileBindingAdaptation` and `ProfileBindingView` as
+  `supports_reasoning_effort`/`supportsReasoningEffort` and
+  `supports_service_tier`/`supportsServiceTier`, and unsupported overrides return
+  `UNSUPPORTED` before spawn while values failing `safe_catalog_name` return
+  `INVALID_INPUT`. Codex maps JSON-RPC `-32602` (`InvalidParams`) structured-schema
+  rejections to `INVALID_INPUT`. StructuredShot `instructions` are supported by
+  `omp-structured-shot` and `claude` through the sealed `--system-prompt` argument
+  per ephemeral process and by `codex` through an ephemeral per-turn thread with
+  `developer_instructions`. `AcpDriver` accepts no catalog source and exposes no
+  `list_models` (`listModels: no`); ACP open-session model listing is the
+  session-advertised path.
   Each `ProfileBindingAdaptation` carries `supports_model_selection`,
   `supports_model_provider` and `host_auth`; NSHM projects them as
   `ProfileBindingView.supportsModelSelection`, `supportsModelProvider` and
@@ -253,17 +298,30 @@ fixture test plans and raw measurement logs live with the code or local evidence
   equal `support().to_capabilities()`, and handshake-derived probes narrow only
   unconfirmed `Supported` levels. `PureReasoningSupport { zero_tool_seal,
   destination_attestation }` remains separate.
-- **NSHM surface.** `agents-hub-nshm` exposes only `AgentsHub` and `Session` plus
-  opaque DTOs. `SessionProfileView` is `agentic | pure_reasoning |
-  structured_shot`; `StructuredShotSupportView` has only `outputSchema`.
+- **NSHM surface.** `agents-hub-nshm` targets Native Shell 0.10 over `nsh-core`
+  0.11.0 and exposes only `AgentsHub` and `Session` plus opaque DTOs.
+  `SessionProfileView` is `agentic | pure_reasoning | structured_shot`;
+  `StructuredShotSupportView` has only `outputSchema`. Closed enums are generated
+  as TypeScript string-literal unions (`PropEnum`): `SessionProfileView`,
+  `AdaptationStatus`, `AdaptationReason`, `DriverId`, `CatalogSource`, `CatalogTier`,
+  `CatalogReason`, `ProviderKind`, `HostAuthStatus`, `CapabilitySupport`,
+  `PermissionMode`, `StopReason`, `ReclaimReason`, `LeaderExit`, `TreeExit`,
+  `AbortObservation`, `Cleanup` (including `"not_needed"`), `ReclaimClass` and
+  `RefusalCode` (including `"HANDLE_CLOSED"`). `McpServerView` is a tagged
+  discriminated union on `transport` (`stdio` with `name`/`program`/`args`/`envKeys`,
+  `http` and `sse` with `name`/`url`), not an interface.
   `ProfileBindingView` exposes `binding`, `profile`, `status`, `reason`, `driver`,
-  `capabilities`, `supportsModelSelection`, `supportsModelProvider`, `support`,
+  `capabilities`, `supportsModelSelection`, `supportsModelProvider`,
+  `supportsReasoningEffort`, `supportsServiceTier`, `support`,
   `pureReasoningSupport`, `structuredShotSupport` and `hostAuth`; `ProbeView`
   exposes `hostAuth` as well. `ContractView` adds optional `binding` for explicit
-  multi-binding selection. `hub.inspectProfile(runtime, profile)` delegates directly
-  to Rust `AgentsHub::inspect_profile` and returns one unified binding row;
-  `hub.runOnce(runtime, contract, request, onFrame?)` returns `RunOnceResultView
-  { outcome, proof }` and always closes the session.
+  multi-binding selection, and `ModelSelectionView` carries `modelId`, `provider?`,
+  `reasoningEffort?` and `serviceTier?`. `hub.discover(options?)` accepts optional
+  `DiscoveryOptionsView { loginShell?, extraDirs? }`; `hub.inspectProfileBinding`
+  and `hub.probeForBinding` select a named binding; `hub.inspectProfile(runtime,
+  profile)` and `hub.probeFor` delegate directly to Rust and keep first-runnable
+  binding behavior; `hub.runOnce(runtime, contract, request, onFrame?)` returns
+  `RunOnceResultView { outcome, proof }` and always closes the session.
   `hub.supportedProfiles` is not a method: `DiscoveryView.adaptations` carries
   `supportedProfiles`, `profileBindings`, `catalogAvailable`, `catalogSource`,
   `catalogTier` (one of `catalog`, `default_only`, `session_advertised`, `unavailable`)
@@ -272,22 +330,42 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `ModelCatalogView` exposes `providers`, `source`, `customizable`, `readonlyReason`,
   `harnessId`, `defaultProvider`, `defaultModel` and `droppedCount`; `ProviderView`
   exposes `kind` (`"real" | "host_managed"`) and `ModelView` exposes rich metadata
-  fields alongside `modelId`. `Session.advertisedModels()` returns `ModelView[]`
-  and `Session.currentModel()` returns `ModelView | null` (rejecting on session
-  read refusal or disposal).
+  fields alongside `modelId`. `Session.advertisedModels()` returns `ModelView[]`,
+  `Session.currentModel()` returns `ModelView | null`, and `Session.setModel(selection)`
+  switches the open session in place (ACP/PiRPC; other drivers return `UNSUPPORTED`);
+  all fail with `HANDLE_CLOSED` after disposal (async methods reject; synchronous
+  methods throw). `Session.id()` returns the opaque
+  `ses_…` handle and `Session.capabilities()` returns the measured narrowed
+  `CapabilityView`. `FrameView` is a tagged union with `"text"`, `"thought"`,
+  `"tool_call"`, `"tool_call_update"`, `"status"` and `"plan"` (the last carries
+  `seq` and sanitized `text`). `RefusalView` and refusal-shaped errors carry
+  `promptDispatched: boolean`; `AgentsHub.parseRefusal` preserves it and defaults
+  plain `{ code, message }` objects to `false`. `AcpAgentSpecView.argv` is optional
+  and defaults to an empty list.
   `PermissionMode` is `denyAll | allowAll | default`. `TurnRequestView` accepts
   `profile?`, `consent?`, `prompt`, `outputSchema?` and `instructions?` with no
-  deadline field; `structured_shot` rejects `consent` and `instructions`; an
-  omitted `profile` means the session's bound profile. `instructions` (native
-  `PureReasoning::with_instructions`) applies only to `pure_reasoning`: omitted
-  or `null` sends an empty wire string (`""`), while passing it on `agentic` or
-  `structured_shot` returns `INVALID_INPUT`. `session.turn(request, onFrame?)` has
-  an optional frame callback;
+  deadline field; `structured_shot` rejects `consent` only; an omitted `profile`
+  means the session's bound profile. `instructions` applies to `pure_reasoning`
+  and `structured_shot`: on `pure_reasoning` omitted or `null` sends an empty wire
+  string (`""`), and passing it on `agentic` returns `INVALID_INPUT`. On
+  `structured_shot`, `omp-structured-shot` and `claude` pass `instructions` as the
+  sealed `--system-prompt` argument for each ephemeral process and `codex` starts
+  an ephemeral per-turn thread with `developer_instructions`. Codex maps JSON-RPC
+  `-32602` (`InvalidParams`) structured-schema rejections to `INVALID_INPUT`.
+  Portable `outputSchema` values stay in the strict-object JSON Schema subset:
+  `type: "object"`, `additionalProperties: false`, all properties in `required`,
+  nullable fields as `["<type>", "null"]`, and no `oneOf` + `const` discriminator
+  idioms; there are no per-keyword schema dialect capability flags.
+  `session.turn(request, onFrame?)` has an optional frame callback;
   `TurnOutcomeView.usage` is exposed; failed turns reject rather than projecting
   `stop: "refused"`. `AgentsHub.parseRefusal` returns `null` for a plain `Error`, a
   `TypeError`, `null` or an object without string `code` and `message`.
   `AgentsHub.ack` and `acked` do not exist. `registerAcpAgent` takes `id`,
-  `program`, `argv` and optional `clientInfo` with no `env_keys` field. Frames stay
+  `program`, optional `argv` (defaults to an empty list) and optional `clientInfo`
+  with no `env_keys` field. There is deliberately no duplicate `exactDestination`
+  boolean: a Tier-1 exact destination requires
+  `pureReasoningSupport.destinationAttestation === "supported"`,
+  `provider.kind === "real"`, and non-empty `api`/`baseUrl`. Frames stay
   FIFO with per-turn sequence numbers and bounded delivery (a per-turn frame and
   byte budget). Opaque metadata (tool-call ids, status) is validated and
   sanitized; model `Text`/`Thought`/`StructuredShot` payloads, tool names and tool
@@ -374,9 +452,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `UNSUPPORTED` unless the driver's `support().resume` / `support().mcp_injection`
   is `Supported`; `PermissionMode::AllowAll` on an agentic session requires
   `permission_policy`, and `PermissionMode::Default` is accepted for every profile;
-  ACP fails closed by rejecting or cancelling, Codex declines or denies requests under
-  both `DenyAll` and `Default`, and drivers without permission routing preserve
-  host/SDK default behavior; requested servers live
+  ACP fails closed by rejecting or cancelling; Codex sets `AskForApproval::Never`
+  under `DenyAll` and `AskForApproval::OnRequest` under `Default`/`AllowAll` with
+  `ApprovalsReviewer::User`, accepting only `AllowAll`; Claude routes tool
+  permission requests and denies them under `DenyAll`/`Default`; drivers without
+  permission routing preserve host/SDK default behavior; requested servers live
   only in `SessionOptions.mcp_servers`; there is no second session contract.
   Refusal messages and source chains never retain raw peer or SDK error values
   that could echo tokens or MCP config. MCP specs and NSHM views carry key names
@@ -409,8 +489,15 @@ fixture test plans and raw measurement logs live with the code or local evidence
   only the final valid yield from outer `details.status: "success"` with terminal
   `details.data`, returns data verbatim without reclassifying inner `status`,
   maps exit status deterministically, drains/sanitizes stderr, and proves reclaim
-  on success, refusal, cancellation, timeout and close. `omp-structured-shot` is
-  Experimental in every kernel-owned surface; Experimental is not a support level.
+  on success, refusal, cancellation, timeout and close. Optional `instructions`
+  are passed as the sealed `--system-prompt` argument by `omp-structured-shot` and
+  `claude`, and as an ephemeral per-turn thread's `developer_instructions` by
+  `codex`; Codex maps JSON-RPC `-32602` structured-schema rejections to
+  `INVALID_INPUT`, and portable `outputSchema` values stay in the strict-object
+  JSON Schema subset (`type: "object"`, `additionalProperties: false`, all
+  properties in `required`, nullable `["<type>", "null"]`, no `oneOf` + `const`).
+  `omp-structured-shot` is Experimental in every kernel-owned surface; Experimental
+  is not a support level.
 - **Cross-mode model selection.** `SessionOptions.model` and NSHM
   `ContractView.model` are admitted on both `Agentic` and `StructuredShot`
   sessions, rejected with `INVALID_INPUT` on `PureReasoning`, and gated by
@@ -440,10 +527,17 @@ fixture test plans and raw measurement logs live with the code or local evidence
   admission is decoupled from `ModelCatalog.customizable`, while workbench
   `api`/`baseUrl` overrides stay gated
   by `customizable && customize()`.
+  `ModelSelection.reasoning_effort`/`service_tier` overrides require
+  `Driver::supports_reasoning_effort()` (`acp`, `claude`, `codex`, `dsh`,
+  `omp-structured-shot`) or `Driver::supports_service_tier()` (`codex` only), and
   `ProfileBindingAdaptation`/`ProfileBindingView` carry
-  `supports_model_selection`/`supportsModelSelection` and
-  `supports_model_provider`/`supportsModelProvider`; consumers read those flags
-  rather than guessing from driver names.
+  `supports_model_selection`/`supportsModelSelection`,
+  `supports_model_provider`/`supportsModelProvider`,
+  `supports_reasoning_effort`/`supportsReasoningEffort` and
+  `supports_service_tier`/`supportsServiceTier`; consumers read those flags rather
+  than guessing from driver names. `Session::set_model` is validated by
+  `validate_model_switch` (`INVALID_INPUT` when a field fails `safe_catalog_name`)
+  and switches only `acp` and `pi-rpc`; other drivers return `UNSUPPORTED`.
 - **Zero kernel credential handling and caller-environment inheritance.** No
   production spawn calls `env_clear()` or filters names through an allowlist; a
   variable set only in the parent environment reaches every production driver
@@ -567,9 +661,12 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `readonly_reason::HOST_MANAGED_DESTINATION` (`host_managed_destination`), while
   `real` recipes return `ModelCatalog::customizable`. `ModelCatalog` carries
   `harness_id` (set by hub `list_models` to the manifest entry id), `default_provider`,
-  `default_model` and `dropped_count`. `ModelCatalog::sanitized` filters unsafe
-  provider, model, API and URL strings before NSHM (keeping a valid gateway path and
-  query in a safe base URL); `safe_catalog_*` helpers are crate-private. Sanitization
+  `default_model` and `dropped_count`. `ModelCatalog::sanitized()` is the single sanitize authority: drivers sanitize
+  their own catalogs through it, so a direct `Driver::list_models` call returns a
+  truthful `dropped_count`, and `AgentsHub::list_models` sets `harness_id` and
+  sanitizes again idempotently. It filters unsafe provider, model, API and URL
+  strings before NSHM (keeping a valid gateway path and query in a safe base URL);
+  `safe_catalog_*` helpers are crate-private. Sanitization
   drops unsafe or kind-mismatched providers (`Real` cannot use id `host_managed`;
   `HostManaged` must use id `host_managed`) and providers with empty model lists,
   clears unsafe optional display strings to `None`, forces `HostManaged`
@@ -578,10 +675,13 @@ fixture test plans and raw measurement logs live with the code or local evidence
   (falling back to a surviving `Real` `is_default` provider, else `None`) and
   `default_model` only for a surviving model (falling back to a surviving
   `is_default` model, else `None`), and reports only the `dropped_count` count (no
-  dropped names or values). `Session::advertised_models` (default `Ok(Vec::new())`)
-  and `Session::current_model` (default `Ok(None)`) read open-session model
-  listings independently of headless `list_models`; NSHM projects them as
-  `session.advertisedModels()` and `session.currentModel()`. Codex
+  dropped names or values). `Session::advertised_models` (default `Ok(Vec::new())`), `Session::current_model`
+  (default `Ok(None)`) and `Session::set_model` (default `Err(UNSUPPORTED)`) read
+  and switch open-session models independently of headless `list_models`; NSHM
+  projects them as `session.advertisedModels()`, `session.currentModel()` and
+  `session.setModel()`. `Refused.prompt_dispatched` (NSHM `promptDispatched`) is
+  `true` only after prompt bytes are written or sent, and `Cleanup::NotNeeded`
+  (NSHM `"not_needed"`) covers lazy drivers that never spawned a process. Codex
   `codex_model_list` reads `modelProvider/list` plus paginated `model/list`, with a
   `-32601` fallback to `config/read`; provider IDs come from the host and no synthetic
   `codex` provider is emitted.
@@ -663,18 +763,28 @@ fixture test plans and raw measurement logs live with the code or local evidence
   ACP `env_keys`, `VerifiedRuntime.env_keys`, `RpcWriteObservation`,
   `RpcWriteView`, `dsh_monotonic_ns`, `with_catalog_home`, `DshTimeouts.admission`,
   `CatalogSource::{Fixture, DshDriverProfile}`, `readonly_reason::FIXTURE_MANAGED_DESTINATION`,
-  `AgentsHub.ack`/`acked` and the NSHM fixture/latency surface do not exist. No
-  public `open_raw` remains on `Driver`; custom drivers use `open_bounded`.
+  `AgentsHub.ack`/`acked`, `manifest::Entry.probe`, `manifest::Probe`,
+  `manifest::ProbeShell`, `AcpDriver::supports_catalog`/`AcpDriver::list_models`,
+  and the NSHM fixture/latency surface do not exist. No public `open_raw` remains on
+  `Driver`; custom drivers use `open_bounded`. `crates/agents-hub/Cargo.toml` uses an
+  explicit package `include` allowlist, so `examples/readonly_catalog.rs` is excluded
+  from the published package while `examples/discover_and_run.rs` is included.
 - Every catalog CLI exit path evaluates its `ReclaimProof`; a failed proof takes
   precedence while retaining the primary refusal as its cause.
 - Shared convenience APIs include `ProbeEnv::current()`, `discover_default()`,
+  `discover_with_options()` / `DiscoveryOptions`, `PathEnrichment` (append heuristic
+  dirs, prepend explicit `extra_dirs`), `probe_for_binding`,
   `Destination::from_model_info`, `FrameSink` implementations for closures, `()`,
   `Vec`, `Mutex<Vec<_>>` and `Arc<Mutex<Vec<_>>>`, optional `onFrame`, `binding`,
   and `profile` on NSHM turn/open requests, `TurnOutcomeView.usage`,
   `AgentsHub::inspect_profile`, `AgentsHub::inspect_profile_binding`,
   `AgentsHub::run_once` / NSHM `runOnce`, `AgentsHub::host_auth_status_for`,
-  `AgentsHub::host_auth_status_for_binding`, and `PermissionMode::Default` enforced
-  by every driver.
+  `AgentsHub::host_auth_status_for_binding`, `Session::set_model`, `Session::id`,
+  `Session::capabilities`, `Refused.prompt_dispatched`, `Cleanup::NotNeeded`,
+  NSHM `discover(options?)`, `probeForBinding`, `inspectProfileBinding`,
+  `Session.setModel` / `id()` / `capabilities()`, `promptDispatched`, `FrameView`
+  `"plan"`, `McpServerView` tagged union, `PropEnum` unions, `HANDLE_CLOSED`, and
+  `PermissionMode::Default` enforced by every driver.
 - **Release changelog and CI hygiene.** `cliff.toml` and
   `tooling/release/render-changelog.mjs` emit PR-linked (`/pull/`) changelogs with
   normalized spacing, filtered internal/test-exception noise, and preserved SDK
@@ -707,9 +817,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
 ## Change obligations
 
 - Any change to `SessionProfile`, `StructuredShotTask`, `StructuredShotSupport`,
-  `TurnRequest`, `ProbeReport`, `ProfileBindingAdaptation`, `HostAuthStatus` or
-  NSHM DTOs/generated hub methods updates this page, declarations, parity/boundary
-  tests, public docs and docs-drift guards in the same change.
+  `TurnRequest`, `ProbeReport`, `ProfileBindingAdaptation`, `HostAuthStatus`,
+  `ModelSelection`, `Session::set_model`, `Refused.prompt_dispatched`,
+  `Cleanup::NotNeeded`, `DiscoveryOptions` or NSHM DTOs/generated hub methods
+  updates this page, declarations, parity/boundary tests, public docs and
+  docs-drift guards in the same change.
 - Adding or changing a driver updates feature wiring, capability and support
   declarations, `supported_profiles()`, manifest bindings, fixture evidence,
   conformance handling, public docs and this page. A `Supported` level requires
@@ -722,7 +834,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
 - Changing catalog recipes (`CatalogSource`, `CliRecipe` or `CatalogBinding.recipes`),
   `CatalogTier`/`CatalogReason`, `ProviderKind`, `ModelCatalog`/`ProviderInfo`/
   `ModelInfo` fields or sanitization, `Driver::supports_catalog`/`list_models` or
-  `Session::advertised_models`/`current_model` (and their NSHM projections) updates
+  `Session::advertised_models`/`current_model`/`set_model` (and their NSHM projections) updates
   the host catalog table, catalog refusal message contract, public docs, crate
   READMEs, Workbench spec if the UI consumes the change, docs-drift guard and this
   page. Dependency and toolchain pins remain in

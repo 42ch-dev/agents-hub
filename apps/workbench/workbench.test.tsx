@@ -66,7 +66,7 @@ import {
   catalogTierLabel,
   providerKindLabel,
 } from "./src/helpers/capabilities";
-import { filteredCatalogProviderEntries } from "./src/helpers/format";
+import { filteredCatalogProviderEntries, frameDetail } from "./src/helpers/format";
 import {
   EMPTY_CATALOG,
   FIXTURE_RUNTIME,
@@ -1519,8 +1519,125 @@ test("refused session close keeps the session open and retry succeeds", async ()
   expect(store.closeRefusal()).toBe(null);
   expect(store.closing()).toBe(false);
   expect(store.reclaim()).toEqual(RECLAIM_PROOF);
-  expect(store.sessionAdvertisedModels()).toEqual([]);
-  expect(store.sessionCurrentModel()).toBe(null);
+  expect(store.sessionAdvertisedModels().map((model) => model.modelId)).toEqual(["sess-model"]);
+  expect(store.sessionCurrentModel()?.modelId).toBe("sess-model");
+  store.dispose();
+});
+
+test("refused close during sending preserves turn state, frames and outcome", async () => {
+  const turnGate = deferred<void>();
+  const cancelGate = deferred<void>();
+  let closeAttempts = 0;
+  const session: FakeSession = {
+    turn: async (_request, onFrame) => {
+      onFrame?.({ kind: "text", seq: 1, delta: "before close" });
+      await turnGate.promise;
+      onFrame?.({ kind: "text", seq: 2, delta: "after close refusal" });
+      return { stop: { reason: "end_turn" }, usage: null };
+    },
+    cancel: () => cancelGate.promise,
+    close: async () => {
+      closeAttempts += 1;
+      if (closeAttempts === 1) {
+        throw { code: "RECLAIM_UNVERIFIED", message: "reclaim could not be proven" };
+      }
+      return RECLAIM_PROOF;
+    },
+  };
+  const store = createStore(async () =>
+    fakeHub(readyDiscovery(), { openSession: async () => session }),
+  );
+  store.chooseMode("loopback");
+  await store.discover();
+  await settle();
+  await store.openSession();
+  expect(store.sessionOpen()).toBe(true);
+
+  const turnRun = store.sendPrompt();
+  expect(store.sending()).toBe(true);
+  expect(store.frames().length).toBe(1);
+
+  const cancelRun = store.cancelTurn();
+  expect(store.cancelling()).toBe(true);
+
+  const closeRun = store.closeSession();
+  expect(store.closing()).toBe(true);
+  expect(store.sending()).toBe(true);
+  expect(store.cancelling()).toBe(true);
+  await closeRun;
+
+  expect(closeAttempts).toBe(1);
+  expect(store.closeRefusal()?.code).toBe("RECLAIM_UNVERIFIED");
+  expect(store.sessionOpen()).toBe(true);
+  expect(store.sessionInfo()).not.toBe(null);
+  expect(store.closing()).toBe(false);
+  expect(store.sending()).toBe(true);
+  expect(store.cancelling()).toBe(true);
+  expect(store.frames().length).toBe(1);
+  expect(store.outcome()).toBe(null);
+  expect(store.turnRefusal()).toBe(null);
+
+  cancelGate.resolve();
+  await cancelRun;
+  expect(store.cancelling()).toBe(false);
+  expect(store.sending()).toBe(true);
+
+  turnGate.resolve();
+  await turnRun;
+  expect(store.sending()).toBe(false);
+  expect(store.sessionOpen()).toBe(true);
+  expect(store.frames().length).toBe(2);
+  expect(store.frames()[1]).toEqual({ kind: "text", seq: 2, delta: "after close refusal" });
+  expect(store.outcome()?.stop.reason).toBe("end_turn");
+  expect(store.turnRefusal()).toBe(null);
+
+  await store.closeSession();
+  expect(closeAttempts).toBe(2);
+  expect(store.sessionOpen()).toBe(false);
+  expect(store.closeRefusal()).toBe(null);
+  store.dispose();
+});
+
+test("successful close during sending clears sending and ignores late turn settlement", async () => {
+  const turnGate = deferred<void>();
+  const closeGate = deferred<ReclaimProofView>();
+  const session: FakeSession = {
+    turn: async (_request, onFrame) => {
+      onFrame?.({ kind: "text", seq: 1, delta: "in flight" });
+      await turnGate.promise;
+      onFrame?.({ kind: "text", seq: 2, delta: "late frame" });
+      return { stop: { reason: "end_turn" }, usage: null };
+    },
+    close: () => closeGate.promise,
+  };
+  const store = createStore(async () =>
+    fakeHub(readyDiscovery(), { openSession: async () => session }),
+  );
+  store.chooseMode("loopback");
+  await store.discover();
+  await settle();
+  await store.openSession();
+
+  const turnRun = store.sendPrompt();
+  expect(store.sending()).toBe(true);
+  const closingRun = store.closeSession();
+  expect(store.closing()).toBe(true);
+  expect(store.sending()).toBe(true);
+
+  closeGate.resolve(RECLAIM_PROOF);
+  await closingRun;
+  expect(store.sessionOpen()).toBe(false);
+  expect(store.sessionInfo()).toBe(null);
+  expect(store.sending()).toBe(false);
+  expect(store.cancelling()).toBe(false);
+  expect(store.closing()).toBe(false);
+  expect(store.reclaim()).toEqual(RECLAIM_PROOF);
+
+  turnGate.resolve();
+  await turnRun;
+  expect(store.sending()).toBe(false);
+  expect(store.outcome()).toBe(null);
+  expect(store.frames().length).toBe(1);
   store.dispose();
 });
 
@@ -4291,7 +4408,7 @@ test("catalogAvailable false on non-default_only tiers skips listModels spawn an
   await settle();
   expect(listModelsCalls).toBe(0);
   expect(store.catalog()).toBe(null);
-  expect(store.catalogRefusal()?.code).toBe("UNSUPPORTED");
+  expect(store.catalogRefusal()).toBe(null);
   expect(store.catalogLoading()).toBe(false);
 
   // Console profile is agentic (permissionPolicy: true), Inspector filter is pure_reasoning (permissionPolicy: false).
@@ -4742,6 +4859,15 @@ test("Inspector binding metadata follows the Console binding selector", async ()
       "binding: beta · profile: agentic · driver: codex",
     { timeout: 5_000 },
   );
+  expect(app.accessibility("id:inspector-flag-model-selection")?.name).toBe(
+    "Model selection: Supported",
+  );
+  expect(app.accessibility("id:inspector-flag-model-provider")?.name).toBe(
+    "Model provider: Supported",
+  );
+  expect(app.shows("id:inspector-flag-reasoning-effort")).toBe(true);
+  expect(app.shows("id:inspector-flag-service-tier")).toBe(true);
+  expect(app.accessibility("id:inspector-active-host-auth")?.name).toBe("host auth: ready");
   // Switching the Inspector profile filter must not reuse a Console binding id from another profile.
   await app.press("id:profile-filter-pure_reasoning");
   await app.waitUntil(
@@ -4779,7 +4905,11 @@ test("Console model override note is gated on active runtime and enabled console
 
 test("Console model override note stays visible when the catalog is unsupported", async () => {
   const app = await launchHarness("console-note-unsupported");
-  await app.waitFor("id:catalog-unsupported", { timeout: 30_000 });
+  await app.waitFor("id:catalog-status", { timeout: 30_000 });
+  await app.waitUntil(() => app.accessibility("id:catalog-status")?.name === "Unavailable", {
+    timeout: 15_000,
+  });
+  expect(app.shows("id:catalog-unsupported")).toBe(false);
   expect(app.shows("id:model-override-note")).toBe(true);
   expect(app.accessibility("id:model-override-note")?.name).toBe(
     "Model override: unset (runtime default)",
@@ -4870,7 +5000,7 @@ test("manual modelId and provider overrides stay decoupled and follow supportsMo
         }
         if (mode === "unsupported-skip") {
           expect(listModelsCalls).toBe(0);
-          expect(store.catalogRefusal()?.code).toBe("UNSUPPORTED");
+          expect(store.catalogRefusal()).toBe(null);
         } else if (mode === "unsupported-refusal") {
           expect(store.catalogRefusal()?.code).toBe("UNSUPPORTED");
         }
@@ -5138,7 +5268,8 @@ test("api and baseUrl overrides stay gated on customizable && customize in real 
 test("manual override UI without catalog and under UNSUPPORTED shows manual source and note", async () => {
   const app = await launchHarness("manual-override-no-catalog");
   await app.waitFor("id:consent-modelId", { timeout: 30_000 });
-  await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
+  expect(app.accessibility("id:catalog-status")?.name).toBe("Unavailable");
+  expect(app.shows("id:catalog-unsupported")).toBe(false);
   expect(app.enabled("id:consent-modelId")).toBe(true);
   expect(app.shows("id:consent-provider")).toBe(true);
   expect(app.enabled("id:consent-provider")).toBe(true);
@@ -5193,7 +5324,11 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
   await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
 
   const refusedApp = await launchHarness("manual-override-unsupported");
-  await refusedApp.waitFor("id:catalog-unsupported", { timeout: 30_000 });
+  await refusedApp.waitFor("id:catalog-status", { timeout: 30_000 });
+  await refusedApp.waitUntil(() => refusedApp.accessibility("id:catalog-status")?.name === "Unavailable", {
+    timeout: 15_000,
+  });
+  expect(refusedApp.shows("id:catalog-unsupported")).toBe(false);
   await refusedApp.waitFor("id:consent-modelId", { timeout: 15_000 });
   expect(refusedApp.enabled("id:consent-modelId")).toBe(true);
   expect(refusedApp.viewStyle("id:catalog-card")?.opacity ?? 1).toBe(1);
@@ -5479,13 +5614,13 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
       {
         runtime: "opencode",
         tier: "Session-advertised",
-        status: "Unsupported",
+        status: "Session-advertised",
         reason: "Catalog driver is not registered in this build.",
       },
       {
         runtime: "pi",
         tier: "Unavailable",
-        status: "Unsupported",
+        status: "Unavailable",
         reason: "This catalog source is not supported by the driver.",
       },
       {
@@ -5497,11 +5632,10 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
       {
         runtime: "claude",
         tier: "Unavailable",
-        status: "Unsupported",
+        status: "Unavailable",
         reason: "The runtime protocol has no model listing method.",
       },
     ];
-    // Non-default_only catalogAvailable:false tiers record an UNSUPPORTED refusal, which outranks tier on the badge.
     for (const row of expectedRows) {
       await app.press(`id:runtime-${row.runtime}`);
       await app.waitUntil(
@@ -5548,7 +5682,7 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
     expect(app.accessibility("id:catalog-reason")?.name).toBe("此绑定未配置目录读取配方。");
     await app.press("id:runtime-claude");
     await app.waitUntil(
-      () => app.accessibility("id:catalog-status")?.name === "不支持",
+      () => app.accessibility("id:catalog-status")?.name === "不可用",
       { timeout: 5_000 },
     );
   } finally {
@@ -5559,7 +5693,10 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
 test("Inspector renders default model, catalog tier and session advertised/current models", async () => {
   const app = await launchHarness("inspector-session-models");
   await app.waitFor("id:inspector-catalog-tier", { timeout: 30_000 });
-  await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
+  await app.waitUntil(() => app.accessibility("id:catalog-status")?.name === "Session-advertised", {
+    timeout: 15_000,
+  });
+  expect(app.shows("id:catalog-unsupported")).toBe(false);
   expect(app.shows("id:catalog-source")).toBe(false);
   expect(app.accessibility("id:inspector-catalog-tier")?.name).toBe(
     "Catalog tier: Session-advertised",
@@ -5578,5 +5715,677 @@ test("Inspector renders default model, catalog tier and session advertised/curre
 
   await app.press("id:close-session");
   await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
-  expect(app.shows("id:inspector-session-models")).toBe(false);
+  expect(app.shows("id:inspector-session-models")).toBe(true);
+});
+
+test("track4 Real pure_reasoning Customize edits provider/modelId and Loopback stays locked", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c1", entry: "omp" };
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("omp", {
+        supportedProfiles: ["pure_reasoning"],
+        catalogAvailable: true,
+        catalogSource: "omp_rpc_available_models",
+        catalogTier: "catalog",
+        profileBindings: [
+          makeBinding("omp", "pure_reasoning", {
+            supportsModelSelection: false,
+            supportsModelProvider: false,
+          }),
+        ],
+      }),
+    ],
+    spellings: [{ spelling: "omp", entry: "omp" }],
+  };
+  const requests: Record<string, unknown>[] = [];
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      catalog: makeCatalog({
+        customizable: true,
+        readonlyReason: null,
+        harnessId: "omp",
+        providers: [
+          makeProvider({
+            id: "real-pool",
+            kind: "real",
+            models: [makeModel({ modelId: "catalog-model" })],
+          }),
+        ],
+      }),
+      openSession: async () => ({
+        turn: async (request) => {
+          requests.push(request as Record<string, unknown>);
+          return { stop: { reason: "end_turn" } };
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle();
+  store.setProfile("pure_reasoning");
+  expect(store.mode()).toBe("real");
+  expect(store.destinationFieldEditable("provider")).toBe(false);
+  expect(store.destinationFieldEditable("modelId")).toBe(false);
+
+  store.toggleCustomize();
+  expect(store.customize()).toBe(true);
+  expect(store.destinationFieldEditable("provider")).toBe(true);
+  expect(store.destinationFieldEditable("modelId")).toBe(true);
+  store.editDestination("provider", "custom-provider");
+  store.editDestination("modelId", "custom-model");
+  expect(store.effectiveConsent().provider).toBe("custom-provider");
+  expect(store.effectiveConsent().modelId).toBe("custom-model");
+
+  store.instructions.set("Be concise");
+  await store.openSession();
+  expect(store.sessionOpen()).toBe(true);
+  await store.sendPrompt();
+  expect(requests[0]).toMatchObject({
+    profile: "pure_reasoning",
+    consent: {
+      provider: "custom-provider",
+      modelId: "custom-model",
+    },
+    instructions: "Be concise",
+  });
+  await store.closeSession();
+
+  store.chooseMode("loopback");
+  await settle();
+  store.toggleCustomize();
+  expect(store.destinationFieldEditable("provider")).toBe(false);
+  expect(store.destinationFieldEditable("modelId")).toBe(false);
+  store.dispose();
+});
+
+test("track4 multi-binding Inspector and Console follow inspectProfileBinding on switch", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c2", entry: "dsh" };
+  const nativeSupport: CapabilitySupportView = {
+    ...READY_SUPPORT,
+    cancel: "not_implemented",
+  };
+  const acpSupport: CapabilitySupportView = {
+    ...READY_SUPPORT,
+    cancel: "supported",
+  };
+  const nativeCaps: CapabilityView = {
+    ...READY_CAPABILITIES,
+    permissionPolicy: true,
+    cancel: false,
+  };
+  const acpCaps: CapabilityView = {
+    ...READY_CAPABILITIES,
+    permissionPolicy: false,
+    cancel: true,
+  };
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("dsh", {
+        supportedProfiles: ["agentic"],
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        profileBindings: [
+          makeBinding("dsh", "agentic", { binding: "native", driver: "dsh" }),
+          makeBinding("dsh", "agentic", { binding: "acp", driver: "acp" }),
+        ],
+      }),
+    ],
+    spellings: [{ spelling: "dsh", entry: "dsh" }],
+  };
+  const inspectedIds: string[] = [];
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      listModels: async () => EMPTY_CATALOG,
+      inspectBinding: (_runtime, binding) => {
+        inspectedIds.push(binding);
+        return binding === "acp"
+          ? {
+              capabilities: acpCaps,
+              support: acpSupport,
+              hostAuth: "ready",
+              supportsModelProvider: true,
+              supportsReasoningEffort: true,
+              supportsServiceTier: false,
+            }
+          : {
+              capabilities: nativeCaps,
+              support: nativeSupport,
+              hostAuth: "unavailable",
+              supportsModelProvider: false,
+              supportsReasoningEffort: false,
+              supportsServiceTier: false,
+            };
+      },
+    }),
+  );
+  await store.discover();
+  await settle();
+  expect(store.selectedBinding()).toBe("native");
+  expect(store.inspectorBinding()?.binding).toBe("native");
+  expect(store.capabilitySupport()?.cancel).toBe("not_implemented");
+  expect(store.inspectorBinding()?.hostAuth).toBe("unavailable");
+  expect(store.consoleCapabilities()?.permissionPolicy).toBe(true);
+  expect(inspectedIds).toContain("native");
+
+  store.policyChoice.set("allowAll");
+  store.setBinding("acp");
+  expect(store.selectedBinding()).toBe("acp");
+  expect(store.inspectorBinding()?.binding).toBe("acp");
+  expect(store.capabilitySupport()?.cancel).toBe("supported");
+  expect(store.inspectorBinding()?.capabilities.cancel).toBe(true);
+  expect(store.inspectorBinding()?.hostAuth).toBe("ready");
+  expect(store.inspectorBinding()?.supportsReasoningEffort).toBe(true);
+  expect(store.inspectorBinding()?.supportsModelProvider).toBe(true);
+  expect(store.consoleCapabilities()?.permissionPolicy).toBe(false);
+  expect(store.policyChoice()).toBe("denyAll");
+  store.dispose();
+});
+
+test("track4 session_advertised skips fake refusal and preserves/selects models across close", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c3", entry: "kimi" };
+  const other: RuntimeView = { handle: "rt_000000000000000000000000000000c4", entry: "codex" };
+  const m1 = makeModel({ modelId: "adv-1" });
+  const m2 = makeModel({ modelId: "adv-2" });
+  const setModelCalls: string[] = [];
+  let listModelsCalls = 0;
+  const discovery: DiscoveryView = {
+    runtimes: [runtime, other],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("kimi", {
+        supportedProfiles: ["agentic"],
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        catalogReason: "protocol_has_no_listing",
+        profileBindings: [
+          makeBinding("kimi", "agentic", {
+            binding: "agentic",
+            driver: "acp",
+            supportsModelSelection: true,
+            supportsModelProvider: true,
+          }),
+        ],
+      }),
+      makeAdaptation("codex"),
+    ],
+    spellings: [
+      { spelling: "kimi", entry: "kimi" },
+      { spelling: "codex", entry: "codex" },
+    ],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      listModels: async () => {
+        listModelsCalls += 1;
+        return EMPTY_CATALOG;
+      },
+      openSession: async () => ({
+        turn: async () => ({ stop: { reason: "end_turn" } }),
+        advertisedModels: async () => [m1, m2],
+        currentModel: async () => m1,
+        setModel: async (selection) => {
+          setModelCalls.push(selection.modelId);
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle(16);
+  expect(listModelsCalls).toBe(0);
+  expect(store.catalogRefusal()).toBe(null);
+
+  await store.openSession();
+  expect(store.sessionOpen()).toBe(true);
+  await settle(16);
+  expect(store.sessionAdvertisedModels().map((m) => m.modelId)).toEqual(["adv-1", "adv-2"]);
+  await store.selectAdvertisedModel(m2);
+  expect(setModelCalls).toEqual(["adv-2"]);
+  expect(store.sessionCurrentModel()?.modelId).toBe("adv-2");
+
+  await store.closeSession();
+  expect(store.sessionOpen()).toBe(false);
+  expect(store.sessionAdvertisedModels().map((m) => m.modelId)).toEqual(["adv-1", "adv-2"]);
+  expect(store.sessionCurrentModel()?.modelId).toBe("adv-2");
+
+  await store.selectAdvertisedModel(m1);
+  expect(store.effectiveConsent().modelId).toBe("adv-1");
+  expect(setModelCalls).toEqual(["adv-2"]);
+
+  store.selectRuntime(other, "real");
+  expect(store.sessionAdvertisedModels()).toEqual([]);
+  expect(store.sessionCurrentModel()).toBe(null);
+  store.dispose();
+
+  const unavailableStore = createStore(async () =>
+    fakeHub(
+      {
+        ...discovery,
+        runtimes: [runtime],
+        adaptations: [
+          makeAdaptation("kimi", {
+            catalogAvailable: false,
+            catalogSource: null,
+            catalogTier: "unavailable",
+          }),
+        ],
+      },
+      { listModels: async () => EMPTY_CATALOG },
+    ),
+  );
+  await unavailableStore.discover();
+  await settle(16);
+  expect(unavailableStore.catalogRefusal()).toBe(null);
+  unavailableStore.dispose();
+});
+
+test("track4 advertised click fills override on closed click, ACP setModel success and refusal fallback", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c6", entry: "opencode" };
+  const m1 = makeModel({ modelId: "provider/model-one" });
+  const m2 = makeModel({ modelId: "alibaba/deepseek-v4-flash-0731" });
+  const m3 = makeModel({ modelId: "provider/model-three" });
+  const setModelCalls: string[] = [];
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("opencode", {
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        profileBindings: [
+          makeBinding("opencode", "agentic", {
+            binding: "agentic",
+            driver: "acp",
+            supportsModelSelection: true,
+          }),
+        ],
+      }),
+    ],
+    spellings: [{ spelling: "opencode", entry: "opencode" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async () => ({
+        turn: async () => ({ stop: { reason: "end_turn" } }),
+        advertisedModels: async () => [m1, m2, m3],
+        currentModel: async () => m1,
+        setModel: async (selection) => {
+          setModelCalls.push(selection.modelId);
+          if (selection.modelId === m3.modelId) {
+            throw { code: "INVALID_INPUT", message: "unsafe catalog name", promptDispatched: false };
+          }
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle(16);
+
+  await store.selectAdvertisedModel(m1);
+  expect(store.override()?.modelId).toBe(m1.modelId);
+  expect(store.effectiveConsent().modelId).toBe(m1.modelId);
+  expect(setModelCalls).toEqual([]);
+
+  await store.openSession();
+  await settle(16);
+  expect(store.sessionOpen()).toBe(true);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
+
+  await store.selectAdvertisedModel(m2);
+  expect(setModelCalls).toEqual([m2.modelId]);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
+  expect(store.effectiveConsent().modelId).toBe(m2.modelId);
+  expect(store.turnRefusal()).toBe(null);
+
+  await store.selectAdvertisedModel(m3);
+  expect(setModelCalls).toEqual([m2.modelId, m3.modelId]);
+  expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(store.turnRefusal()?.message).toBe("unsafe catalog name");
+  expect(store.override()?.modelId).toBe(m3.modelId);
+  expect(store.effectiveConsent().modelId).toBe(m3.modelId);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
+  store.dispose();
+});
+
+test("track4 pi_rpc advertised click forwards trimmed provider or only fills override", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c7", entry: "pi" };
+  const m1 = makeModel({ modelId: "pi-model-1" });
+  const m2 = makeModel({ modelId: "pi-model-2" });
+  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("pi", {
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        profileBindings: [
+          makeBinding("pi", "agentic", {
+            binding: "agentic",
+            driver: "pi_rpc",
+            supportsModelSelection: true,
+            supportsModelProvider: true,
+          }),
+        ],
+      }),
+    ],
+    spellings: [{ spelling: "pi", entry: "pi" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async () => ({
+        turn: async () => ({ stop: { reason: "end_turn" } }),
+        advertisedModels: async () => [m1, m2],
+        currentModel: async () => m1,
+        setModel: async (selection) => {
+          setModelCalls.push(selection);
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle(16);
+  await store.openSession();
+  await settle(16);
+  expect(store.sessionOpen()).toBe(true);
+
+  const setProvider = (provider: string) => {
+    store.consent.set({ ...store.consent(), provider });
+    store.override.set(null);
+  };
+
+  setProvider("");
+  await store.selectAdvertisedModel(m2);
+  expect(store.override()?.modelId).toBe(m2.modelId);
+  expect(setModelCalls).toEqual([]);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
+
+  setProvider("   ");
+  await store.selectAdvertisedModel(m2);
+  expect(store.override()?.modelId).toBe(m2.modelId);
+  expect(setModelCalls).toEqual([]);
+
+  setProvider("host_managed");
+  await store.selectAdvertisedModel(m2);
+  expect(setModelCalls).toEqual([]);
+
+  setProvider("  openai  ");
+  await store.selectAdvertisedModel(m2);
+  expect(setModelCalls).toEqual([{ provider: "openai", modelId: m2.modelId }]);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
+  expect(store.turnRefusal()).toBe(null);
+
+  store.dispose();
+});
+
+test("track4 advertised click skips setModel while sending and clears turnRefusal on success", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c8", entry: "opencode" };
+  const m1 = makeModel({ modelId: "adv-a" });
+  const m2 = makeModel({ modelId: "adv-b" });
+  const mBad = makeModel({ modelId: "bad/id" });
+  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
+  const turnGate = deferred<void>();
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("opencode", {
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        profileBindings: [
+          makeBinding("opencode", "agentic", {
+            binding: "agentic",
+            driver: "acp",
+            supportsModelSelection: true,
+          }),
+        ],
+      }),
+    ],
+    spellings: [{ spelling: "opencode", entry: "opencode" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async () => ({
+        turn: async () => {
+          await turnGate.promise;
+          return { stop: { reason: "end_turn" } };
+        },
+        advertisedModels: async () => [m1, m2, mBad],
+        currentModel: async () => m1,
+        setModel: async (selection) => {
+          setModelCalls.push(selection);
+          if (selection.modelId === mBad.modelId) {
+            throw { code: "INVALID_INPUT", message: "refused switch", promptDispatched: false };
+          }
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle(16);
+  await store.openSession();
+  await settle(16);
+
+  const sendingPromise = store.sendPrompt();
+  expect(store.sending()).toBe(true);
+  await store.selectAdvertisedModel(m2);
+  expect(store.effectiveConsent().modelId).toBe(m2.modelId);
+  expect(setModelCalls).toEqual([]);
+  turnGate.resolve(undefined);
+  await sendingPromise;
+  expect(store.sending()).toBe(false);
+
+  await store.selectAdvertisedModel(mBad);
+  expect(setModelCalls).toEqual([{ modelId: mBad.modelId }]);
+  expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
+
+  await store.selectAdvertisedModel(m2);
+  expect(setModelCalls).toEqual([{ modelId: mBad.modelId }, { modelId: m2.modelId }]);
+  expect(store.turnRefusal()).toBe(null);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
+
+  store.dispose();
+});
+
+test("track4 Console sends custom outputSchema/instructions and refuses invalid or non-object JSON before send", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c5", entry: "codex" };
+  const requests: Record<string, unknown>[] = [];
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [makeAdaptation("codex")],
+    spellings: [{ spelling: "codex", entry: "codex" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async () => ({
+        turn: async (request) => {
+          requests.push(request as Record<string, unknown>);
+          return { stop: { reason: "end_turn" } };
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle();
+  store.setProfile("structured_shot");
+  expect(JSON.parse(store.outputSchema())).toEqual({ type: "object" });
+  await store.openSession();
+
+  store.outputSchema.set('{"type":"object","required":["ok"]}');
+  store.instructions.set("Only return ok");
+  await store.sendPrompt();
+  expect(requests[0]).toEqual({
+    profile: "structured_shot",
+    prompt: '{"ok":true}',
+    outputSchema: { type: "object", required: ["ok"] },
+    instructions: "Only return ok",
+  });
+
+  store.outputSchema.set("{not-json");
+  await store.sendPrompt();
+  expect(requests.length).toBe(1);
+  expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(store.turnRefusal()?.promptDispatched).toBe(false);
+
+  for (const nonObject of ["null", "[]", "[1,2]", '"text"', "42", "true"]) {
+    store.outputSchema.set(nonObject);
+    await store.sendPrompt();
+    expect(requests.length).toBe(1);
+    expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+    expect(store.turnRefusal()?.promptDispatched).toBe(false);
+  }
+
+  store.outputSchema.set('{"type":"object"}');
+  store.instructions.set("   ");
+  await store.sendPrompt();
+  expect(requests.length).toBe(2);
+  expect("instructions" in requests[1]).toBe(false);
+  await store.closeSession();
+  expect(frameDetail({ kind: "plan", seq: 1, text: "Step one\nStep two" })).toBe("Step one\nStep two");
+  store.dispose();
+});
+
+test("track4 UI renders schema/instructions inputs, promptDispatched, binding info and close-while-sending", async () => {
+  const app = await launch();
+  await app.press("id:mode-loopback");
+  await app.press("id:runtime-fixture-scripted");
+  await app.press("id:profile-structured_shot");
+  await app.waitFor("id:output-schema-input", { timeout: 15_000 });
+  expect(app.value("id:output-schema-input")).toBe('{"type":"object"}');
+  expect(app.shows("id:instructions-input")).toBe(true);
+
+  await app.press("id:profile-pure_reasoning");
+  await app.waitUntil(() => !app.shows("id:output-schema-input"), { timeout: 5_000 });
+  expect(app.shows("id:instructions-input")).toBe(true);
+
+  await app.press("id:profile-agentic");
+  await app.waitUntil(() => !app.shows("id:instructions-input"), { timeout: 5_000 });
+  await app.press("id:profile-structured_shot");
+  await app.waitFor("id:output-schema-input");
+  await app.clear("id:output-schema-input");
+  await app.type("id:output-schema-input", "{broken");
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  expect(app.enabled("id:send-button")).toBe(true);
+  await app.press("id:send-button");
+  await app.waitFor("id:turn-refusal-prompt-dispatched", { timeout: 15_000 });
+  expect(app.accessibility("id:turn-refusal-prompt-dispatched")?.name).toContain("false");
+  await app.press("id:close-session");
+  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
+
+  await app.press("id:profile-agentic");
+  await app.fake("agents-hub", "script", ["hang"]);
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  expect(app.accessibility("id:session-open-binding")?.name).toContain("fixture");
+
+  await app.press("id:send-button");
+  await app.waitUntil(() => app.enabled("id:cancel-button"), { timeout: 10_000 });
+  expect(app.enabled("id:close-session")).toBe(true);
+  await app.press("id:close-session");
+  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 20_000 });
+});
+
+test("track4 UI shows amber session_advertised tier, clickable preserved models and resets search", async () => {
+  const app = await launchHarness("inspector-session-models");
+  await app.waitFor("id:catalog-status", { timeout: 30_000 });
+  await app.waitUntil(() => app.accessibility("id:catalog-status")?.name === "Session-advertised", {
+    timeout: 15_000,
+  });
+  expect(app.shows("id:catalog-unsupported")).toBe(false);
+  expect(app.shows("id:catalog-refusal")).toBe(false);
+  expect(app.spanStyle("id:catalog-card >> text:Session-advertised >> nth=0").color).toBe("#845300ff");
+
+  await app.press("id:open-session");
+  await app.waitFor("id:session-advertised-models", { timeout: 15_000 });
+  await app.press("id:session-advertised-model-adv-model-2");
+  await app.waitUntil(
+    () => (app.accessibility("id:catalog-target-summary")?.name ?? "").includes("adv-model-2"),
+    { timeout: 5_000 },
+  );
+  expect(app.accessibility("id:catalog-session-current-model")?.name).toContain("adv-model-1");
+
+  await app.press("id:close-session");
+  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
+  expect(app.shows("id:session-advertised-models")).toBe(true);
+  expect(app.shows("id:inspector-session-models")).toBe(true);
+
+  await app.press("id:session-advertised-model-adv-model-1");
+  await app.waitUntil(() => app.value("id:consent-modelId") === "adv-model-1", { timeout: 5_000 });
+  expect(app.accessibility("id:catalog-target-summary")?.name).toContain("adv-model-1");
+
+  const pickerApp = await launchHarness("layered-catalog");
+  await pickerApp.waitFor("id:catalog-search", { timeout: 30_000 });
+  await pickerApp.type("id:catalog-search", "host-model");
+  await pickerApp.waitUntil(() => pickerApp.value("id:catalog-search") === "host-model", {
+    timeout: 5_000,
+  });
+  await pickerApp.press("id:runtime-omp");
+  await pickerApp.waitUntil(() => pickerApp.value("id:catalog-search") === "", { timeout: 10_000 });
+});
+
+test("track4 Console renders plan frames with their text", async () => {
+  const app = await launchHarness("plan-frame");
+  await app.waitFor("id:open-session", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:open-session"), { timeout: 15_000 });
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.press("id:send-button");
+  await app.waitFor("id:frame-plan", { timeout: 15_000 });
+  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
+
+  expect(app.count("id:frame-row")).toBe(1);
+  const planText = app.accessibility("id:frame-plan")?.name ?? "";
+  expect(planText).toContain("Step one");
+  expect(planText).toContain("Step two");
+  const texts = app.texts();
+  expect(texts.join("\n")).toContain("Step one");
+  expect(texts.join("\n")).toContain("Step two");
+  expect(texts).toContain("Plan");
+  expect(texts).not.toContain("failed");
+  expect(planText).not.toContain("failed");
+  expect(app.shows("id:turn-refusal")).toBe(false);
+  expect(app.texts()).toContain("stop.reason: end_turn");
+});
+
+test("track4 Console renders promptDispatched true for post-send turn refusals", async () => {
+  const app = await launchHarness("refusal-dispatched");
+  await app.waitFor("id:open-session", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:open-session"), { timeout: 15_000 });
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.press("id:send-button");
+  await app.waitFor("id:turn-refusal-prompt-dispatched", { timeout: 15_000 });
+  expect(app.accessibility("id:turn-refusal-prompt-dispatched")?.name).toContain("true");
+  expect(app.shows("id:turn-refusal")).toBe(true);
 });

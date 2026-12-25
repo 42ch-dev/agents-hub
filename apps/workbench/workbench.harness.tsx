@@ -118,6 +118,27 @@ const DUPLICATE_FRAME_SESSION: FakeSession = {
   close: async () => RECLAIM_PROOF,
 };
 
+const PLAN_FRAME_SESSION: FakeSession = {
+  turn: async (_request, onFrame) => {
+    onFrame?.({ kind: "plan", seq: 1, text: "Step one\nStep two" });
+    return { stop: { reason: "end_turn" } };
+  },
+  cancel: async () => undefined,
+  close: async () => RECLAIM_PROOF,
+};
+
+const REFUSAL_DISPATCHED_SESSION: FakeSession = {
+  turn: async () => {
+    throw {
+      code: "PROTOCOL_ERROR",
+      message: "stream failed after prompt send",
+      promptDispatched: true,
+    };
+  },
+  cancel: async () => undefined,
+  close: async () => RECLAIM_PROOF,
+};
+
 const DISCOVERY_SPELLINGS = [
   { spelling: "omp", entry: "omp" },
   { spelling: "oh-my-pi", entry: "omp" },
@@ -493,6 +514,14 @@ function createScenarioHub(): AgentsHub {
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
         catalog: DUPLICATE_CATALOG,
         openSession: async () => DUPLICATE_FRAME_SESSION,
+      });
+    case "plan-frame":
+      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
+        openSession: async () => PLAN_FRAME_SESSION,
+      });
+    case "refusal-dispatched":
+      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
+        openSession: async () => REFUSAL_DISPATCHED_SESSION,
       });
     case "discovery-raw":
       return fakeHub(DISCOVERY_RAW);

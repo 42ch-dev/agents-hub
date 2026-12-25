@@ -129,18 +129,27 @@ export function Console(props: { store: WorkbenchStore }) {
           <Text style={styles.sectionTitle}>{t("console.title")}</Text>
           <If when={store.sessionInfo()}>
             {(info) => (
-              <Text testID="session-open-badge" style={styles.muted}>
-                {info().mode
-                  ? t("console.sessionOpen", {
-                      entry: info().entry,
-                      profile: info().profile,
-                      mode: info().mode ?? "",
-                    })
-                  : t("console.sessionOpenNoMode", {
-                      entry: info().entry,
-                      profile: info().profile,
-                    })}
-              </Text>
+              <>
+                <Text testID="session-open-badge" style={styles.muted}>
+                  {info().mode
+                    ? t("console.sessionOpen", {
+                        entry: info().entry,
+                        profile: info().profile,
+                        mode: info().mode ?? "",
+                      })
+                    : t("console.sessionOpenNoMode", {
+                        entry: info().entry,
+                        profile: info().profile,
+                      })}
+                </Text>
+                <If when={info().binding !== null}>
+                  {() => (
+                    <Text testID="session-open-binding" style={styles.muted}>
+                      {t("console.sessionOpenBinding", { binding: info().binding ?? "" })}
+                    </Text>
+                  )}
+                </If>
+              </>
             )}
           </If>
           <If when={!store.sessionInfo()}>
@@ -256,8 +265,7 @@ export function Console(props: { store: WorkbenchStore }) {
           disabled={
             consoleDisabled() ||
             !store.sessionOpen() ||
-            store.closing() ||
-            store.sending()
+            store.closing()
           }
           style={styles.button}
           disabledStyle={styles.disabledStyle}
@@ -309,6 +317,39 @@ export function Console(props: { store: WorkbenchStore }) {
         style={[styles.promptInput, consoleDisabled() && styles.readOnlyInput]}
         disabledStyle={styles.disabledInput}
       />
+      <If when={store.profile() === "structured_shot"}>
+        {() => (
+          <>
+            <Text style={styles.label}>{t("console.outputSchema")}</Text>
+            <Input
+              testID="output-schema-input"
+              value={store.outputSchema()}
+              onChange={(event) => store.outputSchema.set(event.value)}
+              placeholder='{"type":"object"}'
+              readonly={consoleDisabled()}
+              disabled={consoleDisabled()}
+              style={[styles.input, consoleDisabled() && styles.readOnlyInput]}
+              disabledStyle={styles.disabledInput}
+            />
+          </>
+        )}
+      </If>
+      <If when={store.profile() === "pure_reasoning" || store.profile() === "structured_shot"}>
+        {() => (
+          <>
+            <Text style={styles.label}>{t("console.instructions")}</Text>
+            <Input
+              testID="instructions-input"
+              value={store.instructions()}
+              onChange={(event) => store.instructions.set(event.value)}
+              readonly={consoleDisabled()}
+              disabled={consoleDisabled()}
+              style={[styles.input, consoleDisabled() && styles.readOnlyInput]}
+              disabledStyle={styles.disabledInput}
+            />
+          </>
+        )}
+      </If>
       <View style={styles.row}>
         <Button
           testID="send-button"
@@ -360,8 +401,15 @@ export function Console(props: { store: WorkbenchStore }) {
             {(frame) => (
               <View testID="frame-row" style={styles.frameRow}>
                 <Text style={styles.frameSeq}>{`#${String(frame().seq)}`}</Text>
-                <Text style={styles.frameKind}>{frame().kind}</Text>
-                <Text style={styles.frameDetail}>{frameDetail(frame())}</Text>
+                <Text style={styles.frameKind}>
+                  {frame().kind === "plan" ? t("console.plan") : frame().kind}
+                </Text>
+                <Text
+                  testID={frame().kind === "plan" ? "frame-plan" : "frame-detail"}
+                  style={styles.frameDetail}
+                >
+                  {frameDetail(frame())}
+                </Text>
               </View>
             )}
           </Each>

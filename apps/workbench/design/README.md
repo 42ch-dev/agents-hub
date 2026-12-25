@@ -1,6 +1,6 @@
 # Workbench design baseline
 
-`prototype-r3.html` is the approved r3 offline preview (2026-12-19). Its SHA-256 is `1d53b76cdfb305f73d410eb815e460ae2340fc86304200fb72cba42fed2947b3`. The privacy review found no private paths, process markers, personal data or credentials to redact. The copy is byte-for-byte unchanged. Runtime and model data are simulated.
+`prototype-r3.html` is the approved r3 offline preview (2026-12-19). Its SHA-256 is `e1bd08922f087228e81ca15ca59408b89d697d518e9163c787a19db2c75c9ccf`. The privacy review found no private paths, process markers, personal data or credentials to redact. The copy is byte-for-byte unchanged. Runtime and model data are simulated.
 
 From the repository root, regenerate after an approved prototype change, then check for drift:
 

@@ -1,4 +1,4 @@
-import { Scroll, Text, View, signal } from "nsh";
+import { Scroll, Text, View, linkedSignal, signal } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { JSX } from "nsh/jsx-runtime";
 import { t } from "nsh/i18n";
@@ -163,7 +163,13 @@ function CatalogProviderRow(props: {
 
 export function Catalog(props: { store: WorkbenchStore }) {
   const store = props.store;
-  const catalogQuery = signal("");
+  const catalogQuery = linkedSignal(() => {
+    // Track the host/mode/entry scope so switching hosts resets the search text.
+    store.mode();
+    store.selectedRuntime()?.handle;
+    store.selected()?.spelling;
+    return "";
+  });
   const selectedProvider = signal<{
     catalog: ModelCatalogView;
     index: number;
@@ -244,28 +250,31 @@ export function Catalog(props: { store: WorkbenchStore }) {
     }
   }
 
-  function catalogStatusLabel(): string {
-    if (selectedRuntime() === null) return t("catalog.statusUnavailable");
-    if (store.catalogLoading()) return t("catalog.statusLoading");
+  function catalogStatus(): {
+    label: string;
+    tone: "neutral" | "warn" | "bad" | "good";
+  } {
+    if (selectedRuntime() === null) {
+      return { label: t("catalog.statusUnavailable"), tone: "warn" };
+    }
+    if (store.catalogLoading()) {
+      return { label: t("catalog.statusLoading"), tone: "neutral" };
+    }
     const refusal = store.catalogRefusal();
-    if (refusal)
-      return refusal.code === "UNSUPPORTED"
-        ? t("catalog.statusUnsupported")
-        : t("catalog.statusRefused");
+    if (refusal) {
+      return {
+        label:
+          refusal.code === "UNSUPPORTED"
+            ? t("catalog.statusUnsupported")
+            : t("catalog.statusRefused"),
+        tone: "bad",
+      };
+    }
     const tier = selectedAdaptationRow()?.catalogTier;
-    if (tier === "default_only" || tier === "session_advertised" || tier === "unavailable")
-      return catalogTierLabel(tier);
-    return t("catalog.statusReady");
-  }
-
-  function catalogStatusTone(): "neutral" | "warn" | "bad" | "good" {
-    if (selectedRuntime() === null) return "warn";
-    if (store.catalogLoading()) return "neutral";
-    if (store.catalogRefusal()) return "bad";
-    const tier = selectedAdaptationRow()?.catalogTier;
-    if (tier === "default_only" || tier === "session_advertised" || tier === "unavailable")
-      return "warn";
-    return "good";
+    if (tier === "default_only" || tier === "session_advertised" || tier === "unavailable") {
+      return { label: catalogTierLabel(tier), tone: "warn" };
+    }
+    return { label: t("catalog.statusReady"), tone: "good" };
   }
 
   function targetSource(): string {
@@ -368,11 +377,11 @@ export function Catalog(props: { store: WorkbenchStore }) {
             <View
               style={[
                 styles.tag,
-                catalogStatusTone() === "warn"
+                catalogStatus().tone === "warn"
                   ? styles.tagWarn
-                  : catalogStatusTone() === "bad"
+                  : catalogStatus().tone === "bad"
                     ? styles.tagBad
-                    : catalogStatusTone() === "good"
+                    : catalogStatus().tone === "good"
                       ? styles.tagGood
                       : styles.tagNeutral,
               ]}
@@ -381,16 +390,16 @@ export function Catalog(props: { store: WorkbenchStore }) {
                 testID="catalog-status"
                 style={[
                   styles.tagText,
-                  catalogStatusTone() === "warn"
+                  catalogStatus().tone === "warn"
                     ? styles.tagTextWarn
-                    : catalogStatusTone() === "bad"
+                    : catalogStatus().tone === "bad"
                       ? styles.tagTextBad
-                      : catalogStatusTone() === "good"
+                      : catalogStatus().tone === "good"
                         ? styles.tagTextGood
                         : styles.tagTextNeutral,
                 ]}
               >
-                {catalogStatusLabel()}
+                {catalogStatus().label}
               </Text>
             </View>
           </View>
@@ -548,6 +557,60 @@ export function Catalog(props: { store: WorkbenchStore }) {
                 </Scroll>
               </View>
             </View>
+          </View>
+        )}
+      </If>
+      <If when={store.sessionAdvertisedModels().length > 0}>
+        {() => (
+          <View testID="session-advertised-models" style={styles.catalogDestination}>
+            <Text style={styles.label}>{t("inspector.sessionAdvertisedModels")}</Text>
+            <If when={store.sessionCurrentModel()}>
+              {(current) => (
+                <Text testID="catalog-session-current-model" style={styles.muted}>
+                  {`${t("inspector.sessionCurrentModel")}: ${current().modelId}`}
+                </Text>
+              )}
+            </If>
+            <Text style={styles.muted}>{t("catalog.advertisedModelHint")}</Text>
+            <Each
+              of={store.sessionAdvertisedModels()}
+              key={(model, index) => `${model.modelId}-${String(index)}`}
+            >
+              {(model) => {
+                const label = () =>
+                  model().displayName
+                    ? `${model().displayName} (${model().modelId})`
+                    : model().modelId;
+                const highlighted = () =>
+                  store.sessionCurrentModel()?.modelId === model().modelId ||
+                  store.effectiveConsent().modelId === model().modelId;
+                return (
+                  <Button
+                    testID={`session-advertised-model-${model().modelId}`}
+                    accessibilityLabel={label()}
+                    disabled={store.opening() || store.closing()}
+                    selected={highlighted()}
+                    style={[
+                      styles.catalogListRow,
+                      styles.catalogModelRow,
+                      highlighted() && styles.catalogModelRowSelected,
+                    ]}
+                    selectedStyle={styles.catalogModelRowSelected}
+                    disabledStyle={styles.disabledStyle}
+                    onPress={() => void store.selectAdvertisedModel(model())}
+                  >
+                    <Text
+                      style={[
+                        styles.catalogRowText,
+                        highlighted() && styles.catalogRowTextSelected,
+                      ]}
+                    >
+                      {label()}
+                    </Text>
+                  </Button>
+                );
+              }}
+            </Each>
           </View>
         )}
       </If>

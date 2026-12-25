@@ -54,11 +54,21 @@ refuses extras with `UNSUPPORTED`.
 ### Discovery handles
 
 Discovery scans your merged `PATH` in pure Rust with cross-platform `PathEnrichment`.
-It verifies one executable trust chain per host and issues one opaque runtime handle
-per verified host. The handle carries the host's ordered profile bindings and
-resolved catalog binding. An isolated login-shell probe is available only as an
-explicit opt-in. A verified handle proves discovery and trust, not capability or
-conformance.
+Heuristic directories are appended after the caller's `PATH` while explicit
+`extra_dirs` are prepended before it; heuristic candidates include Nix profile
+directories (`~/.nix-profile/bin`, `~/.local/state/nix/profile/bin`,
+`/etc/profiles/per-user/$USER/bin`, `/nix/var/nix/profiles/default/bin`,
+`/run/current-system/sw/bin`) and, on macOS, `/etc/paths` plus sorted
+`/etc/paths.d/*` entries. `DiscoveryOptions` (`login_shell`, `extra_dirs`) carries
+`::new()`, `with_login_shell(bool)` and `with_extra_dirs(Vec<PathBuf>)` for
+`AgentsHub::discover_with_options` (and `hub.discover_with_options(options)`);
+`Discovery::run_with_login_shell` is the explicit direct-manifest login-shell
+entry point. The default remains a pure-Rust scan with no extra directories, and
+an isolated login-shell probe is available only as an explicit opt-in. Discovery
+verifies one executable
+trust chain per host and issues one opaque runtime handle per verified host. The
+handle carries the host's ordered profile bindings and resolved catalog binding.
+A verified handle proves discovery and trust, not capability or conformance.
 
 ## Built-in harnesses
 
@@ -105,36 +115,45 @@ conformance.
 ## Runtime manifest and discovery queries
 
 Manifest and input types are public constructible data. `Manifest`, `Entry`,
-`ProfileBinding`, `CatalogBinding`, and `Probe` expose constructors or public
-fields, and `Destination`, `ModelSelection`, `StructuredShotTask`, `AcpAgentSpec`,
+`ProfileBinding`, and `CatalogBinding` expose constructors or public fields, and
+`Destination`, `ModelSelection`, `StructuredShotTask`, `AcpAgentSpec`,
 `ClientInfo`, `McpServer`, `ProbeEnv`, and `SessionOptions` provide `::new()` and
 `with_*()` builders.
 
-- **Manifest model.** `AgentsHub::manifest()` returns `Manifest { version: 2, entries: Vec<Entry> }`. Each `Entry` has `id`, optional `display_name`, optional `command`, `aliases`, ordered `bindings`, optional `catalog`, and optional `probe`. `Entry::over` layers `display_name` and `command` when set, replaces non-empty `aliases` and `bindings`, and inherits absent `bindings`, `catalog`, and `probe` fields when IDs match.
+- **Manifest model.** `AgentsHub::manifest()` returns `Manifest { version: 2, entries: Vec<Entry> }`. Each `Entry` has `id`, optional `display_name`, optional `command`, `aliases`, ordered `bindings`, and optional `catalog`; the former dead `probe` field is removed. `Entry::over` layers `display_name` and `command` when set, replaces non-empty `aliases` and `bindings`, and inherits absent `bindings` and `catalog` fields when IDs match.
 - **Verified runtime.** `VerifiedRuntime` exposes `binding_for_profile(profile)` and `catalog_binding()`, and provides `verify(entry_id, bindings, catalog, path)` and `with_launch(client_info)` for a custom ACP client identity.
-- **Rust hub methods.** `AgentsHub` provides `discover`, `discover_default`, `register_acp_agent`, `inspect_profile`, `inspect_profile_binding`, `capabilities_for`, `capability_support_for`, `supported_profiles`, `pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for`, `host_auth_status_for`, `host_auth_status_for_binding`, `list_models`, `open_session`, and `run_once`. Custom drivers can be supplied with `with_drivers` or `register_driver`.
+- **Rust hub methods.** `AgentsHub` provides `discover`, `discover_default`, `discover_with_options`, `register_acp_agent`, `inspect_profile`, `inspect_profile_binding`, `capabilities_for`, `capability_support_for`, `supported_profiles`, `pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for`, `probe_for_binding`, `host_auth_status_for`, `host_auth_status_for_binding`, `list_models`, `open_session`, and `run_once`. Custom drivers can be supplied with `with_drivers` or `register_driver`.
 - **Profile resolution.** A profile-scoped query or `open_session` resolves the verified binding owning that profile (in manifest order when omitted; `UNSUPPORTED` when absent). An explicit `binding` that is blank, unknown, or does not own the profile returns `INVALID_INPUT`. It then resolves a registered driver for the binding transport by `same_transport` (`UNSUPPORTED` with a feature hint when unregistered) and checks `driver.supported_profiles()` (`UNSUPPORTED` when not admitted).
-- **Probe and support queries.** `probe_for` returns `ProbeReport` with `host_auth` and records observed host-auth evidence per binding. `supported_profiles(runtime)` returns driver-admitted profiles in `SessionProfile::ALL` order. `open_session` defaults an empty `cwd` to `hub.cwd()` and runs shared admission before `driver.open`.
+- **Probe and support queries.** `probe_for` returns `ProbeReport` with `host_auth` and records observed host-auth evidence per binding; `probe_for_binding(runtime, binding_id, profile)` selects the named binding and records `host_auth` for that binding (blank, unknown or wrong-profile binding ids return `INVALID_INPUT`). `supported_profiles(runtime)` returns driver-admitted profiles in `SessionProfile::ALL` order. `open_session` defaults an empty `cwd` to `hub.cwd()` and runs shared admission before `driver.open`.
   - Built-in probe `host_auth` facts: `omp-rpc` probes report `Ready`. `codex` probes read `account/read` and report `Ready` (account present), `Unavailable` (auth required, surfaced as a `HOST_AUTH_UNAVAILABLE` refusal and recorded as `Unavailable`), or `Unobserved` (no auth required or `account/read` unsupported); HTTP `401`/`403` or `unauthorized` errors map to `HOST_AUTH_UNAVAILABLE`. `dsh` probes report `Unobserved`, as do `acp`, `claude`, `pi-rpc`, and `omp-structured-shot` probes.
-- **Catalog resolution.** `list_models(runtime)` resolves only the verified host catalog binding, never the active execution profile (an unissued handle returns `UNKNOWN_RUNTIME`).
+- **Catalog resolution.** `list_models(runtime)` resolves only the verified host catalog binding, never the active execution profile (an unissued handle returns `UNKNOWN_RUNTIME`). `ModelCatalog::sanitized()` is the single sanitize authority: drivers sanitize their own catalogs through it, so a direct `Driver::list_models` call returns a truthful `dropped_count`, and `AgentsHub::list_models` sets `harness_id` and sanitizes again idempotently.
   - **No catalog binding (unbound):** `list_models` returns `UNSUPPORTED` without spawning a catalog process, using the tier/reason refusal `model catalog is <tier> (<reason>)` with `source: None`. The unbound tier/reason is derived from registered drivers on the runtime's bindings: `session_advertised` / `no_recipe` when a driver advertises session models, otherwise `unavailable` / `protocol_has_no_listing` when a driver reports `protocol_has_no_listing`, otherwise `unavailable` / `no_recipe`.
   - **Hub CLI sources (`CatalogSource::is_cli()` — `kimi_provider_list`, `opencode_models`, and `cli_recipe`):** the hub executes the catalog directly without consulting a driver. `kimi_provider_list` and `opencode_models` run their built-in commands (`kimi provider list --json` and `opencode models`) because `Manifest::validate` rejects non-empty `recipes` on them (`kimi_provider_list does not accept declarative recipes` / `opencode_models does not accept declarative recipes`). `cli_recipe` runs its declared `recipes` in order until one returns non-empty providers and reports `source: cli_recipe`; `Manifest::validate` rejects an empty `cli_recipe` (`cli_recipe requires at least one recipe`) before execution.
   - **Driver sources (`codex_model_list`, `omp_rpc_available_models`, `pi_rpc_available_models`, `dsh_dump_config`):** the hub resolves the registered driver for the catalog binding's transport. If a driver is registered and `driver.supports_catalog(source)` is true, it calls `driver.list_models`; a success returns that catalog (with `source` set to the bound source), a non-`UNSUPPORTED` refusal is returned as-is, and an `UNSUPPORTED` result falls through. A missing driver, a driver whose `supports_catalog` rejects the source, or an `UNSUPPORTED` driver result falls back to declared `recipes` when non-empty and permitted by the manifest (returning `source: cli_recipe`; built-in `pi` declares `--list-models` `pi_list_models` recipes on `pi_rpc_available_models`), and otherwise returns `UNSUPPORTED` with `model catalog is unavailable (source_unsupported)` when a driver is registered or `model catalog is unavailable (driver_not_registered)` when none is registered.
   - Every tier-based catalog refusal uses code `UNSUPPORTED`, message `model catalog is <tier> (<reason>)`, and `source: None`. Successful catalogs have `harness_id` set to the manifest entry ID and pass through `ModelCatalog::sanitized()` before returning.
 
-Native Shell `hub.discover()` returns opaque runtime rows plus `notInstalled`,
-`probeFailed`, `untrusted`, `spellings`, and `adaptations`. Each `adaptations` row
-(`AdaptationView`) carries `entry`, `status`, `reason`, `supportedProfiles`,
-`profileBindings`, `catalogAvailable`, `catalogSource`, `catalogTier`, and
-`catalogReason`. Use these fields to decide what to offer in a UI.
+Native Shell `hub.discover(options?)` accepts optional `DiscoveryOptionsView`
+(`{ loginShell?: boolean; extraDirs?: string[] }`) and returns opaque runtime rows
+plus `notInstalled`, `probeFailed`, `untrusted`, `spellings`, and `adaptations`.
+Each `adaptations` row (`AdaptationView`) carries `entry`, `status`, `reason`,
+`supportedProfiles`, `profileBindings`, `catalogAvailable`, `catalogSource`,
+`catalogTier`, and `catalogReason`. Use these fields to decide what to offer in a
+UI.
 
 Each `profileBindings` entry is a `ProfileBindingView` with `binding`, `profile`,
 `status` (`ready`, `unadapted`, or `probe_failed`), `reason`, `driver`,
-`capabilities`, `supportsModelSelection`, `supportsModelProvider`, `support`,
+`capabilities`, `supportsModelSelection`, `supportsModelProvider`,
+`supportsReasoningEffort`, `supportsServiceTier`, `support`,
 `pureReasoningSupport`, `structuredShotSupport`, and `hostAuth`.
 
 - When no driver is registered for a binding transport, `support` reports `unobserved` for all five core levels and profile-scoped levels stay unobserved.
 - `supportedProfiles` is the deduplicated union of driver-admitted binding profiles in `SessionProfile::ALL` order.
+- `hub.inspectProfileBinding(runtime, binding, profile)` and `hub.probeForBinding(runtime, binding, profile)` select one named binding; `hub.inspectProfile` and `hub.probeFor` keep the first-runnable-binding behavior.
+- Closed enums are generated as TypeScript string-literal unions (`PropEnum`): `SessionProfileView`, `AdaptationStatus`, `AdaptationReason`, `DriverId`, `CatalogSource`, `CatalogTier`, `CatalogReason`, `ProviderKind`, `HostAuthStatus`, `CapabilitySupport`, `PermissionMode`, `StopReason`, `ReclaimReason`, `LeaderExit`, `TreeExit`, `AbortObservation`, `Cleanup` (including `"not_needed"`), `ReclaimClass` and `RefusalCode` (including `"HANDLE_CLOSED"`).
+- `McpServerView` is a tagged discriminated union on `transport` (`stdio` with `name`/`program`/`args`/`envKeys`, `http` and `sse` with `name`/`url`), not a permissive interface; mismatched fields fail loudly.
+- `FrameView` has `"text"`, `"thought"`, `"tool_call"`, `"tool_call_update"`, `"status"`, and `"plan"` variants; `"plan"` carries `seq` and sanitized `text`.
+- `Session` exposes `id()` (opaque `ses_…`), `capabilities()` (measured narrowed `CapabilityView`), `setModel(selection)`, `advertisedModels()`, `currentModel()`, `cancel()`, `turn()`, and `close()`. After disposal, hub and session calls fail with the `HANDLE_CLOSED` refusal (async methods reject; synchronous methods throw).
+- `RefusalView` and refusal-shaped JavaScript errors carry `promptDispatched: boolean`; `AgentsHub.parseRefusal` preserves it and defaults it to `false` for plain `{ code, message }` objects. `AcpAgentSpecView.argv` is optional and defaults to an empty list.
 - `catalogTier` is one of `"catalog"`, `"default_only"`, `"session_advertised"`, or `"unavailable"`. `catalogReason` is `null` for readable catalog sources or one of `"no_recipe"`, `"driver_not_registered"`, `"source_unsupported"`, `"runtime_unverified"`, or `"protocol_has_no_listing"`.
 - `catalogAvailable` (`catalog_available` in Rust) is `true` exactly when discovery is verified and `catalogTier` is `"catalog"` (that is, `catalog_tier == CatalogTier::Catalog`).
 - `catalogSource` is the bound `CatalogSource` string when a catalog source applies to the `"catalog"` or `"default_only"` tier, and `null` otherwise.
@@ -149,8 +168,10 @@ Rust and `AdaptationView` in Native Shell):
 4. **Verified runtime with no catalog binding:** `catalogTier: "session_advertised"` with `catalogReason: "no_recipe"` when any registered binding driver advertises session models; otherwise `catalogTier: "unavailable"` with `catalogReason: "protocol_has_no_listing"` when a registered binding driver reports `protocol_has_no_listing`; otherwise `catalogTier: "unavailable"` with `catalogReason: "no_recipe"`. In all three cases `catalogAvailable` is `false` and `catalogSource` is `null`. Among built-in drivers, `acp` overrides `advertises_session_models()` to `true` (so a verified host with an `acp` binding driver and no catalog binding classifies as `"session_advertised"` / `"no_recipe"`), and `omp-structured-shot` overrides `protocol_has_no_listing()` to `true` (classifying as `"unavailable"` / `"protocol_has_no_listing"` when no binding driver advertises session models). Remaining unbound built-in hosts classify as `"unavailable"` / `"no_recipe"`.
 
 Use `hub.inspectProfile(runtime, profile)` to get one `ProfileBindingView` for a
-verified runtime and profile. `hub.probeFor(runtime, profile)` returns `ProbeView`
-(`runtime`, `driver`, `profile`, `negotiated`, `support`, `supportedProfiles`,
+verified runtime and profile; `hub.inspectProfileBinding(runtime, binding, profile)`
+selects a named binding. `hub.probeFor(runtime, profile)` and
+`hub.probeForBinding(runtime, binding, profile)` return `ProbeView` (`runtime`,
+`driver`, `profile`, `negotiated`, `support`, `supportedProfiles`,
 `pureReasoningSupport`, `structuredShotSupport`, `hostAuth`, and `handshakeMs`).
 `hub.listModels(runtime)` reads the host catalog, and `hub.registerAcpAgent(spec)`
 registers a custom ACP agent.
@@ -252,7 +273,9 @@ Open sessions expose optional model discovery independently of headless
 `list_models`:
 
 - **Rust:** `Session::advertised_models() -> Result<Vec<ModelInfo>, Refused>` and `Session::current_model() -> Result<Option<ModelInfo>, Refused>`. Trait defaults return `Ok(Vec::new())` and `Ok(None)`; drivers that support in-session model listing override them, and protocol read failures return a `Refused` error.
-- **Native Shell:** `await session.advertisedModels()` returns `Promise<ModelView[]>` and `await session.currentModel()` returns `Promise<ModelView | null>`. Both reject on a driver/session refusal and reject with a disposal `TypeError` after the session is disposed.
+- **In-place model switch:** `Session::set_model(selection)` defaults to `Err(UNSUPPORTED)` and validates `model_id` plus optional `provider`/`reasoning_effort`/`service_tier` through `safe_catalog_name`. `acp` switches through its advertised model config option (rejecting `provider` and `service_tier` with `UNSUPPORTED`, rejecting a switch during an active turn with `INVALID_INPUT`, and requiring an advertised thought-level option for `reasoning_effort`); `pi-rpc` forwards `set_model` and requires an explicit `provider` (`INVALID_INPUT` when missing; rejects `reasoning_effort`/`service_tier` with `UNSUPPORTED`). Other built-in drivers return `UNSUPPORTED`.
+- **Native Shell:** `await session.advertisedModels()` returns `Promise<ModelView[]>`, `await session.currentModel()` returns `Promise<ModelView | null>`, and `await session.setModel({ modelId, provider?, reasoningEffort?, serviceTier? })` switches the open session in place. All reject on a driver/session refusal and reject with `HANDLE_CLOSED` after the session is disposed.
+- **Refusal dispatch and lazy reclaim:** `Refused` carries `prompt_dispatched: bool` (Native Shell `RefusalView.promptDispatched`), `true` only after prompt bytes were written or sent to the runtime and `false` for preflight, admission, seal, or spawn refusals. `ReclaimProof.cleanup` is `Cleanup::{Done, Failed, Skipped, NotNeeded}` (`not_needed` when nothing was spawned, so an idle close of a lazy driver still classifies as `Reclaimed`).
 
 When `catalogTier` is `"session_advertised"` (or a `list_models` refusal names
 `session_advertised (no_recipe)`), open an admitted `agentic` session and query
@@ -327,6 +350,32 @@ code-level `output_schema` level remains `supported`.
 | `omp-structured-shot` | supported |
 | `pi-rpc` | protocol_unsupported |
 
+### StructuredShot instructions and portable output schema
+
+`StructuredShotTask { prompt, output_schema, instructions }` carries optional
+`instructions: Option<String>` (built with `with_instructions(Option<String>)`);
+`TurnRequestView.instructions` in Native Shell accepts `string | null` on both
+`pure_reasoning` and `structured_shot` turns and still returns `INVALID_INPUT` on
+`agentic` turns. Instructions are task-scoped and per-turn:
+
+- `omp-structured-shot` passes them as the sealed `--system-prompt` argument for
+  each fresh `omp --mode json` process.
+- `claude` passes them as the sealed `--system-prompt` argument for each ephemeral
+  structured-shot CLI process.
+- `codex` starts an ephemeral per-turn thread (`ephemeral: true`) with
+  `developer_instructions` so instructions never leak between turns or sessions.
+
+A structured schema rejected by Codex as JSON-RPC `-32602` (`InvalidParams`) maps
+to `INVALID_INPUT` rather than a generic protocol error.
+
+Portable `outputSchema` values should stay inside a strict-object JSON Schema
+subset that all StructuredShot drivers accept: `type: "object"`,
+`additionalProperties: false`, every declared property listed in `required`,
+nullable fields expressed as `["<type>", "null"]`, and no `oneOf` + `const`
+discriminator idioms. The kernel does not expose per-keyword schema dialect
+capability flags such as `supportsOneOf`; keep schemas in this subset when a
+request must work across `omp-structured-shot`, `claude` and `codex`.
+
 ## Capability levels and admission rules
 
 ### Support levels and probe narrowing
@@ -381,9 +430,9 @@ and `structured_shot` also requires `structured_shot_support().is_supported()`.
 ### Permission modes and model selection
 
 - **`AllowAll`** on an `agentic` session requires `permission_policy` declared as `true` (`acp`, `claude`, and `codex`). Other drivers refuse `UNSUPPORTED` before spawning.
-- **`Default`** is accepted by every driver. ACP fails closed by rejecting or cancelling. Codex sets `approval_policy: OnRequest` and declines or denies requests under `DenyAll` and `Default`, accepting only `AllowAll`. Drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve their host or SDK default behavior under `Default`.
-- **Protocol notes.** `dsh` has permission settings its driver does not route (`not_implemented`; `deepseek-harness-sdk 0.2.6` lacks an approval API). `pi-rpc` exposes no permission-policy routing (`protocol_unsupported`). `omp-rpc` and `omp-structured-shot` report `not_implemented` and `protocol_unsupported` respectively in the support-level table.
-- **Model override.** `model` is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` (`acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`). A `Some(provider)` override also requires `supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`), returning `UNSUPPORTED` otherwise, and a safe catalog provider name under `safe_catalog_name` rules (`INVALID_INPUT` when unsafe or malformed). The kernel does not require the provider ID to appear in the host catalog: callers should pass a real provider ID when they have one (a read-only `catalog` or `default_only` catalog with real providers can supply it, independent of `customizable` and `catalogAvailable`), never pass the `"host_managed"` sentinel, and omit `provider` when the catalog is `host_managed`-only or marks that provider `host_managed`. With no catalog, callers may still pass a known typed provider ID — as the reference Workbench does, including unknown IDs — for the kernel and driver to adjudicate, or pass `modelId` alone (omit `provider`) to use the runtime default.
+- **`Default`** is accepted by every driver. ACP fails closed by rejecting or cancelling. Codex sets `AskForApproval::Never` for `DenyAll` and `AskForApproval::OnRequest` for `Default` and `AllowAll`, and sets `ApprovalsReviewer::User` on thread start, resume, and structured-shot turn start so host auto-review cannot widen the client policy; only `AllowAll` accepts Codex approval requests, while `Default` declines or denies them. Claude routes tool permission requests and denies them under `DenyAll` and `Default` with the session permission policy reason; only `AllowAll` allows them. Drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve their host or SDK default behavior under `Default`.
+- **Protocol notes.** `dsh` has permission settings its driver does not route (`not_implemented`; the DeepSeek Harness SDK lacks an approval API). `pi-rpc` exposes no permission-policy routing (`protocol_unsupported`). `omp-rpc` and `omp-structured-shot` report `not_implemented` and `protocol_unsupported` respectively in the support-level table.
+- **Model override.** `model` is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` (`acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`). A `Some(provider)` override also requires `supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`), returning `UNSUPPORTED` otherwise, and a safe catalog provider name under `safe_catalog_name` rules (`INVALID_INPUT` when unsafe or malformed). `reasoning_effort` and `service_tier` are optional exact overrides validated by `safe_catalog_name`; `supports_reasoning_effort()` is `true` for `acp`, `claude`, `codex`, `dsh`, and `omp-structured-shot` (`UNSUPPORTED` on drivers without it), and `supports_service_tier()` is `true` for `codex` only. `ProfileBindingView` exposes both flags as `supportsReasoningEffort` and `supportsServiceTier`. The kernel does not require the provider ID to appear in the host catalog: callers should pass a real provider ID when they have one (a read-only `catalog` or `default_only` catalog with real providers can supply it, independent of `customizable` and `catalogAvailable`), never pass the `"host_managed"` sentinel, and omit `provider` when the catalog is `host_managed`-only or marks that provider `host_managed`. With no catalog, callers may still pass a known typed provider ID — as the reference Workbench does, including unknown IDs — for the kernel and driver to adjudicate, or pass `modelId` alone (omit `provider`) to use the runtime default.
 
 ### Resume and MCP injection by driver
 
@@ -395,20 +444,20 @@ session. Non-agentic profiles return `INVALID_INPUT` for `resume` or MCP servers
 drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 
 - **`acp`:** `resume` and `mcp_injection` are `supported`. Probe narrows `resume` by `loadSession` or `sessionCapabilities.resume`. An unadvertised `session/resume` / `session/load` or MCP transport returns `UNSUPPORTED` before any session request. Peer rejection of `session/resume` or `session/load` maps to `CAPABILITY_UNPROVEN`, and peer rejection of `session/new` maps to `PROTOCOL_ERROR` or `CANCELLED` when the peer cancels.
-- **`claude`:** `permission_policy`, `resume`, `mcp_injection`, and `structured_shot` are `supported` and fixture-verified (including `--resume <token>` and `--mcp-config` on `stdio`, `http`, and `sse`). The `claude` CLI was absent on the local verification host, so live installed-host behavior is unverified. The MCP config JSON is written to a `0600` file in a `0700` directory and removed on close or failure. Resolved `env_keys` values never appear in argv, specs, views, or errors.
-- **`codex`:** `resume` and `mcp_injection` are `supported` through `thread/resume` and per-thread `config.mcp_servers`. `codex-codes 0.169.45` lacks typed HTTP MCP config, so Codex supports `stdio` MCP only and refuses `http` and `sse` with `UNSUPPORTED`.
-- **`dsh`:** `resume` is `supported`; `permission_policy` stays `not_implemented` because `deepseek-harness-sdk 0.2.6` lacks an approval API; `mcp_injection` stays `protocol_unsupported` in the SDK JSON-RPC protocol and is refused before spawn. DSH resolves its default model dynamically through `dsh --profile sdk --dump-config`, returns sanitized `PROBE_FAILED` when resolution fails, and supports `model_selection` and model provider overrides.
+- **`claude`:** `permission_policy`, `resume`, `mcp_injection`, and `structured_shot` are `supported` and fixture-verified (including `--resume <token>` and `--mcp-config` on `stdio`, `http`, and `sse`). The `claude` CLI was absent on the local verification host, so live installed-host behavior is unverified. Claude routes tool permission requests: `AllowAll` allows them, while `DenyAll` and `Default` deny them with the session permission policy reason. The MCP config JSON is written to a `0600` file in a `0700` directory and removed on close or failure. Resolved `env_keys` values never appear in argv, specs, views, or errors.
+- **`codex`:** `resume` and `mcp_injection` are `supported` through `thread/resume` and per-thread `config.mcp_servers`. The Codex SDK lacks typed HTTP MCP config, so Codex supports `stdio` MCP only and refuses `http` and `sse` with `UNSUPPORTED`.
+- **`dsh`:** `resume` is `supported`; `permission_policy` stays `not_implemented` because the DeepSeek Harness SDK lacks an approval API; `mcp_injection` stays `protocol_unsupported` in the SDK JSON-RPC protocol and is refused before spawn. DSH resolves its default model dynamically through `dsh --profile sdk --dump-config`, returns sanitized `PROBE_FAILED` when resolution fails, and supports `model_selection` and model provider overrides.
 - **`omp-rpc` and `omp-structured-shot`:** `resume` and `mcp_injection` are not part of their sealed profile contracts. Direct opens refuse `resume` and MCP on `pure_reasoning` with `INVALID_INPUT` and on unsupported profiles with `UNSUPPORTED` before spawn.
 - **`pi-rpc`:** `resume` is `supported`, while `permission_policy`, `mcp_injection`, and the `PureReasoning` 8-step seal remain `protocol_unsupported`. `PiRpcSession::available_models()` queries `get_available_models` on an open session. `pi-rpc` also accepts `CatalogSource::PiRpcAvailableModels` (`pi_rpc_available_models`) through `supports_catalog`, so `Driver::list_models` returns a customizable catalog (with `recipes` fallback).
 
 ### Known upstream gaps
 
-- `deepseek-harness-sdk 0.2.6` (`dsh`) has no approval API (`permission_policy: not_implemented`).
-- ACP stable v1 (`agent-client-protocol 5.10.0`) `UsageUpdate` lacks turn token counts without `unstable_token_usage`.
+- The DeepSeek Harness SDK (`dsh`) has no approval API (`permission_policy: not_implemented`).
+- ACP stable v1 `UsageUpdate` lacks turn token counts without `unstable_token_usage`.
 - `pi-rpc` lacks a `PureReasoning` 8-step seal (`protocol_unsupported`).
-- `codex-codes 0.169.45` (`codex`) lacks typed HTTP MCP configuration (`stdio` MCP only).
+- The Codex SDK (`codex`) lacks typed HTTP MCP configuration (`stdio` MCP only).
 - `claude` CLI was absent locally; this parity is fixture-verified only.
-- `omp-structured-shot` keeps the **Experimental** label: a single live `omp/19.8.11` turn returned valid schema output (`usage=None`, `Reclaimed` on post-turn close), while idle session close returned `ReclaimClass::Unverified` (`leader_exit=NotObserved`) and no multi-turn/retry/error-path live soak has been run.
+- `omp-structured-shot` keeps the **Experimental** label: a single live `omp` turn returned valid schema output (`usage=None`, `Reclaimed` on post-turn close), while idle session close returned `ReclaimClass::Unverified` (`leader_exit=NotObserved`) and no multi-turn/retry/error-path live soak has been run.
 
 ## Verification tiers
 

@@ -96,8 +96,10 @@ catalog with real providers can supply `provider`, and with no loaded catalog (a
 (including unknown ids or `harnessId` when typed) for kernel/driver adjudication.
 Kernel admission requires `supports_model_provider` and a `safe_catalog_name`-valid
 provider id rather than catalog membership; pass a real provider id when you have one
-and never pass the `"host_managed"` sentinel. Otherwise only `modelId` is sent.
-Manual `modelId` overrides are decoupled from catalog customization
+and never pass the `"host_managed"` sentinel. If any of the provider conditions
+fails (`supportsModelProvider` is `false`, a loaded catalog has no surviving
+`kind: "real"` provider row, or the trimmed provider is blank or `"host_managed"`),
+only `modelId` is sent. Manual `modelId` overrides are decoupled from catalog customization
 and do not depend on `ModelCatalogView.customizable` or `catalogAvailable`. Until you
 select or type a model ID, the model stays unset so the runtime default applies, and
 `loadCatalog()` does not silently pick catalog entry #0. StructuredShot sessions pass
@@ -141,12 +143,14 @@ any prior runtime handle, session results, catalog target, and loopback autofill
   enabled (Customize toggle still requires `customizable === true`), and
   `consent-provider` follows `destinationFieldEditable("provider")` (see below).
   Only `session_advertised` or `unavailable` (`catalogAvailable: false` outside
-  `default_only`) or an explicit `UNSUPPORTED` listing refusal
+  `default_only`) or a real `listModels` refusal with code `UNSUPPORTED`
   (`catalogRefusal.code` `"UNSUPPORTED"`) disable the catalog browsing controls in
   the Provider and Model card (Refresh, Customize toggle, search, and
-  provider/model picker); the card then shows tier and reason copy plus a
-  `Session-advertised`, `Unavailable`, or `Unsupported` status tag. Because no
-  catalog is loaded in those states, `consent-provider` stays editable whenever
+  provider/model picker). Skipped `session_advertised` and `unavailable` tiers do
+  not set `catalogRefusal`: they show `Session-advertised` or `Unavailable` in the
+  amber tier tone, whereas only a real `listModels` refusal shows the red
+  `Unsupported` or `Refused` badge. Because no catalog is loaded in those states,
+  `consent-provider` stays editable whenever
   `destinationFieldEditable("provider")` is true (`supportsModelProvider` true),
   while `effectiveProviderOverride` still omits `provider` from `contract.model`
   when the typed value is blank or `"host_managed"`. Supported manual
@@ -155,7 +159,13 @@ any prior runtime handle, session results, catalog target, and loopback autofill
 
 ### Runtime inspector and probe
 
-The Inspector reads `hub.inspectProfile(runtime, profile)` and
+The Inspector resolves a binding row via `bindingForProfile` for the Inspector
+profile (using the selected binding when set, otherwise the default candidate: the
+first `ready` candidate or the first candidate overall). When a binding row is
+resolved, it calls `hub.inspectProfileBinding(runtime, binding, profile)` with that
+row's binding; it falls back to `hub.inspectProfile(runtime, profile)` only when
+`bindingForProfile` finds no candidate row (the profile has no binding candidates
+at all, or a non-null selected binding is not among them). It also reads
 `AdaptationView.profileBindings` for the selected binding and profile. It renders
 per-profile capability rows from `capabilities` and `support` plus the profile-scoped
 `pureReasoningSupport` or `structuredShotSupport` metadata. You can still inspect an
@@ -174,9 +184,17 @@ and session-advertised models (`id:inspector-session-models`, shown when either
 `store.sessionCurrentModel()` or `store.sessionAdvertisedModels()` is non-empty).
 After `openSession` succeeds, the store loads `session.advertisedModels()` and
 `session.currentModel()` best-effort (refusals are ignored and stale/disposed session
-results are dropped via `sessionModelsToken` and session identity checks), and clears
-both signals on `resetTarget`, session open start, and successful `closeSession`
-completion (a refused close keeps them).
+results are dropped via `sessionModelsToken` and session identity checks). Both
+signals are preserved across `closeSession` (whether close succeeds or refuses) and
+are cleared only by `resetTarget` (host, runtime, or mode switch, including discovery
+Refresh). The Inspector renders them as summary text, and Provider & Models lists
+them interactively under `id:session-advertised-models` with clickable rows named
+`id:session-advertised-model-<modelId>`: clicking always fills the `modelId` override.
+Unless `sending()` is true, an open `acp` session also calls
+`session.setModel({ modelId })`, and an open `pi_rpc` (`pi-rpc`) session calls
+`session.setModel({ provider, modelId })` when `effectiveConsent().provider` trimmed is
+non-blank and not `"host_managed"` (otherwise override fill only, no `setModel`). A
+successful `setModel` updates the observed current model and clears `turnRefusal`.
 
 Deadline enforcement belongs to the session `timeoutMs` setting and is not a
 capability row. Each row shows a localized category tag and keeps technical capability
@@ -203,15 +221,15 @@ execution profile. It calls `listModels` when `catalogAvailable` is `true` or
 default destination with amber `Default model only` status and no `UNSUPPORTED`
 banner/refusal, and keeps Refresh/picker enabled unless `listModels` refuses).
 When `AdaptationView.catalogAvailable` is `false` on other tiers (`session_advertised`
-and `unavailable`), `loadCatalog()` skips calling `listModels` (no catalog spawn) and
-sets `catalogRefusal` to `{ code: "UNSUPPORTED", message: t("catalog.unsupported") }`.
-A loaded `default_only` catalog also uses `catalogStatusLabel`/`catalogStatusTone`
-tier warning tone (`Default model only`, amber) and renders `catalog-tier` plus
-`catalog-reason` when `catalogReason` is non-null. `ModelCatalogView` carries
-`providers`, `source`, `customizable`, `readonlyReason`, `harnessId`,
-`defaultProvider`, `defaultModel`, and `droppedCount`. When a catalog source is
-known (`ModelCatalogView.source` or `AdaptationView.catalogSource`) and the catalog
-is not `UNSUPPORTED`, `id:catalog-source` displays `catalog.sourceCustomizable`
+and `unavailable`), `loadCatalog()` skips calling `listModels` (no catalog spawn),
+leaves `catalogRefusal` null, and clears `catalog()`. A loaded `default_only` catalog
+uses `catalogStatus()` tier warning tone (`Default model only`,
+amber) and renders `catalog-tier` plus `catalog-reason` when `catalogReason` is
+non-null. `ModelCatalogView` carries `providers`, `source`, `customizable`,
+`readonlyReason`, `harnessId`, `defaultProvider`, `defaultModel`, and `droppedCount`.
+When a catalog source is known (`ModelCatalogView.source` or
+`AdaptationView.catalogSource`) and the catalog is not disabled by `UNSUPPORTED`,
+`id:catalog-source` displays `catalog.sourceCustomizable`
 (`Host catalog · source: <source>`) for `catalog.customizable === true` and
 `catalog.source` (`Host read-only catalog · source: <source>`) for
 non-customizable, unknown, or loading sources.
@@ -221,10 +239,18 @@ non-customizable, unknown, or loading sources.
 `id:catalog-reason` shows the localized `catalogReason` label (`catalog.reason.*`:
 `no_recipe`, `driver_not_registered`, `source_unsupported`, `runtime_unverified`, or
 `protocol_has_no_listing`) or the fallback `Unsupported` hint when `UNSUPPORTED` with
-no reason. `id:catalog-status` uses the tier/reason state: `default_only`,
-`session_advertised`, and `unavailable` render their tier label in warning tone;
-other `UNSUPPORTED` listing refusals render the `Unsupported` tag in error tone;
-otherwise the card is `Ready` (or `Unavailable` with no selected runtime).
+no reason. `id:catalog-status` follows this precedence from highest to lowest:
+
+1. No selected runtime: `Unavailable` (`catalog.statusUnavailable`) in warning (amber) tone.
+2. `catalogLoading() === true`: `Loading…` (`catalog.statusLoading`) in neutral tone.
+3. A real `listModels` refusal (`catalogRefusal()` non-null): `Unsupported` for code
+   `UNSUPPORTED` (with the `id:catalog-unsupported` notice) or `Refused`
+   (`catalog.statusRefused`, with `id:catalog-refusal`) for other refusal codes, both
+   in error (red) tone.
+4. No refusal and tier `default_only`, `session_advertised`, or `unavailable`: the
+   corresponding `catalog.tier.*` label (`Default model only`, `Session-advertised`,
+   or `Unavailable`) in warning (amber) tone.
+5. Otherwise: `Ready` (`catalog.statusReady`) in good (green) tone.
 
 The `id:catalog-picker` master-detail picker has a provider rail on the left and model
 rows (`id:catalog-model-<provider>-<modelId>`) on the right. `id:catalog-search`
@@ -255,8 +281,9 @@ customizable catalog otherwise.
 Manual destination inputs are governed per field by
 `store.destinationFieldEditable(field)`, not by `catalog()?.customizable` alone:
 
-- `consent-modelId` is editable when a verified runtime is selected, no session is open/opening/closing, `mode()` is `"real"`, the profile is `agentic` or `structured_shot`, and the active binding row's `supportsModelSelection` is `true`. It works with no catalog, a read-only catalog, or an `UNSUPPORTED` catalog refusal.
-- `consent-provider` is editable with the same runtime/profile conditions plus `supportsModelProvider === true` on the binding row and, when a catalog is loaded, at least one surviving `kind === "real"` provider row. This is independent of `customizable`, `catalogAvailable`/`catalogTier`, and `catalogRefusal`, so read-only `codex`, `dsh` `default_only`, and absent, `session_advertised`/`unavailable`, or refused catalogs qualify; a loaded `host_managed`-only catalog does not. `effectiveProviderOverride` trims the typed value and forwards any non-blank value other than `"host_managed"` — including unknown provider ids and `harnessId` — without checking catalog membership, leaving kernel (`safe_catalog_name`, `supports_model_provider`) and driver adjudication to decide it. A blank value, `"host_managed"`, or a non-permitted binding/catalog sends `{ modelId }` without `provider` (the runtime default provider applies). Prefer a real provider id when you have one, and never pass the `"host_managed"` sentinel.
+- For `agentic` and `structured_shot`, `consent-modelId` is editable when a verified runtime is selected, no session is open/opening/closing, `mode()` is `"real"`, and the active binding row's `supportsModelSelection` is `true`. It works with no catalog, a read-only catalog, or an `UNSUPPORTED` catalog refusal.
+- For `agentic` and `structured_shot`, `consent-provider` is editable with the same runtime conditions plus `supportsModelProvider === true` on the binding row and, when a catalog is loaded, at least one surviving `kind === "real"` provider row. This is independent of `customizable`, `catalogAvailable`/`catalogTier`, and `catalogRefusal`, so read-only `codex`, `dsh` `default_only`, and absent, `session_advertised`/`unavailable`, or refused catalogs qualify; a loaded `host_managed`-only catalog does not. `effectiveProviderOverride` trims the typed value and forwards any non-blank value other than `"host_managed"` — including unknown provider ids and `harnessId` — without checking catalog membership, leaving kernel (`safe_catalog_name`, `supports_model_provider`) and driver adjudication to decide it. A blank value, `"host_managed"`, or a non-permitted binding/catalog sends `{ modelId }` without `provider` (the runtime default provider applies). Prefer a real provider id when you have one, and never pass the `"host_managed"` sentinel.
+- In Real mode `pure_reasoning`, `consent-provider` and `consent-modelId` become editable when `catalog()?.customizable === true && customize()` is true (regardless of `supportsModelSelection`/`supportsModelProvider`), and `sendPrompt()` passes the effective values in `request.consent`. Loopback `pure_reasoning` stays locked.
 - `consent-api` and `consent-baseUrl` still follow `inputsEditable()`, which is `catalog()?.customizable === true && customize()`.
 
 `Catalog.tsx` renders the input rows whenever `hasEditableDestination()` or
@@ -313,19 +340,35 @@ and resets `allowAll` to `denyAll` if the new profile lacks `permissionPolicy`.
 
 When a runtime exposes more than one binding for the active profile, the Console shows
 a binding selector (`id:binding-selector`) and the Inspector and Console both follow
-`store.selectedBinding()`. The Inspector renders each binding's `hostAuth` state
-(`ready`, `unavailable`, or `unobserved`); after a Probe, `ProbeResult` reports the
-probed `hostAuth` and the matching binding row reflects it.
+`store.selectedBinding()` and resolve that binding through
+`hub.inspectProfileBinding(runtime, binding, profile)`. The Inspector refreshes
+capabilities, support levels, `hostAuth` and the per-binding model/reasoning/tier
+support flags (`id:inspector-flag-model-selection`,
+`id:inspector-flag-model-provider`, `id:inspector-flag-reasoning-effort`,
+`id:inspector-flag-service-tier`, and `id:inspector-active-host-auth`) on binding
+switch, and Console reloads `consoleCapabilities` from the same active binding. The
+Inspector also renders each binding's `hostAuth` state (`ready`, `unavailable`, or
+`unobserved`); after a Probe, `ProbeResult` reports the probed `hostAuth` and the
+matching binding row reflects it.
 
 The Interactive Session Console provides a profile selector, Open and Close Session
-buttons, prompt input, Send, Cancel, a frame feed, and refusal cards. The feed inside
-`id:event-feed-scroll` preserves frame order and retains up to `MAX_FRAMES = 500`
-frames. The console displays the `TurnOutcomeView` stop reason, the full
-`ReclaimProofView` on close, and localized `RefusalView` cards. The open-session badge
-shows the opened profile and effective permission mode. When a turn outcome includes
-`usage`, `id:outcome-usage` shows the localized input and output token summary.
-`structured_shot` turns send `outputSchema` and use the session `timeoutMs: 30_000`
-deadline.
+buttons, prompt input, Send, Cancel, a frame feed, and refusal cards. Close Session
+remains clickable while `sending()` is true so a stuck turn can be closed. The feed
+inside `id:event-feed-scroll` preserves frame order and retains up to `MAX_FRAMES = 500`
+frames; `plan` frames render a `Plan` kind label and their multiline plan text via
+`frameDetail`. The console displays the `TurnOutcomeView` stop reason, the full
+`ReclaimProofView` on close, and localized `RefusalView` cards that each show the
+refusal's `promptDispatched` boolean under `<testID>-prompt-dispatched`. The
+open-session badge shows the opened profile and effective permission mode, and
+multi-binding sessions also show `id:session-open-binding` from
+`SessionInfo.binding`. When a turn outcome includes `usage`, `id:outcome-usage` shows
+the localized input and output token summary. `structured_shot` shows
+`id:output-schema-input` (`store.outputSchema()`, default `{"type":"object"}`) and
+sends its parsed JSON as `TurnRequestView.outputSchema` with session `timeoutMs: 30_000`;
+invalid JSON is refused client-side with `INVALID_INPUT` and `promptDispatched: false`
+before `session.turn` is called. `pure_reasoning` and `structured_shot` also show
+`id:instructions-input` (`store.instructions()`); non-blank trimmed text is sent as
+`TurnRequestView.instructions` and blank text omits it.
 
 ## Localization
 

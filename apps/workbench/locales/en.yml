@@ -132,8 +132,8 @@ catalog:
   defaultModel: "Default model: %{model}"
   droppedCount: "Omitted by sanitization: %{count}"
   sourceManual: "Manual input"
+  advertisedModelHint: "Click an advertised model to fill the Model ID override; an open ACP session switches when supported, and an open pi-rpc session switches when a provider override is set (not during a turn)."
   modelMeta:
-    displayName: "%{name}"
     contextWindow: "Context: %{tokens}"
     capabilities: "Capabilities: %{capabilities}"
 inspector:
@@ -153,6 +153,12 @@ inspector:
   catalogReason: "Catalog reason"
   sessionAdvertisedModels: "Session advertised models"
   sessionCurrentModel: "Session current model"
+  modelSelection: "Model selection"
+  modelProvider: "Model provider"
+  reasoningEffort: "Reasoning effort"
+  serviceTier: "Service tier"
+  supported: "Supported"
+  unsupported: "Unsupported"
   bindingMeta: "binding: %{binding} · profile: %{profile} · driver: %{driver}"
   bindingMetaNoDriver: "binding: %{binding} · profile: %{profile} · driver: none"
   hostAuth:
@@ -189,7 +195,6 @@ inspector:
   probeProfile: "profile: %{profile}"
   probeHandshake: "handshake: %{ms} ms"
 capabilities:
-  tableTitle: "Capability explanations"
   columnTask: "Task"
   columnState: "Current state"
   columnOn: "What you can do"
@@ -230,6 +235,11 @@ console:
   title: "Interactive Session Console"
   sessionOpen: "Session open · %{entry} · %{profile} · mode %{mode}"
   sessionOpenNoMode: "Session open · %{entry} · %{profile}"
+  sessionOpenBinding: "Binding: %{binding}"
+  outputSchema: "Output schema (JSON)"
+  instructions: "Instructions (optional)"
+  invalidOutputSchema: "Output schema must be valid JSON."
+  plan: "Plan"
   binding: "Binding"
   usageSummary: "in %{inputTokens} · out %{outputTokens}"
   modelOverride: "Model override: %{model}"
@@ -261,6 +271,7 @@ readonly_reason:
   runtime_managed_destination: "Runtime-managed destination"
   host_managed_destination: "Host-managed destination"
 refusal:
+  promptDispatched: "Prompt dispatched: %{value}"
   NOT_INSTALLED: "The runtime is not installed on this host."
   PROBE_FAILED: "The runtime probe failed."
   UNTRUSTED_FILE: "The runtime file failed trust checks."
