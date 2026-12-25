@@ -5,6 +5,63 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0-rc.1] - 2026-12-25
+
+### Breaking
+
+- **`agents-hub-nshm` dependency floor bumped `nsh-core` 0.10.1 -> 0.11.0
+  ([#82](https://github.com/42ch-dev/agents-hub/pull/82)).**
+  `agents-hub-nshm` now requires `nsh-core` 0.11.0 or later; the previous
+  dependency floor was 0.10.1.
+- **Dead `manifest` probe surface and unreachable ACP catalog helpers removed;
+  `Refused` and `Cleanup` shape updates
+  ([#84](https://github.com/42ch-dev/agents-hub/pull/84)).**
+  `agents-hub` removes the dead `manifest::Entry.probe`, `manifest::Probe`,
+  and `manifest::ProbeShell` (`Entry` keeps `deny_unknown_fields`), and the
+  unreachable `AcpDriver::supports_catalog` and `AcpDriver::list_models`.
+  `Refused` adds `prompt_dispatched: bool`; use `Refused::new` or
+  `Refused::with_prompt_dispatched` instead of struct literals.
+  `Cleanup::NotNeeded` is added for never-spawned sessions.
+- **`agents-hub-nshm` DX and type-surface upgrade
+  ([#86](https://github.com/42ch-dev/agents-hub/pull/86),
+  [#88](https://github.com/42ch-dev/agents-hub/pull/88)).**
+  `McpServerView` is replaced by a tagged union (`stdio`/`http`/`sse` with
+  required transport fields) and `McpTransportView` is removed. Eleven open
+  string fields are narrowed to closed `PropEnum` literal unions
+  (`AdaptationStatus`, `AdaptationReason`, `DriverId`, `StopReason`,
+  `CatalogSource`, `ReclaimReason`, `LeaderExit`, `TreeExit`,
+  `AbortObservation`, `Cleanup` with `"not_needed"`, `ReclaimClass`).
+  `ProfileBindingView` adds `supportsReasoningEffort` and
+  `supportsServiceTier`; `RefusalView` adds `promptDispatched: boolean`;
+  `FrameView` adds `{ kind: "plan"; seq: number; text: string }` (exhaustive
+  `switch` must add `"plan"`; payload fidelity preserved); and
+  `AcpAgentSpecView.argv` is now optional. Disposed `AgentsHub`/`Session`
+  handles reject/throw a parseable `HANDLE_CLOSED` instead of `TypeError`.
+  Rust host signature updates: `AgentsHub::discover(instance, options)`,
+  `McpServerView::{stdio, http, sse}`,
+  `ExtraRuntime.catalog_source: Option<CatalogSource>`,
+  `ModelCatalogView::new(..., CatalogSource, ...)`,
+  `ProbeView.driver: DriverId`, and `StopView.reason: StopReason`. Additive
+  `ModelInfo.provider` / `ModelView.provider?: string | null` noted.
+
+### Dependencies
+
+- **deps:** Upgrade NSH to 0.11.0 ([#82](https://github.com/42ch-dev/agents-hub/pull/82))
+- **deps:** Bump claude-codes from 2.1.357 to 2.1.358 ([#85](https://github.com/42ch-dev/agents-hub/pull/85))
+
+### Workbench and examples
+
+- **workbench:** Repair Workbench UX and align docs with v0.4 contracts ([#87](https://github.com/42ch-dev/agents-hub/pull/87))
+
+### agents-hub
+
+- **kernel:** Core fixes, safety hardening and v0.4.0 Rust core contracts ([#84](https://github.com/42ch-dev/agents-hub/pull/84))
+- **kernel:** Restore Windows build, accept "/" in set_model, and restore NSHM payload fidelity ([#88](https://github.com/42ch-dev/agents-hub/pull/88))
+
+### agents-hub-nshm
+
+- **nshm:** NSHM P0 fixes, v0.4.0 contract exposure, breaking DX upgrade and example refresh ([#86](https://github.com/42ch-dev/agents-hub/pull/86))
+
 ## [0.3.0] - 2026-12-24
 
 ### Breaking
