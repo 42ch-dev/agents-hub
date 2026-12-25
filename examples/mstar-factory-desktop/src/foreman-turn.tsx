@@ -5,9 +5,12 @@ import type {
   McpServerView,
   PermissionMode,
   ProbeView,
+  ProfileBindingView,
   ReclaimProofView,
   RuntimeView,
+  Session,
   TurnOutcomeView,
+  TurnRequestView,
 } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
 
@@ -16,11 +19,24 @@ export const allowAll: PermissionMode = "allowAll";
 
 export const EXAMPLE_MCP_SERVERS: readonly McpServerView[] = [
   {
-    name: "mstar-tools",
     transport: "stdio",
+    name: "mstar-tools",
     program: "npx",
     args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
     envKeys: [],
+  },
+];
+
+export const EXAMPLE_REMOTE_MCP_SERVERS: readonly McpServerView[] = [
+  {
+    transport: "http",
+    name: "mstar-http",
+    url: "https://mcp.example.invalid/http",
+  },
+  {
+    transport: "sse",
+    name: "mstar-sse",
+    url: "https://mcp.example.invalid/sse",
   },
 ];
 
@@ -28,6 +44,11 @@ export async function openForemanHub() {
   const hub = await DevAgentsHub.open();
   const discovery = await hub.discover();
   return { hub, discovery };
+}
+
+export function agenticBinding(hub: AgentsHub, runtime: RuntimeView): ProfileBindingView {
+  const row = hub.inspectProfile(runtime, "agentic");
+  return hub.inspectProfileBinding(runtime, row.binding, "agentic");
 }
 
 export async function runForemanTurn(
@@ -38,7 +59,8 @@ export async function runForemanTurn(
   onFrame: (frame: FrameView) => void = () => {},
   mcpServers?: readonly McpServerView[] | null,
 ): Promise<{ probe: ProbeView; outcome: TurnOutcomeView; proof: ReclaimProofView }> {
-  const probe = await hub.probeFor(runtime, "agentic");
+  const binding = agenticBinding(hub, runtime);
+  const probe = await hub.probeForBinding(runtime, binding.binding, "agentic");
   const contract: ContractView = { profile: "agentic" };
   if (mode) contract.permissionMode = mode;
   if (mcpServers && mcpServers.length > 0) contract.mcpServers = [...mcpServers];
@@ -49,6 +71,46 @@ export async function runForemanTurn(
     onFrame,
   );
   return { probe, outcome, proof };
+}
+
+export async function runStructuredShotTurn(
+  hub: AgentsHub,
+  runtime: RuntimeView,
+  prompt = '{"frames":2}',
+  instructions?: string,
+  onFrame: (frame: FrameView) => void = () => {},
+): Promise<{ probe: ProbeView; outcome: TurnOutcomeView; proof: ReclaimProofView }> {
+  const row = hub.inspectProfile(runtime, "structured_shot");
+  const binding = hub.inspectProfileBinding(runtime, row.binding, "structured_shot");
+  const probe = await hub.probeForBinding(runtime, binding.binding, "structured_shot");
+  const request: TurnRequestView = {
+    profile: "structured_shot",
+    prompt,
+    outputSchema: { type: "object" },
+  };
+  if (instructions) request.instructions = instructions;
+  const { outcome, proof } = await hub.runOnce(
+    runtime,
+    { profile: "structured_shot" },
+    request,
+    onFrame,
+  );
+  return { probe, outcome, proof };
+}
+
+export async function sessionModelSnapshot(session: Session) {
+  return {
+    id: session.id(),
+    capabilities: session.capabilities(),
+    advertised: await session.advertisedModels(),
+    current: await session.currentModel(),
+  };
+}
+
+export function foremanRefusal(error: unknown) {
+  const refusal = AgentsHub.parseRefusal(error);
+  if (!refusal) throw error;
+  return refusal;
 }
 
 export function injectMcp(

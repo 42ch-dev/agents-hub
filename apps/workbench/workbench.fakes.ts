@@ -4,8 +4,10 @@ import type {
   CapabilitySupportView,
   CapabilityView,
   CatalogReason,
+  CatalogSource,
   CatalogTier,
   DiscoveryView,
+  DriverId,
   FrameView,
   ModelCatalogView,
   ModelView,
@@ -73,7 +75,7 @@ export function profilesForEntry(entry: string): SessionProfileView[] {
   return ["agentic"];
 }
 
-export function driverForBinding(entry: string, profile: SessionProfileView): string {
+export function driverForBinding(entry: string, profile: SessionProfileView): DriverId {
   if (entry === "omp") {
     if (profile === "pure_reasoning") return "omp_rpc";
     if (profile === "structured_shot") return "omp_structured_shot";
@@ -84,11 +86,11 @@ export function driverForBinding(entry: string, profile: SessionProfileView): st
   return "acp";
 }
 
-export function catalogSourceFor(entry: string): string | null {
+export function catalogSourceFor(entry: string): CatalogSource | null {
   if (entry === "omp") return "omp_rpc_available_models";
   if (entry === "codex") return "codex_model_list";
   if (entry === "opencode") return "opencode_models";
-  if (entry === "partial-host" || entry.startsWith("fixture-")) return "fixture";
+  if (entry === "partial-host" || entry.startsWith("fixture-")) return "cli_recipe";
   return null;
 }
 
@@ -113,6 +115,12 @@ export function makeBinding(
     entry === "pi" ||
     entry === "pi-rpc" ||
     (entry === "omp" && profile === "structured_shot");
+  const supportsReasoningEffort =
+    entry === "claude" ||
+    entry === "codex" ||
+    entry === "dsh" ||
+    (entry === "omp" && profile === "structured_shot");
+  const supportsServiceTier = entry === "codex";
   return {
     binding: profile,
     profile,
@@ -122,6 +130,8 @@ export function makeBinding(
     capabilities: READY_CAPABILITIES,
     supportsModelSelection,
     supportsModelProvider,
+    supportsReasoningEffort,
+    supportsServiceTier,
     support: READY_SUPPORT,
     hostAuth: "unobserved",
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
@@ -206,7 +216,7 @@ export function makeProvider(overrides: Partial<ProviderView> = {}): ProviderVie
 
 export const EMPTY_CATALOG: ModelCatalogView = {
   providers: [],
-  source: "fixture",
+  source: "cli_recipe",
   customizable: false,
   readonlyReason: "runtime_managed_destination",
   harnessId: "fixture-scripted",

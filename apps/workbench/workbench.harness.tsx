@@ -56,7 +56,7 @@ const CODEX_RUNTIME: RuntimeView = {
 function makeCatalog(overrides: Partial<ModelCatalogView> = {}): ModelCatalogView {
   return {
     providers: [],
-    source: "fixture",
+    source: "cli_recipe",
     customizable: false,
     readonlyReason: "runtime_managed_destination",
     harnessId: "fixture-scripted",
@@ -420,7 +420,7 @@ const PARTIAL_BINDING_DISCOVERY: DiscoveryView = {
       reason: "none",
       supportedProfiles: ["pure_reasoning"],
       catalogAvailable: true,
-      catalogSource: "fixture",
+      catalogSource: "cli_recipe",
       profileBindings: [
         makeBinding("partial-host", "agentic", {
           binding: "agentic",
@@ -566,7 +566,7 @@ function createScenarioHub(): AgentsHub {
           makeAdaptation("fixture-scripted", {
             supportedProfiles: ["agentic"],
             catalogAvailable: true,
-            catalogSource: "fixture",
+            catalogSource: "cli_recipe",
           }),
         ],
         spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
@@ -772,7 +772,7 @@ function createScenarioHub(): AgentsHub {
                 }),
               ],
               catalogAvailable: true,
-              catalogSource: "fixture",
+              catalogSource: "cli_recipe",
             }),
           ],
           spellings: [{ spelling: "codex", entry: "codex" }],
@@ -825,7 +825,7 @@ function createScenarioHub(): AgentsHub {
                 }),
               ],
               catalogAvailable: true,
-              catalogSource: "fixture",
+              catalogSource: "cli_recipe",
             }),
           ],
           spellings: [{ spelling: "codex", entry: "codex" }],
@@ -855,7 +855,7 @@ function createScenarioHub(): AgentsHub {
                 }),
               ],
               catalogAvailable: true,
-              catalogSource: "fixture",
+              catalogSource: "cli_recipe",
             }),
             makeAdaptation("idle", {
               status: "unadapted",
@@ -873,7 +873,7 @@ function createScenarioHub(): AgentsHub {
                 }),
               ],
               catalogAvailable: true,
-              catalogSource: "fixture",
+              catalogSource: "cli_recipe",
             }),
           ],
           spellings: [
@@ -1021,7 +1021,7 @@ function createScenarioHub(): AgentsHub {
           makeCatalog({
             customizable: false,
             readonlyReason: null,
-            source: "fixture",
+            source: "cli_recipe",
             harnessId: "codex",
             providers: [
               makeProvider({
@@ -1052,7 +1052,7 @@ function createScenarioHub(): AgentsHub {
             makeAdaptation("codex", {
               supportedProfiles: ["agentic"],
               catalogAvailable: true,
-              catalogSource: "fixture",
+              catalogSource: "cli_recipe",
               catalogTier: "catalog",
               catalogReason: null,
               profileBindings: [
@@ -1189,7 +1189,7 @@ function createScenarioHub(): AgentsHub {
             makeAdaptation("kimi", {
               supportedProfiles: ["agentic"],
               catalogAvailable: true,
-              catalogSource: "fixture",
+              catalogSource: "cli_recipe",
               catalogTier: "catalog",
               catalogReason: null,
               profileBindings: [
@@ -1206,7 +1206,7 @@ function createScenarioHub(): AgentsHub {
           catalog: makeCatalog({
             customizable: false,
             readonlyReason: "runtime_managed_destination",
-            source: "fixture",
+            source: "cli_recipe",
             harnessId: "kimi",
             providers: [
               makeProvider({
@@ -1278,7 +1278,7 @@ function createScenarioHub(): AgentsHub {
             makeAdaptation("claude", {
               supportedProfiles: ["agentic"],
               catalogAvailable: false,
-              catalogSource: "claude_models",
+              catalogSource: "cli_recipe",
               catalogTier: "unavailable",
               catalogReason: "source_unsupported",
               profileBindings: [
@@ -1403,7 +1403,7 @@ function createScenarioHub(): AgentsHub {
           listModels: async (runtime) =>
             runtime.entry === "codex"
               ? richCatalog
-              : makeCatalog({ source: "fixture", harnessId: runtime.entry }),
+              : makeCatalog({ source: "cli_recipe", harnessId: runtime.entry }),
         },
       );
     }

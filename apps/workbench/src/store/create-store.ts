@@ -160,8 +160,10 @@ async function openWorkbenchHub(): Promise<AgentsHub> {
 function toRefusal(error: unknown): RefusalView {
   const refusal = AgentsHub.parseRefusal(error);
   if (refusal) return refusal;
-  if (error instanceof Error) return { code: "INTERNAL", message: error.message };
-  return { code: "INTERNAL", message: String(error) };
+  if (error instanceof Error) {
+    return { code: "INTERNAL", message: error.message, promptDispatched: false };
+  }
+  return { code: "INTERNAL", message: String(error), promptDispatched: false };
 }
 
 export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore {
@@ -528,7 +530,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       catalogToken += 1;
       setCatalogLoading(false);
       setCatalog(null);
-      setCatalogRefusal({ code: "UNSUPPORTED", message: t("catalog.unsupported") });
+      setCatalogRefusal({ code: "UNSUPPORTED", message: t("catalog.unsupported"), promptDispatched: false });
       setCustomize(false);
       if (refresh) setOverride(null);
       if (nextMode === "loopback" && runtime.entry === "fixture-scripted") {
@@ -744,7 +746,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     }
     const invalid = customizeError();
     if (invalid) {
-      setOpenRefusal({ code: "INVALID_INPUT", message: invalid });
+      setOpenRefusal({ code: "INVALID_INPUT", message: invalid, promptDispatched: false });
       return;
     }
     const blocked = zeroCostBlock(
@@ -755,12 +757,12 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       entryProfiles(discovery(), runtime.entry),
     );
     if (blocked) {
-      setOpenRefusal({ code: "UNSUPPORTED", message: blocked });
+      setOpenRefusal({ code: "UNSUPPORTED", message: blocked, promptDispatched: false });
       return;
     }
     const destinationInvalid = validateDestination(effectiveConsent(), mode(), runtime.entry);
     if (destinationInvalid) {
-      setOpenRefusal({ code: "INVALID_INPUT", message: destinationInvalid });
+      setOpenRefusal({ code: "INVALID_INPUT", message: destinationInvalid, promptDispatched: false });
       return;
     }
     const token = ++openToken;
@@ -825,7 +827,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (!hub || !session || sending() || closing() || opening()) return;
     const invalid = customizeError();
     if (invalid) {
-      setTurnRefusal({ code: "INVALID_INPUT", message: invalid });
+      setTurnRefusal({ code: "INVALID_INPUT", message: invalid, promptDispatched: false });
       return;
     }
     const info = sessionInfo();
@@ -839,7 +841,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       entryProfiles(discovery(), targetEntry),
     );
     if (blocked) {
-      setTurnRefusal({ code: "UNSUPPORTED", message: blocked });
+      setTurnRefusal({ code: "UNSUPPORTED", message: blocked, promptDispatched: false });
       return;
     }
     const destinationInvalid = validateDestination(
@@ -848,7 +850,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       info?.entry ?? selected()?.entry ?? null,
     );
     if (destinationInvalid) {
-      setTurnRefusal({ code: "INVALID_INPUT", message: destinationInvalid });
+      setTurnRefusal({ code: "INVALID_INPUT", message: destinationInvalid, promptDispatched: false });
       return;
     }
     const request: TurnRequestView = { profile: requestedProfile, prompt: prompt() };

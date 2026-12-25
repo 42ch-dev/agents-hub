@@ -1,5 +1,14 @@
 import { AgentsHub } from "agents-hub";
-import type { FrameView, RuntimeView, Session, TurnOutcomeView } from "agents-hub";
+import type {
+  FrameView,
+  McpServerView,
+  ProbeView,
+  ProfileBindingView,
+  RuntimeView,
+  Session,
+  TurnOutcomeView,
+  TurnRequestView,
+} from "agents-hub";
 
 export type PureReasoningConsent = {
   provider: string;
@@ -22,6 +31,14 @@ export const syntheticConsent: PureReasoningConsent = {
   baseUrl: "http://127.0.0.1:43117/v1",
 };
 
+export const PURE_REASONING_MCP_SERVERS: readonly McpServerView[] = [
+  {
+    transport: "http",
+    name: "mstar-http",
+    url: "https://mcp.example.invalid/http",
+  },
+];
+
 export function loopbackConsent(caseName?: string): PureReasoningConsent {
   const baseUrl = process.env.AGENTS_HUB_LOOPBACK_BASE_URL;
   const modelId = process.env.AGENTS_HUB_LOOPBACK_MODEL;
@@ -42,18 +59,40 @@ export async function openPureReasoning(hub: AgentsHub, runtime: RuntimeView, cw
   return { hub, session };
 }
 
+export function pureReasoningBinding(hub: AgentsHub, runtime: RuntimeView): ProfileBindingView {
+  const row = hub.inspectProfile(runtime, "pure_reasoning");
+  return hub.inspectProfileBinding(runtime, row.binding, "pure_reasoning");
+}
+
+export function probePureReasoningBinding(hub: AgentsHub, runtime: RuntimeView): Promise<ProbeView> {
+  const binding = pureReasoningBinding(hub, runtime);
+  return hub.probeForBinding(runtime, binding.binding, "pure_reasoning");
+}
+
 export function turnPureReasoning(
   session: Session,
   prompt: string,
   onFrame: (frame: FrameView) => void,
   consent = syntheticConsent,
+  instructions?: string,
 ) {
-  return session.turn({
+  const request: TurnRequestView = {
     profile: "pure_reasoning",
     consent,
     prompt,
     outputSchema: { type: "object" },
-  }, onFrame);
+  };
+  if (instructions) request.instructions = instructions;
+  return session.turn(request, onFrame);
+}
+
+export async function pureReasoningSessionSnapshot(session: Session) {
+  return {
+    id: session.id(),
+    capabilities: session.capabilities(),
+    advertised: await session.advertisedModels(),
+    current: await session.currentModel(),
+  };
 }
 
 export function pureRefusal(error: unknown) {

@@ -39,7 +39,9 @@ test("using disposes an open session", async () => {
       refusal = error;
     }
     expect(refusal instanceof Error).toBe(true);
-    expect((refusal as Error).message).toContain("disposed");
+    const parsed = AgentsHub.parseRefusal(refusal);
+    expect(parsed?.code).toBe("HANDLE_CLOSED");
+    expect(parsed?.promptDispatched).toBe(false);
   } finally {
     await hub.close();
   }
@@ -76,7 +78,7 @@ test("opaque discovery and real-driver PureReasoning refusal", async () => {
       } catch (error) {
         refusal = AgentsHub.parseRefusal(error);
       }
-      expect(Object.keys(refusal ?? {}).sort()).toEqual(["code", "message"]);
+      expect(Object.keys(refusal ?? {}).sort()).toEqual(["code", "message", "promptDispatched"]);
       expect(refusal?.code).toBe("UNSUPPORTED");
       refusals.push(refusal);
     }
@@ -190,7 +192,7 @@ test("structured events preserve order, sequence and payload canaries", async ()
   expect(outcome.stop.reason).toBe("end_turn");
   expect(frames.map((frame) => frame.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   expect(frames.map((frame) => frame.kind)).toEqual([
-    "thought", "status", "tool_call", "tool_call_update", "text", "status", "text", "status",
+    "thought", "status", "tool_call", "tool_call_update", "text", "status", "text", "plan",
   ]);
   expect(frames[0]).toEqual({ seq: 1, kind: "thought", delta: "reason" });
   expect(frames[1]).toEqual({ seq: 2, kind: "status", message: "running" });
@@ -205,7 +207,7 @@ test("structured events preserve order, sequence and payload canaries", async ()
   expect(frames[4]).toEqual({ seq: 5, kind: "text", delta: "answer" });
   expect(frames[5]).toEqual({ seq: 6, kind: "status", message: "failed" });
   expect(frames[6]).toEqual({ seq: 7, kind: "text", delta: "/Users/canary/private" });
-  expect(frames[7]).toEqual({ seq: 8, kind: "status", message: "failed" });
+  expect(frames[7]).toEqual({ seq: 8, kind: "plan", text: "arbitrary driver status" });
   const serialized = JSON.stringify(frames);
   for (const canary of ["canary-password", "canary-key", "/Users/canary/private"]) {
     expect(serialized.includes(canary)).toBe(true);

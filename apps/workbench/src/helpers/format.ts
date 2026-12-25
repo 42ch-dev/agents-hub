@@ -208,6 +208,8 @@ export function frameDetail(frame: FrameView): string {
       return `${frame.id} ${frame.output}`;
     case "status":
       return frame.message;
+    case "plan":
+      return frame.text;
   }
 }
 
