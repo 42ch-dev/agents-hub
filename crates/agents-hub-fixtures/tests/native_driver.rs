@@ -95,12 +95,15 @@ impl Fixture {
         )
         .expect("fish config");
         let executable = bin.join("codex");
-        fs::copy(
-            env!("CARGO_BIN_EXE_codex-app-server-fixture"),
-            root.path().join("codex-fixture"),
-        )
-        .expect("copy fixture binary");
-        fs::rename(root.path().join("codex-fixture"), &executable).expect("install fixture binary");
+        if fs::hard_link(env!("CARGO_BIN_EXE_codex-app-server-fixture"), &executable).is_err() {
+            fs::copy(
+                env!("CARGO_BIN_EXE_codex-app-server-fixture"),
+                root.path().join("codex-fixture"),
+            )
+            .expect("copy fixture binary");
+            fs::rename(root.path().join("codex-fixture"), &executable)
+                .expect("install fixture binary");
+        }
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("fixture executable mode");
@@ -534,7 +537,6 @@ async fn delayed_model_list_and_thread_start_complete_handshake() {
 
 #[tokio::test]
 async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
-    let _lock = lock_env();
     let fixture = Fixture::new("models");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -590,7 +592,6 @@ async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
 
 #[tokio::test]
 async fn catalog_model_list_handshake_failure_reclaims_without_thread_start() {
-    let _lock = lock_env();
     let fixture = Fixture::new("model-list-error");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -618,7 +619,6 @@ async fn catalog_model_list_handshake_failure_reclaims_without_thread_start() {
 
 #[tokio::test]
 async fn catalog_model_list_follows_next_cursor_pages() {
-    let _lock = lock_env();
     let fixture = Fixture::new("models-paginated");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -660,7 +660,6 @@ async fn catalog_model_list_follows_next_cursor_pages() {
 
 #[tokio::test]
 async fn catalog_model_list_skips_unsafe_model_ids() {
-    let _lock = lock_env();
     let fixture = Fixture::new("models-unsafe");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -761,7 +760,6 @@ async fn catalog_model_selection_round_trips_to_agentic_and_structured_shot() {
 
 #[tokio::test]
 async fn catalog_lists_custom_default_and_secondary_providers_in_order() {
-    let _lock = lock_env();
     let fixture = Fixture::new("models-multi-provider");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -817,7 +815,6 @@ async fn catalog_lists_custom_default_and_secondary_providers_in_order() {
 
 #[tokio::test]
 async fn catalog_legacy_provider_list_falls_back_once_to_safe_config_provider() {
-    let _lock = lock_env();
     for (plan, expected_provider) in [
         ("models-legacy-custom", "custom-gw"),
         ("models-legacy-default", "openai"),
@@ -859,7 +856,6 @@ async fn catalog_legacy_provider_list_falls_back_once_to_safe_config_provider() 
 
 #[tokio::test]
 async fn catalog_provider_and_fallback_failures_reclaim_without_unapproved_fallback() {
-    let _lock = lock_env();
     for (plan, expected) in [
         ("provider-list-error", Refusal::ProtocolError),
         ("config-read-error", Refusal::ProtocolError),
@@ -888,7 +884,6 @@ async fn catalog_provider_and_fallback_failures_reclaim_without_unapproved_fallb
 
 #[tokio::test]
 async fn catalog_secondary_jsonrpc_errors_skip_but_timeouts_and_transport_failures_propagate() {
-    let _lock = lock_env();
     for plan in [
         "models-secondary-error",
         "models-secondary-timeout",
@@ -942,7 +937,6 @@ async fn catalog_secondary_jsonrpc_errors_skip_but_timeouts_and_transport_failur
 
 #[tokio::test]
 async fn catalog_omits_empty_providers_and_refuses_an_empty_safe_provider_list() {
-    let _lock = lock_env();
     for plan in ["models-empty-provider", "models-no-providers"] {
         let fixture = Fixture::new(plan);
         let registry = RuntimeRegistry::new();
@@ -970,7 +964,6 @@ async fn catalog_omits_empty_providers_and_refuses_an_empty_safe_provider_list()
 
 #[tokio::test]
 async fn catalog_provider_ids_are_deduplicated_and_bounded() {
-    let _lock = lock_env();
     let fixture = Fixture::new("models-many-providers");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -996,7 +989,6 @@ async fn catalog_provider_ids_are_deduplicated_and_bounded() {
 
 #[tokio::test]
 async fn catalog_model_page_budget_is_shared_across_providers() {
-    let _lock = lock_env();
     let fixture = Fixture::new("models-shared-page-budget");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1016,6 +1008,7 @@ async fn catalog_model_page_budget_is_shared_across_providers() {
 async fn codex_catalog_from_script(script: &str) -> Result<agents_hub::ModelCatalog, Refused> {
     let fixture = Fixture::new("script");
     let executable = fixture.home.join("bin/codex");
+    fs::remove_file(&executable).expect("remove fixture binary");
     fs::write(&executable, script).expect("install codex script");
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("script mode");
@@ -1645,7 +1638,6 @@ async fn open_inherits_caller_environment() {
 #[tokio::test]
 async fn codex_validates_transport_before_spawning() {
     use std::os::unix::fs::PermissionsExt;
-    let _lock = lock_env();
     let fixture = Fixture::new("echo 1 1");
     let marker = fixture.home.join("wrong-transport-spawned");
     let peer = fixture.home.join("bin/wrong-transport");
@@ -1703,7 +1695,6 @@ async fn codex_validates_transport_before_spawning() {
 
 #[tokio::test]
 async fn claude_binding_extras_and_sealed_collisions_are_refused_before_spawn() {
-    let _lock = lock_env();
     let root = tempfile::tempdir().expect("temp root");
     let fixture_exe = copy_fixture_bin(
         root.path(),
@@ -3176,7 +3167,9 @@ fn copy_fixture_bin(dir: &Path, name: &str, src: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let path = dir.join(name);
-    fs::copy(src, &path).expect("copy fixture binary");
+    if fs::hard_link(src, &path).is_err() {
+        fs::copy(src, &path).expect("copy fixture binary");
+    }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fixture binary");
     path
 }
@@ -3283,7 +3276,6 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
 
 #[tokio::test]
 async fn claude_driver_supports_model_selection_and_passes_model_flag() {
-    let _lock = lock_env();
     let root = tempfile::tempdir().expect("temp root");
     let exe = copy_fixture_bin(root.path(), "claude", env!("CARGO_BIN_EXE_claude-fixture"));
     let registry = RuntimeRegistry::new();

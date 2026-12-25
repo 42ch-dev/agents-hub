@@ -127,7 +127,10 @@ impl Fixture {
         )
         .expect("fish config");
         let executable = bin.join("claude");
-        fs::copy(env!("CARGO_BIN_EXE_claude-fixture"), &executable).expect("copy fixture binary");
+        if fs::hard_link(env!("CARGO_BIN_EXE_claude-fixture"), &executable).is_err() {
+            fs::copy(env!("CARGO_BIN_EXE_claude-fixture"), &executable)
+                .expect("copy fixture binary");
+        }
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("fixture executable mode");
@@ -317,7 +320,6 @@ fn destination() -> Destination {
 
 #[tokio::test]
 async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -610,7 +612,6 @@ async fn authenticated_proxy_values_are_inherited_for_spawn_command() {
 
 #[tokio::test]
 async fn stderr_flood_completes_turn_and_close_cleanly() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -643,7 +644,6 @@ async fn stderr_flood_completes_turn_and_close_cleanly() {
 
 #[tokio::test]
 async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -698,7 +698,6 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
 
 #[tokio::test]
 async fn error_paths_refuse_and_reclaim_without_orphans() {
-    let _lock = lock_env();
     for (scenario, _check_clean) in [("error-result", true), ("malformed", false), ("eof", false)] {
         let fixture = Fixture::new();
         let registry = RuntimeRegistry::new();
@@ -729,7 +728,6 @@ async fn error_paths_refuse_and_reclaim_without_orphans() {
 
 #[tokio::test]
 async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -819,7 +817,6 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
 
 #[tokio::test]
 async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -878,7 +875,6 @@ async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
 
 #[tokio::test]
 async fn unconfirmed_interrupt_times_out_and_retires_stream() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -933,7 +929,6 @@ async fn unconfirmed_interrupt_times_out_and_retires_stream() {
 
 #[tokio::test]
 async fn between_turns_cancel_is_invalid_input() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1167,7 +1162,6 @@ async fn mcp_config_is_removed_on_early_error_and_turn_error() {
 
 #[tokio::test]
 async fn direct_open_validates_resume_and_mcp_before_spawn() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1272,7 +1266,6 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
 async fn probe_requires_protocol_evidence_for_silent_executable() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let script = fixture.home.join("bin/silent-claude");
@@ -1315,7 +1308,6 @@ async fn probe_requires_protocol_evidence_for_silent_executable() {
 
 #[tokio::test]
 async fn interrupt_eof_without_terminal_result_refuses_and_reclaims_tree() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1366,7 +1358,6 @@ async fn interrupt_eof_without_terminal_result_refuses_and_reclaims_tree() {
 
 #[tokio::test]
 async fn sentinel_malformed_peer_error_exposes_only_safe_message() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1391,7 +1382,6 @@ async fn sentinel_malformed_peer_error_exposes_only_safe_message() {
 
 #[tokio::test]
 async fn permission_policy_routes_can_use_tool_by_mode() {
-    let _lock = lock_env();
     for (mode, expected_behavior) in [
         (PermissionMode::DenyAll, "deny"),
         (PermissionMode::Default, "deny"),
@@ -1433,7 +1423,6 @@ async fn permission_policy_routes_can_use_tool_by_mode() {
 
 #[tokio::test]
 async fn structured_shot_passes_json_schema_and_emits_structured_output() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let manifest = Manifest::parse(
@@ -1509,7 +1498,6 @@ async fn structured_shot_passes_json_schema_and_emits_structured_output() {
 
 #[tokio::test]
 async fn auth_errors_refuse_sanitized_host_auth_unavailable() {
-    let _lock = lock_env();
     for scenario in [
         "auth-api-error",
         "auth-assistant-error",
@@ -1540,7 +1528,6 @@ async fn auth_errors_refuse_sanitized_host_auth_unavailable() {
 
 #[tokio::test]
 async fn stream_event_deltas_emit_without_duplicating_assistant_blocks() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
