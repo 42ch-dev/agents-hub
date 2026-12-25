@@ -63,6 +63,7 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
         code,
         message: message.into(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -411,6 +412,7 @@ async fn read_catalog(
                     code: reclaim.code,
                     message: reclaim.message,
                     source: Some(Box::new(error)),
+                    prompt_dispatched: false,
                 });
             }
             Err(error)
@@ -465,11 +467,21 @@ impl Driver for PiRpcDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_matching(profile, None, &self.transport())
+            .binding_matching(profile, binding_id, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
@@ -522,6 +534,7 @@ impl Driver for PiRpcDriver {
                         code: reclaim.code,
                         message: reclaim.message,
                         source: Some(Box::new(error)),
+                        prompt_dispatched: false,
                     });
                 }
                 Err(error)
@@ -588,6 +601,7 @@ impl Driver for PiRpcDriver {
                         code: reclaim.code,
                         message: reclaim.message,
                         source: Some(Box::new(error)),
+                        prompt_dispatched: false,
                     });
                 }
             }
@@ -717,6 +731,7 @@ async fn spawn_process(
                 code: Refusal::SpawnFailed,
                 message: "pi RPC process failed to start".to_owned(),
                 source: Some(Box::new(error)),
+                prompt_dispatched: false,
             });
         }
     };
@@ -834,6 +849,7 @@ async fn request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_prompt(
     stdin: &AsyncMutex<Option<ChildStdin>>,
     process: &mut Process,
@@ -842,12 +858,17 @@ async fn send_prompt(
     message: &str,
     sink: &mut dyn FrameSink,
     timeouts: Timeouts,
+    dispatched: &AtomicBool,
 ) -> Result<TurnOutcome, Refused> {
     let mut fields = Map::new();
     fields.insert("id".to_owned(), Value::String(id.to_owned()));
     fields.insert("type".to_owned(), Value::String("prompt".to_owned()));
     fields.insert("message".to_owned(), Value::String(message.to_owned()));
-    write_command(stdin, &Value::Object(fields), timeouts.command).await?;
+    dispatched.store(true, Ordering::Release);
+    write_command(stdin, &Value::Object(fields), timeouts.command)
+        .await
+        .map_err(|error| error.with_prompt_dispatched(true))?;
+    let result = async {
     let ack_deadline = Instant::now() + timeouts.command;
     let mut accepted = false;
     let mut turn_usage: Option<Usage> = None;
@@ -1035,6 +1056,9 @@ async fn send_prompt(
             _ => {}
         }
     }
+    }
+    .await;
+    result.map_err(|error| error.with_prompt_dispatched(true))
 }
 
 fn missing_proof(reason: ReclaimReason, abort: AbortObservation) -> ReclaimProof {
@@ -1370,6 +1394,7 @@ impl PiRpcSession {
         let Some(process) = guard.as_mut() else {
             return Err(protocol_error("pi RPC process is not running"));
         };
+        let dispatched = AtomicBool::new(false);
         tokio::select! {
             result = send_prompt(
                 &self.stdin,
@@ -1379,8 +1404,10 @@ impl PiRpcSession {
                 &prompt,
                 sink,
                 self.timeouts,
+                &dispatched,
             ) => result,
-            () = self.close_notify.notified() => Err(Refusal::HandleClosed.into()),
+            () = self.close_notify.notified() => Err(Refused::from(Refusal::HandleClosed)
+                .with_prompt_dispatched(dispatched.load(Ordering::Acquire))),
         }
     }
 
@@ -1476,8 +1503,10 @@ impl Session for PiRpcSession {
             Err(error) => error,
         };
         self.reclaim_after_failure(&error).await;
-        if let Some(proof) = self.close_shared.proof() {
-            ensure_reclaimed(&proof)?;
+        if let Some(proof) = self.close_shared.proof()
+            && let Err(reclaim) = ensure_reclaimed(&proof)
+        {
+            return Err(reclaim.with_prompt_dispatched(error.prompt_dispatched));
         }
         Err(error)
     }

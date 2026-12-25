@@ -993,6 +993,7 @@ async fn turn_refusals_and_capabilities_stay_honest() {
             .await
             .expect_err(scenario);
         assert_eq!(error.code, Refusal::ProtocolError, "{scenario}");
+        assert!(error.prompt_dispatched, "{scenario}");
         let proof = session.close().await.expect("close after failure");
         assert_clean_proof(&proof);
     }
@@ -1015,6 +1016,7 @@ async fn turn_refusals_and_capabilities_stay_honest() {
         .await
         .expect_err("pure reasoning unsupported");
     assert_eq!(error.code, Refusal::Unsupported);
+    assert!(!error.prompt_dispatched);
     assert!(prompt_messages(&dir).is_empty());
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);

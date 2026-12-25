@@ -355,7 +355,7 @@ async fn run_tier1_with_env(
 
     let probe = match tokio::time::timeout(
         Duration::from_secs(15),
-        driver.probe(&runtime, &registry, profile),
+        driver.probe_binding(&runtime, &registry, profile, Some(&binding.id)),
     )
     .await
     {

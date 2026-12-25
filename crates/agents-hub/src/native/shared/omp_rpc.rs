@@ -137,6 +137,7 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
         code,
         message: message.into(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -558,6 +559,7 @@ async fn read_catalog(
     registry: &RuntimeRegistry,
     timeouts: Timeouts,
     listing: bool,
+    binding_id: Option<&str>,
 ) -> Result<ModelCatalog, Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
@@ -569,7 +571,11 @@ async fn read_catalog(
             .clone()
     } else {
         verified
-            .binding_matching(SessionProfile::PureReasoning, None, &rpc_transport())
+            .binding_matching(
+                SessionProfile::PureReasoning,
+                binding_id,
+                &rpc_transport(),
+            )
             .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no PureReasoning binding"))?
             .transport
             .clone()
@@ -611,6 +617,7 @@ async fn read_catalog(
             code: Refusal::SpawnFailed,
             message: "omp RPC catalog process failed to start".to_owned(),
             source: Some(Box::new(error)),
+            prompt_dispatched: false,
         })?;
     let (tree, stdio) = spawned.into_parts();
     let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
@@ -794,6 +801,16 @@ impl Driver for OmpRpcDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         if profile != SessionProfile::PureReasoning {
             return Err(refused(
                 Refusal::Unsupported,
@@ -801,7 +818,7 @@ impl Driver for OmpRpcDriver {
             ));
         }
         let started = Instant::now();
-        read_catalog(runtime, registry, self.timeouts, false).await?;
+        read_catalog(runtime, registry, self.timeouts, false, binding_id).await?;
         let support = self.support();
         Ok(ProbeReport {
             runtime: runtime.clone(),
@@ -822,7 +839,7 @@ impl Driver for OmpRpcDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        read_catalog(runtime, registry, self.timeouts, true).await
+        read_catalog(runtime, registry, self.timeouts, true, None).await
     }
 
     async fn open(
@@ -1602,79 +1619,84 @@ async fn send_prompt(
         cancel_requested,
         cancel_notify,
     )
-    .await?;
-    let response = process
-        .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
-        .await?;
-    if response.get("type").and_then(Value::as_str) != Some("response") {
-        return Err(protocol_error(
-            "omp RPC prompt returned an unexpected reply",
-        ));
+    .await
+    .map_err(|error| error.with_prompt_dispatched(true))?;
+    let result = async {
+        let response = process
+            .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
+            .await?;
+        if response.get("type").and_then(Value::as_str) != Some("response") {
+            return Err(protocol_error(
+                "omp RPC prompt returned an unexpected reply",
+            ));
+        }
+        if response.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
+            return Err(protocol_error("omp RPC prompt response id does not match"));
+        }
+        if response.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(failed_response_error(
+                &response,
+                "omp RPC prompt was not successful",
+            ));
+        }
+        if response
+            .get("data")
+            .and_then(Value::as_object)
+            .and_then(|data| data.get("agentInvoked"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            return Err(protocol_error("omp RPC prompt did not invoke the agent"));
+        }
+        let (result, streamed_text) = process
+            .next_frame_streaming(None, cancel_requested, cancel_notify, consent, Some(sink))
+            .await?;
+        if result.get("type").and_then(Value::as_str) != Some("prompt_result") {
+            return Err(protocol_error("omp RPC prompt result is missing"));
+        }
+        if result.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
+            return Err(protocol_error("omp RPC prompt result id does not match"));
+        }
+        if result.get("status").and_then(Value::as_str) != Some("completed") {
+            return Err(protocol_error("omp RPC prompt did not complete"));
+        }
+        if result.get("sessionSettled").and_then(Value::as_bool) != Some(true) {
+            return Err(protocol_error("omp RPC session did not settle"));
+        }
+        if !process.matched_assistant {
+            return Err(protocol_error("omp RPC assistant identity is missing"));
+        }
+        let usage = result
+            .get("usage")
+            .and_then(parse_usage)
+            .or(process.turn_usage);
+        if !streamed_text {
+            let text_data = request(
+                process,
+                "text",
+                "get_last_assistant_text",
+                Map::new(),
+                timeouts.command,
+                cancel_requested,
+                cancel_notify,
+                consent,
+            )
+            .await?;
+            let text = text_data
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| protocol_error("omp RPC assistant text is missing"))?;
+            sink.push(TurnFrame::Text {
+                delta: text.to_owned(),
+            })?;
+        }
+        Ok(TurnOutcome {
+            stop: StopReason::EndTurn,
+            usage,
+        })
     }
-    if response.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
-        return Err(protocol_error("omp RPC prompt response id does not match"));
-    }
-    if response.get("success").and_then(Value::as_bool) != Some(true) {
-        return Err(failed_response_error(
-            &response,
-            "omp RPC prompt was not successful",
-        ));
-    }
-    if response
-        .get("data")
-        .and_then(Value::as_object)
-        .and_then(|data| data.get("agentInvoked"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
-        return Err(protocol_error("omp RPC prompt did not invoke the agent"));
-    }
-    let (result, streamed_text) = process
-        .next_frame_streaming(None, cancel_requested, cancel_notify, consent, Some(sink))
-        .await?;
-    if result.get("type").and_then(Value::as_str) != Some("prompt_result") {
-        return Err(protocol_error("omp RPC prompt result is missing"));
-    }
-    if result.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
-        return Err(protocol_error("omp RPC prompt result id does not match"));
-    }
-    if result.get("status").and_then(Value::as_str) != Some("completed") {
-        return Err(protocol_error("omp RPC prompt did not complete"));
-    }
-    if result.get("sessionSettled").and_then(Value::as_bool) != Some(true) {
-        return Err(protocol_error("omp RPC session did not settle"));
-    }
-    if !process.matched_assistant {
-        return Err(protocol_error("omp RPC assistant identity is missing"));
-    }
-    let usage = result
-        .get("usage")
-        .and_then(parse_usage)
-        .or(process.turn_usage);
-    if !streamed_text {
-        let text_data = request(
-            process,
-            "text",
-            "get_last_assistant_text",
-            Map::new(),
-            timeouts.command,
-            cancel_requested,
-            cancel_notify,
-            consent,
-        )
-        .await?;
-        let text = text_data
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| protocol_error("omp RPC assistant text is missing"))?;
-        sink.push(TurnFrame::Text {
-            delta: text.to_owned(),
-        })?;
-    }
-    Ok(TurnOutcome {
-        stop: StopReason::EndTurn,
-        usage,
-    })
+    .await;
+    result.map_err(|error| error.with_prompt_dispatched(true))
 }
 
 fn render_overlay(consent: &Destination) -> String {
@@ -1751,11 +1773,15 @@ async fn reclaim_process(
 fn with_reclaim_verdict(error: Refused, reclaim: Result<(), Refused>) -> Refused {
     match reclaim {
         Ok(()) => error,
-        Err(reclaim) => Refused {
-            code: reclaim.code,
-            message: reclaim.message,
-            source: Some(Box::new(error)),
-        },
+        Err(reclaim) => {
+            let prompt_dispatched = error.prompt_dispatched;
+            Refused {
+                code: reclaim.code,
+                message: reclaim.message,
+                source: Some(Box::new(error)),
+                prompt_dispatched,
+            }
+        }
     }
 }
 
@@ -1899,6 +1925,7 @@ impl OmpRpcSession {
                     code: Refusal::SpawnFailed,
                     message: "omp RPC process failed to start".to_owned(),
                     source: Some(Box::new(error)),
+                    prompt_dispatched: false,
                 })?;
         let (tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(Mutex::new(StderrTail::default()));

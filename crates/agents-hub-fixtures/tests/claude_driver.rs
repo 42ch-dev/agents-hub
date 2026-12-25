@@ -1511,6 +1511,96 @@ async fn structured_shot_passes_json_schema_and_emits_structured_output() {
 }
 
 #[tokio::test]
+async fn structured_shot_instructions_and_prompt_dispatched_boundary() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let manifest = Manifest::parse(
+        r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"main","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
+    )
+    .expect("manifest");
+    let report = Discovery::run(&manifest, &fixture.env(), &registry).await;
+    let runtime = report
+        .candidates
+        .into_iter()
+        .map(|(_, verdict)| match verdict {
+            Discovered::Verified(handle) => handle,
+            other => panic!("discovery failed: {other:?}"),
+        })
+        .next()
+        .expect("verified runtime");
+    let schema = json!({"type": "object"});
+    let dir = fixture.run_dir("structured-shot");
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::StructuredShot)
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open structured shot session");
+    let mut recorder = Recorder::default();
+    let preflight = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "wrong profile".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("agentic request is unsupported on structured shot session");
+    assert_eq!(preflight.code, Refusal::Unsupported);
+    assert!(!preflight.prompt_dispatched);
+    let task = agents_hub::StructuredShotTask::new("compute".to_owned(), schema.clone())
+        .with_instructions(Some("be strict".to_owned()));
+    let outcome = session
+        .turn(TurnRequest::StructuredShot(task), &mut recorder)
+        .await
+        .expect("instructed structured shot turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let args = wait_for_json_file(&dir.join("fixture-args.json")).await;
+    let args: Vec<&str> = args
+        .as_array()
+        .expect("args array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let position = args
+        .iter()
+        .position(|arg| *arg == "--system-prompt")
+        .expect("system prompt flag");
+    assert_eq!(args.get(position + 1), Some(&"be strict"));
+    assert_clean_proof(&session.close().await.expect("close"));
+
+    let dir = fixture.run_dir("error-result");
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir)
+                .with_profile(SessionProfile::StructuredShot)
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open structured shot error session");
+    let error = session
+        .turn(
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "compute".to_owned(),
+                schema,
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect_err("error result refuses");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(error.prompt_dispatched);
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
 async fn auth_errors_refuse_sanitized_host_auth_unavailable() {
     let _lock = lock_env();
     for scenario in [

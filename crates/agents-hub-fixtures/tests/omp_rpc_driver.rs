@@ -2050,6 +2050,7 @@ async fn pre_prompt_seal_and_attestation_refusals_write_no_prompt() {
         .await;
         let error = result.expect_err("prelude refusal");
         assert_eq!(error.code, expected, "scenario {scenario}");
+        assert!(!error.prompt_dispatched, "scenario {scenario}");
         assert!(recorder.frames().is_empty(), "scenario {scenario}");
         assert_eq!(writes, 0, "scenario {scenario} wrote a prompt");
         let proof = session.close().await.expect("close after refusal");
@@ -2089,6 +2090,7 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
         .await;
         let error = result.expect_err("protocol refusal");
         assert_eq!(error.code, Refusal::ProtocolError, "scenario {scenario}");
+        assert!(!error.prompt_dispatched, "scenario {scenario}");
         assert!(recorder.frames().is_empty(), "scenario {scenario}");
         assert_eq!(writes, 0, "scenario {scenario} wrote a prompt");
         let proof = session.close().await.expect("close after protocol refusal");
@@ -3314,4 +3316,27 @@ async fn streaming_message_update_deltas_and_usage_are_reported_without_duplicat
         ]
     );
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn post_prompt_failures_report_prompt_dispatched() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    for scenario in ["prompt-rejected", "agent-not-invoked", "result-failed"] {
+        let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
+        let mut recorder = Recorder::default();
+        let (result, writes) = observe_prompt_writes(
+            &dir,
+            session.turn(
+                TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+                &mut recorder,
+            ),
+        )
+        .await;
+        let error = result.expect_err("post-prompt refusal");
+        assert!(error.prompt_dispatched, "scenario {scenario}");
+        assert!(writes > 0, "scenario {scenario} did not write a prompt");
+        assert_clean_proof(&session.close().await.expect("close"));
+    }
 }

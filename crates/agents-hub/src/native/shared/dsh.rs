@@ -61,6 +61,7 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
         code,
         message: message.into(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -137,6 +138,7 @@ fn sdk_error(error: DshError) -> Refused {
             _ => "DSH protocol failed".to_owned(),
         },
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -856,7 +858,7 @@ impl Client {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_auth_failure()
         {
-            host_auth_unavailable(DriverId::Dsh)
+            host_auth_unavailable(DriverId::Dsh).with_prompt_dispatched(error.prompt_dispatched)
         } else {
             error
         }
@@ -1134,6 +1136,7 @@ async fn spawn_connected(
             code: error.code,
             message: "DSH runtime failed to start".to_owned(),
             source: Some(Box::new(error)),
+            prompt_dispatched: false,
         })?;
     let (tree, pipes) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
@@ -1237,11 +1240,21 @@ impl Driver for DshDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_matching(profile, None, &self.transport())
+            .binding_matching(profile, binding_id, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
@@ -1499,6 +1512,7 @@ async fn run_turn(
     client: &mut Client,
     prompt: &str,
     sink: &mut dyn FrameSink,
+    dispatched: &AtomicBool,
 ) -> Result<TurnOutcome, Refused> {
     let session_id = client.session_id.clone();
     let params = SessionPromptParams {
@@ -1507,62 +1521,65 @@ async fn run_turn(
             text: prompt.to_owned(),
         }],
     };
+    let params = serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?;
+    dispatched.store(true, Ordering::Release);
     let value = client
-        .request(
-            "session/prompt",
-            serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?,
-            true,
-        )
-        .await?;
-    let receipt: SessionPromptResult = serde_json::from_value(value)
-        .map_err(|_| protocol_error("session prompt receipt is invalid"))?;
-    if receipt.message_id.is_empty() {
-        return Err(protocol_error("session prompt message id is empty"));
-    }
-    let mut receipt_seen = false;
-    loop {
-        let Some(notification) = client.next_event().await? else {
-            return Err(client
-                .classify_error(protocol_error(
-                    "DSH transport closed before turn completion",
-                ))
-                .await);
-        };
-        match notification.method.as_str() {
-            "session.event" => {
-                let event: deepseek_harness_sdk::SessionEventNotification = notification
-                    .session_event()
-                    .ok_or_else(|| protocol_error("invalid session event method"))?
-                    .map_err(|_| protocol_error("session event shape is invalid"))?;
-                if event.session_id != session_id {
-                    continue;
-                }
-                validate_event_shape(&event.event)?;
-                if !receipt_seen {
-                    if is_inbox_receipt(&event.event, &receipt.message_id) {
-                        receipt_seen = true;
+        .request("session/prompt", params, true)
+        .await
+        .map_err(|error| error.with_prompt_dispatched(true))?;
+    let result = async {
+        let receipt: SessionPromptResult = serde_json::from_value(value)
+            .map_err(|_| protocol_error("session prompt receipt is invalid"))?;
+        if receipt.message_id.is_empty() {
+            return Err(protocol_error("session prompt message id is empty"));
+        }
+        let mut receipt_seen = false;
+        loop {
+            let Some(notification) = client.next_event().await? else {
+                return Err(client
+                    .classify_error(protocol_error(
+                        "DSH transport closed before turn completion",
+                    ))
+                    .await);
+            };
+            match notification.method.as_str() {
+                "session.event" => {
+                    let event: deepseek_harness_sdk::SessionEventNotification = notification
+                        .session_event()
+                        .ok_or_else(|| protocol_error("invalid session event method"))?
+                        .map_err(|_| protocol_error("session event shape is invalid"))?;
+                    if event.session_id != session_id {
+                        continue;
                     }
-                    continue;
+                    validate_event_shape(&event.event)?;
+                    if !receipt_seen {
+                        if is_inbox_receipt(&event.event, &receipt.message_id) {
+                            receipt_seen = true;
+                        }
+                        continue;
+                    }
+                    if let Some(outcome) = map_event(&event.event, sink)? {
+                        return Ok(outcome);
+                    }
                 }
-                if let Some(outcome) = map_event(&event.event, sink)? {
-                    return Ok(outcome);
+                "session.status" => {
+                    let status: deepseek_harness_sdk::SessionStatusNotification = notification
+                        .session_status()
+                        .ok_or_else(|| protocol_error("invalid session status method"))?
+                        .map_err(|_| protocol_error("session status shape is invalid"))?;
+                    if status.session_id == session_id && status.status == "idle" && receipt_seen {
+                        return Ok(TurnOutcome {
+                            stop: StopReason::EndTurn,
+                            usage: None,
+                        });
+                    }
                 }
+                _ => {}
             }
-            "session.status" => {
-                let status: deepseek_harness_sdk::SessionStatusNotification = notification
-                    .session_status()
-                    .ok_or_else(|| protocol_error("invalid session status method"))?
-                    .map_err(|_| protocol_error("session status shape is invalid"))?;
-                if status.session_id == session_id && status.status == "idle" && receipt_seen {
-                    return Ok(TurnOutcome {
-                        stop: StopReason::EndTurn,
-                        usage: None,
-                    });
-                }
-            }
-            _ => {}
         }
     }
+    .await;
+    result.map_err(|error| error.with_prompt_dispatched(true))
 }
 
 /// A resident supervised DeepSeek Harness session.
@@ -1601,9 +1618,11 @@ impl DshSession {
         if *cancelled.borrow_and_update() {
             return Err(refused(Refusal::Cancelled, "DSH turn cancelled"));
         }
+        let dispatched = AtomicBool::new(false);
         tokio::select! {
             biased;
-            _ = cancelled.changed() => Err(refused(Refusal::Cancelled, "DSH turn cancelled")),
+            _ = cancelled.changed() => Err(refused(Refusal::Cancelled, "DSH turn cancelled")
+                .with_prompt_dispatched(dispatched.load(Ordering::Acquire))),
             result = async {
                 if !self.initialized.load(Ordering::Acquire) {
                     client.initialize(&self.cwd).await?;
@@ -1613,7 +1632,7 @@ impl DshSession {
                     client.resume_session().await?;
                     self.resume_pending.store(false, Ordering::Release);
                 }
-                run_turn(client, prompt, sink).await
+                run_turn(client, prompt, sink, &dispatched).await
             } => result,
         }
     }
@@ -1661,6 +1680,10 @@ impl Session for DshSession {
         drop(client);
         let cancelled_requested = self.cancel_requested.load(Ordering::Acquire);
         let closed_requested = self.closed.load(Ordering::Acquire);
+        let prompt_dispatched = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.prompt_dispatched);
         let mut turn_result = result;
         let close_reason = match &turn_result {
             Ok(outcome) if outcome.stop == StopReason::Cancelled => Some(ReclaimReason::Cancelled),
@@ -1677,7 +1700,8 @@ impl Session for DshSession {
                 *self.close_proof.lock().await = Some(proof.clone());
                 let reclaim = ensure_reclaimed(&proof);
                 if let Err(error) = reclaim {
-                    turn_result = Err(error);
+                    turn_result =
+                        Err(error.with_prompt_dispatched(prompt_dispatched));
                 }
             }
             if let Err(error) = &turn_result

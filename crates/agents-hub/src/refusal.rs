@@ -188,6 +188,7 @@ pub(crate) fn host_auth_unavailable(host: super::DriverId) -> Refused {
         code: Refusal::HostAuthUnavailable,
         message: message.to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -200,6 +201,28 @@ pub struct Refused {
     pub message: String,
     /// An optional cause retained for diagnostics.
     pub source: Option<Box<dyn Error + Send + Sync>>,
+    /// Whether the turn had already written or sent prompt bytes to the runtime.
+    pub prompt_dispatched: bool,
+}
+
+impl Refused {
+    /// Creates a refusal with caller-facing detail and no underlying cause.
+    #[must_use]
+    pub fn new(code: Refusal, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            source: None,
+            prompt_dispatched: false,
+        }
+    }
+
+    /// Records whether the turn had already dispatched its prompt bytes.
+    #[must_use]
+    pub fn with_prompt_dispatched(mut self, prompt_dispatched: bool) -> Self {
+        self.prompt_dispatched = prompt_dispatched;
+        self
+    }
 }
 
 impl From<Refusal> for Refused {
@@ -208,6 +231,7 @@ impl From<Refusal> for Refused {
             message: code.to_string(),
             code,
             source: None,
+            prompt_dispatched: false,
         }
     }
 }

@@ -2188,6 +2188,7 @@ impl Driver for RoutingDriver {
             code: self.open_code,
             message: "routing fixture".to_owned(),
             source: None,
+            prompt_dispatched: false,
         })
     }
 }

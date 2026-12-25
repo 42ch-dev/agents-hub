@@ -630,7 +630,7 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
     let profile = fixture_profile(suite.config.fixture);
     let report = suite
         .driver
-        .probe(&runtime, &registry, profile)
+        .probe_binding(&runtime, &registry, profile, Some(profile.as_str()))
         .await
         .map_err(|error| error.code)?;
     if report.driver != suite.config.driver {

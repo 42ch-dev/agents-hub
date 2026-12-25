@@ -3029,3 +3029,50 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
     assert_eq!(error.code, Refusal::InvalidInput);
     assert_eq!(hub.registry().list().len(), 1);
 }
+
+struct FailingSink;
+
+impl FrameSink for FailingSink {
+    fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+        Err(Refusal::Internal.into())
+    }
+}
+
+#[tokio::test]
+async fn prompt_dispatched_tracks_prompt_send_boundary() {
+    let harness = Harness::new("echo 2 4").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open session");
+    let mut collector = Collector::default();
+    let preflight = session
+        .turn(
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "unsupported".to_owned(),
+                serde_json::json!({"type": "object"}),
+            )),
+            &mut collector,
+        )
+        .await
+        .expect_err("structured shot is unsupported");
+    assert_eq!(preflight.code, Refusal::Unsupported);
+    assert!(!preflight.prompt_dispatched);
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut FailingSink,
+        )
+        .await
+        .expect_err("sink failure after prompt dispatch");
+    assert_eq!(error.code, Refusal::Internal);
+    assert!(error.prompt_dispatched);
+    session.close().await.expect("close");
+}

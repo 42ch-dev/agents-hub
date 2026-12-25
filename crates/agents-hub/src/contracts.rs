@@ -453,6 +453,8 @@ pub struct StructuredShotTask {
     pub prompt: String,
     /// JSON Schema required for the result.
     pub output_schema: serde_json::Value,
+    /// Optional system or developer instructions scoped to this task.
+    pub instructions: Option<String>,
 }
 
 impl StructuredShotTask {
@@ -462,6 +464,7 @@ impl StructuredShotTask {
         Self {
             prompt: prompt.into(),
             output_schema,
+            instructions: None,
         }
     }
 
@@ -476,6 +479,13 @@ impl StructuredShotTask {
     #[must_use]
     pub fn with_output_schema(mut self, output_schema: serde_json::Value) -> Self {
         self.output_schema = output_schema;
+        self
+    }
+
+    /// Replaces the task-scoped instructions.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: Option<String>) -> Self {
+        self.instructions = instructions;
         self
     }
 
@@ -756,6 +766,7 @@ pub(crate) fn validate_binding_extras(
                     code: Refusal::InvalidInput,
                     message: format!("binding argument redefines sealed option {option}"),
                     source: None,
+                    prompt_dispatched: false,
                 });
             }
         }
@@ -765,6 +776,7 @@ pub(crate) fn validate_binding_extras(
             code: Refusal::Unsupported,
             message: "driver does not accept binding arguments".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
     }
     Ok(())
@@ -1096,6 +1108,7 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
                 code: Refusal::Unsupported,
                 message: "driver does not accept a model provider override".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             });
         }
         if model
@@ -1107,6 +1120,7 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
                 code: Refusal::InvalidInput,
                 message: "model provider must be an exact catalog provider id".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             });
         }
     }
@@ -1116,6 +1130,7 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
             code: Refusal::Unsupported,
             message: "driver does not implement resume".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
     }
     if !options.mcp_servers.is_empty() && support.mcp_injection != CapabilitySupport::Supported {
@@ -1123,6 +1138,7 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
             code: Refusal::Unsupported,
             message: "driver does not implement MCP injection".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
     }
     Ok(())
@@ -1736,6 +1752,21 @@ pub trait Driver: Send + Sync {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused>;
+    /// Performs a handshake for the named binding when given, otherwise [`Driver::probe`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when probing fails.
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
+        let _ = binding_id;
+        self.probe(runtime, registry, profile).await
+    }
     /// Returns whether this driver can read a catalog from `source`.
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         let _ = source;

@@ -434,6 +434,7 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
         code,
         message: message.into(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -451,6 +452,7 @@ fn map_acp_error(error: AcpError) -> Refused {
         // Peer text may echo request or credential material.
         message: "ACP peer returned an error".to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -1166,6 +1168,16 @@ impl Driver for AcpDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         let mut deadlines = Deadlines::new();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
@@ -1174,7 +1186,7 @@ impl Driver for AcpDriver {
             registry,
             &cwd,
             profile,
-            None,
+            binding_id,
             &self.transport(),
         )
         .await?;
@@ -1513,15 +1525,20 @@ impl Session for AcpSession {
                 ))
                 .block_task()
                 .await
-                .map_err(map_acp_error)
+                .map_err(|error| map_acp_error(error).with_prompt_dispatched(true))
                 .and_then(|response| {
-                    map_stop(response.stop_reason).map(|stop| TurnOutcome { stop, usage: None })
+                    map_stop(response.stop_reason)
+                        .map(|stop| TurnOutcome { stop, usage: None })
+                        .map_err(|error| error.with_prompt_dispatched(true))
                 });
             finish_turn(&shared, turn_id, &tx, result).await;
         });
         loop {
             match rx.recv().await {
-                Some(TurnEvent::Frame(frame)) => sink.push(frame)?,
+                Some(TurnEvent::Frame(frame)) => {
+                    sink.push(frame)
+                        .map_err(|error| error.with_prompt_dispatched(true))?;
+                }
                 Some(TurnEvent::Done(result)) => {
                     guard.disarm();
                     return result;
@@ -1530,7 +1547,8 @@ impl Session for AcpSession {
                     return Err(refused(
                         Refusal::ProtocolError,
                         "turn event channel closed before the outcome",
-                    ));
+                    )
+                    .with_prompt_dispatched(true));
                 }
             }
         }

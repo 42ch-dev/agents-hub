@@ -62,6 +62,7 @@ const HEADLESS_SEALED_OPTIONS: &[&str] = &[
     "--config",
     "--model",
     "--output-schema",
+    "--system-prompt",
 ];
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
@@ -122,6 +123,7 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
         code,
         message: message.into(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -372,7 +374,8 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
         if matches!(error.code, Refusal::ProtocolError | Refusal::ProbeFailed)
             && summary.as_deref() == Some("auth_error")
         {
-            return host_auth_unavailable(DriverId::OmpStructuredShot);
+            return host_auth_unavailable(DriverId::OmpStructuredShot)
+                .with_prompt_dispatched(error.prompt_dispatched);
         }
         error.message = match summary {
             Some(reason) => format!(
@@ -459,11 +462,13 @@ async fn write_prompt(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<(), Refused> {
+    let dispatched = AtomicBool::new(false);
     let write = async {
+        dispatched.store(true, Ordering::Release);
         stdin
             .write_all(prompt.as_bytes())
             .await
-            .map_err(|_| protocol_error("omp headless prompt write failed"))
+            .map_err(|_| protocol_error("omp headless prompt write failed").with_prompt_dispatched(true))
     };
     tokio::pin!(write);
     loop {
@@ -471,7 +476,8 @@ async fn write_prompt(
             biased;
             _ = cancel_notify.notified() => {
                 if cancel_requested.load(Ordering::Acquire) {
-                    return Err(Refusal::Cancelled.into());
+                    return Err(Refused::from(Refusal::Cancelled)
+                        .with_prompt_dispatched(dispatched.load(Ordering::Acquire)));
                 }
             }
             result = &mut write => return result,
@@ -649,13 +655,20 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
 fn with_reclaim_verdict<T>(result: Result<T, Refused>, proof: &ReclaimProof) -> Result<T, Refused> {
     match ensure_reclaimed(proof) {
         Ok(()) => result,
-        Err(reclaim) => Err(Refused {
-            code: reclaim.code,
-            message: reclaim.message,
-            source: result
-                .err()
-                .map(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
-        }),
+        Err(reclaim) => {
+            let prompt_dispatched = match &result {
+                Ok(_) => true,
+                Err(error) => error.prompt_dispatched,
+            };
+            Err(Refused {
+                code: reclaim.code,
+                message: reclaim.message,
+                source: result
+                    .err()
+                    .map(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
+                prompt_dispatched,
+            })
+        }
     }
 }
 
@@ -800,6 +813,16 @@ impl Driver for OmpStructuredShotDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         if profile != SessionProfile::StructuredShot {
             return Err(Refusal::Unsupported.into());
         }
@@ -807,7 +830,7 @@ impl Driver for OmpStructuredShotDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_matching(profile, None, &self.transport())
+            .binding_matching(profile, binding_id, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
@@ -1082,8 +1105,10 @@ impl OmpStructuredShotSession {
             leader_notify.notify_one();
             Ok::<_, Refused>(code)
         };
-        let ((yielded, agent_end), code) = tokio::try_join!(read, exit)?;
+        let ((yielded, agent_end), code) = tokio::try_join!(read, exit)
+            .map_err(|error| error.with_prompt_dispatched(true))?;
         outcome_for_exit(code, yielded, agent_end)
+            .map_err(|error| error.with_prompt_dispatched(true))
     }
 
     async fn run_turn(
@@ -1102,6 +1127,10 @@ impl OmpStructuredShotSession {
         }
         args.push(OsString::from("--output-schema"));
         args.push(OsString::from(guard.schema_path()));
+        if let Some(instructions) = &task.instructions {
+            args.push(OsString::from("--system-prompt"));
+            args.push(OsString::from(instructions));
+        }
         args.extend(self.extra_args.iter().map(OsString::from));
         let (stdio, stderr_state, stderr_task) = {
             let mut process = self.process.lock().await;
@@ -1139,7 +1168,11 @@ impl OmpStructuredShotSession {
             barrier.release.notified().await;
         }
         let result = if self.cancel_requested.load(Ordering::Acquire) {
-            Err(Refusal::Cancelled.into())
+            let prompt_dispatched = match &result {
+                Ok(_) => true,
+                Err(error) => error.prompt_dispatched,
+            };
+            Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(prompt_dispatched))
         } else {
             result
         };
@@ -1396,6 +1429,7 @@ exec sleep 60
         TurnRequest::StructuredShot(crate::StructuredShotTask {
             prompt,
             output_schema: serde_json::json!({"type": "object"}),
+            instructions: None,
         })
     }
 
@@ -2675,5 +2709,75 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             Poll::Ready(())
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn prompt_dispatched_is_false_before_write_and_true_after() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let session = test_session(root.path(), None);
+        let mut recorder = Recorder::default();
+        let preflight = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "unsupported".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect_err("agentic request is unsupported");
+        assert_eq!(preflight.code, Refusal::Unsupported);
+        assert!(!preflight.prompt_dispatched);
+        let spawn = session
+            .turn(request(None), &mut recorder)
+            .await
+            .expect_err("missing executable fails to spawn");
+        assert_eq!(spawn.code, Refusal::SpawnFailed);
+        assert!(!spawn.prompt_dispatched);
+        session.close().await.expect("close");
+
+        let script = protocol_script("cat >/dev/null\nexit 2\n");
+        let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
+        let error = result.expect_err("post-write failure refuses");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert!(error.prompt_dispatched);
+        assert!(frames.is_empty());
+    }
+
+    #[tokio::test]
+    async fn instructions_pass_through_as_sealed_system_prompt() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let script = protocol_script(&format!(
+            "cat >/dev/null\nprintf '%s\\n' \"$@\" > args\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n"
+        ));
+        write_executable(root.path(), &script);
+        let session = test_session(root.path(), None);
+        let mut recorder = Recorder::default();
+        let task = crate::StructuredShotTask::new(
+            "deterministic prompt".to_owned(),
+            serde_json::json!({"type": "object"}),
+        )
+        .with_instructions(Some("be strict".to_owned()));
+        let outcome = session
+            .turn(TurnRequest::StructuredShot(task), &mut recorder)
+            .await
+            .expect("structured shot with instructions");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        session.close().await.expect("close");
+        assert_private_cleanup(root.path());
+        let args = fs::read_to_string(root.path().join("args")).expect("args witness");
+        let args: Vec<&str> = args.lines().collect();
+        let position = args
+            .iter()
+            .position(|arg| *arg == "--system-prompt")
+            .expect("system prompt flag");
+        assert_eq!(args.get(position + 1), Some(&"be strict"));
+        let rejected = compose_launch_args(
+            HEADLESS_ARGS,
+            HEADLESS_SEALED_OPTIONS,
+            &["--system-prompt".to_owned(), "x".to_owned()],
+            crate::contracts::ExtraArgPolicy::Append,
+        )
+        .expect_err("sealed system prompt rejects binding extras");
+        assert_eq!(rejected.code, Refusal::InvalidInput);
     }
 }

@@ -107,6 +107,7 @@ pub(crate) fn refusal(code: Refusal, id: &str, rule: &str) -> Refused {
         code,
         message: format!("entry `{id}`: {rule}"),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -119,6 +120,7 @@ fn invalid_id(rule: &str) -> Refused {
         code: Refusal::InvalidInput,
         message: format!("entry id: {rule}"),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -243,6 +245,7 @@ fn invalid_value(rule: &str) -> Refused {
         code: Refusal::InvalidInput,
         message: format!("mcp_servers: {rule}"),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -256,6 +259,7 @@ pub(crate) fn validate_resume(token: &str) -> Result<(), Refused> {
             code: Refusal::InvalidInput,
             message: "resume must be 1 to 512 ASCII graphic bytes".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
     }
     Ok(())
@@ -333,6 +337,7 @@ fn validate_mcp_stdio(
             code: Refusal::UntrustedFile,
             message: format!("mcp_servers: {name}: program is not a trusted executable"),
             source: None,
+            prompt_dispatched: false,
         });
     }
     if program.contains('\0') {

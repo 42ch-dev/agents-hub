@@ -56,6 +56,7 @@ const SEALED_OPTIONS: &[&str] = &[
     "--permission-prompt-tool",
     "--include-partial-messages",
     "--json-schema",
+    "--system-prompt",
 ];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
@@ -96,6 +97,7 @@ fn host_auth_unavailable() -> Refused {
         code: Refusal::HostAuthUnavailable,
         message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -161,6 +163,7 @@ fn invalid_config_path() -> Refused {
         code: Refusal::InvalidInput,
         message: "claude MCP config path must be valid UTF-8".to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -174,6 +177,7 @@ fn resolve_config_base(temp_dir: &Path, current_dir: Option<&Path>) -> Result<Pa
                 code: Refusal::Internal,
                 message: "claude MCP config base cannot be resolved".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             })?,
         };
         current_dir.join(temp_dir)
@@ -214,6 +218,7 @@ fn write_private_mcp_config_in(
         code: Refusal::Internal,
         message: "claude MCP config directory cannot be created".to_owned(),
         source: None,
+        prompt_dispatched: false,
     })?;
     let file = dir.join("mcp.json");
     let cli_path = match file.to_str() {
@@ -240,6 +245,7 @@ fn write_private_mcp_config_in(
             code: Refusal::Internal,
             message: "claude MCP config cannot be written".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
     }
     Ok(McpConfigGuard {
@@ -295,6 +301,7 @@ struct LaunchConfig<'a> {
     mcp_config_path: Option<String>,
     mcp_config_guard: Option<McpConfigGuard>,
     json_schema: Option<&'a str>,
+    system_prompt: Option<&'a str>,
     enable_permission_routing: bool,
     enable_partial_messages: bool,
 }
@@ -329,6 +336,9 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
     if let Some(schema_json) = config.json_schema {
         command.args(CliFlag::JsonSchema(schema_json.to_owned()).to_args());
     }
+    if let Some(system_prompt) = config.system_prompt {
+        command.args(CliFlag::SystemPrompt(system_prompt.to_owned()).to_args());
+    }
     // The SDK stores piped stderr without draining it.
     command.stderr(Stdio::null());
 
@@ -339,6 +349,7 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
             code: error.code,
             message: "claude runtime failed to start".to_owned(),
             source: Some(Box::new(error)),
+            prompt_dispatched: false,
         })?;
     let (child, tree) = spawned.hand_over();
     let mut client = match AsyncClient::new(child) {
@@ -365,6 +376,7 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
                 code: Refusal::Timeout,
                 message: "claude tool approval handshake timed out".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             }),
         };
         if let Some(primary) = init_error {
@@ -395,6 +407,7 @@ fn validate_model_id(raw: &str) -> Result<&str, Refused> {
             code: Refusal::InvalidInput,
             message: "claude model_id is invalid".to_owned(),
             source: None,
+            prompt_dispatched: false,
         });
     }
     Ok(raw)
@@ -443,11 +456,21 @@ impl Driver for ClaudeDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
-            .binding_matching(profile, None, &self.transport())
+            .binding_matching(profile, binding_id, &self.transport())
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         validate_binding_args(&binding.transport)?;
@@ -460,6 +483,7 @@ impl Driver for ClaudeDriver {
             mcp_config_path: None,
             mcp_config_guard: None,
             json_schema: None,
+            system_prompt: None,
             enable_permission_routing: false,
             enable_partial_messages: false,
         })
@@ -550,6 +574,7 @@ impl Driver for ClaudeDriver {
                     mcp_config_path,
                     mcp_config_guard,
                     json_schema: None,
+                    system_prompt: None,
                     enable_permission_routing: true,
                     enable_partial_messages: true,
                 })
@@ -672,6 +697,7 @@ fn process_output(
                         code: Refusal::ProtocolError,
                         message: "claude protocol failed".to_owned(),
                         source: None,
+                        prompt_dispatched: false,
                     });
                 }
                 _ => {}
@@ -776,6 +802,7 @@ fn process_output(
                             code: Refusal::ProtocolError,
                             message: "claude structured output missing".to_owned(),
                             source: None,
+                            prompt_dispatched: false,
                         });
                     };
                     sink.push(TurnFrame::Text {
@@ -801,6 +828,7 @@ fn process_output(
                     code: Refusal::ProtocolError,
                     message: "claude structured output retry limit exceeded".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 })
             } else {
                 Err(Refusal::ProtocolError.into())
@@ -960,6 +988,7 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
             _ => "claude protocol failed".to_owned(),
         },
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -1016,7 +1045,8 @@ impl ClaudeSession {
                     }
                 } => true,
                 result = &mut query => {
-                    result.map_err(sdk_error)?;
+                    result
+                        .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
                     false
                 }
             }
@@ -1038,15 +1068,20 @@ impl ClaudeSession {
         )
         .await;
         match phase {
-            StreamPhase::Done(result) => result,
+            StreamPhase::Done(result) => result.map_err(|error| error.with_prompt_dispatched(true)),
             StreamPhase::Closed => Ok(cancelled_outcome()),
             StreamPhase::Cancelled => {
                 if self.closed.load(Ordering::Acquire) {
                     return Ok(cancelled_outcome());
                 }
                 let interrupted = tokio::time::timeout(CANCEL_DRAIN_BUDGET, async {
-                    client.interrupt().await.map_err(sdk_error)?;
-                    drain_until_result(client).await
+                    client
+                        .interrupt()
+                        .await
+                        .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
+                    drain_until_result(client)
+                        .await
+                        .map_err(|error| error.with_prompt_dispatched(true))
                 })
                 .await;
                 match interrupted {
@@ -1054,9 +1089,9 @@ impl ClaudeSession {
                     Err(_) => {
                         self.closed.store(true, Ordering::Release);
                         self.close_notify.notify_one();
-                        Err(Refusal::Timeout.into())
+                        Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true))
                     }
-                    Ok(Err(error)) => Err(error),
+                    Ok(Err(error)) => Err(error.with_prompt_dispatched(true)),
                 }
             }
         }
@@ -1105,16 +1140,17 @@ impl Session for ClaudeSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let (prompt, schema_json) = match (self.profile, request) {
-            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (prompt, None),
+        let (prompt, schema_json, instructions) = match (self.profile, request) {
+            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (prompt, None, None),
             (SessionProfile::StructuredShot, TurnRequest::StructuredShot(task)) => {
                 let schema_json =
                     serde_json::to_string(&task.output_schema).map_err(|_| Refused {
                         code: Refusal::InvalidInput,
                         message: "claude output schema must be valid JSON".to_owned(),
                         source: None,
+                        prompt_dispatched: false,
                     })?;
-                (task.prompt, Some(schema_json))
+                (task.prompt, Some(schema_json), task.instructions)
             }
             _ => return Err(Refusal::Unsupported.into()),
         };
@@ -1128,6 +1164,7 @@ impl Session for ClaudeSession {
                 mcp_config_path: None,
                 mcp_config_guard: None,
                 json_schema: Some(schema_json),
+                system_prompt: instructions.as_deref(),
                 enable_permission_routing: true,
                 enable_partial_messages: true,
             })
@@ -1195,7 +1232,9 @@ impl Session for ClaudeSession {
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
-                result?;
+                if let Err(reclaim) = result {
+                    return Err(reclaim.with_prompt_dispatched(error.prompt_dispatched));
+                }
                 Err(error)
             }
         }
@@ -1290,6 +1329,12 @@ mod tests {
     use super::*;
     use crate::VerifiedRuntime;
 
+    #[test]
+    fn system_prompt_is_a_sealed_option() {
+        assert!(SEALED_OPTIONS.contains(&"--system-prompt"));
+        assert!(SEALED_ARGS.iter().all(|arg| !arg.contains("system-prompt")));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn spawn_failure_removes_private_mcp_config() {
@@ -1328,6 +1373,7 @@ mod tests {
             mcp_config_path: Some(config_path),
             mcp_config_guard: Some(guard),
             json_schema: None,
+            system_prompt: None,
             enable_permission_routing: true,
             enable_partial_messages: true,
         })
@@ -1582,6 +1628,7 @@ exec sleep 15
             mcp_config_path: None,
             mcp_config_guard: None,
             json_schema: None,
+            system_prompt: None,
             enable_permission_routing: true,
             enable_partial_messages: true,
         })

@@ -319,6 +319,7 @@ impl VerifiedRuntime {
             code: Refusal::InvalidInput,
             message: error.to_string(),
             source: None,
+            prompt_dispatched: false,
         })?;
         let bindings: Vec<VerifiedBinding> = bindings
             .into_iter()

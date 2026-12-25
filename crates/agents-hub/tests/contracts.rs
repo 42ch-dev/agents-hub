@@ -56,9 +56,16 @@ fn refusal_display_starts_with_its_code_and_keeps_its_source() {
         code: Refusal::Internal,
         message: "fixture failure".into(),
         source: Some(Box::new(source)),
+        prompt_dispatched: false,
     };
     assert!(refused.to_string().starts_with("INTERNAL: "));
     assert!(refused.source().is_some());
+    assert!(!refused.prompt_dispatched);
+    let dispatched =
+        Refused::new(Refusal::InvalidInput, "bad").with_prompt_dispatched(true);
+    assert_eq!(dispatched.code, Refusal::InvalidInput);
+    assert!(dispatched.prompt_dispatched);
+    assert!(!Refused::from(Refusal::Timeout).prompt_dispatched);
 }
 
 #[test]
@@ -759,6 +766,10 @@ fn structured_shot_and_wire_contracts_keep_their_shapes() {
             ..Capabilities::default()
         }
     );
+    let task = StructuredShotTask::new("prompt", json!({"type": "object"}));
+    assert_eq!(task.instructions, None);
+    let task = task.with_instructions(Some("be strict".to_owned()));
+    assert_eq!(task.instructions.as_deref(), Some("be strict"));
     let frame = TurnFrame::ToolCall {
         id: "call-1".into(),
         name: "fixture".into(),

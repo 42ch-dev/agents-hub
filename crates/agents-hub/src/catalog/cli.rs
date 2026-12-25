@@ -48,6 +48,7 @@ fn protocol_error(message: &str) -> Refused {
         code: Refusal::ProtocolError,
         message: message.to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -173,6 +174,7 @@ fn cli_failure(tail: Option<&[u8]>, markers: &[String]) -> Refused {
             code: Refusal::HostAuthUnavailable,
             message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
             source: None,
+            prompt_dispatched: false,
         }
     } else {
         protocol_error("catalog CLI exited unsuccessfully")
@@ -205,6 +207,7 @@ async fn run_cli<S: AsRef<OsStr>>(
         code: Refusal::SpawnFailed,
         message: "catalog CLI process failed to start".to_owned(),
         source: Some(Box::new(error)),
+        prompt_dispatched: false,
     };
     let (spawned, stderr) = if read_stderr {
         let (spawned, stderr) = Supervisor::new()
@@ -314,6 +317,7 @@ async fn run_cli<S: AsRef<OsStr>>(
                     code: Refusal::Timeout,
                     message: "catalog CLI deadline elapsed".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 },
             ));
         }
@@ -424,6 +428,7 @@ pub(crate) async fn list_cli_recipes(
                 code: Refusal::Unsupported,
                 message: "no declarative CLI catalog recipe declared".to_owned(),
                 source: None,
+                prompt_dispatched: false,
             }
         }
     }))
@@ -979,6 +984,7 @@ mod tests {
                     code: cause,
                     message: "primary".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 },
             );
             assert_eq!(error.code, Refusal::DescendantsAlive);
@@ -2048,6 +2054,7 @@ exit 0
             code: Refusal::ProtocolError,
             message: "primary".to_owned(),
             source: None,
+            prompt_dispatched: false,
         };
         let error = classify_reclaim(
             proof(
@@ -2061,6 +2068,7 @@ exit 0
                 code: cause.code,
                 message: cause.message.clone(),
                 source: None,
+                prompt_dispatched: false,
             },
         );
         assert_eq!(error.code, cause.code);

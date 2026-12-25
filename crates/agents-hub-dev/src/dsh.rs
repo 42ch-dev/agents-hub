@@ -39,6 +39,7 @@ fn invalid_input(message: &str) -> Refused {
         code: agents_hub::Refusal::InvalidInput,
         message: message.to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 

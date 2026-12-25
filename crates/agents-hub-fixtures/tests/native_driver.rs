@@ -2371,6 +2371,93 @@ async fn codex_structured_shot_forwards_output_schema() {
 }
 
 #[tokio::test]
+async fn codex_structured_shot_instructions_isolate_ephemeral_thread_and_map_invalid_params() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::StructuredShot),
+        )
+        .await
+        .expect("open structured shot session");
+    let schema = serde_json::json!({"type": "object"});
+    let mut recorder = Recorder::default();
+    let task = StructuredShotTask::new("first".to_owned(), schema.clone())
+        .with_instructions(Some("first instructions".to_owned()));
+    let outcome = session
+        .turn(TurnRequest::StructuredShot(task), &mut recorder)
+        .await
+        .expect("instructed turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let params = params_witness(&fixture.home.join("requests.thread-start"));
+    assert_eq!(params["ephemeral"], true);
+    assert_eq!(params["developerInstructions"], "first instructions");
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(
+        requests.matches("thread/start").count(),
+        2,
+        "initial thread plus one ephemeral turn thread"
+    );
+    assert_eq!(requests.matches("turn/start").count(), 1);
+
+    let outcome = session
+        .turn(
+            TurnRequest::StructuredShot(StructuredShotTask::new("second".to_owned(), schema.clone())),
+            &mut recorder,
+        )
+        .await
+        .expect("plain turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(
+        requests.matches("thread/start").count(),
+        2,
+        "turn without instructions reuses the persistent thread"
+    );
+    assert_eq!(requests.matches("turn/start").count(), 2);
+    session.close().await.expect("close");
+    let closed = session
+        .turn(
+            TurnRequest::StructuredShot(StructuredShotTask::new("closed".to_owned(), schema.clone())),
+            &mut recorder,
+        )
+        .await
+        .expect_err("closed session refuses");
+    assert_eq!(closed.code, Refusal::HandleClosed);
+    assert!(!closed.prompt_dispatched);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+
+    let fixture = Fixture::new("invalid-params");
+    let _env = FixtureEnv::set(&fixture, "invalid-params");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::StructuredShot),
+        )
+        .await
+        .expect("open invalid params session");
+    let error = session
+        .turn(
+            TurnRequest::StructuredShot(StructuredShotTask::new("bad".to_owned(), schema)),
+            &mut recorder,
+        )
+        .await
+        .expect_err("invalid params refuses");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(error.prompt_dispatched);
+    session.close().await.expect("close invalid params");
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
 async fn structured_shot_is_unsupported_on_non_codex_drivers() {
     use std::os::unix::fs::PermissionsExt;
 

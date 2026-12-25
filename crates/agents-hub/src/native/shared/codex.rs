@@ -1,6 +1,6 @@
 //! Codex app-server implementation using the native SDK for protocol access.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -101,6 +101,7 @@ fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, 
                     code: Refusal::Unsupported,
                     message: "Codex MCP config does not support HTTP transport".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 });
             }
             McpTransport::Sse { .. } => {
@@ -108,6 +109,7 @@ fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, 
                     code: Refusal::Unsupported,
                     message: "Codex MCP config does not support SSE transport".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 });
             }
         };
@@ -152,6 +154,7 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
     }
     let code = match error {
         codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
+        codex_codes::Error::JsonRpc { code: -32602, .. } => Refusal::InvalidInput,
         _ if stage == "thread/resume" => Refusal::CapabilityUnproven,
         _ => Refusal::ProtocolError,
     };
@@ -160,6 +163,7 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
         code,
         message: format!("Codex {stage} failed"),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -176,6 +180,7 @@ fn checked_thread(
             code: Refusal::ProtocolError,
             message: format!("Codex {stage} returned an empty thread id"),
             source: None,
+            prompt_dispatched: false,
         });
     }
     if let Some(expected) = expected_thread_id
@@ -185,6 +190,7 @@ fn checked_thread(
             code: Refusal::ProtocolError,
             message: format!("Codex {stage} returned a different thread id"),
             source: None,
+            prompt_dispatched: false,
         });
     }
     if let Some(selection) = requested_model {
@@ -260,13 +266,23 @@ impl Driver for CodexDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
+        self.probe_binding(runtime, registry, profile, None).await
+    }
+
+    async fn probe_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
+        binding_id: Option<&str>,
+    ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let (mut client, tree) = spawn_app_client(
             runtime,
             registry,
             &std::env::temp_dir(),
             Some(profile),
-            None,
+            binding_id,
         )
         .await?;
         let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
@@ -353,6 +369,7 @@ impl Driver for CodexDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let mcp_config = codex_mcp_config(&options.mcp_servers)?;
+        let thread_config = mcp_config.clone();
         let connected = spawn_connected(
             runtime,
             registry,
@@ -371,6 +388,9 @@ impl Driver for CodexDriver {
             thread_id: connected.thread_id,
             tree: AsyncMutex::new(Some(connected.tree)),
             mode: connected.mode,
+            cwd: options.cwd.clone(),
+            model: options.model.clone(),
+            mcp_config: thread_config,
             handle: SessionHandle::mint(),
             capabilities: self.declared(),
             closed: AtomicBool::new(false),
@@ -700,6 +720,7 @@ async fn list_codex_models(
                         code: Refusal::ProtocolError,
                         message: "Codex modelProvider/list returned no safe providers".to_owned(),
                         source: None,
+                        prompt_dispatched: false,
                     });
                 }
                 (providers, data, default_provider)
@@ -737,6 +758,7 @@ async fn list_codex_models(
                         code: Refusal::ProtocolError,
                         message: "Codex model/list exceeded the page bound".to_owned(),
                         source: None,
+                        prompt_dispatched: false,
                     });
                 }
                 pages += 1;
@@ -782,6 +804,7 @@ async fn list_codex_models(
                         code: Refusal::ProtocolError,
                         message: "Codex model/list repeated its cursor".to_owned(),
                         source: None,
+                        prompt_dispatched: false,
                     });
                 }
                 cursor = Some(next);
@@ -855,6 +878,9 @@ pub struct CodexSession {
     thread_id: String,
     tree: AsyncMutex<Option<TreeGuard>>,
     mode: PermissionMode,
+    cwd: PathBuf,
+    model: Option<ModelSelection>,
+    mcp_config: Option<serde_json::Value>,
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
@@ -942,16 +968,16 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let (prompt, schema) = match request {
-            TurnRequest::Agentic { prompt } => (prompt, None),
+        let (prompt, schema, instructions) = match request {
+            TurnRequest::Agentic { prompt } => (prompt, None, None),
             TurnRequest::PureReasoning(_) => {
                 return Err(crate::native::pure::unsupported_turn());
             }
             TurnRequest::StructuredShot(StructuredShotTask {
                 prompt,
                 output_schema,
-                ..
-            }) => (prompt, Some(output_schema)),
+                instructions,
+            }) => (prompt, Some(output_schema), instructions),
         };
         self.cancel_requested.store(false, Ordering::Release);
         self.interrupt_expired.store(false, Ordering::Release);
@@ -961,7 +987,7 @@ impl Session for CodexSession {
             return Err(Refusal::HandleClosed.into());
         };
         enum Startup {
-            Done(Result<String, Refused>),
+            Done(Result<(String, String), Refused>),
             Close,
             Cancel,
         }
@@ -970,25 +996,60 @@ impl Session for CodexSession {
                 let _active = self.active_turn.lock().await;
                 self.startup.store(true, Ordering::Release);
             }
-            let params = TurnStartParams {
-                thread_id: self.thread_id.clone(),
-                input: vec![UserInput::Text {
-                    text: prompt,
-                    text_elements: None,
-                }],
-                output_schema: schema,
-                approval_policy: Some(approval_policy(self.mode)),
-                approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
-                ..Default::default()
+            let prepare = async {
+                let thread_id = if let Some(instructions) = instructions {
+                    let started = client
+                        .thread_start(&ThreadStartParams {
+                            cwd: Some(self.cwd.to_string_lossy().into_owned()),
+                            approval_policy: Some(approval_policy(self.mode)),
+                            approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
+                            model: self
+                                .model
+                                .as_ref()
+                                .map(|selection| selection.model_id.clone()),
+                            model_provider: self
+                                .model
+                                .as_ref()
+                                .and_then(|selection| selection.provider.clone()),
+                            config: self.mcp_config.clone(),
+                            ephemeral: Some(true),
+                            developer_instructions: Some(instructions),
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(sdk_error)?;
+                    checked_thread(
+                        "thread/start",
+                        started.thread.id,
+                        &started.model,
+                        &started.model_provider,
+                        self.model.as_ref(),
+                        None,
+                    )?
+                } else {
+                    self.thread_id.clone()
+                };
+                let params = TurnStartParams {
+                    thread_id: thread_id.clone(),
+                    input: vec![UserInput::Text {
+                        text: prompt,
+                        text_elements: None,
+                    }],
+                    output_schema: schema,
+                    approval_policy: Some(approval_policy(self.mode)),
+                    approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
+                    ..Default::default()
+                };
+                let turn_id = client
+                    .turn_start(&params)
+                    .await
+                    .map(|response| response.turn.id)
+                    .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
+                Ok::<_, Refused>((thread_id, turn_id))
             };
-            let start = client.turn_start(&params);
-            tokio::pin!(start);
+            tokio::pin!(prepare);
             tokio::select! {
-                result = &mut start => Startup::Done(
-                    result
-                        .map(|response| response.turn.id)
-                        .map_err(sdk_error),
-                ),
+                result = &mut prepare => Startup::Done(result),
                 () = self.close_notify.notified() => Startup::Close,
                 () = async {
                     loop {
@@ -1000,13 +1061,13 @@ impl Session for CodexSession {
                 } => Startup::Cancel,
             }
         };
-        let turn_id = match startup {
-            Startup::Done(Ok(turn_id)) => {
+        let (turn_thread_id, turn_id) = match startup {
+            Startup::Done(Ok((thread_id, turn_id))) => {
                 let mut active = self.active_turn.lock().await;
-                *active = Some((self.thread_id.clone(), turn_id.clone()));
+                *active = Some((thread_id.clone(), turn_id.clone()));
                 self.startup.store(false, Ordering::Release);
                 drop(active);
-                turn_id
+                (thread_id, turn_id)
             }
             Startup::Done(Err(refusal)) => {
                 {
@@ -1020,6 +1081,7 @@ impl Session for CodexSession {
                         code: refusal.code,
                         message: refusal.message.clone(),
                         source: None,
+                        prompt_dispatched: refusal.prompt_dispatched,
                     }));
                     self.cancel_done.notify_one();
                 }
@@ -1047,6 +1109,7 @@ impl Session for CodexSession {
                         code: error.code,
                         message: error.message.clone(),
                         source: None,
+                        prompt_dispatched: false,
                     }),
                 };
                 *self.cancel_outcome.lock().await = Some(cancel_result);
@@ -1073,7 +1136,9 @@ impl Session for CodexSession {
                 } => Phase::Cancel,
             };
             match phase {
-                Phase::Done(result) => result,
+                Phase::Done(result) => {
+                    result.map_err(|error| error.with_prompt_dispatched(true))
+                }
                 Phase::Close => Ok(cancelled_outcome()),
                 Phase::Cancel => {
                     *self.active_turn.lock().await = None;
@@ -1083,12 +1148,16 @@ impl Session for CodexSession {
                         let interrupt = async {
                             client
                                 .turn_interrupt(&TurnInterruptParams {
-                                    thread_id: self.thread_id.clone(),
+                                    thread_id: turn_thread_id.clone(),
                                     turn_id: turn_id.clone(),
                                 })
                                 .await
-                                .map_err(sdk_error)?;
-                            stream_turn(client, self.mode, sink).await
+                                .map_err(|error| {
+                                    sdk_error(error).with_prompt_dispatched(true)
+                                })?;
+                            stream_turn(client, self.mode, sink)
+                                .await
+                                .map_err(|error| error.with_prompt_dispatched(true))
                         };
                         tokio::select! {
                             result = tokio::time::timeout(CANCEL_DRAIN_BUDGET, interrupt) => {
@@ -1115,6 +1184,7 @@ impl Session for CodexSession {
                     code: error.code,
                     message: error.message.clone(),
                     source: None,
+                    prompt_dispatched: error.prompt_dispatched,
                 })
             };
             *self.cancel_outcome.lock().await = Some(cancel_result);
@@ -1452,6 +1522,7 @@ fn host_auth_unavailable() -> Refused {
         code: Refusal::HostAuthUnavailable,
         message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -1530,15 +1601,18 @@ pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
     }
     let code = match error {
         codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
+        codex_codes::Error::JsonRpc { code: -32602, .. } => Refusal::InvalidInput,
         _ => Refusal::ProtocolError,
     };
     Refused {
         code,
         message: match code {
             Refusal::NotInstalled => "codex runtime is not installed".to_owned(),
+            Refusal::InvalidInput => "codex rejected the request parameters".to_owned(),
             _ => "codex SDK request failed".to_owned(),
         },
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -1548,6 +1622,33 @@ mod tests {
 
     fn refusal(code: Refusal) -> Refused {
         code.into()
+    }
+
+    #[test]
+    fn invalid_params_rpc_errors_map_to_invalid_input() {
+        let invalid = codex_codes::Error::JsonRpc {
+            code: -32602,
+            message: "InvalidParams".to_owned(),
+            data: None,
+        };
+        let refusal = sdk_error(invalid);
+        assert_eq!(refusal.code, Refusal::InvalidInput);
+        assert!(!refusal.prompt_dispatched);
+        let thread = thread_error(
+            "thread/start",
+            codex_codes::Error::JsonRpc {
+                code: -32602,
+                message: "InvalidParams".to_owned(),
+                data: None,
+            },
+        );
+        assert_eq!(thread.code, Refusal::InvalidInput);
+        let other = sdk_error(codex_codes::Error::JsonRpc {
+            code: -32603,
+            message: "internal".to_owned(),
+            data: None,
+        });
+        assert_eq!(other.code, Refusal::ProtocolError);
     }
 
     #[test]
@@ -2355,6 +2456,9 @@ mod tests {
             thread_id: "thread-fixture".to_owned(),
             tree: AsyncMutex::new(tree),
             mode: PermissionMode::DenyAll,
+            cwd: PathBuf::new(),
+            model: None,
+            mcp_config: None,
             handle: SessionHandle::mint(),
             capabilities: CodexDriver.declared(),
             closed: AtomicBool::new(false),

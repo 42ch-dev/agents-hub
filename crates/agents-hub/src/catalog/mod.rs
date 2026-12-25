@@ -757,6 +757,7 @@ impl CatalogCwd {
             code: Refusal::SpawnFailed,
             message: "catalog working directory cannot be created".to_owned(),
             source: None,
+            prompt_dispatched: false,
         })
     }
 

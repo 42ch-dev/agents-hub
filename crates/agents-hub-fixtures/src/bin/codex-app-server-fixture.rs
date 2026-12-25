@@ -645,6 +645,10 @@ async fn run() {
                 let _params: TurnStartParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("turn/start params");
+                if plan == "invalid-params" {
+                    error_response(&writer, &request.id, -32602, "InvalidParams").await;
+                    continue;
+                }
                 let turn_index = turn_count;
                 turn_count += 1;
                 let turn_id = format!("turn-{}-{turn_index}", std::process::id());

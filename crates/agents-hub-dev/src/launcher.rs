@@ -16,6 +16,7 @@ pub(crate) fn refused(message: &str) -> Refused {
         code: Refusal::SpawnFailed,
         message: message.to_owned(),
         source: None,
+        prompt_dispatched: false,
     }
 }
 

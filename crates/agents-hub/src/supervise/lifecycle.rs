@@ -18,9 +18,13 @@ pub(crate) fn ensure_reclaimed(proof: impl Borrow<ReclaimProof>) -> Result<(), R
 pub(crate) fn classify_reclaim(proof: ReclaimProof, cause: Refused) -> Refused {
     match ensure_reclaimed(&proof) {
         Ok(()) => cause,
-        Err(reclaim) => Refused {
-            source: Some(Box::new(cause)),
-            ..reclaim
-        },
+        Err(reclaim) => {
+            let prompt_dispatched = cause.prompt_dispatched;
+            Refused {
+                source: Some(Box::new(cause)),
+                prompt_dispatched,
+                ..reclaim
+            }
+        }
     }
 }

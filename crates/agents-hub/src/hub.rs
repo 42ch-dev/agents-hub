@@ -143,6 +143,7 @@ impl AgentsHub {
             code: Refusal::Internal,
             message: error.to_string(),
             source: None,
+            prompt_dispatched: false,
         })
     }
 
@@ -442,6 +443,31 @@ impl AgentsHub {
     ) -> Result<ProbeReport, Refused> {
         let (binding, driver) = self.resolve_profile_binding(runtime, profile, None)?;
         let result = driver.probe(runtime, &self.registry, profile).await;
+        match &result {
+            Ok(report) => self.record_host_auth(runtime, &binding.id, report.host_auth),
+            Err(error) if error.code == Refusal::HostAuthUnavailable => {
+                self.record_host_auth(runtime, &binding.id, HostAuthStatus::Unavailable);
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Performs the driver handshake for the named binding owning `profile`.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic probe refusal, `UNKNOWN_RUNTIME`,
+    /// `INVALID_INPUT` for a blank or unknown binding id, or `UNSUPPORTED`.
+    pub async fn probe_for_binding(
+        &self,
+        runtime: &RuntimeHandle,
+        binding_id: &str,
+        profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        let (binding, driver) = self.resolve_profile_binding(runtime, profile, Some(binding_id))?;
+        let result = driver
+            .probe_binding(runtime, &self.registry, profile, Some(&binding.id))
+            .await;
         match &result {
             Ok(report) => self.record_host_auth(runtime, &binding.id, report.host_auth),
             Err(error) if error.code == Refusal::HostAuthUnavailable => {
@@ -1009,6 +1035,7 @@ fn catalog_refusal(tier: CatalogTier, reason: CatalogReason) -> Refused {
         code: Refusal::Unsupported,
         message: format!("model catalog is {} ({})", tier.as_str(), reason.as_str()),
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -1043,6 +1070,7 @@ fn missing_driver(transport: &Transport) -> Refused {
         code: Refusal::Unsupported,
         message,
         source: None,
+        prompt_dispatched: false,
     }
 }
 
@@ -1191,6 +1219,7 @@ mod tests {
                     code,
                     message: "stub probe".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 });
             }
             Ok(ProbeReport {
@@ -1231,6 +1260,7 @@ mod tests {
                     code,
                     message: "stub open".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 }),
                 None => Err(Refusal::Unsupported.into()),
             }
@@ -1290,6 +1320,81 @@ mod tests {
                 pure_reasoning_support: self.pure_reasoning_support(),
                 structured_shot_support: self.structured_shot_support(),
                 host_auth,
+                handshake: Duration::ZERO,
+            })
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    struct BindingProbeDriver {
+        seen: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for BindingProbeDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            acp_transport()
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn probe_binding(
+            &self,
+            runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            profile: SessionProfile,
+            binding_id: Option<&str>,
+        ) -> Result<ProbeReport, Refused> {
+            self.seen
+                .lock()
+                .expect("seen bindings")
+                .push(binding_id.map(str::to_owned));
+            let support = self.support();
+            Ok(ProbeReport {
+                runtime: runtime.clone(),
+                driver: self.id(),
+                profile,
+                negotiated: support.to_capabilities(),
+                support,
+                supported_profiles: self.supported_profiles(),
+                pure_reasoning_support: self.pure_reasoning_support(),
+                structured_shot_support: self.structured_shot_support(),
+                host_auth: if binding_id == Some("second") {
+                    HostAuthStatus::Ready
+                } else {
+                    HostAuthStatus::Unobserved
+                },
                 handshake: Duration::ZERO,
             })
         }
@@ -1461,6 +1566,7 @@ mod tests {
                     code,
                     message: "stub attestation".to_owned(),
                     source: None,
+                    prompt_dispatched: false,
                 }),
                 None => Ok(Attestation {
                     session: None,
@@ -1603,6 +1709,74 @@ mod tests {
                 .code,
             Refusal::Unsupported
         );
+    }
+
+    #[tokio::test]
+    async fn probe_binding_forwards_binding_id_and_records_per_binding_host_auth() {
+        let driver = Arc::new(BindingProbeDriver {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let hub = AgentsHub::with_drivers(vec![driver.clone()], std::env::temp_dir());
+        let bindings = vec![
+            ProfileBinding::new(
+                "first".to_owned(),
+                vec![SessionProfile::Agentic],
+                acp_transport(),
+            ),
+            ProfileBinding::new(
+                "second".to_owned(),
+                vec![SessionProfile::Agentic],
+                acp_transport(),
+            ),
+        ];
+        let runtime = issue(&hub.registry, bindings, None);
+        let report = hub
+            .probe_for_binding(&runtime, "second", SessionProfile::Agentic)
+            .await
+            .expect("probe named binding");
+        assert_eq!(report.host_auth, HostAuthStatus::Ready);
+        assert_eq!(
+            *driver.seen.lock().expect("seen bindings"),
+            vec![Some("second".to_owned())]
+        );
+        assert_eq!(
+            hub.host_auth_status_for_binding(&runtime, "second", SessionProfile::Agentic)
+                .expect("second binding auth"),
+            HostAuthStatus::Ready
+        );
+        assert_eq!(
+            hub.host_auth_status_for_binding(&runtime, "first", SessionProfile::Agentic)
+                .expect("first binding auth"),
+            HostAuthStatus::Unobserved
+        );
+        for binding_id in ["missing", "  "] {
+            assert_eq!(
+                hub.probe_for_binding(&runtime, binding_id, SessionProfile::Agentic)
+                    .await
+                    .expect_err("invalid binding id refuses")
+                    .code,
+                Refusal::InvalidInput
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_binding_default_forwards_to_probe() {
+        let mut driver = rpc_driver(None);
+        driver.probe_auth = HostAuthStatus::Ready;
+        let registry = RuntimeRegistry::new();
+        let runtime = issue(&registry, bindings(), None);
+        let report = driver
+            .probe_binding(
+                &runtime,
+                &registry,
+                SessionProfile::PureReasoning,
+                Some("pure_reasoning"),
+            )
+            .await
+            .expect("default probe_binding forwarding");
+        assert_eq!(report.driver, DriverId::OmpRpc);
+        assert_eq!(report.host_auth, HostAuthStatus::Ready);
     }
 
     #[tokio::test]

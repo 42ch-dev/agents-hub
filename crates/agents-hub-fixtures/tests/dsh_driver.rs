@@ -2102,3 +2102,39 @@ async fn pure_reasoning_and_missing_runtime_refuse_without_disturbing_session() 
     };
     assert_eq!(error.code, Refusal::UnknownRuntime);
 }
+
+#[tokio::test]
+async fn prompt_dispatched_tracks_prompt_send_boundary() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture
+        .open(&registry, &runtime, "wrong-prompt-shape")
+        .await;
+    let mut recorder = Recorder::default();
+    let preflight = session
+        .turn(
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "unsupported".to_owned(),
+                json!({"type": "object"}),
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect_err("structured shot is unsupported");
+    assert_eq!(preflight.code, Refusal::Unsupported);
+    assert!(!preflight.prompt_dispatched);
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("bad prompt receipt refuses");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(error.prompt_dispatched);
+    let _ = session.close().await;
+}
