@@ -142,9 +142,13 @@ binding selector when more than one binding owns the active profile, per-binding
 `hostAuth` badges, the `PermissionMode::Default` (`default`) policy option alongside
 `denyAll` (default) and `allowAll`, and `outcome.usage` summaries. Sessions pass an
 explicit `timeoutMs` of `30_000` and have no request-level deadline field.
-Inspection uses `hub.inspectProfileBinding(runtime, binding, profile)` (falling back
-to `hub.inspectProfile(runtime, profile)` when there is no selected binding or the
-selected binding is not a candidate of the Inspector profile) for
+Inspection resolves a binding row via `bindingForProfile` for the profile
+(preferring the explicitly selected binding when it is a candidate, otherwise the
+default binding candidate: the first `ready` candidate or the first candidate
+overall), calling `hub.inspectProfileBinding(runtime, binding, profile)` with that
+binding when one resolves and falling back to `hub.inspectProfile(runtime, profile)`
+only when no candidate binding row resolves (the profile has no binding candidates,
+or the selected binding is not among them) for
 capabilities, support levels, `supportsModelSelection`, `supportsModelProvider`,
 `supportsReasoningEffort`, `supportsServiceTier`, and `hostAuth`, and refreshes when
 the selected binding or profile changes. In Real `pure_reasoning` mode with a
@@ -157,15 +161,21 @@ The Provider & Models card does not fabricate an `UNSUPPORTED` refusal for skipp
 `listModels` refusal), preserves observed `sessionAdvertisedModels`/`sessionCurrentModel`
 across session close (cleared only on host/runtime/mode switch or the Discovery-panel
 Refresh (`discover()`), not the Provider & Models catalog Refresh), and makes
-advertised models clickable: a click always fills the `modelId` override; unless a
-turn is sending, an open `acp` session also calls `session.setModel({ modelId })`, and
-an open `pi-rpc` session also calls `session.setModel({ provider, modelId })` when a
-trimmed provider override other than `"host_managed"` is present (PiRPC requires an
-explicit provider; otherwise the click fills the override only). A successful
-`setModel` updates the observed current model and clears `turnRefusal`. The Console adds
-editable `outputSchema` (must be a JSON object) and optional `instructions` inputs,
-renders `FrameView::Plan` frames, shows `promptDispatched` on refusals, and keeps
-`close-session` clickable while a turn is sending.
+advertised models clickable: a click fills the `modelId` override and, when
+`model.provider` is non-blank, also syncs `override.provider` to its trimmed value;
+unless a turn is sending, an open `acp` session also calls
+`session.setModel({ modelId })`, and an open `pi-rpc` session also calls
+`session.setModel({ provider, modelId })` preferring the trimmed `model.provider`
+over the trimmed `effectiveConsent().provider` when that provider is non-blank and
+not `"host_managed"` (PiRPC requires an explicit provider; otherwise the click fills
+the override only). A successful `setModel` updates the observed current model and
+clears `turnRefusal`. The Console adds editable `outputSchema` (must be a JSON object)
+and optional `instructions` inputs (non-object or invalid schema JSON is refused
+before send with `console.invalidOutputSchema`), renders `FrameView::Plan` frames, shows
+`promptDispatched` on refusals, and keeps `close-session` clickable while a turn is
+sending. `closeSession()` resets `turnToken`/`sending`/`cancelling` only after
+`close()` succeeds (leaving them unchanged on a close refusal, and `cancelTurn()` is
+a no-op while `closing()`).
 
 The Provider & Models card consumes `AdaptationView.catalogTier` (`catalog`,
 `default_only`, `session_advertised`, `unavailable`) and `catalogReason` for its

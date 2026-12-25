@@ -238,7 +238,7 @@ console:
   sessionOpenBinding: "Binding: %{binding}"
   outputSchema: "Output schema (JSON)"
   instructions: "Instructions (optional)"
-  invalidOutputSchema: "Output schema must be valid JSON."
+  invalidOutputSchema: "Output schema must be a valid JSON object."
   plan: "Plan"
   binding: "Binding"
   usageSummary: "in %{inputTokens} · out %{outputTokens}"

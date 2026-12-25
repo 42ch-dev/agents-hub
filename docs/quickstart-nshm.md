@@ -191,7 +191,7 @@ A typical NSHM lifecycle is:
 - `"tool_call"` carries `seq`, `id`, `name`, and `input`.
 - `"tool_call_update"` carries `seq`, `id`, and `output`.
 - `"status"` carries `seq` and `message` from `"starting"`, `"running"`, `"cancelling"`, `"completed"`, or `"failed"`.
-- `"plan"` carries `seq` and sanitized `text` for ACP plan or non-error descriptive updates (never downgraded to a failed status).
+- `"plan"` carries `seq` and bounded `text` (payload-faithful, truncated only to the metadata byte limit, never semantically redacted) for ACP plan or non-error descriptive updates (never downgraded to a failed status).
 
 Model text, structured output, and tool payloads pass through faithfully, and only opaque metadata is validated at the boundary. `TurnOutcomeView` is `{ stop: { reason }, usage? }` with `reason` equal to `"end_turn"`, `"max_turns"`, or `"cancelled"` and optional `usage` (`inputTokens`, `outputTokens`).
 
