@@ -160,12 +160,14 @@ any prior runtime handle, session results, catalog target, and loopback autofill
 ### Runtime inspector and probe
 
 The Inspector resolves a binding row via `bindingForProfile` for the Inspector
-profile (using the selected binding when set, otherwise the default candidate: the
-first `ready` candidate or the first candidate overall). When a binding row is
-resolved, it calls `hub.inspectProfileBinding(runtime, binding, profile)` with that
-row's binding; it falls back to `hub.inspectProfile(runtime, profile)` only when
-`bindingForProfile` finds no candidate row (the profile has no binding candidates
-at all, or a non-null selected binding is not among them). It also reads
+profile: an explicitly selected binding is used only when it is among the
+profile's binding candidates (a non-null selected binding not among them resolves
+to no row), and the default candidate (the first `ready` candidate or the first
+candidate overall) applies only when no binding is selected. When a row resolves,
+it calls `hub.inspectProfileBinding(runtime, binding, profile)` with that row's
+binding; it falls back to `hub.inspectProfile(runtime, profile)` only when no row
+resolves (the profile has no binding candidates, or a non-null selected binding
+is not among them). It also reads
 `AdaptationView.profileBindings` for the selected binding and profile. It renders
 per-profile capability rows from `capabilities` and `support` plus the profile-scoped
 `pureReasoningSupport` or `structuredShotSupport` metadata. You can still inspect an
