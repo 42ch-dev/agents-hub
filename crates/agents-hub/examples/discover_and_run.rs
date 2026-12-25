@@ -44,10 +44,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let Some((name, handle)) = manifest.entries.iter().find_map(|entry| match verdicts.get(&entry.id) {
-        Some(Discovered::Verified(handle)) => Some((entry.id.as_str(), handle)),
-        _ => None,
-    }) else {
+    let Some((name, handle)) =
+        manifest
+            .entries
+            .iter()
+            .find_map(|entry| match verdicts.get(&entry.id) {
+                Some(Discovered::Verified(handle)) => Some((entry.id.as_str(), handle)),
+                _ => None,
+            })
+    else {
         return Ok(());
     };
 
@@ -90,7 +95,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{name}: profiles {profiles:?} pure_reasoning zero_tool_seal={} destination_attestation={} \
          structured_shot output_schema={}",
         binding.pure_reasoning_support.zero_tool_seal.as_str(),
-        binding.pure_reasoning_support.destination_attestation.as_str(),
+        binding
+            .pure_reasoning_support
+            .destination_attestation
+            .as_str(),
         binding.structured_shot_support.output_schema.as_str()
     );
 
