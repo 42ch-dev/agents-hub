@@ -2395,6 +2395,52 @@ describe("pr-links", () => {
     }
   });
 
+  for (const [status, hex] of [
+    [404, "a"],
+    [422, "b"],
+  ]) {
+    it(`fails loudly in strict mode when the PR lookup returns HTTP ${status}`, async () => {
+      const sha = hex.repeat(40);
+      const server = createServer((_request, response) => {
+        response.writeHead(status, { "content-type": "application/json" });
+        response.end("{}");
+      });
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const { port } = server.address();
+        const result = await runPrLinks(
+          {
+            ...process.env,
+            GITHUB_REPOSITORY: "42ch-dev/agents-hub",
+            GITHUB_API_URL: `http://127.0.0.1:${port}`,
+            GITHUB_TOKEN: "fixture-token",
+            GH_TOKEN: "",
+            AGENTS_HUB_PR_LINKS_STRICT: "1",
+          },
+          `- Entry<!-- pr-link:${sha} -->\n`,
+        );
+        assert.notEqual(result.status, 0, `strict mode must fail on HTTP ${status}`);
+        assert.equal(result.stdout, "");
+        assert.match(result.stderr, new RegExp(`${sha}.*HTTP ${status}`));
+        assert.doesNotMatch(result.stderr, /fixture-token/);
+      } finally {
+        server.close();
+      }
+    });
+  }
+
+  it("treats HTTP 404 and 422 as no associated PR in non-strict mode", async () => {
+    const sha = "c".repeat(40);
+    for (const status of [404, 422]) {
+      const result = await lookupPullRequest({
+        repo: "42ch-dev/agents-hub",
+        sha,
+        fetchImpl: async () => ({ ok: false, status, json: async () => ({}) }),
+      });
+      assert.equal(result, null);
+    }
+  });
+
   it("resolves links in strict mode when the PR lookup succeeds", async () => {
     const sha = "7".repeat(40);
     const server = createServer((_request, response) => {

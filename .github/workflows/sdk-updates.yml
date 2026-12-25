@@ -221,6 +221,12 @@ jobs:
             echo "lock_ok=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Install nextest
+        if: steps.existing.outputs.skip != 'true'
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: nextest@0.9.152
+
       - name: Verify driver compilation and unit tests
         id: verify
         if: steps.existing.outputs.skip != 'true'
@@ -258,10 +264,10 @@ jobs:
               cat "${RUNNER_TEMP}/test-driver.log"
             fi
 
-            if cargo test -p agents-hub-fixtures --tests > "${RUNNER_TEMP}/fixtures-tests.log" 2>&1; then
+            if cargo nextest run --locked -p agents-hub-fixtures > "${RUNNER_TEMP}/fixtures-nextest.log" 2>&1; then
               FIXTURES_TESTS_OK=true
             fi
-            cat "${RUNNER_TEMP}/fixtures-tests.log"
+            cat "${RUNNER_TEMP}/fixtures-nextest.log"
 
             if cargo clippy --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/all-drivers -- -D warnings > "${RUNNER_TEMP}/clippy.log" 2>&1; then
               CLIPPY_OK=true
@@ -332,7 +338,7 @@ jobs:
             echo "- \`cargo check -p agents-hub --features ...\`: ${CHECK_OK}"
             echo "- \`cargo check -p agents-hub-fixtures\`: ${FIXTURES_OK}"
             echo "- \`cargo test -p agents-hub --lib\`: ${TEST_OK}"
-            echo "- \`cargo test -p agents-hub-fixtures --tests\`: ${FIXTURES_TESTS_OK}"
+            echo "- \`cargo nextest run --locked -p agents-hub-fixtures\`: ${FIXTURES_TESTS_OK}"
             echo "- \`cargo clippy --workspace --all-targets ...\`: ${CLIPPY_OK}"
             echo "- MSRV checks: ${MSRV_OK}"
             echo "- \`node tooling/ci/version-literals.mjs\`: ${VERLINT_OK}"
@@ -395,7 +401,7 @@ jobs:
             echo "| \`cargo check -p agents-hub --no-default-features --features ${FEATURE} --all-targets\` | $([ "$CHECK_OK" = "true" ] && echo "pass" || echo "**fail**") |"
             echo "| \`cargo check -p agents-hub-fixtures --all-targets\` | $([ "$FIXTURES_OK" = "true" ] && echo "pass" || echo "**fail**") |"
             echo "| \`cargo test -p agents-hub --no-default-features --features ${FEATURE} --lib\` | $([ "$TEST_OK" = "true" ] && echo "pass" || echo "**fail**") |"
-            echo "| \`cargo test -p agents-hub-fixtures --tests\` | $([ "$FIXTURES_TESTS_OK" = "true" ] && echo "pass" || echo "**fail**") |"
+            echo "| \`cargo nextest run --locked -p agents-hub-fixtures\` | $([ "$FIXTURES_TESTS_OK" = "true" ] && echo "pass" || echo "**fail**") |"
             echo "| \`cargo clippy --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/all-drivers -- -D warnings\` | $([ "$CLIPPY_OK" = "true" ] && echo "pass" || echo "**fail**") |"
             echo "| MSRV checks (\`agents-hub\`, \`agents-hub-nshm\`) | $([ "$MSRV_OK" = "true" ] && echo "pass" || echo "**fail**") |"
             echo "| \`node tooling/ci/version-literals.mjs\` | $([ "$VERLINT_OK" = "true" ] && echo "pass" || echo "**fail**") |"
@@ -405,7 +411,7 @@ jobs:
             if [ "$ALL_OK" != "true" ]; then
               echo "> **Draft PR**: One or more verification checks failed. See the workflow run logs above for full diagnostics."
               echo ""
-              for log in cargo-update.log check-driver.log check-fixtures.log test-driver.log fixtures-tests.log clippy.log msrv.log version-literals.log docs-drift.log sdk-updates-test.log; do
+              for log in cargo-update.log check-driver.log check-fixtures.log test-driver.log fixtures-nextest.log clippy.log msrv.log version-literals.log docs-drift.log sdk-updates-test.log; do
                 if [ -f "${RUNNER_TEMP}/${log}" ]; then
                   echo "<details><summary>${log} (last 40 lines)</summary>"
                   echo ""

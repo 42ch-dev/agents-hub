@@ -110,7 +110,7 @@ export function resolveRepo() {
 /**
  * Look up the PR associated with a commit through the GitHub API.
  *
- * @param {{ apiBase?: string; repo: string; sha: string; token?: string | null; fetchImpl?: typeof fetch }} options
+ * @param {{ apiBase?: string; repo: string; sha: string; token?: string | null; strict?: boolean; fetchImpl?: typeof fetch }} options
  * @returns {Promise<number | null>}
  */
 export async function lookupPullRequest({
@@ -118,6 +118,7 @@ export async function lookupPullRequest({
   repo,
   sha,
   token = null,
+  strict = false,
   fetchImpl = fetch,
 }) {
   const response = await fetchImpl(
@@ -132,7 +133,7 @@ export async function lookupPullRequest({
       signal: AbortSignal.timeout(TIMEOUT_MS),
     },
   );
-  if (response.status === 404 || response.status === 422) {
+  if ((response.status === 404 || response.status === 422) && !strict) {
     return null;
   }
   if (!response.ok) {
@@ -229,7 +230,7 @@ async function main() {
       repo: repo || "",
       lookup:
         repo && token
-          ? (sha) => lookupPullRequest({ apiBase, repo, sha, token })
+          ? (sha) => lookupPullRequest({ apiBase, repo, sha, token, strict })
           : async (sha) => skip(sha),
       strict,
     });

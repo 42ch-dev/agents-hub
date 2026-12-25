@@ -844,6 +844,7 @@ async fn handshake_and_protocol_refusals_map_to_protocol_error() {
 
 #[tokio::test]
 async fn custom_command_timeout_bounds_prompt_write() {
+    let _env = lock_env();
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     let executable = fixture.home.join("bin/pi");
@@ -887,6 +888,7 @@ async fn custom_command_timeout_bounds_prompt_write() {
 
 #[tokio::test]
 async fn slow_turn_succeeds_under_session_timeout_and_shorter_timeout_reclaims() {
+    let _env = lock_env();
     let fixture = Fixture::new();
     let script = r#"#!/bin/sh
 scenario=$(cat fixture-scenario 2>/dev/null)

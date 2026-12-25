@@ -477,6 +477,7 @@ async fn loopback_fixture_writes_only_selected_profile_and_reclaims_after_turn()
 
 #[tokio::test]
 async fn default_fixture_does_not_write_a_loopback_profile() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let witness = fixture.track_dump_attempts();
     let registry = RuntimeRegistry::new();
@@ -493,6 +494,7 @@ async fn default_fixture_does_not_write_a_loopback_profile() {
 
 #[tokio::test]
 async fn native_sdk_dsh_refuses_extras_and_sealed_collisions_before_spawn() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let fixture_exe = fixture.home.join("bin/dsh");
@@ -554,6 +556,7 @@ async fn native_sdk_dsh_refuses_extras_and_sealed_collisions_before_spawn() {
 
 #[tokio::test]
 async fn dump_config_argv_uses_driver_sealed_args() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let root = tempfile::tempdir().expect("dump config root");
     let record = root.path().join("dump-args.txt");
@@ -598,6 +601,7 @@ async fn dump_config_argv_uses_driver_sealed_args() {
 
 #[tokio::test]
 async fn declares_honest_capabilities_and_probe_reclaims() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let witness = fixture.track_dump_attempts();
     let registry = RuntimeRegistry::new();
@@ -665,6 +669,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
 
 #[tokio::test]
 async fn host_auth_refusal_is_stable_and_sanitized() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let executable = fixture.home.join("bin/dsh");
     fs::remove_file(&executable).expect("remove fixture binary");
@@ -913,6 +918,7 @@ async fn authenticated_proxy_values_are_inherited_for_dsh_spawn() {
 
 #[tokio::test]
 async fn turn_succeeds_without_receipt_files_and_removes_temp_attempt_dir() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let witness = fixture.track_dump_attempts();
     let registry = RuntimeRegistry::new();
@@ -944,6 +950,7 @@ async fn turn_succeeds_without_receipt_files_and_removes_temp_attempt_dir() {
 
 #[tokio::test]
 async fn protocol_and_failure_paths_reclaim_without_orphans() {
+    let _lock = lock_env();
     for scenario in [
         "wrong-identity",
         "wrong-event-shape",
@@ -993,6 +1000,7 @@ async fn protocol_and_failure_paths_reclaim_without_orphans() {
 
 #[tokio::test]
 async fn cancel_while_waiting_reclaims_tree_and_can_cancel_stream() {
+    let _lock = lock_env();
     for scenario in ["cancel-waiting", "cancel-stream"] {
         let fixture = Fixture::new();
         let registry = RuntimeRegistry::new();
@@ -1039,6 +1047,7 @@ async fn cancel_while_waiting_reclaims_tree_and_can_cancel_stream() {
 
 #[tokio::test]
 async fn stalled_read_can_be_cancelled_and_reclaims_tree() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1075,6 +1084,7 @@ async fn stalled_read_can_be_cancelled_and_reclaims_tree() {
 
 #[tokio::test]
 async fn repeated_turns_succeed_without_runtime_receipt_files_even_with_short_admission_budget() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let witness = fixture.track_dump_attempts();
     let registry = RuntimeRegistry::new();
@@ -1113,6 +1123,7 @@ async fn repeated_turns_succeed_without_runtime_receipt_files_even_with_short_ad
 
 #[tokio::test]
 async fn slow_turn_succeeds_under_session_timeout_and_shorter_timeout_reclaims() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let script = r#"#!/bin/sh
 for arg in "$@"; do
@@ -1204,6 +1215,7 @@ done
 
 #[tokio::test]
 async fn non_reading_peer_bounds_write_and_reclaims_tree() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1247,6 +1259,7 @@ async fn non_reading_peer_bounds_write_and_reclaims_tree() {
 
 #[tokio::test]
 async fn stalled_write_can_be_cancelled_and_reclaims_tree() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1281,6 +1294,7 @@ async fn stalled_write_can_be_cancelled_and_reclaims_tree() {
 
 #[tokio::test]
 async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
+    let _lock = lock_env();
     {
         let fixture = Fixture::new();
         let registry = RuntimeRegistry::new();
@@ -1354,6 +1368,7 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
 
 #[tokio::test]
 async fn cancel_between_turns_is_invalid_input() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1389,6 +1404,7 @@ async fn cancel_between_turns_is_invalid_input() {
 
 #[tokio::test]
 async fn early_events_before_matching_receipt_are_ignored() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1416,6 +1432,7 @@ async fn early_events_before_matching_receipt_are_ignored() {
 
 #[tokio::test]
 async fn mismatched_response_ids_are_protocol_errors() {
+    let _lock = lock_env();
     for scenario in ["wrong-response-id", "late-response-id"] {
         let fixture = Fixture::new();
         let registry = RuntimeRegistry::new();
@@ -1441,6 +1458,7 @@ async fn mismatched_response_ids_are_protocol_errors() {
 
 #[tokio::test]
 async fn mismatched_receipt_cannot_complete_turn() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1475,6 +1493,7 @@ async fn mismatched_receipt_cannot_complete_turn() {
 
 #[tokio::test]
 async fn delayed_prior_turn_idle_cannot_complete_the_next_prompt() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1531,6 +1550,7 @@ async fn delayed_prior_turn_idle_cannot_complete_the_next_prompt() {
 
 #[tokio::test]
 async fn successive_turns_do_not_inherit_pre_receipt_events() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1561,6 +1581,7 @@ async fn successive_turns_do_not_inherit_pre_receipt_events() {
 
 #[tokio::test]
 async fn initialization_notifications_are_not_delivered_to_turn() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1590,6 +1611,7 @@ async fn initialization_notifications_are_not_delivered_to_turn() {
 
 #[tokio::test]
 async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1613,6 +1635,7 @@ async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
 
 #[tokio::test]
 async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1702,6 +1725,7 @@ async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
 
 #[tokio::test]
 async fn multi_binding_matches_native_dsh_binding_and_rejects_acp_binding() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let exe = fixture.home.join("bin/dsh");
@@ -1761,6 +1785,7 @@ async fn multi_binding_matches_native_dsh_binding_and_rejects_acp_binding() {
 
 #[tokio::test]
 async fn direct_open_rejects_zero_and_misplaced_options_and_enforces_timeout() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1802,6 +1827,7 @@ async fn direct_open_rejects_zero_and_misplaced_options_and_enforces_timeout() {
 
 #[tokio::test]
 async fn direct_open_validates_and_refuses_mcp_before_spawn() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -1904,6 +1930,7 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
 
 #[tokio::test]
 async fn list_models_lists_default_destination_via_dsh_catalog_binding() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let witness = fixture.track_dump_attempts();
     let bindings = vec![agents_hub::ProfileBinding::new(
@@ -1956,6 +1983,7 @@ async fn list_models_lists_default_destination_via_dsh_catalog_binding() {
 
 #[tokio::test]
 async fn pure_reasoning_and_missing_runtime_refuse_without_disturbing_session() {
+    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
