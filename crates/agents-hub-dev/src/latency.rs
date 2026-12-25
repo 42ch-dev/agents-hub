@@ -69,8 +69,18 @@ thread_local! {
     static MEASUREMENT: RefCell<Option<Arc<FrameMeasurement>>> = const { RefCell::new(None) };
 }
 
+// Driver turns now run on the nsh background thread, so the engine-thread
+// thread_local alone is not visible to the latency driver.
+static GLOBAL_MEASUREMENT: Mutex<Option<Arc<FrameMeasurement>>> = Mutex::new(None);
+
 pub fn current_measurement() -> Option<Arc<FrameMeasurement>> {
-    MEASUREMENT.with(|measurement| measurement.borrow().clone())
+    if let Some(measurement) = MEASUREMENT.with(|measurement| measurement.borrow().clone()) {
+        return Some(measurement);
+    }
+    GLOBAL_MEASUREMENT
+        .lock()
+        .expect("latency state poisoned")
+        .clone()
 }
 
 #[derive(Default)]
@@ -105,9 +115,9 @@ impl LatencyState {
         }
         *active = Some(Active::default());
 
-        MEASUREMENT.with(|measurement| {
-            *measurement.borrow_mut() = active.as_ref().map(|active| active.measurement.clone())
-        });
+        let measurement = active.as_ref().map(|active| active.measurement.clone());
+        MEASUREMENT.with(|slot| *slot.borrow_mut() = measurement.clone());
+        *GLOBAL_MEASUREMENT.lock().expect("latency state poisoned") = measurement;
 
         Ok(0)
     }
@@ -183,6 +193,13 @@ impl LatencyState {
         }
         let frames = active.measurement.frames(&active.acked);
         MEASUREMENT.with(|measurement| *measurement.borrow_mut() = None);
+        let mut global = GLOBAL_MEASUREMENT.lock().expect("latency state poisoned");
+        if global
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &active.measurement))
+        {
+            *global = None;
+        }
         Some(LatencyTurnView {
             frames,
             cancel_ns: active.cancel_ns,

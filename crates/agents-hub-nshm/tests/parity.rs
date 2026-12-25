@@ -42,7 +42,7 @@ fn method_name(signature: &str) -> &str {
 }
 
 fn parse_union_body(body: &str) -> UnionDecl {
-    if !body.contains("kind:") {
+    if !body.contains('{') {
         let members = body
             .split('|')
             .map(|member| member.trim().trim_matches('"').to_owned())
@@ -55,7 +55,7 @@ fn parse_union_body(body: &str) -> UnionDecl {
     let mut current_fields = BTreeMap::new();
     for raw_line in body.lines() {
         let mut line = raw_line.trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with("/**") || line.starts_with('*') {
             continue;
         }
         let mut starts_arm = false;
@@ -79,14 +79,28 @@ fn parse_union_body(body: &str) -> UnionDecl {
             line = rest.trim();
             closes_arm = true;
         }
+        let mut first_segment = starts_arm;
         for segment in line.split(';') {
             let segment = normalize_declaration(segment);
             if segment.is_empty() {
                 continue;
             }
-            if let Some(rest) = segment.strip_prefix("kind:") {
-                current_kind = Some(rest.trim().trim_matches('"').to_owned());
-            } else if segment.contains(':') {
+            if first_segment {
+                first_segment = false;
+                if let Some((key, value)) = segment.split_once(':') {
+                    let key = key.trim();
+                    let value = value.trim();
+                    if !key.is_empty()
+                        && value.starts_with('"')
+                        && value.ends_with('"')
+                        && value.len() >= 2
+                    {
+                        current_kind = Some(value.trim_matches('"').to_owned());
+                        continue;
+                    }
+                }
+            }
+            if segment.contains(':') {
                 let field = field_name(&segment).to_owned();
                 current_fields.insert(field, segment);
             }
@@ -94,7 +108,7 @@ fn parse_union_body(body: &str) -> UnionDecl {
         if closes_arm {
             let kind = current_kind
                 .take()
-                .expect("tagged union arm without a kind literal");
+                .expect("tagged union arm without a tag literal");
             arms.insert(kind, std::mem::take(&mut current_fields));
         }
     }
@@ -168,8 +182,12 @@ fn parse_declarations(declarations: &str) -> NshmSurface {
             let mut body = after_eq.trim().to_owned();
             if !body.ends_with(';') {
                 while index < lines.len() {
-                    let next = lines[index].trim();
-                    if next.is_empty() || next.starts_with("export ") || next.starts_with("/**") {
+                    let raw = lines[index];
+                    let next = raw.trim();
+                    if next.is_empty()
+                        || next.starts_with("export ")
+                        || (next.starts_with("/**") && raw.starts_with("/**"))
+                    {
                         break;
                     }
                     body.push('\n');
@@ -627,6 +645,26 @@ macro_rules! string_member {
     };
 }
 
+macro_rules! struct_variant_member {
+    ($ty:ty, $variant:ident, $nshm:literal) => {
+        FieldPair {
+            rust: stringify!($variant),
+            nshm: $nshm,
+            derived: {
+                fn probe(value: &$ty) {
+                    type Ty = $ty;
+                    let _ = matches!(value, Ty::$variant { .. });
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    stringify!($variant)
+                }
+                derived
+            },
+        }
+    };
+}
+
 macro_rules! tagged_variant {
     ($ty:ty, $variant:ident, $kind:literal, $fields:expr) => {
         TaggedVariant {
@@ -884,6 +922,122 @@ const SESSION_PROFILE_MEMBERS: &[FieldPair] = &[
     ),
 ];
 
+const ADAPTATION_STATUS_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::AdaptationStatus, Ready, "ready"),
+    string_member!(agents_hub::AdaptationStatus, Unadapted, "unadapted"),
+    string_member!(agents_hub::AdaptationStatus, ProbeFailed, "probe_failed"),
+];
+
+const ADAPTATION_REASON_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::AdaptationReason, None, "none"),
+    string_member!(agents_hub::AdaptationReason, NotInstalled, "not_installed"),
+    string_member!(
+        agents_hub::AdaptationReason,
+        DriverNotRegistered,
+        "driver_not_registered"
+    ),
+    string_member!(
+        agents_hub::AdaptationReason,
+        UntrustedFile,
+        "untrusted_file"
+    ),
+    string_member!(
+        agents_hub::AdaptationReason,
+        DiscoveryProbeFailed,
+        "discovery_probe_failed"
+    ),
+];
+
+const DRIVER_ID_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::DriverId, Acp, "acp"),
+    string_member!(agents_hub::DriverId, Claude, "claude"),
+    string_member!(agents_hub::DriverId, Codex, "codex"),
+    string_member!(agents_hub::DriverId, Dsh, "dsh"),
+    string_member!(agents_hub::DriverId, OmpRpc, "omp_rpc"),
+    string_member!(
+        agents_hub::DriverId,
+        OmpStructuredShot,
+        "omp_structured_shot"
+    ),
+    string_member!(agents_hub::DriverId, PiRpc, "pi_rpc"),
+];
+
+const STOP_REASON_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::StopReason, EndTurn, "end_turn"),
+    string_member!(agents_hub::StopReason, MaxTurns, "max_turns"),
+    string_member!(agents_hub::StopReason, Cancelled, "cancelled"),
+];
+
+const CATALOG_SOURCE_MEMBERS: &[FieldPair] = &[
+    string_member!(
+        agents_hub::CatalogSource,
+        CodexModelList,
+        "codex_model_list"
+    ),
+    string_member!(
+        agents_hub::CatalogSource,
+        OmpRpcAvailableModels,
+        "omp_rpc_available_models"
+    ),
+    string_member!(
+        agents_hub::CatalogSource,
+        KimiProviderList,
+        "kimi_provider_list"
+    ),
+    string_member!(agents_hub::CatalogSource, OpencodeModels, "opencode_models"),
+    string_member!(
+        agents_hub::CatalogSource,
+        PiRpcAvailableModels,
+        "pi_rpc_available_models"
+    ),
+    string_member!(agents_hub::CatalogSource, DshDumpConfig, "dsh_dump_config"),
+    string_member!(agents_hub::CatalogSource, CliRecipe, "cli_recipe"),
+];
+
+const RECLAIM_REASON_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::ReclaimReason, Cancelled, "cancelled"),
+    string_member!(agents_hub::ReclaimReason, Timeout, "timeout"),
+    string_member!(agents_hub::ReclaimReason, Shutdown, "shutdown"),
+];
+
+const LEADER_EXIT_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::LeaderExit, NotObserved, "not_observed"),
+    string_member!(agents_hub::LeaderExit, Exited, "exited"),
+    string_member!(agents_hub::LeaderExit, Gone, "gone"),
+];
+
+const TREE_EXIT_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::TreeExit, Gone, "gone"),
+    string_member!(agents_hub::TreeExit, ZombiesOnly, "zombies_only"),
+    struct_variant_member!(agents_hub::TreeExit, Alive, "alive"),
+    string_member!(agents_hub::TreeExit, Unverified, "unverified"),
+];
+
+const ABORT_OBSERVATION_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::AbortObservation, NotRequested, "not_requested"),
+    string_member!(agents_hub::AbortObservation, Requested, "requested"),
+    string_member!(agents_hub::AbortObservation, Observed, "observed"),
+];
+
+const CLEANUP_MEMBERS: &[FieldPair] = &[
+    struct_variant_member!(agents_hub::Cleanup, Done, "done"),
+    struct_variant_member!(agents_hub::Cleanup, Failed, "failed"),
+    string_member!(agents_hub::Cleanup, Skipped, "skipped"),
+    string_member!(agents_hub::Cleanup, NotNeeded, "not_needed"),
+];
+
+const RECLAIM_CLASS_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::ReclaimClass, Reclaimed, "reclaimed"),
+    string_member!(agents_hub::ReclaimClass, Cancelled, "cancelled"),
+    string_member!(agents_hub::ReclaimClass, Timeout, "timeout"),
+    string_member!(
+        agents_hub::ReclaimClass,
+        DescendantsAlive,
+        "descendants_alive"
+    ),
+    string_member!(agents_hub::ReclaimClass, Unverified, "unverified"),
+];
+
 const PAIRS: &[Pair] = &[
     Pair::dto(
         "RuntimeHandle",
@@ -992,6 +1146,29 @@ const PAIRS: &[Pair] = &[
         "SessionProfileView",
         SESSION_PROFILE_MEMBERS,
     ),
+    Pair::string_union(
+        "AdaptationStatus",
+        "AdaptationStatus",
+        ADAPTATION_STATUS_MEMBERS,
+    ),
+    Pair::string_union(
+        "AdaptationReason",
+        "AdaptationReason",
+        ADAPTATION_REASON_MEMBERS,
+    ),
+    Pair::string_union("DriverId", "DriverId", DRIVER_ID_MEMBERS),
+    Pair::string_union("StopReason", "StopReason", STOP_REASON_MEMBERS),
+    Pair::string_union("CatalogSource", "CatalogSource", CATALOG_SOURCE_MEMBERS),
+    Pair::string_union("ReclaimReason", "ReclaimReason", RECLAIM_REASON_MEMBERS),
+    Pair::string_union("LeaderExit", "LeaderExit", LEADER_EXIT_MEMBERS),
+    Pair::string_union("TreeExit", "TreeExit", TREE_EXIT_MEMBERS),
+    Pair::string_union(
+        "AbortObservation",
+        "AbortObservation",
+        ABORT_OBSERVATION_MEMBERS,
+    ),
+    Pair::string_union("Cleanup", "Cleanup", CLEANUP_MEMBERS),
+    Pair::string_union("ReclaimClass", "ReclaimClass", RECLAIM_CLASS_MEMBERS),
     Pair::method(
         "Refusal::ALL",
         "AgentsHub::refusalCodes",
@@ -1008,7 +1185,7 @@ const PAIRS: &[Pair] = &[
         "ProbeView",
         &[
             field!(agents_hub::ProbeReport, runtime, "runtime: RuntimeView"),
-            field!(agents_hub::ProbeReport, driver, "driver: string"),
+            field!(agents_hub::ProbeReport, driver, "driver: DriverId"),
             field!(
                 agents_hub::ProbeReport,
                 profile,
@@ -1056,7 +1233,7 @@ const PAIRS: &[Pair] = &[
                 providers,
                 "providers: (ProviderView)[]"
             ),
-            field!(agents_hub::ModelCatalog, source, "source: string"),
+            field!(agents_hub::ModelCatalog, source, "source: CatalogSource"),
             field!(
                 agents_hub::ModelCatalog,
                 customizable,
@@ -1215,8 +1392,8 @@ const PAIRS: &[Pair] = &[
         "AdaptationView",
         &[
             field!(agents_hub::Adaptation, entry, "entry: string"),
-            field!(agents_hub::Adaptation, status, "status: string"),
-            field!(agents_hub::Adaptation, reason, "reason: string"),
+            field!(agents_hub::Adaptation, status, "status: AdaptationStatus"),
+            field!(agents_hub::Adaptation, reason, "reason: AdaptationReason"),
             field!(
                 agents_hub::Adaptation,
                 supported_profiles,
@@ -1235,7 +1412,7 @@ const PAIRS: &[Pair] = &[
             field!(
                 agents_hub::Adaptation,
                 catalog_source,
-                "catalogSource?: string | null"
+                "catalogSource?: CatalogSource | null"
             ),
             field!(
                 agents_hub::Adaptation,
@@ -1266,17 +1443,17 @@ const PAIRS: &[Pair] = &[
             field!(
                 agents_hub::ProfileBindingAdaptation,
                 status,
-                "status: string"
+                "status: AdaptationStatus"
             ),
             field!(
                 agents_hub::ProfileBindingAdaptation,
                 reason,
-                "reason: string"
+                "reason: AdaptationReason"
             ),
             field!(
                 agents_hub::ProfileBindingAdaptation,
                 driver,
-                "driver?: string | null"
+                "driver?: DriverId | null"
             ),
             method_field!(
                 agents_hub::CapabilitySupportSet,
@@ -1293,6 +1470,16 @@ const PAIRS: &[Pair] = &[
                 agents_hub::ProfileBindingAdaptation,
                 supports_model_provider,
                 "supportsModelProvider: boolean"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                supports_reasoning_effort,
+                "supportsReasoningEffort: boolean"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                supports_service_tier,
+                "supportsServiceTier: boolean"
             ),
             field!(
                 agents_hub::ProfileBindingAdaptation,
@@ -1404,6 +1591,17 @@ const PAIRS: &[Pair] = &[
                     ),
                 ]
             ),
+            // ACP Plan and non-vocabulary status text project from TurnFrame::Status
+            // into a sanitized FrameView::Plan arm.
+            tagged_variant!(
+                agents_hub::TurnFrame,
+                Status,
+                "plan",
+                &[
+                    method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
+                    payload_field!(agents_hub::TurnFrame, Status, message, "text: string"),
+                ]
+            ),
         ],
     ),
     Pair::dto(
@@ -1415,7 +1613,7 @@ const PAIRS: &[Pair] = &[
             EndTurn,
             MaxTurns,
             Cancelled,
-            "reason: string"
+            "reason: StopReason"
         )],
     ),
     Pair::dto(
@@ -1438,9 +1636,13 @@ const PAIRS: &[Pair] = &[
         "ReclaimProof",
         "ReclaimProofView",
         &[
-            field!(agents_hub::ReclaimProof, reason, "reason: string"),
-            field!(agents_hub::ReclaimProof, leader_exit, "leaderExit: string"),
-            field!(agents_hub::ReclaimProof, tree_exit, "treeExit: string"),
+            field!(agents_hub::ReclaimProof, reason, "reason: ReclaimReason"),
+            field!(
+                agents_hub::ReclaimProof,
+                leader_exit,
+                "leaderExit: LeaderExit"
+            ),
+            field!(agents_hub::ReclaimProof, tree_exit, "treeExit: TreeExit"),
             nested_field!(
                 agents_hub::ReclaimProof,
                 tree_exit,
@@ -1449,8 +1651,8 @@ const PAIRS: &[Pair] = &[
                 survivors,
                 "survivors: number"
             ),
-            field!(agents_hub::ReclaimProof, abort, "abort: string"),
-            field!(agents_hub::ReclaimProof, cleanup, "cleanup: string"),
+            field!(agents_hub::ReclaimProof, abort, "abort: AbortObservation"),
+            field!(agents_hub::ReclaimProof, cleanup, "cleanup: Cleanup"),
             nested_field!(
                 agents_hub::ReclaimProof,
                 cleanup,
@@ -1459,7 +1661,7 @@ const PAIRS: &[Pair] = &[
                 escalated_to_kill,
                 "escalatedToKill: boolean"
             ),
-            method_plain_field!(agents_hub::ReclaimProof, class, "class: string"),
+            method_plain_field!(agents_hub::ReclaimProof, class, "class: ReclaimClass"),
         ],
     ),
     Pair::string_union("PermissionMode", "PermissionMode", PERMISSION_MODE_MEMBERS),
@@ -1473,6 +1675,16 @@ const PAIRS: &[Pair] = &[
                 "provider?: string | null"
             ),
             field!(agents_hub::ModelSelection, model_id, "modelId: string"),
+            field!(
+                agents_hub::ModelSelection,
+                reasoning_effort,
+                "reasoningEffort?: string | null"
+            ),
+            field!(
+                agents_hub::ModelSelection,
+                service_tier,
+                "serviceTier?: string | null"
+            ),
         ],
     ),
     Pair::dto(
@@ -1531,11 +1743,67 @@ const PAIRS: &[Pair] = &[
         &[
             field!(agents_hub::AcpAgentSpec, id, "id: string"),
             field!(agents_hub::AcpAgentSpec, program, "program: string"),
-            field!(agents_hub::AcpAgentSpec, argv, "argv: (string)[]"),
+            field!(agents_hub::AcpAgentSpec, argv, "argv?: (string)[] | null"),
             field!(
                 agents_hub::AcpAgentSpec,
                 client_info,
                 "clientInfo?: ClientInfoView | null"
+            ),
+        ],
+    ),
+    Pair::tagged_union(
+        "McpTransport",
+        "McpServerView",
+        &[
+            tagged_variant!(
+                agents_hub::McpTransport,
+                Stdio,
+                "stdio",
+                &[
+                    field!(agents_hub::McpServer, name, "name: string"),
+                    payload_field!(agents_hub::McpTransport, Stdio, command, "program: string"),
+                    payload_field!(agents_hub::McpTransport, Stdio, args, "args: (string)[]"),
+                    payload_field!(
+                        agents_hub::McpTransport,
+                        Stdio,
+                        env_keys,
+                        "envKeys: (string)[]"
+                    ),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::McpTransport,
+                Http,
+                "http",
+                &[
+                    field!(agents_hub::McpServer, name, "name: string"),
+                    payload_field!(agents_hub::McpTransport, Http, url, "url: string"),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::McpTransport,
+                Sse,
+                "sse",
+                &[
+                    field!(agents_hub::McpServer, name, "name: string"),
+                    payload_field!(agents_hub::McpTransport, Sse, url, "url: string"),
+                ]
+            ),
+        ],
+    ),
+    Pair::dto(
+        "DiscoveryOptions",
+        "DiscoveryOptionsView",
+        &[
+            field!(
+                agents_hub::DiscoveryOptions,
+                login_shell,
+                "loginShell?: boolean"
+            ),
+            field!(
+                agents_hub::DiscoveryOptions,
+                extra_dirs,
+                "extraDirs?: (string)[]"
             ),
         ],
     ),
@@ -1567,14 +1835,19 @@ const PAIRS: &[Pair] = &[
         ],
     ),
     Pair::method(
+        "AgentsHub::discover_with_options",
         "AgentsHub::discover",
-        "AgentsHub::discover",
-        "discover(): Promise<DiscoveryView>",
+        "discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>",
     ),
     Pair::method(
         "AgentsHub::probe_for",
         "AgentsHub::probeFor",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
+    ),
+    Pair::method(
+        "AgentsHub::probe_for_binding",
+        "AgentsHub::probeForBinding",
+        "probeForBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): Promise<ProbeView>",
     ),
     Pair::method(
         "AgentsHub::list_models",
@@ -1585,6 +1858,11 @@ const PAIRS: &[Pair] = &[
         "AgentsHub::inspect_profile",
         "AgentsHub::inspectProfile",
         "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
+    ),
+    Pair::method(
+        "AgentsHub::inspect_profile_binding",
+        "AgentsHub::inspectProfileBinding",
+        "inspectProfileBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): ProfileBindingView",
     ),
     Pair::method(
         "AgentsHub::open_session",
@@ -1615,6 +1893,17 @@ const PAIRS: &[Pair] = &[
         "Session::turn",
         "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
     ),
+    Pair::method("Session::id", "Session::id", "id(): string"),
+    Pair::method(
+        "Session::capabilities",
+        "Session::capabilities",
+        "capabilities(): CapabilityView",
+    ),
+    Pair::method(
+        "Session::set_model",
+        "Session::setModel",
+        "setModel(selection: ModelSelectionView): Promise<void>",
+    ),
     Pair::method(
         "Session::cancel",
         "Session::cancel",
@@ -1640,11 +1929,11 @@ const PAIRS: &[Pair] = &[
 const RUST_ONLY: &[(&str, &str)] = &[
     (
         "AgentsHub::discover_default",
-        "Rust convenience wrapper over discover with ProbeEnv::current; NSHM uses discover()",
+        "Rust convenience wrapper over discover with ProbeEnv::current; NSHM discover() uses discover_with_options",
     ),
     (
-        "AgentsHub::discover_with_options",
-        "Rust-only discovery entry accepting DiscoveryOptions; NSHM discover() exposure deferred",
+        "AgentsHub::discover",
+        "Rust discovery entry taking an explicit ProbeEnv; NSHM discover(options?) uses discover_with_options",
     ),
     (
         "open_bounded",
@@ -1667,18 +1956,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "catalog readonly reason constants; no direct JS export",
     ),
     (
-        "CatalogSource",
-        "core catalog source enum projected to ModelCatalogView.source via explicit wire mapping",
-    ),
-    (
-        "AdaptationStatus",
-        "core adaptation status enum projected to AdaptationView.status via as_str",
-    ),
-    (
-        "AdaptationReason",
-        "core adaptation reason enum projected to AdaptationView.reason via as_str",
-    ),
-    (
         "Driver",
         "Rust driver trait; NSHM exposes no driver registration",
     ),
@@ -1687,32 +1964,18 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust core session trait; NSHM Session class only maps its exposed methods",
     ),
     ("FrameSink", "Rust-only frame delivery trait"),
-    ("ReclaimClass", "Rust-only reclaim proof classification"),
     ("Survivor", "Rust-only reclaim survivor evidence"),
-    ("TreeExit", "Rust-only process tree exit observation"),
     ("BatchProbe", "Rust-only discovery batch evidence"),
     ("Discovery", "Rust-only discovery runtime"),
     ("DiscoveryReport", "Rust-only discovery report"),
-    (
-        "DiscoveryOptions",
-        "Rust-only discovery option builder; NSHM discover() exposure deferred",
-    ),
     ("PathEnrichment", "Rust-only PATH enrichment"),
     ("ProbeEnv", "Rust-only discovery environment"),
     ("ProbeFailure", "Rust-only discovery failure detail"),
     ("ProbeShell", "Rust-only opt-in discovery shell dialect"),
     ("ShellAnswer", "Rust-only discovery batch answer"),
-    ("Cleanup", "Rust-only cleanup observation"),
-    ("AbortObservation", "Rust-only abort observation"),
-    ("LeaderExit", "Rust-only leader exit observation"),
-    ("ReclaimReason", "Rust-only reclaim request reason"),
     (
         "McpServer",
-        "Rust-only MCP server spec projected through McpServerView at NSHM admission",
-    ),
-    (
-        "McpTransport",
-        "Rust-only MCP transport enum projected through McpServerView/McpTransportView",
+        "Rust-only MCP server spec anchored with McpTransport through McpServerView",
     ),
     (
         "validate_mcp_server",
@@ -1746,7 +2009,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust-only refusal error value (refusal::Refused) backed by stable Refusal codes",
     ),
     ("Sdk", "Rust-only native SDK identifier"),
-    ("DriverId", "Rust-only driver identifier"),
     ("Transport", "Rust-only driver transport recipe"),
     ("AcpDriver", "feature-gated ACP driver"),
     ("AcpSession", "feature-gated ACP session"),
@@ -1826,14 +2088,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "core binding-scoped query projected through NSHM discovery adaptations; no direct JS export",
     ),
     (
-        "AgentsHub::inspect_profile_binding",
-        "core binding-scoped inspection helper; NSHM exposes single-profile inspectProfile",
-    ),
-    (
-        "AgentsHub::probe_for_binding",
-        "Rust-only binding-scoped probe helper; NSHM probe exposure deferred",
-    ),
-    (
         "ProfileBinding",
         "Rust-only manifest profile binding declaration",
     ),
@@ -1862,11 +2116,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust-only facade built-in manifest accessor",
     ),
     ("Session::as_any", "Rust-only driver observation seam"),
-    ("Session::id", "Rust-only opaque session handle accessor"),
-    (
-        "Session::capabilities",
-        "Rust-only driver declared capability accessor",
-    ),
     (
         "Session::pure_reasoning_support",
         "Rust-only driver PureReasoning support accessor",
@@ -1874,10 +2123,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
     (
         "Session::attest",
         "Rust-only prelude attestation collection",
-    ),
-    (
-        "Session::set_model",
-        "Rust core session model selection method; NSHM setModel exposure deferred",
     ),
 ];
 
@@ -1910,14 +2155,6 @@ const NSHM_ONLY: &[(&str, &str)] = &[
     (
         "RunOnceResultView",
         "NSHM result wrapper pairing TurnOutcomeView and ReclaimProofView returned by runOnce",
-    ),
-    (
-        "McpServerView",
-        "NSHM MCP server DTO projected from Rust McpServer/McpTransport before hub admission",
-    ),
-    (
-        "McpTransportView",
-        "NSHM MCP transport union projected from the Rust McpTransport variants",
     ),
 ];
 
@@ -2266,10 +2503,15 @@ fn rust_names_exist() {
     let _ = agents_hub::AgentsHub::runtime_handle;
     let _ = agents_hub::AgentsHub::manifest;
     let _ = agents_hub::AgentsHub::discover;
+    let _ = agents_hub::AgentsHub::discover_with_options;
     let _ = agents_hub::AgentsHub::inspect_profile;
     let _ = agents_hub::AgentsHub::inspect_profile_binding;
+    let _ = agents_hub_nshm::AgentsHub::discover;
     let _ = agents_hub_nshm::AgentsHub::inspect_profile;
+    let _ = agents_hub_nshm::AgentsHub::inspect_profile_binding;
     let _ = agents_hub::AgentsHub::probe_for;
+    let _ = agents_hub::AgentsHub::probe_for_binding;
+    let _ = agents_hub_nshm::AgentsHub::probe_for_binding;
     let _ = agents_hub::AgentsHub::list_models;
     let _ = agents_hub::AgentsHub::open_session;
     let _ = agents_hub::AgentsHub::run_once;
@@ -2343,6 +2585,10 @@ fn rust_names_exist() {
     let _ = <dyn agents_hub::Session as agents_hub::Session>::close;
     let _ = <dyn agents_hub::Session as agents_hub::Session>::advertised_models;
     let _ = <dyn agents_hub::Session as agents_hub::Session>::current_model;
+    let _ = <dyn agents_hub::Session as agents_hub::Session>::set_model;
+    let _ = agents_hub_nshm::Session::id;
+    let _ = agents_hub_nshm::Session::capabilities;
+    let _ = agents_hub_nshm::Session::set_model;
     let _ = TypeId::of::<agents_hub_nshm::ProviderKind>();
     let _ = TypeId::of::<agents_hub_nshm::CatalogTier>();
     let _ = TypeId::of::<agents_hub_nshm::CatalogReason>();
@@ -2354,6 +2600,28 @@ fn rust_names_exist() {
         agents_hub_nshm::CatalogReason::from;
     let _ = agents_hub_nshm::Session::advertised_models;
     let _ = agents_hub_nshm::Session::current_model;
+    let _: fn(agents_hub::AdaptationStatus) -> agents_hub_nshm::AdaptationStatus =
+        agents_hub_nshm::AdaptationStatus::from;
+    let _: fn(agents_hub::AdaptationReason) -> agents_hub_nshm::AdaptationReason =
+        agents_hub_nshm::AdaptationReason::from;
+    let _: fn(agents_hub::DriverId) -> agents_hub_nshm::DriverId = agents_hub_nshm::DriverId::from;
+    let _: fn(agents_hub::StopReason) -> agents_hub_nshm::StopReason =
+        agents_hub_nshm::StopReason::from;
+    let _: fn(agents_hub::CatalogSource) -> agents_hub_nshm::CatalogSource =
+        agents_hub_nshm::CatalogSource::from;
+    let _: fn(agents_hub::ReclaimReason) -> agents_hub_nshm::ReclaimReason =
+        agents_hub_nshm::ReclaimReason::from;
+    let _: fn(agents_hub::LeaderExit) -> agents_hub_nshm::LeaderExit =
+        agents_hub_nshm::LeaderExit::from;
+    let _ = |exit: &agents_hub::TreeExit| -> agents_hub_nshm::TreeExit { exit.into() };
+    let _: fn(agents_hub::AbortObservation) -> agents_hub_nshm::AbortObservation =
+        agents_hub_nshm::AbortObservation::from;
+    let _ = |cleanup: &agents_hub::Cleanup| -> agents_hub_nshm::Cleanup { cleanup.into() };
+    let _: fn(agents_hub::ReclaimClass) -> agents_hub_nshm::ReclaimClass =
+        agents_hub_nshm::ReclaimClass::from;
+    let _ = std::any::type_name::<agents_hub_nshm::DiscoveryOptionsView>();
+    let _: fn(agents_hub_nshm::DiscoveryOptionsView) -> agents_hub::DiscoveryOptions =
+        agents_hub::DiscoveryOptions::from;
 }
 
 fn turn_frame_variant_name(frame: &agents_hub::TurnFrame) -> &'static str {
@@ -2499,6 +2767,8 @@ fn rust_projection_sources_are_anchored() {
         let _: agents_hub::CapabilitySupportSet = row.support;
         let _: bool = row.supports_model_selection;
         let _: bool = row.supports_model_provider;
+        let _: bool = row.supports_reasoning_effort;
+        let _: bool = row.supports_service_tier;
         let _: agents_hub::PureReasoningSupport = row.pure_reasoning_support;
         let _: agents_hub::StructuredShotSupport = row.structured_shot_support;
         let _: agents_hub::HostAuthStatus = row.host_auth;
@@ -2545,9 +2815,14 @@ fn rust_projection_sources_are_anchored() {
         }
         _ => {}
     };
+    let _ = |frame: agents_hub_nshm::FrameView| {
+        if let agents_hub_nshm::FrameView::Plan { seq, text } = frame {
+            let _: (u64, String) = (seq, text);
+        }
+    };
     let table_variants: BTreeSet<&str> = PAIRS
         .iter()
-        .filter(|pair| pair.kind == PairKind::TaggedUnion)
+        .filter(|pair| pair.kind == PairKind::TaggedUnion && pair.nshm == "FrameView")
         .flat_map(|pair| pair.variants.iter().map(|variant| variant.rust))
         .collect();
     let rust_variants: BTreeSet<&str> = [
@@ -2615,10 +2890,14 @@ fn rust_projection_sources_are_anchored() {
     let _ = |selection: &agents_hub::ModelSelection| {
         let _: &Option<String> = &selection.provider;
         let _: &String = &selection.model_id;
+        let _: &Option<String> = &selection.reasoning_effort;
+        let _: &Option<String> = &selection.service_tier;
     };
     let _ = |view: &agents_hub_nshm::ModelSelectionView| {
         let _: &Option<String> = &view.provider;
         let _: &String = &view.model_id;
+        let _: &Option<String> = &view.reasoning_effort;
+        let _: &Option<String> = &view.service_tier;
     };
 
     // SessionOptions and StructuredShotTask fields backing ContractView / TurnRequestView
@@ -2635,6 +2914,7 @@ fn rust_projection_sources_are_anchored() {
     let _ = |task: &agents_hub::StructuredShotTask| {
         let _: &String = &task.prompt;
         let _: &serde_json::Value = &task.output_schema;
+        let _: &Option<String> = &task.instructions;
     };
 
     // SessionProfile literals -> SessionProfileView and the string profile fields
@@ -2668,7 +2948,7 @@ fn rust_projection_sources_are_anchored() {
     let _ = |view: &agents_hub_nshm::AcpAgentSpecView| {
         let _: &String = &view.id;
         let _: &String = &view.program;
-        let _: &Vec<String> = &view.argv;
+        let _: &Option<Vec<String>> = &view.argv;
         let _: &Option<agents_hub_nshm::ClientInfoView> = &view.client_info;
     };
     let _ = |view: &agents_hub_nshm::ClientInfoView| {
@@ -2691,7 +2971,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<String> = &view.resume;
         let _: &Option<Vec<agents_hub_nshm::McpServerView>> = &view.mcp_servers;
     };
-    // McpServer/McpTransport -> McpServerView/McpTransportView
+    // McpServer/McpTransport -> McpServerView tagged union
     let _ = |server: &agents_hub::McpServer| {
         let _: &String = &server.name;
         let _: &agents_hub::McpTransport = &server.transport;
@@ -2711,17 +2991,21 @@ fn rust_projection_sources_are_anchored() {
         }
         _ => {}
     };
-    let _ = |view: &agents_hub_nshm::McpServerView| {
-        let _: &String = &view.name;
-        let _: &agents_hub_nshm::McpTransportView = &view.transport;
-        let _: &Option<String> = &view.program;
-        let _: &Option<Vec<String>> = &view.args;
-        let _: &Option<Vec<String>> = &view.env_keys;
-        let _: &Option<String> = &view.url;
+    let _ = |view: &agents_hub_nshm::McpServerView| match view {
+        agents_hub_nshm::McpServerView::Stdio {
+            name,
+            program,
+            args,
+            env_keys,
+        } => {
+            let _: (&String, &String, &Vec<String>, &Vec<String>) = (name, program, args, env_keys);
+        }
+        agents_hub_nshm::McpServerView::Http { name, url }
+        | agents_hub_nshm::McpServerView::Sse { name, url } => {
+            let _: (&String, &String) = (name, url);
+        }
+        _ => {}
     };
-    let _ = agents_hub_nshm::McpTransportView::Stdio;
-    let _ = agents_hub_nshm::McpTransportView::Http;
-    let _ = agents_hub_nshm::McpTransportView::Sse;
     let _: fn(agents_hub_nshm::McpServerView) -> agents_hub::McpServer =
         agents_hub::McpServer::from;
     let _ = |view: &agents_hub_nshm::TurnRequestView| {
@@ -2733,6 +3017,14 @@ fn rust_projection_sources_are_anchored() {
     };
     let _ = |view: &agents_hub_nshm::OpenOptions| {
         let _: &Option<String> = &view.cwd;
+    };
+    let _ = |options: &agents_hub::DiscoveryOptions| {
+        let _: bool = options.login_shell;
+        let _: &Vec<std::path::PathBuf> = &options.extra_dirs;
+    };
+    let _ = |view: &agents_hub_nshm::DiscoveryOptionsView| {
+        let _: bool = view.login_shell;
+        let _: &Vec<String> = &view.extra_dirs;
     };
 
     // AgentsHub::cwd -> OpenOptions.cwd; capability/refusal constant pairs
@@ -2783,6 +3075,7 @@ fn refusal_and_adaptation_literals_match_core() {
             "removed adaptation literal {literal} remains in declarations"
         );
     }
+    use nsh_core::element::PropEnum;
     for status in agents_hub::AdaptationStatus::ALL {
         let view: agents_hub_nshm::AdaptationView = agents_hub::Adaptation::new(
             "test".to_owned(),
@@ -2794,7 +3087,7 @@ fn refusal_and_adaptation_literals_match_core() {
             None,
         )
         .into();
-        assert_eq!(view.status, status.as_str());
+        assert_eq!(view.status.js_name(), status.as_str());
     }
     for reason in agents_hub::AdaptationReason::ALL {
         let view: agents_hub_nshm::AdaptationView = agents_hub::Adaptation::new(
@@ -2807,7 +3100,7 @@ fn refusal_and_adaptation_literals_match_core() {
             None,
         )
         .into();
-        assert_eq!(view.reason, reason.as_str());
+        assert_eq!(view.reason.js_name(), reason.as_str());
     }
 }
 
@@ -3034,6 +3327,24 @@ fn diff_reports_an_omitted_event_payload() {
             "TurnFrame".to_owned(),
             "FrameView".to_owned(),
             "text.delta".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn diff_reports_an_omitted_plan_text() {
+    let mut surface = nshm_surface();
+    let Some(UnionDecl::Tagged(arms)) = surface.unions.get_mut("FrameView") else {
+        panic!("FrameView must be a tagged union");
+    };
+    arms.get_mut("plan").expect("plan arm").remove("text");
+    let gaps = diff(&rust_surface(), &surface, PAIRS, RUST_ONLY, NSHM_ONLY);
+    assert_eq!(
+        gaps,
+        vec![Gap::NshmFieldMismatch(
+            "TurnFrame".to_owned(),
+            "FrameView".to_owned(),
+            "plan.text".to_owned()
         )]
     );
 }

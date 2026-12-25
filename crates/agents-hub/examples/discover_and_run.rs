@@ -10,30 +10,33 @@
 //! proof.
 
 use agents_hub::discovery::Discovered;
-use agents_hub::{AgentsHub, SessionOptions, SessionProfile};
+use agents_hub::{AgentsHub, SessionOptions, SessionProfile, collapse_verdicts};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     let hub = AgentsHub::new().with_cwd(cwd.clone());
+    let manifest = hub.manifest()?;
     let report = hub.discover_default().await?;
+    let verdicts = collapse_verdicts(&manifest, &report.candidates);
 
     let mut verified = 0usize;
     let mut not_installed = 0usize;
     let mut probe_failed = 0usize;
     let mut untrusted = 0usize;
-    for (_, verdict) in &report.candidates {
-        match verdict {
-            Discovered::Verified(_) => verified += 1,
-            Discovered::NotInstalled => not_installed += 1,
-            Discovered::ProbeFailed(_) => probe_failed += 1,
-            Discovered::UntrustedFile(_) => untrusted += 1,
-            _ => probe_failed += 1,
+    for entry in &manifest.entries {
+        match verdicts.get(&entry.id) {
+            Some(Discovered::Verified(_)) => verified += 1,
+            Some(Discovered::ProbeFailed(_)) => probe_failed += 1,
+            Some(Discovered::UntrustedFile(_)) => untrusted += 1,
+            Some(Discovered::NotInstalled) | None => not_installed += 1,
+            Some(_) => probe_failed += 1,
         }
     }
     println!(
         "discovered: {verified} verified, {not_installed} not installed, \
-         {probe_failed} probe failed, {untrusted} untrusted ({} shell answers)",
+         {probe_failed} probe failed, {untrusted} untrusted across {} entries ({} shell answers)",
+        manifest.entries.len(),
         report.answers.len()
     );
     if verified == 0 {
@@ -41,13 +44,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let Some((name, handle)) = report
-        .candidates
-        .iter()
-        .find_map(|(name, verdict)| match verdict {
-            Discovered::Verified(handle) => Some((name.as_str(), handle)),
-            _ => None,
-        })
+    let Some((name, handle)) =
+        manifest
+            .entries
+            .iter()
+            .find_map(|entry| match verdicts.get(&entry.id) {
+                Some(Discovered::Verified(handle)) => Some((entry.id.as_str(), handle)),
+                _ => None,
+            })
     else {
         return Ok(());
     };
@@ -65,9 +69,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{name}: no supported execution profile (profiles={profiles:?})");
         return Ok(());
     };
+    let binding = hub.inspect_profile(handle, profile)?;
+    println!(
+        "{name}: binding {} status={:?} reason={:?} driver={:?} host_auth={:?}",
+        binding.binding, binding.status, binding.reason, binding.driver, binding.host_auth
+    );
+    println!(
+        "{name}: model overrides selection={} provider={} reasoning_effort={} service_tier={}",
+        binding.supports_model_selection,
+        binding.supports_model_provider,
+        binding.supports_reasoning_effort,
+        binding.supports_service_tier
+    );
     let capabilities = hub.capabilities_for(handle, profile)?;
-    let pure_reasoning = hub.pure_reasoning_support_for(handle, profile)?;
-    let structured_shot = hub.structured_shot_support_for(handle, profile)?;
     println!(
         "{name}: selected profile {profile:?}; capabilities streaming={} cancel={} \
          permission_policy={} mcp_injection={} resume={}",
@@ -80,12 +94,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{name}: profiles {profiles:?} pure_reasoning zero_tool_seal={} destination_attestation={} \
          structured_shot output_schema={}",
-        pure_reasoning.zero_tool_seal.as_str(),
-        pure_reasoning.destination_attestation.as_str(),
-        structured_shot.output_schema.as_str()
+        binding.pure_reasoning_support.zero_tool_seal.as_str(),
+        binding
+            .pure_reasoning_support
+            .destination_attestation
+            .as_str(),
+        binding.structured_shot_support.output_schema.as_str()
     );
 
-    match hub.probe_for(handle, profile).await {
+    match hub
+        .probe_for_binding(handle, &binding.binding, profile)
+        .await
+    {
         Ok(probe) => println!(
             "{name}: probe ok (profile={:?}, driver={:?}, host_auth={:?}, handshake={:?})",
             probe.profile, probe.driver, probe.host_auth, probe.handshake
@@ -97,7 +117,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     }
 
-    let options = SessionOptions::new(cwd).with_profile(profile);
+    let options = SessionOptions::new(cwd)
+        .with_profile(profile)
+        .with_binding(Some(binding.binding));
     match hub.open_session(handle, options).await {
         Ok(session) => match session.close().await {
             Ok(proof) => println!("{name}: session closed, reclaim class {:?}", proof.class()),

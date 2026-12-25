@@ -4,12 +4,17 @@ import { AgentsHub } from "agents-hub";
 import type { RuntimeView } from "agents-hub";
 import {
   EXAMPLE_MCP_SERVERS,
+  EXAMPLE_REMOTE_MCP_SERVERS,
   McpInjectionRefusal,
+  agenticBinding,
   allowAll,
   denyAll,
+  foremanRefusal,
   injectMcp,
   openForemanHub,
   runForemanTurn,
+  runStructuredShotTurn,
+  sessionModelSnapshot,
 } from "./src/foreman-turn";
 
 async function scripted(app: App) {
@@ -58,7 +63,9 @@ test("rejected runOnce turn rethrows the turn error after the probe", async () =
   let probes = 0;
   let runOnceCalls = 0;
   const hub = {
-    probeFor: async () => {
+    inspectProfile: () => ({ binding: "fixture" }),
+    inspectProfileBinding: () => ({ binding: "fixture" }),
+    probeForBinding: async () => {
       probes += 1;
       return {
         runtime,
@@ -98,13 +105,19 @@ test("mcpServers are validated, wired into ContractView, and gated on mcpInjecti
     args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
     envKeys: [],
   });
-  expect(server.program?.includes("/")).toBe(false);
+  if (server.transport !== "stdio") throw new Error("expected stdio MCP server");
+  expect(server.program.includes("/")).toBe(false);
+  expect(EXAMPLE_REMOTE_MCP_SERVERS).toEqual([
+    { transport: "http", name: "mstar-http", url: "https://mcp.example.invalid/http" },
+    { transport: "sse", name: "mstar-sse", url: "https://mcp.example.invalid/sse" },
+  ]);
 
   const runtime = { handle: "rt_0000000000000000000000", entry: "codex" } as unknown as RuntimeView;
   let capturedContract: Record<string, unknown> | null = null;
   const supportedHub = {
-    inspectProfile: () => ({ capabilities: { mcpInjection: true } }),
-    probeFor: async () => ({
+    inspectProfile: () => ({ binding: "agentic", capabilities: { mcpInjection: true } }),
+    inspectProfileBinding: () => ({ binding: "agentic" }),
+    probeForBinding: async () => ({
       runtime,
       driver: "codex",
       profile: "agentic",
@@ -126,6 +139,10 @@ test("mcpServers are validated, wired into ContractView, and gated on mcpInjecti
     profile: "agentic",
     mcpServers: [...EXAMPLE_MCP_SERVERS],
   });
+  expect(injectMcp(supportedHub, runtime, EXAMPLE_REMOTE_MCP_SERVERS)).toEqual({
+    profile: "agentic",
+    mcpServers: [...EXAMPLE_REMOTE_MCP_SERVERS],
+  });
   await runForemanTurn(supportedHub, runtime, denyAll, "check-mcp", () => {}, contract.mcpServers);
   expect(capturedContract).toEqual({
     profile: "agentic",
@@ -134,7 +151,7 @@ test("mcpServers are validated, wired into ContractView, and gated on mcpInjecti
   });
 
   const unsupportedHub = {
-    inspectProfile: () => ({ capabilities: { mcpInjection: false } }),
+    inspectProfile: () => ({ binding: "agentic", capabilities: { mcpInjection: false } }),
   } as unknown as AgentsHub;
   let refusal: unknown;
   try {
@@ -201,8 +218,8 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
       if (runtime.entry === "omp") {
         if (opened === null) throw new Error(`omp session refused: ${pureCode}`);
         const proof = await opened.close();
-        // Opening without spawning skips cleanup, which G3 classifies as unverified.
-        expect(proof.class).toBe("unverified");
+        // Opening without spawning reports not_needed cleanup, which core classifies as reclaimed.
+        expect(proof.class).toBe("reclaimed");
         expect(pureReasoningRefusals).not.toContain(runtime.entry);
       } else {
         expect(pureCode).toBe("UNSUPPORTED");
@@ -236,6 +253,77 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
   }
 });
 
+test("v0.4 binding, catalog tier, structured-shot instructions, promptDispatched and session model surface", async () => {
+  const app = await open("./App.tsx");
+  await app.fake("agents-hub", "script", ["permission"]);
+  const { hub, discovery } = await openForemanHub();
+  const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-scripted");
+  if (!runtime) throw new Error("scripted runtime missing");
+  try {
+    const adaptation = discovery.adaptations.find((row) => row.entry === "fixture-scripted");
+    expect(adaptation?.catalogTier).toBe("catalog");
+    expect(adaptation?.catalogSource).toBe("kimi_provider_list");
+    const catalog = await hub.listModels(runtime);
+    expect(catalog.source).toBe("kimi_provider_list");
+    expect(catalog.providers[0]?.id).toBe("fixture");
+    expect(catalog.providers[0]?.models[0]?.modelId).toBe("fixture-model");
+
+    const binding = agenticBinding(hub, runtime);
+    expect(binding.binding).toBe("fixture");
+    expect(binding.status).toBe("ready");
+    expect(binding.driver).toBe("acp");
+    expect(binding.supportsReasoningEffort).toBe(false);
+    expect(binding.supportsServiceTier).toBe(false);
+    const probe = await hub.probeForBinding(runtime, binding.binding, "agentic");
+    expect(probe.profile).toBe("agentic");
+    expect(probe.driver).toBe("acp");
+
+    const shot = await runStructuredShotTurn(hub, runtime, '{"ok":true}', "Return one JSON object.", () => {});
+    expect(shot.probe.profile).toBe("structured_shot");
+    expect(shot.outcome.stop.reason).toBe("end_turn");
+    expect(await app.fake("agents-hub", "prompt_count")).toBe(1);
+
+    const session = await hub.openSession(runtime, { profile: "agentic" });
+    try {
+      const snapshot = await sessionModelSnapshot(session);
+      expect(snapshot.id.startsWith("ses_")).toBe(true);
+      expect(snapshot.capabilities.streaming).toBe(true);
+      expect(snapshot.advertised).toEqual([]);
+      expect(snapshot.current).toBeNull();
+    } finally {
+      await session.close();
+    }
+
+    expect(foremanRefusal({ code: "UNSUPPORTED", message: "preflight" }).promptDispatched).toBe(false);
+    expect(
+      foremanRefusal({ code: "INTERNAL", message: "post-send", promptDispatched: true }).promptDispatched,
+    ).toBe(true);
+    let unknownRefusal = null;
+    try {
+      await hub.openSession(
+        { handle: "rt_00000000000000000000000000000000", entry: "missing" },
+        { profile: "agentic" },
+      );
+    } catch (error) {
+      unknownRefusal = foremanRefusal(error);
+    }
+    expect(unknownRefusal?.code).toBe("UNKNOWN_RUNTIME");
+    expect(unknownRefusal?.promptDispatched).toBe(false);
+  } finally {
+    await hub.close();
+  }
+});
+
+test("AgentsHub.open exposes the opaque v0.4 hub factory", async () => {
+  const hub = await AgentsHub.open();
+  try {
+    expect(typeof hub.discover).toBe("function");
+    expect("command" in hub).toBe(false);
+  } finally {
+    await hub.close();
+  }
+});
+
 test("installed codex SDK completes real probe agentic session and close without a model prompt", async () => {
   await open("./App.tsx");
   const { hub, discovery } = await openForemanHub();
@@ -247,7 +335,9 @@ test("installed codex SDK completes real probe agentic session and close without
   }
   try {
     expect(hub.inspectProfile(runtime, "agentic").capabilities.permissionPolicy).toBe(true);
-    const probe = await hub.probeFor(runtime, "agentic");
+    const binding = agenticBinding(hub, runtime);
+    expect(binding.binding.length).toBeGreaterThan(0);
+    const probe = await hub.probeForBinding(runtime, binding.binding, "agentic");
     const session = await hub.openSession(runtime, { profile: "agentic", permissionMode: allowAll });
     const proof = await session.close();
     expect(probe.driver).toBe("codex");

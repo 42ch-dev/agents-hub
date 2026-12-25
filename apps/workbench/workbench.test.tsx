@@ -185,6 +185,7 @@ test("parseRefusal returns null for non-refusal unknowns", () => {
   expect(AgentsHub.parseRefusal({ code: "UNKNOWN_RUNTIME", message: "unknown runtime" })).toEqual({
     code: "UNKNOWN_RUNTIME",
     message: "unknown runtime",
+    promptDispatched: false,
   });
 });
 
@@ -232,7 +233,7 @@ function findLayoutNode(nodes: LayoutTreeNode[], testID: string): LayoutTreeNode
 function makeCatalog(overrides: Partial<ModelCatalogView> = {}): ModelCatalogView {
   return {
     providers: [],
-    source: "fixture",
+    source: "cli_recipe",
     customizable: false,
     readonlyReason: "runtime_managed_destination",
     harnessId: "fixture-scripted",
@@ -640,7 +641,7 @@ test("model catalog populates from hub.listModels with Refresh and gated Customi
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
-  expect(app.texts()).toContain("Host read-only catalog · source: fixture");
+  expect(app.texts()).toContain("Host read-only catalog · source: kimi_provider_list");
   const destinationInfo = () => app.accessibility("id:catalog-destination-info")?.name ?? "";
   expect(destinationInfo()).toContain("provider fixture");
   expect(destinationInfo()).toContain("model fixture-model");
@@ -1312,7 +1313,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     probeFailed: ["hermes"],
     untrusted: [],
     adaptations: [
-      makeAdaptation("omp", { status: "ready", reason: "" }),
+      makeAdaptation("omp", { status: "ready", reason: "none" }),
       makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
       makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
     ],
@@ -1871,7 +1872,7 @@ test("Real mode forwards structured_shot model exactly when the selected binding
     adaptations: [
       makeAdaptation("dsh", {
         supportedProfiles: ["agentic", "structured_shot"],
-        catalogSource: "fixture",
+        catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("dsh", "agentic", { driver: "dsh" }),
           makeBinding("dsh", "structured_shot", {
@@ -1882,7 +1883,7 @@ test("Real mode forwards structured_shot model exactly when the selected binding
       }),
       makeAdaptation("claude", {
         supportedProfiles: ["agentic", "pure_reasoning", "structured_shot"],
-        catalogSource: "fixture",
+        catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("claude", "agentic", { driver: "claude" }),
           makeBinding("claude", "pure_reasoning", {
@@ -1897,7 +1898,7 @@ test("Real mode forwards structured_shot model exactly when the selected binding
       }),
       makeAdaptation("opencode", {
         supportedProfiles: ["agentic", "structured_shot"],
-        catalogSource: "fixture",
+        catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("opencode", "agentic", { driver: "acp" }),
           makeBinding("opencode", "structured_shot", {
@@ -1915,11 +1916,11 @@ test("Real mode forwards structured_shot model exactly when the selected binding
             structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
           }),
         ],
-        catalogSource: "fixture",
+        catalogSource: "cli_recipe",
       }),
       makeAdaptation("acp-flag", {
         supportedProfiles: ["agentic", "structured_shot"],
-        catalogSource: "fixture",
+        catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("acp-flag", "agentic", { driver: "acp" }),
           makeBinding("acp-flag", "structured_shot", {
@@ -3722,8 +3723,8 @@ test("stale loadCatalog completions cannot clobber an open session or a newer se
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      makeAdaptation("alpha-runtime", { catalogAvailable: true, catalogSource: "fixture" }),
-      makeAdaptation("beta-runtime", { catalogAvailable: true, catalogSource: "fixture" }),
+      makeAdaptation("alpha-runtime", { catalogAvailable: true, catalogSource: "cli_recipe" }),
+      makeAdaptation("beta-runtime", { catalogAvailable: true, catalogSource: "cli_recipe" }),
     ],
     spellings: [
       { spelling: "alpha-runtime", entry: "alpha-runtime" },
@@ -3920,9 +3921,9 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
   await store.closeSession();
   expect(store.reclaim()).toEqual(RECLAIM_PROOF);
   expect(store.sessionOpen()).toBe(false);
-  store.openRefusal.set({ code: "INVALID_INPUT", message: "open refused" });
-  store.turnRefusal.set({ code: "INVALID_INPUT", message: "turn refused" });
-  store.closeRefusal.set({ code: "INVALID_INPUT", message: "close refused" });
+  store.openRefusal.set({ code: "INVALID_INPUT", message: "open refused", promptDispatched: false });
+  store.turnRefusal.set({ code: "INVALID_INPUT", message: "turn refused", promptDispatched: false });
+  store.closeRefusal.set({ code: "INVALID_INPUT", message: "close refused", promptDispatched: false });
   store.probe.set({
     runtime: FIXTURE_RUNTIME,
     driver: "acp",
@@ -4041,6 +4042,7 @@ test("customize destination validation rejects invalid URLs before opening and l
   expect(store.openRefusal()).toEqual({
     code: "INVALID_INPUT",
     message: "Loopback mode requires a 127.0.0.1 or localhost URL.",
+    promptDispatched: false,
   });
   store.editDestination("baseUrl", "http://127.0.0.1:43117/v1");
   expect(store.customizeError()).toBe(null);
@@ -4230,7 +4232,7 @@ test("partial-driver multi-binding host groups under ready profile and shows neu
     "Ready to chat · 3 of 3 capabilities",
   );
   expect(app.accessibility("id:catalog-status")?.name).toBe("Ready");
-  expect(app.texts()).toContain("Host read-only catalog · source: fixture");
+  expect(app.texts()).toContain("Host read-only catalog · source: cli_recipe");
 
   // Switch Inspector filter to agentic: host stays selected via binding row, neutral unadapted, no red error card.
   await app.press("id:profile-filter-agentic");
@@ -4544,7 +4546,7 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
   };
   const dshAdaptation = makeAdaptation("dsh", {
     supportedProfiles: ["agentic"],
-    catalogSource: "fixture",
+    catalogSource: "cli_recipe",
     profileBindings: [
       makeBinding("dsh", "agentic", {
         binding: "agentic",
@@ -4581,7 +4583,7 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
       dshAdaptation,
       makeAdaptation("opencode", {
         supportedProfiles: ["agentic"],
-        catalogSource: "fixture",
+        catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("opencode", "agentic", {
             binding: "agentic",
@@ -4593,7 +4595,7 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
       }),
       makeAdaptation("claude", {
         supportedProfiles: ["agentic"],
-        catalogSource: "fixture",
+        catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("claude", "agentic", {
             binding: "agentic",
@@ -4811,7 +4813,7 @@ test("manual modelId and provider overrides stay decoupled and follow supportsMo
           makeAdaptation(spec.entry, {
             supportedProfiles: ["agentic"],
             catalogAvailable: mode !== "unsupported-skip",
-            catalogSource: mode === "unsupported-skip" ? null : "fixture",
+            catalogSource: mode === "unsupported-skip" ? null : "cli_recipe",
             catalogTier: mode === "unsupported-skip" ? "unavailable" : "catalog",
             profileBindings: [
               makeBinding(spec.entry, "agentic", {
@@ -4956,7 +4958,7 @@ test("manual provider override forwards typed providers on catalog and default_o
         makeAdaptation("dsh", {
           supportedProfiles: ["agentic"],
           catalogAvailable: row.tier === "catalog",
-          catalogSource: "fixture",
+          catalogSource: "cli_recipe",
           catalogTier: row.tier,
           profileBindings: [
             makeBinding("dsh", "agentic", {

@@ -70,11 +70,19 @@ fn declarations_are_opaque_and_forbid_host_control() {
         "static capabilityNames(): (string)[];",
         "static parseRuntime(token: string): RuntimeView | null",
         "static parseRefusal(error: unknown): RefusalView | null",
+        "discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
+        "inspectProfileBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): ProfileBindingView",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
+        "probeForBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): Promise<ProbeView>",
+        "id(): string",
+        "capabilities(): CapabilityView",
+        "setModel(selection: ModelSelectionView): Promise<void>",
         "supportsModelSelection: boolean;",
         "supportsModelProvider: boolean;",
+        "supportsReasoningEffort: boolean;",
+        "supportsServiceTier: boolean;",
     ] {
         assert!(
             set.declarations.contains(signature),
@@ -148,6 +156,8 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
                 },
                 "supportsModelSelection": false,
                 "supportsModelProvider": false,
+                "supportsReasoningEffort": false,
+                "supportsServiceTier": false,
                 "support": {
                     "streaming": "unobserved",
                     "cancel": "unobserved",
@@ -190,15 +200,20 @@ fn binding_view_projects_model_selection_capability() {
             CapabilitySupportSet::all(CapabilitySupport::Unobserved),
             supported,
             !supported,
-            false,
-            false,
+            !supported,
+            supported,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
             CoreHostAuthStatus::Unobserved,
         );
-        let json = to_json(&agents_hub_nshm::ProfileBindingView::from(adaptation));
+        let view = agents_hub_nshm::ProfileBindingView::from(adaptation);
+        assert_eq!(view.status, agents_hub_nshm::AdaptationStatus::Ready);
+        assert_eq!(view.reason, agents_hub_nshm::AdaptationReason::None);
+        let json = to_json(&view);
         assert_eq!(json["supportsModelSelection"], supported);
         assert_eq!(json["supportsModelProvider"], !supported);
+        assert_eq!(json["supportsReasoningEffort"], !supported);
+        assert_eq!(json["supportsServiceTier"], supported);
     }
 }
 
@@ -331,27 +346,27 @@ fn session_options_and_structured_shot_views_parse_strictly() {
 
 #[test]
 fn contract_view_parses_resume_and_mcp_servers_strictly() {
+    use agents_hub_nshm::McpServerView;
+
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<agents_hub_nshm::McpServerView>();
-    assert_send_sync::<agents_hub_nshm::McpTransportView>();
+    assert_send_sync::<McpServerView>();
     let declarations = declarations().declarations;
-    for field in [
-        "export interface McpServerView {",
-        "transport: McpTransportView;",
-        "program?: string | null;",
-        "args?: (string)[] | null;",
-        "envKeys?: (string)[] | null;",
-        "url?: string | null;",
+    for declaration in [
+        "export type McpServerView =",
+        "| { transport: \"stdio\"; name: string; program: string; args: (string)[]; envKeys: (string)[] }",
+        "| { transport: \"http\"; name: string; url: string }",
+        "| { transport: \"sse\"; name: string; url: string };",
         "resume?: string | null;",
         "mcpServers?: (McpServerView)[] | null;",
     ] {
         assert!(
-            declarations.contains(field),
-            "missing MCP declaration {field}:\n{declarations}"
+            declarations.contains(declaration),
+            "missing MCP declaration {declaration}:\n{declarations}"
         );
     }
     assert!(
-        declarations.contains("export type McpTransportView = \"stdio\" | \"http\" | \"sse\";")
+        !declarations.contains("export interface McpServerView"),
+        "McpServerView must be a tagged union:\n{declarations}"
     );
     let contract: agents_hub_nshm::ContractView =
         nsh_core::element::from_json(&serde_json::json!({
@@ -373,15 +388,34 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
     assert_eq!(contract.resume.as_deref(), Some("resume-token"));
     let views = contract.mcp_servers.expect("mcp servers");
     assert_eq!(views.len(), 3);
-    assert_eq!(views[0].name, "stdio");
-    assert_eq!(views[0].transport, agents_hub_nshm::McpTransportView::Stdio);
-    assert_eq!(views[0].program.as_deref(), Some("fixture-mcp"));
-    assert_eq!(views[0].args, Some(vec!["--stdio".to_owned()]));
-    assert_eq!(views[0].env_keys, Some(vec!["CUSTOM_MODE".to_owned()]));
-    assert_eq!(views[0].url, None);
-    assert_eq!(views[1].transport, agents_hub_nshm::McpTransportView::Http);
-    assert_eq!(views[1].url.as_deref(), Some("https://fixture.invalid/mcp"));
-    assert_eq!(views[2].transport, agents_hub_nshm::McpTransportView::Sse);
+    match &views[0] {
+        McpServerView::Stdio {
+            name,
+            program,
+            args,
+            env_keys,
+        } => {
+            assert_eq!(name, "stdio");
+            assert_eq!(program, "fixture-mcp");
+            assert_eq!(args, &["--stdio"]);
+            assert_eq!(env_keys, &["CUSTOM_MODE"]);
+        }
+        other => panic!("expected stdio arm, got {other:?}"),
+    }
+    match &views[1] {
+        McpServerView::Http { name, url } => {
+            assert_eq!(name, "http");
+            assert_eq!(url, "https://fixture.invalid/mcp");
+        }
+        other => panic!("expected http arm, got {other:?}"),
+    }
+    match &views[2] {
+        McpServerView::Sse { name, url } => {
+            assert_eq!(name, "sse");
+            assert_eq!(url, "https://fixture.invalid/sse");
+        }
+        other => panic!("expected sse arm, got {other:?}"),
+    }
     let converted: Vec<agents_hub::McpServer> = views.into_iter().map(Into::into).collect();
     assert_eq!(
         converted[0],
@@ -406,27 +440,85 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
             url: "https://fixture.invalid/sse".into(),
         }
     );
+    for (label, server, expected) in [
+        (
+            "stdio with url",
+            serde_json::json!({
+                "name": "bad",
+                "transport": "stdio",
+                "program": "fixture-mcp",
+                "args": [],
+                "envKeys": [],
+                "url": "https://fixture.invalid/mcp"
+            }),
+            "url",
+        ),
+        (
+            "http with program",
+            serde_json::json!({
+                "name": "bad",
+                "transport": "http",
+                "url": "https://fixture.invalid/mcp",
+                "program": "fixture-mcp"
+            }),
+            "program",
+        ),
+        (
+            "stdio missing program",
+            serde_json::json!({
+                "name": "bad",
+                "transport": "stdio",
+                "args": [],
+                "envKeys": []
+            }),
+            "program",
+        ),
+        (
+            "http missing url",
+            serde_json::json!({"name": "bad", "transport": "http"}),
+            "url",
+        ),
+        (
+            "http unknown field",
+            serde_json::json!({
+                "name": "bad",
+                "transport": "http",
+                "url": "https://fixture.invalid/mcp",
+                "envValues": ["x"]
+            }),
+            "envValues",
+        ),
+    ] {
+        let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
+            &serde_json::json!({"profile": "agentic", "mcpServers": [server]}),
+        )
+        .expect_err("mismatched transport fields must fail loudly");
+        assert!(
+            error.0.contains(expected) || error.0.contains("unknown"),
+            "{label}: unexpected error {}",
+            error.0
+        );
+    }
     let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(&serde_json::json!({
         "profile": "agentic",
         "mcpServers": [{"name": "bad", "transport": "websocket"}]
     }))
     .expect_err("unknown transport must fail");
     assert!(error.0.contains("transport"), "unexpected: {}", error.0);
-    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(&serde_json::json!({
-        "profile": "agentic",
-        "mcpServers": [{
-            "name": "bad",
-            "transport": "http",
-            "url": "https://fixture.invalid/mcp",
-            "envValues": ["x"]
-        }]
-    }))
-    .expect_err("unknown field must fail");
-    assert!(
-        error.0.contains("envValues") || error.0.contains("unknown"),
-        "unexpected: {}",
-        error.0
-    );
+    let constructed: Vec<agents_hub::McpServer> = vec![
+        McpServerView::stdio(
+            "stdio".to_owned(),
+            "fixture-mcp".to_owned(),
+            vec!["--stdio".to_owned()],
+            vec!["CUSTOM_MODE".to_owned()],
+        ),
+        McpServerView::http("http".to_owned(), "https://fixture.invalid/mcp".to_owned()),
+        McpServerView::sse("sse".to_owned(), "https://fixture.invalid/sse".to_owned()),
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    assert_eq!(constructed, converted);
 }
 
 #[tokio::test]
@@ -488,6 +580,8 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
     let mut conflicting = spec;
     conflicting
         .argv
+        .as_mut()
+        .expect("argv set")
         .push("--conflicting-argv-marker".to_owned());
     let error = AgentsHub::register_acp_agent(instance.clone(), conflicting)
         .await
@@ -558,7 +652,7 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     });
     push("long program", |spec| spec.program = "p".repeat(257));
     push("nul in argv", |spec| {
-        spec.argv = vec!["safe-arg".to_owned(), "bad\0argv-marker".to_owned()]
+        spec.argv = Some(vec!["safe-arg".to_owned(), "bad\0argv-marker".to_owned()])
     });
     push("empty client name", |spec| {
         spec.client_info = Some(ClientInfoView::new(String::new(), "1".to_owned()));
@@ -594,7 +688,7 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     for (label, spec) in cases {
         let id = spec.id.clone();
         let program = spec.program.clone();
-        let argv: Vec<String> = spec.argv.clone();
+        let argv: Vec<String> = spec.argv.clone().unwrap_or_default();
         let error = AgentsHub::register_acp_agent(instance.clone(), spec)
             .await
             .expect_err(label);
@@ -798,7 +892,7 @@ async fn register_acp_agent_fixture_round_trip() {
         .expect("probe fixture");
     assert_eq!(probed.runtime.handle, view.handle);
     assert_eq!(probed.runtime.entry, "nshm-acp-roundtrip");
-    assert_eq!(probed.driver, "acp");
+    assert_eq!(probed.driver, agents_hub_nshm::DriverId::Acp);
     assert_eq!(probed.profile, SessionProfileView::Agentic);
     assert!(probed.negotiated.streaming);
     let session = AgentsHub::open_session(
@@ -818,17 +912,23 @@ async fn register_acp_agent_fixture_round_trip() {
         .await
         .expect("close and reclaim");
     assert!(
-        matches!(proof.class.as_str(), "reclaimed" | "cancelled"),
-        "unexpected reclaim class: {}",
+        matches!(
+            proof.class,
+            agents_hub_nshm::ReclaimClass::Reclaimed | agents_hub_nshm::ReclaimClass::Cancelled
+        ),
+        "unexpected reclaim class: {:?}",
         proof.class
     );
     assert_eq!(proof.survivors, 0);
     assert!(
-        matches!(proof.tree_exit.as_str(), "gone" | "zombies_only"),
-        "unexpected tree exit: {}",
+        matches!(
+            proof.tree_exit,
+            agents_hub_nshm::TreeExit::Gone | agents_hub_nshm::TreeExit::ZombiesOnly
+        ),
+        "unexpected tree exit: {:?}",
         proof.tree_exit
     );
-    assert_eq!(proof.cleanup, "done");
+    assert_eq!(proof.cleanup, agents_hub_nshm::Cleanup::Done);
     AgentsHub::close(instance).await.expect("close hub");
 }
 
@@ -903,16 +1003,35 @@ fn refusal_probes_require_a_known_code_and_message() {
     let view = AgentsHub::parse_refusal(agents_hub_nshm::RefusalProbe {
         code: Some("UNKNOWN_RUNTIME".to_owned()),
         message: Some("unknown runtime handle".to_owned()),
+        prompt_dispatched: false,
     })
     .expect("known refusal");
     assert_eq!(view.code, RefusalCode::UnknownRuntime);
     assert_eq!(view.message, "unknown runtime handle");
+    assert!(!view.prompt_dispatched);
     assert!(
         AgentsHub::parse_refusal(agents_hub_nshm::RefusalProbe {
             code: Some("NOT_A_CODE".to_owned()),
             message: Some("detail".to_owned()),
+            prompt_dispatched: false,
         })
         .is_none()
+    );
+    let dispatched = AgentsHub::parse_refusal(agents_hub_nshm::RefusalProbe {
+        code: Some("PROTOCOL_ERROR".to_owned()),
+        message: Some("post-send failure".to_owned()),
+        prompt_dispatched: true,
+    })
+    .expect("post-send refusal");
+    assert!(dispatched.prompt_dispatched);
+    let json = to_json(&dispatched);
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "code": "PROTOCOL_ERROR",
+            "message": "post-send failure",
+            "promptDispatched": true,
+        })
     );
 }
 
@@ -970,24 +1089,314 @@ fn refusal_conversion_preserves_code_and_detail() {
         fields.field("code"),
         Some(&serde_json::json!("INVALID_INPUT"))
     );
+    assert_eq!(
+        fields.field("promptDispatched"),
+        Some(&serde_json::json!(false))
+    );
+
+    let error = agents_hub_nshm::refusal_to_js_error(
+        agents_hub::Refused::from(Refusal::ProtocolError).with_prompt_dispatched(true),
+    );
+    assert_eq!(
+        error.message(),
+        "harness broke its protocol or ended unexpectedly"
+    );
+    let nsh_core::element::JsError::Fields(fields) = error else {
+        panic!("post-send refusal conversion must attach fields");
+    };
+    assert_eq!(
+        fields.field("code"),
+        Some(&serde_json::json!("PROTOCOL_ERROR"))
+    );
+    assert_eq!(
+        fields.field("promptDispatched"),
+        Some(&serde_json::json!(true))
+    );
 }
 
-struct NoopCallback;
+#[test]
+fn parse_refusal_defaults_prompt_dispatched_false_and_preserves_true() {
+    use agents_hub_nshm::RefusalProbe;
 
-impl nsh_core::element::CallbackHandle for NoopCallback {
-    fn call_now(&self, _call: nsh_core::element::JsCall) {}
-    fn post(&self, _call: nsh_core::element::JsCall) {}
+    let plain: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": "UNKNOWN_RUNTIME",
+        "message": "unknown runtime handle"
+    }))
+    .expect("plain refusal object");
+    let parsed = AgentsHub::parse_refusal(plain).expect("plain refusal");
+    assert_eq!(parsed.code, RefusalCode::UnknownRuntime);
+    assert!(!parsed.prompt_dispatched);
+
+    let dispatched: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": "PROTOCOL_ERROR",
+        "message": "post-send failure",
+        "promptDispatched": true
+    }))
+    .expect("dispatched refusal object");
+    let parsed = AgentsHub::parse_refusal(dispatched).expect("dispatched refusal");
+    assert_eq!(parsed.code, RefusalCode::ProtocolError);
+    assert!(parsed.prompt_dispatched);
+    assert_eq!(to_json(&parsed)["promptDispatched"], true);
 }
 
+#[tokio::test]
+async fn disposed_hub_methods_throw_parseable_handle_closed() {
+    use agents_hub_nshm::{
+        AcpAgentSpecView, ContractView, RefusalProbe, RuntimeView, SessionProfileView,
+        TurnRequestView,
+    };
+    use nsh_core::prelude::Instance;
+
+    let hub = Instance::new(AgentsHub::open(None).await.expect("open hub"));
+    let runtime = RuntimeView {
+        handle: "rt_00000000000000000000000000000000".to_owned(),
+        entry: "unknown".to_owned(),
+    };
+    let contract = ContractView::new(SessionProfileView::Agentic);
+    let request = TurnRequestView::new("hello".to_owned());
+    hub.dispose();
+
+    let error = AgentsHub::discover(hub.clone(), None)
+        .await
+        .expect_err("disposed discover");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::register_acp_agent(
+        hub.clone(),
+        AcpAgentSpecView::new("custom".to_owned(), "ls".to_owned()),
+    )
+    .await
+    .expect_err("disposed register");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error =
+        AgentsHub::inspect_profile(hub.clone(), runtime.clone(), SessionProfileView::Agentic)
+            .expect_err("disposed inspect");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::inspect_profile_binding(
+        hub.clone(),
+        runtime.clone(),
+        "agentic".to_owned(),
+        SessionProfileView::Agentic,
+    )
+    .expect_err("disposed inspect binding");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::probe_for(hub.clone(), runtime.clone(), SessionProfileView::Agentic)
+        .await
+        .expect_err("disposed probe");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::probe_for_binding(
+        hub.clone(),
+        runtime.clone(),
+        "agentic".to_owned(),
+        SessionProfileView::Agentic,
+    )
+    .await
+    .expect_err("disposed probe binding");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::list_models(hub.clone(), runtime.clone())
+        .await
+        .expect_err("disposed list models");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = match AgentsHub::open_session(hub.clone(), runtime.clone(), contract.clone()).await
+    {
+        Ok(_) => panic!("disposed open must refuse"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::run_once(hub.clone(), runtime, contract, request, None)
+        .await
+        .expect_err("disposed run once");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::close(hub).await.expect_err("disposed close");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    assert_eq!(error.message(), "handle is closed");
+
+    let nsh_core::element::JsError::Fields(fields) = &error else {
+        panic!("disposed refusal must attach fields");
+    };
+    let probe: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+        "message": fields.message,
+        "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+    .expect("handle closed probe");
+    let parsed = AgentsHub::parse_refusal(probe).expect("handle closed parsed");
+    assert_eq!(parsed.code, RefusalCode::HandleClosed);
+    assert!(!parsed.prompt_dispatched);
+}
+
+#[test]
+fn closed_enum_wire_literals_match_core() {
+    use agents_hub::{
+        AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit,
+    };
+    use agents_hub_nshm::{
+        AbortObservation as ViewAbortObservation, Cleanup as ViewCleanup,
+        LeaderExit as ViewLeaderExit, ReclaimClass as ViewReclaimClass,
+        ReclaimReason as ViewReclaimReason, TreeExit as ViewTreeExit,
+    };
+
+    for (view, literal) in [
+        (ViewReclaimReason::Shutdown, "shutdown"),
+        (ViewReclaimReason::Cancelled, "cancelled"),
+        (ViewReclaimReason::Timeout, "timeout"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    for (view, literal) in [
+        (ViewLeaderExit::NotObserved, "not_observed"),
+        (ViewLeaderExit::Exited, "exited"),
+        (ViewLeaderExit::Gone, "gone"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    for (view, literal) in [
+        (ViewAbortObservation::NotRequested, "not_requested"),
+        (ViewAbortObservation::Requested, "requested"),
+        (ViewAbortObservation::Observed, "observed"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    for (view, literal) in [
+        (ViewReclaimClass::Reclaimed, "reclaimed"),
+        (ViewReclaimClass::Cancelled, "cancelled"),
+        (ViewReclaimClass::Timeout, "timeout"),
+        (ViewReclaimClass::DescendantsAlive, "descendants_alive"),
+        (ViewReclaimClass::Unverified, "unverified"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    assert_eq!(
+        to_json(&ViewReclaimReason::from(ReclaimReason::Shutdown)),
+        serde_json::json!("shutdown")
+    );
+    assert_eq!(
+        to_json(&ViewLeaderExit::from(LeaderExit::Gone)),
+        serde_json::json!("gone")
+    );
+    assert_eq!(
+        to_json(&ViewAbortObservation::from(AbortObservation::Observed)),
+        serde_json::json!("observed")
+    );
+    assert_eq!(
+        to_json(&ViewReclaimClass::from(ReclaimClass::Reclaimed)),
+        serde_json::json!("reclaimed")
+    );
+    for (core, view, literal) in [
+        (TreeExit::Gone, ViewTreeExit::Gone, "gone"),
+        (
+            TreeExit::ZombiesOnly,
+            ViewTreeExit::ZombiesOnly,
+            "zombies_only",
+        ),
+        (
+            TreeExit::Alive {
+                survivors: Vec::new(),
+            },
+            ViewTreeExit::Alive,
+            "alive",
+        ),
+        (TreeExit::Unverified, ViewTreeExit::Unverified, "unverified"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+        assert_eq!(
+            to_json(&ViewTreeExit::from(&core)),
+            serde_json::json!(literal)
+        );
+    }
+    for (core, view, literal) in [
+        (
+            Cleanup::Done {
+                escalated_to_kill: false,
+            },
+            ViewCleanup::Done,
+            "done",
+        ),
+        (
+            Cleanup::Failed {
+                detail: String::new(),
+            },
+            ViewCleanup::Failed,
+            "failed",
+        ),
+        (Cleanup::Skipped, ViewCleanup::Skipped, "skipped"),
+        (Cleanup::NotNeeded, ViewCleanup::NotNeeded, "not_needed"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+        assert_eq!(
+            to_json(&ViewCleanup::from(&core)),
+            serde_json::json!(literal)
+        );
+    }
+
+    let proof = agents_hub::ReclaimProof::new(
+        None,
+        ReclaimReason::Shutdown,
+        LeaderExit::Gone,
+        TreeExit::Gone,
+        AbortObservation::NotRequested,
+        Cleanup::NotNeeded,
+    );
+    let view = agents_hub_nshm::ReclaimProofView::from(proof);
+    assert_eq!(view.reason, ViewReclaimReason::Shutdown);
+    assert_eq!(view.leader_exit, ViewLeaderExit::Gone);
+    assert_eq!(view.tree_exit, ViewTreeExit::Gone);
+    assert_eq!(view.abort, ViewAbortObservation::NotRequested);
+    assert_eq!(view.cleanup, ViewCleanup::NotNeeded);
+    assert_eq!(view.class, ViewReclaimClass::Reclaimed);
+    assert!(!view.escalated_to_kill);
+    let json = to_json(&view);
+    assert_eq!(json["cleanup"], "not_needed");
+    assert_eq!(json["class"], "reclaimed");
+    assert_eq!(json["survivors"].as_f64(), Some(0.0));
+}
+
+#[test]
+fn acp_agent_spec_view_argv_is_optional_and_defaults_empty() {
+    use agents_hub_nshm::AcpAgentSpecView;
+
+    let omitted: AcpAgentSpecView = nsh_core::element::from_json(&serde_json::json!({
+        "id": "custom-acp",
+        "program": "ls"
+    }))
+    .expect("argv omitted");
+    assert_eq!(omitted.argv, None);
+    let spec: agents_hub::AcpAgentSpec = omitted.into();
+    assert!(spec.argv.is_empty());
+    let explicit: AcpAgentSpecView = nsh_core::element::from_json(&serde_json::json!({
+        "id": "custom-acp",
+        "program": "ls",
+        "argv": ["--flag"]
+    }))
+    .expect("argv explicit");
+    assert_eq!(explicit.argv, Some(vec!["--flag".to_owned()]));
+    let built = AcpAgentSpecView::new("custom-acp".to_owned(), "ls".to_owned());
+    assert_eq!(built.argv, None);
+    let built = built.with_argv(vec!["--flag".to_owned()]);
+    assert_eq!(built.argv, Some(vec!["--flag".to_owned()]));
+}
+
+#[derive(Clone)]
 struct JsonTestHost {
-    values: std::cell::RefCell<Vec<serde_json::Value>>,
+    values: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
+    frames: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
+    post_threads: std::rc::Rc<std::cell::RefCell<Vec<std::thread::ThreadId>>>,
 }
 
 impl JsonTestHost {
     fn new() -> Self {
         Self {
-            values: std::cell::RefCell::new(Vec::new()),
+            values: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            frames: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            post_threads: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         }
+    }
+
+    fn frames(&self) -> Vec<serde_json::Value> {
+        self.frames.borrow().clone()
+    }
+
+    fn post_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.post_threads.borrow().clone()
     }
 
     fn put(&self, value: serde_json::Value) -> nsh_core::element::JsRaw {
@@ -998,6 +1407,35 @@ impl JsonTestHost {
 
     fn get(&self, raw: nsh_core::element::JsRaw) -> serde_json::Value {
         self.values.borrow()[raw.0[0] as usize].clone()
+    }
+}
+
+struct RecordingCallback {
+    host: JsonTestHost,
+    frames: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
+    post_threads: std::rc::Rc<std::cell::RefCell<Vec<std::thread::ThreadId>>>,
+}
+
+impl RecordingCallback {
+    fn record(&self, call: &mut nsh_core::element::JsCall) {
+        let Ok(args) = call.args(&self.host) else {
+            return;
+        };
+        for arg in args {
+            self.frames.borrow_mut().push(self.host.get(arg.into_raw()));
+            self.post_threads
+                .borrow_mut()
+                .push(std::thread::current().id());
+        }
+    }
+}
+
+impl nsh_core::element::CallbackHandle for RecordingCallback {
+    fn call_now(&self, mut call: nsh_core::element::JsCall) {
+        self.record(&mut call);
+    }
+    fn post(&self, mut call: nsh_core::element::JsCall) {
+        self.record(&mut call);
     }
 }
 
@@ -1077,7 +1515,11 @@ impl nsh_core::element::JsHost for JsonTestHost {
         &self,
         _v: nsh_core::element::JsRaw,
     ) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
-        Some(std::rc::Rc::new(NoopCallback))
+        Some(std::rc::Rc::new(RecordingCallback {
+            host: self.clone(),
+            frames: self.frames.clone(),
+            post_threads: self.post_threads.clone(),
+        }))
     }
     fn free(&self, _v: nsh_core::element::JsRaw) {}
     fn undefined(&self) -> nsh_core::element::JsRaw {
@@ -1195,7 +1637,7 @@ fn probe_view_serializes_support_levels_without_host_details() {
             handle: "rt_0123456789abcdef0123456789abcdef".to_owned(),
             entry: "test-runtime".to_owned(),
         },
-        "acp".to_owned(),
+        agents_hub_nshm::DriverId::Acp,
         SessionProfileView::PureReasoning,
         negotiated.into(),
         CapabilitySupportView::from(support),
@@ -1286,7 +1728,7 @@ fn model_catalog_view_serializes_without_host_details() {
                 Some("https://test.invalid".to_owned()),
             )],
         )],
-        "test".to_owned(),
+        agents_hub_nshm::CatalogSource::OmpRpcAvailableModels,
         false,
         Some("test_managed_destination".to_owned()),
     );
@@ -1298,7 +1740,7 @@ fn model_catalog_view_serializes_without_host_details() {
         json["providers"][0]["models"][0]["baseUrl"],
         "https://test.invalid"
     );
-    assert_eq!(json["source"], "test");
+    assert_eq!(json["source"], "omp_rpc_available_models");
     assert_eq!(json["customizable"], false);
     assert_eq!(json["readonlyReason"], "test_managed_destination");
 
@@ -1604,5 +2046,979 @@ fn model_catalog_conversion_filters_unsafe_values() {
             !text.contains(marker),
             "unsafe catalog value leaked ({marker}):\n{text}"
         );
+    }
+}
+
+#[cfg(unix)]
+mod acp_frame_boundary {
+    use std::sync::Arc;
+
+    use agents_hub::manifest::Entry;
+    use agents_hub::{
+        AbortObservation, Attestation, Capabilities, Cleanup, Driver, DriverId, FrameSink,
+        LeaderExit, ProfileBinding, ReclaimProof, ReclaimReason, Refusal, Refused, RuntimeHandle,
+        RuntimeRegistry, Session as DriverSession, SessionHandle, SessionOptions, SessionProfile,
+        StopReason, Transport, TreeExit, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    };
+    use agents_hub_nshm::{
+        AgentsHub, ContractView, ExtraRuntime, FrameView, Session, SessionProfileView,
+        TurnRequestView,
+    };
+    use async_trait::async_trait;
+    use nsh_core::element::{Arg, Callback, Instance, JsIn};
+    use serde_json::json;
+
+    use super::JsonTestHost;
+
+    struct FrameDriver {
+        frames: Vec<TurnFrame>,
+    }
+
+    #[async_trait]
+    impl Driver for FrameDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Rpc {
+                protocol: "agents-hub-acp-frame-boundary".to_owned(),
+                args: Vec::new(),
+            }
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<agents_hub::ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn DriverSession>, Refused> {
+            Ok(Box::new(FrameSession {
+                frames: self.frames.clone(),
+            }))
+        }
+    }
+
+    struct FrameSession {
+        frames: Vec<TurnFrame>,
+    }
+
+    #[async_trait]
+    impl DriverSession for FrameSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            for frame in &self.frames {
+                sink.push(frame.clone())?;
+            }
+            Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage: None,
+            })
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Ok(ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                LeaderExit::Gone,
+                TreeExit::Gone,
+                AbortObservation::NotRequested,
+                Cleanup::Skipped,
+            ))
+        }
+    }
+
+    async fn frame_hub(
+        frames: Vec<TurnFrame>,
+    ) -> (
+        Instance<AgentsHub>,
+        agents_hub_nshm::RuntimeView,
+        tempfile::TempDir,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let script = directory.path().join("acp-frame-runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("script mode");
+        let transport = Transport::Rpc {
+            protocol: "agents-hub-acp-frame-boundary".to_owned(),
+            args: Vec::new(),
+        };
+        let bindings = vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            transport,
+        )];
+        let entry = Entry::new(
+            "acp-frame-boundary".to_owned(),
+            None,
+            None,
+            Vec::new(),
+            bindings.clone(),
+            None,
+        );
+        let runtime =
+            VerifiedRuntime::verify("acp-frame-boundary".to_owned(), bindings, None, &script)
+                .expect("verified runtime");
+        let hub = AgentsHub::with_extra_runtimes(
+            vec![Arc::new(FrameDriver { frames }) as Arc<dyn Driver>],
+            directory.path(),
+            vec![ExtraRuntime::new(entry, runtime)],
+        );
+        let instance = Instance::new(hub);
+        let discovery = AgentsHub::discover(instance.clone(), None)
+            .await
+            .expect("discover frame runtime");
+        let runtime = discovery
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.entry == "acp-frame-boundary")
+            .cloned()
+            .expect("frame runtime view");
+        (instance, runtime, directory)
+    }
+
+    fn recording_callback(host: &JsonTestHost) -> Callback<FrameView, ()> {
+        let raw = host.put(serde_json::Value::Null);
+        <Callback<FrameView, ()> as Arg>::from_js(JsIn::new(host, raw)).expect("recording callback")
+    }
+
+    #[tokio::test]
+    async fn run_once_preserves_acp_plan_and_resolves_prefixed_tool_names() {
+        let frames = vec![
+            TurnFrame::Status {
+                message: "1. Inspect the workspace\n2. Apply the fix".to_owned(),
+            },
+            TurnFrame::ToolCall {
+                id: "call-1".to_owned(),
+                name: "mcp:github/create_issue".to_owned(),
+                input: json!({"title": "bug"}),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "call-1".to_owned(),
+                output: "created".to_owned(),
+            },
+            TurnFrame::ToolCall {
+                id: "call-2".to_owned(),
+                name: "Run the fixture tool".to_owned(),
+                input: json!({}),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "call-2".to_owned(),
+                output: "ran".to_owned(),
+            },
+            TurnFrame::ToolCall {
+                id: "call-3".to_owned(),
+                name: "server/tool:v1".to_owned(),
+                input: json!({}),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "call-3".to_owned(),
+                output: "ok".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "working".to_owned(),
+            },
+        ];
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let result = AgentsHub::run_once(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("run once");
+        assert_eq!(
+            result.outcome.stop.reason,
+            agents_hub_nshm::StopReason::EndTurn
+        );
+        assert_eq!(result.proof.survivors, 0);
+        assert_eq!(
+            host.frames(),
+            vec![
+                json!({"seq": 1.0, "kind": "plan", "text": "1. Inspect the workspace\n2. Apply the fix"}),
+                json!({"seq": 2.0, "kind": "tool_call", "id": "call-1", "name": "mcp:github/create_issue", "input": {"title": "bug"}}),
+                json!({"seq": 3.0, "kind": "tool_call_update", "id": "call-1", "output": "created"}),
+                json!({"seq": 4.0, "kind": "tool_call", "id": "call-2", "name": "Run the fixture tool", "input": {}}),
+                json!({"seq": 5.0, "kind": "tool_call_update", "id": "call-2", "output": "ran"}),
+                json!({"seq": 6.0, "kind": "tool_call", "id": "call-3", "name": "server/tool:v1", "input": {}}),
+                json!({"seq": 7.0, "kind": "tool_call_update", "id": "call-3", "output": "ok"}),
+                json!({"seq": 8.0, "kind": "plan", "text": "working"}),
+            ]
+        );
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn session_turn_rejects_unsafe_tool_ids_without_leaking_metadata() {
+        let long_run = "a".repeat(48);
+        let padded_token = format!("?{}%74oken=canary", "ab-".repeat(30));
+        let spaced_sig = format!("?{}sig=canary", " ".repeat(70));
+        let unsafe_ids = [
+            "/opt/tool/config",
+            "cwd=C:/data/config.json",
+            "password: hunter2",
+            "gho_abcdefghijklmnopqrstuvwxyz",
+            long_run.as_str(),
+            padded_token.as_str(),
+            spaced_sig.as_str(),
+        ];
+        let benign_ids = [
+            "call/../x",
+            "a:1",
+            "toolu_01A09q90qw90lq917835lq9",
+            "call_abc123",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ];
+        let mut frames = Vec::new();
+        for id in unsafe_ids {
+            frames.push(TurnFrame::ToolCall {
+                id: id.to_owned(),
+                name: "read".to_owned(),
+                input: json!({}),
+            });
+        }
+        for id in benign_ids {
+            frames.push(TurnFrame::ToolCall {
+                id: id.to_owned(),
+                name: "read".to_owned(),
+                input: json!({}),
+            });
+            frames.push(TurnFrame::ToolCallUpdate {
+                id: id.to_owned(),
+                output: "ok".to_owned(),
+            });
+        }
+        frames.push(TurnFrame::ToolCallUpdate {
+            id: "/opt/tool/config".to_owned(),
+            output: "ok".to_owned(),
+        });
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        let frames = host.frames();
+        assert_eq!(frames.len(), unsafe_ids.len() + benign_ids.len() * 2 + 1);
+        let serialized = serde_json::Value::Array(frames.clone()).to_string();
+        for id in unsafe_ids {
+            assert!(!serialized.contains(id), "unsafe id leaked: {id}");
+        }
+        for (index, frame) in frames[..unsafe_ids.len()].iter().enumerate() {
+            assert_eq!(frame["kind"], "status");
+            assert_eq!(frame["message"], "failed");
+            assert_eq!(frame["seq"].as_f64(), Some(index as f64 + 1.0));
+        }
+        for (index, id) in benign_ids.into_iter().enumerate() {
+            let call = &frames[unsafe_ids.len() + index * 2];
+            assert_eq!(call["kind"], "tool_call");
+            assert_eq!(call["id"], id);
+            let update = &frames[unsafe_ids.len() + index * 2 + 1];
+            assert_eq!(update["kind"], "tool_call_update");
+            assert_eq!(update["id"], id);
+        }
+        let last = &frames[frames.len() - 1];
+        assert_eq!(last["kind"], "status");
+        assert_eq!(last["message"], "failed");
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn session_turn_redacts_plan_text_within_the_opaque_boundary() {
+        let frames = vec![
+            TurnFrame::Status {
+                message: "read /Users/private/file\nkeep this step".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "api_key=secret".to_owned(),
+            },
+        ];
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        let frames = host.frames();
+        assert_eq!(
+            frames,
+            vec![
+                json!({"seq": 1.0, "kind": "plan", "text": "[redacted]\nkeep this step"}),
+                json!({"seq": 2.0, "kind": "plan", "text": "[redacted]"}),
+            ]
+        );
+        let serialized = serde_json::Value::Array(frames).to_string();
+        assert!(!serialized.contains("/Users/"));
+        assert!(!serialized.contains("api_key"));
+        assert!(!serialized.contains("failed"));
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn session_turn_redacts_host_paths_and_credentials_within_the_opaque_boundary() {
+        let frames = vec![
+            TurnFrame::Status {
+                message: "/opt/tool/config".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "see /etc/passwd".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "C:/data/config.json".to_owned(),
+            },
+            TurnFrame::Status {
+                message: r"\\server\share\file".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "read ../secret".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "password: hunter2".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "Bearer\tabcdefghijklmnopqrstuvwx".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "https://example.invalid/x?%74oken=secret".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "gho_abcdefghijklmnopqrstuvwxyz".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "ghu_abcdefghijklmnopqrstuvwxyz".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "ghs_abcdefghijklmnopqrstuvwxyz".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "ASIAabcdefghijklmnopqrst".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "AIzaabcdefghijklmnopqrstuv".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "ya29.abcdefghijklmnopqrstuv".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "cwd=C:/data/config.json".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "path:/opt/tool/config".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "a".repeat(48),
+            },
+            TurnFrame::Status {
+                message: "sk-live-4f9a2c7b8d1e6f0a".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "https://example.invalid/x#sig=secret".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "file:///opt/tool/config".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "file:///C:/data/config.json".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "file://server/share/file".to_owned(),
+            },
+            TurnFrame::Status {
+                message: format!("?{}%74oken=canary", "ab-".repeat(30)),
+            },
+            TurnFrame::Status {
+                message: format!("?{}sig=canary", " ".repeat(70)),
+            },
+            TurnFrame::Status {
+                message: "ask-the-user-to-confirm-before-proceeding".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "keep this step".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "https://example.invalid/docs?view=full".to_owned(),
+            },
+        ];
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        let texts: Vec<String> = host
+            .frames()
+            .into_iter()
+            .map(|frame| frame["text"].as_str().expect("plan frame text").to_owned())
+            .collect();
+        let mut expected = vec!["[redacted]".to_owned(); 25];
+        expected.push("ask-the-user-to-confirm-before-proceeding".to_owned());
+        expected.push("keep this step".to_owned());
+        expected.push("https://example.invalid/docs?view=full".to_owned());
+        assert_eq!(texts, expected);
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn session_turn_preserves_multibyte_prefixed_urls_and_balanced_parentheses() {
+        let frames = vec![
+            TurnFrame::Status {
+                message: "参见（https://example.invalid/x）".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "→https://example.invalid/x".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "🚀https://example.invalid/x".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "https://example.invalid/a(b)/c?view=full".to_owned(),
+            },
+        ];
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        assert_eq!(
+            host.frames(),
+            vec![
+                json!({"seq": 1.0, "kind": "plan", "text": "参见（https://example.invalid/x）"}),
+                json!({"seq": 2.0, "kind": "plan", "text": "→https://example.invalid/x"}),
+                json!({"seq": 3.0, "kind": "plan", "text": "🚀https://example.invalid/x"}),
+                json!({"seq": 4.0, "kind": "plan", "text": "https://example.invalid/a(b)/c?view=full"}),
+            ]
+        );
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    fn assert_handle_closed_refusal(error: &nsh_core::element::JsError) {
+        use agents_hub_nshm::{RefusalCode, RefusalProbe};
+
+        let nsh_core::element::JsError::Fields(fields) = error else {
+            panic!("disposed refusal must attach fields");
+        };
+        let probe: RefusalProbe = nsh_core::element::from_json(&json!({
+            "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+            "message": fields.message.clone(),
+            "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+        .expect("handle closed probe");
+        let parsed = AgentsHub::parse_refusal(probe).expect("handle closed parsed");
+        assert_eq!(parsed.code, RefusalCode::HandleClosed);
+        assert!(!parsed.prompt_dispatched);
+    }
+
+    #[tokio::test]
+    async fn disposed_session_turn_and_cancel_throw_parseable_handle_closed() {
+        let (instance, runtime, _directory) = frame_hub(Vec::new()).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        session.dispose();
+
+        let error = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+        )
+        .await
+        .expect_err("disposed turn");
+        assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+        assert_handle_closed_refusal(&error);
+        let error = Session::cancel(session).await.expect_err("disposed cancel");
+        assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+        assert_handle_closed_refusal(&error);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+}
+
+#[cfg(unix)]
+mod offload_boundary {
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
+    use agents_hub::manifest::Entry;
+    use agents_hub::{
+        AbortObservation, Attestation, Capabilities, Cleanup, Driver, DriverId, FrameSink,
+        LeaderExit, ProfileBinding, ReclaimProof, ReclaimReason, Refusal, Refused, RuntimeHandle,
+        RuntimeRegistry, Session as DriverSession, SessionHandle, SessionOptions, SessionProfile,
+        StopReason, Transport, TreeExit, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    };
+    use agents_hub_nshm::{
+        AgentsHub, ContractView, ExtraRuntime, FrameView, RuntimeView, Session, SessionProfileView,
+        TurnRequestView,
+    };
+    use async_trait::async_trait;
+    use nsh_core::element::{Arg, Callback, Instance, JsIn};
+    use serde_json::json;
+    use tokio::sync::Notify;
+
+    use super::JsonTestHost;
+
+    struct GatedFrameDriver {
+        frames: Vec<TurnFrame>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        turn_thread: Arc<Mutex<Option<ThreadId>>>,
+    }
+
+    #[async_trait]
+    impl Driver for GatedFrameDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Rpc {
+                protocol: "agents-hub-offload-boundary".to_owned(),
+                args: Vec::new(),
+            }
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<agents_hub::ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn DriverSession>, Refused> {
+            Ok(Box::new(GatedFrameSession {
+                frames: self.frames.clone(),
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+                turn_thread: self.turn_thread.clone(),
+            }))
+        }
+    }
+
+    struct GatedFrameSession {
+        frames: Vec<TurnFrame>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        turn_thread: Arc<Mutex<Option<ThreadId>>>,
+    }
+
+    #[async_trait]
+    impl DriverSession for GatedFrameSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            *self.turn_thread.lock().expect("turn thread") = Some(std::thread::current().id());
+            self.entered.notify_one();
+            self.release.notified().await;
+            for frame in &self.frames {
+                sink.push(frame.clone())?;
+            }
+            Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage: None,
+            })
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Ok(ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                LeaderExit::Gone,
+                TreeExit::Gone,
+                AbortObservation::NotRequested,
+                Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            ))
+        }
+    }
+
+    async fn gated_hub(
+        frames: Vec<TurnFrame>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        turn_thread: Arc<Mutex<Option<ThreadId>>>,
+    ) -> (Instance<AgentsHub>, RuntimeView, tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let script = directory.path().join("offload-runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("script mode");
+        let transport = Transport::Rpc {
+            protocol: "agents-hub-offload-boundary".to_owned(),
+            args: Vec::new(),
+        };
+        let bindings = vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            transport,
+        )];
+        let entry = Entry::new(
+            "offload-boundary".to_owned(),
+            None,
+            None,
+            Vec::new(),
+            bindings.clone(),
+            None,
+        );
+        let runtime =
+            VerifiedRuntime::verify("offload-boundary".to_owned(), bindings, None, &script)
+                .expect("verified runtime");
+        let hub = AgentsHub::with_extra_runtimes(
+            vec![Arc::new(GatedFrameDriver {
+                frames,
+                entered,
+                release,
+                turn_thread,
+            }) as Arc<dyn Driver>],
+            directory.path(),
+            vec![ExtraRuntime::new(entry, runtime)],
+        );
+        let instance = Instance::new(hub);
+        let discovery = AgentsHub::discover(instance.clone(), None)
+            .await
+            .expect("discover offload runtime");
+        let runtime = discovery
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.entry == "offload-boundary")
+            .cloned()
+            .expect("offload runtime view");
+        (instance, runtime, directory)
+    }
+
+    fn recording_callback(host: &JsonTestHost) -> Callback<FrameView, ()> {
+        let raw = host.put(serde_json::Value::Null);
+        <Callback<FrameView, ()> as Arg>::from_js(JsIn::new(host, raw)).expect("recording callback")
+    }
+
+    fn expected_frames() -> Vec<serde_json::Value> {
+        vec![
+            json!({"seq": 1.0, "kind": "plan", "text": "first"}),
+            json!({"seq": 2.0, "kind": "plan", "text": "second"}),
+        ]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_once_offloads_driver_turn_and_posts_frames_on_engine_thread() {
+        let frames = vec![
+            TurnFrame::Status {
+                message: "first".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "second".to_owned(),
+            },
+        ];
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let turn_thread = Arc::new(Mutex::new(None));
+        let (instance, runtime, _directory) = gated_hub(
+            frames,
+            entered.clone(),
+            release.clone(),
+            turn_thread.clone(),
+        )
+        .await;
+        let engine_thread = std::thread::current().id();
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = tokio::task::LocalSet::new()
+            .run_until(async {
+                let run_instance = instance.clone();
+                let run_runtime = runtime.clone();
+                let run = tokio::task::spawn_local(async move {
+                    AgentsHub::run_once(
+                        run_instance,
+                        run_runtime,
+                        ContractView::new(SessionProfileView::Agentic),
+                        TurnRequestView::new("hello".to_owned()),
+                        Some(callback),
+                    )
+                    .await
+                });
+                tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                    .await
+                    .expect("driver turn started off the engine thread");
+                assert!(
+                    !run.is_finished(),
+                    "run_once must await the driver off the engine thread"
+                );
+                release.notify_one();
+                tokio::time::timeout(Duration::from_secs(2), run)
+                    .await
+                    .expect("run_once completion")
+                    .expect("run_once task")
+                    .expect("run_once result")
+            })
+            .await;
+        assert_eq!(
+            outcome.outcome.stop.reason,
+            agents_hub_nshm::StopReason::EndTurn
+        );
+        assert_eq!(outcome.proof.survivors, 0);
+        assert_eq!(
+            outcome.proof.class,
+            agents_hub_nshm::ReclaimClass::Reclaimed
+        );
+        assert_eq!(host.frames(), expected_frames());
+        let driver_thread = turn_thread
+            .lock()
+            .expect("turn thread")
+            .expect("driver turn ran");
+        assert_ne!(
+            driver_thread, engine_thread,
+            "driver turn must run off the engine thread"
+        );
+        let post_threads = host.post_threads();
+        assert_eq!(post_threads.len(), 2);
+        assert!(
+            post_threads.iter().all(|thread| *thread == engine_thread),
+            "onFrame callbacks must post on the engine thread"
+        );
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_turn_offloads_driver_turn_and_posts_frames_on_engine_thread() {
+        let frames = vec![
+            TurnFrame::Status {
+                message: "first".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "second".to_owned(),
+            },
+        ];
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let turn_thread = Arc::new(Mutex::new(None));
+        let (instance, runtime, _directory) = gated_hub(
+            frames,
+            entered.clone(),
+            release.clone(),
+            turn_thread.clone(),
+        )
+        .await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let engine_thread = std::thread::current().id();
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = tokio::task::LocalSet::new()
+            .run_until(async {
+                let turn_session = session.clone();
+                let turn = tokio::task::spawn_local(async move {
+                    Session::turn(
+                        turn_session,
+                        TurnRequestView::new("hello".to_owned()),
+                        Some(callback),
+                    )
+                    .await
+                });
+                tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                    .await
+                    .expect("driver turn started off the engine thread");
+                assert!(
+                    !turn.is_finished(),
+                    "Session::turn must await the driver off the engine thread"
+                );
+                release.notify_one();
+                tokio::time::timeout(Duration::from_secs(2), turn)
+                    .await
+                    .expect("turn completion")
+                    .expect("turn task")
+                    .expect("turn outcome")
+            })
+            .await;
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        assert_eq!(host.frames(), expected_frames());
+        let driver_thread = turn_thread
+            .lock()
+            .expect("turn thread")
+            .expect("driver turn ran");
+        assert_ne!(
+            driver_thread, engine_thread,
+            "driver turn must run off the engine thread"
+        );
+        let post_threads = host.post_threads();
+        assert_eq!(post_threads.len(), 2);
+        assert!(
+            post_threads.iter().all(|thread| *thread == engine_thread),
+            "onFrame callbacks must post on the engine thread"
+        );
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        assert_eq!(proof.class, agents_hub_nshm::ReclaimClass::Reclaimed);
+        AgentsHub::close(instance).await.expect("close hub");
     }
 }

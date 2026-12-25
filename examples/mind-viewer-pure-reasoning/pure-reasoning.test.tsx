@@ -1,7 +1,8 @@
 import { expect, open, test } from "nsh/test";
+import { AgentsHub } from "agents-hub";
 import type { FrameView } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
-import { loopbackConsent, openPureReasoning, pureRefusal, scriptedConsent, syntheticConsent, turnPureReasoning } from "./src/pure-reasoning";
+import { PURE_REASONING_MCP_SERVERS, loopbackConsent, openPureReasoning, probePureReasoningBinding, pureReasoningBinding, pureReasoningSessionSnapshot, pureRefusal, scriptedConsent, syntheticConsent, turnPureReasoning } from "./src/pure-reasoning";
 import type { PureReasoningConsent } from "./src/pure-reasoning";
 
 const acpEntries: Record<string, boolean> = { opencode: true, kimi: true, agy: true };
@@ -66,11 +67,34 @@ test("discovered drivers refuse PureReasoning instead of downgrading", async () 
   }
 });
 
+test("AgentsHub.open exposes the opaque v0.4 hub factory", async () => {
+  const hub = await AgentsHub.open();
+  try {
+    expect(typeof hub.openSession).toBe("function");
+    expect("command" in hub).toBe(false);
+  } finally {
+    await hub.close();
+  }
+});
+
 test("scripted prelude refusal matrix sends no prompt or frame", async () => {
   const app = await open("./App.tsx");
   const { hub, discovery } = await discovered();
   const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-scripted");
   if (!runtime) throw new Error("scripted runtime missing");
+  const binding = pureReasoningBinding(hub, runtime);
+  expect(binding.binding).toBe("fixture");
+  expect(binding.status).toBe("ready");
+  expect(binding.driver).toBe("acp");
+  const probe = await probePureReasoningBinding(hub, runtime);
+  expect(probe.profile).toBe("pure_reasoning");
+  expect(probe.driver).toBe("acp");
+  const adaptation = discovery.adaptations.find((row) => row.entry === "fixture-scripted");
+  expect(adaptation?.catalogTier).toBe("catalog");
+  expect(adaptation?.catalogSource).toBe("kimi_provider_list");
+  const catalog = await hub.listModels(runtime);
+  expect(catalog.source).toBe("kimi_provider_list");
+  expect(catalog.providers[0]?.models[0]?.modelId).toBe("fixture-model");
   const { session } = await openPureReasoning(hub, runtime);
   try {
     for (const [field, code] of [
@@ -94,9 +118,14 @@ test("scripted prelude refusal matrix sends no prompt or frame", async () => {
         refusal = pureRefusal(error);
       }
       expect(refusal?.code).toBe(code);
+      expect(refusal?.promptDispatched).toBe(false);
       expect(frames).toEqual([]);
       expect(await app.fake("agents-hub", "prompt_count")).toBe(0);
     }
+    expect(pureRefusal({ code: "UNSUPPORTED", message: "preflight" }).promptDispatched).toBe(false);
+    expect(
+      pureRefusal({ code: "INTERNAL", message: "post-send", promptDispatched: true }).promptDispatched,
+    ).toBe(true);
   } finally {
     await session.close();
     await hub.close();
@@ -111,10 +140,26 @@ test("matching scripted attestation writes exactly one prompt", async () => {
   if (!runtime) throw new Error("scripted runtime missing");
   const { session } = await openPureReasoning(hub, runtime);
   try {
+    const snapshot = await pureReasoningSessionSnapshot(session);
+    expect(snapshot.id.startsWith("ses_")).toBe(true);
+    expect(snapshot.capabilities.streaming).toBe(true);
+    expect(snapshot.advertised).toEqual([]);
+    expect(snapshot.current).toBeNull();
+    let mcpRefusal = null;
+    try {
+      await hub.openSession(runtime, {
+        profile: "pure_reasoning",
+        mcpServers: [...PURE_REASONING_MCP_SERVERS],
+      });
+    } catch (error) {
+      mcpRefusal = pureRefusal(error);
+    }
+    expect(mcpRefusal?.code).toBe("INVALID_INPUT");
+    expect(mcpRefusal?.promptDispatched).toBe(false);
     const frames: string[] = [];
     const outcome = await turnPureReasoning(session, '{"ok":true}', (frame) => {
       if (frame.kind === "text") frames.push(frame.delta);
-    }, scriptedConsent);
+    }, scriptedConsent, "Answer with JSON only.");
     expect(outcome.stop.reason).toBe("end_turn");
     expect(frames).toEqual(['{"ok":true}']);
     expect(await app.fake("agents-hub", "prompt_count")).toBe(1);
@@ -142,7 +187,7 @@ test("installed omp RPC runs loopback positive turn and full refusal matrix", as
     return;
   }
   try {
-    const probed = await hub.probeFor(runtime, "pure_reasoning");
+    const probed = await probePureReasoningBinding(hub, runtime);
     expect(probed.runtime.entry).toBe("omp-loopback");
     expect(probed.runtime.handle).toBe(runtime.handle);
     const positive = await openPureReasoning(hub, runtime, "/tmp");

@@ -1,14 +1,19 @@
 //! Opaque runtime, capability, discovery and refusal views for Native Shell.
 
 use agents_hub::{
-    AbortObservation, AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet,
-    CatalogReason as CoreCatalogReason, CatalogTier as CoreCatalogTier, Cleanup, ClientInfo,
-    DriverId, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelInfo,
-    ProfileBindingAdaptation, ProviderInfo, ProviderKind as CoreProviderKind, PureReasoningSupport,
-    ReclaimClass, ReclaimProof, ReclaimReason, Refusal, SessionProfile, StopReason,
-    StructuredShotSupport, TreeExit, TurnOutcome,
+    AbortObservation as CoreAbortObservation, AcpAgentSpec, Adaptation,
+    AdaptationReason as CoreAdaptationReason, AdaptationStatus as CoreAdaptationStatus,
+    Capabilities, CapabilitySupportSet, CatalogReason as CoreCatalogReason,
+    CatalogSource as CoreCatalogSource, CatalogTier as CoreCatalogTier, Cleanup as CoreCleanup,
+    ClientInfo, DriverId as CoreDriverId, LeaderExit as CoreLeaderExit, McpServer, McpTransport,
+    ModelCatalog, ModelInfo, ProfileBindingAdaptation, ProviderInfo,
+    ProviderKind as CoreProviderKind, PureReasoningSupport, ReclaimClass as CoreReclaimClass,
+    ReclaimProof, ReclaimReason as CoreReclaimReason, Refusal, SessionProfile,
+    StopReason as CoreStopReason, StructuredShotSupport, TreeExit as CoreTreeExit, TurnOutcome,
 };
-use nsh_core::element::{Arg, JsError, JsIn, JsObject, PropEnum, PropError, TsTypes};
+use nsh_core::element::{
+    JsError, JsHost, JsIn, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes,
+};
 use serde_json::Value;
 
 /// Exact session profile selector.
@@ -68,6 +73,150 @@ impl From<SessionProfileView> for SessionProfile {
     }
 }
 
+/// How far a manifest entry can be adapted on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum AdaptationStatus {
+    /// The driver serves the entry.
+    #[prop(rename = "ready")]
+    Ready,
+    /// A driver exists but the runtime is unavailable or unregistered.
+    #[prop(rename = "unadapted")]
+    Unadapted,
+    /// Discovery could not produce a trustworthy runtime verdict.
+    #[prop(rename = "probe_failed")]
+    ProbeFailed,
+}
+
+impl From<CoreAdaptationStatus> for AdaptationStatus {
+    fn from(status: CoreAdaptationStatus) -> Self {
+        match status {
+            CoreAdaptationStatus::Ready => Self::Ready,
+            CoreAdaptationStatus::Unadapted => Self::Unadapted,
+            CoreAdaptationStatus::ProbeFailed => Self::ProbeFailed,
+            _ => unreachable!("adaptation status projection must be updated"),
+        }
+    }
+}
+
+/// Why a manifest entry has its adaptation status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum AdaptationReason {
+    /// No restriction applies.
+    #[prop(rename = "none")]
+    None,
+    /// Discovery did not report the entry runtime.
+    #[prop(rename = "not_installed")]
+    NotInstalled,
+    /// No registered driver serves the entry transport or profile.
+    #[prop(rename = "driver_not_registered")]
+    DriverNotRegistered,
+    /// Discovery found a file that failed trust checks.
+    #[prop(rename = "untrusted_file")]
+    UntrustedFile,
+    /// Discovery could not obtain a clean probe batch.
+    #[prop(rename = "discovery_probe_failed")]
+    DiscoveryProbeFailed,
+}
+
+impl From<CoreAdaptationReason> for AdaptationReason {
+    fn from(reason: CoreAdaptationReason) -> Self {
+        match reason {
+            CoreAdaptationReason::None => Self::None,
+            CoreAdaptationReason::NotInstalled => Self::NotInstalled,
+            CoreAdaptationReason::DriverNotRegistered => Self::DriverNotRegistered,
+            CoreAdaptationReason::UntrustedFile => Self::UntrustedFile,
+            CoreAdaptationReason::DiscoveryProbeFailed => Self::DiscoveryProbeFailed,
+            _ => unreachable!("adaptation reason projection must be updated"),
+        }
+    }
+}
+
+/// Registered driver identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum DriverId {
+    /// Agent Client Protocol driver.
+    #[prop(rename = "acp")]
+    Acp,
+    /// Native Claude SDK driver.
+    #[prop(rename = "claude")]
+    Claude,
+    /// Native Codex SDK driver.
+    #[prop(rename = "codex")]
+    Codex,
+    /// Native DeepSeek Harness SDK driver.
+    #[prop(rename = "dsh")]
+    Dsh,
+    /// RPC PureReasoning driver.
+    #[prop(rename = "omp_rpc")]
+    OmpRpc,
+    /// Isolated headless StructuredShot driver.
+    #[prop(rename = "omp_structured_shot")]
+    OmpStructuredShot,
+    /// Pi-compatible JSONL RPC driver.
+    #[prop(rename = "pi_rpc")]
+    PiRpc,
+}
+
+impl From<CoreDriverId> for DriverId {
+    fn from(driver: CoreDriverId) -> Self {
+        match driver {
+            CoreDriverId::Acp => Self::Acp,
+            CoreDriverId::Claude => Self::Claude,
+            CoreDriverId::Codex => Self::Codex,
+            CoreDriverId::Dsh => Self::Dsh,
+            CoreDriverId::OmpRpc => Self::OmpRpc,
+            CoreDriverId::OmpStructuredShot => Self::OmpStructuredShot,
+            CoreDriverId::PiRpc => Self::PiRpc,
+            _ => unreachable!("driver identifier projection must be updated"),
+        }
+    }
+}
+
+/// Where a runtime model catalog was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum CatalogSource {
+    /// Codex app-server model listing.
+    #[prop(rename = "codex_model_list")]
+    CodexModelList,
+    /// RPC available-model listing.
+    #[prop(rename = "omp_rpc_available_models")]
+    OmpRpcAvailableModels,
+    /// Provider listing.
+    #[prop(rename = "kimi_provider_list")]
+    KimiProviderList,
+    /// Model listing.
+    #[prop(rename = "opencode_models")]
+    OpencodeModels,
+    /// RPC available-model listing.
+    #[prop(rename = "pi_rpc_available_models")]
+    PiRpcAvailableModels,
+    /// Configuration default destination.
+    #[prop(rename = "dsh_dump_config")]
+    DshDumpConfig,
+    /// Manifest-declared CLI recipe.
+    #[prop(rename = "cli_recipe")]
+    CliRecipe,
+}
+
+impl From<CoreCatalogSource> for CatalogSource {
+    fn from(source: CoreCatalogSource) -> Self {
+        match source {
+            CoreCatalogSource::CodexModelList => Self::CodexModelList,
+            CoreCatalogSource::OmpRpcAvailableModels => Self::OmpRpcAvailableModels,
+            CoreCatalogSource::KimiProviderList => Self::KimiProviderList,
+            CoreCatalogSource::OpencodeModels => Self::OpencodeModels,
+            CoreCatalogSource::PiRpcAvailableModels => Self::PiRpcAvailableModels,
+            CoreCatalogSource::DshDumpConfig => Self::DshDumpConfig,
+            CoreCatalogSource::CliRecipe => Self::CliRecipe,
+            _ => unreachable!("catalog source projection must be updated"),
+        }
+    }
+}
+
 /// PureReasoning-scoped support levels for seal and destination attestation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
 #[prop(exact)]
@@ -115,17 +264,21 @@ pub struct ProfileBindingView {
     /// Execution profile owned by the binding.
     pub profile: SessionProfileView,
     /// Binding adaptation status literal.
-    pub status: String,
+    pub status: AdaptationStatus,
     /// Stable machine-readable reason key.
-    pub reason: String,
+    pub reason: AdaptationReason,
     /// Registered driver identifier, when one serves the binding transport.
-    pub driver: Option<String>,
+    pub driver: Option<DriverId>,
     /// Declared capabilities projected from the binding driver's support levels.
     pub capabilities: CapabilityView,
     /// Whether the binding driver accepts a per-session model override.
     pub supports_model_selection: bool,
     /// Whether the binding driver accepts a per-session provider override alongside a model.
     pub supports_model_provider: bool,
+    /// Whether the binding driver accepts a per-session reasoning effort override.
+    pub supports_reasoning_effort: bool,
+    /// Whether the binding driver accepts a per-session service tier override.
+    pub supports_service_tier: bool,
     /// Per-capability support levels for the binding driver.
     pub support: CapabilitySupportView,
     /// PureReasoning-scoped seal and attestation support levels.
@@ -145,7 +298,7 @@ impl ProbeView {
     )]
     pub fn new(
         runtime: RuntimeView,
-        driver: String,
+        driver: DriverId,
         profile: SessionProfileView,
         negotiated: CapabilityView,
         support: CapabilitySupportView,
@@ -175,12 +328,14 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
         Self {
             binding: adaptation.binding,
             profile: adaptation.profile.into(),
-            status: adaptation.status.as_str().to_owned(),
-            reason: adaptation.reason.as_str().to_owned(),
-            driver: adaptation.driver.map(driver_name).map(str::to_owned),
+            status: adaptation.status.into(),
+            reason: adaptation.reason.into(),
+            driver: adaptation.driver.map(DriverId::from),
             capabilities: adaptation.support.to_capabilities().into(),
             supports_model_selection: adaptation.supports_model_selection,
             supports_model_provider: adaptation.supports_model_provider,
+            supports_reasoning_effort: adaptation.supports_reasoning_effort,
+            supports_service_tier: adaptation.supports_service_tier,
             support: adaptation.support.into(),
             pure_reasoning_support: adaptation.pure_reasoning_support.into(),
             structured_shot_support: adaptation.structured_shot_support.into(),
@@ -197,9 +352,9 @@ pub struct AdaptationView {
     /// Manifest entry identifier.
     pub entry: String,
     /// Aggregated host adaptation status literal.
-    pub status: String,
+    pub status: AdaptationStatus,
     /// Stable machine-readable reason key.
-    pub reason: String,
+    pub reason: AdaptationReason,
     /// Deduplicated driver-admitted binding profiles.
     pub supported_profiles: Vec<SessionProfileView>,
     /// Per-binding, per-profile adaptation rows in manifest order.
@@ -207,7 +362,7 @@ pub struct AdaptationView {
     /// Whether the host catalog binding resolves to a registered catalog driver.
     pub catalog_available: bool,
     /// Catalog recipe vocabulary when available; `None` otherwise.
-    pub catalog_source: Option<String>,
+    pub catalog_source: Option<CatalogSource>,
     /// Discovery tier for the catalog binding.
     pub catalog_tier: CatalogTier,
     /// Why the host has its catalog tier; `None` when a catalog is readable.
@@ -218,8 +373,8 @@ impl From<Adaptation> for AdaptationView {
     fn from(adaptation: Adaptation) -> Self {
         Self {
             entry: adaptation.entry,
-            status: adaptation.status.as_str().to_owned(),
-            reason: adaptation.reason.as_str().to_owned(),
+            status: adaptation.status.into(),
+            reason: adaptation.reason.into(),
             supported_profiles: adaptation
                 .supported_profiles
                 .into_iter()
@@ -231,9 +386,7 @@ impl From<Adaptation> for AdaptationView {
                 .map(Into::into)
                 .collect(),
             catalog_available: adaptation.catalog_available,
-            catalog_source: adaptation
-                .catalog_source
-                .map(|source| source.as_str().to_owned()),
+            catalog_source: adaptation.catalog_source.map(Into::into),
             catalog_tier: adaptation.catalog_tier.into(),
             catalog_reason: adaptation.catalog_reason.map(Into::into),
         }
@@ -259,6 +412,55 @@ pub struct OpenOptions {
     pub cwd: Option<String>,
 }
 
+/// Options controlling how discovery resolves runtimes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct DiscoveryOptionsView {
+    /// Runs the user's login session probe instead of a pure-Rust scan.
+    #[prop(default)]
+    pub login_shell: bool,
+    /// Explicit directories prepended before the caller directories.
+    #[prop(default)]
+    pub extra_dirs: Vec<String>,
+}
+
+impl DiscoveryOptionsView {
+    /// Creates default discovery options: pure-Rust scan with no extra directories.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets whether discovery runs the login session probe.
+    #[must_use]
+    pub fn with_login_shell(mut self, login_shell: bool) -> Self {
+        self.login_shell = login_shell;
+        self
+    }
+
+    /// Replaces the explicit directories prepended before the caller directories.
+    #[must_use]
+    pub fn with_extra_dirs(mut self, extra_dirs: Vec<String>) -> Self {
+        self.extra_dirs = extra_dirs;
+        self
+    }
+}
+
+impl From<DiscoveryOptionsView> for agents_hub::DiscoveryOptions {
+    fn from(options: DiscoveryOptionsView) -> Self {
+        Self::new()
+            .with_login_shell(options.login_shell)
+            .with_extra_dirs(
+                options
+                    .extra_dirs
+                    .into_iter()
+                    .map(std::path::PathBuf::from)
+                    .collect(),
+            )
+    }
+}
+
 /// Optional ACP client identity supplied for the handshake.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
@@ -279,8 +481,8 @@ pub struct AcpAgentSpecView {
     pub id: String,
     /// Bare program name; the kernel resolves and trusts the file.
     pub program: String,
-    /// Argument vector handed to the agent process.
-    pub argv: Vec<String>,
+    /// Argument vector handed to the agent process; absent means empty.
+    pub argv: Option<Vec<String>>,
     /// Optional client identity for the handshake.
     pub client_info: Option<ClientInfoView>,
 }
@@ -314,7 +516,7 @@ impl AcpAgentSpecView {
         Self {
             id,
             program,
-            argv: Vec::new(),
+            argv: None,
             client_info: None,
         }
     }
@@ -336,7 +538,7 @@ impl AcpAgentSpecView {
     /// Replaces the argument vector.
     #[must_use]
     pub fn with_argv(mut self, argv: Vec<String>) -> Self {
-        self.argv = argv;
+        self.argv = Some(argv);
         self
     }
 
@@ -357,7 +559,7 @@ impl From<ClientInfoView> for ClientInfo {
 impl From<AcpAgentSpecView> for AcpAgentSpec {
     fn from(spec: AcpAgentSpecView) -> Self {
         Self::new(spec.id, spec.program)
-            .with_argv(spec.argv)
+            .with_argv(spec.argv.unwrap_or_default())
             .with_client_info(spec.client_info.map(Into::into))
     }
 }
@@ -389,7 +591,7 @@ pub struct ProbeView {
     /// Runtime that completed the handshake.
     pub runtime: RuntimeView,
     /// Driver identifier.
-    pub driver: String,
+    pub driver: DriverId,
     /// Session profile probed.
     pub profile: SessionProfileView,
     /// Declared capabilities intersected with observations.
@@ -432,6 +634,10 @@ pub struct ModelSelectionView {
     pub provider: Option<String>,
     /// Exact model identifier.
     pub model_id: String,
+    /// Optional exact reasoning effort override; the runtime default applies when absent.
+    pub reasoning_effort: Option<String>,
+    /// Optional exact service tier override; the runtime default applies when absent.
+    pub service_tier: Option<String>,
 }
 
 impl DestinationView {
@@ -482,6 +688,8 @@ impl ModelSelectionView {
         Self {
             provider: None,
             model_id,
+            reasoning_effort: None,
+            service_tier: None,
         }
     }
 
@@ -498,11 +706,28 @@ impl ModelSelectionView {
         self.model_id = model_id;
         self
     }
+
+    /// Replaces the optional reasoning effort override.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
+        self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    /// Replaces the optional service tier override.
+    #[must_use]
+    pub fn with_service_tier(mut self, service_tier: Option<String>) -> Self {
+        self.service_tier = service_tier;
+        self
+    }
 }
 
 impl From<ModelSelectionView> for agents_hub::ModelSelection {
     fn from(selection: ModelSelectionView) -> Self {
-        Self::new(selection.model_id).with_provider(selection.provider)
+        Self::new(selection.model_id)
+            .with_provider(selection.provider)
+            .with_reasoning_effort(selection.reasoning_effort)
+            .with_service_tier(selection.service_tier)
     }
 }
 
@@ -511,117 +736,91 @@ impl From<agents_hub::ModelSelection> for ModelSelectionView {
         Self {
             provider: selection.provider,
             model_id: selection.model_id,
+            reasoning_effort: selection.reasoning_effort,
+            service_tier: selection.service_tier,
         }
     }
-}
-
-/// MCP transport kind requested for an agentic session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
-#[non_exhaustive]
-pub enum McpTransportView {
-    /// Local stdio transport.
-    #[prop(rename = "stdio")]
-    Stdio,
-    /// Remote HTTP transport.
-    #[prop(rename = "http")]
-    Http,
-    /// Remote SSE transport.
-    #[prop(rename = "sse")]
-    Sse,
 }
 
 /// One MCP server requested for an agentic session; secret values stay out of the view.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
+#[prop(tag = "transport", exact)]
 #[non_exhaustive]
-pub struct McpServerView {
-    /// Caller-visible server name.
-    pub name: String,
-    /// Transport used to reach the server.
-    pub transport: McpTransportView,
-    /// Bare stdio program name when the transport is stdio.
-    pub program: Option<String>,
-    /// Stdio program arguments when the transport is stdio.
-    pub args: Option<Vec<String>>,
-    /// Variable names read from the hub process at launch when the transport is stdio.
-    pub env_keys: Option<Vec<String>>,
-    /// Remote endpoint URL when the transport is HTTP or SSE.
-    pub url: Option<String>,
+pub enum McpServerView {
+    /// Local stdio transport.
+    #[prop(rename = "stdio")]
+    Stdio {
+        /// Caller-visible server name.
+        name: String,
+        /// Bare stdio program name.
+        program: String,
+        /// Stdio program arguments.
+        args: Vec<String>,
+        /// Variable names read from the hub process at launch.
+        env_keys: Vec<String>,
+    },
+    /// Remote HTTP transport.
+    #[prop(rename = "http")]
+    Http {
+        /// Caller-visible server name.
+        name: String,
+        /// Remote endpoint URL.
+        url: String,
+    },
+    /// Remote SSE transport.
+    #[prop(rename = "sse")]
+    Sse {
+        /// Caller-visible server name.
+        name: String,
+        /// Remote endpoint URL.
+        url: String,
+    },
 }
 
 impl McpServerView {
-    /// Creates one MCP server view.
+    /// Creates one local stdio MCP server view.
     #[must_use]
-    pub fn new(name: String, transport: McpTransportView) -> Self {
-        Self {
+    pub fn stdio(name: String, program: String, args: Vec<String>, env_keys: Vec<String>) -> Self {
+        Self::Stdio {
             name,
-            transport,
-            program: None,
-            args: None,
-            env_keys: None,
-            url: None,
+            program,
+            args,
+            env_keys,
         }
     }
 
-    /// Replaces the caller-visible server name.
+    /// Creates one remote HTTP MCP server view.
     #[must_use]
-    pub fn with_name(mut self, name: String) -> Self {
-        self.name = name;
-        self
+    pub fn http(name: String, url: String) -> Self {
+        Self::Http { name, url }
     }
 
-    /// Replaces the transport kind.
+    /// Creates one remote SSE MCP server view.
     #[must_use]
-    pub fn with_transport(mut self, transport: McpTransportView) -> Self {
-        self.transport = transport;
-        self
-    }
-
-    /// Replaces the optional stdio program.
-    #[must_use]
-    pub fn with_program(mut self, program: Option<String>) -> Self {
-        self.program = program;
-        self
-    }
-
-    /// Replaces the optional stdio arguments.
-    #[must_use]
-    pub fn with_args(mut self, args: Option<Vec<String>>) -> Self {
-        self.args = args;
-        self
-    }
-
-    /// Replaces the optional stdio environment variable names.
-    #[must_use]
-    pub fn with_env_keys(mut self, env_keys: Option<Vec<String>>) -> Self {
-        self.env_keys = env_keys;
-        self
-    }
-
-    /// Replaces the optional remote endpoint URL.
-    #[must_use]
-    pub fn with_url(mut self, url: Option<String>) -> Self {
-        self.url = url;
-        self
+    pub fn sse(name: String, url: String) -> Self {
+        Self::Sse { name, url }
     }
 }
 
 impl From<McpServerView> for McpServer {
     fn from(server: McpServerView) -> Self {
-        let transport = match server.transport {
-            McpTransportView::Stdio => McpTransport::Stdio {
-                command: server.program.unwrap_or_default(),
-                args: server.args.unwrap_or_default(),
-                env_keys: server.env_keys.unwrap_or_default(),
-            },
-            McpTransportView::Http => McpTransport::Http {
-                url: server.url.unwrap_or_default(),
-            },
-            McpTransportView::Sse => McpTransport::Sse {
-                url: server.url.unwrap_or_default(),
-            },
-        };
-        Self::new(server.name, transport)
+        match server {
+            McpServerView::Stdio {
+                name,
+                program,
+                args,
+                env_keys,
+            } => Self::new(
+                name,
+                McpTransport::Stdio {
+                    command: program,
+                    args,
+                    env_keys,
+                },
+            ),
+            McpServerView::Http { name, url } => Self::new(name, McpTransport::Http { url }),
+            McpServerView::Sse { name, url } => Self::new(name, McpTransport::Sse { url }),
+        }
     }
 }
 
@@ -774,7 +973,7 @@ pub struct TurnRequestView {
     pub prompt: String,
     /// Consumer output schema for a sealed or structured-shot turn.
     pub output_schema: Option<Value>,
-    /// Optional caller-supplied instructions for a pure-reasoning turn.
+    /// Optional caller-supplied instructions for a pure-reasoning or structured-shot turn.
     pub instructions: Option<String>,
 }
 
@@ -827,12 +1026,38 @@ impl TurnRequestView {
     }
 }
 
+/// The reason a turn stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum StopReason {
+    /// The model finished its turn normally.
+    #[prop(rename = "end_turn")]
+    EndTurn,
+    /// The session reached its turn bound.
+    #[prop(rename = "max_turns")]
+    MaxTurns,
+    /// Cancellation settled the turn.
+    #[prop(rename = "cancelled")]
+    Cancelled,
+}
+
+impl From<CoreStopReason> for StopReason {
+    fn from(reason: CoreStopReason) -> Self {
+        match reason {
+            CoreStopReason::EndTurn => Self::EndTurn,
+            CoreStopReason::MaxTurns => Self::MaxTurns,
+            CoreStopReason::Cancelled => Self::Cancelled,
+            _ => unreachable!("stop reason projection must be updated"),
+        }
+    }
+}
+
 /// Stable final stop information.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
 pub struct StopView {
     /// Stop reason variant name.
-    pub reason: String,
+    pub reason: StopReason,
 }
 
 /// Reported token usage for one completed turn.
@@ -868,20 +1093,186 @@ pub struct RunOnceResultView {
 
 impl From<TurnOutcome> for TurnOutcomeView {
     fn from(outcome: TurnOutcome) -> Self {
-        let reason = match outcome.stop {
-            StopReason::EndTurn => "end_turn",
-            StopReason::MaxTurns => "max_turns",
-            StopReason::Cancelled => "cancelled",
-            _ => "unknown",
-        };
         Self {
             stop: StopView {
-                reason: reason.to_owned(),
+                reason: outcome.stop.into(),
             },
             usage: outcome.usage.map(|usage| UsageView {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
             }),
+        }
+    }
+}
+
+/// Why the tree is being reclaimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum ReclaimReason {
+    /// The caller cancelled the session.
+    #[prop(rename = "cancelled")]
+    Cancelled,
+    /// The operation deadline elapsed.
+    #[prop(rename = "timeout")]
+    Timeout,
+    /// The session is shutting down.
+    #[prop(rename = "shutdown")]
+    Shutdown,
+}
+
+impl From<CoreReclaimReason> for ReclaimReason {
+    fn from(reason: CoreReclaimReason) -> Self {
+        match reason {
+            CoreReclaimReason::Cancelled => Self::Cancelled,
+            CoreReclaimReason::Timeout => Self::Timeout,
+            CoreReclaimReason::Shutdown => Self::Shutdown,
+            _ => unreachable!("reclaim reason projection must be updated"),
+        }
+    }
+}
+
+/// Fact 1: the leader itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum LeaderExit {
+    /// The leader could not be observed (or was still alive).
+    #[prop(rename = "not_observed")]
+    NotObserved,
+    /// The leader exited and was reaped during reclaim.
+    #[prop(rename = "exited")]
+    Exited,
+    /// The leader was already gone before reclaim observed it.
+    #[prop(rename = "gone")]
+    Gone,
+}
+
+impl From<CoreLeaderExit> for LeaderExit {
+    fn from(exit: CoreLeaderExit) -> Self {
+        match exit {
+            CoreLeaderExit::NotObserved => Self::NotObserved,
+            CoreLeaderExit::Exited => Self::Exited,
+            CoreLeaderExit::Gone => Self::Gone,
+            _ => unreachable!("leader exit projection must be updated"),
+        }
+    }
+}
+
+/// Fact 2: every descendant in the group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum TreeExit {
+    /// No member of the group remains.
+    #[prop(rename = "gone")]
+    Gone,
+    /// Only unreaped zombies remain; counts as gone.
+    #[prop(rename = "zombies_only")]
+    ZombiesOnly,
+    /// Live members remain; evidence is kept.
+    #[prop(rename = "alive")]
+    Alive,
+    /// The platform cannot prove the tree exit.
+    #[prop(rename = "unverified")]
+    Unverified,
+}
+
+impl From<&CoreTreeExit> for TreeExit {
+    fn from(exit: &CoreTreeExit) -> Self {
+        match exit {
+            CoreTreeExit::Gone => Self::Gone,
+            CoreTreeExit::ZombiesOnly => Self::ZombiesOnly,
+            CoreTreeExit::Alive { .. } => Self::Alive,
+            CoreTreeExit::Unverified => Self::Unverified,
+            _ => unreachable!("tree exit projection must be updated"),
+        }
+    }
+}
+
+/// Fact 3: the handed-in abort observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum AbortObservation {
+    /// No abort was requested.
+    #[prop(rename = "not_requested")]
+    NotRequested,
+    /// An abort was requested by the caller.
+    #[prop(rename = "requested")]
+    Requested,
+    /// The abort was observed to complete.
+    #[prop(rename = "observed")]
+    Observed,
+}
+
+impl From<CoreAbortObservation> for AbortObservation {
+    fn from(observation: CoreAbortObservation) -> Self {
+        match observation {
+            CoreAbortObservation::NotRequested => Self::NotRequested,
+            CoreAbortObservation::Requested => Self::Requested,
+            CoreAbortObservation::Observed => Self::Observed,
+            _ => unreachable!("abort observation projection must be updated"),
+        }
+    }
+}
+
+/// Fact 4: the cleanup result of the ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum Cleanup {
+    /// Cleanup finished.
+    #[prop(rename = "done")]
+    Done,
+    /// Cleanup could not be completed or proven.
+    #[prop(rename = "failed")]
+    Failed,
+    /// Cleanup was skipped.
+    #[prop(rename = "skipped")]
+    Skipped,
+    /// Nothing was started, so no cleanup was needed.
+    #[prop(rename = "not_needed")]
+    NotNeeded,
+}
+
+impl From<&CoreCleanup> for Cleanup {
+    fn from(cleanup: &CoreCleanup) -> Self {
+        match cleanup {
+            CoreCleanup::Done { .. } => Self::Done,
+            CoreCleanup::Failed { .. } => Self::Failed,
+            CoreCleanup::Skipped => Self::Skipped,
+            CoreCleanup::NotNeeded => Self::NotNeeded,
+            _ => unreachable!("cleanup projection must be updated"),
+        }
+    }
+}
+
+/// The refusal-facing classification derived from a proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum ReclaimClass {
+    /// The tree was reclaimed.
+    #[prop(rename = "reclaimed")]
+    Reclaimed,
+    /// Reclaim ran for a cancellation.
+    #[prop(rename = "cancelled")]
+    Cancelled,
+    /// Reclaim ran for a timeout.
+    #[prop(rename = "timeout")]
+    Timeout,
+    /// Descendants survived reclaim.
+    #[prop(rename = "descendants_alive")]
+    DescendantsAlive,
+    /// Reclaim could not be proven.
+    #[prop(rename = "unverified")]
+    Unverified,
+}
+
+impl From<CoreReclaimClass> for ReclaimClass {
+    fn from(class: CoreReclaimClass) -> Self {
+        match class {
+            CoreReclaimClass::Reclaimed => Self::Reclaimed,
+            CoreReclaimClass::Cancelled => Self::Cancelled,
+            CoreReclaimClass::Timeout => Self::Timeout,
+            CoreReclaimClass::DescendantsAlive => Self::DescendantsAlive,
+            CoreReclaimClass::Unverified => Self::Unverified,
+            _ => unreachable!("reclaim class projection must be updated"),
         }
     }
 }
@@ -892,73 +1283,42 @@ impl From<TurnOutcome> for TurnOutcomeView {
 #[non_exhaustive]
 pub struct ReclaimProofView {
     /// Why reclaim was requested.
-    pub reason: String,
+    pub reason: ReclaimReason,
     /// Separate leader-exit observation.
-    pub leader_exit: String,
+    pub leader_exit: LeaderExit,
     /// Separate tree-exit observation.
-    pub tree_exit: String,
+    pub tree_exit: TreeExit,
     /// Number of surviving descendants.
     pub survivors: usize,
     /// Abort observation.
-    pub abort: String,
+    pub abort: AbortObservation,
     /// Cleanup observation.
-    pub cleanup: String,
+    pub cleanup: Cleanup,
     /// Whether reclaim escalated to SIGKILL.
     pub escalated_to_kill: bool,
     /// Evidence class.
-    pub class: String,
+    pub class: ReclaimClass,
 }
 
 impl From<ReclaimProof> for ReclaimProofView {
     fn from(proof: ReclaimProof) -> Self {
-        let class = match proof.class() {
-            ReclaimClass::Reclaimed => "reclaimed",
-            ReclaimClass::Cancelled => "cancelled",
-            ReclaimClass::Timeout => "timeout",
-            ReclaimClass::DescendantsAlive => "descendants_alive",
-            ReclaimClass::Unverified => "unverified",
-            _ => "unknown",
+        let survivors = match &proof.tree_exit {
+            CoreTreeExit::Alive { survivors } => survivors.len(),
+            _ => 0,
         };
-        let (tree_exit, survivors) = match &proof.tree_exit {
-            TreeExit::Gone => ("gone", 0),
-            TreeExit::ZombiesOnly => ("zombies_only", 0),
-            TreeExit::Alive { survivors } => ("alive", survivors.len()),
-            TreeExit::Unverified => ("unverified", 0),
-            _ => ("unknown", 0),
-        };
-        let (cleanup, escalated_to_kill) = match proof.cleanup {
-            Cleanup::Done { escalated_to_kill } => ("done", escalated_to_kill),
-            Cleanup::Failed { .. } => ("failed", false),
-            Cleanup::Skipped => ("skipped", false),
-            _ => ("unknown", false),
+        let escalated_to_kill = match proof.cleanup {
+            CoreCleanup::Done { escalated_to_kill } => escalated_to_kill,
+            _ => false,
         };
         Self {
-            reason: match proof.reason {
-                ReclaimReason::Shutdown => "shutdown",
-                ReclaimReason::Cancelled => "cancelled",
-                ReclaimReason::Timeout => "timeout",
-                _ => "unknown",
-            }
-            .to_owned(),
-            leader_exit: match proof.leader_exit {
-                LeaderExit::NotObserved => "not_observed",
-                LeaderExit::Exited => "exited",
-                LeaderExit::Gone => "gone",
-                _ => "unknown",
-            }
-            .to_owned(),
-            tree_exit: tree_exit.to_owned(),
+            reason: proof.reason.into(),
+            leader_exit: proof.leader_exit.into(),
+            tree_exit: TreeExit::from(&proof.tree_exit),
             survivors,
-            abort: match proof.abort {
-                AbortObservation::NotRequested => "not_requested",
-                AbortObservation::Requested => "requested",
-                AbortObservation::Observed => "observed",
-                _ => "unknown",
-            }
-            .to_owned(),
-            cleanup: cleanup.to_owned(),
+            abort: proof.abort.into(),
+            cleanup: Cleanup::from(&proof.cleanup),
             escalated_to_kill,
-            class: class.to_owned(),
+            class: proof.class().into(),
         }
     }
 }
@@ -1196,19 +1556,6 @@ pub struct CapabilitySupportView {
     pub resume: CapabilitySupport,
 }
 
-fn driver_name(driver: DriverId) -> &'static str {
-    match driver {
-        DriverId::Acp => "acp",
-        DriverId::Claude => "claude",
-        DriverId::Codex => "codex",
-        DriverId::Dsh => "dsh",
-        DriverId::OmpRpc => "omp_rpc",
-        DriverId::OmpStructuredShot => "omp_structured_shot",
-        DriverId::PiRpc => "pi_rpc",
-        _ => "unknown",
-    }
-}
-
 pub(crate) fn capability_support(level: agents_hub::CapabilitySupport) -> CapabilitySupport {
     match level {
         agents_hub::CapabilitySupport::Supported => CapabilitySupport::Supported,
@@ -1394,7 +1741,7 @@ pub struct ModelCatalogView {
     /// Providers in runtime order.
     pub providers: Vec<ProviderView>,
     /// Where the catalog was read from.
-    pub source: String,
+    pub source: CatalogSource,
     /// Whether the consumer may supply provider, API or base URL overrides.
     pub customizable: bool,
     /// Why the catalog is read-only; absent when customizable.
@@ -1454,7 +1801,7 @@ impl ModelCatalogView {
     #[must_use]
     pub fn new(
         providers: Vec<ProviderView>,
-        source: String,
+        source: CatalogSource,
         customizable: bool,
         readonly_reason: Option<String>,
     ) -> Self {
@@ -1512,7 +1859,7 @@ impl From<ModelCatalog> for ModelCatalogView {
         let catalog = catalog.sanitized();
         Self {
             providers: catalog.providers.into_iter().map(Into::into).collect(),
-            source: catalog.source.as_str().to_owned(),
+            source: catalog.source.into(),
             customizable: catalog.customizable,
             readonly_reason: catalog.readonly_reason,
             harness_id: catalog.harness_id,
@@ -1530,6 +1877,8 @@ pub struct RefusalView {
     pub code: RefusalCode,
     /// Human-readable detail.
     pub message: String,
+    /// Whether the turn had already sent prompt bytes before refusing.
+    pub prompt_dispatched: bool,
 }
 
 /// A non-throwing probe of a thrown refusal.
@@ -1539,9 +1888,11 @@ pub struct RefusalProbe {
     pub code: Option<String>,
     /// The human-readable detail, when the input is a refusal-shaped object.
     pub message: Option<String>,
+    /// Whether the turn had already sent prompt bytes; defaults to `false`.
+    pub prompt_dispatched: bool,
 }
 
-impl Arg for RefusalProbe {
+impl JsValue for RefusalProbe {
     fn ts_type(_types: &mut TsTypes) -> String {
         "unknown".into()
     }
@@ -1550,28 +1901,59 @@ impl Arg for RefusalProbe {
         fn string_field(value: JsIn<'_>, key: &str) -> Option<String> {
             value.field(key).ok()?.get().as_string()
         }
+        let prompt_dispatched = value
+            .field("promptDispatched")
+            .ok()
+            .and_then(|field| field.get().as_bool())
+            .unwrap_or(false);
 
         Ok(Self {
             code: string_field(value, "code"),
             message: string_field(value, "message"),
+            prompt_dispatched,
         })
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        for (key, value) in [
+            ("code", self.code.as_deref()),
+            ("message", self.message.as_deref()),
+        ] {
+            if let Some(value) = value {
+                let raw = host.new_string(value)?;
+                host.set_field(object, key, raw)?;
+            }
+        }
+        let dispatched = host.new_bool(self.prompt_dispatched);
+        host.set_field(object, "promptDispatched", dispatched)?;
+        Ok(owned)
     }
 }
 
-/// Reads a refusal code and message from a thrown error.
+/// Reads a refusal code, message and dispatch state from a thrown error.
 #[must_use]
 pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
     let refusal = Refusal::parse(error.code.as_deref()?)?;
     Some(RefusalView {
         code: RefusalCode::from_refusal(refusal)?,
         message: error.message?,
+        prompt_dispatched: error.prompt_dispatched,
     })
 }
 
 /// Converts a kernel refusal into a JavaScript error with its stable code.
 #[must_use]
 pub fn refusal_to_js_error(refused: agents_hub::Refused) -> JsError {
-    JsError::Error(refused.message).with_code(refused.code.as_str())
+    JsError::Error(refused.message)
+        .with_code(refused.code.as_str())
+        .with("promptDispatched", refused.prompt_dispatched)
+}
+
+/// Builds the disposed-handle refusal error.
+pub(crate) fn handle_closed() -> JsError {
+    refusal_to_js_error(agents_hub::Refused::from(Refusal::HandleClosed))
 }
 
 /// Validates and returns an opaque runtime token without resolving it.

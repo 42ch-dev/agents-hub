@@ -23,9 +23,11 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -35,9 +37,7 @@ use agents_hub::SessionProfile;
 #[cfg(test)]
 use agents_hub::discovery::Discovery;
 use agents_hub::discovery::{Discovered, ProbeEnv};
-#[cfg(test)]
-use agents_hub::{AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit};
-use agents_hub::{Adaptation, Capabilities, Driver, DriverId, Refusal, Refused, SessionOptions};
+use agents_hub::{Adaptation, Capabilities, Driver, Refusal, Refused, SessionOptions};
 #[cfg(test)]
 use agents_hub::{
     FrameSink, ProbeReport, RuntimeRegistry, Session as DriverSession, SessionHandle, Transport,
@@ -46,24 +46,28 @@ use agents_hub::{
 #[cfg(test)]
 use async_trait::async_trait;
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
-use tokio::sync::mpsc;
 
 mod events;
 mod session;
 mod views;
+#[cfg(test)]
 use events::EventMapper;
 pub use events::{FrameView, StatusMessage};
 pub use session::Session;
+#[cfg(test)]
 use session::{FRAME_CHANNEL_CAPACITY, FrameBudget, JsFrameSink};
+use session::{close_session, stream_turn};
+use views::handle_closed;
 pub use views::{
-    AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
-    CatalogReason, CatalogTier, ClientInfoView, ContractView, DestinationView, DiscoveryView,
-    HostAuthStatus, McpServerView, McpTransportView, ModelCatalogView, ModelSelectionView,
-    ModelView, OpenOptions, PermissionMode, ProbeView, ProfileBindingView, ProviderKind,
-    ProviderView, PureReasoningSupportView, ReclaimProofView, RefusalCode, RefusalProbe,
-    RefusalView, RunOnceResultView, RuntimeView, SessionProfileView, SpellingView, StopView,
-    StructuredShotSupportView, TurnOutcomeView, TurnRequestView, UsageView, parse_refusal,
-    parse_runtime, refusal_to_js_error,
+    AbortObservation, AcpAgentSpecView, AdaptationReason, AdaptationStatus, AdaptationView,
+    CapabilitySupport, CapabilitySupportView, CapabilityView, CatalogReason, CatalogSource,
+    CatalogTier, Cleanup, ClientInfoView, ContractView, DestinationView, DiscoveryOptionsView,
+    DiscoveryView, DriverId, HostAuthStatus, LeaderExit, McpServerView, ModelCatalogView,
+    ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView, ProfileBindingView,
+    ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass, ReclaimProofView,
+    ReclaimReason, RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView,
+    SessionProfileView, SpellingView, StopReason, StopView, StructuredShotSupportView, TreeExit,
+    TurnOutcomeView, TurnRequestView, UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -81,7 +85,7 @@ pub struct ExtraRuntime {
     /// Verified runtime issued into this hub's registry.
     pub runtime: agents_hub::VerifiedRuntime,
     /// Optional catalog-source label projected to Native Shell consumers.
-    pub catalog_source: Option<String>,
+    pub catalog_source: Option<CatalogSource>,
 }
 
 impl ExtraRuntime {
@@ -111,7 +115,7 @@ impl ExtraRuntime {
 
     /// Replaces the optional catalog-source label.
     #[must_use]
-    pub fn with_catalog_source(mut self, catalog_source: Option<String>) -> Self {
+    pub fn with_catalog_source(mut self, catalog_source: Option<CatalogSource>) -> Self {
         self.catalog_source = catalog_source;
         self
     }
@@ -121,7 +125,7 @@ impl ExtraRuntime {
 struct RegisteredExtraRuntime {
     entry: agents_hub::manifest::Entry,
     handle: agents_hub::RuntimeHandle,
-    catalog_source: Option<String>,
+    catalog_source: Option<CatalogSource>,
 }
 
 /// The static boundary for opaque kernel values.
@@ -219,16 +223,21 @@ impl AgentsHub {
     ///
     /// # Errors
     /// Returns a refusal when the built-in manifest cannot be read.
-    pub async fn discover(this: Instance<Self>) -> Result<DiscoveryView, JsError> {
+    pub async fn discover(
+        this: Instance<Self>,
+        options: Option<DiscoveryOptionsView>,
+    ) -> Result<DiscoveryView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let (hub, extra_runtimes) =
             this.with(|value| (value.hub.clone(), value.extra_runtimes.clone()));
+        let options: agents_hub::DiscoveryOptions =
+            options.map_or_else(agents_hub::DiscoveryOptions::new, Into::into);
         let discover_hub = hub.clone();
         let (manifest, report) = nsh_core::element::background(async move {
             let manifest = discover_hub.manifest()?;
-            let report = discover_hub.discover_default().await?;
+            let report = discover_hub.discover_with_options(options).await?;
             Ok::<_, Refused>((manifest, report))
         })
         .await
@@ -311,7 +320,7 @@ impl AgentsHub {
         spec: AcpAgentSpecView,
     ) -> Result<RuntimeView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
         let spec: agents_hub::AcpAgentSpec = spec.into();
@@ -338,13 +347,35 @@ impl AgentsHub {
         profile: SessionProfileView,
     ) -> Result<ProfileBindingView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
         let handle = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
         hub.inspect_profile(&handle, profile.into())
+            .map(ProfileBindingView::from)
+            .map_err(refusal_to_js_error)
+    }
+
+    /// Returns one unified inspection row for the named binding owning `profile`.
+    ///
+    /// # Errors
+    /// Returns a refusal for an unknown runtime, a blank or unknown binding, or a wrong profile.
+    pub fn inspect_profile_binding(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+        binding: String,
+        profile: SessionProfileView,
+    ) -> Result<ProfileBindingView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let hub = this.with(|value| value.hub.clone());
+        let handle = hub
+            .runtime_handle(&runtime.handle)
+            .map_err(refusal_to_js_error)?;
+        hub.inspect_profile_binding(&handle, &binding, profile.into())
             .map(ProfileBindingView::from)
             .map_err(refusal_to_js_error)
     }
@@ -359,7 +390,7 @@ impl AgentsHub {
         profile: SessionProfileView,
     ) -> Result<ProbeView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
         let handle = hub
@@ -372,38 +403,36 @@ impl AgentsHub {
                 .await
                 .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
                 .map_err(refusal_to_js_error)?;
-        let verified = registry
-            .resolve(&report.runtime)
+        probe_view(report, &registry)
+    }
+
+    /// Performs a handshake for the named binding owning `profile` without sending a prompt.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic probe refusal, an unknown runtime or binding error,
+    /// or `UNSUPPORTED`.
+    pub async fn probe_for_binding(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+        binding: String,
+        profile: SessionProfileView,
+    ) -> Result<ProbeView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let hub = this.with(|value| value.hub.clone());
+        let handle = hub
+            .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let runtime = RuntimeView {
-            handle: report.runtime.as_str().to_owned(),
-            entry: verified.entry_id.clone(),
-        };
-        let driver = driver_name(report.driver).to_owned();
-        let profile = report.profile.into();
-        let negotiated = report.negotiated.into();
-        let support = report.support.into();
-        let supported_profiles = report
-            .supported_profiles
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        let pure_reasoning_support = report.pure_reasoning_support.into();
-        let structured_shot_support = report.structured_shot_support.into();
-        let host_auth = HostAuthStatus::from(report.host_auth);
-        let handshake_ms = report.handshake.as_secs_f64() * 1000.0;
-        Ok(ProbeView {
-            runtime,
-            driver,
-            profile,
-            negotiated,
-            support,
-            supported_profiles,
-            pure_reasoning_support,
-            structured_shot_support,
-            host_auth,
-            handshake_ms,
+        let registry = hub.registry().clone();
+        let profile: agents_hub::SessionProfile = profile.into();
+        let report = nsh_core::element::background(async move {
+            hub.probe_for_binding(&handle, &binding, profile).await
         })
+        .await
+        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+        .map_err(refusal_to_js_error)?;
+        probe_view(report, &registry)
     }
 
     /// Lists the models reported by a runtime without sending a prompt.
@@ -415,7 +444,7 @@ impl AgentsHub {
         runtime: RuntimeView,
     ) -> Result<ModelCatalogView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let (hub, catalog_source) = this.with(|value| {
             (
@@ -424,7 +453,7 @@ impl AgentsHub {
                     .extra_runtimes
                     .iter()
                     .find(|extra| extra.handle.as_str() == runtime.handle)
-                    .and_then(|extra| extra.catalog_source.clone()),
+                    .and_then(|extra| extra.catalog_source),
             )
         });
         let handle = hub
@@ -452,7 +481,7 @@ impl AgentsHub {
         contract: ContractView,
     ) -> Result<Session, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let profile_name = contract.profile;
         let session = open_core_session(&this, runtime, contract).await?;
@@ -463,7 +492,8 @@ impl AgentsHub {
     ///
     /// Returns the turn error when the turn fails and the session closes, the close
     /// error when closing fails (retaining a failed turn error as context), or
-    /// `{ outcome, proof }`.
+    /// `{ outcome, proof }`. A close error after a successful turn is marked as
+    /// prompt-dispatched.
     ///
     /// # Errors
     /// Returns any deterministic refusal from opening, running the turn, or closing.
@@ -475,7 +505,7 @@ impl AgentsHub {
         #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
     ) -> Result<RunOnceResultView, JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         let profile_name = contract.profile;
         let session: Arc<dyn agents_hub::Session> =
@@ -483,7 +513,7 @@ impl AgentsHub {
         let request = match Session::prepare_turn(&session, profile_name, request).await {
             Ok(request) => request,
             Err(error) => {
-                return match session.close().await {
+                return match close_session(session).await {
                     Ok(_) => Err(error),
                     Err(close_error) => {
                         Err(merge_close_error(close_error, &error, "prepare error"))
@@ -491,45 +521,17 @@ impl AgentsHub {
                 };
             }
         };
-        let (sender, mut receiver) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
-        let mut sink = JsFrameSink {
-            sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
-        };
-        let turn_result = {
-            let turn = session.turn(request, &mut sink);
-            tokio::pin!(turn);
-            loop {
-                tokio::select! {
-                    result = &mut turn => {
-                        receiver.close();
-                        while let Ok(frame) = receiver.try_recv() {
-                            if let Some(on_frame) = &on_frame {
-                                on_frame.post(frame);
-                            }
-                        }
-                        break result.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
-                    }
-                    frame = receiver.recv() => {
-                        let Some(frame) = frame else {
-                            break turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
-                        };
-                        if let Some(on_frame) = &on_frame {
-                            on_frame.post(frame);
-                        }
-                    }
-                }
-            }
-        };
-        let close_result = session.close().await;
+        let turn_result = stream_turn(Arc::clone(&session), request, on_frame.as_ref()).await;
+        let close_result = close_session(session).await;
         match (turn_result, close_result) {
             (Ok(outcome), Ok(proof)) => Ok(RunOnceResultView {
                 outcome,
                 proof: ReclaimProofView::from(proof),
             }),
             (Err(turn_error), Ok(_)) => Err(turn_error),
-            (Ok(_), Err(close_error)) => Err(refusal_to_js_error(close_error)),
+            (Ok(_), Err(close_error)) => Err(refusal_to_js_error(
+                close_error.with_prompt_dispatched(true),
+            )),
             (Err(turn_error), Err(close_error)) => {
                 Err(merge_close_error(close_error, &turn_error, "turn error"))
             }
@@ -539,14 +541,42 @@ impl AgentsHub {
     /// Releases this hub boundary.
     ///
     /// # Errors
-    /// Returns a disposal type error on reuse.
+    /// Returns `HANDLE_CLOSED` when the hub is already closed.
     pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+            return Err(handle_closed());
         }
         this.dispose();
         Ok(())
     }
+}
+
+fn probe_view(
+    report: agents_hub::ProbeReport,
+    registry: &agents_hub::RuntimeRegistry,
+) -> Result<ProbeView, JsError> {
+    let verified = registry
+        .resolve(&report.runtime)
+        .map_err(refusal_to_js_error)?;
+    Ok(ProbeView {
+        runtime: RuntimeView {
+            handle: report.runtime.as_str().to_owned(),
+            entry: verified.entry_id.clone(),
+        },
+        driver: report.driver.into(),
+        profile: report.profile.into(),
+        negotiated: report.negotiated.into(),
+        support: report.support.into(),
+        supported_profiles: report
+            .supported_profiles
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        pure_reasoning_support: report.pure_reasoning_support.into(),
+        structured_shot_support: report.structured_shot_support.into(),
+        host_auth: HostAuthStatus::from(report.host_auth),
+        handshake_ms: report.handshake.as_secs_f64() * 1000.0,
+    })
 }
 
 async fn open_core_session(
@@ -567,7 +597,6 @@ async fn open_core_session(
     let runtime = hub
         .runtime_handle(&runtime.handle)
         .map_err(refusal_to_js_error)?;
-    let invalid = || refusal_to_js_error(Refused::from(Refusal::InvalidInput));
     let profile: agents_hub::SessionProfile = contract.profile.into();
     let timeout = contract.timeout_ms.map(Duration::from_millis);
     let permission_mode = contract
@@ -578,16 +607,6 @@ async fn open_core_session(
         .mcp_servers
         .map(|servers| servers.into_iter().map(Into::into).collect())
         .unwrap_or_default();
-    if profile != agents_hub::SessionProfile::Agentic
-        && (permission_mode == agents_hub::PermissionMode::AllowAll
-            || resume.is_some()
-            || !mcp_servers.is_empty())
-    {
-        return Err(invalid());
-    }
-    if profile == agents_hub::SessionProfile::PureReasoning && contract.model.is_some() {
-        return Err(invalid());
-    }
     let model = contract.model.map(Into::into);
     let binding = contract.binding;
     nsh_core::element::background(async move {
@@ -614,34 +633,37 @@ fn merge_close_error(close_error: Refused, context: &JsError, label: &str) -> Js
         Some(code) => format!("{code}: {}", context.message()),
         None => context.message().to_owned(),
     };
+    let context_dispatched = match context {
+        JsError::Fields(fields) => fields
+            .field("promptDispatched")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    };
     JsError::Error(format!(
         "{}; {label}: {context_message}",
         close_error.message
     ))
     .with_code(close_error.code.as_str())
+    .with(
+        "promptDispatched",
+        close_error.prompt_dispatched || context_dispatched,
+    )
 }
 
 fn adaptation_view(adaptation: Adaptation) -> AdaptationView {
     AdaptationView::from(adaptation)
 }
 
-fn driver_name(driver: DriverId) -> &'static str {
-    match driver {
-        DriverId::Acp => "acp",
-        DriverId::Claude => "claude",
-        DriverId::Codex => "codex",
-        DriverId::Dsh => "dsh",
-        DriverId::OmpRpc => "omp_rpc",
-        DriverId::OmpStructuredShot => "omp_structured_shot",
-        DriverId::PiRpc => "pi_rpc",
-        _ => "unknown",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agents_hub::Attestation;
+    use agents_hub::{
+        AbortObservation as CoreAbortObservation, Attestation, Cleanup as CoreCleanup, DriverId,
+        LeaderExit as CoreLeaderExit, ReclaimProof, ReclaimReason as CoreReclaimReason,
+        TreeExit as CoreTreeExit,
+    };
+    use nsh_core::element::PropEnum;
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -706,27 +728,27 @@ mod tests {
             }
             let (tree_exit, cleanup) = if self.state.survivors {
                 (
-                    TreeExit::Alive {
+                    CoreTreeExit::Alive {
                         survivors: vec![agents_hub::Survivor::new(4242, 1, "stub".to_owned())],
                     },
-                    Cleanup::Failed {
+                    CoreCleanup::Failed {
                         detail: "stub survivor".to_owned(),
                     },
                 )
             } else {
                 (
-                    TreeExit::Gone,
-                    Cleanup::Done {
+                    CoreTreeExit::Gone,
+                    CoreCleanup::Done {
                         escalated_to_kill: false,
                     },
                 )
             };
             Ok(ReclaimProof::new(
                 None,
-                ReclaimReason::Shutdown,
-                LeaderExit::Gone,
+                CoreReclaimReason::Shutdown,
+                CoreLeaderExit::Gone,
                 tree_exit,
-                AbortObservation::NotRequested,
+                CoreAbortObservation::NotRequested,
                 cleanup,
             ))
         }
@@ -768,10 +790,10 @@ mod tests {
             .await
             .expect("driver remains closable");
         assert!(state.finished.load(Ordering::SeqCst));
-        assert_eq!(proof.tree_exit, "alive");
+        assert_eq!(proof.tree_exit, TreeExit::Alive);
         assert_eq!(proof.survivors, 1);
-        assert_eq!(proof.cleanup, "failed");
-        assert_eq!(proof.class, "descendants_alive");
+        assert_eq!(proof.cleanup, Cleanup::Failed);
+        assert_eq!(proof.class, ReclaimClass::DescendantsAlive);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -806,7 +828,7 @@ mod tests {
         let proof = Session::close(instance)
             .await
             .expect("close after consumed cancel");
-        assert_eq!(proof.tree_exit, "gone");
+        assert_eq!(proof.tree_exit, TreeExit::Gone);
     }
 
     #[tokio::test]
@@ -840,7 +862,7 @@ mod tests {
         let proof = Session::close(instance)
             .await
             .expect("close reconciles completed cancel");
-        assert_eq!(proof.tree_exit, "gone");
+        assert_eq!(proof.tree_exit, TreeExit::Gone);
     }
 
     #[tokio::test]
@@ -873,10 +895,15 @@ mod tests {
             .await
             .expect_err("late cancel refusal");
         assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
-        let proof = Session::close(instance)
+        assert!(
+            instance.is_disposed(),
+            "reclaimed close disposes even when a late cancel refusal is reported"
+        );
+        let error = Session::close(instance)
             .await
-            .expect("retry after failed close");
-        assert_eq!(proof.tree_exit, "gone");
+            .expect_err("reclaimed close disposes the session");
+        assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+        assert_eq!(error.message(), "handle is closed");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -902,11 +929,13 @@ mod tests {
                 let close_instance = instance.clone();
                 let close =
                     tokio::task::spawn_local(async move { Session::close(close_instance).await });
-                tokio::task::yield_now().await;
-                assert!(
-                    close.is_finished(),
-                    "close must win before late cancel release"
-                );
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !close.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("close must win before late cancel release");
                 release.wait().await;
                 close.await.expect("close task").expect("initial close");
                 tokio::time::timeout(Duration::from_secs(1), async {
@@ -920,8 +949,8 @@ mod tests {
                 let error = Session::close(instance)
                     .await
                     .expect_err("closed session is disposed");
-                assert_eq!(error.code(), None);
-                assert_eq!(error.message(), "Session is disposed");
+                assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+                assert_eq!(error.message(), "handle is closed");
             })
             .await;
     }
@@ -955,7 +984,17 @@ mod tests {
                     close.as_mut().poll(&mut context).is_pending(),
                     "close must wait while both readiness gates are held"
                 );
-                assert!(state.close_ready.load(Ordering::SeqCst));
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !state.close_ready.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("close background started");
+                assert!(
+                    close.as_mut().poll(&mut context).is_pending(),
+                    "close must wait while both readiness gates are held"
+                );
                 assert!(!state.cancel_completed.load(Ordering::SeqCst));
 
                 // Complete cancellation while the same close future is parked on its
@@ -976,23 +1015,22 @@ mod tests {
                     .expect("first close deadline")
                     .expect_err("unread cancellation refusal");
                 assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
-                let proof =
-                    tokio::time::timeout(Duration::from_secs(2), Session::close(instance.clone()))
-                        .await
-                        .expect("second close deadline")
-                        .expect("refusal is consumed once");
-                assert_eq!(proof.tree_exit, "gone");
-                let error = Session::close(instance)
+                assert!(
+                    instance.is_disposed(),
+                    "reclaimed close disposes even when the late cancel refusal is reported"
+                );
+                let error = tokio::time::timeout(Duration::from_secs(2), Session::close(instance))
                     .await
+                    .expect("second close deadline")
                     .expect_err("successful close disposes the session");
-                assert_eq!(error.code(), None);
-                assert_eq!(error.message(), "Session is disposed");
+                assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+                assert_eq!(error.message(), "handle is closed");
             })
             .await;
     }
 
     #[tokio::test]
-    async fn successful_close_then_close_returns_disposed_type_error() {
+    async fn successful_close_then_close_returns_handle_closed() {
         let state = Arc::new(CancelState {
             calls: AtomicUsize::new(0),
             finished: AtomicBool::new(false),
@@ -1005,9 +1043,10 @@ mod tests {
         });
         let instance = test_session(state);
         Session::close(instance.clone()).await.expect("first close");
+        assert!(instance.is_disposed());
         let error = Session::close(instance).await.expect_err("second close");
-        assert_eq!(error.code(), None);
-        assert_eq!(error.message(), "Session is disposed");
+        assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+        assert_eq!(error.message(), "handle is closed");
     }
 
     #[cfg(any(
@@ -1207,6 +1246,8 @@ mod tests {
             cancelled: AtomicUsize::new(0),
             turn_error: None,
             close_error: None,
+            pure_reasoning: false,
+            turn_dispatched: AtomicBool::new(false),
         });
         let mut drivers: Vec<Arc<dyn Driver>> = Vec::new();
         let mut seen: Vec<Transport> = Vec::new();
@@ -1299,8 +1340,8 @@ mod tests {
             assert_eq!(
                 (
                     view.entry.as_str(),
-                    view.status.as_str(),
-                    view.reason.as_str()
+                    view.status.js_name(),
+                    view.reason.js_name()
                 ),
                 (id, expected.0, expected.1),
                 "entry {id}"
@@ -1312,8 +1353,16 @@ mod tests {
                 "partial",
                 "js_permission_callbacks_unsupported",
             ] {
-                assert_ne!(view.status, removed, "removed status leaked for {id}");
-                assert_ne!(view.reason, removed, "removed reason leaked for {id}");
+                assert_ne!(
+                    view.status.js_name(),
+                    removed,
+                    "removed status leaked for {id}"
+                );
+                assert_ne!(
+                    view.reason.js_name(),
+                    removed,
+                    "removed reason leaked for {id}"
+                );
             }
         };
 
@@ -1359,15 +1408,15 @@ mod tests {
         assert_eq!(claude_view.profile_bindings.len(), 2);
         assert_eq!(
             (
-                claude_view.profile_bindings[0].status.as_str(),
-                claude_view.profile_bindings[0].reason.as_str()
+                claude_view.profile_bindings[0].status.js_name(),
+                claude_view.profile_bindings[0].reason.js_name()
             ),
             ("unadapted", "not_installed")
         );
         assert_eq!(
             (
-                claude_view.profile_bindings[1].status.as_str(),
-                claude_view.profile_bindings[1].reason.as_str()
+                claude_view.profile_bindings[1].status.js_name(),
+                claude_view.profile_bindings[1].reason.js_name()
             ),
             ("unadapted", "driver_not_registered")
         );
@@ -1419,7 +1468,7 @@ mod tests {
             let discovered = verdicts.get(&entry.id).expect("claude verdict");
             let view = adaptation_view(entry, discovered, &hub);
             assert_eq!(
-                (view.status.as_str(), view.reason.as_str()),
+                (view.status.js_name(), view.reason.js_name()),
                 ("ready", "none"),
                 "primary {primary:?} masked verified alias"
             );
@@ -1531,6 +1580,8 @@ mod tests {
                     },
                     "supportsModelSelection": false,
                     "supportsModelProvider": false,
+                    "supportsReasoningEffort": false,
+                    "supportsServiceTier": false,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",
@@ -1578,6 +1629,8 @@ mod tests {
                     },
                     "supportsModelSelection": false,
                     "supportsModelProvider": false,
+                    "supportsReasoningEffort": false,
+                    "supportsServiceTier": false,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",
@@ -1648,13 +1701,13 @@ mod tests {
             receiver.try_recv().expect("tool update"),
             FrameView::ToolCallUpdate { seq: 3, .. }
         ));
-        assert!(matches!(
+        assert_eq!(
             receiver.try_recv().expect("status"),
-            FrameView::Status {
+            FrameView::Plan {
                 seq: 4,
-                message: StatusMessage::Failed
+                text: "working".to_owned()
             }
-        ));
+        );
         assert_eq!(
             receiver.try_recv().expect("text frame"),
             FrameView::Text {
@@ -1765,7 +1818,7 @@ mod tests {
             (DriverId::OmpStructuredShot, "omp_structured_shot"),
             (DriverId::PiRpc, "pi_rpc"),
         ] {
-            assert_eq!(driver_name(driver), expected);
+            assert_eq!(crate::DriverId::from(driver).js_name(), expected);
         }
     }
 
@@ -1861,6 +1914,8 @@ mod tests {
         cancelled: AtomicUsize,
         turn_error: Option<Refusal>,
         close_error: Option<Refusal>,
+        pure_reasoning: bool,
+        turn_dispatched: AtomicBool,
     }
 
     struct BoundaryDriver {
@@ -1883,6 +1938,13 @@ mod tests {
                 permission_policy: self.state.permission_policy,
                 ..Capabilities::default()
             }
+        }
+        fn pure_reasoning_support(&self) -> agents_hub::PureReasoningSupport {
+            agents_hub::PureReasoningSupport::all(if self.state.pure_reasoning {
+                agents_hub::CapabilitySupport::Supported
+            } else {
+                agents_hub::CapabilitySupport::ProtocolUnsupported
+            })
         }
         async fn probe(
             &self,
@@ -1936,6 +1998,8 @@ mod tests {
             cancelled: AtomicUsize::new(0),
             turn_error: None,
             close_error: None,
+            pure_reasoning: false,
+            turn_dispatched: AtomicBool::new(false),
         });
         let hub = AgentsHub::with_extra_drivers(
             vec![Arc::new(BoundaryDriver {
@@ -1978,8 +2042,15 @@ mod tests {
         ) -> Result<TurnOutcome, Refused> {
             if self.state.hang.load(Ordering::SeqCst) {
                 std::future::pending::<Result<TurnOutcome, Refused>>().await
+            } else if let Some(error) = self.state.turn_error {
+                let refused: Refused = error.into();
+                Err(refused
+                    .with_prompt_dispatched(self.state.turn_dispatched.load(Ordering::SeqCst)))
             } else {
-                Err(self.state.turn_error.unwrap_or(Refusal::Unsupported).into())
+                Ok(TurnOutcome {
+                    stop: agents_hub::StopReason::EndTurn,
+                    usage: None,
+                })
             }
         }
         async fn cancel(&self) -> Result<(), Refused> {
@@ -1993,11 +2064,11 @@ mod tests {
             }
             Ok(ReclaimProof::new(
                 None,
-                ReclaimReason::Shutdown,
-                LeaderExit::Gone,
-                TreeExit::Gone,
-                AbortObservation::NotRequested,
-                Cleanup::Skipped,
+                CoreReclaimReason::Shutdown,
+                CoreLeaderExit::Gone,
+                CoreTreeExit::Gone,
+                CoreAbortObservation::NotRequested,
+                CoreCleanup::Skipped,
             ))
         }
     }
@@ -2017,6 +2088,26 @@ mod tests {
         turn_error: Option<Refusal>,
         close_error: Option<Refusal>,
     ) -> (RuntimeView, Arc<BoundaryState>, tempfile::TempDir) {
+        register_boundary_driver_profiles(
+            hub,
+            protocol,
+            permission_policy,
+            turn_error,
+            close_error,
+            vec![SessionProfile::Agentic],
+            false,
+        )
+    }
+
+    fn register_boundary_driver_profiles(
+        hub: &AgentsHub,
+        protocol: &str,
+        permission_policy: bool,
+        turn_error: Option<Refusal>,
+        close_error: Option<Refusal>,
+        profiles: Vec<SessionProfile>,
+        pure_reasoning: bool,
+    ) -> (RuntimeView, Arc<BoundaryState>, tempfile::TempDir) {
         let state = Arc::new(BoundaryState {
             opened: AtomicUsize::new(0),
             permission_policy,
@@ -2026,6 +2117,8 @@ mod tests {
             cancelled: AtomicUsize::new(0),
             turn_error,
             close_error,
+            pure_reasoning,
+            turn_dispatched: AtomicBool::new(false),
         });
         let transport = Transport::Rpc {
             protocol: protocol.to_owned(),
@@ -2046,7 +2139,7 @@ mod tests {
         }
         let bindings = vec![agents_hub::ProfileBinding::new(
             "agentic".to_owned(),
-            vec![SessionProfile::Agentic],
+            profiles,
             transport.clone(),
         )];
         let verified =
@@ -2150,6 +2243,142 @@ mod tests {
             "missing prepare code: {}",
             error.message()
         );
+    }
+
+    #[tokio::test]
+    async fn run_once_marks_prompt_dispatched_when_turn_succeeds_and_close_fails() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, _state, _dir) = register_boundary_driver_with(
+            &hub,
+            "run-once-close-failure",
+            true,
+            None,
+            Some(Refusal::DescendantsAlive),
+        );
+        let error = AgentsHub::run_once(
+            Instance::new(hub),
+            runtime,
+            agentic_contract(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+        )
+        .await
+        .expect_err("close failure after a successful turn must refuse");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+        assert_eq!(prompt_dispatched(&error), Some(true));
+        let JsError::Fields(fields) = &error else {
+            panic!("close refusal must attach fields");
+        };
+        let probe = nsh_core::element::from_json::<RefusalProbe>(&json!({
+            "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+            "message": fields.message,
+            "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+        .expect("refusal probe");
+        let parsed = AgentsHub::parse_refusal(probe).expect("parsed close refusal");
+        assert_eq!(parsed.code, RefusalCode::DescendantsAlive);
+        assert!(parsed.prompt_dispatched);
+    }
+
+    fn prompt_dispatched(error: &JsError) -> Option<bool> {
+        let JsError::Fields(fields) = error else {
+            return None;
+        };
+        fields
+            .field("promptDispatched")
+            .and_then(serde_json::Value::as_bool)
+    }
+
+    #[tokio::test]
+    async fn prompt_dispatched_is_false_preflight_and_true_after_send() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, state, _dir) = register_boundary_driver_with(
+            &hub,
+            "prompt-dispatch",
+            true,
+            Some(Refusal::ProtocolError),
+            None,
+        );
+        let instance = Instance::new(hub);
+        let preflight = AgentsHub::run_once(
+            instance.clone(),
+            runtime.clone(),
+            agentic_contract(),
+            TurnRequestView {
+                profile: Some(SessionProfileView::PureReasoning),
+                consent: None,
+                prompt: "hello".to_owned(),
+                output_schema: None,
+                instructions: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("preflight refusal");
+        assert_eq!(preflight.code(), Some("INVALID_INPUT"));
+        assert_eq!(prompt_dispatched(&preflight), Some(false));
+
+        state.turn_dispatched.store(true, Ordering::SeqCst);
+        let post = AgentsHub::run_once(
+            instance.clone(),
+            runtime.clone(),
+            agentic_contract(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+        )
+        .await
+        .expect_err("post-send refusal");
+        assert_eq!(post.code(), Some("PROTOCOL_ERROR"));
+        assert_eq!(prompt_dispatched(&post), Some(true));
+        let JsError::Fields(fields) = &post else {
+            panic!("post-send refusal must attach fields");
+        };
+        let probe = nsh_core::element::from_json::<RefusalProbe>(&json!({
+            "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+            "message": fields.message,
+            "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+        .expect("refusal probe");
+        let parsed = AgentsHub::parse_refusal(probe).expect("parsed post-send refusal");
+        assert_eq!(parsed.code, RefusalCode::ProtocolError);
+        assert!(parsed.prompt_dispatched);
+
+        let session = AgentsHub::open_session(instance, runtime, agentic_contract())
+            .await
+            .expect("open session");
+        let error = Session::turn(
+            Instance::new(session),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+        )
+        .await
+        .expect_err("session turn post-send refusal");
+        assert_eq!(error.code(), Some("PROTOCOL_ERROR"));
+        assert_eq!(prompt_dispatched(&error), Some(true));
+    }
+
+    #[tokio::test]
+    async fn prompt_dispatched_merges_onto_close_error() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, state, _dir) = register_boundary_driver_with(
+            &hub,
+            "prompt-dispatch-merge",
+            true,
+            Some(Refusal::ProtocolError),
+            Some(Refusal::DescendantsAlive),
+        );
+        state.turn_dispatched.store(true, Ordering::SeqCst);
+        let error = AgentsHub::run_once(
+            Instance::new(hub),
+            runtime,
+            agentic_contract(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+        )
+        .await
+        .expect_err("double failure");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+        assert_eq!(prompt_dispatched(&error), Some(true));
     }
 
     #[tokio::test]
@@ -2397,7 +2626,15 @@ mod tests {
     #[tokio::test]
     async fn permission_mode_on_pure_reasoning_is_invalid_input() {
         let hub = AgentsHub::open(None).await.expect("hub");
-        let (runtime, state, _dir) = register_boundary_driver(&hub, "profile-placement", true);
+        let (runtime, state, _dir) = register_boundary_driver_profiles(
+            &hub,
+            "profile-placement",
+            true,
+            None,
+            None,
+            vec![SessionProfile::Agentic, SessionProfile::PureReasoning],
+            true,
+        );
         let instance = Instance::new(hub);
         let error = match AgentsHub::open_session(
             instance.clone(),
@@ -2428,10 +2665,10 @@ mod tests {
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
-                model: Some(ModelSelectionView {
-                    provider: Some("provider".to_owned()),
-                    model_id: "model".to_owned(),
-                }),
+                model: Some(
+                    ModelSelectionView::new("model".to_owned())
+                        .with_provider(Some("provider".to_owned())),
+                ),
                 resume: None,
                 mcp_servers: None,
             },
@@ -2959,7 +3196,7 @@ done
             1
         );
         let proof = Session::close(session).await.expect("close");
-        assert_eq!(proof.class, "reclaimed");
+        assert_eq!(proof.class, ReclaimClass::Reclaimed);
     }
 
     #[tokio::test]
@@ -3007,7 +3244,7 @@ done
                 "case {name} wrote a prompt"
             );
             let proof = Session::close(session).await.expect("close after refusal");
-            assert_eq!(proof.class, "reclaimed", "case {name}");
+            assert_eq!(proof.class, ReclaimClass::Reclaimed, "case {name}");
         }
 
         let temp = tempfile::tempdir().expect("tempdir");
@@ -3025,6 +3262,6 @@ done
         let logged = fs::read_to_string(&prompt_log).unwrap_or_default();
         assert!(logged.trim().is_empty());
         let proof = Session::close(session).await.expect("close without spawn");
-        assert_eq!(proof.tree_exit, "gone");
+        assert_eq!(proof.tree_exit, TreeExit::Gone);
     }
 }
