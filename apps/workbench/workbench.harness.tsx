@@ -1278,7 +1278,7 @@ function createScenarioHub(): AgentsHub {
             makeAdaptation("claude", {
               supportedProfiles: ["agentic"],
               catalogAvailable: false,
-              catalogSource: "cli_recipe",
+              catalogSource: null,
               catalogTier: "unavailable",
               catalogReason: "source_unsupported",
               profileBindings: [

@@ -2396,6 +2396,30 @@ mod acp_frame_boundary {
                 message: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig".to_owned(),
             },
             TurnFrame::Status {
+                message: "cwd=C:/data/config.json".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "path:/opt/tool/config".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "a".repeat(48),
+            },
+            TurnFrame::Status {
+                message: "sk-live-4f9a2c7b8d1e6f0a".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "https://example.invalid/x#sig=secret".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "file:///opt/tool/config".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "file:///C:/data/config.json".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "file://server/share/file".to_owned(),
+            },
+            TurnFrame::Status {
                 message: "keep this step".to_owned(),
             },
             TurnFrame::Status {
@@ -2426,12 +2450,106 @@ mod acp_frame_boundary {
             .into_iter()
             .map(|frame| frame["text"].as_str().expect("plan frame text").to_owned())
             .collect();
-        let mut expected = vec!["[redacted]".to_owned(); 15];
+        let mut expected = vec!["[redacted]".to_owned(); 23];
         expected.push("keep this step".to_owned());
         expected.push("https://example.invalid/docs?view=full".to_owned());
         assert_eq!(texts, expected);
         let proof = Session::close(session).await.expect("close session");
         assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn session_turn_preserves_multibyte_prefixed_urls_and_balanced_parentheses() {
+        let frames = vec![
+            TurnFrame::Status {
+                message: "参见（https://example.invalid/x）".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "→https://example.invalid/x".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "🚀https://example.invalid/x".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "https://example.invalid/a(b)/c?view=full".to_owned(),
+            },
+        ];
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        assert_eq!(
+            host.frames(),
+            vec![
+                json!({"seq": 1.0, "kind": "plan", "text": "参见（https://example.invalid/x）"}),
+                json!({"seq": 2.0, "kind": "plan", "text": "→https://example.invalid/x"}),
+                json!({"seq": 3.0, "kind": "plan", "text": "🚀https://example.invalid/x"}),
+                json!({"seq": 4.0, "kind": "plan", "text": "https://example.invalid/a(b)/c?view=full"}),
+            ]
+        );
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    fn assert_handle_closed_refusal(error: &nsh_core::element::JsError) {
+        use agents_hub_nshm::{RefusalCode, RefusalProbe};
+
+        let nsh_core::element::JsError::Fields(fields) = error else {
+            panic!("disposed refusal must attach fields");
+        };
+        let probe: RefusalProbe = nsh_core::element::from_json(&json!({
+            "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+            "message": fields.message.clone(),
+            "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+        .expect("handle closed probe");
+        let parsed = AgentsHub::parse_refusal(probe).expect("handle closed parsed");
+        assert_eq!(parsed.code, RefusalCode::HandleClosed);
+        assert!(!parsed.prompt_dispatched);
+    }
+
+    #[tokio::test]
+    async fn disposed_session_turn_and_cancel_throw_parseable_handle_closed() {
+        let (instance, runtime, _directory) = frame_hub(Vec::new()).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        session.dispose();
+
+        let error = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+        )
+        .await
+        .expect_err("disposed turn");
+        assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+        assert_handle_closed_refusal(&error);
+        let error = Session::cancel(session).await.expect_err("disposed cancel");
+        assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+        assert_handle_closed_refusal(&error);
         AgentsHub::close(instance).await.expect("close hub");
     }
 }

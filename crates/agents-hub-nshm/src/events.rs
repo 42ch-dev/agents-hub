@@ -14,6 +14,9 @@ pub(crate) const MAX_TOOL_INPUT_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_FRAMES_PER_TURN: usize = 8192;
 pub(crate) const MAX_BYTES_PER_TURN: usize = 64 * 1024 * 1024;
 
+const MAX_UNBROKEN_ALNUM: usize = 48;
+const MAX_MIXED_ALNUM: usize = 32;
+
 /// One ordered, allowlisted event delivered for a turn.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -369,13 +372,13 @@ fn is_unicode_format(ch: char) -> bool {
 }
 
 fn sanitize_plan_text(text: String) -> String {
-    let redacted = if !unsafe_text(&text) {
+    let redacted = if !unsafe_plan_text(&text) {
         text
     } else {
         let redacted = text
             .split('\n')
             .map(|line| {
-                if unsafe_text(line) {
+                if unsafe_plan_text(line) {
                     "[redacted]"
                 } else {
                     line
@@ -383,7 +386,7 @@ fn sanitize_plan_text(text: String) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        if unsafe_text(&redacted) {
+        if unsafe_plan_text(&redacted) {
             "[redacted]".to_owned()
         } else {
             redacted
@@ -427,13 +430,18 @@ fn valid_json_depth(value: &Value, depth: usize) -> bool {
 }
 
 fn sanitize_metadata(value: String) -> Option<String> {
-    if value.len() > MAX_METADATA_BYTES || unsafe_text(&value) {
+    if value.len() > MAX_METADATA_BYTES
+        || value.chars().any(|ch| {
+            ch.is_control() || is_unicode_format(ch) || matches!(ch, '\u{2028}' | '\u{2029}')
+        })
+        || unsafe_metadata_text(&value)
+    {
         return None;
     }
     Some(value)
 }
 
-fn unsafe_text(value: &str) -> bool {
+fn unsafe_metadata_text(value: &str) -> bool {
     if contains_ignore_ascii_case(value, "bearer ")
         || contains_ignore_ascii_case(value, "api_key")
         || contains_ignore_ascii_case(value, "apikey")
@@ -450,15 +458,57 @@ fn unsafe_text(value: &str) -> bool {
     {
         return true;
     }
-    for (scheme, _) in value.match_indices("://") {
-        let rest = &value[scheme + 3..];
+    has_unsafe_url(value)
+        || has_credential_query_name(value)
+        || ["sk-", "ghp_", "github_pat_", "xoxb-", "AKIA"]
+            .iter()
+            .any(|prefix| credential_suffix(value, prefix))
+        || contains_ignore_ascii_case(value, "pid=")
+        || contains_ignore_ascii_case(value, "pid:")
+}
+
+fn credential_suffix(value: &str, prefix: &str) -> bool {
+    value.match_indices(prefix).any(|(index, _)| {
+        value[index + prefix.len()..]
+            .bytes()
+            .take(20)
+            .filter(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count()
+            == 20
+    })
+}
+
+fn has_unsafe_url(value: &str) -> bool {
+    value.match_indices("://").any(|(marker, _)| {
+        let rest = &value[marker + 3..];
         let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        if rest[..authority_end].contains('@') {
-            return true;
-        }
-    }
+        rest[..authority_end].contains('@')
+            || local_scheme(&value[url_scheme_start(value, marker)..marker])
+    })
+}
+
+fn url_scheme_start(value: &str, marker: usize) -> usize {
+    value[..marker]
+        .char_indices()
+        .rev()
+        .find(|&(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
+        .map_or(0, |(rel, ch)| rel + ch.len_utf8())
+}
+
+fn safe_network_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss"
+    )
+}
+
+fn local_scheme(scheme: &str) -> bool {
+    matches!(scheme.to_ascii_lowercase().as_str(), "file" | "filesystem")
+}
+
+fn has_credential_query_name(value: &str) -> bool {
     for (index, character) in value.char_indices() {
-        if !matches!(character, '?' | '&' | ';') {
+        if !matches!(character, '?' | '&' | ';' | '#') {
             continue;
         }
         let name = percent_decode(
@@ -490,12 +540,16 @@ fn unsafe_text(value: &str) -> bool {
             return true;
         }
     }
-    credential_prefixed(value)
+    false
+}
+
+fn unsafe_plan_text(value: &str) -> bool {
+    unsafe_metadata_text(value)
+        || credential_prefixed(value)
         || credential_label(value)
         || credential_word(value)
+        || long_unbroken_alnum(value)
         || host_path_like(&mask_urls(value))
-        || contains_ignore_ascii_case(value, "pid=")
-        || contains_ignore_ascii_case(value, "pid:")
 }
 
 fn percent_decode(input: &str) -> String {
@@ -536,14 +590,13 @@ fn credential_prefixed(value: &str) -> bool {
     if lower.match_indices("sk-").any(|(index, _)| {
         let rest = &value[index + 3..];
         let lower_rest = &lower[index + 3..];
-        lower_rest.starts_with("proj-")
-            || lower_rest.starts_with("ant-")
-            || rest
-                .bytes()
-                .take(20)
-                .filter(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                .count()
-                == 20
+        let token_len = rest
+            .char_indices()
+            .find(|&(_, ch)| {
+                ch.is_whitespace() || matches!(ch, ',' | ';' | ')' | ']' | '}' | '"' | '\'')
+            })
+            .map_or(rest.len(), |(rel, _)| rel);
+        lower_rest.starts_with("proj-") || lower_rest.starts_with("ant-") || 3 + token_len >= 20
     }) {
         return true;
     }
@@ -580,6 +633,30 @@ fn credential_prefixed(value: &str) -> bool {
             .count()
             >= 14
     })
+}
+
+fn long_unbroken_alnum(value: &str) -> bool {
+    let mut run = 0_usize;
+    let mut upper = false;
+    let mut lower = false;
+    let mut digit = false;
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            run += 1;
+            upper |= byte.is_ascii_uppercase();
+            lower |= byte.is_ascii_lowercase();
+            digit |= byte.is_ascii_digit();
+            if run >= MAX_UNBROKEN_ALNUM || (run >= MAX_MIXED_ALNUM && upper && lower && digit) {
+                return true;
+            }
+        } else {
+            run = 0;
+            upper = false;
+            lower = false;
+            digit = false;
+        }
+    }
+    false
 }
 
 fn credential_word(segment: &str) -> bool {
@@ -689,14 +766,31 @@ fn mask_urls(value: &str) -> String {
             break;
         };
         let marker = index + offset;
-        let scheme_start = value[index..marker]
-            .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
-            .map_or(index, |rel| index + rel + 1);
-        masked.push_str(&value[index..scheme_start]);
+        let scheme_start = url_scheme_start(value, marker);
         let after = marker + 3;
-        let end = value[after..]
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, ')' | '>' | '"' | '\'' | ','))
-            .map_or(value.len(), |rel| after + rel);
+        if !safe_network_scheme(&value[scheme_start..marker]) {
+            masked.push_str(&value[index..after]);
+            index = after;
+            continue;
+        }
+        masked.push_str(&value[index..scheme_start]);
+        let mut end = value.len();
+        let mut depth = 0_usize;
+        for (rel, ch) in value[after..].char_indices() {
+            if ch.is_whitespace() || matches!(ch, '>' | '"' | '\'' | ',') {
+                end = after + rel;
+                break;
+            }
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                if depth == 0 {
+                    end = after + rel;
+                    break;
+                }
+                depth -= 1;
+            }
+        }
         let span_chars = value[scheme_start..end].chars().count();
         masked.push_str(&" ".repeat(span_chars));
         index = end;
@@ -725,6 +819,9 @@ fn host_path_like(value: &str) -> bool {
             Some(prev) if prev.is_whitespace() => chars
                 .get(index + 1)
                 .is_some_and(|next| !next.is_whitespace()),
+            Some(':') => chars
+                .get(index + 1)
+                .is_some_and(|next| !next.is_whitespace() && *next != '/'),
             Some(prev) => !prev.is_alphanumeric() && !matches!(prev, '.' | '_' | '-' | '/' | ':'),
         };
         if path_start {
@@ -1068,19 +1165,26 @@ mod tests {
             "/opt/tool/config",
             "see /etc/passwd",
             "C:/data/config.json",
+            "cwd=C:/data/config.json",
+            "path:/opt/tool/config",
             r"\\server\share\file",
             "read ../secret",
             "password: hunter2",
             "Bearer\tabcdefghijklmnopqrstuvwx",
             "https://example.invalid/x?%74oken=secret",
             "https://example.invalid/x?api%5Fkey=secret",
+            "https://example.invalid/x#sig=secret",
             "gho_abcdefghijklmnopqrstuvwxyz",
             "ghu_abcdefghijklmnopqrstuvwxyz",
             "ghs_abcdefghijklmnopqrstuvwxyz",
+            "sk-live-4f9a2c7b8d1e6f0a",
             "ASIAabcdefghijklmnopqrst",
             "AIzaabcdefghijklmnopqrstuv",
             "ya29.abcdefghijklmnopqrstuv",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+            "file:///opt/tool/config",
+            "file:///C:/data/config.json",
+            "file://server/share/file",
         ] {
             assert!(
                 matches!(
@@ -1096,6 +1200,13 @@ mod tests {
             "keep this step",
             "read/write 1/2",
             "https://example.invalid/docs?view=full",
+            "https://example.invalid/a(b)/c?view=full",
+            "https://example.invalid/x#section-2",
+            "参见（https://example.invalid/x）",
+            "→https://example.invalid/x",
+            "「https://example.invalid/x」",
+            "🚀https://example.invalid/x",
+            "ws://example.invalid/socket",
         ] {
             assert!(
                 matches!(
@@ -1155,10 +1266,10 @@ mod tests {
             "pid=4242",
             "/Users/private/file",
         ] {
-            assert!(unsafe_text(value), "unsafe metadata accepted: {value}");
+            assert!(unsafe_plan_text(value), "unsafe metadata accepted: {value}");
             assert_eq!(sanitize_metadata(value.to_owned()), None);
         }
-        assert!(!unsafe_text("sk-short"));
+        assert!(!unsafe_plan_text("sk-short"));
         for url in [
             "https://example.invalid/x?sig=canary",
             "https://example.invalid/x?token=canary",
@@ -1166,6 +1277,7 @@ mod tests {
             "https://example.invalid/x?secret=canary",
             "https://example.invalid/x?signature=canary",
             "https://example.invalid/x#fragment?password=canary",
+            "https://example.invalid/x#sig=secret",
             "https://example.invalid/x https://example.invalid/y?sig=canary",
             "https://example.invalid/x?sig=canary https://example.invalid/y",
             "[docs](https://example.invalid/a?view=full)[file](https://files.invalid/b?sig=canary)",
@@ -1176,7 +1288,7 @@ mod tests {
             "https://[2001:db8::1]/a?sig=canary",
             "https://example.invalid/a?next=https://docs.invalid/b&sig=canary",
         ] {
-            assert!(unsafe_text(url), "unsafe URL accepted: {url}");
+            assert!(unsafe_plan_text(url), "unsafe URL accepted: {url}");
             assert_eq!(sanitize_metadata(url.to_owned()), None);
         }
         for url in [
@@ -1186,12 +1298,164 @@ mod tests {
             "[docs](https://example.invalid/a?view=full)[file](https://files.invalid/b?page=2)",
             "https://example.invalid/a?view=fullhttps://files.invalid/b?page=2",
             "https://example.invalid/file(1)?view=full",
+            "https://example.invalid/a(b)/c?view=full",
+            "https://example.invalid/x#section-2",
             "https://[2001:db8::1]/a?view=full",
             "https://example.invalid/a?next=https://docs.invalid/b&view=full",
         ] {
-            assert!(!unsafe_text(url), "safe URL rejected: {url}");
+            assert!(!unsafe_plan_text(url), "safe URL rejected: {url}");
             assert_eq!(sanitize_metadata(url.to_owned()), Some(url.to_owned()));
         }
+    }
+
+    #[test]
+    fn sanitizes_plan_text_after_multibyte_prefixes_without_panicking() {
+        let mut mapper = EventMapper::default();
+        for (index, line) in [
+            "参见（https://example.invalid/x）",
+            "→https://example.invalid/x",
+            "「https://example.invalid/x」",
+            "链接：https://example.invalid/docs?view=full",
+            "🚀https://example.invalid/x",
+            "éhttps://example.invalid/x",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                mapper.map(TurnFrame::Status {
+                    message: line.to_owned(),
+                }),
+                FrameView::Plan {
+                    seq: index as u64 + 1,
+                    text: line.to_owned(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_labelled_host_paths_without_flagging_url_schemes() {
+        for line in [
+            "cwd=C:/data/config.json",
+            "path:/opt/tool/config",
+            "cwd=/opt/tool/config",
+            "path:C:/data/config.json",
+        ] {
+            assert!(
+                unsafe_plan_text(line),
+                "labelled host path accepted: {line}"
+            );
+        }
+        for line in [
+            "https://example.invalid/docs?view=full",
+            "ws://example.invalid/socket",
+        ] {
+            assert!(!unsafe_plan_text(line), "safe URL rejected: {line}");
+        }
+    }
+
+    #[test]
+    fn rejects_long_unbroken_runs_hyphenated_sk_and_fragment_credentials() {
+        let mut mapper = EventMapper::default();
+        for line in [
+            "a".repeat(48),
+            "AbCdEfGhIjKlMnOpQrStUvWxYz012345".to_owned(),
+            "sk-live-4f9a2c7b8d1e6f0a".to_owned(),
+            "sk-proj-abc".to_owned(),
+            "sk-ant-abc".to_owned(),
+            "https://example.invalid/x#sig=secret".to_owned(),
+            "https://example.invalid/x#token=secret".to_owned(),
+        ] {
+            assert!(
+                matches!(
+                    mapper.map(TurnFrame::Status {
+                        message: line.clone(),
+                    }),
+                    FrameView::Plan { text, .. } if text == "[redacted]"
+                ),
+                "credential-like plan text leaked: {line}"
+            );
+            assert!(
+                unsafe_plan_text(&line),
+                "credential-like text accepted: {line}"
+            );
+        }
+        for line in [
+            "keep this step",
+            "https://example.invalid/x#section-2",
+            "sk-short",
+        ] {
+            assert!(!unsafe_plan_text(line), "safe plan text rejected: {line}");
+        }
+    }
+
+    #[test]
+    fn sanitize_metadata_keeps_benign_tool_ids_and_rejects_unsafe_ones() {
+        for id in [
+            "call/../x",
+            "a:1",
+            "toolu_01A09q90qw90lq917835lq9",
+            "call_abc123",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert_eq!(
+                sanitize_metadata(id.to_owned()),
+                Some(id.to_owned()),
+                "benign id rejected: {id}"
+            );
+        }
+        assert!(unsafe_plan_text("call/../x"));
+        assert!(unsafe_plan_text("a:1"));
+        for id in [
+            "/Users/private/id",
+            "api_key=secret",
+            "sk-abcdefghijklmnopqrst",
+            "https://user:pass@example.invalid",
+            "file:///opt/tool/config",
+            "pid=4242",
+            "bad\nid",
+        ] {
+            assert_eq!(
+                sanitize_metadata(id.to_owned()),
+                None,
+                "unsafe id accepted: {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_calls_preserve_benign_ids_that_would_fail_plan_rules() {
+        let mut mapper = EventMapper::default();
+        for (index, id) in ["call/../x", "a:1"].into_iter().enumerate() {
+            let seq = index as u64 * 2 + 1;
+            assert!(matches!(
+                mapper.map(TurnFrame::ToolCall {
+                    id: id.to_owned(),
+                    name: "read".to_owned(),
+                    input: Value::Null,
+                }),
+                FrameView::ToolCall { seq: actual, .. } if actual == seq
+            ));
+            assert!(matches!(
+                mapper.map(TurnFrame::ToolCallUpdate {
+                    id: id.to_owned(),
+                    output: "ok".to_owned(),
+                }),
+                FrameView::ToolCallUpdate { id: actual, .. } if actual == id
+            ));
+        }
+        assert!(matches!(
+            mapper.map(TurnFrame::ToolCall {
+                id: "file:///opt/tool/config".to_owned(),
+                name: "read".to_owned(),
+                input: Value::Null,
+            }),
+            FrameView::Status {
+                message: StatusMessage::Failed,
+                ..
+            }
+        ));
     }
 
     #[test]
