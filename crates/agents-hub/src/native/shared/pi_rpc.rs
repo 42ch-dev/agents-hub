@@ -877,193 +877,196 @@ async fn send_prompt(
         .await
         .map_err(|error| error.with_prompt_dispatched(true))?;
     let result = async {
-    let ack_deadline = Instant::now() + timeouts.command;
-    let mut accepted = false;
-    let mut turn_usage: Option<Usage> = None;
-    let mut saw_message_end_usage = false;
-    loop {
-        let deadline = (!accepted).then_some(ack_deadline);
-        let frame = next_frame(&mut process.frames, deadline).await?;
-        let Some(kind) = frame.get("type").and_then(Value::as_str) else {
-            return Err(protocol_error("pi RPC record type is missing or invalid"));
-        };
-        match kind {
-            "error" => return Err(pi_error(&frame, "pi RPC returned an error")),
-            "response" => match frame.get("command").and_then(Value::as_str) {
-                Some("prompt") => {
-                    if frame.get("id").and_then(Value::as_str) != Some(id) {
-                        return Err(protocol_error("pi RPC prompt response id does not match"));
-                    }
-                    if frame.get("success").and_then(Value::as_bool) != Some(true) {
-                        return Err(pi_error(&frame, "pi RPC prompt was rejected"));
-                    }
-                    if accepted {
-                        return Err(protocol_error("pi RPC duplicate prompt response"));
-                    }
-                    let disposition = frame
-                        .get("data")
-                        .and_then(Value::as_object)
-                        .and_then(|data| data.get("disposition"))
-                        .and_then(Value::as_str);
-                    match disposition {
-                        Some("started" | "queued") => accepted = true,
-                        Some("handled") => {
-                            return Ok(TurnOutcome {
-                                stop: StopReason::EndTurn,
-                                usage: None,
-                            });
+        let ack_deadline = Instant::now() + timeouts.command;
+        let mut accepted = false;
+        let mut turn_usage: Option<Usage> = None;
+        let mut saw_message_end_usage = false;
+        loop {
+            let deadline = (!accepted).then_some(ack_deadline);
+            let frame = next_frame(&mut process.frames, deadline).await?;
+            let Some(kind) = frame.get("type").and_then(Value::as_str) else {
+                return Err(protocol_error("pi RPC record type is missing or invalid"));
+            };
+            match kind {
+                "error" => return Err(pi_error(&frame, "pi RPC returned an error")),
+                "response" => match frame.get("command").and_then(Value::as_str) {
+                    Some("prompt") => {
+                        if frame.get("id").and_then(Value::as_str) != Some(id) {
+                            return Err(protocol_error("pi RPC prompt response id does not match"));
                         }
-                        _ => {
-                            return Err(protocol_error(
-                                "pi RPC prompt disposition is missing or invalid",
-                            ));
+                        if frame.get("success").and_then(Value::as_bool) != Some(true) {
+                            return Err(pi_error(&frame, "pi RPC prompt was rejected"));
+                        }
+                        if accepted {
+                            return Err(protocol_error("pi RPC duplicate prompt response"));
+                        }
+                        let disposition = frame
+                            .get("data")
+                            .and_then(Value::as_object)
+                            .and_then(|data| data.get("disposition"))
+                            .and_then(Value::as_str);
+                        match disposition {
+                            Some("started" | "queued") => accepted = true,
+                            Some("handled") => {
+                                return Ok(TurnOutcome {
+                                    stop: StopReason::EndTurn,
+                                    usage: None,
+                                });
+                            }
+                            _ => {
+                                return Err(protocol_error(
+                                    "pi RPC prompt disposition is missing or invalid",
+                                ));
+                            }
                         }
                     }
-                }
-                Some("abort") => {
-                    let mut pending = pending_abort.lock().await;
-                    let Some(position) = frame
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .and_then(|id| pending.iter().position(|expected| expected == id))
-                    else {
-                        return Err(protocol_error("pi RPC abort response id does not match"));
+                    Some("abort") => {
+                        let mut pending = pending_abort.lock().await;
+                        let Some(position) = frame
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| pending.iter().position(|expected| expected == id))
+                        else {
+                            return Err(protocol_error("pi RPC abort response id does not match"));
+                        };
+                        pending.remove(position);
+                        if frame.get("success").and_then(Value::as_bool) != Some(true) {
+                            return Err(protocol_error("pi RPC abort was not successful"));
+                        }
+                    }
+                    _ => return Err(protocol_error("pi RPC returned an unexpected response")),
+                },
+                "agent_settled" => {
+                    if !accepted {
+                        return Err(protocol_error(
+                            "pi RPC settled before the prompt was accepted",
+                        ));
+                    }
+                    let aborted =
+                        frame
+                            .get("aborted")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(|| {
+                                protocol_error("pi RPC settled record is missing aborted")
+                            })?;
+                    let stop = if aborted {
+                        StopReason::Cancelled
+                    } else {
+                        StopReason::EndTurn
                     };
-                    pending.remove(position);
-                    if frame.get("success").and_then(Value::as_bool) != Some(true) {
-                        return Err(protocol_error("pi RPC abort was not successful"));
+                    let usage = frame.get("usage").and_then(parse_usage).or(turn_usage);
+                    return Ok(TurnOutcome { stop, usage });
+                }
+                "message_end" => {
+                    if let Some(message) = frame.get("message").and_then(Value::as_object)
+                        && message.get("role").and_then(Value::as_str) == Some("assistant")
+                        && let Some(usage) = message.get("usage").and_then(parse_usage)
+                    {
+                        saw_message_end_usage = true;
+                        add_usage(&mut turn_usage, usage);
                     }
                 }
-                _ => return Err(protocol_error("pi RPC returned an unexpected response")),
-            },
-            "agent_settled" => {
-                if !accepted {
-                    return Err(protocol_error(
-                        "pi RPC settled before the prompt was accepted",
-                    ));
-                }
-                let aborted = frame
-                    .get("aborted")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| protocol_error("pi RPC settled record is missing aborted"))?;
-                let stop = if aborted {
-                    StopReason::Cancelled
-                } else {
-                    StopReason::EndTurn
-                };
-                let usage = frame.get("usage").and_then(parse_usage).or(turn_usage);
-                return Ok(TurnOutcome { stop, usage });
-            }
-            "message_end" => {
-                if let Some(message) = frame.get("message").and_then(Value::as_object)
-                    && message.get("role").and_then(Value::as_str) == Some("assistant")
-                    && let Some(usage) = message.get("usage").and_then(parse_usage)
-                {
-                    saw_message_end_usage = true;
-                    add_usage(&mut turn_usage, usage);
-                }
-            }
-            "agent_end" => {
-                if !saw_message_end_usage
-                    && let Some(messages) = frame.get("messages").and_then(Value::as_array)
-                {
-                    for message in messages {
-                        if let Some(object) = message.as_object()
-                            && object.get("role").and_then(Value::as_str) == Some("assistant")
-                            && let Some(usage) = object.get("usage").and_then(parse_usage)
-                        {
-                            add_usage(&mut turn_usage, usage);
+                "agent_end" => {
+                    if !saw_message_end_usage
+                        && let Some(messages) = frame.get("messages").and_then(Value::as_array)
+                    {
+                        for message in messages {
+                            if let Some(object) = message.as_object()
+                                && object.get("role").and_then(Value::as_str) == Some("assistant")
+                                && let Some(usage) = object.get("usage").and_then(parse_usage)
+                            {
+                                add_usage(&mut turn_usage, usage);
+                            }
                         }
                     }
                 }
-            }
-            "tool_execution_start" => {
-                let call_id = frame
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        protocol_error("pi RPC tool_execution_start is missing toolCallId")
-                    })?;
-                let name = frame
-                    .get("toolName")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        protocol_error("pi RPC tool_execution_start is missing toolName")
-                    })?;
-                let input = frame
-                    .get("args")
-                    .cloned()
-                    .unwrap_or_else(|| Value::Object(Map::new()));
-                sink.push(TurnFrame::ToolCall {
-                    id: call_id.to_owned(),
-                    name: name.to_owned(),
-                    input,
-                })?;
-            }
-            "tool_execution_update" => {
-                let call_id = frame
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        protocol_error("pi RPC tool_execution_update is missing toolCallId")
-                    })?;
-                sink.push(TurnFrame::ToolCallUpdate {
-                    id: call_id.to_owned(),
-                    output: extract_tool_output(frame.get("partialResult")),
-                })?;
-            }
-            "tool_execution_end" => {
-                let call_id = frame
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        protocol_error("pi RPC tool_execution_end is missing toolCallId")
-                    })?;
-                sink.push(TurnFrame::ToolCallUpdate {
-                    id: call_id.to_owned(),
-                    output: extract_tool_output(frame.get("result")),
-                })?;
-            }
-            "message_update" => {
-                let event = frame
-                    .get("assistantMessageEvent")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| {
-                        protocol_error("pi RPC message_update is missing assistantMessageEvent")
-                    })?;
-                let event_type = event
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| protocol_error("pi RPC assistant event type is invalid"))?;
-                match event_type {
-                    "text_delta" => {
-                        let delta = event
-                            .get("delta")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| protocol_error("pi RPC text delta is missing"))?;
-                        sink.push(TurnFrame::Text {
-                            delta: delta.to_owned(),
+                "tool_execution_start" => {
+                    let call_id = frame
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            protocol_error("pi RPC tool_execution_start is missing toolCallId")
                         })?;
-                    }
-                    "thinking_delta" => {
-                        let delta = event
-                            .get("delta")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| protocol_error("pi RPC thinking delta is missing"))?;
-                        sink.push(TurnFrame::Thought {
-                            delta: delta.to_owned(),
+                    let name = frame
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            protocol_error("pi RPC tool_execution_start is missing toolName")
                         })?;
-                    }
-                    _ => {}
+                    let input = frame
+                        .get("args")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    sink.push(TurnFrame::ToolCall {
+                        id: call_id.to_owned(),
+                        name: name.to_owned(),
+                        input,
+                    })?;
                 }
+                "tool_execution_update" => {
+                    let call_id = frame
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            protocol_error("pi RPC tool_execution_update is missing toolCallId")
+                        })?;
+                    sink.push(TurnFrame::ToolCallUpdate {
+                        id: call_id.to_owned(),
+                        output: extract_tool_output(frame.get("partialResult")),
+                    })?;
+                }
+                "tool_execution_end" => {
+                    let call_id = frame
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            protocol_error("pi RPC tool_execution_end is missing toolCallId")
+                        })?;
+                    sink.push(TurnFrame::ToolCallUpdate {
+                        id: call_id.to_owned(),
+                        output: extract_tool_output(frame.get("result")),
+                    })?;
+                }
+                "message_update" => {
+                    let event = frame
+                        .get("assistantMessageEvent")
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| {
+                            protocol_error("pi RPC message_update is missing assistantMessageEvent")
+                        })?;
+                    let event_type = event
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| protocol_error("pi RPC assistant event type is invalid"))?;
+                    match event_type {
+                        "text_delta" => {
+                            let delta = event
+                                .get("delta")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| protocol_error("pi RPC text delta is missing"))?;
+                            sink.push(TurnFrame::Text {
+                                delta: delta.to_owned(),
+                            })?;
+                        }
+                        "thinking_delta" => {
+                            let delta =
+                                event.get("delta").and_then(Value::as_str).ok_or_else(|| {
+                                    protocol_error("pi RPC thinking delta is missing")
+                                })?;
+                            sink.push(TurnFrame::Thought {
+                                delta: delta.to_owned(),
+                            })?;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
     }
     .await;
     result.map_err(|error| error.with_prompt_dispatched(true))

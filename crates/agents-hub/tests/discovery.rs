@@ -520,13 +520,16 @@ async fn login_shell_probe_runs_the_configured_shell_under_the_real_home() {
     ));
     let recorded = fs::read_to_string(&marker).expect("shell marker");
     let lines: Vec<&str> = recorded.lines().collect();
-    assert_eq!(lines, vec![
-        fixture.home.to_string_lossy().as_ref(),
-        fs::canonicalize(&fixture.home)
-            .expect("canonical home")
-            .to_string_lossy()
-            .as_ref(),
-    ]);
+    assert_eq!(
+        lines,
+        vec![
+            fixture.home.to_string_lossy().as_ref(),
+            fs::canonicalize(&fixture.home)
+                .expect("canonical home")
+                .to_string_lossy()
+                .as_ref(),
+        ]
+    );
 }
 
 #[test]
@@ -563,7 +566,10 @@ async fn discover_with_options_accepts_extra_dirs_and_keeps_default_discovery() 
         .await
         .expect("discover with options");
     assert!(!report.candidates.is_empty());
-    assert!(matches!(report.answers.first(), Some(ShellAnswer::Clean(_))));
+    assert!(matches!(
+        report.answers.first(),
+        Some(ShellAnswer::Clean(_))
+    ));
     assert!(hub.discover_default().await.is_ok());
 }
 

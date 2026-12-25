@@ -139,10 +139,7 @@ impl StderrTail {
     }
 }
 
-async fn drain_stderr_tail(
-    mut stderr: tokio::process::ChildStderr,
-    tail: Arc<Mutex<StderrTail>>,
-) {
+async fn drain_stderr_tail(mut stderr: tokio::process::ChildStderr, tail: Arc<Mutex<StderrTail>>) {
     let mut chunk = [0_u8; 4096];
     loop {
         match stderr.read(&mut chunk).await {
@@ -1591,7 +1588,8 @@ moonshotai     模型-🚀-v1                  1.0M     1.0M     yes       no   
 
     #[test]
     fn parse_pi_list_models_handles_empty_and_malformed_wide_rows() {
-        let header = "provider       model                     context  max-out  thinking  images\n";
+        let header =
+            "provider       model                     context  max-out  thinking  images\n";
         let providers = parse_pi_list_models(
             format!(
                 "{header}深\n\

@@ -303,7 +303,10 @@ mod tests {
             PathBuf::from("/heuristic/a"),
             PathBuf::from("/heuristic/b"),
         ])
-        .with_extra_dirs(vec![PathBuf::from("/extra/a"), PathBuf::from("/caller/one")]);
+        .with_extra_dirs(vec![
+            PathBuf::from("/extra/a"),
+            PathBuf::from("/caller/one"),
+        ]);
         let merged = enrichment
             .merge_path(OsStr::new("/caller/one:/caller/two"))
             .expect("merged path");
@@ -341,7 +344,11 @@ mod tests {
         let env = HashMap::from([("USER".to_owned(), "alice".to_owned())]);
         let detected = PathEnrichment::detect(&home, &env);
         assert!(detected.dirs.contains(&home.join(".nix-profile/bin")));
-        assert!(detected.dirs.contains(&home.join(".local/state/nix/profile/bin")));
+        assert!(
+            detected
+                .dirs
+                .contains(&home.join(".local/state/nix/profile/bin"))
+        );
         let candidates = nix_profile_dirs(&home, &env);
         assert!(candidates.contains(&PathBuf::from("/etc/profiles/per-user/alice/bin")));
         assert!(candidates.contains(&PathBuf::from("/nix/var/nix/profiles/default/bin")));
@@ -352,8 +359,7 @@ mod tests {
     fn macos_path_lists_ignore_blanks_comments_and_sort_paths_d() {
         let temp = tempfile::tempdir().expect("temporary directory");
         let paths_file = temp.path().join("paths");
-        fs::write(&paths_file, "/usr/local/bin\n\n# comment\n/bin\n")
-            .expect("paths file");
+        fs::write(&paths_file, "/usr/local/bin\n\n# comment\n/bin\n").expect("paths file");
         let paths_dir = temp.path().join("paths.d");
         fs::create_dir_all(&paths_dir).expect("paths.d");
         fs::write(paths_dir.join("20-second"), "/opt/second\n").expect("second list");

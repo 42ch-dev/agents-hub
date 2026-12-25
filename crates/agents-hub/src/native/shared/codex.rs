@@ -1161,9 +1161,7 @@ impl Session for CodexSession {
                 } => Phase::Cancel,
             };
             match phase {
-                Phase::Done(result) => {
-                    result.map_err(|error| error.with_prompt_dispatched(true))
-                }
+                Phase::Done(result) => result.map_err(|error| error.with_prompt_dispatched(true)),
                 Phase::Close => Ok(cancelled_outcome()),
                 Phase::Cancel => {
                     *self.active_turn.lock().await = None;
@@ -1177,9 +1175,7 @@ impl Session for CodexSession {
                                     turn_id: turn_id.clone(),
                                 })
                                 .await
-                                .map_err(|error| {
-                                    sdk_error(error).with_prompt_dispatched(true)
-                                })?;
+                                .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
                             stream_turn(client, self.mode, sink)
                                 .await
                                 .map_err(|error| error.with_prompt_dispatched(true))

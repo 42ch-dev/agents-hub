@@ -61,8 +61,7 @@ fn refusal_display_starts_with_its_code_and_keeps_its_source() {
     assert!(refused.to_string().starts_with("INTERNAL: "));
     assert!(refused.source().is_some());
     assert!(!refused.prompt_dispatched);
-    let dispatched =
-        Refused::new(Refusal::InvalidInput, "bad").with_prompt_dispatched(true);
+    let dispatched = Refused::new(Refusal::InvalidInput, "bad").with_prompt_dispatched(true);
     assert_eq!(dispatched.code, Refusal::InvalidInput);
     assert!(dispatched.prompt_dispatched);
     assert!(!Refused::from(Refusal::Timeout).prompt_dispatched);

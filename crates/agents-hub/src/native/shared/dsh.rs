@@ -1725,8 +1725,7 @@ impl Session for DshSession {
                 *self.close_proof.lock().await = Some(proof.clone());
                 let reclaim = ensure_reclaimed(&proof);
                 if let Err(error) = reclaim {
-                    turn_result =
-                        Err(error.with_prompt_dispatched(prompt_dispatched));
+                    turn_result = Err(error.with_prompt_dispatched(prompt_dispatched));
                 }
             }
             if let Err(error) = &turn_result

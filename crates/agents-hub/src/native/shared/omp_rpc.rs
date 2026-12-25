@@ -571,11 +571,7 @@ async fn read_catalog(
             .clone()
     } else {
         verified
-            .binding_matching(
-                SessionProfile::PureReasoning,
-                binding_id,
-                &rpc_transport(),
-            )
+            .binding_matching(SessionProfile::PureReasoning, binding_id, &rpc_transport())
             .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no PureReasoning binding"))?
             .transport
             .clone()

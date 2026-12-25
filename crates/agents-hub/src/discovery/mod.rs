@@ -127,10 +127,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// Waits up to `budget` for a drain task, aborting it when the budget elapses.
-pub(crate) async fn flush_task(
-    task: Option<tokio::task::JoinHandle<()>>,
-    budget: Duration,
-) {
+pub(crate) async fn flush_task(task: Option<tokio::task::JoinHandle<()>>, budget: Duration) {
     let Some(mut task) = task else {
         return;
     };

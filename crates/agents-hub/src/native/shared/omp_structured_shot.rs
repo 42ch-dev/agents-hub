@@ -474,10 +474,9 @@ async fn write_prompt(
     let dispatched = AtomicBool::new(false);
     let write = async {
         dispatched.store(true, Ordering::Release);
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .map_err(|_| protocol_error("omp headless prompt write failed").with_prompt_dispatched(true))
+        stdin.write_all(prompt.as_bytes()).await.map_err(|_| {
+            protocol_error("omp headless prompt write failed").with_prompt_dispatched(true)
+        })
     };
     tokio::pin!(write);
     loop {
@@ -1118,8 +1117,8 @@ impl OmpStructuredShotSession {
             leader_notify.notify_one();
             Ok::<_, Refused>(code)
         };
-        let ((yielded, agent_end), code) = tokio::try_join!(read, exit)
-            .map_err(|error| error.with_prompt_dispatched(true))?;
+        let ((yielded, agent_end), code) =
+            tokio::try_join!(read, exit).map_err(|error| error.with_prompt_dispatched(true))?;
         outcome_for_exit(code, yielded, agent_end)
             .map_err(|error| error.with_prompt_dispatched(true))
     }

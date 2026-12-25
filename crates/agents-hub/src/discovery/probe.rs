@@ -554,10 +554,7 @@ fn script_for(shell: ProbeShell, commands: &[String], frame: &Frame) -> String {
     } else {
         for command in commands {
             let quoted = quote(command);
-            push_line(
-                &mut script,
-                &format!("unalias -- {quoted} 2>/dev/null"),
-            );
+            push_line(&mut script, &format!("unalias -- {quoted} 2>/dev/null"));
             push_line(
                 &mut script,
                 &format!(
@@ -1065,8 +1062,15 @@ mod tests {
     #[test]
     fn non_fish_script_invokes_command_v_once_per_command() {
         let script = script_for(ProbeShell::Bash, &commands(), &frame());
-        assert_eq!(script.matches("command -v 'ke-shell'").count(), 1, "{script}");
-        assert!(script.contains("unalias -- 'ke-shell' 2>/dev/null"), "{script}");
+        assert_eq!(
+            script.matches("command -v 'ke-shell'").count(),
+            1,
+            "{script}"
+        );
+        assert!(
+            script.contains("unalias -- 'ke-shell' 2>/dev/null"),
+            "{script}"
+        );
     }
 
     #[cfg(unix)]

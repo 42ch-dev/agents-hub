@@ -2448,7 +2448,10 @@ async fn codex_structured_shot_instructions_isolate_ephemeral_thread_and_map_inv
 
     let outcome = session
         .turn(
-            TurnRequest::StructuredShot(StructuredShotTask::new("second".to_owned(), schema.clone())),
+            TurnRequest::StructuredShot(StructuredShotTask::new(
+                "second".to_owned(),
+                schema.clone(),
+            )),
             &mut recorder,
         )
         .await
@@ -2464,7 +2467,10 @@ async fn codex_structured_shot_instructions_isolate_ephemeral_thread_and_map_inv
     session.close().await.expect("close");
     let closed = session
         .turn(
-            TurnRequest::StructuredShot(StructuredShotTask::new("closed".to_owned(), schema.clone())),
+            TurnRequest::StructuredShot(StructuredShotTask::new(
+                "closed".to_owned(),
+                schema.clone(),
+            )),
             &mut recorder,
         )
         .await
