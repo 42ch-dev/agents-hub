@@ -1263,6 +1263,8 @@ mod tests {
                 agents_hub::CapabilitySupportSet::all(agents_hub::CapabilitySupport::Unobserved),
                 true,
                 false,
+                false,
+                false,
                 agents_hub::PureReasoningSupport::all(agents_hub::CapabilitySupport::Unobserved),
                 agents_hub::StructuredShotSupport::all(agents_hub::CapabilitySupport::Unobserved),
                 agents_hub::HostAuthStatus::Unobserved,

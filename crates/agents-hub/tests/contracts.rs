@@ -897,6 +897,22 @@ fn session_profile_parses_and_converts() {
 }
 
 #[test]
+fn model_selection_builders_preserve_reasoning_effort_and_service_tier() {
+    let selection = ModelSelection::new("model")
+        .with_provider(Some("provider".to_owned()))
+        .with_reasoning_effort(Some("high".to_owned()))
+        .with_service_tier(Some("priority".to_owned()));
+    assert_eq!(selection.provider.as_deref(), Some("provider"));
+    assert_eq!(selection.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(selection.service_tier.as_deref(), Some("priority"));
+    let cleared = selection
+        .with_reasoning_effort(None)
+        .with_service_tier(None);
+    assert_eq!(cleared.reasoning_effort, None);
+    assert_eq!(cleared.service_tier, None);
+}
+
+#[test]
 fn session_options_v2_defaults_and_builder() {
     let options = SessionOptions::new("/tmp/fixture");
     assert_eq!(options.profile, SessionProfile::Agentic);

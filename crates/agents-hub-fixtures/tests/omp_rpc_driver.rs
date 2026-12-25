@@ -14,9 +14,9 @@ use agents_hub::manifest::Manifest;
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
     Driver, DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelInfo,
-    PermissionMode, ProfileBinding, ProviderInfo, PureReasoning, PureReasoningSupport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnFrame, TurnRequest, classify,
+    ModelSelection, PermissionMode, ProfileBinding, ProviderInfo, PureReasoning,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, classify,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use agents_hub_dev::supervise::{
@@ -480,6 +480,9 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         driver.supported_profiles(),
         vec![SessionProfile::PureReasoning]
     );
+    assert!(!driver.supports_model_selection());
+    assert!(!driver.supports_reasoning_effort());
+    assert!(!driver.supports_service_tier());
     assert_eq!(
         driver.pure_reasoning_support(),
         PureReasoningSupport::all(CapabilitySupport::Supported)
@@ -533,6 +536,12 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
             SessionOptions::new(pure_caller.clone())
                 .with_profile(SessionProfile::PureReasoning)
                 .with_mcp_servers(vec![stdio.clone()]),
+        ),
+        (
+            "pure model",
+            SessionOptions::new(pure_caller.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_model(Some(ModelSelection::new("synthetic-model"))),
         ),
     ] {
         let error = driver

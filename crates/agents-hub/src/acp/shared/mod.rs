@@ -18,9 +18,9 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, HostAuthStatus, ModelInfo, PermissionMode, ProbeReport, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    FrameSink, HostAuthStatus, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -28,10 +28,10 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, EnvVariable, Implementation,
     InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer, McpServerHttp, McpServerSse,
     McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionRequest,
-    ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, StopReason as AcpStopReason, TextContent,
-    ToolCallContent, ToolCallUpdate,
+    ResumeSessionRequest, SessionConfigId, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason as AcpStopReason,
+    TextContent, ToolCallContent, ToolCallUpdate,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
@@ -488,6 +488,16 @@ fn find_model_config_option(
     })
 }
 
+fn find_thought_level_config_option(
+    config_options: Option<&[SessionConfigOption]>,
+) -> Option<&SessionConfigOption> {
+    config_options?.iter().find(|option| {
+        matches!(option.kind, SessionConfigKind::Select(_))
+            && (option.category == Some(SessionConfigOptionCategory::ThoughtLevel)
+                || (option.category.is_none() && option.id.0.as_ref() == "thought_level"))
+    })
+}
+
 /// Extracts advertised models and the selected model from session config options.
 fn parse_model_config_options(
     config_options: Option<&[SessionConfigOption]>,
@@ -539,6 +549,34 @@ fn parse_model_config_options(
         current = Some(ModelInfo::new(current_value, None, None).with_is_default(true));
     }
     (models, current)
+}
+
+async fn apply_session_config_option(
+    connection: &ConnectionTo<Agent>,
+    trace: &HandshakeTrace,
+    deadlines: &Deadlines,
+    session_id: &SessionId,
+    config_options: &mut Option<Vec<SessionConfigOption>>,
+    option_id: SessionConfigId,
+    value: &str,
+) -> Result<(), Refused> {
+    let request = SetSessionConfigOptionRequest::new(session_id.clone(), option_id.clone(), value);
+    let response = tokio::time::timeout(
+        deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+        connection.send_request(request).block_task(),
+    )
+    .await
+    .map_err(|_| trace.timeout(HandshakeStage::SessionNew))?
+    .map_err(|error| trace.classify_error(error))?;
+    if !response.config_options.is_empty() {
+        *config_options = Some(response.config_options);
+    } else if let Some(options) = config_options.as_mut()
+        && let Some(option) = options.iter_mut().find(|option| option.id == option_id)
+        && let SessionConfigKind::Select(select) = &mut option.kind
+    {
+        select.current_value = SessionConfigValueId::new(value);
+    }
+    Ok(())
 }
 
 fn refine_process_exit_refusal(
@@ -708,6 +746,7 @@ enum TurnEvent {
 struct ModelSnapshot {
     advertised: Vec<ModelInfo>,
     current: Option<ModelInfo>,
+    config_options: Option<Vec<SessionConfigOption>>,
 }
 
 struct SessionShared {
@@ -715,6 +754,8 @@ struct SessionShared {
     turn: Mutex<Option<(u64, mpsc::Sender<TurnEvent>)>>,
     /// Serializes frame and `Done` enqueueing so a frame never follows `Done`.
     enqueue: tokio::sync::Mutex<()>,
+    /// Serializes in-place model switches with turn admission.
+    switch: tokio::sync::Mutex<()>,
     next_turn: AtomicU64,
     active: watch::Sender<bool>,
     models: Mutex<ModelSnapshot>,
@@ -736,6 +777,7 @@ fn map_notification(
             .unwrap_or_else(|error| error.into_inner()) = ModelSnapshot {
             advertised,
             current,
+            config_options: Some(update.config_options.clone()),
         };
     }
     map_update(&notification.update)
@@ -870,6 +912,7 @@ impl AcpDriver {
             session: Mutex::new(None),
             turn: Mutex::new(None),
             enqueue: tokio::sync::Mutex::new(()),
+            switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active: active.clone(),
             models: Mutex::new(ModelSnapshot::default()),
@@ -1035,42 +1078,44 @@ impl AcpDriver {
                             )));
                             return Ok(());
                         };
-                        let request = SetSessionConfigOptionRequest::new(
-                            session_id.clone(),
-                            model_option.id.clone(),
-                            selection.model_id.as_str(),
-                        );
-                        match tokio::time::timeout(
-                            deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
-                            connection.send_request(request).block_task(),
+                        let model_option_id = model_option.id.clone();
+                        if let Err(error) = apply_session_config_option(
+                            &connection,
+                            &task_trace,
+                            &deadlines,
+                            &session_id,
+                            &mut config_options,
+                            model_option_id,
+                            &selection.model_id,
                         )
                         .await
                         {
-                            Ok(Ok(response)) => {
-                                if !response.config_options.is_empty() {
-                                    config_options = Some(response.config_options);
-                                } else if let Some(options) = config_options.as_mut()
-                                    && let Some(model_option) = options.iter_mut().find(|option| {
-                                        matches!(option.kind, SessionConfigKind::Select(_))
-                                            && (option.category
-                                                == Some(SessionConfigOptionCategory::Model)
-                                                || (option.category.is_none()
-                                                    && option.id.0.as_ref() == "model"))
-                                    })
-                                    && let SessionConfigKind::Select(select) =
-                                        &mut model_option.kind
-                                {
-                                    select.current_value =
-                                        SessionConfigValueId::new(selection.model_id.as_str());
-                                }
-                            }
-                            Ok(Err(error)) => {
-                                let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                            let _ = ready_tx.send(Err(error));
+                            return Ok(());
+                        }
+                        if let Some(effort) = &selection.reasoning_effort {
+                            let Some(thought_option) =
+                                find_thought_level_config_option(config_options.as_deref())
+                            else {
+                                let _ = ready_tx.send(Err(refused(
+                                    Refusal::Unsupported,
+                                    "ACP session does not advertise a thought level config option",
+                                )));
                                 return Ok(());
-                            }
-                            Err(_) => {
-                                let _ = ready_tx
-                                    .send(Err(task_trace.timeout(HandshakeStage::SessionNew)));
+                            };
+                            let thought_option_id = thought_option.id.clone();
+                            if let Err(error) = apply_session_config_option(
+                                &connection,
+                                &task_trace,
+                                &deadlines,
+                                &session_id,
+                                &mut config_options,
+                                thought_option_id,
+                                effort,
+                            )
+                            .await
+                            {
+                                let _ = ready_tx.send(Err(error));
                                 return Ok(());
                             }
                         }
@@ -1083,6 +1128,7 @@ impl AcpDriver {
                         .unwrap_or_else(|error| error.into_inner()) = ModelSnapshot {
                         advertised,
                         current,
+                        config_options: config_options.clone(),
                     };
                     task_trace.mark_stage(HandshakeStage::SessionNew);
                     *init_shared.session.lock().expect("session slot lock") =
@@ -1155,6 +1201,10 @@ impl Driver for AcpDriver {
     }
 
     fn supports_model_selection(&self) -> bool {
+        true
+    }
+
+    fn supports_reasoning_effort(&self) -> bool {
         true
     }
 
@@ -1335,6 +1385,110 @@ impl AcpSession {
         &self.runtime
     }
 
+    async fn set_config_option(
+        &self,
+        option_id: SessionConfigId,
+        value: &str,
+        config_options: &mut Option<Vec<SessionConfigOption>>,
+    ) -> Result<(), Refused> {
+        let request =
+            SetSessionConfigOptionRequest::new(self.session_id.clone(), option_id.clone(), value);
+        let response = tokio::time::timeout(
+            SESSION_BUDGET,
+            self.connection.send_request(request).block_task(),
+        )
+        .await
+        .map_err(|_| Refused::from(Refusal::Timeout))?
+        .map_err(map_acp_error)?;
+        if !response.config_options.is_empty() {
+            *config_options = Some(response.config_options);
+        } else if let Some(options) = config_options.as_mut()
+            && let Some(option) = options.iter_mut().find(|option| option.id == option_id)
+            && let SessionConfigKind::Select(select) = &mut option.kind
+        {
+            select.current_value = SessionConfigValueId::new(value);
+        }
+        Ok(())
+    }
+
+    async fn switch_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+        if selection.provider.is_some() {
+            return Err(refused(
+                Refusal::Unsupported,
+                "ACP set_model does not accept a provider override",
+            ));
+        }
+        if selection.service_tier.is_some() {
+            return Err(refused(
+                Refusal::Unsupported,
+                "ACP set_model does not accept a service tier override",
+            ));
+        }
+        crate::contracts::validate_model_switch(&selection)?;
+        let _switch = self.shared.switch.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        if self
+            .shared
+            .turn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+        {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "cannot switch models during an active turn",
+            ));
+        }
+        let mut config_options = self
+            .shared
+            .models
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .config_options
+            .clone();
+        let Some(model_option) = find_model_config_option(config_options.as_deref()) else {
+            return Err(refused(
+                Refusal::Unsupported,
+                "ACP session does not advertise a model config option",
+            ));
+        };
+        let model_option_id = model_option.id.clone();
+        let thought_option_id = if selection.reasoning_effort.is_some() {
+            match find_thought_level_config_option(config_options.as_deref()) {
+                Some(option) => Some(option.id.clone()),
+                None => {
+                    return Err(refused(
+                        Refusal::Unsupported,
+                        "ACP session does not advertise a thought level config option",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        self.set_config_option(model_option_id, &selection.model_id, &mut config_options)
+            .await?;
+        if let (Some(option_id), Some(effort)) =
+            (thought_option_id, selection.reasoning_effort.as_deref())
+        {
+            self.set_config_option(option_id, effort, &mut config_options)
+                .await?;
+        }
+        let (advertised, current) = parse_model_config_options(config_options.as_deref());
+        *self
+            .shared
+            .models
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = ModelSnapshot {
+            advertised,
+            current,
+            config_options,
+        };
+        Ok(())
+    }
+
     /// Returns models advertised by the handshake `config_options`.
     ///
     /// Returned models pass through the catalog model sanitizer.
@@ -1474,6 +1628,10 @@ impl Session for AcpSession {
         AcpSession::current_model(self).await
     }
 
+    async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+        self.switch_model(selection).await
+    }
+
     async fn attest(&self) -> Result<Attestation, Refused> {
         crate::acp::pure::attest().await
     }
@@ -1494,6 +1652,7 @@ impl Session for AcpSession {
         let turn_id = self.shared.next_turn.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
         {
+            let _switch = self.shared.switch.lock().await;
             let mut slot = self.shared.turn.lock().expect("turn slot lock");
             if self.closed.load(Ordering::SeqCst) {
                 return Err(Refusal::HandleClosed.into());
@@ -1597,6 +1756,7 @@ mod tests {
             session: Mutex::new(Some(SessionId::new("sess_1"))),
             turn: Mutex::new(None),
             enqueue: tokio::sync::Mutex::new(()),
+            switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active,
             models: Mutex::new(ModelSnapshot::default()),
@@ -2063,6 +2223,7 @@ mod tests {
             session: Mutex::new(Some(session_id.clone())),
             turn: Mutex::new(None),
             enqueue: tokio::sync::Mutex::new(()),
+            switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(0),
             active: watch::channel(false).0,
             models: Mutex::new(ModelSnapshot::default()),
@@ -2354,6 +2515,7 @@ mod tests {
             session: Mutex::new(Some(SessionId::new("sess_1"))),
             turn: Mutex::new(Some((7, tx.clone()))),
             enqueue: tokio::sync::Mutex::new(()),
+            switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(7),
             active,
             models: Mutex::new(ModelSnapshot::default()),
@@ -2392,6 +2554,7 @@ mod tests {
             session: Mutex::new(Some(SessionId::new("sess_1"))),
             turn: Mutex::new(Some((7, tx.clone()))),
             enqueue: tokio::sync::Mutex::new(()),
+            switch: tokio::sync::Mutex::new(()),
             next_turn: AtomicU64::new(7),
             active,
             models: Mutex::new(ModelSnapshot::default()),

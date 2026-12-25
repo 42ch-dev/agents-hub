@@ -1360,6 +1360,109 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
     assert_clean_proof(&session.close().await.expect("close"));
 }
 
+#[tokio::test]
+async fn session_set_model_and_model_snapshot_stay_in_sync() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("session-set-model");
+    let driver = PiRpcDriver::new();
+    assert!(!driver.supports_reasoning_effort());
+    assert!(!driver.supports_service_tier());
+    let session = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir).with_model(Some(
+                ModelSelection::new("custom-model").with_provider(Some("custom".to_owned())),
+            )),
+        )
+        .await
+        .expect("open pi session");
+
+    let advertised = session
+        .advertised_models()
+        .await
+        .expect("advertised models");
+    assert_eq!(
+        advertised
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>(),
+        ["fixture-model", "bad-url", "other-model"]
+    );
+    assert_eq!(
+        session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("initial current model")
+            .model_id,
+        "custom-model"
+    );
+
+    session
+        .set_model(ModelSelection::new("next-model").with_provider(Some("other".to_owned())))
+        .await
+        .expect("session set_model");
+    assert_eq!(
+        session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("updated current model")
+            .model_id,
+        "next-model"
+    );
+    let advertised = session
+        .advertised_models()
+        .await
+        .expect("advertised models");
+    assert_eq!(advertised.len(), 3);
+
+    assert_eq!(
+        session
+            .set_model(ModelSelection::new("next-model"))
+            .await
+            .expect_err("missing provider")
+            .code,
+        Refusal::InvalidInput
+    );
+    assert_eq!(
+        session
+            .set_model(
+                ModelSelection::new("next-model")
+                    .with_provider(Some("other".to_owned()))
+                    .with_reasoning_effort(Some("high".to_owned()))
+            )
+            .await
+            .expect_err("unsupported reasoning effort")
+            .code,
+        Refusal::Unsupported
+    );
+    assert_eq!(
+        session
+            .set_model(
+                ModelSelection::new("next-model")
+                    .with_provider(Some("other".to_owned()))
+                    .with_service_tier(Some("priority".to_owned()))
+            )
+            .await
+            .expect_err("unsupported service tier")
+            .code,
+        Refusal::Unsupported
+    );
+    assert_eq!(
+        session
+            .set_model(ModelSelection::new("bad model").with_provider(Some("other".to_owned())))
+            .await
+            .expect_err("unsafe model id")
+            .code,
+        Refusal::InvalidInput
+    );
+    session.close().await.expect("close");
+}
+
 fn install_pi_script(fixture: &Fixture, script: &str) {
     use std::os::unix::fs::PermissionsExt;
     let program = fixture.home.join("bin/pi");

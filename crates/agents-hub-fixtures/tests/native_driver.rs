@@ -2307,6 +2307,47 @@ async fn codex_model_selection_is_echoed() {
 }
 
 #[tokio::test]
+async fn codex_reasoning_effort_and_service_tier_round_trip_to_wire() {
+    let _lock = lock_env();
+    assert!(CodexDriver.supports_reasoning_effort());
+    assert!(CodexDriver.supports_service_tier());
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let selection = ModelSelection::new("requested-model".to_owned())
+        .with_provider(Some("requested-provider".to_owned()))
+        .with_reasoning_effort(Some("high".to_owned()))
+        .with_service_tier(Some("priority".to_owned()));
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_model(Some(selection)),
+        )
+        .await
+        .expect("open codex session with effort and tier");
+    let thread = params_witness(&fixture.home.join("requests.thread-start"));
+    assert_eq!(thread["serviceTier"], "priority");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "effort".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("effort turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let turn = params_witness(&fixture.home.join("requests.turn-start"));
+    assert_eq!(turn["effort"], "high");
+    assert_eq!(turn["serviceTier"], "priority");
+    session.close().await.expect("close");
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
 async fn codex_model_mismatch_is_capability_unproven() {
     let _lock = lock_env();
     for plan in ["model-mismatch", "provider-mismatch"] {
@@ -3522,6 +3563,178 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
     assert_eq!(env["DEEPSEEK_API_KEY"], "test-deepseek-key");
     assert_eq!(env["OPENAI_API_KEY"], "test-openai-key");
     session.close().await.expect("close explicit session");
+}
+
+#[tokio::test]
+async fn dsh_driver_sends_reasoning_effort_and_refuses_service_tier() {
+    let _lock = lock_env();
+    let _env = EnvGuard::set(&[
+        ("DEEPSEEK_API_KEY", "test-deepseek-key"),
+        ("STEPFUN_CN_API_KEY", "test-stepfun-key"),
+        ("OPENAI_API_KEY", "test-openai-key"),
+    ]);
+    let root = tempfile::tempdir().expect("temp root");
+    let exe = copy_fixture_bin(root.path(), "dsh", env!("CARGO_BIN_EXE_dsh-fixture"));
+    let registry = RuntimeRegistry::new();
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "dsh".to_owned(),
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Dsh,
+                args: Vec::new(),
+            },
+        )],
+        None,
+        &exe,
+    )
+    .expect("verified dsh fixture");
+    let handle = registry.issue(verified);
+    let driver = DshDriver::new();
+    assert!(driver.supports_reasoning_effort());
+    assert!(!driver.supports_service_tier());
+
+    let dir = root.path().join("effort");
+    fs::create_dir_all(&dir).expect("effort dir");
+    fs::write(dir.join("fixture-scenario"), "positive").expect("scenario");
+    let options = SessionOptions::new(&dir).with_model(Some(
+        ModelSelection::new("step-3.5-flash".to_owned())
+            .with_provider(Some("stepfun-cn".to_owned()))
+            .with_reasoning_effort(Some("high".to_owned())),
+    ));
+    let session = driver
+        .open(&handle, &registry, options)
+        .await
+        .expect("open dsh session with reasoning effort");
+    let mut recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("effort turn");
+    let init: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-init.json")).expect("fixture init"),
+    )
+    .expect("init json");
+    assert_eq!(init["reasoningEffort"], "high");
+    session.close().await.expect("close");
+
+    let tier_dir = root.path().join("tier");
+    fs::create_dir_all(&tier_dir).expect("tier dir");
+    let error = driver
+        .open(
+            &handle,
+            &registry,
+            SessionOptions::new(&tier_dir).with_model(Some(
+                ModelSelection::new("step-3.5-flash".to_owned())
+                    .with_provider(Some("stepfun-cn".to_owned()))
+                    .with_service_tier(Some("priority".to_owned())),
+            )),
+        )
+        .await
+        .err()
+        .expect("service tier must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+}
+
+#[tokio::test]
+async fn claude_driver_passes_effort_flag_and_rejects_unsupported_overrides() {
+    let _lock = lock_env();
+    assert!(ClaudeDriver.supports_reasoning_effort());
+    assert!(!ClaudeDriver.supports_service_tier());
+    let root = tempfile::tempdir().expect("temp root");
+    let exe = copy_fixture_bin(root.path(), "claude", env!("CARGO_BIN_EXE_claude-fixture"));
+    let registry = RuntimeRegistry::new();
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "claude".to_owned(),
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Claude,
+                args: Vec::new(),
+            },
+        )],
+        None,
+        &exe,
+    )
+    .expect("verified claude fixture");
+    let handle = registry.issue(verified);
+    let run_dir = root.path().join("run");
+    fs::create_dir_all(&run_dir).expect("run dir");
+    fs::write(run_dir.join("fixture-scenario"), "positive").expect("scenario");
+    let options = SessionOptions::new(&run_dir).with_model(Some(
+        ModelSelection::new("claude-sonnet-4-20250514".to_owned())
+            .with_reasoning_effort(Some("high".to_owned())),
+    ));
+    let session = ClaudeDriver
+        .open(&handle, &registry, options)
+        .await
+        .expect("open claude session with effort");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("effort turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let args: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(run_dir.join("fixture-args.json")).expect("fixture args"),
+    )
+    .expect("args json");
+    let args: Vec<&str> = args
+        .as_array()
+        .expect("args array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let idx = args
+        .iter()
+        .position(|arg| *arg == "--effort")
+        .expect("--effort flag passed to claude fixture");
+    assert_eq!(args.get(idx + 1).copied(), Some("high"));
+    session.close().await.expect("close claude session");
+
+    let tier_dir = root.path().join("run-tier");
+    fs::create_dir_all(&tier_dir).expect("tier dir");
+    let error = ClaudeDriver
+        .open(
+            &handle,
+            &registry,
+            SessionOptions::new(&tier_dir).with_model(Some(
+                ModelSelection::new("claude-sonnet-4-20250514".to_owned())
+                    .with_service_tier(Some("priority".to_owned())),
+            )),
+        )
+        .await
+        .err()
+        .expect("service tier must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+
+    let bad_dir = root.path().join("run-bad-effort");
+    fs::create_dir_all(&bad_dir).expect("bad dir");
+    let error = ClaudeDriver
+        .open(
+            &handle,
+            &registry,
+            SessionOptions::new(&bad_dir).with_model(Some(
+                ModelSelection::new("claude-sonnet-4-20250514".to_owned())
+                    .with_reasoning_effort(Some("bad effort".to_owned())),
+            )),
+        )
+        .await
+        .err()
+        .expect("invalid effort must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
 }
 
 #[tokio::test]

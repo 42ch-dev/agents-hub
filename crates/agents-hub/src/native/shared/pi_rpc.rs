@@ -22,10 +22,10 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelSelection, ProbeReport, ProviderInfo,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage, VerifiedRuntime,
+    DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ModelSelection, ProbeReport,
+    ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
+    TurnRequest, Usage, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -331,6 +331,14 @@ fn new_session(stdin: ChildStdin, process: Process, timeouts: Timeouts) -> PiRpc
         process: AsyncMutex::new(Some(process)),
         close_shared: Arc::new(CloseShared::new()),
     }
+}
+
+fn session_destination(model: Option<&Map<String, Value>>) -> Option<(String, String)> {
+    let model = model?;
+    let provider = model.get("provider").and_then(Value::as_str)?;
+    let id = model.get("id").and_then(Value::as_str)?;
+    (safe_catalog_name(provider) && safe_catalog_model_id(id))
+        .then(|| (provider.to_owned(), id.to_owned()))
 }
 
 fn apply_default_destination(
@@ -1244,13 +1252,37 @@ impl PiRpcSession {
                 return Err(Refusal::CapabilityUnproven.into());
             }
         }
-        let destination = model.and_then(|model| {
-            let provider = model.get("provider").and_then(Value::as_str)?;
-            let id = model.get("id").and_then(Value::as_str)?;
-            (safe_catalog_name(provider) && safe_catalog_model_id(id))
-                .then(|| (provider.to_owned(), id.to_owned()))
-        });
-        Ok(destination)
+        Ok(session_destination(model))
+    }
+
+    async fn current_destination(&self) -> Result<Option<(String, String)>, Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let id = self.next_id("state");
+        let mut guard = self.process.lock().await;
+        let Some(process) = guard.as_mut() else {
+            return Err(protocol_error("pi RPC process is not running"));
+        };
+        let data = request(
+            &self.stdin,
+            process,
+            &id,
+            "get_state",
+            Map::new(),
+            self.timeouts.command,
+        )
+        .await?;
+        let state = data
+            .as_object()
+            .ok_or_else(|| protocol_error("pi RPC get_state data is missing or invalid"))?;
+        Ok(session_destination(
+            state.get("model").and_then(Value::as_object),
+        ))
     }
 
     async fn available_models_raw(&self) -> Result<Vec<ProviderInfo>, Refused> {
@@ -1459,6 +1491,37 @@ impl Session for PiRpcSession {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
+        let providers = self.available_models().await?;
+        Ok(providers
+            .into_iter()
+            .flat_map(|provider| provider.models)
+            .collect())
+    }
+
+    async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
+        Ok(self
+            .current_destination()
+            .await?
+            .map(|(_, model_id)| ModelInfo::new(model_id, None, None)))
+    }
+
+    async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+        if selection.reasoning_effort.is_some() {
+            return Err(refused(
+                Refusal::Unsupported,
+                "pi RPC set_model does not accept a reasoning effort override",
+            ));
+        }
+        if selection.service_tier.is_some() {
+            return Err(refused(
+                Refusal::Unsupported,
+                "pi RPC set_model does not accept a service tier override",
+            ));
+        }
+        PiRpcSession::set_model(self, &selection).await
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {

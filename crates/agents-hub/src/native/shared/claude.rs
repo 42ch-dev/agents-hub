@@ -31,8 +31,8 @@ use claude_codes::io::{
     StreamEvent, ToolPermissionRequest,
 };
 use claude_codes::{
-    AsyncClient, ClaudeCliBuilder, ClaudeOutput, CliFlag, ContentBlock, Error as ClaudeError,
-    ToolResultContent,
+    AsyncClient, ClaudeCliBuilder, ClaudeOutput, CliFlag, ContentBlock, EffortLevel,
+    Error as ClaudeError, ToolResultContent,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
@@ -52,6 +52,7 @@ const SEALED_OPTIONS: &[&str] = &[
     "--mcp-config",
     "--resume",
     "--model",
+    "--effort",
     "--session-id",
     "--permission-prompt-tool",
     "--include-partial-messages",
@@ -298,6 +299,7 @@ struct LaunchConfig<'a> {
     cwd: &'a Path,
     resume: Option<&'a str>,
     model: Option<&'a str>,
+    effort: Option<&'a EffortLevel>,
     mcp_config_path: Option<String>,
     mcp_config_guard: Option<McpConfigGuard>,
     json_schema: Option<&'a str>,
@@ -316,6 +318,10 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
     };
     let builder = match config.model {
         Some(model_id) => builder.model(model_id),
+        None => builder,
+    };
+    let builder = match config.effort {
+        Some(level) => builder.effort(level.clone()),
         None => builder,
     };
     let builder = match config.mcp_config_path {
@@ -398,6 +404,19 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
     })
 }
 
+fn validate_effort(raw: &str) -> Result<EffortLevel, Refused> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(Refused::new(
+            Refusal::InvalidInput,
+            "claude reasoning_effort is invalid",
+        ));
+    }
+    Ok(EffortLevel::from(raw))
+}
+
 fn validate_model_id(raw: &str) -> Result<&str, Refused> {
     if raw.is_empty()
         || raw.starts_with('-')
@@ -442,6 +461,10 @@ impl Driver for ClaudeDriver {
         true
     }
 
+    fn supports_reasoning_effort(&self) -> bool {
+        true
+    }
+
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
@@ -480,6 +503,7 @@ impl Driver for ClaudeDriver {
             cwd: &temp_dir,
             resume: None,
             model: None,
+            effort: None,
             mcp_config_path: None,
             mcp_config_guard: None,
             json_schema: None,
@@ -561,6 +585,12 @@ impl Driver for ClaudeDriver {
             Some(selection) => Some(validate_model_id(&selection.model_id)?.to_owned()),
             None => None,
         };
+        let effort = options
+            .model
+            .as_ref()
+            .and_then(|selection| selection.reasoning_effort.as_deref())
+            .map(validate_effort)
+            .transpose()?;
         let (client, tree, mcp_config_guard) = match options.profile {
             SessionProfile::Agentic => {
                 let mcp_config_path = mcp_config_guard
@@ -571,6 +601,7 @@ impl Driver for ClaudeDriver {
                     cwd: &cwd,
                     resume: options.resume.as_deref(),
                     model: model.as_deref(),
+                    effort: effort.as_ref(),
                     mcp_config_path,
                     mcp_config_guard,
                     json_schema: None,
@@ -597,6 +628,7 @@ impl Driver for ClaudeDriver {
             executable: verified.canonical.clone(),
             cwd,
             model,
+            effort,
             handle: SessionHandle::mint(),
             capabilities: self.declared(),
             closed: AtomicBool::new(false),
@@ -1003,6 +1035,7 @@ pub struct ClaudeSession {
     executable: PathBuf,
     cwd: PathBuf,
     model: Option<String>,
+    effort: Option<EffortLevel>,
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
@@ -1161,6 +1194,7 @@ impl Session for ClaudeSession {
                 cwd: &self.cwd,
                 resume: None,
                 model: self.model.as_deref(),
+                effort: self.effort.as_ref(),
                 mcp_config_path: None,
                 mcp_config_guard: None,
                 json_schema: Some(schema_json),
@@ -1332,6 +1366,7 @@ mod tests {
     #[test]
     fn system_prompt_is_a_sealed_option() {
         assert!(SEALED_OPTIONS.contains(&"--system-prompt"));
+        assert!(SEALED_OPTIONS.contains(&"--effort"));
         assert!(SEALED_ARGS.iter().all(|arg| !arg.contains("system-prompt")));
     }
 
@@ -1370,6 +1405,7 @@ mod tests {
             cwd: root.path(),
             resume: None,
             model: None,
+            effort: None,
             mcp_config_path: Some(config_path),
             mcp_config_guard: Some(guard),
             json_schema: None,
@@ -1543,6 +1579,7 @@ mod tests {
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(false),
@@ -1625,6 +1662,7 @@ exec sleep 15
             cwd: root.path(),
             resume: None,
             model: None,
+            effort: None,
             mcp_config_path: None,
             mcp_config_guard: None,
             json_schema: None,
@@ -1643,6 +1681,7 @@ exec sleep 15
             executable: verified.canonical.clone(),
             cwd: root.path().to_path_buf(),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(false),
@@ -1678,6 +1717,7 @@ exec sleep 15
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(true),
@@ -1791,6 +1831,7 @@ exec sleep 15
             executable: verified.canonical.clone(),
             cwd: root.path().to_path_buf(),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(false),
@@ -1848,6 +1889,7 @@ exec sleep 15
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(false),
@@ -1881,6 +1923,7 @@ exec sleep 15
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
+            effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             closed: AtomicBool::new(false),

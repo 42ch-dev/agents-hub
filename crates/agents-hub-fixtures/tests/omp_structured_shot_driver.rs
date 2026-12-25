@@ -723,6 +723,56 @@ async fn catalog_strategy_reuses_omp_rpc_or_reports_protocol_has_no_listing() {
 }
 
 #[tokio::test]
+async fn reasoning_effort_passes_thinking_flag_and_service_tier_refuses() {
+    let fixture = Fixture::new();
+    let driver = OmpStructuredShotDriver::new();
+    assert!(driver.supports_reasoning_effort());
+    assert!(!driver.supports_service_tier());
+
+    let caller = fixture.caller("success");
+    let mut options =
+        SessionOptions::new(caller.clone()).with_profile(SessionProfile::StructuredShot);
+    options.model = Some(
+        ModelSelection::new("step-2-16k")
+            .with_provider(Some("stepfun-cn".to_owned()))
+            .with_reasoning_effort(Some("high".to_owned())),
+    );
+    let session = fixture
+        .hub
+        .open_session(&fixture.runtime, options)
+        .await
+        .expect("open structured-shot session with reasoning effort");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(request(PROMPT, output_schema(), None), &mut recorder)
+        .await
+        .expect("reasoning-effort turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let proof = session.close().await.expect("close");
+    let args = read_args(&caller);
+    let position = args
+        .iter()
+        .position(|arg| arg == "--thinking")
+        .expect("--thinking flag passed to omp fixture");
+    assert_eq!(args.get(position + 1).map(String::as_str), Some("high"));
+    assert_clean_proof(&proof);
+
+    let caller = fixture.caller("success");
+    let mut options =
+        SessionOptions::new(caller.clone()).with_profile(SessionProfile::StructuredShot);
+    options.model =
+        Some(ModelSelection::new("step-2-16k").with_service_tier(Some("priority".to_owned())));
+    let error = fixture
+        .hub
+        .open_session(&fixture.runtime, options)
+        .await
+        .err()
+        .expect("service tier must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(!caller.join("fixture-args.json").exists());
+}
+
+#[tokio::test]
 async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
     let fixture = Fixture::new();
     let manifest = Discovery::builtin_manifest().expect("built-in manifest");

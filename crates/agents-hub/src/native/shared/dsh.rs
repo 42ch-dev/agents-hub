@@ -786,6 +786,7 @@ struct Client {
     session_id: String,
     provider: String,
     model: String,
+    reasoning_effort: Option<String>,
 }
 
 impl Client {
@@ -799,6 +800,7 @@ impl Client {
         session_id: impl Into<String>,
         provider: impl Into<String>,
         model: impl Into<String>,
+        reasoning_effort: Option<String>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let reader = tokio::spawn(async move {
@@ -834,6 +836,7 @@ impl Client {
             session_id: session_id.into(),
             provider: provider.into(),
             model: model.into(),
+            reasoning_effort,
         }
     }
 
@@ -983,7 +986,12 @@ impl Client {
     }
 
     async fn initialize(&mut self, cwd: &Path) -> Result<InitializeResult, Refused> {
-        let params = initialize_params(cwd, &self.provider, &self.model);
+        let params = initialize_params(
+            cwd,
+            &self.provider,
+            &self.model,
+            self.reasoning_effort.as_deref(),
+        );
         let value = self
             .request(
                 "initialize",
@@ -1099,12 +1107,17 @@ struct Connected {
     tree: ProcessTree,
 }
 
-fn initialize_params(cwd: &Path, provider: &str, model: &str) -> InitializeParams {
+fn initialize_params(
+    cwd: &Path,
+    provider: &str,
+    model: &str,
+    reasoning_effort: Option<&str>,
+) -> InitializeParams {
     InitializeParams {
         cwd: cwd.to_string_lossy().into_owned(),
         provider: provider.to_owned(),
         model: model.to_owned(),
-        reasoning_effort: None,
+        reasoning_effort: reasoning_effort.map(str::to_owned),
         max_tokens: None,
     }
 }
@@ -1115,6 +1128,7 @@ async fn spawn_connected(
     session_id: impl Into<String>,
     timeouts: ClientTimeouts,
     resolved: (&str, &str),
+    reasoning_effort: Option<&str>,
     launch_args: &[String],
 ) -> Result<Connected, Refused> {
     let (resolved_provider, resolved_model) = resolved;
@@ -1151,6 +1165,7 @@ async fn spawn_connected(
             session_id,
             resolved_provider,
             resolved_model,
+            reasoning_effort.map(str::to_owned),
         ),
         tree,
     })
@@ -1207,6 +1222,10 @@ impl Driver for DshDriver {
     }
 
     fn supports_model_provider(&self) -> bool {
+        true
+    }
+
+    fn supports_reasoning_effort(&self) -> bool {
         true
     }
 
@@ -1272,6 +1291,7 @@ impl Driver for DshDriver {
             session_id,
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
+            None,
             &launch_args,
         )
         .await?;
@@ -1364,12 +1384,17 @@ impl DshDriver {
         };
         let (resolved_provider, resolved_model) =
             resolve_model(&verified, options.model.as_ref()).await?;
+        let reasoning_effort = options
+            .model
+            .as_ref()
+            .and_then(|selection| selection.reasoning_effort.as_deref());
         let connected = spawn_connected(
             &verified,
             &cwd,
             session_id,
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
+            reasoning_effort,
             &launch_args,
         )
         .await?;
@@ -1982,6 +2007,8 @@ other:
         let selection = ModelSelection {
             provider: Some("custom-provider".to_owned()),
             model_id: "custom-model".to_owned(),
+            reasoning_effort: None,
+            service_tier: None,
         };
         let resolved = resolve_model(&verified, Some(&selection))
             .await
@@ -2021,6 +2048,8 @@ EOF
         let model_only = ModelSelection {
             provider: None,
             model_id: "override-model".to_owned(),
+            reasoning_effort: None,
+            service_tier: None,
         };
         let merged = resolve_model(&verified, Some(&model_only))
             .await
@@ -2406,6 +2435,7 @@ EOF
             mint_session_id().expect("session id"),
             "loopback",
             "loopback-model",
+            None,
         );
         let failed = ReclaimProof {
             tree_exit: TreeExit::Unverified,
@@ -2484,6 +2514,7 @@ EOF
             session_id: "test-session".to_owned(),
             provider: "test".to_owned(),
             model: "test".to_owned(),
+            reasoning_effort: None,
         };
         (client, tx, child)
     }

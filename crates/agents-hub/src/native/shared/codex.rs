@@ -260,6 +260,14 @@ impl Driver for CodexDriver {
         true
     }
 
+    fn supports_reasoning_effort(&self) -> bool {
+        true
+    }
+
+    fn supports_service_tier(&self) -> bool {
+        true
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -540,6 +548,8 @@ pub(crate) async fn spawn_connected(
                     model: effective_model.map(|selection| selection.model_id.clone()),
                     model_provider: effective_model
                         .and_then(|selection| selection.provider.clone()),
+                    service_tier: effective_model
+                        .and_then(|selection| selection.service_tier.clone()),
                     config: mcp_config,
                     ..Default::default()
                 }),
@@ -565,6 +575,8 @@ pub(crate) async fn spawn_connected(
                     model: effective_model.map(|selection| selection.model_id.clone()),
                     model_provider: effective_model
                         .and_then(|selection| selection.provider.clone()),
+                    service_tier: effective_model
+                        .and_then(|selection| selection.service_tier.clone()),
                     config: mcp_config,
                     ..Default::default()
                 }),
@@ -1011,6 +1023,10 @@ impl Session for CodexSession {
                                 .model
                                 .as_ref()
                                 .and_then(|selection| selection.provider.clone()),
+                            service_tier: self
+                                .model
+                                .as_ref()
+                                .and_then(|selection| selection.service_tier.clone()),
                             config: self.mcp_config.clone(),
                             ephemeral: Some(true),
                             developer_instructions: Some(instructions),
@@ -1038,6 +1054,15 @@ impl Session for CodexSession {
                     output_schema: schema,
                     approval_policy: Some(approval_policy(self.mode)),
                     approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
+                    effort: self
+                        .model
+                        .as_ref()
+                        .and_then(|selection| selection.reasoning_effort.clone())
+                        .map(codex_codes::ReasoningEffort),
+                    service_tier: self
+                        .model
+                        .as_ref()
+                        .and_then(|selection| selection.service_tier.clone()),
                     ..Default::default()
                 };
                 let turn_id = client
@@ -2258,6 +2283,8 @@ mod tests {
         let selection = ModelSelection {
             provider: Some("codex".to_owned()),
             model_id: "gpt-5".to_owned(),
+            reasoning_effort: None,
+            service_tier: None,
         };
         assert_eq!(
             checked_thread(
@@ -2275,6 +2302,8 @@ mod tests {
         let selection = ModelSelection {
             provider: Some("openai".to_owned()),
             model_id: "gpt-5".to_owned(),
+            reasoning_effort: None,
+            service_tier: None,
         };
         assert!(
             checked_thread(

@@ -15,7 +15,7 @@ use crate::manifest::{CliRecipe, Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
 use crate::{
     Attestation, Capabilities, CapabilitySupportSet, CatalogReason, CatalogSource, CatalogTier,
-    Driver, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ProbeReport,
+    Driver, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ModelSelection, ProbeReport,
     ProfileBindingAdaptation, PureReasoningSupport, Sdk, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
 };
@@ -921,6 +921,11 @@ impl Session for BoundedSession {
     async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
         let model = self.inner.current_model().await?;
         Ok(model.and_then(crate::catalog::sanitize_model))
+    }
+
+    async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+        crate::contracts::validate_model_switch(&selection)?;
+        self.inner.set_model(selection).await
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -2490,6 +2495,44 @@ mod tests {
                 .await
                 .expect("invalid current model drops")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_session_validates_and_forwards_set_model() {
+        let session = BoundedSession::new(
+            Box::new(AdvertisedModelsSession {
+                advertised: Vec::new(),
+                current: None,
+            }),
+            None,
+        );
+        assert_eq!(
+            session
+                .set_model(ModelSelection::new("safe-model"))
+                .await
+                .expect_err("default set_model is unsupported")
+                .code,
+            Refusal::Unsupported
+        );
+        assert_eq!(
+            session
+                .set_model(ModelSelection::new("bad model"))
+                .await
+                .expect_err("unsafe model id")
+                .code,
+            Refusal::InvalidInput
+        );
+        assert_eq!(
+            session
+                .set_model(
+                    ModelSelection::new("safe-model")
+                        .with_service_tier(Some("bad tier".to_owned()))
+                )
+                .await
+                .expect_err("unsafe service tier")
+                .code,
+            Refusal::InvalidInput
         );
     }
 

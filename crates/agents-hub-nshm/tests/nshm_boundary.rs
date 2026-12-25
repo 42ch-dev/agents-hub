@@ -190,6 +190,8 @@ fn binding_view_projects_model_selection_capability() {
             CapabilitySupportSet::all(CapabilitySupport::Unobserved),
             supported,
             !supported,
+            false,
+            false,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
             CoreHostAuthStatus::Unobserved,

@@ -1826,6 +1826,222 @@ async fn model_selection_sets_advertised_config_option_and_refuses_when_absent()
 }
 
 #[tokio::test]
+async fn model_selection_reasoning_effort_uses_thought_level_config_option() {
+    let harness = Harness::new("caps model-config thought-config").await;
+    assert!(harness.driver.supports_reasoning_effort());
+    assert!(!harness.driver.supports_service_tier());
+
+    let selection =
+        ModelSelection::new("fixture-model-b").with_reasoning_effort(Some("high".to_owned()));
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_model(Some(selection)),
+        )
+        .await
+        .expect("open with thought level config option");
+    let requests = harness.read_requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["method"], "session/new");
+    assert_eq!(requests[1]["method"], "session/set_config_option");
+    assert_eq!(requests[1]["params"]["configId"], "model-sel");
+    assert_eq!(requests[1]["params"]["value"], "fixture-model-b");
+    assert_eq!(requests[2]["method"], "session/set_config_option");
+    assert_eq!(requests[2]["params"]["configId"], "thought-sel");
+    assert_eq!(requests[2]["params"]["value"], "high");
+    let current = session
+        .current_model()
+        .await
+        .expect("current model")
+        .expect("selected model advertised");
+    assert_eq!(current.model_id, "fixture-model-b");
+    session.close().await.expect("close");
+
+    harness.set_plan("caps model-config");
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll).with_model(Some(
+                ModelSelection::new("fixture-model-b")
+                    .with_reasoning_effort(Some("high".to_owned())),
+            )),
+        )
+        .await
+        .err()
+        .expect("undeclared thought level config option must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll).with_model(Some(
+                ModelSelection::new("fixture-model-b")
+                    .with_service_tier(Some("priority".to_owned())),
+            )),
+        )
+        .await
+        .err()
+        .expect("unsupported service tier must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+}
+
+#[tokio::test]
+async fn session_set_model_switches_config_option_and_rejects_invalid_paths() {
+    let harness = Harness::new("caps model-config thought-config").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open config session");
+
+    session
+        .set_model(ModelSelection::new("fixture-model-b"))
+        .await
+        .expect("set model");
+    let requests = harness.read_requests();
+    assert_eq!(
+        requests.last().expect("set model request")["params"]["configId"],
+        "model-sel"
+    );
+    assert_eq!(
+        requests.last().expect("set model request")["params"]["value"],
+        "fixture-model-b"
+    );
+    assert_eq!(
+        session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("updated current model")
+            .model_id,
+        "fixture-model-b"
+    );
+
+    session
+        .set_model(
+            ModelSelection::new("fixture-model-a").with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect("set model and effort");
+    let requests = harness.read_requests();
+    assert_eq!(
+        requests[requests.len() - 2]["params"]["configId"],
+        "model-sel"
+    );
+    assert_eq!(
+        requests[requests.len() - 2]["params"]["value"],
+        "fixture-model-a"
+    );
+    assert_eq!(
+        requests[requests.len() - 1]["params"]["configId"],
+        "thought-sel"
+    );
+    assert_eq!(requests[requests.len() - 1]["params"]["value"], "high");
+    assert_eq!(
+        session
+            .current_model()
+            .await
+            .expect("current model")
+            .expect("updated current model")
+            .model_id,
+        "fixture-model-a"
+    );
+
+    assert_eq!(
+        session
+            .set_model(
+                ModelSelection::new("fixture-model-b").with_provider(Some("openai".to_owned()))
+            )
+            .await
+            .expect_err("provider override must refuse")
+            .code,
+        Refusal::Unsupported
+    );
+    assert_eq!(
+        session
+            .set_model(
+                ModelSelection::new("fixture-model-b")
+                    .with_service_tier(Some("priority".to_owned()))
+            )
+            .await
+            .expect_err("service tier override must refuse")
+            .code,
+        Refusal::Unsupported
+    );
+    assert_eq!(
+        session
+            .set_model(ModelSelection::new("bad model"))
+            .await
+            .expect_err("unsafe model id must refuse")
+            .code,
+        Refusal::InvalidInput
+    );
+    session.close().await.expect("close");
+
+    harness.set_plan("hang");
+    let hanging = Arc::new(
+        harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                harness.options(PermissionMode::DenyAll),
+            )
+            .await
+            .expect("open hanging session"),
+    );
+    let sink = Collector::default();
+    let mut turn_task = tokio::spawn({
+        let hanging = hanging.clone();
+        let mut sink = sink.clone();
+        async move {
+            let sink_ref: &mut dyn FrameSink = &mut sink;
+            hanging
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "hang".to_owned(),
+                    },
+                    sink_ref,
+                )
+                .await
+        }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut turn_task)
+            .await
+            .is_err(),
+        "hang fixture must stay active before set_model"
+    );
+    assert_eq!(
+        hanging
+            .set_model(ModelSelection::new("fixture-model-b"))
+            .await
+            .expect_err("active turn must refuse model switch")
+            .code,
+        Refusal::InvalidInput
+    );
+    hanging.cancel().await.expect("cancel settles");
+    let joined = tokio::time::timeout(Duration::from_secs(3), turn_task)
+        .await
+        .expect("turn settles after cancel")
+        .expect("turn task join");
+    assert_eq!(joined.expect("turn outcome").stop, StopReason::Cancelled);
+    hanging.close().await.expect("close hanging session");
+}
+
+#[tokio::test]
 async fn session_new_load_resume_advertise_model_config_options() {
     for (plan, resume, method) in [
         ("caps model-config", None, "session/new"),

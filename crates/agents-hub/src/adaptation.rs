@@ -102,6 +102,12 @@ pub struct ProfileBindingAdaptation {
     /// Whether the registered driver accepts a per-session provider override alongside a model.
     /// Defaults to `false` when no driver is registered.
     pub supports_model_provider: bool,
+    /// Whether the registered driver accepts a per-session reasoning effort override.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_reasoning_effort: bool,
+    /// Whether the registered driver accepts a per-session service tier override.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_service_tier: bool,
     /// PureReasoning-scoped support, or all `Unobserved` when no driver is registered.
     pub pure_reasoning_support: PureReasoningSupport,
     /// StructuredShot-scoped support, or all `Unobserved` when no driver is registered.
@@ -150,6 +156,8 @@ impl ProfileBindingAdaptation {
         support: CapabilitySupportSet,
         supports_model_selection: bool,
         supports_model_provider: bool,
+        supports_reasoning_effort: bool,
+        supports_service_tier: bool,
         pure_reasoning_support: PureReasoningSupport,
         structured_shot_support: StructuredShotSupport,
         host_auth: HostAuthStatus,
@@ -163,6 +171,8 @@ impl ProfileBindingAdaptation {
             support,
             supports_model_selection,
             supports_model_provider,
+            supports_reasoning_effort,
+            supports_service_tier,
             pure_reasoning_support,
             structured_shot_support,
             host_auth,
@@ -288,6 +298,12 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
         let supports_model_provider = driver
             .as_ref()
             .is_some_and(|driver| driver.supports_model_provider());
+        let supports_reasoning_effort = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_reasoning_effort());
+        let supports_service_tier = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_service_tier());
         let pure_reasoning_support = driver.as_ref().map_or_else(
             || PureReasoningSupport::all(CapabilitySupport::Unobserved),
             |driver| driver.pure_reasoning_support(),
@@ -321,6 +337,8 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
                 support,
                 supports_model_selection,
                 supports_model_provider,
+                supports_reasoning_effort,
+                supports_service_tier,
                 pure_reasoning_support,
                 structured_shot_support,
                 host_auth,
@@ -499,6 +517,8 @@ mod tests {
         transport: Transport,
         supported_profiles: Vec<SessionProfile>,
         supports_model_provider: bool,
+        supports_reasoning_effort: bool,
+        supports_service_tier: bool,
         catalogs: Vec<CatalogSource>,
         advertises_session_models: bool,
         protocol_has_no_listing: bool,
@@ -524,6 +544,14 @@ mod tests {
 
         fn supports_model_provider(&self) -> bool {
             self.supports_model_provider
+        }
+
+        fn supports_reasoning_effort(&self) -> bool {
+            self.supports_reasoning_effort
+        }
+
+        fn supports_service_tier(&self) -> bool {
+            self.supports_service_tier
         }
 
         fn supports_catalog(&self, source: CatalogSource) -> bool {
@@ -639,6 +667,8 @@ mod tests {
                 transport: Transport::Acp { args: Vec::new() },
                 supported_profiles: vec![SessionProfile::Agentic],
                 supports_model_provider: true,
+                supports_reasoning_effort: true,
+                supports_service_tier: false,
                 catalogs: vec![CatalogSource::OmpRpcAvailableModels],
                 advertises_session_models: false,
                 protocol_has_no_listing: false,
@@ -661,6 +691,8 @@ mod tests {
         assert_eq!(ready.reason, AdaptationReason::None);
         assert_eq!(ready.driver, Some(DriverId::Acp));
         assert!(ready.supports_model_provider);
+        assert!(ready.supports_reasoning_effort);
+        assert!(!ready.supports_service_tier);
         assert_eq!(
             ready.support,
             CapabilitySupportSet::all(CapabilitySupport::NotImplemented)
@@ -672,6 +704,8 @@ mod tests {
         assert_eq!(unregistered.reason, AdaptationReason::DriverNotRegistered);
         assert_eq!(unregistered.driver, None);
         assert!(!unregistered.supports_model_provider);
+        assert!(!unregistered.supports_reasoning_effort);
+        assert!(!unregistered.supports_service_tier);
         assert_eq!(
             unregistered.support,
             CapabilitySupportSet::all(CapabilitySupport::Unobserved)
@@ -701,6 +735,8 @@ mod tests {
                     transport: Transport::Acp { args: Vec::new() },
                     supported_profiles: vec![SessionProfile::Agentic],
                     supports_model_provider: false,
+                    supports_reasoning_effort: false,
+                    supports_service_tier: false,
                     catalogs: vec![CatalogSource::OmpRpcAvailableModels],
                     advertises_session_models: false,
                     protocol_has_no_listing: false,
@@ -712,6 +748,8 @@ mod tests {
                     },
                     supported_profiles: vec![SessionProfile::PureReasoning],
                     supports_model_provider: false,
+                    supports_reasoning_effort: false,
+                    supports_service_tier: false,
                     catalogs: vec![CatalogSource::OmpRpcAvailableModels],
                     advertises_session_models: false,
                     protocol_has_no_listing: false,
@@ -796,6 +834,8 @@ mod tests {
             transport: Transport::Acp { args: Vec::new() },
             supported_profiles: vec![SessionProfile::Agentic],
             supports_model_provider: false,
+            supports_reasoning_effort: false,
+            supports_service_tier: false,
             catalogs,
             advertises_session_models: ads,
             protocol_has_no_listing: no_listing,
@@ -1010,6 +1050,8 @@ mod tests {
                 transport: Transport::Acp { args: Vec::new() },
                 supported_profiles: Vec::new(),
                 supports_model_provider: false,
+                supports_reasoning_effort: false,
+                supports_service_tier: false,
                 catalogs: vec![CatalogSource::OmpRpcAvailableModels],
                 advertises_session_models: false,
                 protocol_has_no_listing: false,

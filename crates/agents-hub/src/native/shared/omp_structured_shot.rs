@@ -61,6 +61,7 @@ const HEADLESS_SEALED_OPTIONS: &[&str] = &[
     "--no-title",
     "--config",
     "--model",
+    "--thinking",
     "--output-schema",
     "--system-prompt",
 ];
@@ -191,6 +192,14 @@ fn validate_model_selection(model: &ModelSelection) -> Result<(), Refused> {
         return Err(refused(
             Refusal::InvalidInput,
             "omp headless model_id is invalid",
+        ));
+    }
+    if let Some(effort) = &model.reasoning_effort
+        && (!crate::catalog::safe_catalog_name(effort) || effort.starts_with('-'))
+    {
+        return Err(refused(
+            Refusal::InvalidInput,
+            "omp headless reasoning_effort is invalid",
         ));
     }
     Ok(())
@@ -803,6 +812,10 @@ impl Driver for OmpStructuredShotDriver {
         true
     }
 
+    fn supports_reasoning_effort(&self) -> bool {
+        true
+    }
+
     fn protocol_has_no_listing(&self) -> bool {
         true
     }
@@ -1124,6 +1137,14 @@ impl OmpStructuredShotSession {
         if let Some(model) = &self.model {
             args.push(OsString::from("--model"));
             args.push(OsString::from(format_model_arg(model)));
+        }
+        if let Some(effort) = self
+            .model
+            .as_ref()
+            .and_then(|model| model.reasoning_effort.as_deref())
+        {
+            args.push(OsString::from("--thinking"));
+            args.push(OsString::from(effort));
         }
         args.push(OsString::from("--output-schema"));
         args.push(OsString::from(guard.schema_path()));
@@ -2215,48 +2236,24 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     #[test]
     fn model_selection_validation_and_overlay_rendering() {
         assert!(
-            validate_model_selection(&ModelSelection {
-                provider: Some("stepfun-cn".to_owned()),
-                model_id: "step-2-16k".to_owned(),
-            })
+            validate_model_selection(
+                &ModelSelection::new("step-2-16k")
+                    .with_provider(Some("stepfun-cn".to_owned()))
+                    .with_reasoning_effort(Some("high".to_owned()))
+            )
             .is_ok()
         );
-        assert!(
-            validate_model_selection(&ModelSelection {
-                provider: None,
-                model_id: "openai/gpt-5".to_owned(),
-            })
-            .is_ok()
-        );
+        assert!(validate_model_selection(&ModelSelection::new("openai/gpt-5")).is_ok());
         for bad in [
-            ModelSelection {
-                provider: None,
-                model_id: String::new(),
-            },
-            ModelSelection {
-                provider: None,
-                model_id: "has space".to_owned(),
-            },
-            ModelSelection {
-                provider: None,
-                model_id: "bad\nline".to_owned(),
-            },
-            ModelSelection {
-                provider: None,
-                model_id: "-flag".to_owned(),
-            },
-            ModelSelection {
-                provider: Some(String::new()),
-                model_id: "m".to_owned(),
-            },
-            ModelSelection {
-                provider: Some("bad/provider".to_owned()),
-                model_id: "m".to_owned(),
-            },
-            ModelSelection {
-                provider: Some("bad\"quote".to_owned()),
-                model_id: "m".to_owned(),
-            },
+            ModelSelection::new(String::new()),
+            ModelSelection::new("has space"),
+            ModelSelection::new("bad\nline"),
+            ModelSelection::new("-flag"),
+            ModelSelection::new("m").with_provider(Some(String::new())),
+            ModelSelection::new("m").with_provider(Some("bad/provider".to_owned())),
+            ModelSelection::new("m").with_provider(Some("bad\"quote".to_owned())),
+            ModelSelection::new("m").with_reasoning_effort(Some("bad effort".to_owned())),
+            ModelSelection::new("m").with_reasoning_effort(Some("-flag".to_owned())),
         ] {
             assert_eq!(
                 validate_model_selection(&bad).unwrap_err().code,
@@ -2271,18 +2268,14 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         assert!(!base.contains("retry:"));
         assert!(!base.contains("providers:"));
 
-        let no_provider = render_overlay(Some(&ModelSelection {
-            provider: None,
-            model_id: "gpt-5".to_owned(),
-        }))
-        .expect("model overlay");
+        let no_provider =
+            render_overlay(Some(&ModelSelection::new("gpt-5"))).expect("model overlay");
         assert!(no_provider.contains("retry:\n  modelFallback: false\n"));
         assert!(!no_provider.contains("providers:"));
 
-        let with_provider = render_overlay(Some(&ModelSelection {
-            provider: Some("stepfun-cn".to_owned()),
-            model_id: "step-2-16k".to_owned(),
-        }))
+        let with_provider = render_overlay(Some(
+            &ModelSelection::new("step-2-16k").with_provider(Some("stepfun-cn".to_owned())),
+        ))
         .expect("provider overlay");
         assert!(with_provider.contains("retry:\n  modelFallback: false\n"));
         assert!(
