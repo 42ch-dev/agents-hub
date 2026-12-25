@@ -6080,3 +6080,27 @@ test("track4 UI shows amber session_advertised tier, clickable preserved models 
   await pickerApp.press("id:runtime-omp");
   await pickerApp.waitUntil(() => pickerApp.value("id:catalog-search") === "", { timeout: 10_000 });
 });
+
+test("track4 Console renders plan frames with their text", async () => {
+  const app = await launchHarness("plan-frame");
+  await app.waitFor("id:open-session", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:open-session"), { timeout: 15_000 });
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.press("id:send-button");
+  await app.waitFor("id:frame-plan", { timeout: 15_000 });
+  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
+
+  expect(app.count("id:frame-row")).toBe(1);
+  const planText = app.accessibility("id:frame-plan")?.name ?? "";
+  expect(planText).toContain("Step one");
+  expect(planText).toContain("Step two");
+  const texts = app.texts();
+  expect(texts.join("\n")).toContain("Step one");
+  expect(texts.join("\n")).toContain("Step two");
+  expect(texts).toContain("Plan");
+  expect(texts).not.toContain("failed");
+  expect(planText).not.toContain("failed");
+  expect(app.shows("id:turn-refusal")).toBe(false);
+  expect(app.texts()).toContain("stop.reason: end_turn");
+});
