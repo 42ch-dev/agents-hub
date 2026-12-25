@@ -97,6 +97,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "win32job",
 ]
 
 [[package]]

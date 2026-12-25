@@ -851,14 +851,14 @@ pub(crate) async fn run(
         LeaderExit::NotObserved
     };
 
-    ReclaimProof {
-        pgid: None,
-        reason: request.reason,
+    ReclaimProof::new(
+        None,
+        request.reason,
         leader_exit,
-        tree_exit: TreeExit::Unverified,
-        abort: request.abort,
+        TreeExit::Unverified,
+        request.abort,
         cleanup,
-    }
+    )
 }
 
 #[cfg(windows)]
@@ -884,12 +884,12 @@ pub(crate) async fn run(
     _job: &mut TreeJob,
 ) -> ReclaimProof {
     let _ = (leader, leader_reaped, leader_observation_failed);
-    ReclaimProof {
-        pgid: Some(id.pgid),
-        reason: request.reason,
-        leader_exit: LeaderExit::NotObserved,
-        tree_exit: TreeExit::Unverified,
-        abort: request.abort,
-        cleanup: Cleanup::Skipped,
-    }
+    ReclaimProof::new(
+        Some(id.pgid),
+        request.reason,
+        LeaderExit::NotObserved,
+        TreeExit::Unverified,
+        request.abort,
+        Cleanup::Skipped,
+    )
 }
