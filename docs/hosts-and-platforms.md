@@ -142,13 +142,15 @@ binding selector when more than one binding owns the active profile, per-binding
 `hostAuth` badges, the `PermissionMode::Default` (`default`) policy option alongside
 `denyAll` (default) and `allowAll`, and `outcome.usage` summaries. Sessions pass an
 explicit `timeoutMs` of `30_000` and have no request-level deadline field.
-Inspection resolves a binding row via `bindingForProfile` for the profile
-(preferring the explicitly selected binding when it is a candidate, otherwise the
-default binding candidate: the first `ready` candidate or the first candidate
-overall), calling `hub.inspectProfileBinding(runtime, binding, profile)` with that
-binding when one resolves and falling back to `hub.inspectProfile(runtime, profile)`
-only when no candidate binding row resolves (the profile has no binding candidates,
-or the selected binding is not among them) for
+Inspection resolves a binding row via `bindingForProfile` for the profile: an
+explicitly selected binding is used only when it is among the profile's binding
+candidates (a non-null selected binding not among them resolves to no row), and
+the default binding candidate (the first `ready` candidate or the first candidate
+overall) applies only when no binding is selected. Inspection calls
+`hub.inspectProfileBinding(runtime, binding, profile)` with that binding when a
+row resolves and falls back to `hub.inspectProfile(runtime, profile)` only when
+no row resolves (the profile has no binding candidates, or a non-null selected
+binding is not among them) for
 capabilities, support levels, `supportsModelSelection`, `supportsModelProvider`,
 `supportsReasoningEffort`, `supportsServiceTier`, and `hostAuth`, and refreshes when
 the selected binding or profile changes. In Real `pure_reasoning` mode with a
