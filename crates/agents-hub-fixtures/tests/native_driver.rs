@@ -111,12 +111,17 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!("{}/bin:/usr/bin:/bin", self.home.display()),
+        );
         ProbeEnv::new(
             PathBuf::from("/bin/zsh"),
             self.home.clone(),
             current_uid(),
             Duration::from_secs(5),
-            std::collections::HashMap::new(),
+            env,
         )
     }
 
@@ -680,7 +685,7 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
             true,
             vec![
                 fixture_model("fixture-visible", Some("fixture-visible")),
-                fixture_model("openai/gpt-5", None),
+                fixture_model("openai/gpt-5", Some("openai/gpt-5")),
             ]
         )]
     );
@@ -2756,7 +2761,8 @@ async fn resume_uses_thread_resume_with_token_and_skips_thread_start() {
     let params = params_witness(&fixture.home.join("requests.thread-resume"));
     assert_eq!(params["threadId"], token);
     assert_eq!(params["cwd"], fixture.home.to_string_lossy().as_ref());
-    assert_eq!(params["approvalPolicy"], "on-request");
+    assert_eq!(params["approvalPolicy"], "never");
+    assert_eq!(params["approvalsReviewer"], "user");
     assert_eq!(params["model"], "requested-model");
     assert_eq!(params["modelProvider"], "requested-provider");
     assert!(params.get("config").is_none() || params["config"].is_null());
@@ -2772,6 +2778,151 @@ async fn resume_uses_thread_resume_with_token_and_skips_thread_start() {
         .expect("resumed turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn codex_permission_params_are_explicit_for_every_mode() {
+    let _lock = lock_env();
+    let registry = RuntimeRegistry::new();
+    for (mode, expected_policy) in [
+        (PermissionMode::DenyAll, "never"),
+        (PermissionMode::Default, "on-request"),
+        (PermissionMode::AllowAll, "on-request"),
+    ] {
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, "echo 1 1");
+        let runtime = fixture.verified_runtime(&registry);
+        let session = fixture.open(&registry, &runtime, Some(mode)).await;
+        let mut recorder = Recorder::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "policy".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect("policy turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        let start = params_witness(&fixture.home.join("requests.thread-start"));
+        assert_eq!(
+            start["approvalPolicy"], expected_policy,
+            "thread/start policy for {mode:?}"
+        );
+        assert_eq!(
+            start["approvalsReviewer"], "user",
+            "thread/start reviewer for {mode:?}"
+        );
+        let turn = params_witness(&fixture.home.join("requests.turn-start"));
+        assert_eq!(
+            turn["approvalPolicy"], expected_policy,
+            "turn/start policy for {mode:?}"
+        );
+        assert_eq!(
+            turn["approvalsReviewer"], "user",
+            "turn/start reviewer for {mode:?}"
+        );
+        session.close().await.expect("close");
+
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, "echo 1 1");
+        let runtime = fixture.verified_runtime(&registry);
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(mode)
+                    .with_resume(Some("thread-resume-token".to_owned())),
+            )
+            .await
+            .expect("resumed session");
+        let resume = params_witness(&fixture.home.join("requests.thread-resume"));
+        assert_eq!(
+            resume["approvalPolicy"], expected_policy,
+            "thread/resume policy for {mode:?}"
+        );
+        assert_eq!(
+            resume["approvalsReviewer"], "user",
+            "thread/resume reviewer for {mode:?}"
+        );
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn codex_deny_all_overrides_host_auto_review_configuration() {
+    let _lock = lock_env();
+    let registry = RuntimeRegistry::new();
+    for host_reviewer in ["auto_review", "guardian_subagent"] {
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, "echo 1 1");
+        let codex_home = fixture.home.join(".codex");
+        fs::create_dir_all(&codex_home).expect("codex home");
+        fs::write(
+            codex_home.join("config.toml"),
+            format!("approvals_reviewer = \"{host_reviewer}\"\napproval_policy = \"on-request\"\n"),
+        )
+        .expect("host config");
+        let codex_home_value = codex_home.to_string_lossy().into_owned();
+        let home_value = fixture.home.to_string_lossy().into_owned();
+        let _host_env = HostEnv::set(&[
+            ("CODEX_HOME", codex_home_value.as_str()),
+            ("HOME", home_value.as_str()),
+        ]);
+        let runtime = fixture.verified_runtime(&registry);
+        let session = fixture
+            .open(&registry, &runtime, Some(PermissionMode::DenyAll))
+            .await;
+        let start = params_witness(&fixture.home.join("requests.thread-start"));
+        assert_eq!(start["approvalPolicy"], "never", "host {host_reviewer}");
+        assert_eq!(start["approvalsReviewer"], "user", "host {host_reviewer}");
+        let mut recorder = Recorder::default();
+        session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "host config".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect("host config turn");
+        let turn = params_witness(&fixture.home.join("requests.turn-start"));
+        assert_eq!(turn["approvalPolicy"], "never", "host {host_reviewer}");
+        assert_eq!(turn["approvalsReviewer"], "user", "host {host_reviewer}");
+        session.close().await.expect("close");
+
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, "echo 1 1");
+        let codex_home = fixture.home.join(".codex");
+        fs::create_dir_all(&codex_home).expect("codex home");
+        fs::write(
+            codex_home.join("config.toml"),
+            format!("approvals_reviewer = \"{host_reviewer}\"\napproval_policy = \"on-request\"\n"),
+        )
+        .expect("host config");
+        let codex_home_value = codex_home.to_string_lossy().into_owned();
+        let home_value = fixture.home.to_string_lossy().into_owned();
+        let _host_env = HostEnv::set(&[
+            ("CODEX_HOME", codex_home_value.as_str()),
+            ("HOME", home_value.as_str()),
+        ]);
+        let runtime = fixture.verified_runtime(&registry);
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(PermissionMode::DenyAll)
+                    .with_resume(Some("thread-resume-token".to_owned())),
+            )
+            .await
+            .expect("resumed session");
+        let resume = params_witness(&fixture.home.join("requests.thread-resume"));
+        assert_eq!(resume["approvalPolicy"], "never", "host {host_reviewer}");
+        assert_eq!(resume["approvalsReviewer"], "user", "host {host_reviewer}");
+        session.close().await.expect("close");
+    }
 }
 
 #[tokio::test]

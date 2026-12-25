@@ -395,6 +395,15 @@ pub struct Connected {
     mode: PermissionMode,
 }
 
+fn approval_policy(mode: PermissionMode) -> codex_codes::AskForApproval {
+    match mode {
+        PermissionMode::DenyAll => codex_codes::AskForApproval::Never,
+        PermissionMode::Default | PermissionMode::AllowAll => {
+            codex_codes::AskForApproval::OnRequest
+        }
+    }
+}
+
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     if matches!(
         transport,
@@ -506,7 +515,8 @@ pub(crate) async fn spawn_connected(
                 client.thread_resume(&ThreadResumeParams {
                     thread_id: token.to_owned(),
                     cwd: Some(cwd.to_string_lossy().into_owned()),
-                    approval_policy: Some(codex_codes::AskForApproval::OnRequest),
+                    approval_policy: Some(approval_policy(mode)),
+                    approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
                     model: effective_model.map(|selection| selection.model_id.clone()),
                     model_provider: effective_model
                         .and_then(|selection| selection.provider.clone()),
@@ -530,7 +540,8 @@ pub(crate) async fn spawn_connected(
                 HANDSHAKE_REQUEST_BUDGET,
                 client.thread_start(&ThreadStartParams {
                     cwd: Some(cwd.to_string_lossy().into_owned()),
-                    approval_policy: Some(codex_codes::AskForApproval::OnRequest),
+                    approval_policy: Some(approval_policy(mode)),
+                    approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
                     model: effective_model.map(|selection| selection.model_id.clone()),
                     model_provider: effective_model
                         .and_then(|selection| selection.provider.clone()),
@@ -966,6 +977,8 @@ impl Session for CodexSession {
                     text_elements: None,
                 }],
                 output_schema: schema,
+                approval_policy: Some(approval_policy(self.mode)),
+                approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
                 ..Default::default()
             };
             let start = client.turn_start(&params);
