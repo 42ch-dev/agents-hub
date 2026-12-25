@@ -951,15 +951,15 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (!session || closing()) return;
     const activeSession = session;
     const token = ++closeToken;
-    turnToken += 1;
-    setSending(false);
-    setCancelling(false);
     setClosing(true);
     setCloseRefusal(null);
     setReclaim(null);
     try {
       const proof = await activeSession.close();
       if (disposed || token !== closeToken) return;
+      turnToken += 1;
+      setSending(false);
+      setCancelling(false);
       if (session === activeSession) session = null;
       setReclaim(proof);
       setSessionOpen(false);

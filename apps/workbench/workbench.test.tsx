@@ -1524,6 +1524,123 @@ test("refused session close keeps the session open and retry succeeds", async ()
   store.dispose();
 });
 
+test("refused close during sending preserves turn state, frames and outcome", async () => {
+  const turnGate = deferred<void>();
+  const cancelGate = deferred<void>();
+  let closeAttempts = 0;
+  const session: FakeSession = {
+    turn: async (_request, onFrame) => {
+      onFrame?.({ kind: "text", seq: 1, delta: "before close" });
+      await turnGate.promise;
+      onFrame?.({ kind: "text", seq: 2, delta: "after close refusal" });
+      return { stop: { reason: "end_turn" }, usage: null };
+    },
+    cancel: () => cancelGate.promise,
+    close: async () => {
+      closeAttempts += 1;
+      if (closeAttempts === 1) {
+        throw { code: "RECLAIM_UNVERIFIED", message: "reclaim could not be proven" };
+      }
+      return RECLAIM_PROOF;
+    },
+  };
+  const store = createStore(async () =>
+    fakeHub(readyDiscovery(), { openSession: async () => session }),
+  );
+  store.chooseMode("loopback");
+  await store.discover();
+  await settle();
+  await store.openSession();
+  expect(store.sessionOpen()).toBe(true);
+
+  const turnRun = store.sendPrompt();
+  expect(store.sending()).toBe(true);
+  expect(store.frames().length).toBe(1);
+
+  const cancelRun = store.cancelTurn();
+  expect(store.cancelling()).toBe(true);
+
+  const closeRun = store.closeSession();
+  expect(store.closing()).toBe(true);
+  expect(store.sending()).toBe(true);
+  expect(store.cancelling()).toBe(true);
+  await closeRun;
+
+  expect(closeAttempts).toBe(1);
+  expect(store.closeRefusal()?.code).toBe("RECLAIM_UNVERIFIED");
+  expect(store.sessionOpen()).toBe(true);
+  expect(store.sessionInfo()).not.toBe(null);
+  expect(store.closing()).toBe(false);
+  expect(store.sending()).toBe(true);
+  expect(store.cancelling()).toBe(true);
+  expect(store.frames().length).toBe(1);
+  expect(store.outcome()).toBe(null);
+  expect(store.turnRefusal()).toBe(null);
+
+  cancelGate.resolve();
+  await cancelRun;
+  expect(store.cancelling()).toBe(false);
+  expect(store.sending()).toBe(true);
+
+  turnGate.resolve();
+  await turnRun;
+  expect(store.sending()).toBe(false);
+  expect(store.sessionOpen()).toBe(true);
+  expect(store.frames().length).toBe(2);
+  expect(store.frames()[1]).toEqual({ kind: "text", seq: 2, delta: "after close refusal" });
+  expect(store.outcome()?.stop.reason).toBe("end_turn");
+  expect(store.turnRefusal()).toBe(null);
+
+  await store.closeSession();
+  expect(closeAttempts).toBe(2);
+  expect(store.sessionOpen()).toBe(false);
+  expect(store.closeRefusal()).toBe(null);
+  store.dispose();
+});
+
+test("successful close during sending clears sending and ignores late turn settlement", async () => {
+  const turnGate = deferred<void>();
+  const closeGate = deferred<ReclaimProofView>();
+  const session: FakeSession = {
+    turn: async (_request, onFrame) => {
+      onFrame?.({ kind: "text", seq: 1, delta: "in flight" });
+      await turnGate.promise;
+      onFrame?.({ kind: "text", seq: 2, delta: "late frame" });
+      return { stop: { reason: "end_turn" }, usage: null };
+    },
+    close: () => closeGate.promise,
+  };
+  const store = createStore(async () =>
+    fakeHub(readyDiscovery(), { openSession: async () => session }),
+  );
+  store.chooseMode("loopback");
+  await store.discover();
+  await settle();
+  await store.openSession();
+
+  const turnRun = store.sendPrompt();
+  expect(store.sending()).toBe(true);
+  const closingRun = store.closeSession();
+  expect(store.closing()).toBe(true);
+  expect(store.sending()).toBe(true);
+
+  closeGate.resolve(RECLAIM_PROOF);
+  await closingRun;
+  expect(store.sessionOpen()).toBe(false);
+  expect(store.sessionInfo()).toBe(null);
+  expect(store.sending()).toBe(false);
+  expect(store.cancelling()).toBe(false);
+  expect(store.closing()).toBe(false);
+  expect(store.reclaim()).toEqual(RECLAIM_PROOF);
+
+  turnGate.resolve();
+  await turnRun;
+  expect(store.sending()).toBe(false);
+  expect(store.outcome()).toBe(null);
+  expect(store.frames().length).toBe(1);
+  store.dispose();
+});
+
 test("structured_shot turns send outputSchema without deadlineMs and agentic sends permissionMode", async () => {
   const discovery: DiscoveryView = {
     runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME],
