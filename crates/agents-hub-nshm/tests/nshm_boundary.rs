@@ -976,6 +976,7 @@ fn refusal_conversion_preserves_code_and_detail() {
 struct JsonTestHost {
     values: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
     frames: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
+    post_threads: std::rc::Rc<std::cell::RefCell<Vec<std::thread::ThreadId>>>,
 }
 
 impl JsonTestHost {
@@ -983,11 +984,16 @@ impl JsonTestHost {
         Self {
             values: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             frames: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            post_threads: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
         }
     }
 
     fn frames(&self) -> Vec<serde_json::Value> {
         self.frames.borrow().clone()
+    }
+
+    fn post_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.post_threads.borrow().clone()
     }
 
     fn put(&self, value: serde_json::Value) -> nsh_core::element::JsRaw {
@@ -1004,6 +1010,7 @@ impl JsonTestHost {
 struct RecordingCallback {
     host: JsonTestHost,
     frames: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
+    post_threads: std::rc::Rc<std::cell::RefCell<Vec<std::thread::ThreadId>>>,
 }
 
 impl RecordingCallback {
@@ -1013,6 +1020,9 @@ impl RecordingCallback {
         };
         for arg in args {
             self.frames.borrow_mut().push(self.host.get(arg.into_raw()));
+            self.post_threads
+                .borrow_mut()
+                .push(std::thread::current().id());
         }
     }
 }
@@ -1105,6 +1115,7 @@ impl nsh_core::element::JsHost for JsonTestHost {
         Some(std::rc::Rc::new(RecordingCallback {
             host: self.clone(),
             frames: self.frames.clone(),
+            post_threads: self.post_threads.clone(),
         }))
     }
     fn free(&self, _v: nsh_core::element::JsRaw) {}
@@ -1927,6 +1938,369 @@ mod acp_frame_boundary {
         assert!(!serialized.contains("failed"));
         let proof = Session::close(session).await.expect("close session");
         assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+}
+
+#[cfg(unix)]
+mod offload_boundary {
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
+    use agents_hub::manifest::Entry;
+    use agents_hub::{
+        AbortObservation, Attestation, Capabilities, Cleanup, Driver, DriverId, FrameSink,
+        LeaderExit, ProfileBinding, ReclaimProof, ReclaimReason, Refusal, Refused, RuntimeHandle,
+        RuntimeRegistry, Session as DriverSession, SessionHandle, SessionOptions, SessionProfile,
+        StopReason, Transport, TreeExit, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    };
+    use agents_hub_nshm::{
+        AgentsHub, ContractView, ExtraRuntime, FrameView, RuntimeView, Session, SessionProfileView,
+        TurnRequestView,
+    };
+    use async_trait::async_trait;
+    use nsh_core::element::{Arg, Callback, Instance, JsIn};
+    use serde_json::json;
+    use tokio::sync::Notify;
+
+    use super::JsonTestHost;
+
+    struct GatedFrameDriver {
+        frames: Vec<TurnFrame>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        turn_thread: Arc<Mutex<Option<ThreadId>>>,
+    }
+
+    #[async_trait]
+    impl Driver for GatedFrameDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Rpc {
+                protocol: "agents-hub-offload-boundary".to_owned(),
+                args: Vec::new(),
+            }
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<agents_hub::ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn DriverSession>, Refused> {
+            Ok(Box::new(GatedFrameSession {
+                frames: self.frames.clone(),
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+                turn_thread: self.turn_thread.clone(),
+            }))
+        }
+    }
+
+    struct GatedFrameSession {
+        frames: Vec<TurnFrame>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        turn_thread: Arc<Mutex<Option<ThreadId>>>,
+    }
+
+    #[async_trait]
+    impl DriverSession for GatedFrameSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            *self.turn_thread.lock().expect("turn thread") = Some(std::thread::current().id());
+            self.entered.notify_one();
+            self.release.notified().await;
+            for frame in &self.frames {
+                sink.push(frame.clone())?;
+            }
+            Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage: None,
+            })
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Ok(ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                LeaderExit::Gone,
+                TreeExit::Gone,
+                AbortObservation::NotRequested,
+                Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            ))
+        }
+    }
+
+    async fn gated_hub(
+        frames: Vec<TurnFrame>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        turn_thread: Arc<Mutex<Option<ThreadId>>>,
+    ) -> (Instance<AgentsHub>, RuntimeView, tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let script = directory.path().join("offload-runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("script mode");
+        let transport = Transport::Rpc {
+            protocol: "agents-hub-offload-boundary".to_owned(),
+            args: Vec::new(),
+        };
+        let bindings = vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            transport,
+        )];
+        let entry = Entry::new(
+            "offload-boundary".to_owned(),
+            None,
+            None,
+            Vec::new(),
+            bindings.clone(),
+            None,
+        );
+        let runtime =
+            VerifiedRuntime::verify("offload-boundary".to_owned(), bindings, None, &script)
+                .expect("verified runtime");
+        let hub = AgentsHub::with_extra_runtimes(
+            vec![Arc::new(GatedFrameDriver {
+                frames,
+                entered,
+                release,
+                turn_thread,
+            }) as Arc<dyn Driver>],
+            directory.path(),
+            vec![ExtraRuntime::new(entry, runtime)],
+        );
+        let instance = Instance::new(hub);
+        let discovery = AgentsHub::discover(instance.clone())
+            .await
+            .expect("discover offload runtime");
+        let runtime = discovery
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.entry == "offload-boundary")
+            .cloned()
+            .expect("offload runtime view");
+        (instance, runtime, directory)
+    }
+
+    fn recording_callback(host: &JsonTestHost) -> Callback<FrameView, ()> {
+        let raw = host.put(serde_json::Value::Null);
+        <Callback<FrameView, ()> as Arg>::from_js(JsIn::new(host, raw)).expect("recording callback")
+    }
+
+    fn expected_frames() -> Vec<serde_json::Value> {
+        vec![
+            json!({"seq": 1.0, "kind": "plan", "text": "first"}),
+            json!({"seq": 2.0, "kind": "plan", "text": "second"}),
+        ]
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_once_offloads_driver_turn_and_posts_frames_on_engine_thread() {
+        let frames = vec![
+            TurnFrame::Status {
+                message: "first".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "second".to_owned(),
+            },
+        ];
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let turn_thread = Arc::new(Mutex::new(None));
+        let (instance, runtime, _directory) = gated_hub(
+            frames,
+            entered.clone(),
+            release.clone(),
+            turn_thread.clone(),
+        )
+        .await;
+        let engine_thread = std::thread::current().id();
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = tokio::task::LocalSet::new()
+            .run_until(async {
+                let run_instance = instance.clone();
+                let run_runtime = runtime.clone();
+                let run = tokio::task::spawn_local(async move {
+                    AgentsHub::run_once(
+                        run_instance,
+                        run_runtime,
+                        ContractView::new(SessionProfileView::Agentic),
+                        TurnRequestView::new("hello".to_owned()),
+                        Some(callback),
+                    )
+                    .await
+                });
+                tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                    .await
+                    .expect("driver turn started off the engine thread");
+                assert!(
+                    !run.is_finished(),
+                    "run_once must await the driver off the engine thread"
+                );
+                release.notify_one();
+                tokio::time::timeout(Duration::from_secs(2), run)
+                    .await
+                    .expect("run_once completion")
+                    .expect("run_once task")
+                    .expect("run_once result")
+            })
+            .await;
+        assert_eq!(outcome.outcome.stop.reason, "end_turn");
+        assert_eq!(outcome.proof.survivors, 0);
+        assert_eq!(outcome.proof.class, "reclaimed");
+        assert_eq!(host.frames(), expected_frames());
+        let driver_thread = turn_thread
+            .lock()
+            .expect("turn thread")
+            .expect("driver turn ran");
+        assert_ne!(
+            driver_thread, engine_thread,
+            "driver turn must run off the engine thread"
+        );
+        let post_threads = host.post_threads();
+        assert_eq!(post_threads.len(), 2);
+        assert!(
+            post_threads.iter().all(|thread| *thread == engine_thread),
+            "onFrame callbacks must post on the engine thread"
+        );
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_turn_offloads_driver_turn_and_posts_frames_on_engine_thread() {
+        let frames = vec![
+            TurnFrame::Status {
+                message: "first".to_owned(),
+            },
+            TurnFrame::Status {
+                message: "second".to_owned(),
+            },
+        ];
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let turn_thread = Arc::new(Mutex::new(None));
+        let (instance, runtime, _directory) = gated_hub(
+            frames,
+            entered.clone(),
+            release.clone(),
+            turn_thread.clone(),
+        )
+        .await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let engine_thread = std::thread::current().id();
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = tokio::task::LocalSet::new()
+            .run_until(async {
+                let turn_session = session.clone();
+                let turn = tokio::task::spawn_local(async move {
+                    Session::turn(
+                        turn_session,
+                        TurnRequestView::new("hello".to_owned()),
+                        Some(callback),
+                    )
+                    .await
+                });
+                tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                    .await
+                    .expect("driver turn started off the engine thread");
+                assert!(
+                    !turn.is_finished(),
+                    "Session::turn must await the driver off the engine thread"
+                );
+                release.notify_one();
+                tokio::time::timeout(Duration::from_secs(2), turn)
+                    .await
+                    .expect("turn completion")
+                    .expect("turn task")
+                    .expect("turn outcome")
+            })
+            .await;
+        assert_eq!(outcome.stop.reason, "end_turn");
+        assert_eq!(host.frames(), expected_frames());
+        let driver_thread = turn_thread
+            .lock()
+            .expect("turn thread")
+            .expect("driver turn ran");
+        assert_ne!(
+            driver_thread, engine_thread,
+            "driver turn must run off the engine thread"
+        );
+        let post_threads = host.post_threads();
+        assert_eq!(post_threads.len(), 2);
+        assert!(
+            post_threads.iter().all(|thread| *thread == engine_thread),
+            "onFrame callbacks must post on the engine thread"
+        );
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        assert_eq!(proof.class, "reclaimed");
         AgentsHub::close(instance).await.expect("close hub");
     }
 }

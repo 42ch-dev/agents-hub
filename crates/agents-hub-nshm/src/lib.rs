@@ -23,9 +23,11 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -46,15 +48,17 @@ use agents_hub::{
 #[cfg(test)]
 use async_trait::async_trait;
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
-use tokio::sync::mpsc;
 
 mod events;
 mod session;
 mod views;
+#[cfg(test)]
 use events::EventMapper;
 pub use events::{FrameView, StatusMessage};
 pub use session::Session;
+#[cfg(test)]
 use session::{FRAME_CHANNEL_CAPACITY, FrameBudget, JsFrameSink};
+use session::{close_session, stream_turn};
 pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
     CatalogReason, CatalogTier, ClientInfoView, ContractView, DestinationView, DiscoveryView,
@@ -483,7 +487,7 @@ impl AgentsHub {
         let request = match Session::prepare_turn(&session, profile_name, request).await {
             Ok(request) => request,
             Err(error) => {
-                return match session.close().await {
+                return match close_session(session).await {
                     Ok(_) => Err(error),
                     Err(close_error) => {
                         Err(merge_close_error(close_error, &error, "prepare error"))
@@ -491,38 +495,8 @@ impl AgentsHub {
                 };
             }
         };
-        let (sender, mut receiver) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
-        let mut sink = JsFrameSink {
-            sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
-        };
-        let turn_result = {
-            let turn = session.turn(request, &mut sink);
-            tokio::pin!(turn);
-            loop {
-                tokio::select! {
-                    result = &mut turn => {
-                        receiver.close();
-                        while let Ok(frame) = receiver.try_recv() {
-                            if let Some(on_frame) = &on_frame {
-                                on_frame.post(frame);
-                            }
-                        }
-                        break result.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
-                    }
-                    frame = receiver.recv() => {
-                        let Some(frame) = frame else {
-                            break turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
-                        };
-                        if let Some(on_frame) = &on_frame {
-                            on_frame.post(frame);
-                        }
-                    }
-                }
-            }
-        };
-        let close_result = session.close().await;
+        let turn_result = stream_turn(Arc::clone(&session), request, on_frame.as_ref()).await;
+        let close_result = close_session(session).await;
         match (turn_result, close_result) {
             (Ok(outcome), Ok(proof)) => Ok(RunOnceResultView {
                 outcome,
@@ -873,10 +847,15 @@ mod tests {
             .await
             .expect_err("late cancel refusal");
         assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
-        let proof = Session::close(instance)
+        assert!(
+            instance.is_disposed(),
+            "reclaimed close disposes even when a late cancel refusal is reported"
+        );
+        let error = Session::close(instance)
             .await
-            .expect("retry after failed close");
-        assert_eq!(proof.tree_exit, "gone");
+            .expect_err("reclaimed close disposes the session");
+        assert_eq!(error.code(), None);
+        assert_eq!(error.message(), "Session is disposed");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -902,11 +881,13 @@ mod tests {
                 let close_instance = instance.clone();
                 let close =
                     tokio::task::spawn_local(async move { Session::close(close_instance).await });
-                tokio::task::yield_now().await;
-                assert!(
-                    close.is_finished(),
-                    "close must win before late cancel release"
-                );
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !close.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("close must win before late cancel release");
                 release.wait().await;
                 close.await.expect("close task").expect("initial close");
                 tokio::time::timeout(Duration::from_secs(1), async {
@@ -955,7 +936,17 @@ mod tests {
                     close.as_mut().poll(&mut context).is_pending(),
                     "close must wait while both readiness gates are held"
                 );
-                assert!(state.close_ready.load(Ordering::SeqCst));
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !state.close_ready.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("close background started");
+                assert!(
+                    close.as_mut().poll(&mut context).is_pending(),
+                    "close must wait while both readiness gates are held"
+                );
                 assert!(!state.cancel_completed.load(Ordering::SeqCst));
 
                 // Complete cancellation while the same close future is parked on its
@@ -976,14 +967,13 @@ mod tests {
                     .expect("first close deadline")
                     .expect_err("unread cancellation refusal");
                 assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
-                let proof =
-                    tokio::time::timeout(Duration::from_secs(2), Session::close(instance.clone()))
-                        .await
-                        .expect("second close deadline")
-                        .expect("refusal is consumed once");
-                assert_eq!(proof.tree_exit, "gone");
-                let error = Session::close(instance)
+                assert!(
+                    instance.is_disposed(),
+                    "reclaimed close disposes even when the late cancel refusal is reported"
+                );
+                let error = tokio::time::timeout(Duration::from_secs(2), Session::close(instance))
                     .await
+                    .expect("second close deadline")
                     .expect_err("successful close disposes the session");
                 assert_eq!(error.code(), None);
                 assert_eq!(error.message(), "Session is disposed");
@@ -1005,6 +995,7 @@ mod tests {
         });
         let instance = test_session(state);
         Session::close(instance.clone()).await.expect("first close");
+        assert!(instance.is_disposed());
         let error = Session::close(instance).await.expect_err("second close");
         assert_eq!(error.code(), None);
         assert_eq!(error.message(), "Session is disposed");

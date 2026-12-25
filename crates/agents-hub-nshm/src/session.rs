@@ -1,11 +1,14 @@
 //! Opaque session streaming, cancellation and frame delivery for Native Shell.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use agents_hub::{
-    FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession, StructuredShotTask,
-    TurnFrame, TurnRequest,
+    FrameSink, PureReasoning, ReclaimProof, Refusal, Refused, Session as DriverSession,
+    StructuredShotTask, TurnFrame, TurnRequest,
 };
 use nsh_core::element::{Callback, Instance, JsError, class};
 use serde_json::Value;
@@ -29,6 +32,86 @@ async fn take_finished_cancel(slot: &mut Option<CancelState>) -> Option<Result<(
         return None;
     }
     slot.take().expect("finished cancel").handle.await.ok()
+}
+
+struct BackgroundTask<T>(tokio::task::JoinHandle<T>);
+
+impl<T> BackgroundTask<T> {
+    fn spawn<F>(future: F) -> Self
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        Self(nsh_core::element::background(future))
+    }
+}
+
+impl<T> Drop for BackgroundTask<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> Future for BackgroundTask<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.get_mut().0).poll(cx)
+    }
+}
+
+fn join_refusal<T>(
+    joined: Result<Result<T, Refused>, tokio::task::JoinError>,
+) -> Result<T, Refused> {
+    joined.unwrap_or_else(|_| Err(Refused::from(Refusal::Internal)))
+}
+
+pub(crate) async fn close_session(
+    session: Arc<dyn DriverSession>,
+) -> Result<ReclaimProof, Refused> {
+    let close = BackgroundTask::spawn(async move { session.close().await });
+    join_refusal(close.await)
+}
+
+pub(crate) async fn stream_turn(
+    session: Arc<dyn DriverSession>,
+    request: TurnRequest,
+    on_frame: Option<&Callback<FrameView, ()>>,
+) -> Result<TurnOutcomeView, JsError> {
+    let (sender, mut receiver) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
+    let mut task = BackgroundTask::spawn(async move {
+        let mut sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
+        };
+        session.turn(request, &mut sink).await
+    });
+    let result = loop {
+        tokio::select! {
+            biased;
+            joined = &mut task => {
+                let result = join_refusal(joined);
+                receiver.close();
+                while let Ok(frame) = receiver.try_recv() {
+                    if let Some(on_frame) = on_frame {
+                        on_frame.post(frame);
+                    }
+                }
+                break result;
+            }
+            frame = receiver.recv() => {
+                if let Some(frame) = frame
+                    && let Some(on_frame) = on_frame
+                {
+                    on_frame.post(frame);
+                }
+            }
+        }
+    };
+    result
+        .map(TurnOutcomeView::from)
+        .map_err(refusal_to_js_error)
 }
 
 /// Opaque live session with streaming and cancellation.
@@ -106,10 +189,11 @@ impl Session {
         if let TurnRequest::PureReasoning(pure) = &request
             && !session.pure_reasoning_support().is_supported()
         {
-            session
-                .attest()
-                .await
-                .map_err(refusal_to_js_error)?
+            let driver = Arc::clone(session);
+            let attestation =
+                join_refusal(BackgroundTask::spawn(async move { driver.attest().await }).await)
+                    .map_err(refusal_to_js_error)?;
+            attestation
                 .check_prelude(&pure.destination)
                 .map_err(refusal_to_js_error)?;
         }
@@ -133,42 +217,7 @@ impl Session {
         }
         let (session, profile) = this.with(|value| (value.session.clone(), value.profile));
         let request = Self::prepare_turn(&session, profile, request).await?;
-        let (sender, mut receiver) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
-        let mut sink = JsFrameSink {
-            sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
-        };
-        let turn = session.turn(request, &mut sink);
-        tokio::pin!(turn);
-
-        loop {
-            tokio::select! {
-                result = &mut turn => {
-
-                    let mapped = result
-                        .map(TurnOutcomeView::from)
-                        .map_err(refusal_to_js_error);
-                    receiver.close();
-                    while let Ok(frame) = receiver.try_recv() {
-                        if let Some(on_frame) = &on_frame {
-                            on_frame.post(frame);
-                        }
-
-                    }
-                    return mapped;
-                }
-                frame = receiver.recv() => {
-                    let Some(frame) = frame else {
-                        return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
-                    };
-                    if let Some(on_frame) = &on_frame {
-                        on_frame.post(frame);
-                    }
-
-                }
-            }
-        }
+        stream_turn(session, request, on_frame.as_ref()).await
     }
 
     /// Returns models advertised by the open session.
@@ -180,11 +229,11 @@ impl Session {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
         let session = this.with(|value| value.session.clone());
-        session
-            .advertised_models()
-            .await
-            .map_err(refusal_to_js_error)
-            .map(|models| models.into_iter().map(ModelView::from).collect())
+        let models = join_refusal(
+            BackgroundTask::spawn(async move { session.advertised_models().await }).await,
+        )
+        .map_err(refusal_to_js_error)?;
+        Ok(models.into_iter().map(ModelView::from).collect())
     }
 
     /// Returns the model currently selected by the open session, when reported.
@@ -196,11 +245,10 @@ impl Session {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
         let session = this.with(|value| value.session.clone());
-        session
-            .current_model()
-            .await
-            .map_err(refusal_to_js_error)
-            .map(|model| model.map(ModelView::from))
+        let model =
+            join_refusal(BackgroundTask::spawn(async move { session.current_model().await }).await)
+                .map_err(refusal_to_js_error)?;
+        Ok(model.map(ModelView::from))
     }
 
     /// Requests cancellation and waits for the active turn to settle.
@@ -225,7 +273,7 @@ impl Session {
             return Err(refusal_to_js_error(error));
         }
         let driver = session.clone();
-        let operation = tokio::spawn(async move { driver.cancel().await });
+        let operation = nsh_core::element::background(async move { driver.cancel().await });
         *slot = Some(CancelState { handle: operation });
         match tokio::time::timeout(
             Duration::from_secs(5),
@@ -259,8 +307,7 @@ impl Session {
         let session = this.with(|value| value.session.clone());
         let cancel = this.with(|value| value.cancel.clone());
         let pending = cancel.lock().await.take();
-        let close = session.close();
-        tokio::pin!(close);
+        let mut close = BackgroundTask::spawn(async move { session.close().await });
         let mut proof = None;
         let mut cancel_error = None;
         if let Some(mut state) = pending {
@@ -276,7 +323,7 @@ impl Session {
                     tokio::select! {
                         biased;
                         result = &mut close => {
-                            proof = Some(result);
+                            proof = Some(join_refusal(result));
                         }
                         result = &mut state.handle => {
                             cancel_error = match result {
@@ -298,16 +345,25 @@ impl Session {
         }
         let proof = match proof {
             Some(proof) => proof,
-            None => close.await,
+            None => join_refusal((&mut close).await),
         };
-        let proof = proof
-            .map(ReclaimProofView::from)
-            .map_err(refusal_to_js_error)?;
-        if let Some(error) = cancel_error {
-            return Err(refusal_to_js_error(error));
+        match proof {
+            Ok(proof) => {
+                this.dispose();
+                match cancel_error {
+                    Some(error) => Err(refusal_to_js_error(error)),
+                    None => Ok(ReclaimProofView::from(proof)),
+                }
+            }
+            Err(close_error) => match cancel_error {
+                Some(cancel_error) => Err(crate::merge_close_error(
+                    close_error,
+                    &refusal_to_js_error(cancel_error),
+                    "cancel error",
+                )),
+                None => Err(refusal_to_js_error(close_error)),
+            },
         }
-        this.dispose();
-        Ok(proof)
     }
 }
 
@@ -423,6 +479,64 @@ mod tests {
                 },
             ))
         }
+    }
+
+    struct ZombieDriver;
+
+    #[async_trait]
+    impl DriverSession for ZombieDriver {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Ok(ReclaimProof::new(
+                Some(4242),
+                ReclaimReason::Shutdown,
+                LeaderExit::Gone,
+                TreeExit::ZombiesOnly,
+                AbortObservation::NotRequested,
+                Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn close_projects_zombies_only_as_reclaimed_without_survivors() {
+        let instance = Instance::new(Session::new(
+            Box::new(ZombieDriver),
+            SessionProfileView::Agentic,
+        ));
+        let proof = Session::close(instance.clone())
+            .await
+            .expect("zombies_only close");
+        assert_eq!(proof.tree_exit, "zombies_only");
+        assert_eq!(proof.class, "reclaimed");
+        assert_eq!(proof.survivors, 0);
+        assert_eq!(proof.cleanup, "done");
+        assert!(instance.is_disposed());
     }
 
     #[tokio::test(flavor = "current_thread")]
