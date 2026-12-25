@@ -65,6 +65,7 @@ export interface WorkbenchStore {
   discoveryError: Signal<RefusalView | null>;
   selection: Signal<Selection | null>;
   capabilities: Signal<CapabilityView | null>;
+  inspectorBinding: Signal<ProfileBindingView | null>;
   consoleCapabilities: Signal<CapabilityView | null>;
   capabilitySupport: Signal<CapabilitySupportView | null>;
   pureReasoningSupport: Signal<PureReasoningSupportView | null>;
@@ -99,6 +100,8 @@ export interface WorkbenchStore {
   reclaim: Signal<ReclaimProofView | null>;
   frames: Signal<FrameView[]>;
   prompt: Signal<string>;
+  outputSchema: Signal<string>;
+  instructions: Signal<string>;
   effectiveConsent: () => DestinationView;
   inputsEditable: () => boolean;
   destinationFieldEditable: (field: keyof DestinationView) => boolean;
@@ -118,6 +121,7 @@ export interface WorkbenchStore {
   discover: () => Promise<void>;
   refreshCatalog: () => Promise<void>;
   selectCatalogDestination: (destination: DestinationView) => void;
+  selectAdvertisedModel: (model: ModelView) => Promise<void>;
   runProbe: () => Promise<void>;
   openSession: () => Promise<void>;
   sendPrompt: () => Promise<void>;
@@ -173,6 +177,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const discoveryError = signal<RefusalView | null>(null);
   const selection = signal<Selection | null>(null);
   const capabilities = signal<CapabilityView | null>(null);
+  const inspectorBinding = signal<ProfileBindingView | null>(null);
   const consoleCapabilities = signal<CapabilityView | null>(null);
   const capabilitySupport = signal<CapabilitySupportView | null>(null);
   const pureReasoningSupport = signal<PureReasoningSupportView | null>(null);
@@ -207,9 +212,12 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const reclaim = signal<ReclaimProofView | null>(null);
   const frames = signal<FrameView[]>([]);
   const prompt = signal('{"ok":true}');
+  const outputSchema = signal('{"type":"object"}');
+  const instructions = signal("");
 
   const setSelection = selection.set;
   const setCapabilities = capabilities.set;
+  const setInspectorBinding = inspectorBinding.set;
   const setConsoleCapabilities = consoleCapabilities.set;
   const setCapabilitySupport = capabilitySupport.set;
   const setPureReasoningSupport = pureReasoningSupport.set;
@@ -229,6 +237,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const setOutcome = outcome.set;
   const setReclaim = reclaim.set;
   const setFrames = frames.set;
+  const setOutputSchema = outputSchema.set;
+  const setInstructions = instructions.set;
   const setSessionOpen = sessionOpen.set;
   const setSessionInfo = sessionInfo.set;
   const setSessionAdvertisedModels = sessionAdvertisedModels.set;
@@ -270,6 +280,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (field !== "modelId" && field !== "provider") return false;
     if (mode() !== "real") return false;
     const currentProfile = profile();
+    if (currentProfile === "pure_reasoning") return inputsEditable();
     if (currentProfile !== "agentic" && currentProfile !== "structured_shot") return false;
     const binding = bindingForProfile(
       selectionAdaptationFor(discovery(), selected()),
@@ -370,6 +381,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setCapabilityError(null);
     setConsent(nextMode === "loopback" ? loopbackDefaults() : realDefaults());
     setFrames([]);
+    setOutputSchema('{"type":"object"}');
+    setInstructions("");
     setOutcome(null);
     setReclaim(null);
     setOpenRefusal(null);
@@ -392,6 +405,20 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     selectedBinding.set(null);
   }
 
+  function inspectBindingRow(
+    runtime: RuntimeView,
+    targetProfile: Profile,
+  ): ProfileBindingView {
+    const activeHub = hub;
+    if (!activeHub) throw new Error("hub unavailable");
+    const adaptation = adaptationFor(discovery(), runtime.entry);
+    const binding = bindingForProfile(adaptation, targetProfile, selectedBinding());
+    if (binding && typeof activeHub.inspectProfileBinding === "function") {
+      return activeHub.inspectProfileBinding(runtime, binding.binding, targetProfile);
+    }
+    return activeHub.inspectProfile(runtime, targetProfile);
+  }
+
   function loadInspectorCapabilities(runtime: RuntimeView, filter: ProfileFilter) {
     if (!hub) return;
     const adaptation = adaptationFor(discovery(), runtime.entry);
@@ -399,13 +426,15 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setSupportedProfiles(hostProfiles.length > 0 ? hostProfiles : null);
     const targetProfile = resolveInspectorProfile(filter, hostProfiles, adaptation);
     try {
-      const inspection = hub.inspectProfile(runtime, targetProfile);
+      const inspection = inspectBindingRow(runtime, targetProfile);
+      setInspectorBinding(inspection);
       setCapabilities(inspection.capabilities);
       setCapabilitySupport(inspection.support);
       setPureReasoningSupport(inspection.pureReasoningSupport);
       setStructuredShotSupport(inspection.structuredShotSupport);
       setCapabilityError(null);
     } catch (error) {
+      setInspectorBinding(null);
       setCapabilities(null);
       setCapabilitySupport(null);
       setPureReasoningSupport(null);
@@ -420,20 +449,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       if (policyChoice() === "allowAll") policyChoice.set("denyAll");
       return;
     }
-    const adaptation = adaptationFor(discovery(), runtime.entry);
-    const candidates = bindingsForProfile(adaptation, nextProfile);
-    if (candidates.length > 1) {
-      const active = bindingForProfile(adaptation, nextProfile, selectedBinding());
-      if (active) {
-        setConsoleCapabilities(active.capabilities);
-        if (!active.capabilities.permissionPolicy && policyChoice() === "allowAll") {
-          policyChoice.set("denyAll");
-        }
-        return;
-      }
-    }
     try {
-      const next = hub.inspectProfile(runtime, nextProfile).capabilities;
+      const next = inspectBindingRow(runtime, nextProfile).capabilities;
       setConsoleCapabilities(next);
       if (!next.permissionPolicy && policyChoice() === "allowAll") {
         policyChoice.set("denyAll");
@@ -458,6 +475,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const runtime = selectedRuntime();
     syncSelectedBinding(runtime ? adaptationFor(discovery(), runtime.entry) : null, next);
     loadConsoleCapabilities(runtime, next);
+    if (hub && runtime) loadInspectorCapabilities(runtime, profileFilter());
   }
 
   function setBinding(next: string | null) {
@@ -465,17 +483,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     selectedBinding.set(next);
     const runtime = selectedRuntime();
     if (!runtime) return;
-    const binding = bindingForProfile(
-      adaptationFor(discovery(), runtime.entry),
-      profile(),
-      next,
-    );
-    if (binding) {
-      setConsoleCapabilities(binding.capabilities);
-      if (!binding.capabilities.permissionPolicy && policyChoice() === "allowAll") {
-        policyChoice.set("denyAll");
-      }
-    }
+    loadConsoleCapabilities(runtime, profile());
+    if (hub) loadInspectorCapabilities(runtime, profileFilter());
   }
 
   function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
@@ -530,7 +539,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       catalogToken += 1;
       setCatalogLoading(false);
       setCatalog(null);
-      setCatalogRefusal({ code: "UNSUPPORTED", message: t("catalog.unsupported"), promptDispatched: false });
+      setCatalogRefusal(null);
       setCustomize(false);
       if (refresh) setOverride(null);
       if (nextMode === "loopback" && runtime.entry === "fixture-scripted") {
@@ -596,6 +605,35 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setConsent(destination);
     setOverride(null);
     setCustomize(false);
+  }
+
+  async function selectAdvertisedModel(model: ModelView) {
+    if (disposed) return;
+    if (session && sessionOpen() && !closing()) {
+      const info = sessionInfo();
+      const adaptation = info ? adaptationFor(discovery(), info.entry) : null;
+      const driver = bindingForProfile(
+        adaptation,
+        info?.profile ?? profile(),
+        info?.binding,
+      )?.driver;
+      if ((driver === "acp" || driver === "pi_rpc") && typeof session.setModel === "function") {
+        const activeSession = session;
+        try {
+          await activeSession.setModel({ modelId: model.modelId });
+          if (!disposed && session === activeSession && sessionOpen()) {
+            setSessionCurrentModel(model);
+          }
+        } catch (error) {
+          if (!disposed && session === activeSession) setTurnRefusal(toRefusal(error));
+        }
+      }
+      return;
+    }
+    if (sessionOpen() || opening() || closing() || mode() !== "real" || !selectedRuntime()) {
+      return;
+    }
+    setOverride({ ...effectiveConsent(), modelId: model.modelId });
   }
 
   function toggleCustomize() {
@@ -744,7 +782,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (!adaptationControls(adaptationFor(discovery(), runtime.entry)?.status ?? null).session) {
       return;
     }
-    const invalid = customizeError();
+    const invalid = validateDestination(effectiveConsent(), mode(), runtime.entry);
     if (invalid) {
       setOpenRefusal({ code: "INVALID_INPUT", message: invalid, promptDispatched: false });
       return;
@@ -760,11 +798,6 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       setOpenRefusal({ code: "UNSUPPORTED", message: blocked, promptDispatched: false });
       return;
     }
-    const destinationInvalid = validateDestination(effectiveConsent(), mode(), runtime.entry);
-    if (destinationInvalid) {
-      setOpenRefusal({ code: "INVALID_INPUT", message: destinationInvalid, promptDispatched: false });
-      return;
-    }
     const token = ++openToken;
     setOpening(true);
     setOpenRefusal(null);
@@ -773,7 +806,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setOutcome(null);
     setReclaim(null);
     setFrames([]);
-    clearSessionModels();
+    sessionModelsToken += 1;
     const requestedProfile = profile();
     const adaptation = adaptationFor(discovery(), runtime.entry);
     const bindingCandidates = bindingsForProfile(adaptation, requestedProfile);
@@ -825,14 +858,14 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   async function sendPrompt() {
     if (!hub || !session || sending() || closing() || opening()) return;
-    const invalid = customizeError();
+    const info = sessionInfo();
+    const requestedProfile = info?.profile ?? profile();
+    const targetEntry = info?.entry ?? selected()?.entry ?? null;
+    const invalid = validateDestination(effectiveConsent(), mode(), targetEntry);
     if (invalid) {
       setTurnRefusal({ code: "INVALID_INPUT", message: invalid, promptDispatched: false });
       return;
     }
-    const info = sessionInfo();
-    const requestedProfile = info?.profile ?? profile();
-    const targetEntry = info?.entry ?? selected()?.entry ?? null;
     const blocked = zeroCostBlock(
       mode(),
       targetEntry,
@@ -844,21 +877,24 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       setTurnRefusal({ code: "UNSUPPORTED", message: blocked, promptDispatched: false });
       return;
     }
-    const destinationInvalid = validateDestination(
-      effectiveConsent(),
-      mode(),
-      info?.entry ?? selected()?.entry ?? null,
-    );
-    if (destinationInvalid) {
-      setTurnRefusal({ code: "INVALID_INPUT", message: destinationInvalid, promptDispatched: false });
-      return;
-    }
     const request: TurnRequestView = { profile: requestedProfile, prompt: prompt() };
+    const instructionsText = instructions().trim();
     if (requestedProfile === "pure_reasoning") {
       request.consent = effectiveConsent();
       request.outputSchema = { type: "object" };
+      if (instructionsText) request.instructions = instructionsText;
     } else if (requestedProfile === "structured_shot") {
-      request.outputSchema = { type: "object" };
+      try {
+        request.outputSchema = JSON.parse(outputSchema());
+      } catch {
+        setTurnRefusal({
+          code: "INVALID_INPUT",
+          message: t("console.invalidOutputSchema"),
+          promptDispatched: false,
+        });
+        return;
+      }
+      if (instructionsText) request.instructions = instructionsText;
     }
     const token = ++turnToken;
     setSending(true);
@@ -869,7 +905,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const activeSession = session;
     try {
       const result = await activeSession.turn(request, (frame) => {
-        if (disposed) return;
+        if (disposed || token !== turnToken) return;
         frames.update((previous) => {
           const next = previous.length >= MAX_FRAMES ? previous.slice(1) : previous.slice();
           next.push(frame);
@@ -903,10 +939,12 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   }
 
   async function closeSession() {
-    if (!session || closing() || sending()) return;
+    if (!session || closing()) return;
     const activeSession = session;
     const token = ++closeToken;
     turnToken += 1;
+    setSending(false);
+    setCancelling(false);
     setClosing(true);
     setCloseRefusal(null);
     setReclaim(null);
@@ -914,7 +952,6 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       const proof = await activeSession.close();
       if (disposed || token !== closeToken) return;
       if (session === activeSession) session = null;
-      clearSessionModels();
       setReclaim(proof);
       setSessionOpen(false);
       setSessionInfo(null);
@@ -954,6 +991,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     discoveryError,
     selection,
     capabilities,
+    inspectorBinding,
     consoleCapabilities,
     capabilitySupport,
     pureReasoningSupport,
@@ -988,6 +1026,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     reclaim,
     frames,
     prompt,
+    outputSchema,
+    instructions,
     effectiveConsent,
     inputsEditable,
     destinationFieldEditable,
@@ -1007,6 +1047,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     discover,
     refreshCatalog,
     selectCatalogDestination,
+    selectAdvertisedModel,
     runProbe,
     openSession,
     sendPrompt,

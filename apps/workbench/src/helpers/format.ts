@@ -278,7 +278,7 @@ export function loopbackHelperCopy(): string {
   return t("mode.loopbackHelper", { baseUrl, model });
 }
 
-export type CatalogProviderEntry = { index: number; provider: ProviderView };
+type CatalogProviderEntry = { index: number; provider: ProviderView };
 
 function catalogProviderMatches(provider: ProviderView, needle: string): boolean {
   return (

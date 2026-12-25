@@ -17,24 +17,24 @@ import type { Profile, ProfileFilter, Selection } from "./format";
 
 export const ADAPTATION_ORDER: AdaptationStatus[] = ["ready", "unadapted", "probe_failed"];
 export const PROFILE_ORDER: Profile[] = ["agentic", "structured_shot", "pure_reasoning"];
-export type TaskKey =
+type TaskKey =
   | keyof CapabilitySupportView
   | keyof PureReasoningSupportView
   | keyof StructuredShotSupportView;
-export const AGENTIC_CORE_KEYS: TaskKey[] = [
+const AGENTIC_CORE_KEYS: TaskKey[] = [
   "streaming",
   "cancel",
   "permissionPolicy",
   "mcpInjection",
   "resume",
 ];
-export const PURE_REASONING_TASK_KEYS: TaskKey[] = [
+const PURE_REASONING_TASK_KEYS: TaskKey[] = [
   "streaming",
   "zeroToolSeal",
   "destinationAttestation",
 ];
-export const STRUCTURED_SHOT_TASK_KEYS: TaskKey[] = ["streaming", "cancel", "outputSchema"];
-export const PROFILE_TASK_KEYS: Record<Profile, readonly TaskKey[]> = {
+const STRUCTURED_SHOT_TASK_KEYS: TaskKey[] = ["streaming", "cancel", "outputSchema"];
+const PROFILE_TASK_KEYS: Record<Profile, readonly TaskKey[]> = {
   agentic: AGENTIC_CORE_KEYS,
   pure_reasoning: PURE_REASONING_TASK_KEYS,
   structured_shot: STRUCTURED_SHOT_TASK_KEYS,
@@ -470,7 +470,7 @@ export type UserTaskRow = {
   category: ReasonCategory;
 };
 
-export type TaskSupport = CapabilitySupportView & PureReasoningSupportView & StructuredShotSupportView;
+type TaskSupport = CapabilitySupportView & PureReasoningSupportView & StructuredShotSupportView;
 
 export function taskReasonCategory(support: CapabilitySupport | null | undefined): ReasonCategory {
   switch (support) {
@@ -539,7 +539,7 @@ export function categoryTextStyle(category: ReasonCategory) {
   return styles.tagTextNeutral;
 }
 
-export function combineSupport(
+function combineSupport(
   support: CapabilitySupportView | TaskSupport | null | undefined,
   pureSupport?: PureReasoningSupportView | null,
   structuredShotSupport?: StructuredShotSupportView | null,

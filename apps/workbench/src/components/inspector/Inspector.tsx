@@ -418,6 +418,27 @@ export function Inspector(props: { store: WorkbenchStore }) {
                 </Text>
               )}
             </If>
+            <If when={selectedRuntime() ? store.inspectorBinding() ?? activeBinding() : activeBinding()}>
+              {(binding) => (
+                <View testID="inspector-binding-support-flags" style={styles.catalogDestination}>
+                  <Text testID="inspector-active-host-auth" style={styles.body}>
+                    {`${t("inspector.hostAuth.label")}: ${hostAuthLabel(bindingHostAuth(binding()))}`}
+                  </Text>
+                  <Text testID="inspector-flag-model-selection" style={styles.muted}>
+                    {`${t("inspector.modelSelection")}: ${binding().supportsModelSelection ? t("inspector.supported") : t("inspector.unsupported")}`}
+                  </Text>
+                  <Text testID="inspector-flag-model-provider" style={styles.muted}>
+                    {`${t("inspector.modelProvider")}: ${binding().supportsModelProvider ? t("inspector.supported") : t("inspector.unsupported")}`}
+                  </Text>
+                  <Text testID="inspector-flag-reasoning-effort" style={styles.muted}>
+                    {`${t("inspector.reasoningEffort")}: ${binding().supportsReasoningEffort ? t("inspector.supported") : t("inspector.unsupported")}`}
+                  </Text>
+                  <Text testID="inspector-flag-service-tier" style={styles.muted}>
+                    {`${t("inspector.serviceTier")}: ${binding().supportsServiceTier ? t("inspector.supported") : t("inspector.unsupported")}`}
+                  </Text>
+                </View>
+              )}
+            </If>
             <If when={(selectedAdaptationRow()?.profileBindings.length ?? 0) > 0}>
               {() => (
                 <View testID="inspector-binding-list" style={styles.entryRow}>

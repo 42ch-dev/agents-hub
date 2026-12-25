@@ -240,6 +240,7 @@ export type FakeSession = {
   turn?: (request: unknown, onFrame?: (frame: FrameView) => void) => Promise<unknown>;
   advertisedModels?: () => Promise<ModelView[]>;
   currentModel?: () => Promise<ModelView | null>;
+  setModel?: (selection: { modelId: string; provider?: string | null }) => Promise<void>;
   cancel?: () => Promise<void>;
   close: () => Promise<ReclaimProofView>;
 };
@@ -253,6 +254,11 @@ export type FakeHubOptions = {
   inspectSupport?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
   inspectPureReasoningSupport?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
   inspectStructuredShotSupport?: (runtime: RuntimeView, profile: SessionProfileView) => StructuredShotSupportView;
+  inspectBinding?: (
+    runtime: RuntimeView,
+    binding: string,
+    profile: SessionProfileView,
+  ) => Partial<ProfileBindingView> | undefined;
   catalog?: ModelCatalogView;
   discover?: () => Promise<DiscoveryView>;
   listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
@@ -261,26 +267,42 @@ export type FakeHubOptions = {
 };
 
 export function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
+  const inspect = (
+    runtime: RuntimeView,
+    profile: SessionProfileView,
+    bindingId?: string,
+  ) => {
+    const binding = discovery.adaptations
+      .find((item) => item.entry === runtime.entry)
+      ?.profileBindings.find(
+        (item) =>
+          item.profile === profile && (bindingId === undefined || item.binding === bindingId),
+      );
+    if (!binding) {
+      throw new Error(
+        `profile binding unavailable: ${runtime.entry}/${bindingId ?? ""}/${profile}`,
+      );
+    }
+    return {
+      ...binding,
+      capabilities:
+        options.inspectCapabilities?.(runtime, profile) ?? options.capabilities ?? binding.capabilities,
+      support: options.inspectSupport?.(runtime, profile) ?? options.support ?? binding.support,
+      pureReasoningSupport:
+        options.inspectPureReasoningSupport?.(runtime, profile) ?? options.pureSupport ?? binding.pureReasoningSupport,
+      structuredShotSupport:
+        options.inspectStructuredShotSupport?.(runtime, profile) ??
+        options.structuredShotSupport ??
+        binding.structuredShotSupport,
+      ...options.inspectBinding?.(runtime, binding.binding, profile),
+    };
+  };
   const hub = {
     discover: options.discover ?? (async () => discovery),
-    inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) => {
-      const binding = discovery.adaptations
-        .find((item) => item.entry === runtime.entry)
-        ?.profileBindings.find((item) => item.profile === profile);
-      if (!binding) throw new Error(`profile binding unavailable: ${runtime.entry}/${profile}`);
-      return {
-        ...binding,
-        capabilities:
-          options.inspectCapabilities?.(runtime, profile) ?? options.capabilities ?? binding.capabilities,
-        support: options.inspectSupport?.(runtime, profile) ?? options.support ?? binding.support,
-        pureReasoningSupport:
-          options.inspectPureReasoningSupport?.(runtime, profile) ?? options.pureSupport ?? binding.pureReasoningSupport,
-        structuredShotSupport:
-          options.inspectStructuredShotSupport?.(runtime, profile) ??
-          options.structuredShotSupport ??
-          binding.structuredShotSupport,
-      };
-    },
+    inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) =>
+      inspect(runtime, profile),
+    inspectProfileBinding: (runtime: RuntimeView, binding: string, profile: SessionProfileView) =>
+      inspect(runtime, profile, binding),
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
     probeFor:
       options.probeFor ??

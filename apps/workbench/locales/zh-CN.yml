@@ -132,8 +132,8 @@ catalog:
   defaultModel: "默认模型：%{model}"
   droppedCount: "因脱敏省略：%{count} 项"
   sourceManual: "手动输入"
+  advertisedModelHint: "点击通告模型可应用到已打开的会话，或填入 Model ID 覆盖值。"
   modelMeta:
-    displayName: "%{name}"
     contextWindow: "上下文：%{tokens}"
     capabilities: "能力：%{capabilities}"
 inspector:
@@ -153,6 +153,12 @@ inspector:
   catalogReason: "目录原因"
   sessionAdvertisedModels: "会话通告模型"
   sessionCurrentModel: "会话当前模型"
+  modelSelection: "模型选择"
+  modelProvider: "提供方覆盖"
+  reasoningEffort: "推理强度"
+  serviceTier: "服务层级"
+  supported: "支持"
+  unsupported: "不支持"
   bindingMeta: "绑定：%{binding} · 模式：%{profile} · 驱动：%{driver}"
   bindingMetaNoDriver: "绑定：%{binding} · 模式：%{profile} · 驱动：无"
   hostAuth:
@@ -189,7 +195,6 @@ inspector:
   probeProfile: "模式：%{profile}"
   probeHandshake: "握手耗时：%{ms} ms"
 capabilities:
-  tableTitle: "能力说明"
   columnTask: "任务"
   columnState: "当前状态"
   columnOn: "你可以做什么"
@@ -230,6 +235,11 @@ console:
   title: "交互式会话控制台"
   sessionOpen: "会话已打开 · %{entry} · %{profile} · 模式 %{mode}"
   sessionOpenNoMode: "会话已打开 · %{entry} · %{profile}"
+  sessionOpenBinding: "绑定：%{binding}"
+  outputSchema: "输出 Schema（JSON）"
+  instructions: "附加指令（可选）"
+  invalidOutputSchema: "输出 Schema 必须是有效的 JSON。"
+  plan: "计划"
   binding: "绑定"
   usageSummary: "输入 %{inputTokens} · 输出 %{outputTokens}"
   modelOverride: "模型覆盖：%{model}"
@@ -261,6 +271,7 @@ readonly_reason:
   runtime_managed_destination: "运行时管理目的地"
   host_managed_destination: "主机托管目的地"
 refusal:
+  promptDispatched: "提示词已发送：%{value}"
   NOT_INSTALLED: "此主机未安装该运行时。"
   PROBE_FAILED: "运行时探测失败。"
   UNTRUSTED_FILE: "运行时文件未通过信任检查。"
