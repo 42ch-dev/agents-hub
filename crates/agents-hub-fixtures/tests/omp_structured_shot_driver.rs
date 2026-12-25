@@ -1261,7 +1261,7 @@ async fn structured_shot_driver_refuses_other_profiles_without_spawning() {
     assert!(!caller.join("fixture-args.json").exists());
     assert!(!caller.join("fixture-stdin.bin").exists());
     assert_eq!(proof.pgid, None);
-    assert_eq!(proof.cleanup, Cleanup::Skipped);
+    assert_eq!(proof.cleanup, Cleanup::NotNeeded);
 }
 
 #[tokio::test]

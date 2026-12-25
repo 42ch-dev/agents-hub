@@ -100,6 +100,8 @@ pub enum Cleanup {
     },
     /// Cleanup was skipped.
     Skipped,
+    /// Nothing was spawned, so no cleanup was needed.
+    NotNeeded,
 }
 
 /// The four separate facts of one reclaim, plus the request identity and group.
@@ -160,8 +162,9 @@ impl ReclaimProof {
 
     /// Classification order: reason (`Cancelled`, then `Timeout`), then tree state
     /// (`Alive`, then `Unverified`). A `Shutdown` proof with `Gone` or `ZombiesOnly`
-    /// is `Reclaimed` only when cleanup is `Done`; failed or skipped cleanup is
-    /// `Unverified`. Survivors stay in `tree_exit` under every class.
+    /// is `Reclaimed` when cleanup is `Done`, or when cleanup is `NotNeeded` for a
+    /// never-spawned tree (`pgid: None` and `Gone`); failed, skipped or inconsistent
+    /// cleanup is `Unverified`. Survivors stay in `tree_exit` under every class.
     pub fn class(&self) -> ReclaimClass {
         match self.reason {
             ReclaimReason::Cancelled => ReclaimClass::Cancelled,
@@ -171,7 +174,14 @@ impl ReclaimProof {
                 TreeExit::Unverified => ReclaimClass::Unverified,
                 TreeExit::Gone | TreeExit::ZombiesOnly => match self.cleanup {
                     Cleanup::Done { .. } => ReclaimClass::Reclaimed,
-                    Cleanup::Failed { .. } | Cleanup::Skipped => ReclaimClass::Unverified,
+                    Cleanup::NotNeeded
+                        if self.pgid.is_none() && matches!(self.tree_exit, TreeExit::Gone) =>
+                    {
+                        ReclaimClass::Reclaimed
+                    }
+                    Cleanup::Failed { .. } | Cleanup::Skipped | Cleanup::NotNeeded => {
+                        ReclaimClass::Unverified
+                    }
                 },
             },
         }
@@ -218,6 +228,48 @@ mod tests {
             },
         );
         assert_eq!(done.class(), ReclaimClass::Reclaimed);
+    }
+
+    #[test]
+    fn shutdown_not_needed_is_reclaimed_only_for_never_spawned_gone_tree() {
+        let never_spawned = ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::NotObserved,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::NotNeeded,
+        );
+        assert_eq!(never_spawned.class(), ReclaimClass::Reclaimed);
+
+        for inconsistent in [
+            ReclaimProof::new(
+                Some(4241),
+                ReclaimReason::Shutdown,
+                LeaderExit::NotObserved,
+                TreeExit::Gone,
+                AbortObservation::NotRequested,
+                Cleanup::NotNeeded,
+            ),
+            ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                LeaderExit::NotObserved,
+                TreeExit::ZombiesOnly,
+                AbortObservation::NotRequested,
+                Cleanup::NotNeeded,
+            ),
+            ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                LeaderExit::NotObserved,
+                TreeExit::Unverified,
+                AbortObservation::NotRequested,
+                Cleanup::NotNeeded,
+            ),
+        ] {
+            assert_eq!(inconsistent.class(), ReclaimClass::Unverified);
+        }
     }
 
     #[test]

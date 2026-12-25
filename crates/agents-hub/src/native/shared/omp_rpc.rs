@@ -1809,13 +1809,6 @@ pub struct OmpRpcSession {
 }
 
 impl OmpRpcSession {
-    fn validate_close_proof(proof: ReclaimProof) -> Result<ReclaimProof, Refused> {
-        if proof.cleanup == Cleanup::Skipped && proof.pgid.is_none() {
-            return Ok(proof);
-        }
-        ensure_reclaimed(proof.clone()).map(|()| proof)
-    }
-
     /// Returns the last reclaim proof once the process tree was reclaimed.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
         self.close_proof.lock().await.clone()
@@ -2125,7 +2118,8 @@ impl Session for OmpRpcSession {
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         if let Some(proof) = self.close_proof.lock().await.clone() {
-            return Self::validate_close_proof(proof);
+            ensure_reclaimed(proof.clone())?;
+            return Ok(proof);
         }
         self.closed.store(true, Ordering::Release);
         self.cancel_requested.store(true, Ordering::Release);
@@ -2134,35 +2128,30 @@ impl Session for OmpRpcSession {
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
         if let Some(proof) = self.close_proof.lock().await.clone() {
-            return Self::validate_close_proof(proof);
+            ensure_reclaimed(proof.clone())?;
+            return Ok(proof);
         }
         let process = self.process.lock().await.take();
-        let (proof, had_process) = match process {
-            Some(process) => (
+        let proof = match process {
+            Some(process) => {
                 reclaim_process(
                     process,
                     ReclaimReason::Shutdown,
                     AbortObservation::NotRequested,
                 )
-                .await,
-                true,
-            ),
-            None => (
-                ReclaimProof {
-                    pgid: None,
-                    reason: ReclaimReason::Shutdown,
-                    leader_exit: LeaderExit::NotObserved,
-                    tree_exit: TreeExit::Gone,
-                    abort: AbortObservation::NotRequested,
-                    cleanup: Cleanup::Skipped,
-                },
-                false,
-            ),
+                .await
+            }
+            None => ReclaimProof {
+                pgid: None,
+                reason: ReclaimReason::Shutdown,
+                leader_exit: LeaderExit::NotObserved,
+                tree_exit: TreeExit::Gone,
+                abort: AbortObservation::NotRequested,
+                cleanup: Cleanup::NotNeeded,
+            },
         };
         *self.close_proof.lock().await = Some(proof.clone());
-        if had_process {
-            ensure_reclaimed(proof.clone())?;
-        }
+        ensure_reclaimed(proof.clone())?;
         Ok(proof)
     }
 }
@@ -2306,13 +2295,14 @@ mod tests {
             leader_exit: LeaderExit::NotObserved,
             tree_exit: TreeExit::Gone,
             abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Skipped,
+            cleanup: Cleanup::NotNeeded,
         };
         let session = session_with_proof(proof.clone());
         *session.close_proof.lock().await = None;
         session.closed.store(false, super::Ordering::Release);
         assert_eq!(session.close().await.expect("first no-spawn close"), proof);
         assert_eq!(session.close().await.expect("second no-spawn close"), proof);
+        assert_eq!(proof.class(), crate::ReclaimClass::Reclaimed);
         assert_eq!(session.reclaim_proof().await, Some(proof));
     }
 

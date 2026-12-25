@@ -65,6 +65,7 @@ const HEADLESS_SEALED_OPTIONS: &[&str] = &[
 ];
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
+const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -510,6 +511,8 @@ async fn next_line(
     reader: &mut BufReader<ChildStdout>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
+    leader_exited: &AtomicBool,
+    leader_notify: &Notify,
 ) -> Result<Option<Vec<u8>>, Refused> {
     loop {
         if cancel_requested.load(Ordering::Acquire) {
@@ -517,6 +520,13 @@ async fn next_line(
         }
         let read = read_line_limited(reader);
         tokio::pin!(read);
+        let grace = async {
+            if !leader_exited.load(Ordering::Acquire) {
+                leader_notify.notified().await;
+            }
+            tokio::time::sleep(LEADER_EXIT_DRAIN_BUDGET).await;
+        };
+        tokio::pin!(grace);
         tokio::select! {
             biased;
             _ = cancel_notify.notified() => {
@@ -525,6 +535,7 @@ async fn next_line(
                 }
             }
             result = &mut read => return result.map_err(|_| protocol_error("omp headless NDJSON is invalid or too large")),
+            () = &mut grace => return Ok(None),
         }
     }
 }
@@ -561,12 +572,22 @@ async fn read_transcript(
     stdout: ChildStdout,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
+    leader_exited: &AtomicBool,
+    leader_notify: &Notify,
 ) -> Result<(Option<Value>, bool), Refused> {
     let mut reader = BufReader::new(stdout);
     let mut total_bytes = 0_usize;
     let mut yielded: Option<Result<Value, Refused>> = None;
     let mut agent_end = false;
-    while let Some(line) = next_line(&mut reader, cancel_requested, cancel_notify).await? {
+    while let Some(line) = next_line(
+        &mut reader,
+        cancel_requested,
+        cancel_notify,
+        leader_exited,
+        leader_notify,
+    )
+    .await?
+    {
         total_bytes = total_bytes.saturating_add(line.len().saturating_add(1));
         if total_bytes > MAX_TRANSCRIPT_BYTES {
             return Err(protocol_error("omp headless NDJSON exceeds the byte bound"));
@@ -615,14 +636,6 @@ async fn read_transcript(
         None => None,
     };
     Ok((yielded, agent_end))
-}
-
-fn validate_close_proof(proof: &ReclaimProof) -> Result<ReclaimProof, Refused> {
-    if proof.pgid.is_none() && matches!(proof.cleanup, Cleanup::Skipped) {
-        return Ok(proof.clone());
-    }
-    ensure_reclaimed(proof)?;
-    Ok(proof.clone())
 }
 
 fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
@@ -1031,7 +1044,7 @@ impl OmpStructuredShotSession {
                 leader_exit: LeaderExit::NotObserved,
                 tree_exit: TreeExit::Gone,
                 abort,
-                cleanup: Cleanup::Skipped,
+                cleanup: Cleanup::NotNeeded,
             },
         };
         self.reclaim.complete(proof.clone());
@@ -1048,9 +1061,22 @@ impl OmpStructuredShotSession {
         )
         .await?;
         drop(stdin);
-        let (yielded, agent_end) =
-            read_transcript(stdout, &self.cancel_requested, &self.cancel_notify).await?;
-        let code = self.wait_for_exit().await?;
+        let leader_exited = AtomicBool::new(false);
+        let leader_notify = Notify::new();
+        let read = read_transcript(
+            stdout,
+            &self.cancel_requested,
+            &self.cancel_notify,
+            &leader_exited,
+            &leader_notify,
+        );
+        let exit = async {
+            let code = self.wait_for_exit().await?;
+            leader_exited.store(true, Ordering::Release);
+            leader_notify.notify_one();
+            Ok::<_, Refused>(code)
+        };
+        let ((yielded, agent_end), code) = tokio::try_join!(read, exit)?;
         outcome_for_exit(code, yielded, agent_end)
     }
 
@@ -1228,9 +1254,7 @@ impl Session for OmpStructuredShotSession {
         let proof = self
             .reclaim(ReclaimReason::Cancelled, AbortObservation::Requested)
             .await;
-        if !matches!(proof.cleanup, Cleanup::Skipped) {
-            ensure_reclaimed(&proof)?;
-        }
+        ensure_reclaimed(&proof)?;
         let _turning = tokio::time::timeout(CANCEL_JOIN_BUDGET, self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
@@ -1259,7 +1283,8 @@ impl Session for OmpStructuredShotSession {
         let _turning = tokio::time::timeout(CANCEL_JOIN_BUDGET, self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
-        validate_close_proof(&proof)
+        ensure_reclaimed(&proof)?;
+        Ok(proof)
     }
 }
 
@@ -1707,6 +1732,31 @@ exec sleep 60
             .await
             .expect("close settle budget")
             .expect("close session");
+        assert_clean_proof(&proof);
+    }
+
+    #[tokio::test]
+    async fn leader_exit_ends_transcript_without_stdout_eof() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n/bin/sleep 30 &\nexit 0\n"
+        );
+        write_executable(root.path(), &script);
+        let session = test_session(root.path(), None);
+        let mut recorder = Recorder::default();
+        let outcome = tokio::time::timeout(WAIT_BUDGET, session.turn(request(None), &mut recorder))
+            .await
+            .expect("turn must not wait for descendant-held stdout EOF")
+            .expect("leader exit yields the structured outcome");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        let frames = recorder.frames();
+        assert_eq!(frames.len(), 1, "only the yielded JSON may be framed");
+        let TurnFrame::Text { delta } = &frames[0] else {
+            panic!("expected one Text frame, got {:?}", frames[0]);
+        };
+        let emitted: Value = serde_json::from_str(delta).expect("yielded JSON text frame");
+        assert_eq!(emitted, serde_json::json!({"answer": 42}));
+        let proof = session.close().await.expect("close holder session");
         assert_clean_proof(&proof);
     }
 
@@ -2495,6 +2545,9 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let session = test_session(root.path(), None);
         let proof = session.close().await.expect("close idle session");
         assert_eq!(proof.abort, AbortObservation::NotRequested);
+        assert_eq!(proof.pgid, None);
+        assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+        assert_eq!(proof.class(), crate::ReclaimClass::Reclaimed);
         assert!(!session.cancel_requested.load(Ordering::Acquire));
     }
 

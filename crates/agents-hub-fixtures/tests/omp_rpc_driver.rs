@@ -2008,8 +2008,8 @@ async fn consent_missing_and_unsupported_requests_refuse_without_spawning() {
     assert!(run_dirs(&dir).is_empty());
     let proof = session.close().await.expect("close without spawn");
     assert_eq!(proof.pgid, None);
-    assert_eq!(proof.cleanup, Cleanup::Skipped);
-    assert_eq!(proof.class(), ReclaimClass::Unverified);
+    assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
 }
 
 #[tokio::test]

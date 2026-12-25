@@ -9,6 +9,7 @@ pub(crate) fn ensure_reclaimed(proof: impl Borrow<ReclaimProof>) -> Result<(), R
     let proof = proof.borrow();
     match (&proof.tree_exit, &proof.cleanup) {
         (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
+        (TreeExit::Gone, Cleanup::NotNeeded) if proof.pgid.is_none() => Ok(()),
         (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
         _ => Err(Refusal::ReclaimUnverified.into()),
     }

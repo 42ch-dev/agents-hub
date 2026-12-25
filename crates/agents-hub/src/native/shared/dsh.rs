@@ -37,13 +37,14 @@ use crate::refusal::host_auth_unavailable;
 
 const SEALED_ARGS: &[&str] = &["--profile", "sdk"];
 const SEALED_OPTIONS: &[&str] = &["--profile"];
-const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
+const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
 const DUMP_CONFIG_BUDGET: Duration = Duration::from_secs(10);
 const DUMP_CONFIG_MAX_STDOUT_BYTES: usize = 1024 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 4096;
 const STDERR_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
+const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
 const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
@@ -141,7 +142,7 @@ fn sdk_error(error: DshError) -> Refused {
 
 fn client_timeouts(timeouts: Timeouts) -> ClientTimeouts {
     ClientTimeouts {
-        initialize_timeout: Some(INITIALIZE_BUDGET),
+        initialize_timeout: Some(timeouts.initialize),
         request_timeout: Some(timeouts.request),
         shutdown_timeout: Duration::from_secs(1),
         eof_grace: Duration::from_secs(1),
@@ -155,13 +156,18 @@ fn client_timeouts(timeouts: Timeouts) -> ClientTimeouts {
 pub struct DshTimeouts {
     /// Bound for one SDK request.
     pub request: Duration,
+    /// Bound for the SDK initialize handshake.
+    pub initialize: Duration,
 }
 
 impl DshTimeouts {
     /// Creates explicit protocol-step budgets.
     #[must_use]
     pub fn new(request: Duration) -> Self {
-        Self { request }
+        Self {
+            request,
+            initialize: INITIALIZE_BUDGET,
+        }
     }
 
     /// Replaces the SDK request budget.
@@ -170,17 +176,26 @@ impl DshTimeouts {
         self.request = request;
         self
     }
+
+    /// Replaces the SDK initialize handshake budget.
+    #[must_use]
+    pub fn with_initialize(mut self, initialize: Duration) -> Self {
+        self.initialize = initialize;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Timeouts {
     request: Duration,
+    initialize: Duration,
 }
 
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
             request: REQUEST_BUDGET,
+            initialize: INITIALIZE_BUDGET,
         }
     }
 }
@@ -240,6 +255,7 @@ impl DshDriver {
         Self {
             timeouts: Timeouts {
                 request: timeouts.request,
+                initialize: timeouts.initialize,
             },
         }
     }
@@ -562,31 +578,55 @@ fn parse_dsh_default_model(yaml: &str) -> Option<(String, String)> {
     current.and_then(ItemState::finish)
 }
 
-async fn read_bounded_stdout(mut stdout: ChildStdout, limit: usize) -> Result<Vec<u8>, ()> {
+async fn read_stdout_until_leader_exit(
+    tree: &mut ProcessTree,
+    mut stdout: ChildStdout,
+    limit: usize,
+) -> (Result<Vec<u8>, ()>, Result<std::process::ExitStatus, ()>) {
     let mut output = Vec::new();
     let mut buffer = [0_u8; 8192];
+    let mut read_done = false;
+    let mut status: Option<Result<std::process::ExitStatus, ()>> = None;
+    let mut leader_exited_at: Option<Instant> = None;
     loop {
-        match stdout.read(&mut buffer).await {
-            Ok(0) => return Ok(output),
-            Ok(read) => {
-                if output.len().saturating_add(read) > limit {
-                    return Err(());
+        if status.is_none() {
+            match tree.leader() {
+                LeaderState::Exited(exit) => {
+                    status = Some(Ok(exit));
+                    leader_exited_at = Some(Instant::now());
                 }
-                output.extend_from_slice(&buffer[..read]);
+                LeaderState::Alive => {}
+                LeaderState::AlreadyReaped | LeaderState::ObservationFailed => {
+                    status = Some(Err(()));
+                    leader_exited_at = Some(Instant::now());
+                }
             }
-            Err(_) => return Err(()),
+        }
+        if read_done && status.is_some() {
+            break;
+        }
+        if read_done {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            continue;
+        }
+        if leader_exited_at.is_some_and(|at| at.elapsed() >= LEADER_EXIT_DRAIN_BUDGET) {
+            break;
+        }
+        tokio::select! {
+            read = stdout.read(&mut buffer) => match read {
+                Ok(0) => read_done = true,
+                Ok(count) => {
+                    if output.len().saturating_add(count) > limit {
+                        return (Err(()), Err(()));
+                    }
+                    output.extend_from_slice(&buffer[..count]);
+                }
+                Err(_) => return (Err(()), Err(())),
+            },
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
     }
-}
-
-async fn wait_for_leader_exit(tree: &mut ProcessTree) -> Result<std::process::ExitStatus, ()> {
-    loop {
-        match tree.leader() {
-            LeaderState::Exited(status) => return Ok(status),
-            LeaderState::Alive => tokio::time::sleep(Duration::from_millis(5)).await,
-            LeaderState::AlreadyReaped | LeaderState::ObservationFailed => return Err(()),
-        }
-    }
+    (Ok(output), status.unwrap_or(Err(())))
 }
 
 async fn dump_dsh_default_model(verified: &VerifiedRuntime) -> Result<(String, String), Refused> {
@@ -630,14 +670,10 @@ async fn dump_dsh_default_model_with_budget(
     let stdout = stdio.stdout;
     drop(stdin);
 
-    let outcome = tokio::time::timeout(budget, async {
-        let bytes = match read_bounded_stdout(stdout, DUMP_CONFIG_MAX_STDOUT_BYTES).await {
-            Ok(bytes) => bytes,
-            Err(()) => return (Err(()), Err(())),
-        };
-        let status = wait_for_leader_exit(&mut tree).await;
-        (Ok(bytes), status)
-    })
+    let outcome = tokio::time::timeout(
+        budget,
+        read_stdout_until_leader_exit(&mut tree, stdout, DUMP_CONFIG_MAX_STDOUT_BYTES),
+    )
     .await;
 
     let reason = if outcome.is_err() {
@@ -828,7 +864,9 @@ impl Client {
         capture_notifications: bool,
     ) -> Result<Value, Refused> {
         let timeout = if method == "initialize" {
-            self.timeouts.initialize_timeout.unwrap_or(REQUEST_BUDGET)
+            self.timeouts
+                .initialize_timeout
+                .unwrap_or(INITIALIZE_BUDGET)
         } else {
             self.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET)
         };
@@ -1785,6 +1823,24 @@ mod tests {
     }
 
     #[test]
+    fn initialize_budget_is_aligned_with_request_budget_and_configurable() {
+        assert_eq!(INITIALIZE_BUDGET, REQUEST_BUDGET);
+        let defaults = client_timeouts(Timeouts::default());
+        assert_eq!(defaults.initialize_timeout, Some(INITIALIZE_BUDGET));
+        assert_eq!(defaults.request_timeout, Some(REQUEST_BUDGET));
+
+        let driver = DshDriver::with_timeouts(
+            DshTimeouts::new(Duration::from_secs(3)).with_initialize(Duration::from_millis(750)),
+        );
+        let timeouts = client_timeouts(driver.timeouts);
+        assert_eq!(
+            timeouts.initialize_timeout,
+            Some(Duration::from_millis(750))
+        );
+        assert_eq!(timeouts.request_timeout, Some(Duration::from_secs(3)));
+    }
+
+    #[test]
     fn parse_dsh_default_model_handles_quotes_comments_indentation_and_boundaries() {
         let basic = "\
 - id: agent-default-model
@@ -2254,6 +2310,23 @@ EOF
             .expect_err("hanging catalog dump times out");
         assert_eq!(error.code, Refusal::ProbeFailed);
         assert!(error.message.contains("timed out"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dump_config_observes_leader_exit_before_stdout_eof() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(
+            dir.path(),
+            "dsh-holder",
+            "#!/bin/sh\n/bin/sleep 30 &\ncat <<'EOF'\n- id: agent-default-model\n  config:\n    provider: fixture-provider\n    model: fixture-model\nEOF\nexit 0\n",
+        );
+        let (provider, model) =
+            dump_dsh_default_model_with_budget(&verified, Duration::from_secs(5))
+                .await
+                .expect("leader exit returns dump-config output without stdout EOF");
+        assert_eq!(provider, "fixture-provider");
+        assert_eq!(model, "fixture-model");
     }
 
     #[cfg(all(unix, test))]

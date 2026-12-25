@@ -292,6 +292,8 @@ pub enum CleanupReport {
     Failed,
     /// Cleanup was skipped.
     Skipped,
+    /// Nothing was spawned, so no cleanup was needed.
+    NotNeeded,
 }
 
 /// Redacted projection of the core reclaim facts, without process identity.
@@ -328,6 +330,7 @@ impl ReclaimProofReport {
             Cleanup::Done { escalated_to_kill } => (CleanupReport::Done, Some(*escalated_to_kill)),
             Cleanup::Failed { .. } => (CleanupReport::Failed, None),
             Cleanup::Skipped => (CleanupReport::Skipped, None),
+            Cleanup::NotNeeded => (CleanupReport::NotNeeded, None),
             _ => (CleanupReport::Failed, None),
         };
         Self {

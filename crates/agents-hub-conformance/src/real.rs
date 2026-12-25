@@ -573,8 +573,10 @@ fn downgrade_for_unclean_reclaim(
             if matches!(
                 proof.tree_exit,
                 crate::TreeExitReport::Gone | crate::TreeExitReport::ZombiesOnly
-            ) && proof.cleanup == crate::CleanupReport::Done
-                && proof.survivors == 0 =>
+            ) && matches!(
+                proof.cleanup,
+                crate::CleanupReport::Done | crate::CleanupReport::NotNeeded
+            ) && proof.survivors == 0 =>
         {
             status
         }
@@ -1723,8 +1725,10 @@ fn clean_proof(proof: &ReclaimProofReport) -> bool {
     matches!(
         proof.tree_exit,
         crate::TreeExitReport::Gone | crate::TreeExitReport::ZombiesOnly
-    ) && proof.cleanup == crate::CleanupReport::Done
-        && proof.survivors == 0
+    ) && matches!(
+        proof.cleanup,
+        crate::CleanupReport::Done | crate::CleanupReport::NotNeeded
+    ) && proof.survivors == 0
 }
 
 #[cfg(feature = "tier2")]
@@ -1739,6 +1743,7 @@ fn proof_evidence(proof: &ReclaimProofReport) -> Vec<String> {
         crate::CleanupReport::Done => "done",
         crate::CleanupReport::Failed => "failed",
         crate::CleanupReport::Skipped => "skipped",
+        crate::CleanupReport::NotNeeded => "not_needed",
     };
     vec![
         format!("tree_exit={tree}"),

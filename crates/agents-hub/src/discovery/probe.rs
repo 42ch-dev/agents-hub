@@ -14,6 +14,7 @@ use crate::supervise::{
 };
 
 const MAX_PROBE_STDOUT_BYTES: usize = 1024 * 1024;
+const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
 
 #[cfg(test)]
 thread_local! {
@@ -335,90 +336,123 @@ async fn run_batch(
     };
     let (mut process, pipes) = tree.into_parts();
     drop(pipes.stdin);
+    let mut limited = pipes.stdout.take((MAX_PROBE_STDOUT_BYTES + 1) as u64);
     let mut output = Vec::new();
-    let read = {
-        let mut limited = pipes.stdout.take((MAX_PROBE_STDOUT_BYTES + 1) as u64);
-        let output = &mut output;
-        async move { limited.read_to_end(output).await }
-    };
-    let read_result = tokio::time::timeout_at(deadline.into(), read).await;
-    if read_result.is_err() {
-        let proof = process
-            .reclaim(ReclaimRequest {
-                reason: ReclaimReason::Timeout,
-                abort: AbortObservation::NotRequested,
-                budget: ReclaimBudget::default(),
-            })
-            .await;
-        return ShellAnswer::Failed(ProbeFailure {
-            shell,
-            detail: format!(
-                "probe exceeded deadline {:?}; reclaim cleanup={:?} proof={proof:?}",
-                env.deadline,
-                proof.class()
-            ),
-        });
-    }
-    if output.len() > MAX_PROBE_STDOUT_BYTES {
-        process
-            .reclaim(ReclaimRequest {
-                reason: ReclaimReason::Timeout,
-                abort: AbortObservation::NotRequested,
-                budget: ReclaimBudget::default(),
-            })
-            .await;
-        return ShellAnswer::Failed(ProbeFailure {
-            shell,
-            detail: format!("probe stdout exceeded {MAX_PROBE_STDOUT_BYTES} bytes"),
-        });
-    }
-    let (status, observation_failure) = loop {
-        let state = {
-            #[cfg(test)]
-            {
-                if FORCE_OBSERVATION_FAILURE.with(std::cell::Cell::get) {
-                    LeaderState::ObservationFailed
-                } else {
+    let mut buffer = [0_u8; 8192];
+    let mut read_error: Option<String> = None;
+    let mut read_done = false;
+    let mut leader: Option<(Option<std::process::ExitStatus>, Option<String>)> = None;
+    let mut leader_exited_at: Option<Instant> = None;
+    loop {
+        if leader.is_none() {
+            let state = {
+                #[cfg(test)]
+                {
+                    if FORCE_OBSERVATION_FAILURE.with(std::cell::Cell::get) {
+                        LeaderState::ObservationFailed
+                    } else {
+                        process.leader()
+                    }
+                }
+                #[cfg(not(test))]
+                {
                     process.leader()
                 }
-            }
-            #[cfg(not(test))]
-            {
-                process.leader()
-            }
-        };
-        match state {
-            LeaderState::Exited(status) => break (Some(status), None),
-            LeaderState::Alive => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let proof = process
-                        .reclaim(ReclaimRequest {
-                            reason: ReclaimReason::Timeout,
-                            abort: AbortObservation::NotRequested,
-                            budget: ReclaimBudget::default(),
-                        })
-                        .await;
-                    return ShellAnswer::Failed(ProbeFailure {
-                        shell,
-                        detail: format!(
-                            "probe exceeded deadline {:?} waiting for leader; reclaim cleanup={:?} proof={proof:?}",
-                            env.deadline,
-                            proof.class()
-                        ),
-                    });
+            };
+            match state {
+                LeaderState::Exited(status) => {
+                    leader = Some((Some(status), None));
+                    leader_exited_at = Some(Instant::now());
                 }
-                let remaining = deadline.saturating_duration_since(now);
-                tokio::time::sleep(remaining.min(Duration::from_millis(5))).await;
-            }
-            LeaderState::AlreadyReaped => {
-                break (None, Some("probe leader was already reaped".to_owned()));
-            }
-            LeaderState::ObservationFailed => {
-                break (None, Some("probe leader could not be observed".to_owned()));
+                LeaderState::AlreadyReaped => {
+                    leader = Some((None, Some("probe leader was already reaped".to_owned())));
+                    leader_exited_at = Some(Instant::now());
+                }
+                LeaderState::ObservationFailed => {
+                    leader = Some((None, Some("probe leader could not be observed".to_owned())));
+                    leader_exited_at = Some(Instant::now());
+                }
+                LeaderState::Alive => {}
             }
         }
-    };
+        if read_done && leader.is_some() {
+            break;
+        }
+        if read_done {
+            let now = Instant::now();
+            if now >= deadline {
+                let proof = process
+                    .reclaim(ReclaimRequest {
+                        reason: ReclaimReason::Timeout,
+                        abort: AbortObservation::NotRequested,
+                        budget: ReclaimBudget::default(),
+                    })
+                    .await;
+                return ShellAnswer::Failed(ProbeFailure {
+                    shell,
+                    detail: format!(
+                        "probe exceeded deadline {:?} waiting for leader; reclaim cleanup={:?} proof={proof:?}",
+                        env.deadline,
+                        proof.class()
+                    ),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(remaining.min(Duration::from_millis(5))).await;
+            continue;
+        }
+        if leader_exited_at.is_some_and(|at| at.elapsed() >= LEADER_EXIT_DRAIN_BUDGET) {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let proof = process
+                .reclaim(ReclaimRequest {
+                    reason: ReclaimReason::Timeout,
+                    abort: AbortObservation::NotRequested,
+                    budget: ReclaimBudget::default(),
+                })
+                .await;
+            return ShellAnswer::Failed(ProbeFailure {
+                shell,
+                detail: format!(
+                    "probe exceeded deadline {:?}; reclaim cleanup={:?} proof={proof:?}",
+                    env.deadline,
+                    proof.class()
+                ),
+            });
+        }
+        let wake = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(5));
+        tokio::select! {
+            read = limited.read(&mut buffer) => match read {
+                Ok(0) => read_done = true,
+                Ok(count) => {
+                    if output.len().saturating_add(count) > MAX_PROBE_STDOUT_BYTES {
+                        process
+                            .reclaim(ReclaimRequest {
+                                reason: ReclaimReason::Timeout,
+                                abort: AbortObservation::NotRequested,
+                                budget: ReclaimBudget::default(),
+                            })
+                            .await;
+                        return ShellAnswer::Failed(ProbeFailure {
+                            shell,
+                            detail: format!("probe stdout exceeded {MAX_PROBE_STDOUT_BYTES} bytes"),
+                        });
+                    }
+                    output.extend_from_slice(&buffer[..count]);
+                }
+                Err(error) => {
+                    read_error = Some(error.to_string());
+                    read_done = true;
+                }
+            },
+            () = tokio::time::sleep(wake) => {}
+        }
+    }
+    let (status, observation_failure) = leader.expect("leader observed before read loop settled");
     let proof = process
         .reclaim(ReclaimRequest {
             reason: ReclaimReason::Shutdown,
@@ -436,10 +470,6 @@ async fn run_batch(
         });
     }
     let status = status.expect("exited status is present when observation succeeded");
-    let read_error = read_result
-        .expect("deadline handled above")
-        .err()
-        .map(|error| error.to_string());
     let cleanup_error = (proof.class() != crate::supervise::ReclaimClass::Reclaimed)
         .then(|| format!("probe cleanup failed: {proof:?}"));
     match finish_batch(
@@ -1117,6 +1147,36 @@ mod tests {
                 "{failure:?}"
             ),
             ShellAnswer::Clean(probe) => panic!("oversized stdout must fail: {probe:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_batch_observes_leader_exit_before_stdout_eof() {
+        let dir = tempfile::tempdir().expect("probe temp dir");
+        let program = dir.path().join("stdout-holder-shell.sh");
+        fs::write(&program, "#!/bin/sh\n/bin/sleep 30 &\nexit 0\n").expect("write probe shell");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("chmod probe shell");
+        let env = probe_env(dir.path(), Duration::from_secs(5));
+        let answer = run_batch(
+            ProbeShell::Sh,
+            true,
+            &program,
+            &commands(),
+            &env,
+            &Supervisor::new(),
+        )
+        .await;
+        match answer {
+            ShellAnswer::Failed(failure) => {
+                assert!(
+                    failure.detail.contains("invalid sentinel framing"),
+                    "{failure:?}"
+                );
+                assert!(!failure.detail.contains("exceeded deadline"), "{failure:?}");
+            }
+            ShellAnswer::Clean(probe) => panic!("empty frame must fail: {probe:?}"),
         }
     }
 

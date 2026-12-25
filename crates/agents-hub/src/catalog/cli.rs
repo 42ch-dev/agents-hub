@@ -22,6 +22,7 @@ use crate::{
 
 const CLI_BUDGET: Duration = Duration::from_secs(30);
 const CLI_WAIT_BUDGET: Duration = Duration::from_secs(2);
+const LEADER_EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(200);
 const MAX_CLI_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
 const MAX_CLI_LINES: usize = 4096;
@@ -31,6 +32,16 @@ const STANDARD_AUTH_ERROR_MARKERS: [&str; 3] = [
     "not authenticated",
     "authentication required",
 ];
+
+/// Production CLI deadline; `AGENTS_HUB_CATALOG_CLI_BUDGET_MS` injects a shorter
+/// budget for fixture tests that exercise the deadline.
+fn cli_budget() -> Duration {
+    std::env::var("AGENTS_HUB_CATALOG_CLI_BUDGET_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map_or(CLI_BUDGET, Duration::from_millis)
+}
 
 fn protocol_error(message: &str) -> Refused {
     Refused {
@@ -91,26 +102,6 @@ fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
         reason,
         abort: AbortObservation::NotRequested,
         budget: ReclaimBudget::default(),
-    }
-}
-
-async fn read_bounded_stdout(
-    mut stdout: tokio::process::ChildStdout,
-    limit: usize,
-) -> Result<Vec<u8>, Refused> {
-    let mut output = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    loop {
-        match stdout.read(&mut buffer).await {
-            Ok(0) => return Ok(output),
-            Ok(count) => {
-                if output.len().saturating_add(count) > limit {
-                    return Err(protocol_error("catalog CLI output exceeded byte cap"));
-                }
-                output.extend_from_slice(&buffer[..count]);
-            }
-            Err(_) => return Err(protocol_error("catalog CLI output read failed")),
-        }
     }
 }
 
@@ -204,6 +195,7 @@ async fn run_cli<S: AsRef<OsStr>>(
     runtime: &VerifiedRuntime,
     args: &[S],
     auth_error_markers: &[String],
+    budget: Duration,
 ) -> Result<Vec<u8>, Refused> {
     let cwd = CatalogCwd::new()?;
     let os_args: Vec<OsString> = args.iter().map(|arg| arg.as_ref().to_os_string()).collect();
@@ -238,7 +230,7 @@ async fn run_cli<S: AsRef<OsStr>>(
     };
     let (mut tree, stdio) = spawned.into_parts();
     drop(stdio.stdin);
-    let stdout = stdio.stdout;
+    let mut stdout = stdio.stdout;
     let stderr_tail_state = Arc::new(Mutex::new(VecDeque::new()));
     let stderr_task = stderr.map(|stderr| {
         AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
@@ -246,22 +238,59 @@ async fn run_cli<S: AsRef<OsStr>>(
             Arc::clone(&stderr_tail_state),
         )))
     });
-    let outcome = tokio::time::timeout(CLI_BUDGET, async {
-        let output = read_bounded_stdout(stdout, MAX_CLI_STDOUT_BYTES).await;
-        let status = if output.is_ok() {
-            loop {
+    let outcome = tokio::time::timeout(budget, async {
+        let mut output = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        let mut read_done = false;
+        let mut status: Option<Result<std::process::ExitStatus, ()>> = None;
+        let mut leader_exited_at: Option<std::time::Instant> = None;
+        loop {
+            if status.is_none() {
                 match tree.leader() {
-                    LeaderState::Exited(status) => break Ok(status),
-                    LeaderState::Alive => {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    LeaderState::Exited(exit) => {
+                        status = Some(Ok(exit));
+                        leader_exited_at = Some(std::time::Instant::now());
                     }
-                    LeaderState::AlreadyReaped | LeaderState::ObservationFailed => break Err(()),
+                    LeaderState::Alive => {}
+                    LeaderState::AlreadyReaped | LeaderState::ObservationFailed => {
+                        status = Some(Err(()));
+                        leader_exited_at = Some(std::time::Instant::now());
+                    }
                 }
             }
-        } else {
-            Err(())
-        };
-        (output, status)
+            if read_done && status.is_some() {
+                break;
+            }
+            if read_done {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            if leader_exited_at.is_some_and(|at| at.elapsed() >= LEADER_EXIT_DRAIN_BUDGET) {
+                break;
+            }
+            tokio::select! {
+                read = stdout.read(&mut buffer) => match read {
+                    Ok(0) => read_done = true,
+                    Ok(count) => {
+                        if output.len().saturating_add(count) > MAX_CLI_STDOUT_BYTES {
+                            return (
+                                Err(protocol_error("catalog CLI output exceeded byte cap")),
+                                Err(()),
+                            );
+                        }
+                        output.extend_from_slice(&buffer[..count]);
+                    }
+                    Err(_) => {
+                        return (
+                            Err(protocol_error("catalog CLI output read failed")),
+                            Err(()),
+                        );
+                    }
+                },
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        (Ok(output), status.unwrap_or(Err(())))
     })
     .await;
     let reason = if outcome.is_err() {
@@ -327,7 +356,13 @@ async fn run_cli<S: AsRef<OsStr>>(
 /// process fails or its output is not the expected JSON shape.
 pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<ModelCatalog, Refused> {
     let markers = standard_auth_error_markers();
-    let output = run_cli(runtime, &["provider", "list", "--json"], &markers).await?;
+    let output = run_cli(
+        runtime,
+        &["provider", "list", "--json"],
+        &markers,
+        cli_budget(),
+    )
+    .await?;
     let providers = parse_kimi(&output)?;
     Ok(ModelCatalog::readonly(
         CatalogSource::KimiProviderList,
@@ -345,7 +380,7 @@ pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<ModelCatalog,
 /// process fails or its output is not the expected line shape.
 pub(crate) async fn list_opencode(runtime: &VerifiedRuntime) -> Result<ModelCatalog, Refused> {
     let markers = standard_auth_error_markers();
-    let output = run_cli(runtime, &["models"], &markers).await?;
+    let output = run_cli(runtime, &["models"], &markers, cli_budget()).await?;
     let providers = parse_opencode(&output)?;
     Ok(ModelCatalog::readonly(
         CatalogSource::OpencodeModels,
@@ -405,7 +440,13 @@ async fn run_recipe(
     runtime: &VerifiedRuntime,
     recipe: &CliRecipe,
 ) -> Result<Vec<ProviderInfo>, Refused> {
-    let output = run_cli(runtime, &recipe.args, &recipe.auth_error_markers).await?;
+    let output = run_cli(
+        runtime,
+        &recipe.args,
+        &recipe.auth_error_markers,
+        cli_budget(),
+    )
+    .await?;
     parse_output(recipe.parser, &output)
 }
 
@@ -1845,6 +1886,7 @@ exit 0
             &runtime,
             &[marker.to_str().expect("utf-8 marker path")],
             &[],
+            CLI_BUDGET,
         )
         .await
         .expect("normal path succeeds");
@@ -1853,6 +1895,40 @@ exit 0
             std::fs::read_to_string(&marker).expect("reclaim ordering marker"),
             "exited\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leader_exit_stops_waiting_for_stdout_eof() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{ProfileBinding, SessionProfile, Transport, VerifiedRuntime};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("catalog-cli-holder");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nset -eu\nprintf 'fixture\\n'\n/bin/sleep 30 &\nexit 0\n",
+        )
+        .expect("write fixture");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture");
+        let runtime = VerifiedRuntime::verify(
+            "fixture".to_owned(),
+            vec![ProfileBinding::new(
+                "acp".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp { args: Vec::new() },
+            )],
+            None,
+            &script,
+        )
+        .expect("verify fixture");
+
+        let output = run_cli(&runtime, &[] as &[&str], &[], Duration::from_secs(5))
+            .await
+            .expect("leader exit returns collected output without stdout EOF");
+        assert_eq!(String::from_utf8_lossy(&output), "fixture\n");
     }
 
     #[cfg(unix)]

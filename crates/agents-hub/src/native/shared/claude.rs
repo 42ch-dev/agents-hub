@@ -1268,22 +1268,25 @@ impl Session for ClaudeSession {
             None => self.close_proof.lock().await.clone(),
         };
         let _ = self.mcp_config_guard.lock().await.take();
-        let Some(proof) = proof else {
-            // A turn still holding `turning` may be inside a structured-shot
-            // spawn that has not published its tree yet. Returning a synthetic
-            // success here would hide a live process; fail honestly and let a
-            // repeat close return the proof that turn caches after it wakes.
-            if turning.is_none() {
-                return Err(Refusal::Timeout.into());
+        let proof = match proof {
+            Some(proof) => proof,
+            None => {
+                // A turn still holding `turning` may be inside a structured-shot
+                // spawn that has not published its tree yet. Returning a synthetic
+                // success here would hide a live process; fail honestly and let a
+                // repeat close return the proof that turn caches after it wakes.
+                if turning.is_none() {
+                    return Err(Refusal::Timeout.into());
+                }
+                ReclaimProof {
+                    pgid: None,
+                    reason: ReclaimReason::Shutdown,
+                    leader_exit: LeaderExit::NotObserved,
+                    tree_exit: TreeExit::Gone,
+                    abort: AbortObservation::NotRequested,
+                    cleanup: Cleanup::NotNeeded,
+                }
             }
-            return Ok(ReclaimProof {
-                pgid: None,
-                reason: ReclaimReason::Shutdown,
-                leader_exit: LeaderExit::NotObserved,
-                tree_exit: TreeExit::Gone,
-                abort: AbortObservation::NotRequested,
-                cleanup: Cleanup::Skipped,
-            });
         };
         *self.close_proof.lock().await = Some(proof.clone());
         ensure_reclaimed(proof.clone())?;
@@ -1796,6 +1799,39 @@ exec sleep 15
         assert_eq!(error.code, Refusal::HandleClosed);
         assert!(session.client.lock().await.is_none());
         assert!(session.tree.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn structured_shot_idle_close_is_reclaimed_not_needed() {
+        let session = ClaudeSession {
+            client: AsyncMutex::new(None),
+            tree: AsyncMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            permission_mode: PermissionMode::DenyAll,
+            executable: PathBuf::from("/bin/true"),
+            cwd: PathBuf::from("/"),
+            model: None,
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        };
+        let proof = session
+            .close()
+            .await
+            .expect("idle structured shot close needs no cleanup");
+        assert_eq!(proof.pgid, None);
+        assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+        assert_eq!(proof.class(), crate::ReclaimClass::Reclaimed);
+        let again = session.close().await.expect("repeat idle close");
+        assert_eq!(again, proof);
     }
 
     #[tokio::test(start_paused = true)]
