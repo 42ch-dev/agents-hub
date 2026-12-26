@@ -657,7 +657,9 @@ impl Session for ScriptedSession {
             agents_hub::LeaderExit::Gone,
             agents_hub::TreeExit::Gone,
             AbortObservation::NotRequested,
-            Cleanup::Skipped,
+            Cleanup::Failed {
+                detail: "session did not run reclaim".to_owned(),
+            },
         ))
     }
 }

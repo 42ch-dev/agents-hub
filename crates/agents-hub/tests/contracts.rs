@@ -12,7 +12,7 @@ use agents_hub::{
     ProbeReport, ProviderInfo, PureReasoning, ReclaimProof, Refusal, Refused, RuntimeHandle,
     RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
     SessionSeal, StructuredShotSupport, StructuredShotTask, ToolCallStatus, Transport, TurnFrame,
-    TurnHandle, TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
+    TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -900,10 +900,9 @@ fn minted_handles_are_128_bit_lowercase_hex_and_unique() {
     use std::collections::BTreeSet;
 
     type Minter = (&'static str, fn() -> String);
-    let minters: [Minter; 3] = [
+    let minters: [Minter; 2] = [
         ("rt_", || RuntimeHandle::mint().as_str().to_owned()),
         ("ses_", || SessionHandle::mint().as_str().to_owned()),
-        ("turn_", || TurnHandle::mint().as_str().to_owned()),
     ];
     for (prefix, mint) in minters {
         let mut seen = BTreeSet::new();

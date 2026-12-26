@@ -116,11 +116,6 @@ mod tests {
                 proof(TreeExit::Unverified, failed()),
                 Err(Refusal::ReclaimUnverified),
             ),
-            (
-                "skipped cleanup",
-                proof(TreeExit::Gone, Cleanup::Skipped),
-                Err(Refusal::ReclaimUnverified),
-            ),
         ];
         for (case, proof, expected) in cases {
             match expected {

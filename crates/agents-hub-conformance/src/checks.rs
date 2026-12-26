@@ -1463,7 +1463,6 @@ fn proof_summary(proof: &ReclaimProof) -> String {
             }
         }
         Cleanup::Failed { .. } => "failed",
-        Cleanup::Skipped => "skipped",
         Cleanup::NotNeeded => "not_needed",
         _ => "unknown",
     };

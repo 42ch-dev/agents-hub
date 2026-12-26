@@ -730,7 +730,9 @@ impl Session for UnmanagedSession {
             LeaderExit::Gone,
             TreeExit::Gone,
             AbortObservation::NotRequested,
-            Cleanup::Skipped,
+            Cleanup::Failed {
+                detail: "session did not run reclaim".to_owned(),
+            },
         ))
     }
 }
@@ -1277,7 +1279,9 @@ impl Session for MatrixSession {
             LeaderExit::Gone,
             TreeExit::Gone,
             AbortObservation::NotRequested,
-            Cleanup::Skipped,
+            Cleanup::Failed {
+                detail: "session did not run reclaim".to_owned(),
+            },
         ))
     }
 }
@@ -3114,7 +3118,9 @@ impl Session for RunOnceTestSession {
             LeaderExit::Gone,
             TreeExit::Gone,
             AbortObservation::NotRequested,
-            Cleanup::Skipped,
+            Cleanup::Failed {
+                detail: "session did not run reclaim".to_owned(),
+            },
         ))
     }
 }

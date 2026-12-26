@@ -24,8 +24,6 @@ pub enum AbortObservation {
     NotRequested,
     /// An abort was requested by the caller.
     Requested,
-    /// The abort was observed to complete.
-    Observed,
 }
 
 /// Fact 1: the leader process itself.
@@ -98,8 +96,6 @@ pub enum Cleanup {
         /// Deterministic reason cleanup failed.
         detail: String,
     },
-    /// Cleanup was skipped.
-    Skipped,
     /// Nothing was spawned, so no cleanup was needed.
     NotNeeded,
 }
@@ -163,7 +159,7 @@ impl ReclaimProof {
     /// Classification order: reason (`Cancelled`, then `Timeout`), then tree state
     /// (`Alive`, then `Unverified`). A `Shutdown` proof with `Gone` or `ZombiesOnly`
     /// is `Reclaimed` when cleanup is `Done`, or when cleanup is `NotNeeded` for a
-    /// never-spawned tree (`pgid: None` and `Gone`); failed, skipped or inconsistent
+    /// never-spawned tree (`pgid: None` and `Gone`); failed or inconsistent
     /// cleanup is `Unverified`. Survivors stay in `tree_exit` under every class.
     pub fn class(&self) -> ReclaimClass {
         match self.reason {
@@ -179,9 +175,7 @@ impl ReclaimProof {
                     {
                         ReclaimClass::Reclaimed
                     }
-                    Cleanup::Failed { .. } | Cleanup::Skipped | Cleanup::NotNeeded => {
-                        ReclaimClass::Unverified
-                    }
+                    Cleanup::Failed { .. } | Cleanup::NotNeeded => ReclaimClass::Unverified,
                 },
             },
         }
@@ -204,18 +198,15 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_cleanup_failed_or_skipped_is_unverified() {
+    fn shutdown_cleanup_failed_is_unverified() {
         for tree_exit in [TreeExit::Gone, TreeExit::ZombiesOnly] {
             let failed = shutdown(
-                tree_exit.clone(),
+                tree_exit,
                 Cleanup::Failed {
                     detail: "cleanup failed".to_string(),
                 },
             );
             assert_eq!(failed.class(), ReclaimClass::Unverified);
-
-            let skipped = shutdown(tree_exit, Cleanup::Skipped);
-            assert_eq!(skipped.class(), ReclaimClass::Unverified);
         }
     }
 

@@ -1219,7 +1219,6 @@ impl From<CoreAbortObservation> for AbortObservation {
         match observation {
             CoreAbortObservation::NotRequested => Self::NotRequested,
             CoreAbortObservation::Requested => Self::Requested,
-            CoreAbortObservation::Observed => Self::Observed,
             _ => unreachable!("abort observation projection must be updated"),
         }
     }
@@ -1248,7 +1247,6 @@ impl From<&CoreCleanup> for Cleanup {
         match cleanup {
             CoreCleanup::Done { .. } => Self::Done,
             CoreCleanup::Failed { .. } => Self::Failed,
-            CoreCleanup::Skipped => Self::Skipped,
             CoreCleanup::NotNeeded => Self::NotNeeded,
             _ => unreachable!("cleanup projection must be updated"),
         }

@@ -890,6 +890,8 @@ pub(crate) async fn run(
         LeaderExit::NotObserved,
         TreeExit::Unverified,
         request.abort,
-        Cleanup::Skipped,
+        Cleanup::Failed {
+            detail: "reclaim is unsupported on this platform".to_owned(),
+        },
     )
 }

@@ -70,8 +70,8 @@ pub use discovery::{
     PathEnrichment, ProbeEnv, ProbeFailure, ProbeShell, ShellAnswer,
 };
 pub use handles::{
-    FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedBinding,
-    VerifiedCatalogBinding, VerifiedRuntime,
+    FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, VerifiedBinding, VerifiedCatalogBinding,
+    VerifiedRuntime,
 };
 pub use hub::{AgentsHub, canonical_cwd, same_transport};
 pub use manifest::{CatalogBinding, CatalogParser, CliRecipe, ProfileBinding};

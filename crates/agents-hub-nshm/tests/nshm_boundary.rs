@@ -142,6 +142,8 @@ fn binding_view_projects_model_selection_capability() {
             !supported,
             !supported,
             supported,
+            false,
+            false,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
             CoreHostAuthStatus::Unobserved,
@@ -1184,7 +1186,6 @@ fn closed_enum_wire_literals_match_core() {
     for (view, literal) in [
         (ViewAbortObservation::NotRequested, "not_requested"),
         (ViewAbortObservation::Requested, "requested"),
-        (ViewAbortObservation::Observed, "observed"),
     ] {
         assert_eq!(to_json(&view), serde_json::json!(literal));
     }
@@ -1204,10 +1205,6 @@ fn closed_enum_wire_literals_match_core() {
     assert_eq!(
         to_json(&ViewLeaderExit::from(LeaderExit::Gone)),
         serde_json::json!("gone")
-    );
-    assert_eq!(
-        to_json(&ViewAbortObservation::from(AbortObservation::Observed)),
-        serde_json::json!("observed")
     );
     assert_eq!(
         to_json(&ViewReclaimClass::from(ReclaimClass::Reclaimed)),
@@ -1250,7 +1247,6 @@ fn closed_enum_wire_literals_match_core() {
             ViewCleanup::Failed,
             "failed",
         ),
-        (Cleanup::Skipped, ViewCleanup::Skipped, "skipped"),
         (Cleanup::NotNeeded, ViewCleanup::NotNeeded, "not_needed"),
     ] {
         assert_eq!(to_json(&view), serde_json::json!(literal));
@@ -2101,7 +2097,9 @@ mod acp_frame_boundary {
                 LeaderExit::Gone,
                 TreeExit::Gone,
                 AbortObservation::NotRequested,
-                Cleanup::Skipped,
+                Cleanup::Failed {
+                    detail: "session did not run reclaim".to_owned(),
+                },
             ))
         }
     }
@@ -2177,6 +2175,10 @@ mod acp_frame_boundary {
             TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
                 output: "created".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
             TurnFrame::ToolCall {
                 id: "call-2".to_owned(),
@@ -2186,6 +2188,10 @@ mod acp_frame_boundary {
             TurnFrame::ToolCallUpdate {
                 id: "call-2".to_owned(),
                 output: "ran".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
             TurnFrame::ToolCall {
                 id: "call-3".to_owned(),
@@ -2195,6 +2201,10 @@ mod acp_frame_boundary {
             TurnFrame::ToolCallUpdate {
                 id: "call-3".to_owned(),
                 output: "ok".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
             TurnFrame::Status {
                 message: "working".to_owned(),
@@ -2274,11 +2284,19 @@ mod acp_frame_boundary {
             frames.push(TurnFrame::ToolCallUpdate {
                 id: id.clone(),
                 output: "ok".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             });
         }
         frames.push(TurnFrame::ToolCallUpdate {
             id: "bad\nid".to_owned(),
             output: "ok".to_owned(),
+            status: None,
+            is_error: None,
+            exit_code: None,
+            diff: None,
         });
         let (instance, runtime, _directory) = frame_hub(frames).await;
         let session = AgentsHub::open_session(

@@ -1016,13 +1016,11 @@ const TREE_EXIT_MEMBERS: &[FieldPair] = &[
 const ABORT_OBSERVATION_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::AbortObservation, NotRequested, "not_requested"),
     string_member!(agents_hub::AbortObservation, Requested, "requested"),
-    string_member!(agents_hub::AbortObservation, Observed, "observed"),
 ];
 
 const CLEANUP_MEMBERS: &[FieldPair] = &[
     struct_variant_member!(agents_hub::Cleanup, Done, "done"),
     struct_variant_member!(agents_hub::Cleanup, Failed, "failed"),
-    string_member!(agents_hub::Cleanup, Skipped, "skipped"),
     string_member!(agents_hub::Cleanup, NotNeeded, "not_needed"),
 ];
 
@@ -1992,7 +1990,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("FileId", "Rust-only executable file identity"),
     ("RuntimeRegistry", "Rust-only runtime handle registry"),
     ("SessionHandle", "Rust-only opaque session handle"),
-    ("TurnHandle", "Rust-only opaque turn handle"),
     (
         "RefusalProbe",
         "Rust argument probe for the NSHM unknown refusal parser",
@@ -2468,7 +2465,6 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::RuntimeHandle>();
     let _ = TypeId::of::<agents_hub::RuntimeRegistry>();
     let _ = TypeId::of::<agents_hub::SessionHandle>();
-    let _ = TypeId::of::<agents_hub::TurnHandle>();
     let _ = TypeId::of::<agents_hub::VerifiedRuntime>();
     let _ = TypeId::of::<agents_hub::AgentsHub>();
     let _ = TypeId::of::<agents_hub::Refusal>();
@@ -2809,7 +2805,7 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::TurnFrame::ToolCall { id, name, input } => {
             let _: (String, String, serde_json::Value) = (id, name, input);
         }
-        agents_hub::TurnFrame::ToolCallUpdate { id, output } => {
+        agents_hub::TurnFrame::ToolCallUpdate { id, output, .. } => {
             let _: (String, String) = (id, output);
         }
         agents_hub::TurnFrame::Status { message } => {
@@ -2842,6 +2838,10 @@ fn rust_projection_sources_are_anchored() {
         turn_frame_variant_name(&agents_hub::TurnFrame::ToolCallUpdate {
             id: String::new(),
             output: String::new(),
+            status: None,
+            is_error: None,
+            exit_code: None,
+            diff: None,
         }),
         turn_frame_variant_name(&agents_hub::TurnFrame::Status {
             message: String::new(),
@@ -2884,7 +2884,7 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::Cleanup::Done { escalated_to_kill } => {
             let _: bool = escalated_to_kill;
         }
-        agents_hub::Cleanup::Failed { .. } | agents_hub::Cleanup::Skipped => {}
+        agents_hub::Cleanup::Failed { .. } => {}
         _ => {}
     };
 

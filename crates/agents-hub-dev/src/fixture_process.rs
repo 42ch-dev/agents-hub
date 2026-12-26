@@ -336,7 +336,9 @@ async fn reclaim(session: &LatencySession) -> ReclaimProof {
             agents_hub::LeaderExit::NotObserved,
             TreeExit::Gone,
             AbortObservation::NotRequested,
-            agents_hub::Cleanup::Skipped,
+            agents_hub::Cleanup::Failed {
+                detail: "session did not run reclaim".to_owned(),
+            },
         );
     };
     tree.reclaim(ReclaimRequest {
