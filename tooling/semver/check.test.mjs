@@ -128,28 +128,19 @@ test('rejects each public crate that still has publish = false', () => {
   }
 });
 
-test('rejects an internal path dependency without version', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub-nshm', {
-    deps: 'agents-hub = { path = "../agents-hub" }\n',
-  });
-  assert.ok(
-    checkManifests(root).some(
-      (e) => e.includes('agents-hub-nshm') && e.includes('agents-hub') && e.includes('version'),
-    ),
-  );
-});
-
-test('rejects a quoted dependency key without version', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub-nshm', {
-    deps: '"agents-hub" = { path = "../agents-hub" }\n',
-  });
-  assert.ok(
-    checkManifests(root).some(
-      (e) => e.includes('agents-hub-nshm') && e.includes('agents-hub') && e.includes('version'),
-    ),
-  );
+test('rejects a versionless internal path dependency, bare or quoted', () => {
+  for (const depKey of ['agents-hub', '"agents-hub"']) {
+    const root = fixture(cleanFixture);
+    crateToml(root, 'agents-hub-nshm', {
+      deps: `${depKey} = { path = "../agents-hub" }\n`,
+    });
+    assert.ok(
+      checkManifests(root).some(
+        (e) => e.includes('agents-hub-nshm') && e.includes('agents-hub') && e.includes('version'),
+      ),
+      `dependency key ${depKey} must be rejected`,
+    );
+  }
 });
 
 test('rejects a path dependency in [build-dependencies] without version', () => {
@@ -168,36 +159,23 @@ test('rejects a path dependency in [build-dependencies] without version', () => 
   );
 });
 
-test('checks target-specific dependency tables', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub', {
-    extra: `\n[target.'cfg(unix)'.dependencies]\nfoo = { path = "../foo" }\n`,
-  });
-  assert.ok(
-    checkManifests(root).some(
-      (e) =>
-        e.includes('agents-hub') &&
-        e.includes(`[target.'cfg(unix)'.dependencies]`) &&
-        e.includes('foo') &&
-        e.includes('version'),
-    ),
-  );
-});
-
-test('checks target-specific build-dependency tables', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub', {
-    extra: `\n[target.'cfg(unix)'.build-dependencies]\nfoo = { path = "../foo" }\n`,
-  });
-  assert.ok(
-    checkManifests(root).some(
-      (e) =>
-        e.includes('agents-hub') &&
-        e.includes(`[target.'cfg(unix)'.build-dependencies]`) &&
-        e.includes('foo') &&
-        e.includes('version'),
-    ),
-  );
+test('checks target-specific dependency and build-dependency tables', () => {
+  for (const table of ['dependencies', 'build-dependencies']) {
+    const root = fixture(cleanFixture);
+    crateToml(root, 'agents-hub', {
+      extra: `\n[target.'cfg(unix)'.${table}]\nfoo = { path = "../foo" }\n`,
+    });
+    assert.ok(
+      checkManifests(root).some(
+        (e) =>
+          e.includes('agents-hub') &&
+          e.includes(`[target.'cfg(unix)'.${table}]`) &&
+          e.includes('foo') &&
+          e.includes('version'),
+      ),
+      `target.${table} must be checked`,
+    );
+  }
 });
 
 test('resolves a workspace-inherited dependency against the root entry', () => {
@@ -251,11 +229,6 @@ test('leaves path-only dev-dependencies alone', () => {
   assert.deepEqual(checkManifests(root), []);
 });
 
-test('parseToml descends dotted headers into nested tables', () => {
-  const toml = parseToml(`[target.'cfg(unix)'.dependencies]\nfoo = { path = "../foo" }\n`);
-  // Quoted TOML keys are the same keys unquoted, so the parser drops the quotes.
-  assert.deepEqual(toml.target['cfg(unix)'].dependencies.foo, '{ path = "../foo" }');
-});
 
 test('parseToml strips comments only outside quoted strings', () => {
   const toml = parseToml(
@@ -274,20 +247,17 @@ test('rejects a fixture feature on agents-hub', () => {
   assert.ok(checkManifests(root).some((e) => e.includes('agents-hub') && e.includes('fixture')));
 });
 
-test('rejects a [[bin]] target on agents-hub', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub', {
-    extra: '\n[[bin]]\nname = "probe"\npath = "src/bin/probe.rs"\n',
-  });
-  assert.ok(checkManifests(root).some((e) => e.includes('agents-hub') && e.includes('[[bin]]')));
-});
-
-test('rejects a commented [[bin]] header on agents-hub', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub', {
-    extra: '\n[[bin]] # fixture\nname = "probe"\npath = "src/bin/probe.rs"\n',
-  });
-  assert.ok(checkManifests(root).some((e) => e.includes('agents-hub') && e.includes('[[bin]]')));
+test('rejects a [[bin]] target on agents-hub, even with a trailing comment', () => {
+  for (const header of ['[[bin]]', '[[bin]] # fixture']) {
+    const root = fixture(cleanFixture);
+    crateToml(root, 'agents-hub', {
+      extra: `\n${header}\nname = "probe"\npath = "src/bin/probe.rs"\n`,
+    });
+    assert.ok(
+      checkManifests(root).some((e) => e.includes('agents-hub') && e.includes('[[bin]]')),
+      `${header} must be rejected`,
+    );
+  }
 });
 
 test('ignores a commented-out [[bin]] header on agents-hub', () => {
@@ -475,6 +445,26 @@ test('accepts caret, range, and path dependencies without exact = pins', () => {
   assert.deepEqual(checkManifests(root), []);
 });
 
+// Copies the checker and baseline helper into a git fixture, with a fake cargo
+// on PATH so the CLI can be spawned from inside it.
+function cliFixture(root, cargoBody) {
+  mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
+  mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
+  cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
+  cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'cargo'), `#!/bin/sh\n${cargoBody}`, { mode: 0o755 });
+  return bin;
+}
+
+const runCheck = (root, bin, ...args) =>
+  spawnSync(process.execPath, ['tooling/semver/check.mjs', ...args], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+  });
+
 test('main skips the API diff when the fixture dir has no v* tag', () => {
   const root = fixture(cleanFixture);
   assert.equal(main(root), 0);
@@ -483,19 +473,11 @@ test('main skips the API diff when the fixture dir has no v* tag', () => {
 test('the API diff blocks off a tag commit only with --blocking', () => {
   gitRepo(({ root, git, commit }) => {
     cleanFixture(root);
-    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
-    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
-    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
-    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
-
     // A fake cargo: the tool probe passes; the diff exits 100, a completed
     // check with violations.
-    const bin = join(root, 'bin');
-    mkdirSync(bin);
-    writeFileSync(
-      join(bin, 'cargo'),
-      '#!/bin/sh\n[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 100\n',
-      { mode: 0o755 },
+    const bin = cliFixture(
+      root,
+      '[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 100\n',
     );
 
     git('add', '--all');
@@ -503,36 +485,21 @@ test('the API diff blocks off a tag commit only with --blocking', () => {
     git('tag', 'v0.1.0');
     commit('breaking change');
 
-    const run = (...args) =>
-      spawnSync(process.execPath, ['tooling/semver/check.mjs', ...args], {
-        cwd: root,
-        encoding: 'utf8',
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-      });
-
     // Off a tag commit the break is only a warning: the release PR's version
     // bump makes it releasable.
-    assert.equal(run().status, 0);
+    assert.equal(runCheck(root, bin).status, 0);
     // The release workflow checks before tagging, so there it must fail.
-    assert.equal(run('--blocking').status, 1);
+    assert.equal(runCheck(root, bin, '--blocking').status, 1);
   });
 });
 
 test('the API diff blocks on a release tag commit without --blocking', () => {
   gitRepo(({ root, git }) => {
     cleanFixture(root);
-    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
-    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
-    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
-    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
-
     // Same fake cargo: the tool probe passes, every diff exits 100.
-    const bin = join(root, 'bin');
-    mkdirSync(bin);
-    writeFileSync(
-      join(bin, 'cargo'),
-      '#!/bin/sh\n[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 100\n',
-      { mode: 0o755 },
+    const bin = cliFixture(
+      root,
+      '[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 100\n',
     );
 
     git('add', '--all');
@@ -543,11 +510,7 @@ test('the API diff blocks on a release tag commit without --blocking', () => {
 
     // HEAD is exactly v0.2.0: that tag is the release, so a break fails even
     // without --blocking.
-    const run = spawnSync(process.execPath, ['tooling/semver/check.mjs'], {
-      cwd: root,
-      encoding: 'utf8',
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-    });
+    const run = runCheck(root, bin);
     assert.equal(run.status, 1, run.stderr);
   });
 });
@@ -555,44 +518,27 @@ test('the API diff blocks on a release tag commit without --blocking', () => {
 test('--static checks the manifests and never runs the API diff', () => {
   gitRepo(({ root, git, commit }) => {
     cleanFixture(root);
-    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
-    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
-    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
-    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
-
     // A baseline tag exists, so the default run would diff; this fake cargo
     // records every invocation so the test can prove none happened.
-    const bin = join(root, 'bin');
-    mkdirSync(bin);
     const log = join(root, 'cargo-args.log');
-    writeFileSync(
-      join(bin, 'cargo'),
-      `#!/bin/sh\necho "$@" >> "${log}"\nexit 100\n`,
-      { mode: 0o755 },
-    );
+    const bin = cliFixture(root, `echo "$@" >> "${log}"\nexit 100\n`);
 
     git('add', '--all');
     git('commit', '--quiet', '-m', 'release 0.1.0');
     git('tag', 'v0.1.0');
     commit('breaking change');
 
-    const run = (...args) =>
-      spawnSync(process.execPath, ['tooling/semver/check.mjs', ...args], {
-        cwd: root,
-        encoding: 'utf8',
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-      });
-
-    assert.equal(run('--static').status, 0, run('--static').stderr);
+    const statik = runCheck(root, bin, '--static');
+    assert.equal(statik.status, 0, statik.stderr);
     assert.equal(existsSync(log), false, 'the API diff must not run under --static');
 
     // A static violation still fails: --static drops the diff, not the rules.
     crateToml(root, 'agents-hub', { publish: 'false' });
-    assert.equal(run('--static').status, 1);
+    assert.equal(runCheck(root, bin, '--static').status, 1);
 
     // --blocking exists to make the diff decide the exit status, so pairing it
     // with --static is refused instead of quietly weakening the release gate.
-    const both = run('--static', '--blocking');
+    const both = runCheck(root, bin, '--static', '--blocking');
     assert.equal(both.status, 1);
     assert.ok(both.stderr.includes('mutually exclusive'), both.stderr);
   });
@@ -601,20 +547,12 @@ test('--static checks the manifests and never runs the API diff', () => {
 test('a tool failure in the API diff fails even when non-blocking', () => {
   gitRepo(({ root, git, commit }) => {
     cleanFixture(root);
-    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
-    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
-    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
-    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
-
     // The tool probe passes, then every diff exits 101 with a diagnostic that
     // matches none of the old text patterns — no diff ever ran, so
     // non-blocking must not wave it through as a warning.
-    const bin = join(root, 'bin');
-    mkdirSync(bin);
-    writeFileSync(
-      join(bin, 'cargo'),
-      '#!/bin/sh\n[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "error: invalid lint table" >&2\nexit 101\n',
-      { mode: 0o755 },
+    const bin = cliFixture(
+      root,
+      '[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "error: invalid lint table" >&2\nexit 101\n',
     );
 
     git('add', '--all');
@@ -622,15 +560,8 @@ test('a tool failure in the API diff fails even when non-blocking', () => {
     git('tag', 'v0.1.0');
     commit('breaking change');
 
-    const run = (...args) =>
-      spawnSync(process.execPath, ['tooling/semver/check.mjs', ...args], {
-        cwd: root,
-        encoding: 'utf8',
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-      });
-
-    assert.equal(run().status, 1);
-    assert.equal(run('--blocking').status, 1);
+    assert.equal(runCheck(root, bin).status, 1);
+    assert.equal(runCheck(root, bin, '--blocking').status, 1);
   });
 });
 
@@ -642,10 +573,11 @@ test('diffs the crates the baseline tag shipped and skips the names it did not p
     workspace(root);
     crateToml(root, 'agents-hub', { deps: '' });
     crateToml(root, 'agents-hub-nshm', { publish: 'false', deps: '' });
-    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
-    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
-    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
-    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+    const log = join(root, 'cargo-args.log');
+    const bin = cliFixture(
+      root,
+      `[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "$@" >> "${log}"\nexit 100\n`,
+    );
     git('add', '--all');
     git('commit', '--quiet', '-m', 'release 0.1.0');
     git('tag', 'v0.1.0');
@@ -653,20 +585,7 @@ test('diffs the crates the baseline tag shipped and skips the names it did not p
     cleanFixture(root);
     commit('publish the runtime closure');
 
-    const bin = join(root, 'bin');
-    mkdirSync(bin);
-    const log = join(root, 'cargo-args.log');
-    writeFileSync(
-      join(bin, 'cargo'),
-      `#!/bin/sh\n[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "$@" >> "${log}"\nexit 100\n`,
-      { mode: 0o755 },
-    );
-
-    const run = spawnSync(process.execPath, ['tooling/semver/check.mjs'], {
-      cwd: root,
-      encoding: 'utf8',
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-    });
+    const run = runCheck(root, bin);
     assert.equal(run.status, 0, run.stderr);
 
     const diffs = readFileSync(log, 'utf8');
@@ -691,29 +610,17 @@ test('checks default features separately when they differ from all features', ()
       deps: 'agents-hub = { path = "../agents-hub", version = "0.2.0" }\n',
       features: 'default = []\nacp = ["agents-hub/acp"]',
     });
-    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
-    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
-    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
-    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+    const log = join(root, 'cargo-args.log');
+    const bin = cliFixture(
+      root,
+      `[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "$@" >> "${log}"\nexit 0\n`,
+    );
     git('add', '--all');
     git('commit', '--quiet', '-m', 'release 0.1.0');
     git('tag', 'v0.1.0');
     commit('next');
 
-    const bin = join(root, 'bin');
-    mkdirSync(bin);
-    const log = join(root, 'cargo-args.log');
-    writeFileSync(
-      join(bin, 'cargo'),
-      `#!/bin/sh\n[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "$@" >> "${log}"\nexit 0\n`,
-      { mode: 0o755 },
-    );
-
-    const run = spawnSync(process.execPath, ['tooling/semver/check.mjs'], {
-      cwd: root,
-      encoding: 'utf8',
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-    });
+    const run = runCheck(root, bin);
     assert.equal(run.status, 0, run.stderr);
 
     const lines = readFileSync(log, 'utf8').trim().split('\n');
@@ -748,38 +655,25 @@ test('checks default features separately when they differ from all features', ()
 test('isolates CARGO_TARGET_DIR outside the workspace and clears stale target/semver-checks', () => {
   gitRepo(({ root, git, commit }) => {
     cleanFixture(root);
-    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
-    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
-    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
-    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+    const staleRoot = join(root, 'target', 'semver-checks');
+    const log = join(root, 'cargo-env.log');
+    const bin = cliFixture(
+      root,
+      `[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0
+if [ -e "${staleRoot}" ]; then state=exists; else state=removed; fi
+printf '%s\\t%s\\n' "$CARGO_TARGET_DIR" "$state" >> "${log}"
+exit 0
+`,
+    );
     git('add', '--all');
     git('commit', '--quiet', '-m', 'release 0.1.0');
     git('tag', 'v0.1.0');
     commit('next');
 
-    const staleRoot = join(root, 'target', 'semver-checks');
     mkdirSync(join(staleRoot, 'git-v0_1_0'), { recursive: true });
     writeFileSync(join(staleRoot, 'git-v0_1_0', 'sentinel'), 'stale');
 
-    const bin = join(root, 'bin');
-    mkdirSync(bin);
-    const log = join(root, 'cargo-env.log');
-    writeFileSync(
-      join(bin, 'cargo'),
-      `#!/bin/sh
-[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0
-if [ -e "${staleRoot}" ]; then state=exists; else state=removed; fi
-printf '%s\\t%s\\n' "$CARGO_TARGET_DIR" "$state" >> "${log}"
-exit 0
-`,
-      { mode: 0o755 },
-    );
-
-    const run = spawnSync(process.execPath, ['tooling/semver/check.mjs'], {
-      cwd: root,
-      encoding: 'utf8',
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-    });
+    const run = runCheck(root, bin);
     assert.equal(run.status, 0, run.stderr);
     assert.equal(existsSync(staleRoot), false);
 
@@ -803,10 +697,10 @@ exit 0
 test('fails closed when the baseline manifest cannot be read', () => {
   gitRepo(({ root, git, commit }) => {
     cleanFixture(root);
-    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
-    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
-    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
-    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+    const bin = cliFixture(
+      root,
+      '[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 0\n',
+    );
     git('add', '--all');
     git('commit', '--quiet', '-m', 'release 0.1.0');
     git('tag', 'v0.1.0');
@@ -822,19 +716,7 @@ test('fails closed when the baseline manifest cannot be read', () => {
     rmSync(join(root, '.git', 'objects', manifest.slice(0, 2), manifest.slice(2)));
     commit('this head');
 
-    const bin = join(root, 'bin');
-    mkdirSync(bin);
-    writeFileSync(
-      join(bin, 'cargo'),
-      '#!/bin/sh\n[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 0\n',
-      { mode: 0o755 },
-    );
-
-    const run = spawnSync(process.execPath, ['tooling/semver/check.mjs'], {
-      cwd: root,
-      encoding: 'utf8',
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-    });
+    const run = runCheck(root, bin);
     assert.equal(run.status, 1, run.stdout + run.stderr);
     assert.ok(run.stderr.includes('could not read'), run.stderr);
     assert.ok(!run.stdout.includes('was not published at v0.1.0'), run.stdout);

@@ -144,32 +144,23 @@ test('a source renamed into a documentation path is false', (t) => {
   assert.equal(result.stdout, 'false\n');
 });
 
-test('a documentation file renamed into a source path is false', (t) => {
-  const s = withCode(t);
-  s.write('.agents/guide.md');
-  s.git('add', '--all');
-  s.git('commit', '--quiet', '-m', 'docs');
-  const base = s.git('rev-parse', 'HEAD');
-  s.git('mv', '.agents/guide.md', 'crates/guide.rs');
-  const head = s.commit('rename into source');
+test('a documentation rename is true only when it stays documentation', (t) => {
+  for (const [destination, expected] of [
+    ['crates/guide.rs', 'false'],
+    ['.agents/handbook.md', 'true'],
+  ]) {
+    const s = withCode(t);
+    s.write('.agents/guide.md');
+    s.git('add', '--all');
+    s.git('commit', '--quiet', '-m', 'docs');
+    const base = s.git('rev-parse', 'HEAD');
+    s.git('mv', '.agents/guide.md', destination);
+    const head = s.commit(`rename to ${destination}`);
 
-  const result = s.run([base, head]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'false\n');
-});
-
-test('a documentation file renamed within documentation is true', (t) => {
-  const s = withCode(t);
-  s.write('.agents/guide.md');
-  s.git('add', '--all');
-  s.git('commit', '--quiet', '-m', 'docs');
-  const base = s.git('rev-parse', 'HEAD');
-  s.git('mv', '.agents/guide.md', '.agents/handbook.md');
-  const head = s.commit('rename in docs');
-
-  const result = s.run([base, head]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'true\n');
+    const result = s.run([base, head]);
+    assert.equal(result.status, 0, `${destination}: ${result.stderr}`);
+    assert.equal(result.stdout, `${expected}\n`, destination);
+  }
 });
 
 test('an empty change is false', (t) => {
