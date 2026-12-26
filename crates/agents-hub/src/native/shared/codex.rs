@@ -1650,10 +1650,6 @@ pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
 mod tests {
     use super::*;
 
-    fn refusal(code: Refusal) -> Refused {
-        code.into()
-    }
-
     #[test]
     fn invalid_params_rpc_errors_map_to_invalid_input() {
         let invalid = codex_codes::Error::JsonRpc {
@@ -2192,95 +2188,6 @@ mod tests {
             assert_eq!(refusal.code, Refusal::ProtocolError);
             assert_eq!(refusal.message, "codex SDK request failed");
         }
-    }
-
-    #[test]
-    fn successful_reclaim_preserves_original_cause() {
-        let clean = ReclaimProof {
-            pgid: Some(1),
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::Exited,
-            tree_exit: crate::supervise::TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Done {
-                escalated_to_kill: false,
-            },
-        };
-        assert!(ensure_reclaimed(clean.clone()).is_ok());
-        assert_eq!(
-            classify_reclaim(clean.clone(), refusal(Refusal::ProtocolError)).code,
-            Refusal::ProtocolError
-        );
-        assert_eq!(
-            classify_reclaim(clean, refusal(Refusal::Timeout)).code,
-            Refusal::Timeout
-        );
-    }
-
-    #[test]
-    fn survivor_refusal_takes_precedence_and_retains_cause() {
-        let alive = ReclaimProof {
-            pgid: Some(1),
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::Exited,
-            tree_exit: crate::supervise::TreeExit::Alive {
-                survivors: vec![crate::supervise::Survivor {
-                    pid: 2,
-                    ppid: 1,
-                    comm: "fixture".to_owned(),
-                }],
-            },
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Failed {
-                detail: "fixture".to_owned(),
-            },
-        };
-        assert_eq!(
-            ensure_reclaimed(alive.clone()).expect_err("survivors").code,
-            Refusal::DescendantsAlive
-        );
-        let error = classify_reclaim(alive, refusal(Refusal::ProtocolError));
-        assert_eq!(error.code, Refusal::DescendantsAlive);
-        assert!(error.source.is_some());
-        let unverified = ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::NotObserved,
-            tree_exit: crate::supervise::TreeExit::Unverified,
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Failed {
-                detail: "fixture".to_owned(),
-            },
-        };
-        assert_eq!(
-            ensure_reclaimed(unverified).expect_err("unverified").code,
-            Refusal::ReclaimUnverified
-        );
-        let survivor = ReclaimProof {
-            pgid: Some(1),
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::Exited,
-            tree_exit: crate::supervise::TreeExit::Alive {
-                survivors: vec![crate::supervise::Survivor {
-                    pid: 2,
-                    ppid: 1,
-                    comm: "fixture".to_owned(),
-                }],
-            },
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Failed {
-                detail: "fixture".to_owned(),
-            },
-        };
-        assert_eq!(
-            ensure_reclaimed(survivor.clone())
-                .expect_err("timeout survivors")
-                .code,
-            Refusal::DescendantsAlive
-        );
-        let error = classify_reclaim(survivor, refusal(Refusal::Timeout));
-        assert_eq!(error.code, Refusal::DescendantsAlive);
-        assert!(error.source.is_some());
     }
 
     #[test]

@@ -1,8 +1,12 @@
 //! Public manifest schema, normalization and override tests.
 
 use agents_hub::discovery::Discovery;
-use agents_hub::manifest::{Entry, Manifest, ManifestError, Overrides, resolve};
-use agents_hub::{CatalogBinding, CatalogSource, ProfileBinding, Sdk, SessionProfile, Transport};
+use agents_hub::manifest::{
+    CatalogParser, CliRecipe, Entry, Manifest, ManifestError, Overrides, resolve,
+};
+use agents_hub::{
+    CatalogBinding, CatalogSource, ProfileBinding, ProviderKind, Sdk, SessionProfile, Transport,
+};
 use serde_json::json;
 
 fn three_entries() -> Manifest {
@@ -648,6 +652,7 @@ fn builtin_manifest_v2_pins_catalogs_and_omp_routes() {
         ("codex", "agentic", CatalogSource::CodexModelList),
         ("kimi", "agentic", CatalogSource::KimiProviderList),
         ("opencode", "agentic", CatalogSource::OpencodeModels),
+        ("dsh", "agentic", CatalogSource::DshDumpConfig),
     ] {
         assert_eq!(
             entry(id).catalog,
@@ -655,6 +660,38 @@ fn builtin_manifest_v2_pins_catalogs_and_omp_routes() {
             "{id}"
         );
     }
+    for id in ["cursor-agent", "qodercli", "agy"] {
+        let catalog = entry(id).catalog.as_ref().expect("cli recipe catalog");
+        assert_eq!(catalog.source, CatalogSource::CliRecipe, "{id}");
+        assert_eq!(catalog.binding, "agentic", "{id}");
+        assert!(!catalog.recipes.is_empty(), "{id}");
+    }
+    assert_eq!(
+        entry("pi").catalog,
+        Some(
+            CatalogBinding::new("agentic".to_owned(), CatalogSource::PiRpcAvailableModels)
+                .with_recipes(vec![
+                    CliRecipe::new(
+                        vec!["--list-models".to_owned()],
+                        CatalogParser::PiListModels,
+                    )
+                    .with_auth_error_markers(vec![
+                        "not logged in".to_owned(),
+                        "not authenticated".to_owned(),
+                        "authentication required".to_owned(),
+                    ])
+                ])
+        )
+    );
+    assert_eq!(
+        entry("cursor-agent")
+            .catalog
+            .as_ref()
+            .expect("cursor catalog")
+            .recipes[0]
+            .provider_kind,
+        ProviderKind::HostManaged
+    );
 }
 
 #[test]

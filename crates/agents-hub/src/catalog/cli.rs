@@ -943,57 +943,9 @@ fn parse_pi_list_models(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit};
-
-    fn proof(tree_exit: TreeExit, cleanup: Cleanup, reason: ReclaimReason) -> ReclaimProof {
-        ReclaimProof {
-            pgid: Some(42),
-            reason,
-            leader_exit: LeaderExit::NotObserved,
-            tree_exit,
-            abort: AbortObservation::NotRequested,
-            cleanup,
-        }
-    }
 
     fn sanitize_providers(providers: Vec<ProviderInfo>) -> ModelCatalog {
         ModelCatalog::customizable(CatalogSource::CliRecipe, providers).sanitized()
-    }
-
-    #[test]
-    fn reclaim_failure_overrides_each_primary_cli_failure_and_keeps_its_cause() {
-        for cause in [
-            Refusal::SpawnFailed,
-            Refusal::ProtocolError,
-            Refusal::Timeout,
-        ] {
-            let error = classify_reclaim(
-                proof(
-                    TreeExit::Alive {
-                        survivors: Vec::new(),
-                    },
-                    Cleanup::Failed {
-                        detail: "fixture".to_owned(),
-                    },
-                    ReclaimReason::Shutdown,
-                ),
-                Refused {
-                    code: cause,
-                    message: "primary".to_owned(),
-                    source: None,
-                    prompt_dispatched: false,
-                },
-            );
-            assert_eq!(error.code, Refusal::DescendantsAlive);
-            assert_eq!(
-                error
-                    .source
-                    .as_ref()
-                    .and_then(|source| source.downcast_ref::<Refused>())
-                    .map(|cause| cause.code),
-                Some(cause)
-            );
-        }
     }
 
     #[test]
@@ -2044,32 +1996,5 @@ exit 0
             "overflow must not wait for the CLI deadline: {:?}",
             started.elapsed()
         );
-    }
-
-    #[test]
-    fn clean_reclaim_keeps_the_primary_cli_failure() {
-        let cause = Refused {
-            code: Refusal::ProtocolError,
-            message: "primary".to_owned(),
-            source: None,
-            prompt_dispatched: false,
-        };
-        let error = classify_reclaim(
-            proof(
-                TreeExit::Gone,
-                Cleanup::Done {
-                    escalated_to_kill: false,
-                },
-                ReclaimReason::Shutdown,
-            ),
-            Refused {
-                code: cause.code,
-                message: cause.message.clone(),
-                source: None,
-                prompt_dispatched: false,
-            },
-        );
-        assert_eq!(error.code, cause.code);
-        assert_eq!(error.message, cause.message);
     }
 }

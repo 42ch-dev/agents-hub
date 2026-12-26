@@ -2141,50 +2141,6 @@ mod tests {
         assert_eq!(collision.code, Refusal::InvalidInput);
     }
 
-    #[test]
-    fn transport_args_returns_variant_launch_args() {
-        let args = vec!["--mode".to_owned(), "acp".to_owned()];
-        assert_eq!(
-            Transport::Acp { args: args.clone() }.args(),
-            args.as_slice()
-        );
-        assert_eq!(
-            Transport::NativeSdk {
-                sdk: Sdk::Codex,
-                args: args.clone()
-            }
-            .args(),
-            args.as_slice()
-        );
-        assert_eq!(
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: args.clone()
-            }
-            .args(),
-            args.as_slice()
-        );
-        assert_eq!(
-            Transport::Headless {
-                protocol: "omp-headless".to_owned(),
-                args: args.clone()
-            }
-            .args(),
-            args.as_slice()
-        );
-    }
-
-    #[tokio::test]
-    async fn driver_list_models_defaults_to_unsupported() {
-        let runtime = RuntimeHandle::mint();
-        let registry = RuntimeRegistry::new();
-        let refused = StubDriver
-            .list_models(&runtime, &registry)
-            .await
-            .expect_err("default list_models refuses");
-        assert_eq!(refused.code, Refusal::Unsupported);
-    }
-
     struct ProfileStub {
         declared: super::super::Capabilities,
         pure_reasoning: PureReasoningSupport,
@@ -2720,6 +2676,13 @@ mod tests {
     async fn driver_and_session_default_methods_are_honest() {
         assert!(!StubDriver.advertises_session_models());
         assert!(!StubDriver.protocol_has_no_listing());
+        let runtime = RuntimeHandle::mint();
+        let registry = RuntimeRegistry::new();
+        let refused = StubDriver
+            .list_models(&runtime, &registry)
+            .await
+            .expect_err("default list_models refuses");
+        assert_eq!(refused.code, Refusal::Unsupported);
 
         let session = DefaultSession;
         assert_eq!(

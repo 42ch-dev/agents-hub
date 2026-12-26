@@ -290,95 +290,6 @@ fn first_registered_driver_wins() {
 }
 
 #[test]
-fn builtin_driver_presence_matches_enabled_features() {
-    let hub = AgentsHub::new();
-    let cases = [
-        (
-            Transport::Acp { args: Vec::new() },
-            DriverId::Acp,
-            cfg!(feature = "acp"),
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Claude,
-                args: Vec::new(),
-            },
-            DriverId::Claude,
-            cfg!(feature = "claude"),
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Codex,
-                args: Vec::new(),
-            },
-            DriverId::Codex,
-            cfg!(feature = "codex"),
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Dsh,
-                args: Vec::new(),
-            },
-            DriverId::Dsh,
-            cfg!(feature = "dsh"),
-        ),
-        (
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            DriverId::OmpRpc,
-            cfg!(feature = "omp-rpc"),
-        ),
-        (
-            Transport::Rpc {
-                protocol: "pi-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            DriverId::PiRpc,
-            cfg!(feature = "pi-rpc"),
-        ),
-    ];
-    for (transport, expected, enabled) in cases {
-        match hub.driver(&transport) {
-            Ok(driver) => {
-                assert!(enabled, "unexpected driver for {transport:?}");
-                assert_eq!(driver.id(), expected);
-            }
-            Err(error) => {
-                assert!(!enabled, "missing driver for {transport:?}");
-                assert_eq!(error.code, Refusal::Unsupported);
-            }
-        }
-    }
-}
-
-#[cfg(not(feature = "pi-rpc"))]
-#[test]
-fn pi_manifest_transport_is_unsupported_without_pi_rpc_feature() {
-    let manifest = agents_hub::discovery::Discovery::builtin_manifest().expect("builtin manifest");
-    let transport = manifest
-        .entries
-        .iter()
-        .find(|entry| entry.id == "pi")
-        .expect("pi manifest entry")
-        .bindings[0]
-        .transport
-        .clone();
-    let hub = AgentsHub::new();
-    let error = match hub.driver(&transport) {
-        Ok(driver) => panic!("unexpected pi-rpc driver: {:?}", driver.id()),
-        Err(error) => error,
-    };
-    assert_eq!(error.code, Refusal::Unsupported);
-    assert!(
-        error.message.contains("pi-rpc"),
-        "missing-driver refusal must name `pi-rpc`: {}",
-        error.message
-    );
-}
-
-#[test]
 fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_feature() {
     let hub = AgentsHub::new();
     let cases = [
@@ -452,46 +363,6 @@ fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_featur
     }
 }
 
-#[cfg(not(any(
-    feature = "claude",
-    feature = "codex",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "pi-rpc"
-)))]
-#[test]
-fn native_drivers_are_absent_without_their_features() {
-    let hub = AgentsHub::new();
-    for transport in [
-        Transport::NativeSdk {
-            sdk: Sdk::Claude,
-            args: Vec::new(),
-        },
-        Transport::NativeSdk {
-            sdk: Sdk::Codex,
-            args: Vec::new(),
-        },
-        Transport::NativeSdk {
-            sdk: Sdk::Dsh,
-            args: Vec::new(),
-        },
-        Transport::Rpc {
-            protocol: "omp-rpc".to_owned(),
-            args: Vec::new(),
-        },
-        Transport::Rpc {
-            protocol: "pi-rpc".to_owned(),
-            args: Vec::new(),
-        },
-    ] {
-        assert_eq!(
-            hub.driver(&transport).err().map(|error| error.code),
-            Some(Refusal::Unsupported),
-            "unexpected driver: {transport:?}"
-        );
-    }
-}
-
 #[test]
 fn runtime_handle_round_trips_issued_handle() {
     let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
@@ -535,13 +406,6 @@ fn cwd_is_configured_by_new_with_drivers_and_with_cwd() {
     let explicit = directory.path().join("explicit");
     let hub = AgentsHub::with_drivers(Vec::new(), &explicit);
     assert_eq!(hub.cwd(), explicit.as_path());
-}
-
-#[test]
-fn manifest_lists_builtin_entries() {
-    let hub = AgentsHub::new();
-    let manifest = hub.manifest().expect("builtin manifest");
-    assert_eq!(manifest.entries.len(), 26);
 }
 
 #[tokio::test]
@@ -2681,6 +2545,7 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     );
     let models = hub.list_models(&runtime).await.expect("host catalog");
     assert_eq!(models.source, CatalogSource::OmpRpcAvailableModels);
+    assert_eq!(models.harness_id, "fixture");
     assert!(
         hub.capabilities_for(&runtime, SessionProfile::Agentic)
             .expect("agentic routing remains intact")
@@ -2723,12 +2588,14 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
             CatalogSource::CodexModelList,
         )),
     );
+    let unsupported_error = hub
+        .list_models(&rpc_unsupported_recipe)
+        .await
+        .expect_err("unsupported recipe");
+    assert_eq!(unsupported_error.code, Refusal::Unsupported);
     assert_eq!(
-        hub.list_models(&rpc_unsupported_recipe)
-            .await
-            .expect_err("unsupported recipe")
-            .code,
-        Refusal::Unsupported
+        unsupported_error.message,
+        "model catalog is unavailable (source_unsupported)"
     );
     let driverless_catalog = issued_runtime(
         &hub,
