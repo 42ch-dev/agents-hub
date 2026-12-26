@@ -869,6 +869,13 @@ const PERMISSION_MODE_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::PermissionMode, Default, "default"),
 ];
 
+const SANDBOX_POLICY_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::SandboxPolicy, HostDefault, "host_default"),
+    string_member!(agents_hub::SandboxPolicy, ReadOnly, "read_only"),
+    string_member!(agents_hub::SandboxPolicy, WorkspaceWrite, "workspace_write"),
+    string_member!(agents_hub::SandboxPolicy, FullAccess, "full_access"),
+];
+
 const CAPABILITY_SUPPORT_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::CapabilitySupport, Supported, "supported"),
     string_member!(
@@ -1388,11 +1395,21 @@ const PAIRS: &[Pair] = &[
                 ProbeFailed,
                 "probeFailed: (string)[]"
             ),
+            type_field!(
+                agents_hub_nshm::DiscoveryFailureView,
+                DiscoveryFailureView,
+                "probeFailedReasons: (DiscoveryFailureView)[]"
+            ),
             variant_field!(
                 agents_hub::discovery::Discovered,
                 Discovered,
                 UntrustedFile,
                 "untrusted: (string)[]"
+            ),
+            type_field!(
+                agents_hub_nshm::DiscoveryFailureView,
+                DiscoveryFailureView,
+                "untrustedReasons: (DiscoveryFailureView)[]"
             ),
             type_field!(
                 agents_hub::Adaptation,
@@ -1746,6 +1763,63 @@ const PAIRS: &[Pair] = &[
         ],
     ),
     Pair::string_union("PermissionMode", "PermissionMode", PERMISSION_MODE_MEMBERS),
+    Pair::string_union("SandboxPolicy", "SandboxPolicyView", SANDBOX_POLICY_MEMBERS),
+    Pair::tagged_union(
+        "ContentBlock",
+        "ContentBlockView",
+        &[
+            tagged_variant!(
+                agents_hub::ContentBlock,
+                Text,
+                "text",
+                &[payload_field!(
+                    agents_hub::ContentBlock,
+                    Text,
+                    text,
+                    "text: string"
+                )]
+            ),
+            tagged_variant!(
+                agents_hub::ContentBlock,
+                ImageBase64,
+                "image_base64",
+                &[
+                    payload_field!(
+                        agents_hub::ContentBlock,
+                        ImageBase64,
+                        media_type,
+                        "mediaType: string"
+                    ),
+                    payload_field!(agents_hub::ContentBlock, ImageBase64, data, "data: string"),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::ContentBlock,
+                ImagePath,
+                "image_path",
+                &[payload_field!(
+                    agents_hub::ContentBlock,
+                    ImagePath,
+                    path,
+                    "path: string"
+                )]
+            ),
+            tagged_variant!(
+                agents_hub::ContentBlock,
+                FileRef,
+                "file_ref",
+                &[
+                    payload_field!(agents_hub::ContentBlock, FileRef, path, "path: string"),
+                    payload_field!(
+                        agents_hub::ContentBlock,
+                        FileRef,
+                        mime_type,
+                        "mimeType?: string | null"
+                    ),
+                ]
+            ),
+        ],
+    ),
     Pair::dto(
         "ModelSelection",
         "ModelSelectionView",
@@ -1808,6 +1882,26 @@ const PAIRS: &[Pair] = &[
                 mcp_servers,
                 "mcpServers?: (McpServerView)[] | null"
             ),
+            field!(
+                agents_hub_nshm::ContractView,
+                sandbox_policy,
+                "sandboxPolicy?: SandboxPolicyView | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
+                instructions,
+                "instructions?: string | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
+                max_turns,
+                "maxTurns?: number | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
+                env,
+                "env?: (EnvVarView)[] | null"
+            ),
         ],
     ),
     Pair::dto(
@@ -1859,6 +1953,12 @@ const PAIRS: &[Pair] = &[
                 &[
                     field!(agents_hub::McpServer, name, "name: string"),
                     payload_field!(agents_hub::McpTransport, Http, url, "url: string"),
+                    payload_field!(
+                        agents_hub::McpTransport,
+                        Http,
+                        header_env_keys,
+                        "headerEnvKeys?: (string)[]"
+                    ),
                 ]
             ),
             tagged_variant!(
@@ -1868,6 +1968,12 @@ const PAIRS: &[Pair] = &[
                 &[
                     field!(agents_hub::McpServer, name, "name: string"),
                     payload_field!(agents_hub::McpTransport, Sse, url, "url: string"),
+                    payload_field!(
+                        agents_hub::McpTransport,
+                        Sse,
+                        header_env_keys,
+                        "headerEnvKeys?: (string)[]"
+                    ),
                 ]
             ),
         ],
@@ -1912,6 +2018,11 @@ const PAIRS: &[Pair] = &[
                 agents_hub_nshm::TurnRequestView,
                 instructions,
                 "instructions?: string | null"
+            ),
+            field!(
+                agents_hub_nshm::TurnRequestView,
+                attachments,
+                "attachments?: (ContentBlockView)[]"
             ),
         ],
     ),
@@ -1979,6 +2090,16 @@ const PAIRS: &[Pair] = &[
         "Session::capabilities",
         "Session::capabilities",
         "capabilities(): CapabilityView",
+    ),
+    Pair::method(
+        "Session::resume_token",
+        "Session::resumeToken",
+        "resumeToken(): string | null",
+    ),
+    Pair::method(
+        "Session::steer",
+        "Session::steer",
+        "steer(prompt: string): Promise<void>",
     ),
     Pair::method(
         "Session::set_model",
@@ -2233,24 +2354,8 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust HITL approval request; NSHM exposes no approval callbacks",
     ),
     (
-        "ContentBlock",
-        "Rust multimodal content block; NSHM turn requests stay plain text",
-    ),
-    (
-        "SandboxPolicy",
-        "Rust sandbox policy contract; NSHM exposes no sandbox policy field",
-    ),
-    (
         "Session::prompt_dispatched",
         "Rust session dispatch-state accessor; NSHM reports promptDispatched on refusals",
-    ),
-    (
-        "Session::resume_token",
-        "Rust session resume-token accessor; NSHM session contract has no resume token field",
-    ),
-    (
-        "Session::steer",
-        "Rust mid-turn steering method; NSHM session exposes no steer method",
     ),
 ];
 
@@ -2283,6 +2388,18 @@ const NSHM_ONLY: &[(&str, &str)] = &[
     (
         "RunOnceResultView",
         "NSHM result wrapper pairing TurnOutcomeView and ReclaimProofView returned by runOnce",
+    ),
+    (
+        "EnvVarView",
+        "NSHM environment overlay entry with redacted Debug output; kernel stores (String, String) pairs",
+    ),
+    (
+        "DiscoveryFailureReason",
+        "NSHM sanitized discovery failure reason category without kernel counterpart",
+    ),
+    (
+        "DiscoveryFailureView",
+        "NSHM sanitized discovery failure entry keyed by manifest entry id",
     ),
 ];
 
@@ -3058,11 +3175,39 @@ fn rust_projection_sources_are_anchored() {
         let _: &agents_hub::SessionProfile = &options.profile;
         let _: &Option<String> = &options.binding;
         let _: &agents_hub::PermissionMode = &options.permission_mode;
+        let _: &agents_hub::SandboxPolicy = &options.sandbox_policy;
+        let _: &Option<String> = &options.instructions;
+        let _: &Option<u32> = &options.max_turns;
+        let _: &Vec<(String, String)> = &options.env;
         let _: &std::path::PathBuf = &options.cwd;
         let _: &Option<std::time::Duration> = &options.timeout;
         let _: &Option<agents_hub::ModelSelection> = &options.model;
         let _: &Option<String> = &options.resume;
         let _: &Vec<agents_hub::McpServer> = &options.mcp_servers;
+    };
+    let _ = |request: &agents_hub::TurnRequest| match request {
+        agents_hub::TurnRequest::Multimodal { content } => {
+            let _: &Vec<agents_hub::ContentBlock> = content;
+        }
+        agents_hub::TurnRequest::Agentic { prompt } => {
+            let _: &String = prompt;
+        }
+        _ => {}
+    };
+    let _ = |block: &agents_hub::ContentBlock| match block {
+        agents_hub::ContentBlock::Text { text } => {
+            let _: &String = text;
+        }
+        agents_hub::ContentBlock::ImageBase64 { media_type, data } => {
+            let _: (&String, &String) = (media_type, data);
+        }
+        agents_hub::ContentBlock::ImagePath { path } => {
+            let _: &String = path;
+        }
+        agents_hub::ContentBlock::FileRef { path, mime_type } => {
+            let _: (&String, &Option<String>) = (path, mime_type);
+        }
+        _ => {}
     };
     let _ = |task: &agents_hub::StructuredShotTask| {
         let _: &String = &task.prompt;
@@ -3123,6 +3268,18 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<agents_hub_nshm::ModelSelectionView> = &view.model;
         let _: &Option<String> = &view.resume;
         let _: &Option<Vec<agents_hub_nshm::McpServerView>> = &view.mcp_servers;
+        let _: &Option<agents_hub_nshm::SandboxPolicyView> = &view.sandbox_policy;
+        let _: &Option<String> = &view.instructions;
+        let _: &Option<u32> = &view.max_turns;
+        let _: &Option<Vec<agents_hub_nshm::EnvVarView>> = &view.env;
+    };
+    let _: fn(agents_hub_nshm::SandboxPolicyView) -> agents_hub::SandboxPolicy =
+        agents_hub::SandboxPolicy::from;
+    let _: fn(agents_hub_nshm::ContentBlockView) -> agents_hub::ContentBlock =
+        agents_hub::ContentBlock::from;
+    let _ = |var: &agents_hub_nshm::EnvVarView| {
+        let _: &String = &var.key;
+        let _: &String = &var.value;
     };
     // McpServer/McpTransport -> McpServerView tagged union
     let _ = |server: &agents_hub::McpServer| {
@@ -3139,8 +3296,15 @@ fn rust_projection_sources_are_anchored() {
             let _: &Vec<String> = args;
             let _: &Vec<String> = env_keys;
         }
-        agents_hub::McpTransport::Http { url, .. } | agents_hub::McpTransport::Sse { url, .. } => {
-            let _: &String = url;
+        agents_hub::McpTransport::Http {
+            url,
+            header_env_keys,
+        }
+        | agents_hub::McpTransport::Sse {
+            url,
+            header_env_keys,
+        } => {
+            let _: (&String, &Vec<String>) = (url, header_env_keys);
         }
         _ => {}
     };
@@ -3153,9 +3317,17 @@ fn rust_projection_sources_are_anchored() {
         } => {
             let _: (&String, &String, &Vec<String>, &Vec<String>) = (name, program, args, env_keys);
         }
-        agents_hub_nshm::McpServerView::Http { name, url }
-        | agents_hub_nshm::McpServerView::Sse { name, url } => {
-            let _: (&String, &String) = (name, url);
+        agents_hub_nshm::McpServerView::Http {
+            name,
+            url,
+            header_env_keys,
+        }
+        | agents_hub_nshm::McpServerView::Sse {
+            name,
+            url,
+            header_env_keys,
+        } => {
+            let _: (&String, &String, &Vec<String>) = (name, url, header_env_keys);
         }
         _ => {}
     };
@@ -3167,6 +3339,22 @@ fn rust_projection_sources_are_anchored() {
         let _: &String = &view.prompt;
         let _: &Option<serde_json::Value> = &view.output_schema;
         let _: &Option<String> = &view.instructions;
+        let _: &Vec<agents_hub_nshm::ContentBlockView> = &view.attachments;
+    };
+    let _ = |block: &agents_hub_nshm::ContentBlockView| match block {
+        agents_hub_nshm::ContentBlockView::Text { text } => {
+            let _: &String = text;
+        }
+        agents_hub_nshm::ContentBlockView::ImageBase64 { media_type, data } => {
+            let _: (&String, &String) = (media_type, data);
+        }
+        agents_hub_nshm::ContentBlockView::ImagePath { path } => {
+            let _: &String = path;
+        }
+        agents_hub_nshm::ContentBlockView::FileRef { path, mime_type } => {
+            let _: (&String, &Option<String>) = (path, mime_type);
+        }
+        _ => {}
     };
     let _ = |view: &agents_hub_nshm::OpenOptions| {
         let _: &Option<String> = &view.cwd;

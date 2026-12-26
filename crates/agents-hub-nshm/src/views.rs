@@ -5,11 +5,12 @@ use agents_hub::{
     AdaptationReason as CoreAdaptationReason, AdaptationStatus as CoreAdaptationStatus,
     Capabilities, CapabilitySupportSet, CatalogReason as CoreCatalogReason,
     CatalogSource as CoreCatalogSource, CatalogTier as CoreCatalogTier, Cleanup as CoreCleanup,
-    ClientInfo, DriverId as CoreDriverId, LeaderExit as CoreLeaderExit, McpServer, McpTransport,
-    ModelCatalog, ModelInfo, ProfileBindingAdaptation, ProviderInfo,
+    ClientInfo, ContentBlock, DriverId as CoreDriverId, LeaderExit as CoreLeaderExit, McpServer,
+    McpTransport, ModelCatalog, ModelInfo, ProfileBindingAdaptation, ProviderInfo,
     ProviderKind as CoreProviderKind, PureReasoningSupport, ReclaimClass as CoreReclaimClass,
-    ReclaimProof, ReclaimReason as CoreReclaimReason, Refusal, SessionProfile,
-    StopReason as CoreStopReason, StructuredShotSupport, TreeExit as CoreTreeExit, TurnOutcome,
+    ReclaimProof, ReclaimReason as CoreReclaimReason, Refusal, SandboxPolicy as CoreSandboxPolicy,
+    SessionProfile, StopReason as CoreStopReason, StructuredShotSupport, TreeExit as CoreTreeExit,
+    TurnOutcome,
 };
 use nsh_core::element::{
     JsError, JsHost, JsIn, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes,
@@ -564,6 +565,103 @@ impl From<AcpAgentSpecView> for AcpAgentSpec {
     }
 }
 
+/// Stable sanitized category for a discovery failure reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum DiscoveryFailureReason {
+    /// The executable is writable by any user.
+    #[prop(rename = "world_writable")]
+    WorldWritable,
+    /// The executable is owned by a foreign user.
+    #[prop(rename = "foreign_owner")]
+    ForeignOwner,
+    /// A shebang line is empty, too long, non-UTF-8, relative or too deep.
+    #[prop(rename = "bad_shebang")]
+    BadShebang,
+    /// The executable has no execute permission bit.
+    #[prop(rename = "not_executable")]
+    NotExecutable,
+    /// The candidate is not a regular file.
+    #[prop(rename = "not_regular_file")]
+    NotRegularFile,
+    /// The platform has no executable trust rules.
+    #[prop(rename = "unsupported_platform")]
+    UnsupportedPlatform,
+    /// The candidate failed executable trust checks for another reason.
+    #[prop(rename = "untrusted_executable")]
+    UntrustedExecutable,
+    /// Every discovery probe batch failed.
+    #[prop(rename = "probe_batches_failed")]
+    ProbeBatchesFailed,
+    /// A discovery probe exceeded its deadline.
+    #[prop(rename = "probe_timeout")]
+    ProbeTimeout,
+    /// A discovery probe exited unsuccessfully.
+    #[prop(rename = "probe_exited")]
+    ProbeExited,
+    /// A discovery probe exceeded its output bound.
+    #[prop(rename = "probe_output_limit")]
+    ProbeOutputLimit,
+    /// A discovery probe could not start.
+    #[prop(rename = "probe_spawn_failed")]
+    ProbeSpawnFailed,
+    /// A discovery probe failed for another reason.
+    #[prop(rename = "probe_failed")]
+    ProbeFailed,
+}
+
+/// One sanitized discovery failure reason category keyed by manifest entry id.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct DiscoveryFailureView {
+    /// Canonical manifest entry id.
+    pub entry: String,
+    /// Stable sanitized failure reason category.
+    pub reason: DiscoveryFailureReason,
+}
+
+/// Maps a kernel untrusted-file detail string to a stable category without echoing it.
+pub(crate) fn untrusted_failure_reason(detail: &str) -> DiscoveryFailureReason {
+    let detail = detail.to_ascii_lowercase();
+    if detail.contains("world writable") {
+        DiscoveryFailureReason::WorldWritable
+    } else if detail.contains("foreign owner") {
+        DiscoveryFailureReason::ForeignOwner
+    } else if detail.contains("shebang") {
+        DiscoveryFailureReason::BadShebang
+    } else if detail.contains("not executable") {
+        DiscoveryFailureReason::NotExecutable
+    } else if detail.contains("not a regular file") {
+        DiscoveryFailureReason::NotRegularFile
+    } else if detail.contains("unsupported executable trust") {
+        DiscoveryFailureReason::UnsupportedPlatform
+    } else {
+        DiscoveryFailureReason::UntrustedExecutable
+    }
+}
+
+/// Maps a kernel probe-failure detail string to a stable category without echoing it.
+pub(crate) fn probe_failed_reason(detail: &str) -> DiscoveryFailureReason {
+    let detail = detail.to_ascii_lowercase();
+    if detail.contains("all discovery batches failed") {
+        DiscoveryFailureReason::ProbeBatchesFailed
+    } else if detail.contains("deadline")
+        || detail.contains("timed out")
+        || detail.contains("timeout")
+    {
+        DiscoveryFailureReason::ProbeTimeout
+    } else if detail.contains("stdout exceeded") {
+        DiscoveryFailureReason::ProbeOutputLimit
+    } else if detail.contains("exited with") {
+        DiscoveryFailureReason::ProbeExited
+    } else if detail.contains("spawn") || detail.contains("path merge") {
+        DiscoveryFailureReason::ProbeSpawnFailed
+    } else {
+        DiscoveryFailureReason::ProbeFailed
+    }
+}
+
 /// Opaque discovery facts; host runtime details stay in the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
@@ -575,8 +673,12 @@ pub struct DiscoveryView {
     pub not_installed: Vec<String>,
     /// Canonical manifest entry ids whose runtime probe failed, at most one per entry, omitting entries in `runtimes`.
     pub probe_failed: Vec<String>,
+    /// Sanitized probe-failure reason categories parallel to `probe_failed`.
+    pub probe_failed_reasons: Vec<DiscoveryFailureView>,
     /// Canonical manifest entry ids whose runtime failed trust checks, at most one per entry, omitting entries in `runtimes`.
     pub untrusted: Vec<String>,
+    /// Sanitized trust-failure reason categories parallel to `untrusted`.
+    pub untrusted_reasons: Vec<DiscoveryFailureView>,
     /// One adaptation verdict per manifest entry, in manifest order.
     pub adaptations: Vec<AdaptationView>,
     /// Every manifest spelling and alias mapped to its canonical entry id, in manifest order.
@@ -766,6 +868,9 @@ pub enum McpServerView {
         name: String,
         /// Remote endpoint URL.
         url: String,
+        /// Variable names read from the hub process as HTTP headers at launch.
+        #[prop(default)]
+        header_env_keys: Vec<String>,
     },
     /// Remote SSE transport.
     #[prop(rename = "sse")]
@@ -774,6 +879,9 @@ pub enum McpServerView {
         name: String,
         /// Remote endpoint URL.
         url: String,
+        /// Variable names read from the hub process as HTTP headers at launch.
+        #[prop(default)]
+        header_env_keys: Vec<String>,
     },
 }
 
@@ -792,13 +900,21 @@ impl McpServerView {
     /// Creates one remote HTTP MCP server view.
     #[must_use]
     pub fn http(name: String, url: String) -> Self {
-        Self::Http { name, url }
+        Self::Http {
+            name,
+            url,
+            header_env_keys: Vec::new(),
+        }
     }
 
     /// Creates one remote SSE MCP server view.
     #[must_use]
     pub fn sse(name: String, url: String) -> Self {
-        Self::Sse { name, url }
+        Self::Sse {
+            name,
+            url,
+            header_env_keys: Vec::new(),
+        }
     }
 }
 
@@ -818,18 +934,26 @@ impl From<McpServerView> for McpServer {
                     env_keys,
                 },
             ),
-            McpServerView::Http { name, url } => Self::new(
+            McpServerView::Http {
+                name,
+                url,
+                header_env_keys,
+            } => Self::new(
                 name,
                 McpTransport::Http {
                     url,
-                    header_env_keys: Vec::new(),
+                    header_env_keys,
                 },
             ),
-            McpServerView::Sse { name, url } => Self::new(
+            McpServerView::Sse {
+                name,
+                url,
+                header_env_keys,
+            } => Self::new(
                 name,
                 McpTransport::Sse {
                     url,
-                    header_env_keys: Vec::new(),
+                    header_env_keys,
                 },
             ),
         }
@@ -876,6 +1000,82 @@ impl From<agents_hub::PermissionMode> for PermissionMode {
     }
 }
 
+/// Sandbox policy requested for an agentic session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum SandboxPolicyView {
+    /// Use the host's configured sandbox behavior.
+    #[prop(rename = "host_default")]
+    HostDefault,
+    /// Restrict writes to the host's read-only surface.
+    #[prop(rename = "read_only")]
+    ReadOnly,
+    /// Allow writes confined to the session workspace.
+    #[prop(rename = "workspace_write")]
+    WorkspaceWrite,
+    /// Allow unrestricted filesystem and network access.
+    #[prop(rename = "full_access")]
+    FullAccess,
+}
+
+impl From<CoreSandboxPolicy> for SandboxPolicyView {
+    fn from(policy: CoreSandboxPolicy) -> Self {
+        match policy {
+            CoreSandboxPolicy::HostDefault => Self::HostDefault,
+            CoreSandboxPolicy::ReadOnly => Self::ReadOnly,
+            CoreSandboxPolicy::WorkspaceWrite => Self::WorkspaceWrite,
+            CoreSandboxPolicy::FullAccess => Self::FullAccess,
+            _ => unreachable!("sandbox policy projection must be updated"),
+        }
+    }
+}
+
+impl From<SandboxPolicyView> for CoreSandboxPolicy {
+    fn from(policy: SandboxPolicyView) -> Self {
+        match policy {
+            SandboxPolicyView::HostDefault => Self::HostDefault,
+            SandboxPolicyView::ReadOnly => Self::ReadOnly,
+            SandboxPolicyView::WorkspaceWrite => Self::WorkspaceWrite,
+            SandboxPolicyView::FullAccess => Self::FullAccess,
+        }
+    }
+}
+
+/// One environment variable overlaid on an agentic session; the value stays redacted in Debug output.
+#[derive(Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct EnvVarView {
+    /// Environment variable name.
+    pub key: String,
+    /// Environment variable value; never printed in Debug output.
+    pub value: String,
+}
+
+impl EnvVarView {
+    /// Creates one environment overlay entry.
+    #[must_use]
+    pub fn new(key: String, value: String) -> Self {
+        Self { key, value }
+    }
+}
+
+impl std::fmt::Debug for EnvVarView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EnvVarView")
+            .field("key", &self.key)
+            .field("value", &"[redacted]")
+            .finish()
+    }
+}
+
+impl From<EnvVarView> for (String, String) {
+    fn from(var: EnvVarView) -> Self {
+        (var.key, var.value)
+    }
+}
+
 /// Exact session contract selector.
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
@@ -897,6 +1097,14 @@ pub struct ContractView {
     pub resume: Option<String>,
     /// MCP servers requested for an agentic session.
     pub mcp_servers: Option<Vec<McpServerView>>,
+    /// Sandbox policy requested for an agentic session; absent means host default.
+    pub sandbox_policy: Option<SandboxPolicyView>,
+    /// Optional system or developer instructions for an agentic session.
+    pub instructions: Option<String>,
+    /// Optional maximum number of turns for an agentic session.
+    pub max_turns: Option<u32>,
+    /// Additional environment variables overlaid on an agentic session; values stay redacted in Debug output.
+    pub env: Option<Vec<EnvVarView>>,
 }
 
 impl ContractView {
@@ -912,6 +1120,10 @@ impl ContractView {
             model: None,
             resume: None,
             mcp_servers: None,
+            sandbox_policy: None,
+            instructions: None,
+            max_turns: None,
+            env: None,
         }
     }
 
@@ -970,6 +1182,95 @@ impl ContractView {
         self.mcp_servers = mcp_servers;
         self
     }
+
+    /// Replaces the requested sandbox policy.
+    #[must_use]
+    pub fn with_sandbox_policy(mut self, sandbox_policy: Option<SandboxPolicyView>) -> Self {
+        self.sandbox_policy = sandbox_policy;
+        self
+    }
+
+    /// Replaces the optional session instructions.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: Option<String>) -> Self {
+        self.instructions = instructions;
+        self
+    }
+
+    /// Replaces the optional maximum number of turns.
+    #[must_use]
+    pub fn with_max_turns(mut self, max_turns: Option<u32>) -> Self {
+        self.max_turns = max_turns;
+        self
+    }
+
+    /// Replaces the optional environment overlay.
+    #[must_use]
+    pub fn with_env(mut self, env: Option<Vec<EnvVarView>>) -> Self {
+        self.env = env;
+        self
+    }
+}
+
+/// One input block attached to an agentic turn.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(tag = "type", exact)]
+#[non_exhaustive]
+pub enum ContentBlockView {
+    /// Plain UTF-8 text.
+    #[prop(rename = "text")]
+    Text {
+        /// Text content.
+        text: String,
+    },
+    /// Base64-encoded image bytes.
+    #[prop(rename = "image_base64")]
+    ImageBase64 {
+        /// MIME media type, for example `image/png`.
+        media_type: String,
+        /// Base64-encoded image bytes.
+        data: String,
+    },
+    /// An image referenced by a local file path.
+    #[prop(rename = "image_path")]
+    ImagePath {
+        /// Path to the image file.
+        path: String,
+    },
+    /// A file reference attached to the request.
+    #[prop(rename = "file_ref")]
+    FileRef {
+        /// Path to the referenced file.
+        path: String,
+        /// Optional MIME type of the referenced file.
+        mime_type: Option<String>,
+    },
+}
+
+impl ContentBlockView {
+    /// Returns whether the block carries every required payload value.
+    #[must_use]
+    pub(crate) fn is_valid(&self) -> bool {
+        match self {
+            Self::Text { .. } => true,
+            Self::ImageBase64 { media_type, data } => !media_type.is_empty() && !data.is_empty(),
+            Self::ImagePath { path } => !path.is_empty(),
+            Self::FileRef { path, .. } => !path.is_empty(),
+        }
+    }
+}
+
+impl From<ContentBlockView> for ContentBlock {
+    fn from(block: ContentBlockView) -> Self {
+        match block {
+            ContentBlockView::Text { text } => Self::Text { text },
+            ContentBlockView::ImageBase64 { media_type, data } => {
+                Self::ImageBase64 { media_type, data }
+            }
+            ContentBlockView::ImagePath { path } => Self::ImagePath { path },
+            ContentBlockView::FileRef { path, mime_type } => Self::FileRef { path, mime_type },
+        }
+    }
 }
 
 /// Exact turn request union.
@@ -987,6 +1288,9 @@ pub struct TurnRequestView {
     pub output_schema: Option<Value>,
     /// Optional caller-supplied instructions for a pure-reasoning or structured-shot turn.
     pub instructions: Option<String>,
+    /// Ordered multimodal content blocks attached to an agentic turn.
+    #[prop(default)]
+    pub attachments: Vec<ContentBlockView>,
 }
 
 impl TurnRequestView {
@@ -999,6 +1303,7 @@ impl TurnRequestView {
             prompt,
             output_schema: None,
             instructions: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1034,6 +1339,13 @@ impl TurnRequestView {
     #[must_use]
     pub fn with_instructions(mut self, instructions: Option<String>) -> Self {
         self.instructions = instructions;
+        self
+    }
+
+    /// Replaces the ordered multimodal attachments.
+    #[must_use]
+    pub fn with_attachments(mut self, attachments: Vec<ContentBlockView>) -> Self {
+        self.attachments = attachments;
         self
     }
 }
@@ -2021,4 +2333,82 @@ pub fn parse_runtime(token: String) -> Option<RuntimeView> {
         handle: token,
         entry: String::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_failure_reasons_map_details_to_stable_categories() {
+        for (detail, expected) in [
+            (
+                "/private/bin/tool is world writable",
+                DiscoveryFailureReason::WorldWritable,
+            ),
+            ("foreign owner", DiscoveryFailureReason::ForeignOwner),
+            ("empty shebang", DiscoveryFailureReason::BadShebang),
+            (
+                "shebang interpreter chain exceeds four files",
+                DiscoveryFailureReason::BadShebang,
+            ),
+            ("not executable", DiscoveryFailureReason::NotExecutable),
+            ("not a regular file", DiscoveryFailureReason::NotRegularFile),
+            (
+                "unsupported executable trust on non-Unix platforms",
+                DiscoveryFailureReason::UnsupportedPlatform,
+            ),
+            (
+                "/private/bin/tool is not a trusted executable",
+                DiscoveryFailureReason::UntrustedExecutable,
+            ),
+        ] {
+            assert_eq!(untrusted_failure_reason(detail), expected, "{detail}");
+        }
+        for (detail, expected) in [
+            (
+                "all discovery batches failed",
+                DiscoveryFailureReason::ProbeBatchesFailed,
+            ),
+            (
+                "probe exceeded deadline 30s",
+                DiscoveryFailureReason::ProbeTimeout,
+            ),
+            (
+                "probe timed out waiting for leader",
+                DiscoveryFailureReason::ProbeTimeout,
+            ),
+            (
+                "probe stdout exceeded 1048576 bytes",
+                DiscoveryFailureReason::ProbeOutputLimit,
+            ),
+            (
+                "probe exited with status: 1",
+                DiscoveryFailureReason::ProbeExited,
+            ),
+            ("spawn failed", DiscoveryFailureReason::ProbeSpawnFailed),
+            (
+                "PATH merge failed: /private/home",
+                DiscoveryFailureReason::ProbeSpawnFailed,
+            ),
+            (
+                "probe output failed: missing frame",
+                DiscoveryFailureReason::ProbeFailed,
+            ),
+        ] {
+            assert_eq!(probe_failed_reason(detail), expected, "{detail}");
+        }
+    }
+
+    #[test]
+    fn env_var_debug_redacts_values() {
+        let var = EnvVarView::new("API_TOKEN".to_owned(), "super-secret-value".to_owned());
+        let debug = format!("{var:?}");
+        assert!(debug.contains("API_TOKEN"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+        assert!(!debug.contains("super-secret-value"), "{debug}");
+        let contract = ContractView::new(SessionProfileView::Agentic).with_env(Some(vec![var]));
+        let debug = format!("{contract:?}");
+        assert!(!debug.contains("super-secret-value"), "{debug}");
+    }
 }

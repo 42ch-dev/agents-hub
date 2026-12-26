@@ -164,11 +164,33 @@ impl Session {
                 {
                     return Err(invalid());
                 }
-                TurnRequest::Agentic {
-                    prompt: request.prompt,
+                if request.attachments.is_empty() {
+                    TurnRequest::Agentic {
+                        prompt: request.prompt,
+                    }
+                } else {
+                    if request.attachments.iter().any(|block| !block.is_valid()) {
+                        return Err(invalid());
+                    }
+                    let mut content = Vec::with_capacity(request.attachments.len() + 1);
+                    if !request.prompt.is_empty() {
+                        content.push(agents_hub::ContentBlock::Text {
+                            text: request.prompt,
+                        });
+                    }
+                    content.extend(
+                        request
+                            .attachments
+                            .into_iter()
+                            .map(agents_hub::ContentBlock::from),
+                    );
+                    TurnRequest::Multimodal { content }
                 }
             }
             SessionProfileView::PureReasoning => {
+                if !request.attachments.is_empty() {
+                    return Err(invalid());
+                }
                 let consent = request
                     .consent
                     .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::ConsentMissing)))?;
@@ -188,7 +210,7 @@ impl Session {
                 )
             }
             SessionProfileView::StructuredShot => {
-                if request.consent.is_some() {
+                if request.consent.is_some() || !request.attachments.is_empty() {
                     return Err(invalid());
                 }
                 let output_schema = request.output_schema.ok_or_else(invalid)?;
@@ -241,6 +263,30 @@ impl Session {
             return Err(handle_closed());
         }
         Ok(this.with(|value| value.session.id().as_str().to_owned()))
+    }
+
+    /// Returns the native resume token when the driver exposes one.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` after the session is disposed.
+    pub fn resume_token(this: Instance<Self>) -> Result<Option<String>, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        Ok(this.with(|value| value.session.resume_token()))
+    }
+
+    /// Delivers a mid-turn steering prompt to the active turn.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic refusal or `HANDLE_CLOSED` after disposal.
+    pub async fn steer(this: Instance<Self>, prompt: String) -> Result<(), JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let session = this.with(|value| value.session.clone());
+        join_refusal(BackgroundTask::spawn(async move { session.steer(prompt).await }).await)
+            .map_err(refusal_to_js_error)
     }
 
     /// Returns the measured narrowed capabilities of the open session.
@@ -659,6 +705,7 @@ mod tests {
                 prompt: prompt.clone(),
                 output_schema: Some(output_schema.clone()),
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -683,6 +730,7 @@ mod tests {
             prompt: "{}".to_owned(),
             output_schema: None,
             instructions: None,
+            attachments: Vec::new(),
         };
         let driver = |support| {
             Arc::new(GatedDriver {
@@ -733,6 +781,7 @@ mod tests {
             prompt: "{}".to_owned(),
             output_schema: None,
             instructions: Some("caller @ instruction".to_owned()),
+            attachments: Vec::new(),
         };
         let prepared = Session::prepare_turn(&driver(), SessionProfileView::PureReasoning, pure)
             .await
@@ -748,6 +797,7 @@ mod tests {
             prompt: r#"{"task":true}"#.to_owned(),
             output_schema: Some(json!({"type": "object"})),
             instructions: Some("structured @ instruction".to_owned()),
+            attachments: Vec::new(),
         };
         let prepared =
             Session::prepare_turn(&driver(), SessionProfileView::StructuredShot, structured)
@@ -767,10 +817,57 @@ mod tests {
             prompt: "hello".to_owned(),
             output_schema: None,
             instructions: Some("nope".to_owned()),
+            attachments: Vec::new(),
         };
         let error = Session::prepare_turn(&driver(), SessionProfileView::Agentic, agentic)
             .await
             .expect_err("instructions are rejected for agentic turns");
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+    }
+
+    #[tokio::test]
+    async fn prepare_turn_rejects_attachments_on_non_agentic_profiles() {
+        let driver = || {
+            Arc::new(GatedDriver {
+                cancel_entered: Arc::new(Notify::new()),
+                close_entered: Arc::new(Notify::new()),
+                release_cancel: Arc::new(Notify::new()),
+                release_close: Arc::new(Notify::new()),
+                pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
+            }) as Arc<dyn DriverSession>
+        };
+        let attachment = || crate::views::ContentBlockView::Text {
+            text: "x".to_owned(),
+        };
+        let pure = TurnRequestView {
+            profile: Some(SessionProfileView::PureReasoning),
+            consent: Some(crate::views::DestinationView {
+                provider: "test".to_owned(),
+                model_id: "test-model".to_owned(),
+                api: "test".to_owned(),
+                base_url: "https://test.invalid".to_owned(),
+            }),
+            prompt: "{}".to_owned(),
+            output_schema: None,
+            instructions: None,
+            attachments: vec![attachment()],
+        };
+        let error = Session::prepare_turn(&driver(), SessionProfileView::PureReasoning, pure)
+            .await
+            .expect_err("pure-reasoning turns reject attachments");
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        let structured = TurnRequestView {
+            profile: Some(SessionProfileView::StructuredShot),
+            consent: None,
+            prompt: r#"{"task":true}"#.to_owned(),
+            output_schema: Some(json!({"type": "object"})),
+            instructions: None,
+            attachments: vec![attachment()],
+        };
+        let error =
+            Session::prepare_turn(&driver(), SessionProfileView::StructuredShot, structured)
+                .await
+                .expect_err("structured-shot turns reject attachments");
         assert_eq!(error.code(), Some("INVALID_INPUT"));
     }
 }

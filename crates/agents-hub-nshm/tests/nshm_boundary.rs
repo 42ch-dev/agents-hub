@@ -323,7 +323,12 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
                     "args": ["--stdio"],
                     "envKeys": ["CUSTOM_MODE"]
                 },
-                {"name": "http", "transport": "http", "url": "https://fixture.invalid/mcp"},
+                {
+                    "name": "http",
+                    "transport": "http",
+                    "url": "https://fixture.invalid/mcp",
+                    "headerEnvKeys": ["MCP_AUTH_TOKEN"]
+                },
                 {"name": "sse", "transport": "sse", "url": "https://fixture.invalid/sse"}
             ]
         }))
@@ -346,20 +351,30 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
         other => panic!("expected stdio arm, got {other:?}"),
     }
     match &views[1] {
-        McpServerView::Http { name, url } => {
+        McpServerView::Http {
+            name,
+            url,
+            header_env_keys,
+        } => {
             assert_eq!(name, "http");
             assert_eq!(url, "https://fixture.invalid/mcp");
+            assert_eq!(header_env_keys, &["MCP_AUTH_TOKEN"]);
         }
         other => panic!("expected http arm, got {other:?}"),
     }
     match &views[2] {
-        McpServerView::Sse { name, url } => {
+        McpServerView::Sse {
+            name,
+            url,
+            header_env_keys,
+        } => {
             assert_eq!(name, "sse");
             assert_eq!(url, "https://fixture.invalid/sse");
+            assert!(header_env_keys.is_empty());
         }
         other => panic!("expected sse arm, got {other:?}"),
     }
-    let converted: Vec<agents_hub::McpServer> = views.into_iter().map(Into::into).collect();
+    let converted: Vec<agents_hub::McpServer> = views.clone().into_iter().map(Into::into).collect();
     assert_eq!(
         converted[0],
         agents_hub::McpServer::new(
@@ -375,7 +390,7 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
         converted[1].transport,
         agents_hub::McpTransport::Http {
             url: "https://fixture.invalid/mcp".into(),
-            header_env_keys: Vec::new(),
+            header_env_keys: vec!["MCP_AUTH_TOKEN".to_owned()],
         }
     );
     assert_eq!(
@@ -457,13 +472,235 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
             vec!["--stdio".to_owned()],
             vec!["CUSTOM_MODE".to_owned()],
         ),
-        McpServerView::http("http".to_owned(), "https://fixture.invalid/mcp".to_owned()),
+        McpServerView::Http {
+            name: "http".to_owned(),
+            url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: vec!["MCP_AUTH_TOKEN".to_owned()],
+        },
         McpServerView::sse("sse".to_owned(), "https://fixture.invalid/sse".to_owned()),
     ]
     .into_iter()
     .map(Into::into)
     .collect();
     assert_eq!(constructed, converted);
+    let debug = format!("{:?}", views);
+    assert!(
+        !debug.contains("secret"),
+        "view debug must stay key-only: {debug}"
+    );
+    let json = to_json(&views);
+    assert_eq!(
+        json[1]["headerEnvKeys"],
+        serde_json::json!(["MCP_AUTH_TOKEN"])
+    );
+    assert_eq!(json[2]["headerEnvKeys"], serde_json::json!([]));
+    let serialized = json.to_string();
+    assert!(
+        !serialized.contains("headerValues") && !serialized.contains("headerEnvValues"),
+        "header values must never be part of the view: {serialized}"
+    );
+}
+
+#[test]
+fn contract_view_round_trips_v0_5_fields_with_redacted_env() {
+    use agents_hub_nshm::{EnvVarView, SandboxPolicyView};
+    let contract: agents_hub_nshm::ContractView =
+        nsh_core::element::from_json(&serde_json::json!({
+            "profile": "agentic",
+            "sandboxPolicy": "workspace_write",
+            "instructions": "keep changes small",
+            "maxTurns": 7,
+            "env": [
+                {"key": "API_TOKEN", "value": "super-secret-env-value"},
+                {"key": "MODE", "value": "test"}
+            ],
+            "model": {"modelId": "model-1", "reasoningEffort": "none"}
+        }))
+        .expect("contract with v0.5 fields");
+    assert_eq!(
+        contract.sandbox_policy,
+        Some(SandboxPolicyView::WorkspaceWrite)
+    );
+    assert_eq!(contract.instructions.as_deref(), Some("keep changes small"));
+    assert_eq!(contract.max_turns, Some(7));
+    assert_eq!(
+        contract
+            .model
+            .as_ref()
+            .and_then(|model| model.reasoning_effort.as_deref()),
+        Some("none")
+    );
+    let env = contract.env.clone().expect("env overlay");
+    assert_eq!(
+        env,
+        vec![
+            EnvVarView::new("API_TOKEN".to_owned(), "super-secret-env-value".to_owned()),
+            EnvVarView::new("MODE".to_owned(), "test".to_owned()),
+        ]
+    );
+    let debug = format!("{contract:?}");
+    assert!(debug.contains("API_TOKEN"), "{debug}");
+    assert!(debug.contains("[redacted]"), "{debug}");
+    assert!(
+        !debug.contains("super-secret-env-value"),
+        "contract debug leaked env value: {debug}"
+    );
+    let pairs: Vec<(String, String)> = env.into_iter().map(Into::into).collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("API_TOKEN".to_owned(), "super-secret-env-value".to_owned()),
+            ("MODE".to_owned(), "test".to_owned()),
+        ]
+    );
+    for (wire, expected) in [
+        ("host_default", SandboxPolicyView::HostDefault),
+        ("read_only", SandboxPolicyView::ReadOnly),
+        ("workspace_write", SandboxPolicyView::WorkspaceWrite),
+        ("full_access", SandboxPolicyView::FullAccess),
+    ] {
+        assert_eq!(to_json(&expected), serde_json::json!(wire));
+        let core: agents_hub::SandboxPolicy = expected.into();
+        assert_eq!(SandboxPolicyView::from(core), expected);
+    }
+    assert_eq!(
+        agents_hub::SandboxPolicy::from(SandboxPolicyView::FullAccess),
+        agents_hub::SandboxPolicy::FullAccess
+    );
+    let absent: agents_hub_nshm::ContractView =
+        nsh_core::element::from_json(&serde_json::json!({"profile": "agentic"}))
+            .expect("absent v0.5 fields");
+    assert_eq!(absent.sandbox_policy, None);
+    assert_eq!(absent.instructions, None);
+    assert_eq!(absent.max_turns, None);
+    assert_eq!(absent.env, None);
+    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
+        &serde_json::json!({"profile": "agentic", "sandboxPolicy": "bogus"}),
+    )
+    .expect_err("unknown sandbox policy must fail");
+    assert!(error.0.contains("sandboxPolicy"), "unexpected: {}", error.0);
+    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(&serde_json::json!({
+        "profile": "agentic",
+        "env": [{"key": "MODE", "value": "test", "extra": true}]
+    }))
+    .expect_err("unknown env field must fail");
+    assert!(error.0.contains("extra"), "unexpected: {}", error.0);
+}
+
+#[test]
+fn turn_request_view_accepts_multimodal_attachments_and_validates_shape() {
+    use agents_hub_nshm::{ContentBlockView, TurnRequestView};
+    let request: TurnRequestView = nsh_core::element::from_json(&serde_json::json!({
+        "prompt": "describe the attachments",
+        "attachments": [
+            {"type": "text", "text": "caption"},
+            {"type": "image_base64", "mediaType": "image/png", "data": "AAAA"},
+            {"type": "image_path", "path": "shot.png"},
+            {"type": "file_ref", "path": "notes.txt", "mimeType": "text/plain"}
+        ]
+    }))
+    .expect("multimodal request");
+    assert_eq!(request.prompt, "describe the attachments");
+    assert_eq!(
+        request.attachments,
+        vec![
+            ContentBlockView::Text {
+                text: "caption".to_owned()
+            },
+            ContentBlockView::ImageBase64 {
+                media_type: "image/png".to_owned(),
+                data: "AAAA".to_owned(),
+            },
+            ContentBlockView::ImagePath {
+                path: "shot.png".to_owned()
+            },
+            ContentBlockView::FileRef {
+                path: "notes.txt".to_owned(),
+                mime_type: Some("text/plain".to_owned()),
+            },
+        ]
+    );
+    let converted: Vec<agents_hub::ContentBlock> = request
+        .attachments
+        .clone()
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    assert_eq!(
+        converted,
+        vec![
+            agents_hub::ContentBlock::text("caption"),
+            agents_hub::ContentBlock::image_base64("image/png", "AAAA"),
+            agents_hub::ContentBlock::image_path("shot.png"),
+            agents_hub::ContentBlock::file_ref("notes.txt", Some("text/plain".to_owned())),
+        ]
+    );
+    let plain: TurnRequestView =
+        nsh_core::element::from_json(&serde_json::json!({"prompt": "hello"}))
+            .expect("plain request");
+    assert!(plain.attachments.is_empty());
+    let error = nsh_core::element::from_json::<TurnRequestView>(&serde_json::json!({
+        "prompt": "hello",
+        "attachments": [{"type": "video", "path": "clip.mp4"}]
+    }))
+    .expect_err("unknown attachment type must fail");
+    assert!(
+        error.0.contains("video") || error.0.contains("type"),
+        "unexpected: {}",
+        error.0
+    );
+    let error = nsh_core::element::from_json::<TurnRequestView>(&serde_json::json!({
+        "prompt": "hello",
+        "attachments": [{"type": "image_base64", "mediaType": "image/png"}]
+    }))
+    .expect_err("missing attachment payload must fail");
+    assert!(error.0.contains("data"), "unexpected: {}", error.0);
+}
+
+#[test]
+fn discovery_failure_reasons_serialize_as_stable_categories() {
+    use agents_hub_nshm::{DiscoveryFailureReason, DiscoveryFailureView};
+    for (reason, wire) in [
+        (DiscoveryFailureReason::WorldWritable, "world_writable"),
+        (DiscoveryFailureReason::ForeignOwner, "foreign_owner"),
+        (DiscoveryFailureReason::BadShebang, "bad_shebang"),
+        (DiscoveryFailureReason::NotExecutable, "not_executable"),
+        (DiscoveryFailureReason::NotRegularFile, "not_regular_file"),
+        (
+            DiscoveryFailureReason::UnsupportedPlatform,
+            "unsupported_platform",
+        ),
+        (
+            DiscoveryFailureReason::UntrustedExecutable,
+            "untrusted_executable",
+        ),
+        (
+            DiscoveryFailureReason::ProbeBatchesFailed,
+            "probe_batches_failed",
+        ),
+        (DiscoveryFailureReason::ProbeTimeout, "probe_timeout"),
+        (DiscoveryFailureReason::ProbeExited, "probe_exited"),
+        (
+            DiscoveryFailureReason::ProbeOutputLimit,
+            "probe_output_limit",
+        ),
+        (
+            DiscoveryFailureReason::ProbeSpawnFailed,
+            "probe_spawn_failed",
+        ),
+        (DiscoveryFailureReason::ProbeFailed, "probe_failed"),
+    ] {
+        let view: DiscoveryFailureView = nsh_core::element::from_json(&serde_json::json!({
+            "entry": "tool",
+            "reason": wire
+        }))
+        .expect("failure view");
+        assert_eq!(view.reason, reason);
+        assert_eq!(
+            to_json(&view),
+            serde_json::json!({"entry": "tool", "reason": wire})
+        );
+    }
 }
 
 #[tokio::test]
@@ -1983,7 +2220,7 @@ fn model_catalog_conversion_filters_unsafe_values() {
 
 #[cfg(unix)]
 mod acp_frame_boundary {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use agents_hub::manifest::Entry;
     use agents_hub::{
@@ -2002,8 +2239,31 @@ mod acp_frame_boundary {
 
     use super::JsonTestHost;
 
+    #[derive(Default)]
+    struct Captured {
+        options: Mutex<Option<CapturedOptions>>,
+        options_debug: Mutex<Option<String>>,
+        request: Mutex<Option<TurnRequest>>,
+        steer: Mutex<Option<String>>,
+        set_model: Mutex<Option<agents_hub::ModelSelection>>,
+    }
+
+    #[derive(Default)]
+    struct CapturedOptions {
+        sandbox_policy: agents_hub::SandboxPolicy,
+        instructions: Option<String>,
+        max_turns: Option<u32>,
+        env: Vec<(String, String)>,
+        model: Option<agents_hub::ModelSelection>,
+        resume: Option<String>,
+        mcp_servers: Vec<agents_hub::McpServer>,
+    }
+
     struct FrameDriver {
         frames: Vec<TurnFrame>,
+        capture: Arc<Captured>,
+        resume_token: Option<String>,
+        steer_refusal: Option<Refusal>,
     }
 
     #[async_trait]
@@ -2024,12 +2284,45 @@ mod acp_frame_boundary {
                 streaming: true,
                 cancel: true,
                 permission_policy: true,
-                ..Capabilities::default()
+                mcp_injection: true,
+                resume: true,
             }
         }
 
         fn supported_profiles(&self) -> Vec<SessionProfile> {
             vec![SessionProfile::Agentic]
+        }
+
+        fn supports_model_selection(&self) -> bool {
+            true
+        }
+
+        fn supports_reasoning_effort(&self) -> bool {
+            true
+        }
+
+        fn supports_multimodal(&self) -> bool {
+            true
+        }
+
+        fn supports_steering(&self) -> bool {
+            true
+        }
+
+        fn supports_sandbox_policy(&self) -> bool {
+            true
+        }
+
+        fn supports_instructions(&self) -> bool {
+            true
+        }
+
+        fn supports_max_turns(&self) -> bool {
+            true
+        }
+
+        fn supports_session_env(&self) -> bool {
+            true
         }
 
         async fn probe(
@@ -2045,16 +2338,33 @@ mod acp_frame_boundary {
             &self,
             _runtime: &RuntimeHandle,
             _registry: &RuntimeRegistry,
-            _options: SessionOptions,
+            options: SessionOptions,
         ) -> Result<Box<dyn DriverSession>, Refused> {
+            *self.capture.options_debug.lock().expect("options debug") =
+                Some(format!("{options:?}"));
+            *self.capture.options.lock().expect("options") = Some(CapturedOptions {
+                sandbox_policy: options.sandbox_policy,
+                instructions: options.instructions.clone(),
+                max_turns: options.max_turns,
+                env: options.env.clone(),
+                model: options.model.clone(),
+                resume: options.resume.clone(),
+                mcp_servers: options.mcp_servers.clone(),
+            });
             Ok(Box::new(FrameSession {
                 frames: self.frames.clone(),
+                capture: Arc::clone(&self.capture),
+                resume_token: self.resume_token.clone(),
+                steer_refusal: self.steer_refusal,
             }))
         }
     }
 
     struct FrameSession {
         frames: Vec<TurnFrame>,
+        capture: Arc<Captured>,
+        resume_token: Option<String>,
+        steer_refusal: Option<Refusal>,
     }
 
     #[async_trait]
@@ -2068,7 +2378,25 @@ mod acp_frame_boundary {
                 streaming: true,
                 cancel: true,
                 permission_policy: true,
-                ..Capabilities::default()
+                mcp_injection: true,
+                resume: true,
+            }
+        }
+
+        fn resume_token(&self) -> Option<String> {
+            self.resume_token.clone()
+        }
+
+        async fn set_model(&self, selection: agents_hub::ModelSelection) -> Result<(), Refused> {
+            *self.capture.set_model.lock().expect("set model") = Some(selection);
+            Ok(())
+        }
+
+        async fn steer(&self, prompt: String) -> Result<(), Refused> {
+            *self.capture.steer.lock().expect("steer") = Some(prompt);
+            match &self.steer_refusal {
+                Some(refusal) => Err((*refusal).into()),
+                None => Ok(()),
             }
         }
 
@@ -2078,9 +2406,10 @@ mod acp_frame_boundary {
 
         async fn turn(
             &self,
-            _request: TurnRequest,
+            request: TurnRequest,
             sink: &mut dyn FrameSink,
         ) -> Result<TurnOutcome, Refused> {
+            *self.capture.request.lock().expect("request") = Some(request);
             for frame in &self.frames {
                 sink.push(frame.clone())?;
             }
@@ -2115,6 +2444,19 @@ mod acp_frame_boundary {
         agents_hub_nshm::RuntimeView,
         tempfile::TempDir,
     ) {
+        let (instance, runtime, directory, _capture) = frame_hub_with(frames, None).await;
+        (instance, runtime, directory)
+    }
+
+    async fn frame_hub_with(
+        frames: Vec<TurnFrame>,
+        steer_refusal: Option<Refusal>,
+    ) -> (
+        Instance<AgentsHub>,
+        agents_hub_nshm::RuntimeView,
+        tempfile::TempDir,
+        Arc<Captured>,
+    ) {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().expect("tempdir");
@@ -2142,8 +2484,14 @@ mod acp_frame_boundary {
         let runtime =
             VerifiedRuntime::verify("acp-frame-boundary".to_owned(), bindings, None, &script)
                 .expect("verified runtime");
+        let capture = Arc::new(Captured::default());
         let hub = AgentsHub::with_extra_runtimes(
-            vec![Arc::new(FrameDriver { frames }) as Arc<dyn Driver>],
+            vec![Arc::new(FrameDriver {
+                frames,
+                capture: Arc::clone(&capture),
+                resume_token: Some("resume-token-1".to_owned()),
+                steer_refusal,
+            }) as Arc<dyn Driver>],
             directory.path(),
             vec![ExtraRuntime::new(entry, runtime)],
         );
@@ -2157,7 +2505,7 @@ mod acp_frame_boundary {
             .find(|runtime| runtime.entry == "acp-frame-boundary")
             .cloned()
             .expect("frame runtime view");
-        (instance, runtime, directory)
+        (instance, runtime, directory, capture)
     }
 
     fn recording_callback(host: &JsonTestHost) -> Callback<FrameView, ()> {
@@ -2594,6 +2942,254 @@ mod acp_frame_boundary {
         assert_eq!(frames[8192]["seq"], 8193.0);
         let proof = Session::close(session).await.expect("close session");
         assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn open_session_projects_contract_fields_and_redacts_env_values() {
+        use agents_hub_nshm::{EnvVarView, McpServerView, ModelSelectionView, SandboxPolicyView};
+
+        let (instance, runtime, _directory, capture) = frame_hub_with(Vec::new(), None).await;
+        let contract = ContractView::new(SessionProfileView::Agentic)
+            .with_sandbox_policy(Some(SandboxPolicyView::WorkspaceWrite))
+            .with_instructions(Some("keep changes small".to_owned()))
+            .with_max_turns(Some(4))
+            .with_env(Some(vec![EnvVarView::new(
+                "API_TOKEN".to_owned(),
+                "super-secret-env-value".to_owned(),
+            )]))
+            .with_model(Some(
+                ModelSelectionView::new("model-1".to_owned())
+                    .with_reasoning_effort(Some("low".to_owned())),
+            ))
+            .with_resume(Some("resume-token-0".to_owned()))
+            .with_mcp_servers(Some(vec![McpServerView::Http {
+                name: "remote".to_owned(),
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec!["MCP_AUTH_TOKEN".to_owned()],
+            }]));
+        let session = AgentsHub::open_session(instance.clone(), runtime, contract)
+            .await
+            .expect("open session");
+        let session = Instance::new(session);
+        let options = capture
+            .options
+            .lock()
+            .expect("options")
+            .take()
+            .expect("captured options");
+        assert_eq!(
+            options.sandbox_policy,
+            agents_hub::SandboxPolicy::WorkspaceWrite
+        );
+        assert_eq!(options.instructions.as_deref(), Some("keep changes small"));
+        assert_eq!(options.max_turns, Some(4));
+        assert_eq!(
+            options.env,
+            vec![("API_TOKEN".to_owned(), "super-secret-env-value".to_owned())]
+        );
+        assert_eq!(
+            options
+                .model
+                .as_ref()
+                .and_then(|model| model.reasoning_effort.as_deref()),
+            Some("low")
+        );
+        assert_eq!(options.resume.as_deref(), Some("resume-token-0"));
+        assert_eq!(options.mcp_servers.len(), 1);
+        assert_eq!(
+            options.mcp_servers[0].transport,
+            agents_hub::McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec!["MCP_AUTH_TOKEN".to_owned()],
+            }
+        );
+        let debug = capture
+            .options_debug
+            .lock()
+            .expect("options debug")
+            .clone()
+            .expect("captured options debug");
+        assert!(debug.contains("API_TOKEN"), "{debug}");
+        assert!(
+            !debug.contains("super-secret-env-value"),
+            "kernel options debug leaked env value: {debug}"
+        );
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn open_session_refuses_invalid_env_without_leaking_value() {
+        use agents_hub_nshm::EnvVarView;
+
+        let (instance, runtime, _directory, _capture) = frame_hub_with(Vec::new(), None).await;
+        let contract =
+            ContractView::new(SessionProfileView::Agentic).with_env(Some(vec![EnvVarView::new(
+                "BAD=KEY".to_owned(),
+                "super-secret-env-value".to_owned(),
+            )]));
+        let error = match AgentsHub::open_session(instance.clone(), runtime, contract).await {
+            Ok(_) => panic!("invalid env overlay must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        assert!(
+            !error.message().contains("super-secret-env-value"),
+            "refusal leaked env value: {}",
+            error.message()
+        );
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn session_resume_token_and_steer_success_and_refusal_paths() {
+        let (instance, runtime, _directory, capture) = frame_hub_with(Vec::new(), None).await;
+        let session = Instance::new(
+            AgentsHub::open_session(
+                instance.clone(),
+                runtime,
+                ContractView::new(SessionProfileView::Agentic),
+            )
+            .await
+            .expect("open session"),
+        );
+        assert_eq!(
+            Session::resume_token(session.clone()).expect("resume token"),
+            Some("resume-token-1".to_owned())
+        );
+        Session::steer(session.clone(), "focus on tests".to_owned())
+            .await
+            .expect("steer");
+        assert_eq!(
+            capture.steer.lock().expect("steer").as_deref(),
+            Some("focus on tests")
+        );
+        Session::close(session.clone())
+            .await
+            .expect("close session");
+        let error = Session::resume_token(session.clone()).expect_err("disposed resume token");
+        assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+        let error = Session::steer(session, "late".to_owned())
+            .await
+            .expect_err("disposed steer");
+        assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+        AgentsHub::close(instance).await.expect("close hub");
+
+        let (instance, runtime, _directory, _capture) =
+            frame_hub_with(Vec::new(), Some(Refusal::Unsupported)).await;
+        let session = Instance::new(
+            AgentsHub::open_session(
+                instance.clone(),
+                runtime,
+                ContractView::new(SessionProfileView::Agentic),
+            )
+            .await
+            .expect("open refusing session"),
+        );
+        let error = Session::steer(session.clone(), "no".to_owned())
+            .await
+            .expect_err("unsupported steer must refuse");
+        assert_eq!(error.code(), Some("UNSUPPORTED"));
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn session_set_model_passes_through_reasoning_effort_literals() {
+        use agents_hub_nshm::ModelSelectionView;
+
+        let (instance, runtime, _directory, capture) = frame_hub_with(Vec::new(), None).await;
+        let session = Instance::new(
+            AgentsHub::open_session(
+                instance.clone(),
+                runtime,
+                ContractView::new(SessionProfileView::Agentic),
+            )
+            .await
+            .expect("open session"),
+        );
+        for effort in ["off", "none", "low"] {
+            Session::set_model(
+                session.clone(),
+                ModelSelectionView::new("model-1".to_owned())
+                    .with_reasoning_effort(Some(effort.to_owned())),
+            )
+            .await
+            .expect("set model");
+            let selection = capture
+                .set_model
+                .lock()
+                .expect("set model")
+                .clone()
+                .expect("captured selection");
+            assert_eq!(selection.model_id, "model-1");
+            assert_eq!(selection.reasoning_effort.as_deref(), Some(effort));
+        }
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn session_turn_projects_multimodal_attachments_and_rejects_invalid_ones() {
+        use agents_hub_nshm::ContentBlockView;
+
+        let (instance, runtime, _directory, capture) = frame_hub_with(Vec::new(), None).await;
+        let session = Instance::new(
+            AgentsHub::open_session(
+                instance.clone(),
+                runtime,
+                ContractView::new(SessionProfileView::Agentic),
+            )
+            .await
+            .expect("open session"),
+        );
+        let request = TurnRequestView::new("describe".to_owned()).with_attachments(vec![
+            ContentBlockView::ImageBase64 {
+                media_type: "image/png".to_owned(),
+                data: "AAAA".to_owned(),
+            },
+            ContentBlockView::FileRef {
+                path: "notes.txt".to_owned(),
+                mime_type: None,
+            },
+        ]);
+        Session::turn(session.clone(), request, None)
+            .await
+            .expect("multimodal turn");
+        let captured = capture
+            .request
+            .lock()
+            .expect("request")
+            .take()
+            .expect("captured turn request");
+        assert_eq!(
+            captured,
+            TurnRequest::Multimodal {
+                content: vec![
+                    agents_hub::ContentBlock::text("describe"),
+                    agents_hub::ContentBlock::image_base64("image/png", "AAAA"),
+                    agents_hub::ContentBlock::file_ref("notes.txt", None),
+                ],
+            }
+        );
+        let error = Session::turn(
+            session.clone(),
+            TurnRequestView::new("describe".to_owned()).with_attachments(vec![
+                ContentBlockView::ImagePath {
+                    path: String::new(),
+                },
+            ]),
+            None,
+        )
+        .await
+        .expect_err("empty attachment path must be refused");
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        assert!(
+            capture.request.lock().expect("request").is_none(),
+            "invalid attachment must not reach the driver"
+        );
+        Session::close(session).await.expect("close session");
         AgentsHub::close(instance).await.expect("close hub");
     }
 }

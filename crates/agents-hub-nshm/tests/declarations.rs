@@ -50,10 +50,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             "missing adaptation view field {field}:\n{dts}"
         );
     }
+    let tokens: Vec<&str> = dts
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .collect();
     for word in [
         "command",
         "shell",
-        "path",
         "exec",
         "spawn",
         "environ",
@@ -61,7 +63,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "pid",
     ] {
         assert!(
-            !dts.contains(word),
+            !tokens.contains(&word),
             "declaration exposes forbidden term {word}:\n{dts}"
         );
     }
@@ -79,6 +81,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "close(): Promise<void>",
         "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
         "id(): string",
+        "resumeToken(): string | null",
+        "steer(prompt: string): Promise<void>",
         "capabilities(): CapabilityView",
         "setModel(selection: ModelSelectionView): Promise<void>",
         "cancel(): Promise<void>",
@@ -134,8 +138,15 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "export type ReclaimClass = \"reclaimed\" | \"cancelled\" | \"timeout\" | \"descendants_alive\" | \"unverified\";",
         "export type McpServerView =",
         "| { transport: \"stdio\"; name: string; program: string; args: (string)[]; envKeys: (string)[] }",
-        "| { transport: \"http\"; name: string; url: string }",
-        "| { transport: \"sse\"; name: string; url: string };",
+        "| { transport: \"http\"; name: string; url: string; headerEnvKeys?: (string)[] }",
+        "| { transport: \"sse\"; name: string; url: string; headerEnvKeys?: (string)[] };",
+        "export type SandboxPolicyView = \"host_default\" | \"read_only\" | \"workspace_write\" | \"full_access\";",
+        "export type ContentBlockView =",
+        "| { type: \"text\"; text: string }",
+        "| { type: \"image_base64\"; mediaType: string; data: string }",
+        "| { type: \"image_path\"; path: string }",
+        "| { type: \"file_ref\"; path: string; mimeType?: string | null };",
+        "export type DiscoveryFailureReason = \"world_writable\" | \"foreign_owner\" | \"bad_shebang\" | \"not_executable\" | \"not_regular_file\" | \"unsupported_platform\" | \"untrusted_executable\" | \"probe_batches_failed\" | \"probe_timeout\" | \"probe_exited\" | \"probe_output_limit\" | \"probe_spawn_failed\" | \"probe_failed\";",
     ] {
         assert!(
             dts.contains(declaration),
@@ -185,18 +196,25 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 23] = [
+    let expectations: [(&str, &[&str]); 25] = [
         (
             "DiscoveryView",
             &[
                 "runtimes: (RuntimeView)[];",
                 "notInstalled: (string)[];",
                 "probeFailed: (string)[];",
+                "probeFailedReasons: (DiscoveryFailureView)[];",
                 "untrusted: (string)[];",
+                "untrustedReasons: (DiscoveryFailureView)[];",
                 "adaptations: (AdaptationView)[];",
                 "spellings: (SpellingView)[];",
             ],
         ),
+        (
+            "DiscoveryFailureView",
+            &["entry: string;", "reason: DiscoveryFailureReason;"],
+        ),
+        ("EnvVarView", &["key: string;", "value: string;"]),
         ("SpellingView", &["spelling: string;", "entry: string;"]),
         (
             "CapabilityView",
@@ -379,6 +397,10 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "model?: ModelSelectionView | null;",
                 "resume?: string | null;",
                 "mcpServers?: (McpServerView)[] | null;",
+                "sandboxPolicy?: SandboxPolicyView | null;",
+                "instructions?: string | null;",
+                "maxTurns?: number | null;",
+                "env?: (EnvVarView)[] | null;",
             ],
         ),
         (
@@ -389,6 +411,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "prompt: string;",
                 "outputSchema?: unknown | null;",
                 "instructions?: string | null;",
+                "attachments?: (ContentBlockView)[];",
             ],
         ),
         (

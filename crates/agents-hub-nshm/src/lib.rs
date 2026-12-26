@@ -61,11 +61,12 @@ use views::handle_closed;
 pub use views::{
     AbortObservation, AcpAgentSpecView, AdaptationReason, AdaptationStatus, AdaptationView,
     CapabilitySupport, CapabilitySupportView, CapabilityView, CatalogReason, CatalogSource,
-    CatalogTier, Cleanup, ClientInfoView, ContractView, DestinationView, DiscoveryOptionsView,
-    DiscoveryView, DriverId, HostAuthStatus, LeaderExit, McpServerView, ModelCatalogView,
-    ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView, ProfileBindingView,
-    ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass, ReclaimProofView,
-    ReclaimReason, RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView,
+    CatalogTier, Cleanup, ClientInfoView, ContentBlockView, ContractView, DestinationView,
+    DiscoveryFailureReason, DiscoveryFailureView, DiscoveryOptionsView, DiscoveryView, DriverId,
+    EnvVarView, HostAuthStatus, LeaderExit, McpServerView, ModelCatalogView, ModelSelectionView,
+    ModelView, OpenOptions, PermissionMode, ProbeView, ProfileBindingView, ProviderKind,
+    ProviderView, PureReasoningSupportView, ReclaimClass, ReclaimProofView, ReclaimReason,
+    RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView, SandboxPolicyView,
     SessionProfileView, SpellingView, StopReason, StopView, StructuredShotSupportView, TreeExit,
     TurnOutcomeView, TurnRequestView, UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
 };
@@ -252,7 +253,9 @@ impl AgentsHub {
             runtimes: Vec::new(),
             not_installed: Vec::new(),
             probe_failed: Vec::new(),
+            probe_failed_reasons: Vec::new(),
             untrusted: Vec::new(),
+            untrusted_reasons: Vec::new(),
             adaptations: Vec::new(),
             spellings,
         };
@@ -285,11 +288,29 @@ impl AgentsHub {
                 continue;
             }
             match discovered {
-                Discovered::UntrustedFile(_) => view.untrusted.push(entry.id.clone()),
-                Discovered::ProbeFailed(_) => view.probe_failed.push(entry.id.clone()),
+                Discovered::UntrustedFile(detail) => {
+                    view.untrusted.push(entry.id.clone());
+                    view.untrusted_reasons.push(DiscoveryFailureView {
+                        entry: entry.id.clone(),
+                        reason: crate::views::untrusted_failure_reason(&detail),
+                    });
+                }
+                Discovered::ProbeFailed(detail) => {
+                    view.probe_failed.push(entry.id.clone());
+                    view.probe_failed_reasons.push(DiscoveryFailureView {
+                        entry: entry.id.clone(),
+                        reason: crate::views::probe_failed_reason(&detail),
+                    });
+                }
                 Discovered::NotInstalled => view.not_installed.push(entry.id.clone()),
                 Discovered::Verified(_) => {}
-                _ => view.probe_failed.push(entry.id.clone()),
+                _ => {
+                    view.probe_failed.push(entry.id.clone());
+                    view.probe_failed_reasons.push(DiscoveryFailureView {
+                        entry: entry.id.clone(),
+                        reason: DiscoveryFailureReason::ProbeFailed,
+                    });
+                }
             }
         }
         for extra in extra_runtimes {
@@ -609,6 +630,15 @@ async fn open_core_session(
         .unwrap_or_default();
     let model = contract.model.map(Into::into);
     let binding = contract.binding;
+    let sandbox_policy = contract
+        .sandbox_policy
+        .map_or(agents_hub::SandboxPolicy::HostDefault, Into::into);
+    let instructions = contract.instructions;
+    let max_turns = contract.max_turns;
+    let env: Vec<(String, String)> = contract
+        .env
+        .map(|env| env.into_iter().map(Into::into).collect())
+        .unwrap_or_default();
     nsh_core::element::background(async move {
         hub.open_session(
             &runtime,
@@ -616,6 +646,10 @@ async fn open_core_session(
                 .with_profile(profile)
                 .with_binding(binding)
                 .with_permission_mode(permission_mode)
+                .with_sandbox_policy(sandbox_policy)
+                .with_instructions(instructions)
+                .with_max_turns(max_turns)
+                .with_env(env)
                 .with_timeout(timeout)
                 .with_model(model)
                 .with_resume(resume)
@@ -1297,7 +1331,9 @@ mod tests {
             runtimes: Vec::new(),
             not_installed: Vec::new(),
             probe_failed: Vec::new(),
+            probe_failed_reasons: Vec::new(),
             untrusted: Vec::new(),
+            untrusted_reasons: Vec::new(),
             adaptations,
             spellings: vec![SpellingView {
                 spelling: "claude-code".to_owned(),
@@ -1827,6 +1863,10 @@ mod tests {
             model: None,
             resume: None,
             mcp_servers: None,
+            sandbox_policy: None,
+            instructions: None,
+            max_turns: None,
+            env: None,
         }
     }
 
@@ -1850,6 +1890,7 @@ mod tests {
                 prompt: "hello".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1888,6 +1929,7 @@ mod tests {
                 prompt: "hello".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
             None,
         )
@@ -1971,6 +2013,7 @@ mod tests {
                 prompt: "hello".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
             None,
         )
@@ -2075,6 +2118,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2099,6 +2146,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2131,6 +2182,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2153,6 +2208,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2187,6 +2246,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2208,6 +2271,7 @@ mod tests {
                 prompt: r#"{"task":true}"#.to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2222,6 +2286,7 @@ mod tests {
                 prompt: r#"{"task":true}"#.to_owned(),
                 output_schema: Some(json!({"type": "object"})),
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2247,6 +2312,7 @@ mod tests {
                 prompt: "{}".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2261,6 +2327,7 @@ mod tests {
                 prompt: "hello".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2293,6 +2360,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2316,6 +2387,10 @@ mod tests {
                 ),
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2357,6 +2432,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2371,6 +2450,7 @@ mod tests {
                 prompt: "hang".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2430,6 +2510,10 @@ mod tests {
             model: None,
             resume: None,
             mcp_servers: None,
+            sandbox_policy: None,
+            instructions: None,
+            max_turns: None,
+            env: None,
         };
         let error = match AgentsHub::open_session(
             instance.clone(),
@@ -2633,6 +2717,10 @@ mod tests {
                     model: None,
                     resume: None,
                     mcp_servers: None,
+                    sandbox_policy: None,
+                    instructions: None,
+                    max_turns: None,
+                    env: None,
                 },
             )
             .await
@@ -2782,6 +2870,10 @@ done
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2798,6 +2890,7 @@ done
             prompt: r#"{"hello":"world"}"#.to_owned(),
             output_schema: Some(serde_json::json!({"type": "object"})),
             instructions: None,
+            attachments: Vec::new(),
         }
     }
 

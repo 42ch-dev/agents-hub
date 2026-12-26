@@ -794,3 +794,64 @@ async fn session_exposes_advertised_and_current_models() {
     assert!(Session::advertised_models(session.clone()).await.is_err());
     assert!(Session::current_model(session).await.is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discover_reports_sanitized_untrusted_reasons_without_host_paths() {
+    use agents_hub_nshm::{DiscoveryFailureReason, DiscoveryOptionsView};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("hermes");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write untrusted script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o777))
+        .expect("chmod world-writable script");
+    let hub = AgentsHub::with_extra_runtimes(Vec::new(), dir.path(), Vec::new());
+    let instance = Instance::new(hub);
+    let options =
+        DiscoveryOptionsView::new().with_extra_dirs(vec![dir.path().display().to_string()]);
+    let discovery = AgentsHub::discover(instance, Some(options))
+        .await
+        .expect("discover untrusted script");
+    assert!(
+        discovery.untrusted.iter().any(|entry| entry == "hermes"),
+        "untrusted entries: {:?}",
+        discovery.untrusted
+    );
+    let failure = discovery
+        .untrusted_reasons
+        .iter()
+        .find(|failure| failure.entry == "hermes")
+        .expect("hermes untrusted reason");
+    assert_eq!(failure.reason, DiscoveryFailureReason::UntrustedExecutable);
+    assert_eq!(discovery.untrusted_reasons.len(), discovery.untrusted.len());
+    assert_eq!(
+        discovery.probe_failed_reasons.len(),
+        discovery.probe_failed.len()
+    );
+    let json = nsh_core::element::to_json(&discovery).expect("serialize discovery view");
+    let encoded = json.to_string();
+    let host = dir.path().display().to_string();
+    assert!(
+        !encoded.contains(&host),
+        "discovery view leaked host path: {encoded}"
+    );
+    assert!(
+        !encoded.contains("is not a trusted executable"),
+        "discovery view leaked kernel detail: {encoded}"
+    );
+    assert!(
+        encoded.contains("\"reason\":\"untrusted_executable\""),
+        "missing sanitized reason category: {encoded}"
+    );
+    for failure in discovery
+        .untrusted_reasons
+        .iter()
+        .chain(discovery.probe_failed_reasons.iter())
+    {
+        let wire = nsh_core::element::to_json(failure)
+            .expect("serialize failure")
+            .to_string();
+        assert!(!wire.contains('/'), "reason leaked a path: {wire}");
+    }
+}

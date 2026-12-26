@@ -94,6 +94,17 @@ export interface ClientInfoView {
   version: string;
 }
 
+/** One input block attached to an agentic turn. */
+export type ContentBlockView =
+  /** Plain UTF-8 text. */
+  | { type: "text"; text: string }
+  /** Base64-encoded image bytes. */
+  | { type: "image_base64"; mediaType: string; data: string }
+  /** An image referenced by a local file path. */
+  | { type: "image_path"; path: string }
+  /** A file reference attached to the request. */
+  | { type: "file_ref"; path: string; mimeType?: string | null };
+
 /** Exact session contract selector. */
 export interface ContractView {
   /** Requested profile. */
@@ -112,6 +123,14 @@ export interface ContractView {
   resume?: string | null;
   /** MCP servers requested for an agentic session. */
   mcpServers?: (McpServerView)[] | null;
+  /** Sandbox policy requested for an agentic session; absent means host default. */
+  sandboxPolicy?: SandboxPolicyView | null;
+  /** Optional system or developer instructions for an agentic session. */
+  instructions?: string | null;
+  /** Optional maximum number of turns for an agentic session. */
+  maxTurns?: number | null;
+  /** Additional environment variables overlaid on an agentic session; values stay redacted in Debug output. */
+  env?: (EnvVarView)[] | null;
 }
 
 /** Consent-bound destination supplied by the consumer. */
@@ -124,6 +143,17 @@ export interface DestinationView {
   api: string;
   /** Upstream base URL. */
   baseUrl: string;
+}
+
+/** Stable sanitized category for a discovery failure reason. */
+export type DiscoveryFailureReason = "world_writable" | "foreign_owner" | "bad_shebang" | "not_executable" | "not_regular_file" | "unsupported_platform" | "untrusted_executable" | "probe_batches_failed" | "probe_timeout" | "probe_exited" | "probe_output_limit" | "probe_spawn_failed" | "probe_failed";
+
+/** One sanitized discovery failure reason category keyed by manifest entry id. */
+export interface DiscoveryFailureView {
+  /** Canonical manifest entry id. */
+  entry: string;
+  /** Stable sanitized failure reason category. */
+  reason: DiscoveryFailureReason;
 }
 
 /** Options controlling how discovery resolves runtimes. */
@@ -142,8 +172,12 @@ export interface DiscoveryView {
   notInstalled: (string)[];
   /** Canonical manifest entry ids whose runtime probe failed, at most one per entry, omitting entries in `runtimes`. */
   probeFailed: (string)[];
+  /** Sanitized probe-failure reason categories parallel to `probe_failed`. */
+  probeFailedReasons: (DiscoveryFailureView)[];
   /** Canonical manifest entry ids whose runtime failed trust checks, at most one per entry, omitting entries in `runtimes`. */
   untrusted: (string)[];
+  /** Sanitized trust-failure reason categories parallel to `untrusted`. */
+  untrustedReasons: (DiscoveryFailureView)[];
   /** One adaptation verdict per manifest entry, in manifest order. */
   adaptations: (AdaptationView)[];
   /** Every manifest spelling and alias mapped to its canonical entry id, in manifest order. */
@@ -152,6 +186,14 @@ export interface DiscoveryView {
 
 /** Registered driver identifier. */
 export type DriverId = "acp" | "claude" | "codex" | "dsh" | "omp_rpc" | "omp_structured_shot" | "pi_rpc";
+
+/** One environment variable overlaid on an agentic session; the value stays redacted in Debug output. */
+export interface EnvVarView {
+  /** Environment variable name. */
+  key: string;
+  /** Environment variable value; never printed in Debug output. */
+  value: string;
+}
 
 export type FrameView =
   | { kind: "text";
@@ -191,9 +233,9 @@ export type McpServerView =
   /** Local stdio transport. */
   | { transport: "stdio"; name: string; program: string; args: (string)[]; envKeys: (string)[] }
   /** Remote HTTP transport. */
-  | { transport: "http"; name: string; url: string }
+  | { transport: "http"; name: string; url: string; headerEnvKeys?: (string)[] }
   /** Remote SSE transport. */
-  | { transport: "sse"; name: string; url: string };
+  | { transport: "sse"; name: string; url: string; headerEnvKeys?: (string)[] };
 
 /** Opaque provider and model catalog for one runtime. */
 export interface ModelCatalogView {
@@ -412,6 +454,9 @@ export interface RuntimeView {
   entry: string;
 }
 
+/** Sandbox policy requested for an agentic session. */
+export type SandboxPolicyView = "host_default" | "read_only" | "workspace_write" | "full_access";
+
 /** Exact session profile selector. */
 export type SessionProfileView = "agentic" | "pure_reasoning" | "structured_shot";
 
@@ -464,6 +509,8 @@ export interface TurnRequestView {
   outputSchema?: unknown | null;
   /** Optional caller-supplied instructions for a pure-reasoning or structured-shot turn. */
   instructions?: string | null;
+  /** Ordered multimodal content blocks attached to an agentic turn. */
+  attachments?: (ContentBlockView)[];
 }
 
 /** Reported token usage for one completed turn. */
@@ -533,6 +580,10 @@ export declare class Session {
   turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>;
   /** Returns the opaque session identifier without host details. */
   id(): string;
+  /** Returns the native resume token when the driver exposes one. */
+  resumeToken(): string | null;
+  /** Delivers a mid-turn steering prompt to the active turn. */
+  steer(prompt: string): Promise<void>;
   /** Returns the measured narrowed capabilities of the open session. */
   capabilities(): CapabilityView;
   /** Returns models advertised by the open session. */
