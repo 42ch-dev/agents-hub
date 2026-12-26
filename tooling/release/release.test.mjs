@@ -2321,6 +2321,115 @@ _No user-visible changes._
     assert.match(rendered, /## \[0\.4\.0-rc\.1\] - 2026-12-20\n\n### agents-hub\n\n- Older kernel fix\./);
   });
 
+  it("keeps a newer prerelease preamble above the folded groups without an Unreleased body", () => {
+    const existing = `# Changelog
+
+## [0.4.0-rc.2] - 2026-12-22
+
+Prerelease migration note.
+
+### Fixed
+
+- Newer kernel fix.
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### Added
+
+- Older kernel fix.
+`;
+    const rendered = renderRelease(existing, "0.4.0", {
+      section: null,
+      body: null,
+      date: "2026-12-26",
+      header: "# Changelog",
+    });
+    const stable = rendered.slice(rendered.indexOf("## [0.4.0]"), rendered.indexOf("## [0.4.0-rc.2]"));
+    assert.equal(
+      stable,
+      `## [0.4.0] - 2026-12-26
+
+Prerelease migration note.
+
+### Added
+
+- Older kernel fix.
+
+### Fixed
+
+- Newer kernel fix.
+
+`,
+    );
+    assert.ok(stable.indexOf("Prerelease migration note.") < stable.indexOf("### Added"));
+    assert.equal(renderRelease(existing, "0.4.0", {
+      section: null,
+      body: null,
+      date: "2026-12-26",
+      header: "# Changelog",
+    }), rendered);
+  });
+
+  it("keeps a newer prerelease preamble above the folded groups with an Unreleased body", () => {
+    const existing = `# Changelog
+
+## [Unreleased]
+
+Curated migration note.
+
+## [0.4.0-rc.2] - 2026-12-22
+
+Prerelease migration note.
+
+### Fixed
+
+- Newer kernel fix.
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### Added
+
+- Older kernel fix.
+`;
+    const rendered = renderRelease(existing, "0.4.0", {
+      section: null,
+      body: unreleasedBody(existing),
+      date: "2026-12-26",
+      header: "# Changelog",
+    });
+    const stable = rendered.slice(rendered.indexOf("## [0.4.0]"), rendered.indexOf("## [0.4.0-rc.2]"));
+    assert.equal(
+      stable,
+      `## [0.4.0] - 2026-12-26
+
+Prerelease migration note.
+
+Curated migration note.
+
+### Added
+
+- Older kernel fix.
+
+### Fixed
+
+- Newer kernel fix.
+
+`,
+    );
+    assert.equal(rendered.includes("## [Unreleased]"), false);
+    const deduped = renderRelease(existing, "0.4.0", {
+      section: null,
+      body: "Prerelease migration note.",
+      date: "2026-12-26",
+      header: "# Changelog",
+    });
+    const dedupedStable = deduped.slice(
+      deduped.indexOf("## [0.4.0]"),
+      deduped.indexOf("## [0.4.0-rc.2]"),
+    );
+    assert.equal(dedupedStable.split("Prerelease migration note.").length - 1, 1);
+  });
+
   it("extracts the folded stable notes and keeps the prerelease notes extractable", () => {
     const root = createFixture();
     const existing = `# Changelog

@@ -284,13 +284,14 @@ function insertEntries(lines, headingIndex, regionEnd, fresh) {
 }
 
 /**
- * Merge generated entries into the curated body: an entry already present in the
- * same group or `####` subsection — compared as the complete trimmed text, so one
- * bullet never suppresses another that merely shares a prefix — is not repeated,
- * duplicate generated entries and empty generated groups are dropped, a new entry
- * joins its matching subsection (or its own group tightly) instead of opening a
- * second heading or adding blank lines between bullets, and a group the curated
- * body lacks is appended.
+ * Merge generated entries into the curated body: leading top-level prose before
+ * the first `### ` group is kept (deduplicated) above the merged groups, an entry
+ * already present in the same group or `####` subsection — compared as the
+ * complete trimmed text, so one bullet never suppresses another that merely
+ * shares a prefix — is not repeated, duplicate generated entries and empty
+ * generated groups are dropped, a new entry joins its matching subsection (or
+ * its own group tightly) instead of opening a second heading or adding blank
+ * lines between bullets, and a group the curated body lacks is appended.
  *
  * @param {string} curated
  * @param {string} generated
@@ -314,7 +315,9 @@ function mergeGenerated(curated, generated) {
     }
     return (curated.length > 0 ? `${curated}\n\n${text}` : text).replace(/\n{3,}/g, "\n\n");
   }
-  let merged = curated;
+  const firstGroup = generated.search(/^### /m);
+  const leading = firstGroup === -1 ? "" : generated.slice(0, firstGroup).trim();
+  let merged = leading.length > 0 ? combineCurated([leading, curated]) : curated;
   for (const { heading, body } of groups) {
     const { preamble, subsections } = splitSubsections(body);
     let lines = merged.split("\n");
