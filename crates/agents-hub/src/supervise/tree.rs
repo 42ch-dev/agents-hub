@@ -1,6 +1,8 @@
 //! Kernel-private process-tree ownership and spawn facade.
 
 use std::process::ExitStatus;
+#[cfg(windows)]
+use std::time::Duration;
 
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
@@ -86,6 +88,24 @@ impl TreeJob {
             return Ok(());
         }
         reclaim::kill_now(id)
+    }
+
+    /// Terminates the Windows job and polls its pid list until empty or `grace`
+    /// elapses. The job handle closes after observation, preserving kill-on-close.
+    #[cfg(windows)]
+    pub(crate) async fn terminate_and_observe(
+        &mut self,
+        id: TreeId,
+        grace: Duration,
+        poll: Duration,
+    ) -> Result<Vec<u32>, String> {
+        let Some(job) = self.job.take() else {
+            reclaim::kill_now(id)?;
+            return Err("job object was not created; tree exit cannot be observed".to_owned());
+        };
+        let observation = job.terminate_and_observe(grace, poll).await;
+        job.close();
+        observation
     }
 }
 

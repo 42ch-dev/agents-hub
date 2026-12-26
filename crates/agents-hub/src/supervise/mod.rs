@@ -37,3 +37,7 @@ pub(crate) use tree::{LeaderState, Supervisor, TreeId};
 #[cfg(all(test, unix))]
 #[path = "tests/reclaim.rs"]
 mod reclaim_integration_tests;
+
+#[cfg(all(test, windows))]
+#[path = "tests/reclaim_windows.rs"]
+mod reclaim_windows_integration_tests;

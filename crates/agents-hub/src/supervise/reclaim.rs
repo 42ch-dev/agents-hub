@@ -1,6 +1,6 @@
 //! Reclaim proof facts and the platform reclaim ladder.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::Survivor;
 use super::tree::TreeJob;
 use super::{Cleanup, LeaderExit, ReclaimProof, ReclaimRequest, TreeExit};
@@ -817,14 +817,9 @@ pub(crate) async fn run(
     use std::time::{Duration, Instant};
 
     let poll = request.budget.poll.max(Duration::from_millis(1));
-    // Closing the kill-on-close job terminates the leader and descendants created
-    // after assignment, including survivors left behind after the leader was reaped.
-    let cleanup = match job.terminate(id) {
-        Ok(()) => Cleanup::Done {
-            escalated_to_kill: true,
-        },
-        Err(detail) => Cleanup::Failed { detail },
-    };
+    let observation = job
+        .terminate_and_observe(id, request.budget.kill_grace, poll)
+        .await;
 
     let leader_exit = if leader_reaped {
         LeaderExit::Gone
@@ -851,14 +846,111 @@ pub(crate) async fn run(
         LeaderExit::NotObserved
     };
 
+    let (tree_exit, cleanup) = classify_job_observation(observation);
     ReclaimProof::new(
         None,
         request.reason,
         leader_exit,
-        TreeExit::Unverified,
+        tree_exit,
         request.abort,
         cleanup,
     )
+}
+
+#[cfg(windows)]
+fn classify_job_observation(observation: Result<Vec<u32>, String>) -> (TreeExit, Cleanup) {
+    match observation {
+        Ok(pids) if pids.is_empty() => (
+            TreeExit::Gone,
+            Cleanup::Done {
+                escalated_to_kill: true,
+            },
+        ),
+        Ok(pids) => {
+            let count = pids.len();
+            (
+                TreeExit::Alive {
+                    survivors: survivors_for_pids(&pids),
+                },
+                Cleanup::Failed {
+                    detail: format!("{count} live process(es) remain in job object"),
+                },
+            )
+        }
+        Err(detail) => (TreeExit::Unverified, Cleanup::Failed { detail }),
+    }
+}
+
+#[cfg(windows)]
+fn survivors_for_pids(pids: &[u32]) -> Vec<Survivor> {
+    // Bounded deterministic placeholders when metadata is unavailable: parent
+    // pid 0 and executable name "unknown".
+    const UNKNOWN_PPID: u32 = 0;
+    const UNKNOWN_COMM: &str = "unknown";
+
+    let processes = process_metadata();
+    pids.iter()
+        .map(|&pid| {
+            let (ppid, comm) = processes
+                .as_ref()
+                .and_then(|map| map.get(&pid))
+                .cloned()
+                .unwrap_or_else(|| (UNKNOWN_PPID, UNKNOWN_COMM.to_owned()));
+            Survivor::new(pid, ppid, comm)
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn process_metadata() -> Option<std::collections::BTreeMap<u32, (u32, String)>> {
+    use std::collections::BTreeMap;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: snapshot handles are owned and closed exactly once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    // SAFETY: a process snapshot with pid 0 returns a new owned handle.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let snapshot = OwnedHandle(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: entry is initialized with its byte size and snapshot is open.
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+        return None;
+    }
+    let mut processes = BTreeMap::new();
+    loop {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let comm = String::from_utf16_lossy(&entry.szExeFile[..end]);
+        processes.insert(entry.th32ProcessID, (entry.th32ParentProcessID, comm));
+        // SAFETY: entry remains valid and snapshot stays open for the loop.
+        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+            break;
+        }
+    }
+    Some(processes)
 }
 
 #[cfg(windows)]
@@ -894,4 +986,48 @@ pub(crate) async fn run(
             detail: "reclaim is unsupported on this platform".to_owned(),
         },
     )
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn observation_classifies_gone_and_failure() {
+        let (tree_exit, cleanup) = classify_job_observation(Ok(Vec::new()));
+        assert_eq!(tree_exit, TreeExit::Gone);
+        assert_eq!(
+            cleanup,
+            Cleanup::Done {
+                escalated_to_kill: true
+            }
+        );
+
+        let (tree_exit, cleanup) =
+            classify_job_observation(Err("failed to terminate job object".to_owned()));
+        assert_eq!(tree_exit, TreeExit::Unverified);
+        assert_eq!(
+            cleanup,
+            Cleanup::Failed {
+                detail: "failed to terminate job object".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn observation_reports_live_pid_with_real_metadata() {
+        let pid = std::process::id();
+        let (tree_exit, cleanup) = classify_job_observation(Ok(vec![pid]));
+        match tree_exit {
+            TreeExit::Alive { survivors } => {
+                assert_eq!(survivors.len(), 1);
+                assert_eq!(survivors[0].pid, pid);
+                assert_ne!(survivors[0].ppid, 0);
+                assert_ne!(survivors[0].comm, "unknown");
+                assert!(!survivors[0].comm.is_empty());
+            }
+            other => panic!("expected alive tree exit, got {other:?}"),
+        }
+        assert!(matches!(cleanup, Cleanup::Failed { .. }));
+    }
 }
