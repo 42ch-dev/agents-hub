@@ -403,9 +403,10 @@ When `TurnOutcomeView.usage` reports them, `id:outcome-usage-details` also rende
   `id:attachment-media-type` + `id:attachment-data`, `id:attachment-path`, and
   optional `id:attachment-mime-type`), and `id:attachment-add`. Added blocks render
   as removable rows with `id:attachment-remove-<index>` under `id:attachment-list`.
-  `store.validateAttachment` / `addAttachment` reject blank text, path, mediaType, or
-  base64 data (and non-base64 payloads) with an `INVALID_INPUT` refusal before
-  sending. `sendPrompt` forwards non-empty `store.attachments` as
+  `validateAttachment` (from `src/helpers/format.ts`, barrel-exported by
+  `src/workbench.tsx`) is called by `addAttachment` and `sendPrompt` to reject blank
+  text, path, mediaType, or base64 data (and non-base64 payloads) with an
+  `INVALID_INPUT` refusal before sending. `sendPrompt` forwards non-empty `store.attachments` as
   `TurnRequestView.attachments` for `agentic` turns only; an empty list omits
   `attachments` so prompt-only request shapes stay unchanged, and non-agentic sends
   with attachments refuse client-side with `INVALID_INPUT` before `session.turn`.
