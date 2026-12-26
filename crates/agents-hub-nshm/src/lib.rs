@@ -52,10 +52,10 @@ mod session;
 mod views;
 #[cfg(test)]
 use events::EventMapper;
-pub use events::{FrameView, StatusMessage};
+pub use events::{FrameView, StatusMessage, ToolCallStatusView};
 pub use session::Session;
 #[cfg(test)]
-use session::{FRAME_CHANNEL_CAPACITY, FrameBudget, JsFrameSink};
+use session::{FrameBudget, JsFrameSink};
 use session::{close_session, stream_turn};
 use views::handle_closed;
 pub use views::{
@@ -1440,7 +1440,7 @@ mod tests {
 
     #[test]
     fn concurrent_producers_publish_in_sequence_order() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(FRAME_CHANNEL_CAPACITY);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(std::sync::Mutex::new(JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1476,7 +1476,7 @@ mod tests {
 
     #[test]
     fn sink_delivers_burst_and_closure_refusal() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(FRAME_CHANNEL_CAPACITY);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1505,27 +1505,48 @@ mod tests {
     }
 
     #[test]
-    fn sink_refuses_turn_budget_overflow() {
-        let (sender, _receiver) = tokio::sync::mpsc::channel(FRAME_CHANNEL_CAPACITY);
+    fn sink_streams_more_than_the_old_frame_limit() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
         };
-        for _ in 0..crate::events::MAX_FRAMES_PER_TURN {
+        let count = 8193;
+        for _ in 0..count {
             sink.push(TurnFrame::Text {
-                delta: String::new(),
+                delta: "x".to_owned(),
             })
-            .expect("within frame budget");
+            .expect("frame within byte budget");
         }
-        assert_eq!(
-            sink.push(TurnFrame::Text {
-                delta: String::new(),
-            })
-            .expect_err("frame budget")
-            .code,
-            Refusal::ProtocolError
-        );
+        let mut frames = 0;
+        while receiver.try_recv().is_ok() {
+            frames += 1;
+        }
+        assert_eq!(frames, count);
+    }
+
+    #[test]
+    fn sink_refuses_turn_byte_budget_overflow_with_clear_error() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
+        };
+        let chunk = "x".repeat(1024 * 1024);
+        let mut error = None;
+        for _ in 0..=crate::events::MAX_BYTES_PER_TURN / chunk.len() {
+            if let Err(refused) = sink.push(TurnFrame::Text {
+                delta: chunk.clone(),
+            }) {
+                error = Some(refused);
+                break;
+            }
+        }
+        let error = error.expect("byte budget overflow");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(error.message.contains("turn frame budget"));
     }
 
     #[test]

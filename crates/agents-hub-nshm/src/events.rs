@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use agents_hub::TurnFrame;
+use agents_hub::{ToolCallStatus, TurnFrame};
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropEnum, PropError, TsTypes};
 use serde_json::Value;
 #[cfg(test)]
@@ -10,8 +10,8 @@ use serde_json::json;
 
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_TOOL_NAME_BYTES: usize = 128;
-pub(crate) const MAX_TOOL_INPUT_BYTES: usize = 256 * 1024;
-pub(crate) const MAX_FRAMES_PER_TURN: usize = 8192;
+/// Explicit per-turn frame memory guard. Exceeding it returns a clear
+/// `PROTOCOL_ERROR` refusal; frames are never truncated or rewritten.
 pub(crate) const MAX_BYTES_PER_TURN: usize = 64 * 1024 * 1024;
 
 /// One ordered, allowlisted event delivered for a turn.
@@ -51,6 +51,14 @@ pub enum FrameView {
         id: String,
         /// Exact tool output.
         output: String,
+        /// Optional lifecycle status reported by the harness.
+        status: Option<ToolCallStatusView>,
+        /// Whether the harness reported the call as failed.
+        is_error: Option<bool>,
+        /// Optional process exit code for command tools.
+        exit_code: Option<i32>,
+        /// Optional unified diff or file-change output.
+        diff: Option<String>,
     },
     /// A fixed kernel status.
     Status {
@@ -92,7 +100,21 @@ impl FrameView {
                 .len()
                 .saturating_add(name.len())
                 .saturating_add(value_bytes(input)),
-            Self::ToolCallUpdate { id, output, .. } => id.len().saturating_add(output.len()),
+            Self::ToolCallUpdate {
+                id,
+                output,
+                status,
+                is_error,
+                exit_code,
+                diff,
+                ..
+            } => id
+                .len()
+                .saturating_add(output.len())
+                .saturating_add(status.map_or(0, |_| 8))
+                .saturating_add(is_error.map_or(0, |_| 4))
+                .saturating_add(exit_code.map_or(0, |_| 8))
+                .saturating_add(diff.as_ref().map_or(0, String::len)),
             Self::Status { .. } => 8,
             Self::Plan { text, .. } => text.len(),
         }
@@ -139,6 +161,36 @@ impl PropEnum for StatusMessage {
             Self::Cancelling => "cancelling",
             Self::Completed => "completed",
             Self::Failed => "failed",
+        }
+    }
+}
+
+/// Lifecycle status of a tool call crossing the boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum ToolCallStatusView {
+    /// The call has been accepted but not started.
+    #[prop(rename = "pending")]
+    Pending,
+    /// The call is executing.
+    #[prop(rename = "running")]
+    Running,
+    /// The call completed successfully.
+    #[prop(rename = "completed")]
+    Completed,
+    /// The call failed.
+    #[prop(rename = "failed")]
+    Failed,
+}
+
+impl From<ToolCallStatus> for ToolCallStatusView {
+    fn from(status: ToolCallStatus) -> Self {
+        match status {
+            ToolCallStatus::Pending => Self::Pending,
+            ToolCallStatus::Running => Self::Running,
+            ToolCallStatus::Completed => Self::Completed,
+            ToolCallStatus::Failed => Self::Failed,
+            _ => unreachable!("tool call status projection must be updated"),
         }
     }
 }
@@ -201,7 +253,15 @@ impl FrameView {
                 host.set_field(object, "name", name.to_js(host)?.into_raw())?;
                 host.set_field(object, "input", input.to_js(host)?.into_raw())?;
             }
-            Self::ToolCallUpdate { id, output, .. } => {
+            Self::ToolCallUpdate {
+                id,
+                output,
+                status,
+                is_error,
+                exit_code,
+                diff,
+                ..
+            } => {
                 host.set_field(
                     object,
                     "kind",
@@ -209,6 +269,18 @@ impl FrameView {
                 )?;
                 host.set_field(object, "id", id.to_js(host)?.into_raw())?;
                 host.set_field(object, "output", output.to_js(host)?.into_raw())?;
+                if let Some(status) = status {
+                    host.set_field(object, "status", status.to_js(host)?.into_raw())?;
+                }
+                if let Some(is_error) = is_error {
+                    host.set_field(object, "isError", is_error.to_js(host)?.into_raw())?;
+                }
+                if let Some(exit_code) = exit_code {
+                    host.set_field(object, "exitCode", exit_code.to_js(host)?.into_raw())?;
+                }
+                if let Some(diff) = diff {
+                    host.set_field(object, "diff", diff.to_js(host)?.into_raw())?;
+                }
             }
             Self::Status { message, .. } => {
                 host.set_field(
@@ -235,8 +307,9 @@ impl JsValue for FrameView {
     fn ts_type(types: &mut TsTypes) -> String {
         types.declare("FrameView", |types| {
             let common = "  seq: number;\n";
+            let tool_call_status = ToolCallStatusView::ts_type(types);
             format!(
-                "export type FrameView =\n  | {{ kind: \"text\";\n{common}  delta: string; }}\n  | {{ kind: \"thought\";\n{common}  delta: string; }}\n  | {{ kind: \"tool_call\";\n{common}  id: string;\n  name: string;\n  input: {}; }}\n  | {{ kind: \"tool_call_update\";\n{common}  id: string;\n  output: string; }}\n  | {{ kind: \"status\";\n{common}  message: {}; }}\n  | {{ kind: \"plan\";\n{common}  text: string; }}",
+                "export type FrameView =\n  | {{ kind: \"text\";\n{common}  delta: string; }}\n  | {{ kind: \"thought\";\n{common}  delta: string; }}\n  | {{ kind: \"tool_call\";\n{common}  id: string;\n  name: string;\n  input: {}; }}\n  | {{ kind: \"tool_call_update\";\n{common}  id: string;\n  output: string;\n  status?: {tool_call_status} | null;\n  isError?: boolean | null;\n  exitCode?: number | null;\n  diff?: string | null; }}\n  | {{ kind: \"status\";\n{common}  message: {}; }}\n  | {{ kind: \"plan\";\n{common}  text: string; }}",
                 Value::ts_type(types),
                 StatusMessage::ts_type(types),
             )
@@ -287,7 +360,14 @@ impl EventMapper {
                     None => failed(seq),
                 }
             }
-            TurnFrame::ToolCallUpdate { id, output, .. } => {
+            TurnFrame::ToolCallUpdate {
+                id,
+                output,
+                status,
+                is_error,
+                exit_code,
+                diff,
+            } => {
                 let Some(id) = sanitize_metadata(id) else {
                     return failed(seq);
                 };
@@ -297,7 +377,15 @@ impl EventMapper {
                         message: StatusMessage::Failed,
                     };
                 }
-                FrameView::ToolCallUpdate { seq, id, output }
+                FrameView::ToolCallUpdate {
+                    seq,
+                    id,
+                    output,
+                    status: status.map(ToolCallStatusView::from),
+                    is_error,
+                    exit_code,
+                    diff,
+                }
             }
             TurnFrame::Status { message } => {
                 let message = match message.as_str() {
@@ -317,6 +405,10 @@ impl EventMapper {
                 };
                 FrameView::Status { seq, message }
             }
+            TurnFrame::Plan { text } => FrameView::Plan {
+                seq,
+                text: truncate_utf8(text, MAX_METADATA_BYTES),
+            },
             // Unknown non-error variants are preserved without fabricating a failure.
             _ => FrameView::Plan {
                 seq,
@@ -381,9 +473,6 @@ fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
 }
 
 fn validate_input(input: Value) -> Option<Value> {
-    if serde_json::to_vec(&input).ok()?.len() > MAX_TOOL_INPUT_BYTES {
-        return None;
-    }
     valid_json_depth(&input, 0).then_some(input)
 }
 
@@ -436,10 +525,10 @@ mod tests {
             TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
                 output: "done".to_owned(),
-                status: None,
-                is_error: None,
-                exit_code: None,
-                diff: None,
+                status: Some(ToolCallStatus::Completed),
+                is_error: Some(false),
+                exit_code: Some(0),
+                diff: Some("--- a\n+++ b".to_owned()),
             },
             TurnFrame::Text {
                 delta: "answer".to_owned(),
@@ -452,7 +541,17 @@ mod tests {
         );
         assert!(matches!(&mapped[0], FrameView::Thought { delta, .. } if delta == "reason"));
         assert!(matches!(&mapped[2], FrameView::ToolCall { name, .. } if name == "read"));
-        assert!(matches!(&mapped[3], FrameView::ToolCallUpdate { output, .. } if output == "done"));
+        assert!(matches!(
+            &mapped[3],
+            FrameView::ToolCallUpdate {
+                output,
+                status: Some(ToolCallStatusView::Completed),
+                is_error: Some(false),
+                exit_code: Some(0),
+                diff: Some(diff),
+                ..
+            } if output == "done" && diff == "--- a\n+++ b"
+        ));
         let mut second = EventMapper::default();
         assert_eq!(
             second
@@ -510,11 +609,6 @@ mod tests {
                 diff: None,
             },
             TurnFrame::ToolCall {
-                id: "large".to_owned(),
-                name: "read".to_owned(),
-                input: json!({"value": "x".repeat(MAX_TOOL_INPUT_BYTES)}),
-            },
-            TurnFrame::ToolCall {
                 id: "bad\nid".to_owned(),
                 name: "read".to_owned(),
                 input: Value::Null,
@@ -548,6 +642,32 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn preserves_oversized_tool_input_without_rewriting_to_failed() {
+        let mut mapper = EventMapper::default();
+        let large = "x".repeat(512 * 1024);
+        let input = json!({"value": large});
+        let mapped = mapper.map(TurnFrame::ToolCall {
+            id: "large".to_owned(),
+            name: "read".to_owned(),
+            input: input.clone(),
+        });
+        let FrameView::ToolCall { input: actual, .. } = mapped else {
+            panic!("expected tool call frame");
+        };
+        assert_eq!(actual, input);
+    }
+
+    #[test]
+    fn maps_kernel_plan_directly_to_plan_frame() {
+        let mut mapper = EventMapper::default();
+        let text = "## Plan\n1. Inspect\n2. Patch".to_owned();
+        assert_eq!(
+            mapper.map(TurnFrame::Plan { text: text.clone() }),
+            FrameView::Plan { seq: 1, text }
+        );
     }
 
     #[test]
@@ -732,6 +852,8 @@ mod tests {
             "nested": {"/Users/canary/private": 1},
             "large": "x".repeat(MAX_METADATA_BYTES + 1)
         });
+        let oversized = json!({"value": "x".repeat(512 * 1024)});
+        assert_eq!(validate_input(oversized.clone()), Some(oversized));
         assert_eq!(validate_input(input.clone()), Some(input));
         assert_eq!(
             validate_input(json!({"nested": {"https://user@example.invalid/x?sig=canary": 1}})),
@@ -769,10 +891,8 @@ mod tests {
         let input = json!({"null": null, "bool": true, "number": 1.5, "array": ["safe"]});
         assert_eq!(validate_input(input.clone()), Some(input));
         assert_eq!(validate_input(json!([1, 2, 3])), Some(json!([1, 2, 3])));
-        assert_eq!(
-            validate_input(json!({"value": "x".repeat(MAX_TOOL_INPUT_BYTES)})),
-            None
-        );
+        let oversized = json!({"value": "x".repeat(512 * 1024)});
+        assert_eq!(validate_input(oversized.clone()), Some(oversized));
         let mut nested = Value::Null;
         for _ in 0..66 {
             nested = json!([nested]);

@@ -2495,6 +2495,196 @@ mod acp_frame_boundary {
         assert_handle_closed_refusal(&error);
         AgentsHub::close(instance).await.expect("close hub");
     }
+
+    #[tokio::test]
+    async fn session_turn_maps_plan_and_structured_tool_call_update_losslessly() {
+        let large_input = "x".repeat(300 * 1024);
+        let large_output = "y".repeat(300 * 1024);
+        let frames = vec![
+            TurnFrame::Plan {
+                text: "## Plan\n1. Inspect\n2. Patch".to_owned(),
+            },
+            TurnFrame::ToolCall {
+                id: "call-1".to_owned(),
+                name: "write".to_owned(),
+                input: json!({"data": large_input}),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "call-1".to_owned(),
+                output: large_output.clone(),
+                status: Some(agents_hub::ToolCallStatus::Completed),
+                is_error: Some(false),
+                exit_code: Some(0),
+                diff: Some("--- a\n+++ b".to_owned()),
+            },
+        ];
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        let frames = host.frames();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            frames[0],
+            json!({"seq": 1.0, "kind": "plan", "text": "## Plan\n1. Inspect\n2. Patch"})
+        );
+        assert_eq!(
+            frames[1],
+            json!({"seq": 2.0, "kind": "tool_call", "id": "call-1", "name": "write", "input": {"data": large_input}})
+        );
+        assert_eq!(frames[2]["seq"], 3.0);
+        assert_eq!(frames[2]["kind"], "tool_call_update");
+        assert_eq!(frames[2]["id"], "call-1");
+        assert_eq!(frames[2]["output"], large_output);
+        assert_eq!(frames[2]["status"], "completed");
+        assert_eq!(frames[2]["isError"], false);
+        assert_eq!(frames[2]["exitCode"], 0.0);
+        assert_eq!(frames[2]["diff"], "--- a\n+++ b");
+        assert_eq!(frames[2].as_object().expect("object").len(), 8);
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn session_turn_streams_more_than_8192_frames_without_failure() {
+        let frames: Vec<TurnFrame> = (0..8193)
+            .map(|_| TurnFrame::Text {
+                delta: "x".to_owned(),
+            })
+            .collect();
+        let (instance, runtime, _directory) = frame_hub(frames).await;
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView::new(SessionProfileView::Agentic),
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let host = JsonTestHost::new();
+        let callback = recording_callback(&host);
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(callback),
+        )
+        .await
+        .expect("long turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        let frames = host.frames();
+        assert_eq!(frames.len(), 8193);
+        assert!(frames.iter().all(|frame| frame["kind"] == "text"));
+        assert_eq!(frames[0]["seq"], 1.0);
+        assert_eq!(frames[8192]["seq"], 8193.0);
+        let proof = Session::close(session).await.expect("close session");
+        assert_eq!(proof.survivors, 0);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+}
+
+#[test]
+fn usage_view_projects_rich_usage_fields() {
+    let outcome = agents_hub::TurnOutcome {
+        stop: agents_hub::StopReason::EndTurn,
+        usage: Some(agents_hub::Usage {
+            input_tokens: 10,
+            output_tokens: 20,
+            cache_read_tokens: Some(3),
+            cache_write_tokens: Some(4),
+            reasoning_tokens: Some(5),
+            cost_usd: Some(0.0125),
+            context_window_used: Some(900),
+            context_window_size: Some(200_000),
+        }),
+    };
+    let view = agents_hub_nshm::TurnOutcomeView::from(outcome);
+    assert_eq!(
+        to_json(&view),
+        serde_json::json!({
+            "stop": {"reason": "end_turn"},
+            "usage": {
+                "inputTokens": 10.0,
+                "outputTokens": 20.0,
+                "cacheReadTokens": 3.0,
+                "cacheWriteTokens": 4.0,
+                "reasoningTokens": 5.0,
+                "costUsd": 0.0125,
+                "contextWindowUsed": 900.0,
+                "contextWindowSize": 200000.0
+            }
+        })
+    );
+}
+
+#[test]
+fn actionable_refusal_codes_round_trip_with_prompt_dispatched() {
+    use agents_hub::Refusal;
+    use agents_hub_nshm::{RefusalCode, RefusalProbe, refusal_to_js_error};
+    for (refusal, code, literal) in [
+        (
+            Refusal::RateLimited,
+            RefusalCode::RateLimited,
+            "RATE_LIMITED",
+        ),
+        (
+            Refusal::QuotaExceeded,
+            RefusalCode::QuotaExceeded,
+            "QUOTA_EXCEEDED",
+        ),
+        (
+            Refusal::ModelNotFound,
+            RefusalCode::ModelNotFound,
+            "MODEL_NOT_FOUND",
+        ),
+        (
+            Refusal::ContextOverflow,
+            RefusalCode::ContextOverflow,
+            "CONTEXT_OVERFLOW",
+        ),
+    ] {
+        for dispatched in [false, true] {
+            let probe: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+                "code": literal,
+                "message": "upstream detail",
+                "promptDispatched": dispatched
+            }))
+            .expect("refusal probe");
+            let view = AgentsHub::parse_refusal(probe).expect("parsed refusal");
+            assert_eq!(view.code, code);
+            assert_eq!(view.code.as_str(), literal);
+            assert_eq!(view.prompt_dispatched, dispatched);
+            let error = refusal_to_js_error(
+                agents_hub::Refused::new(refusal, "upstream detail")
+                    .with_prompt_dispatched(dispatched),
+            );
+            assert_eq!(error.code(), Some(literal));
+            let nsh_core::element::JsError::Fields(fields) = &error else {
+                panic!("refusal must attach fields");
+            };
+            assert_eq!(
+                fields
+                    .field("promptDispatched")
+                    .and_then(serde_json::Value::as_bool),
+                Some(dispatched)
+            );
+        }
+    }
 }
 
 #[cfg(unix)]

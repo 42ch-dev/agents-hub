@@ -14,7 +14,7 @@ use nsh_core::element::{Callback, Instance, JsError, class};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
-use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_TURN};
+use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN};
 use crate::views::{
     CapabilityView, ModelSelectionView, ModelView, ReclaimProofView, SessionProfileView,
     TurnOutcomeView, TurnRequestView, handle_closed, refusal_to_js_error,
@@ -78,7 +78,7 @@ pub(crate) async fn stream_turn(
     request: TurnRequest,
     on_frame: Option<&Callback<FrameView, ()>>,
 ) -> Result<TurnOutcomeView, JsError> {
-    let (sender, mut receiver) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
+    let (sender, mut receiver) = mpsc::unbounded_channel();
     let task = BackgroundTask::spawn(async move {
         let mut sink = JsFrameSink {
             sender,
@@ -95,7 +95,7 @@ pub(crate) async fn stream_turn(
 
 async fn pump_frames<T>(
     mut task: BackgroundTask<Result<T, Refused>>,
-    receiver: &mut mpsc::Receiver<FrameView>,
+    receiver: &mut mpsc::UnboundedReceiver<FrameView>,
     on_frame: Option<&Callback<FrameView, ()>>,
 ) -> Result<T, Refused> {
     loop {
@@ -418,17 +418,13 @@ impl Session {
     }
 }
 
-/// Bounded frame queue sized to the per-turn frame budget so no valid burst can fill it.
-pub(crate) const FRAME_CHANNEL_CAPACITY: usize = MAX_FRAMES_PER_TURN;
-
 #[derive(Default)]
 pub(crate) struct FrameBudget {
-    frames: usize,
     bytes: usize,
 }
 
 pub(crate) struct JsFrameSink {
-    pub(crate) sender: mpsc::Sender<FrameView>,
+    pub(crate) sender: mpsc::UnboundedSender<FrameView>,
     pub(crate) mapper: Mutex<EventMapper>,
     pub(crate) budget: Mutex<FrameBudget>,
 }
@@ -439,26 +435,18 @@ impl FrameSink for JsFrameSink {
         let frame = mapper.map(frame);
         let bytes = frame.budget_bytes();
         let mut budget = self.budget.lock().expect("frame budget poisoned");
-        let frames = budget.frames.saturating_add(1);
         let total_bytes = budget.bytes.saturating_add(bytes);
-        if frames > MAX_FRAMES_PER_TURN || total_bytes > MAX_BYTES_PER_TURN {
-            return Err(Refusal::ProtocolError.into());
+        if total_bytes > MAX_BYTES_PER_TURN {
+            return Err(Refused::new(
+                Refusal::ProtocolError,
+                format!("turn frame budget of {MAX_BYTES_PER_TURN} bytes exceeded"),
+            ));
         }
-        budget.frames = frames;
         budget.bytes = total_bytes;
         drop(budget);
-        // The channel accepts MAX_FRAMES_PER_TURN frames, so the budget above makes
-        // `Full` unreachable for one turn; keep it a deterministic protocol failure.
-        match self.sender.try_send(frame) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(Refusal::Cancelled.into()),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(Refused {
-                code: Refusal::ProtocolError,
-                message: "frame channel is full".to_owned(),
-                source: None,
-                prompt_dispatched: false,
-            }),
-        }
+        self.sender
+            .send(frame)
+            .map_err(|_| Refusal::Cancelled.into())
     }
 }
 
@@ -577,9 +565,9 @@ mod tests {
 
     #[tokio::test]
     async fn pump_frames_awaits_task_when_channel_closes_first() {
-        let (sender, mut receiver) = mpsc::channel::<FrameView>(4);
+        let (sender, mut receiver) = mpsc::unbounded_channel::<FrameView>();
         sender
-            .try_send(FrameView::Plan {
+            .send(FrameView::Plan {
                 seq: 1,
                 text: "first".to_owned(),
             })

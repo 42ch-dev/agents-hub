@@ -168,7 +168,11 @@ export type FrameView =
   | { kind: "tool_call_update";
   seq: number;
   id: string;
-  output: string; }
+  output: string;
+  status?: ToolCallStatusView | null;
+  isError?: boolean | null;
+  exitCode?: number | null;
+  diff?: string | null; }
   | { kind: "status";
   seq: number;
   message: "starting" | "running" | "cancelling" | "completed" | "failed"; }
@@ -380,7 +384,7 @@ export interface ReclaimProofView {
 export type ReclaimReason = "cancelled" | "timeout" | "shutdown";
 
 /** A stable refusal code exposed as a string literal. */
-export type RefusalCode = "NOT_INSTALLED" | "PROBE_FAILED" | "HOST_AUTH_UNAVAILABLE" | "UNTRUSTED_FILE" | "UNKNOWN_RUNTIME" | "UNSUPPORTED" | "CAPABILITY_UNPROVEN" | "CONSENT_MISSING" | "PRELUDE_STATE_MISSING" | "SEAL_SYSTEM_PROMPT_NOT_EMPTY" | "SEAL_TOOLS_NOT_EMPTY" | "SEAL_HISTORY_NOT_EMPTY" | "PRELUDE_MODEL_UNREADABLE" | "PRELUDE_MODEL_LIST_NOT_PINNED" | "DESTINATION_CHANGED" | "UPSTREAM_CHANGED" | "SPAWN_FAILED" | "PROTOCOL_ERROR" | "TIMEOUT" | "CANCELLED" | "DESCENDANTS_ALIVE" | "RECLAIM_UNVERIFIED" | "INVALID_INPUT" | "HANDLE_CLOSED" | "INTERNAL";
+export type RefusalCode = "NOT_INSTALLED" | "PROBE_FAILED" | "HOST_AUTH_UNAVAILABLE" | "UNTRUSTED_FILE" | "UNKNOWN_RUNTIME" | "UNSUPPORTED" | "CAPABILITY_UNPROVEN" | "CONSENT_MISSING" | "PRELUDE_STATE_MISSING" | "SEAL_SYSTEM_PROMPT_NOT_EMPTY" | "SEAL_TOOLS_NOT_EMPTY" | "SEAL_HISTORY_NOT_EMPTY" | "PRELUDE_MODEL_UNREADABLE" | "PRELUDE_MODEL_LIST_NOT_PINNED" | "DESTINATION_CHANGED" | "UPSTREAM_CHANGED" | "SPAWN_FAILED" | "PROTOCOL_ERROR" | "TIMEOUT" | "CANCELLED" | "DESCENDANTS_ALIVE" | "RECLAIM_UNVERIFIED" | "INVALID_INPUT" | "HANDLE_CLOSED" | "INTERNAL" | "RATE_LIMITED" | "QUOTA_EXCEEDED" | "MODEL_NOT_FOUND" | "CONTEXT_OVERFLOW";
 
 /** A stable refusal code with caller-facing detail. */
 export interface RefusalView {
@@ -434,6 +438,9 @@ export interface StructuredShotSupportView {
   outputSchema: CapabilitySupport;
 }
 
+/** Lifecycle status of a tool call crossing the boundary. */
+export type ToolCallStatusView = "pending" | "running" | "completed" | "failed";
+
 /** Fact 2: every descendant in the group. */
 export type TreeExit = "gone" | "zombies_only" | "alive" | "unverified";
 
@@ -465,6 +472,18 @@ export interface UsageView {
   inputTokens: number;
   /** Output tokens produced. */
   outputTokens: number;
+  /** Prompt cache read tokens reported by the harness. */
+  cacheReadTokens?: number | null;
+  /** Prompt cache write tokens reported by the harness. */
+  cacheWriteTokens?: number | null;
+  /** Reasoning tokens reported by the harness. */
+  reasoningTokens?: number | null;
+  /** Reported cost in USD. */
+  costUsd?: number | null;
+  /** Tokens currently occupying the context window. */
+  contextWindowUsed?: number | null;
+  /** Total context window size in tokens. */
+  contextWindowSize?: number | null;
 }
 
 /** The static boundary for opaque kernel values. */

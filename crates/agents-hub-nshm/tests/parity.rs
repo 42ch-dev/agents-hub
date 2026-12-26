@@ -849,17 +849,19 @@ const REFUSAL_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::Refusal, ContextOverflow, "CONTEXT_OVERFLOW"),
 ];
 
-/// Kernel refusal codes not yet projected into the frozen NSHM 0.4.0 surface.
-const NSHM_DEFERRED_REFUSAL_CODES: &[&str] = &[
-    "RATE_LIMITED",
-    "QUOTA_EXCEEDED",
-    "MODEL_NOT_FOUND",
-    "CONTEXT_OVERFLOW",
-];
+/// Kernel refusal codes not yet projected into the frozen NSHM surface.
+const NSHM_DEFERRED_REFUSAL_CODES: &[&str] = &[];
 
 /// Published NSHM 0.4.0 union members whose kernel variants were removed.
 const LEGACY_NSHM_UNION_MEMBERS: &[(&str, &str)] =
     &[("AbortObservation", "observed"), ("Cleanup", "skipped")];
+
+const TOOL_CALL_STATUS_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::ToolCallStatus, Pending, "pending"),
+    string_member!(agents_hub::ToolCallStatus, Running, "running"),
+    string_member!(agents_hub::ToolCallStatus, Completed, "completed"),
+    string_member!(agents_hub::ToolCallStatus, Failed, "failed"),
+];
 
 const PERMISSION_MODE_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::PermissionMode, DenyAll, "denyAll"),
@@ -1189,6 +1191,11 @@ const PAIRS: &[Pair] = &[
         "static refusalCodes(): (RefusalCode)[]",
     ),
     Pair::string_union("Refusal::ALL", "RefusalCode", REFUSAL_MEMBERS),
+    Pair::string_union(
+        "ToolCallStatus",
+        "ToolCallStatusView",
+        TOOL_CALL_STATUS_MEMBERS,
+    ),
     Pair::method(
         "Capabilities::NAMES",
         "AgentsHub::capabilityNames",
@@ -1590,6 +1597,30 @@ const PAIRS: &[Pair] = &[
                         output,
                         "output: string"
                     ),
+                    payload_field!(
+                        agents_hub::TurnFrame,
+                        ToolCallUpdate,
+                        status,
+                        "status?: ToolCallStatusView | null"
+                    ),
+                    payload_field!(
+                        agents_hub::TurnFrame,
+                        ToolCallUpdate,
+                        is_error,
+                        "isError?: boolean | null"
+                    ),
+                    payload_field!(
+                        agents_hub::TurnFrame,
+                        ToolCallUpdate,
+                        exit_code,
+                        "exitCode?: number | null"
+                    ),
+                    payload_field!(
+                        agents_hub::TurnFrame,
+                        ToolCallUpdate,
+                        diff,
+                        "diff?: string | null"
+                    ),
                 ]
             ),
             tagged_variant!(
@@ -1606,8 +1637,8 @@ const PAIRS: &[Pair] = &[
                     ),
                 ]
             ),
-            // ACP Plan and non-vocabulary status text project from TurnFrame::Status
-            // into a sanitized FrameView::Plan arm.
+            // Non-vocabulary status text still projects from TurnFrame::Status into
+            // a sanitized FrameView::Plan arm.
             tagged_variant!(
                 agents_hub::TurnFrame,
                 Status,
@@ -1615,6 +1646,15 @@ const PAIRS: &[Pair] = &[
                 &[
                     method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
                     payload_field!(agents_hub::TurnFrame, Status, message, "text: string"),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::TurnFrame,
+                Plan,
+                "plan",
+                &[
+                    method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
+                    payload_field!(agents_hub::TurnFrame, Plan, text, "text: string"),
                 ]
             ),
         ],
@@ -1637,6 +1677,32 @@ const PAIRS: &[Pair] = &[
         &[
             field!(agents_hub::Usage, input_tokens, "inputTokens: number"),
             field!(agents_hub::Usage, output_tokens, "outputTokens: number"),
+            field!(
+                agents_hub::Usage,
+                cache_read_tokens,
+                "cacheReadTokens?: number | null"
+            ),
+            field!(
+                agents_hub::Usage,
+                cache_write_tokens,
+                "cacheWriteTokens?: number | null"
+            ),
+            field!(
+                agents_hub::Usage,
+                reasoning_tokens,
+                "reasoningTokens?: number | null"
+            ),
+            field!(agents_hub::Usage, cost_usd, "costUsd?: number | null"),
+            field!(
+                agents_hub::Usage,
+                context_window_used,
+                "contextWindowUsed?: number | null"
+            ),
+            field!(
+                agents_hub::Usage,
+                context_window_size,
+                "contextWindowSize?: number | null"
+            ),
         ],
     ),
     Pair::dto(
@@ -2175,10 +2241,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust sandbox policy contract; NSHM exposes no sandbox policy field",
     ),
     (
-        "ToolCallStatus",
-        "Rust tool-call status enum; NSHM FrameView keeps the lossless payload surface",
-    ),
-    (
         "Session::prompt_dispatched",
         "Rust session dispatch-state accessor; NSHM reports promptDispatched on refusals",
     ),
@@ -2371,7 +2433,11 @@ fn diff_tagged_union(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
         ));
         return;
     };
+    let mut checked_kinds = BTreeSet::new();
     for variant in pair.variants {
+        if !checked_kinds.insert(variant.kind) {
+            continue;
+        }
         let Some(actual_fields) = actual_arms.get(variant.kind) else {
             gaps.push(Gap::NshmFieldMismatch(
                 pair.rust.to_owned(),
@@ -2706,6 +2772,7 @@ fn turn_frame_variant_name(frame: &agents_hub::TurnFrame) -> &'static str {
         agents_hub::TurnFrame::ToolCall { .. } => "ToolCall",
         agents_hub::TurnFrame::ToolCallUpdate { .. } => "ToolCallUpdate",
         agents_hub::TurnFrame::Status { .. } => "Status",
+        agents_hub::TurnFrame::Plan { .. } => "Plan",
         _ => "Unknown",
     }
 }
@@ -2889,6 +2956,9 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::TurnFrame::Status { message } => {
             let _: String = message;
         }
+        agents_hub::TurnFrame::Plan { text } => {
+            let _: String = text;
+        }
         _ => {}
     };
     let _ = |frame: agents_hub_nshm::FrameView| {
@@ -2923,6 +2993,9 @@ fn rust_projection_sources_are_anchored() {
         }),
         turn_frame_variant_name(&agents_hub::TurnFrame::Status {
             message: String::new(),
+        }),
+        turn_frame_variant_name(&agents_hub::TurnFrame::Plan {
+            text: String::new(),
         }),
     ]
     .into_iter()

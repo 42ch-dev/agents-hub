@@ -1073,17 +1073,29 @@ pub struct StopView {
 }
 
 /// Reported token usage for one completed turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
+#[derive(Debug, Clone, Copy, PartialEq, JsObject)]
 #[prop(exact)]
 pub struct UsageView {
     /// Input tokens consumed.
     pub input_tokens: u64,
     /// Output tokens produced.
     pub output_tokens: u64,
+    /// Prompt cache read tokens reported by the harness.
+    pub cache_read_tokens: Option<u64>,
+    /// Prompt cache write tokens reported by the harness.
+    pub cache_write_tokens: Option<u64>,
+    /// Reasoning tokens reported by the harness.
+    pub reasoning_tokens: Option<u64>,
+    /// Reported cost in USD.
+    pub cost_usd: Option<f64>,
+    /// Tokens currently occupying the context window.
+    pub context_window_used: Option<u64>,
+    /// Total context window size in tokens.
+    pub context_window_size: Option<u64>,
 }
 
 /// Exactly one final turn outcome.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[derive(Debug, Clone, PartialEq, JsObject)]
 #[prop(exact)]
 pub struct TurnOutcomeView {
     /// Stable stop information.
@@ -1093,7 +1105,7 @@ pub struct TurnOutcomeView {
 }
 
 /// Outcome and reclaim proof returned by `runOnce`.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[derive(Debug, Clone, PartialEq, JsObject)]
 #[prop(exact)]
 #[non_exhaustive]
 pub struct RunOnceResultView {
@@ -1112,6 +1124,12 @@ impl From<TurnOutcome> for TurnOutcomeView {
             usage: outcome.usage.map(|usage| UsageView {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                cache_write_tokens: usage.cache_write_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+                cost_usd: usage.cost_usd,
+                context_window_used: usage.context_window_used,
+                context_window_size: usage.context_window_size,
             }),
         }
     }
@@ -1412,6 +1430,18 @@ pub enum RefusalCode {
     /// An internal error occurred.
     #[prop(rename = "INTERNAL")]
     Internal,
+    /// The upstream provider rate-limited the request.
+    #[prop(rename = "RATE_LIMITED")]
+    RateLimited,
+    /// The upstream provider quota is exhausted.
+    #[prop(rename = "QUOTA_EXCEEDED")]
+    QuotaExceeded,
+    /// The requested model is unavailable at the destination.
+    #[prop(rename = "MODEL_NOT_FOUND")]
+    ModelNotFound,
+    /// The request exceeded the model context window.
+    #[prop(rename = "CONTEXT_OVERFLOW")]
+    ContextOverflow,
 }
 
 impl RefusalCode {
@@ -1444,6 +1474,10 @@ impl RefusalCode {
             Self::InvalidInput => "INVALID_INPUT",
             Self::HandleClosed => "HANDLE_CLOSED",
             Self::Internal => "INTERNAL",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::QuotaExceeded => "QUOTA_EXCEEDED",
+            Self::ModelNotFound => "MODEL_NOT_FOUND",
+            Self::ContextOverflow => "CONTEXT_OVERFLOW",
         }
     }
 
@@ -1474,6 +1508,10 @@ impl RefusalCode {
             Refusal::InvalidInput => Self::InvalidInput,
             Refusal::HandleClosed => Self::HandleClosed,
             Refusal::Internal => Self::Internal,
+            Refusal::RateLimited => Self::RateLimited,
+            Refusal::QuotaExceeded => Self::QuotaExceeded,
+            Refusal::ModelNotFound => Self::ModelNotFound,
+            Refusal::ContextOverflow => Self::ContextOverflow,
             _ => return None,
         })
     }

@@ -393,7 +393,16 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         ),
         (
             "UsageView",
-            &["inputTokens: number;", "outputTokens: number;"],
+            &[
+                "inputTokens: number;",
+                "outputTokens: number;",
+                "cacheReadTokens?: number | null;",
+                "cacheWriteTokens?: number | null;",
+                "reasoningTokens?: number | null;",
+                "costUsd?: number | null;",
+                "contextWindowUsed?: number | null;",
+                "contextWindowSize?: number | null;",
+            ],
         ),
         (
             "RunOnceResultView",
@@ -437,9 +446,19 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         "input: unknown",
         "output: string",
         "text: string",
+        "status?: ToolCallStatusView | null;",
+        "isError?: boolean | null;",
+        "exitCode?: number | null;",
+        "diff?: string | null;",
     ] {
         assert!(dts.contains(field), "missing event field {field}:\n{dts}");
     }
+    assert!(
+        dts.contains(
+            "export type ToolCallStatusView = \"pending\" | \"running\" | \"completed\" | \"failed\";"
+        ),
+        "missing tool call status union:\n{dts}"
+    );
     assert!(
         dts.contains("export type FrameView ="),
         "missing tagged union:\n{dts}"
@@ -479,8 +498,19 @@ fn refusal_codes_match_the_kernel_contract() {
         .map(|refusal| refusal.as_str())
         .collect();
     let exposed: Vec<&str> = codes.iter().map(|code| code.as_str()).collect();
-    assert_eq!(exposed, &kernel[..exposed.len()]);
-    assert_eq!(codes.len(), 25);
+    assert_eq!(exposed, kernel);
+    assert_eq!(codes.len(), 29);
+    for literal in [
+        "RATE_LIMITED",
+        "QUOTA_EXCEEDED",
+        "MODEL_NOT_FOUND",
+        "CONTEXT_OVERFLOW",
+    ] {
+        assert!(
+            exposed.contains(&literal),
+            "missing refusal literal {literal}: {exposed:?}"
+        );
+    }
     for (code, refusal) in codes.iter().zip(Refusal::ALL) {
         assert_eq!(code.as_str(), refusal.as_str());
         assert_eq!(Refusal::parse(code.as_str()), Some(*refusal));
