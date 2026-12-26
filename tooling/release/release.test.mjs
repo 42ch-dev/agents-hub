@@ -2391,6 +2391,194 @@ _No user-visible changes._
       /## \[0\.1\.0-alpha\.0\] - 2026-01-01\n\n### Added\n\n- Ancient alpha change\./,
     );
   });
+
+  it("keeps a placeholder prerelease section out of the fold", () => {
+    const existing = `# Changelog
+
+## [0.4.0-rc.1] - 2026-12-20
+
+_No user-visible changes._
+`;
+    const rendered = renderRelease(existing, "0.4.0", {
+      section: "## [0.4.0] - 2026-12-26\n\n### Added\n\n- Post-rc fix.",
+      body: null,
+      date: "2026-12-26",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.4.0] - 2026-12-26
+
+### Added
+
+- Post-rc fix.
+
+## [0.4.0-rc.1] - 2026-12-20
+
+_No user-visible changes._
+`,
+    );
+    const stable = rendered.slice(0, rendered.indexOf("## [0.4.0-rc.1]"));
+    assert.equal(stable.includes("_No user-visible changes._"), false);
+  });
+
+  it("skips a placeholder prerelease between authored prereleases during the fold", () => {
+    const existing = `# Changelog
+
+## [0.4.0-rc.3] - 2026-12-23
+
+### agents-hub
+
+- Newer fix.
+
+## [0.4.0-rc.2] - 2026-12-22
+
+_No user-visible changes._
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### agents-hub
+
+- Older fix.
+`;
+    const rendered = renderRelease(existing, "0.4.0", {
+      section: null,
+      body: null,
+      date: "2026-12-26",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.4.0] - 2026-12-26
+
+### agents-hub
+
+- Older fix.
+- Newer fix.
+
+## [0.4.0-rc.3] - 2026-12-23
+
+### agents-hub
+
+- Newer fix.
+
+## [0.4.0-rc.2] - 2026-12-22
+
+_No user-visible changes._
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### agents-hub
+
+- Older fix.
+`,
+    );
+    const stable = rendered.slice(0, rendered.indexOf("## [0.4.0-rc.3]"));
+    assert.equal(stable.includes("_No user-visible changes._"), false);
+  });
+
+  it("preserves an authored stable section beside a prerelease without re-merging", () => {
+    const existing = `# Changelog
+
+## [Unreleased]
+
+Curated migration note.
+
+## [0.4.0] - 2026-12-24
+
+Authored release notes.
+
+### agents-hub
+
+- Hand-edited entry.
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### agents-hub
+
+- Prerelease entry.
+`;
+    const rendered = renderRelease(existing, "0.4.0", {
+      section: "## [0.4.0] - 2026-12-26\n\n### Fixed\n\n- Late fix.",
+      body: "Curated migration note.",
+      date: "2026-12-26",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.4.0] - 2026-12-24
+
+Authored release notes.
+
+### agents-hub
+
+- Hand-edited entry.
+
+Curated migration note.
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### agents-hub
+
+- Prerelease entry.
+`,
+    );
+    const stable = rendered.slice(0, rendered.indexOf("## [0.4.0-rc.1]"));
+    assert.equal(stable.includes("Prerelease entry"), false);
+    assert.equal(stable.includes("Late fix"), false);
+  });
+
+  it("regenerates a preserved placeholder stable section from its prerelease and new entries", () => {
+    const existing = `# Changelog
+
+## [0.4.0] - 2026-12-24
+
+_No user-visible changes._
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### agents-hub
+
+- Prerelease entry.
+`;
+    const rendered = renderRelease(existing, "0.4.0", {
+      section: "## [0.4.0] - 2026-12-26\n\n### Fixed\n\n- Post-rc fix.",
+      body: null,
+      date: "2026-12-26",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.4.0] - 2026-12-24
+
+### agents-hub
+
+- Prerelease entry.
+
+### Fixed
+
+- Post-rc fix.
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### agents-hub
+
+- Prerelease entry.
+`,
+    );
+  });
 });
 
 /**

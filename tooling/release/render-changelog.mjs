@@ -469,7 +469,8 @@ export function renderRelease(existing, version, { section, body, date, header, 
           parsedLabel.prerelease !== null &&
           parsedLabel.major === parsed.major &&
           parsedLabel.minor === parsed.minor &&
-          parsedLabel.patch === parsed.patch
+          parsedLabel.patch === parsed.patch &&
+          hasAuthoredBody(entry)
         );
       })
       .reverse();
