@@ -441,32 +441,111 @@ fn upstream_key_is_sensitive(key: &str) -> bool {
     feature = "pi-rpc",
     test
 ))]
+fn is_boundary_trim_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\''
+            | '`'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '<'
+            | '>'
+            | ','
+            | ';'
+            | ':'
+            | '.'
+            | '!'
+            | '?'
+            | '*'
+            | '_'
+            | '~'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{201c}'
+            | '\u{201d}'
+    )
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 fn trim_token_boundary_punctuation(token: &str) -> &str {
-    token.trim_matches(|ch: char| {
-        matches!(
-            ch,
-            '"' | '\''
-                | '`'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '<'
-                | '>'
-                | ','
-                | ';'
-                | ':'
-                | '.'
-                | '!'
-                | '?'
-                | '\u{2018}'
-                | '\u{2019}'
-                | '\u{201c}'
-                | '\u{201d}'
-        )
-    })
+    token.trim_matches(is_boundary_trim_char)
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn upstream_key_has_trailing_separator(token: &str) -> bool {
+    let trimmed =
+        token.trim_matches(|ch: char| is_boundary_trim_char(ch) && !matches!(ch, ':' | '='));
+    let Some(key) = trimmed
+        .strip_suffix(':')
+        .or_else(|| trimmed.strip_suffix('='))
+    else {
+        return false;
+    };
+    let key = key.trim_matches(is_boundary_trim_char);
+    !key.is_empty() && upstream_key_is_sensitive(key)
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn upstream_token_is_bare_sensitive_key(token: &str) -> bool {
+    let key = trim_token_boundary_punctuation(token);
+    !key.is_empty() && upstream_key_is_sensitive(key)
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn is_auth_scheme(token: &str) -> bool {
+    token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic")
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn token_ends_with_auth_scheme(token: &str) -> bool {
+    let trimmed = trim_token_boundary_punctuation(token).to_ascii_lowercase();
+    ["=bearer", ":bearer", "=basic", ":basic"]
+        .iter()
+        .any(|suffix| trimmed.ends_with(*suffix))
 }
 
 #[cfg(any(
@@ -608,21 +687,42 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
         }
     }
     let mut parts = Vec::new();
+    let mut tokens = cleaned.split_whitespace().peekable();
     let mut redact_next = false;
     let mut redacted_only = true;
-    for token in cleaned.split_whitespace() {
+    while let Some(token) = tokens.next() {
         if redact_next {
             parts.push("[redacted]".to_owned());
             redact_next = false;
             continue;
         }
-        if token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic") {
+        if is_auth_scheme(token) {
             parts.push(token.to_owned());
+            redact_next = true;
+            continue;
+        }
+        let trailing_separator = upstream_key_has_trailing_separator(token);
+        let standalone_separator = !trailing_separator
+            && upstream_token_is_bare_sensitive_key(token)
+            && matches!(tokens.peek().copied(), Some(":") | Some("="));
+        if trailing_separator || standalone_separator {
+            parts.push("[redacted]".to_owned());
+            if standalone_separator && let Some(separator) = tokens.next() {
+                parts.push(separator.to_owned());
+            }
+            if matches!(tokens.peek().copied(), Some(next) if is_auth_scheme(next))
+                && let Some(scheme) = tokens.next()
+            {
+                parts.push(scheme.to_owned());
+            }
             redact_next = true;
             continue;
         }
         if upstream_token_is_sensitive(token) {
             parts.push("[redacted]".to_owned());
+            if token_ends_with_auth_scheme(token) {
+                redact_next = true;
+            }
         } else {
             redacted_only = false;
             parts.push(token.to_owned());
@@ -764,6 +864,62 @@ mod tests {
             "ghp_demo-token",
             "eyJhbGciOiJIUzI1NiJ9",
             "sk-demo-token",
+        ] {
+            assert!(!refusal.message.contains(secret), "leaked {secret}");
+        }
+        assert!(refusal.message.ends_with("(retry later)"));
+    }
+
+    #[test]
+    fn upstream_summary_redacts_cross_whitespace_key_values() {
+        assert_eq!(
+            sanitize_upstream_detail("failed token: hunter2 \"api_key\": hunter3"),
+            Some("failed [redacted] [redacted] [redacted] [redacted]".to_owned())
+        );
+        let raw = concat!(
+            "429 Too Many Requests: token: hunter2 \"api_key\": hunter3 ",
+            "secret = hunter4 authorization: Bearer hunter5 (retry later)"
+        );
+        let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            concat!(
+                "upstream failed: 429 Too Many Requests: ",
+                "[redacted] [redacted] [redacted] [redacted] [redacted] = ",
+                "[redacted] [redacted] Bearer [redacted] (retry later)"
+            )
+        );
+        for secret in ["hunter2", "hunter3", "hunter4", "hunter5"] {
+            assert!(!refusal.message.contains(secret), "leaked {secret}");
+        }
+        assert!(refusal.message.ends_with("(retry later)"));
+    }
+
+    #[test]
+    fn upstream_summary_redacts_markdown_wrapped_secrets() {
+        assert_eq!(
+            sanitize_upstream_detail(concat!("failed *AKIADEMOEXAMPLEKEY* *xoxb", "-demo-token*")),
+            Some("failed [redacted] [redacted]".to_owned())
+        );
+        let raw = concat!(
+            "429 Too Many Requests: *AKIADEMOEXAMPLEKEY* *xoxb",
+            "-demo-token* **sk-demo-token** `ghp_demo-token` (retry later)"
+        );
+        let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            concat!(
+                "upstream failed: 429 Too Many Requests: ",
+                "[redacted] [redacted] [redacted] [redacted] (retry later)"
+            )
+        );
+        for secret in [
+            "AKIADEMOEXAMPLEKEY",
+            concat!("xoxb", "-demo-token"),
+            "sk-demo-token",
+            "ghp_demo-token",
         ] {
             assert!(!refusal.message.contains(secret), "leaked {secret}");
         }
