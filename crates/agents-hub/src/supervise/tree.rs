@@ -259,6 +259,7 @@ impl Supervisor {
             }
         }
 
+        spawn::validate_batch_argv(spec.program, spec.args)?;
         let mut command = spawn::detached_command(spec.program);
         command.args(spec.args);
         command.current_dir(spec.cwd);

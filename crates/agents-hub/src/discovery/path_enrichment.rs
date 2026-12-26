@@ -108,15 +108,11 @@ impl PathEnrichment {
             PathBuf::from("/usr/local/sbin"),
             PathBuf::from("/usr/local/go/bin"),
         ]);
+        #[cfg(windows)]
+        candidates.extend(windows_dirs(home, env));
 
-        let mut dirs = Vec::new();
-        for candidate in candidates {
-            if candidate.is_absolute() && candidate.is_dir() && !dirs.contains(&candidate) {
-                dirs.push(candidate);
-            }
-        }
         Self {
-            dirs,
+            dirs: existing_absolute_dirs(candidates),
             extra_dirs: Vec::new(),
         }
     }
@@ -150,6 +146,50 @@ fn env_dir(env: &HashMap<String, String>, key: &str) -> Option<PathBuf> {
     env.get(key)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+fn existing_absolute_dirs(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for candidate in candidates {
+        if candidate.is_absolute() && candidate.is_dir() && !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+#[cfg(any(windows, test))]
+fn env_dir_ci(env: &HashMap<String, String>, key: &str) -> Option<PathBuf> {
+    env_dir(env, key).or_else(|| {
+        env.iter()
+            .find(|(candidate, value)| candidate.eq_ignore_ascii_case(key) && !value.is_empty())
+            .map(|(_, value)| PathBuf::from(value))
+    })
+}
+
+/// Standard Windows tool directories, using `USERPROFILE`/`home` fallbacks for missing variables.
+#[cfg(any(windows, test))]
+fn windows_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
+    let user_profile = env_dir_ci(env, "USERPROFILE").unwrap_or_else(|| home.to_path_buf());
+    let app_data =
+        env_dir_ci(env, "APPDATA").unwrap_or_else(|| user_profile.join("AppData/Roaming"));
+    let local_app_data =
+        env_dir_ci(env, "LOCALAPPDATA").unwrap_or_else(|| user_profile.join("AppData/Local"));
+    let mut dirs = vec![
+        app_data.join("npm"),
+        local_app_data.join("Programs"),
+        local_app_data.join("pnpm"),
+        local_app_data.join("Yarn/bin"),
+        local_app_data.join("Microsoft/WinGet/Links"),
+        local_app_data.join("Microsoft/WindowsApps"),
+        user_profile.join("scoop/shims"),
+        user_profile.join(".cargo/bin"),
+        user_profile.join(".bun/bin"),
+    ];
+    if let Some(dir) = env_dir_ci(env, "PNPM_HOME") {
+        dirs.push(dir);
+    }
+    dirs
 }
 
 fn nix_profile_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
@@ -473,6 +513,65 @@ mod tests {
                 "unsafe USER {rejected:?} produced {candidates:?}"
             );
         }
+    }
+
+    #[test]
+    fn windows_dirs_cover_standard_locations_and_honor_case_insensitive_env() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let home = temp.path().join("home");
+        let profile = temp.path().join("profile");
+        let app_data = temp.path().join("roaming");
+        let local_app_data = temp.path().join("local");
+        let pnpm_home = temp.path().join("pnpm-home");
+        let env = HashMap::from([
+            (
+                "UserProfile".to_owned(),
+                profile.to_string_lossy().into_owned(),
+            ),
+            (
+                "appdata".to_owned(),
+                app_data.to_string_lossy().into_owned(),
+            ),
+            (
+                "LocalAppData".to_owned(),
+                local_app_data.to_string_lossy().into_owned(),
+            ),
+            (
+                "PNPM_HOME".to_owned(),
+                pnpm_home.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let dirs = windows_dirs(&home, &env);
+        for expected in [
+            app_data.join("npm"),
+            local_app_data.join("Programs"),
+            local_app_data.join("pnpm"),
+            local_app_data.join("Yarn/bin"),
+            local_app_data.join("Microsoft/WinGet/Links"),
+            local_app_data.join("Microsoft/WindowsApps"),
+            profile.join("scoop/shims"),
+            profile.join(".cargo/bin"),
+            profile.join(".bun/bin"),
+            pnpm_home.clone(),
+        ] {
+            assert!(dirs.contains(&expected), "missing {expected:?}");
+        }
+        let fallback = windows_dirs(&home, &HashMap::new());
+        for expected in [
+            home.join("AppData/Roaming/npm"),
+            home.join("AppData/Local/Microsoft/WinGet/Links"),
+            home.join("scoop/shims"),
+        ] {
+            assert!(fallback.contains(&expected), "missing {expected:?}");
+        }
+        for dir in [&app_data.join("npm"), &profile.join("scoop/shims")] {
+            fs::create_dir_all(dir).expect("candidate directory");
+        }
+        let existing = existing_absolute_dirs(dirs);
+        assert_eq!(
+            existing,
+            vec![app_data.join("npm"), profile.join("scoop/shims")]
+        );
     }
 
     #[test]
