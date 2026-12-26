@@ -1,7 +1,14 @@
 import { expect, open, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
-import type { FrameView, RuntimeView, Session } from "agents-hub";
+import type {
+  ContractView,
+  FrameView,
+  McpServerView,
+  RuntimeView,
+  TurnRequestView,
+} from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
+import type { DevSession } from "agents-hub-dev";
 async function openHub() {
   return DevAgentsHub.open();
 }
@@ -27,7 +34,7 @@ test("using disposes an open session", async () => {
     const discovery = await hub.discover();
     const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-scripted");
     if (!runtime) throw new Error("fixture-scripted runtime missing");
-    let disposed: Session | null = null;
+    let disposed: DevSession | null = null;
     {
       using session = await hub.openSession(runtime, { profile: "agentic" });
       disposed = session;
@@ -55,9 +62,21 @@ test("opaque discovery and real-driver PureReasoning refusal", async () => {
     (runtime) => runtime.entry !== "fixture-scripted" && runtime.entry !== "fixture-latency-process",
   );
   const refusals = [];
-  expect(Object.keys(discovery).sort()).toEqual(["adaptations", "notInstalled", "probeFailed", "runtimes", "spellings", "untrusted"]);
+  expect(Object.keys(discovery).sort()).toEqual([
+    "adaptations",
+    "notInstalled",
+    "probeFailed",
+    "probeFailedReasons",
+    "runtimes",
+    "spellings",
+    "untrusted",
+    "untrustedReasons",
+  ]);
   for (const runtime of discovery.runtimes) {
     expect(Object.keys(runtime).sort()).toEqual(["entry", "handle"]);
+  }
+  for (const failure of [...discovery.probeFailedReasons, ...discovery.untrustedReasons]) {
+    expect(Object.keys(failure).sort()).toEqual(["entry", "reason"]);
   }
   if (real.length > 0) {
     for (const runtime of real) {
@@ -243,6 +262,75 @@ test("turn error drains frames posted before the refusal", async () => {
   expect(frames).toEqual(["frame-0", "frame-1", "frame-2"]);
   await session.close();
   await hub.close();
+});
+
+test("v0.5.0 refusal codes, rich contract views and usage shape", async () => {
+  const app = await open("./App.tsx");
+  const codes = AgentsHub.refusalCodes();
+  for (const code of ["RATE_LIMITED", "QUOTA_EXCEEDED", "MODEL_NOT_FOUND", "CONTEXT_OVERFLOW"]) {
+    expect(codes).toContain(code);
+  }
+  const remoteMcp: McpServerView = {
+    transport: "http",
+    name: "fixture-http",
+    url: "https://mcp.example.invalid/http",
+    headerEnvKeys: ["FIXTURE_HEADER_TOKEN"],
+  };
+  expect(remoteMcp.transport === "http" ? remoteMcp.headerEnvKeys : null).toEqual(["FIXTURE_HEADER_TOKEN"]);
+  const contract: ContractView = {
+    profile: "agentic",
+    permissionMode: "allowAll",
+    sandboxPolicy: "workspace_write",
+    instructions: "Answer briefly.",
+    maxTurns: 2,
+    env: [{ key: "FIXTURE_MODE", value: "test" }],
+  };
+  await app.fake("agents-hub", "script", ["permission"]);
+  const hub = await openHub();
+  try {
+    const discovery = await hub.discover();
+    const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
+    let contractRefusal = null;
+    try {
+      await hub.openSession(fixture, contract);
+    } catch (error) {
+      contractRefusal = AgentsHub.parseRefusal(error);
+    }
+    expect(contractRefusal?.code).toBe("UNSUPPORTED");
+    expect(contractRefusal?.promptDispatched).toBe(false);
+    const session = await hub.openSession(fixture, { profile: "agentic", permissionMode: "allowAll" });
+    try {
+      expect(session.resumeToken()).toBeNull();
+      let steerRefusal = null;
+      try {
+        await session.steer("steer");
+      } catch (error) {
+        steerRefusal = AgentsHub.parseRefusal(error);
+      }
+      expect(steerRefusal?.code).toBe("UNSUPPORTED");
+      const request: TurnRequestView = {
+        profile: "agentic",
+        prompt: "describe",
+        attachments: [{ type: "text", text: "hello" }],
+      };
+      const outcome = await session.turn(request, () => {});
+      expect(outcome.stop.reason).toBe("end_turn");
+    } finally {
+      await session.close();
+    }
+    await app.fake("agents-hub", "script", ["usage 12 34"]);
+    const usageSession = await hub.openSession(fixture, { profile: "pure_reasoning" });
+    try {
+      const outcome = await usageSession.turn(pureRequest, () => {});
+      expect(outcome.usage?.inputTokens).toBe(12);
+      expect(outcome.usage?.outputTokens).toBe(34);
+      expect(outcome.usage?.cacheReadTokens ?? null).toBeNull();
+    } finally {
+      await usageSession.close();
+    }
+  } finally {
+    await hub.close();
+  }
 });
 
 test("runtime surface has no arbitrary host operations", async () => {

@@ -424,6 +424,24 @@ impl DevSession {
         Session::id(session)
     }
 
+    /// Returns the native resume token when the driver exposes one.
+    pub fn resume_token(this: Instance<Self>) -> Result<Option<String>, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let session = this.with(|value| value.session.clone());
+        Session::resume_token(session)
+    }
+
+    /// Delivers a mid-turn steering prompt to the active turn.
+    pub async fn steer(this: Instance<Self>, prompt: String) -> Result<(), JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let session = this.with(|value| value.session.clone());
+        Session::steer(session, prompt).await
+    }
+
     /// Returns the measured narrowed capabilities of the open session.
     pub fn capabilities(this: Instance<Self>) -> Result<CapabilityView, JsError> {
         if this.is_disposed() {

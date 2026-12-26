@@ -13,6 +13,7 @@ import type {
   TurnRequestView,
 } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
+import type { DevSession } from "agents-hub-dev";
 
 export const denyAll: PermissionMode = "denyAll";
 export const allowAll: PermissionMode = "allowAll";
@@ -32,6 +33,7 @@ export const EXAMPLE_REMOTE_MCP_SERVERS: readonly McpServerView[] = [
     transport: "http",
     name: "mstar-http",
     url: "https://mcp.example.invalid/http",
+    headerEnvKeys: ["MSTAR_HTTP_TOKEN"],
   },
   {
     transport: "sse",
@@ -46,13 +48,13 @@ export async function openForemanHub() {
   return { hub, discovery };
 }
 
-export function agenticBinding(hub: AgentsHub, runtime: RuntimeView): ProfileBindingView {
+export function agenticBinding(hub: AgentsHub | DevAgentsHub, runtime: RuntimeView): ProfileBindingView {
   const row = hub.inspectProfile(runtime, "agentic");
   return hub.inspectProfileBinding(runtime, row.binding, "agentic");
 }
 
 export async function runForemanTurn(
-  hub: AgentsHub,
+  hub: AgentsHub | DevAgentsHub,
   runtime: RuntimeView,
   mode?: PermissionMode,
   prompt = '{"frames":2}',
@@ -74,7 +76,7 @@ export async function runForemanTurn(
 }
 
 export async function runStructuredShotTurn(
-  hub: AgentsHub,
+  hub: AgentsHub | DevAgentsHub,
   runtime: RuntimeView,
   prompt = '{"frames":2}',
   instructions?: string,
@@ -98,7 +100,7 @@ export async function runStructuredShotTurn(
   return { probe, outcome, proof };
 }
 
-export async function sessionModelSnapshot(session: Session) {
+export async function sessionModelSnapshot(session: Session | DevSession) {
   return {
     id: session.id(),
     capabilities: session.capabilities(),
@@ -114,7 +116,7 @@ export function foremanRefusal(error: unknown) {
 }
 
 export function injectMcp(
-  hub: AgentsHub,
+  hub: AgentsHub | DevAgentsHub,
   runtime: RuntimeView,
   servers: readonly McpServerView[] = EXAMPLE_MCP_SERVERS,
 ): ContractView {

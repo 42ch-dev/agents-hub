@@ -265,6 +265,8 @@ export function refusalCopy(code: RefusalCode): string {
       return t("refusal.HOST_AUTH_UNAVAILABLE");
     case "INTERNAL":
       return t("refusal.INTERNAL");
+    default:
+      return code;
   }
 }
 
