@@ -284,13 +284,14 @@ function insertEntries(lines, headingIndex, regionEnd, fresh) {
 }
 
 /**
- * Merge generated entries into the curated body: an entry already present in the
- * same group or `####` subsection — compared as the complete trimmed text, so one
- * bullet never suppresses another that merely shares a prefix — is not repeated,
- * duplicate generated entries and empty generated groups are dropped, a new entry
- * joins its matching subsection (or its own group tightly) instead of opening a
- * second heading or adding blank lines between bullets, and a group the curated
- * body lacks is appended.
+ * Merge generated entries into the curated body: leading top-level prose before
+ * the first `### ` group is kept (deduplicated) above the merged groups, an entry
+ * already present in the same group or `####` subsection — compared as the
+ * complete trimmed text, so one bullet never suppresses another that merely
+ * shares a prefix — is not repeated, duplicate generated entries and empty
+ * generated groups are dropped, a new entry joins its matching subsection (or
+ * its own group tightly) instead of opening a second heading or adding blank
+ * lines between bullets, and a group the curated body lacks is appended.
  *
  * @param {string} curated
  * @param {string} generated
@@ -314,7 +315,9 @@ function mergeGenerated(curated, generated) {
     }
     return (curated.length > 0 ? `${curated}\n\n${text}` : text).replace(/\n{3,}/g, "\n\n");
   }
-  let merged = curated;
+  const firstGroup = generated.search(/^### /m);
+  const leading = firstGroup === -1 ? "" : generated.slice(0, firstGroup).trim();
+  let merged = leading.length > 0 ? combineCurated([leading, curated]) : curated;
   for (const { heading, body } of groups) {
     const { preamble, subsections } = splitSubsections(body);
     let lines = merged.split("\n");
@@ -436,7 +439,9 @@ export function withCuratedBody(section, version, { body, date, keep = null, cor
 /**
  * Prepend the new version section to the committed file and drop the
  * `[Unreleased]` section (and, unless `preserve` keeps it, any section for the
- * same version). Every other section survives untouched. Pure.
+ * same version). Every other section survives untouched. A stable version with
+ * no `core` copy also folds the same-core prerelease sections into its body,
+ * oldest first, keeping those historical prerelease sections below. Pure.
  *
  * @param {string} existing Committed `CHANGELOG.md` ("" when there is none).
  * @param {string} version
@@ -454,10 +459,36 @@ export function renderRelease(existing, version, { section, body, date, header, 
   });
   const find = (label) =>
     label === null ? null : (sections.find((entry) => sectionLabel(entry) === label) ?? null);
+  const keep = preserve ? find(version) : null;
+  const parsed = parseVersion(version);
+  let curated = body;
+  if (parsed?.prerelease === null && core === null && !hasAuthoredBody(keep)) {
+    const prereleases = sections
+      .filter((entry) => {
+        const label = sectionLabel(entry);
+        const parsedLabel = label === null ? null : parseVersion(label);
+        return (
+          parsedLabel !== null &&
+          parsedLabel.prerelease !== null &&
+          parsedLabel.major === parsed.major &&
+          parsedLabel.minor === parsed.minor &&
+          parsedLabel.patch === parsed.patch &&
+          hasAuthoredBody(entry)
+        );
+      })
+      .reverse();
+    if (prereleases.length > 0) {
+      let folded = sectionBody(prereleases[0]);
+      for (const entry of prereleases.slice(1)) {
+        folded = mergeGenerated(folded, sectionBody(entry));
+      }
+      curated = body ? mergeGenerated(body, folded) : folded;
+    }
+  }
   const next = withCuratedBody(section ?? null, version, {
-    body,
+    body: curated,
     date,
-    keep: preserve ? find(version) : null,
+    keep,
     core: find(core),
   });
   const head = preamble.length > 0 ? preamble : (header?.trim() ?? "");
