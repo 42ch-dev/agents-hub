@@ -73,12 +73,13 @@ fn stderr_is_auth_failure(tail: &StderrTail) -> bool {
         "unauthorized",
         "not logged in",
         "login required",
+        "please login",
+        "please log in",
         "invalid api key",
         "no api key",
         "missing api key",
         "authentication required",
         "authentication failed",
-        "/login",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
@@ -2181,6 +2182,29 @@ done
         );
         assert_eq!(error.code, Refusal::ProtocolError);
         assert_eq!(error.message, "pi RPC returned an error");
+    }
+
+    #[test]
+    fn stderr_auth_markers_ignore_benign_login_urls() {
+        let mut benign = StderrTail::new(4096);
+        benign.push(b"GET https://api.example.invalid/login returned 500\n");
+        assert!(!stderr_is_auth_failure(&benign));
+
+        for marker in [
+            "please login to continue",
+            "Please log in with pi",
+            "login required",
+            "Unauthorized: API_KEY=sentinel-pi-key",
+            "invalid api key",
+            "no api key",
+            "not logged in",
+            "authentication required",
+            "authentication failed",
+        ] {
+            let mut tail = StderrTail::new(4096);
+            tail.push(marker.as_bytes());
+            assert!(stderr_is_auth_failure(&tail), "marker must match: {marker}");
+        }
     }
 
     #[cfg(unix)]

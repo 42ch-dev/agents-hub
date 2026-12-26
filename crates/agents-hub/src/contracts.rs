@@ -870,10 +870,22 @@ pub(crate) fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Maximum local image file size loaded into a native image block (32 MiB).
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
+const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Reads a local image path into `(media_type, base64_data)` for drivers whose
 /// native image blocks accept only encoded data.
 #[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
 pub(crate) fn load_image_block(path: &str) -> Result<(String, String), Refused> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| Refused::new(Refusal::InvalidInput, "image path could not be read"))?;
+    if metadata.len() > MAX_IMAGE_BYTES {
+        return Err(Refused::new(
+            Refusal::InvalidInput,
+            "image path exceeds the 32 MiB size limit",
+        ));
+    }
     let bytes = std::fs::read(path)
         .map_err(|_| Refused::new(Refusal::InvalidInput, "image path could not be read"))?;
     let media_type = detect_image_media_type(&bytes)
@@ -3336,5 +3348,29 @@ mod tests {
         assert_eq!(options.model, constructed.model);
         assert_eq!(options.resume, constructed.resume);
         assert_eq!(options.mcp_servers, constructed.mcp_servers);
+    }
+
+    #[test]
+    fn load_image_block_refuses_files_above_size_ceiling() {
+        let small = tempfile::NamedTempFile::new().expect("small image");
+        std::fs::write(small.path(), b"\x89PNG\r\n\x1a\n").expect("write small png");
+        let (media_type, _) =
+            load_image_block(small.path().to_str().expect("utf8 path")).expect("small image loads");
+        assert_eq!(media_type, "image/png");
+
+        let large = tempfile::NamedTempFile::new().expect("large image");
+        std::fs::write(large.path(), b"\x89PNG\r\n\x1a\n").expect("write png magic");
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
+            .open(large.path())
+            .expect("open large image");
+        handle
+            .set_len(MAX_IMAGE_BYTES + 1)
+            .expect("extend sparse image");
+        drop(handle);
+        let refused = load_image_block(large.path().to_str().expect("utf8 path"))
+            .expect_err("oversized image must refuse");
+        assert_eq!(refused.code, Refusal::InvalidInput);
+        assert_eq!(refused.message, "image path exceeds the 32 MiB size limit");
     }
 }

@@ -528,8 +528,28 @@ fn upstream_token_is_bare_sensitive_key(token: &str) -> bool {
     feature = "pi-rpc",
     test
 ))]
+fn auth_scheme_label(token: &str) -> Option<&'static str> {
+    let trimmed = trim_token_boundary_punctuation(token);
+    if trimmed.eq_ignore_ascii_case("bearer") {
+        Some("Bearer")
+    } else if trimmed.eq_ignore_ascii_case("basic") {
+        Some("Basic")
+    } else {
+        None
+    }
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 fn is_auth_scheme(token: &str) -> bool {
-    token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic")
+    auth_scheme_label(token).is_some()
 }
 
 #[cfg(any(
@@ -543,9 +563,43 @@ fn is_auth_scheme(token: &str) -> bool {
 ))]
 fn token_ends_with_auth_scheme(token: &str) -> bool {
     let trimmed = trim_token_boundary_punctuation(token).to_ascii_lowercase();
-    ["=bearer", ":bearer", "=basic", ":basic"]
-        .iter()
-        .any(|suffix| trimmed.ends_with(*suffix))
+    [
+        "=bearer",
+        ":bearer",
+        "=basic",
+        ":basic",
+        "=\"bearer",
+        ":\"bearer",
+        "='bearer",
+        ":'bearer",
+        "=`bearer",
+        ":`bearer",
+        "=\u{201c}bearer",
+        ":\u{201c}bearer",
+        "=\u{2018}bearer",
+        ":\u{2018}bearer",
+    ]
+    .iter()
+    .any(|suffix| trimmed.ends_with(*suffix))
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn opens_unclosed_quote(token: &str) -> Option<char> {
+    let mut chars = token.chars();
+    let first = chars.next()?;
+    if matches!(first, '"' | '\'' | '`') && !chars.as_str().contains(first) {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 #[cfg(any(
@@ -689,15 +743,28 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
     let mut parts = Vec::new();
     let mut tokens = cleaned.split_whitespace().peekable();
     let mut redact_next = false;
+    let mut redact_quote = None;
     let mut redacted_only = true;
     while let Some(token) = tokens.next() {
-        if redact_next {
+        if let Some(quote) = redact_quote {
             parts.push("[redacted]".to_owned());
-            redact_next = false;
+            if token.contains(quote) {
+                redact_quote = None;
+            }
             continue;
         }
-        if is_auth_scheme(token) {
-            parts.push(token.to_owned());
+        if redact_next {
+            if let Some(label) = auth_scheme_label(token) {
+                parts.push(label.to_owned());
+                continue;
+            }
+            parts.push("[redacted]".to_owned());
+            redact_next = false;
+            redact_quote = opens_unclosed_quote(token);
+            continue;
+        }
+        if let Some(label) = auth_scheme_label(token) {
+            parts.push(label.to_owned());
             redact_next = true;
             continue;
         }
@@ -711,9 +778,9 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
                 parts.push(separator.to_owned());
             }
             if matches!(tokens.peek().copied(), Some(next) if is_auth_scheme(next))
-                && let Some(scheme) = tokens.next()
+                && let Some(label) = tokens.next().and_then(auth_scheme_label)
             {
-                parts.push(scheme.to_owned());
+                parts.push(label.to_owned());
             }
             redact_next = true;
             continue;
@@ -894,6 +961,70 @@ mod tests {
             assert!(!refusal.message.contains(secret), "leaked {secret}");
         }
         assert!(refusal.message.ends_with("(retry later)"));
+    }
+
+    #[test]
+    fn upstream_summary_redacts_quoted_auth_schemes() {
+        let cases = [
+            (
+                "429 Too Many Requests: header \"Bearer opaqueTok123456\"",
+                "429 Too Many Requests: header Bearer [redacted]",
+            ),
+            (
+                "429 Too Many Requests: Authorization: \"Bearer opaqueTok123456\"",
+                "429 Too Many Requests: [redacted] Bearer [redacted]",
+            ),
+            (
+                "429 Too Many Requests: header 'Basic opaqueTok123456'",
+                "429 Too Many Requests: header Basic [redacted]",
+            ),
+            (
+                "429 Too Many Requests: Authorization:\"Bearer opaqueTok123456\"",
+                "429 Too Many Requests: [redacted] [redacted]",
+            ),
+            (
+                "429 Too Many Requests: api_key=\"Bearer opaqueTok123456\"",
+                "429 Too Many Requests: [redacted] [redacted]",
+            ),
+        ];
+        for (raw, expected) in cases {
+            let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
+            assert_eq!(refusal.code, Refusal::RateLimited);
+            assert_eq!(refusal.message, format!("upstream failed: {expected}"));
+            assert!(
+                !refusal.message.contains("opaqueTok123456"),
+                "leaked opaque token in {}",
+                refusal.message
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_summary_redacts_multi_word_quoted_values() {
+        let refusal = upstream_refusal(
+            Refusal::ProtocolError,
+            "upstream failed",
+            "429 Too Many Requests: password: \"alpha bravo\" (retry later)",
+        );
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            concat!(
+                "upstream failed: 429 Too Many Requests: ",
+                "[redacted] [redacted] [redacted] (retry later)"
+            )
+        );
+        for secret in ["alpha", "bravo"] {
+            assert!(!refusal.message.contains(secret), "leaked {secret}");
+        }
+        assert_eq!(
+            sanitize_upstream_detail("failed password: \"alpha bravo\""),
+            Some("failed [redacted] [redacted] [redacted]".to_owned())
+        );
+        assert_eq!(
+            sanitize_upstream_detail("failed password: 'alpha bravo' done"),
+            Some("failed [redacted] [redacted] [redacted] done".to_owned())
+        );
     }
 
     #[test]
