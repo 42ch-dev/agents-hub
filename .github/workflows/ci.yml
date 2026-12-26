@@ -184,14 +184,6 @@ jobs:
       # which need real harness binaries on the runner. The explicit groups keep
       # those suites compiled out.
       - run: cargo clippy --locked --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/all-drivers -- -D warnings
-      # The conformance fixture tests use /bin/zsh as the probe shell, which
-      # the Ubuntu runner image lacks.
-      - name: Install zsh
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq zsh
-      - name: Conformance all-features tests
-        run: cargo test --locked -p agents-hub-conformance --all-features
       - name: Loopback all-features clippy
         run: cargo clippy --locked -p agents-hub-loopback --all-features --all-targets -- -D warnings
 
@@ -323,9 +315,10 @@ jobs:
           set -euo pipefail
           bash tooling/ci/test-supervisor.sh cargo test --locked --doc --workspace \
             --features agents-hub/all-drivers,agents-hub-nshm/all-drivers
-      # Runs after a nextest failure so a red workspace does not hide the
-      # conformance suite's result. A separate diagnostics directory keeps the
-      # workspace run's artifacts intact.
+      # The single all-features conformance run in this workflow. It runs after
+      # a nextest failure so a red workspace does not hide the conformance
+      # suite's result. A separate diagnostics directory keeps the workspace
+      # run's artifacts intact.
       - name: Conformance all-features tests
         if: always() && !cancelled() && steps.build-tests.outcome == 'success' && matrix.leg == 'shard-1'
         env:

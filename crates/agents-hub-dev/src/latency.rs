@@ -1,6 +1,5 @@
 //! Fixture-only Rust monotonic clock for real-process latency measurements.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -65,25 +64,35 @@ impl FrameMeasurement {
     }
 }
 
-thread_local! {
-    static MEASUREMENT: RefCell<Option<Arc<FrameMeasurement>>> = const { RefCell::new(None) };
-}
+// Driver turns run on the nsh background thread, so the measurement is keyed
+// by the driver session id instead of thread-local or process-global slots.
+static MEASUREMENTS: Mutex<BTreeMap<String, Arc<FrameMeasurement>>> = Mutex::new(BTreeMap::new());
 
-// Driver turns now run on the nsh background thread, so the engine-thread
-// thread_local alone is not visible to the latency driver.
-static GLOBAL_MEASUREMENT: Mutex<Option<Arc<FrameMeasurement>>> = Mutex::new(None);
-
-pub fn current_measurement() -> Option<Arc<FrameMeasurement>> {
-    if let Some(measurement) = MEASUREMENT.with(|measurement| measurement.borrow().clone()) {
-        return Some(measurement);
-    }
-    GLOBAL_MEASUREMENT
+fn register_measurement(session: &str, measurement: &Arc<FrameMeasurement>) {
+    MEASUREMENTS
         .lock()
-        .expect("latency state poisoned")
-        .clone()
+        .expect("latency registry poisoned")
+        .insert(session.to_owned(), Arc::clone(measurement));
 }
 
-#[derive(Default)]
+fn unregister_measurement(session: &str, measurement: &Arc<FrameMeasurement>) {
+    let mut registry = MEASUREMENTS.lock().expect("latency registry poisoned");
+    if registry
+        .get(session)
+        .is_some_and(|current| Arc::ptr_eq(current, measurement))
+    {
+        registry.remove(session);
+    }
+}
+
+pub(crate) fn measurement_for_session(session: &str) -> Option<Arc<FrameMeasurement>> {
+    MEASUREMENTS
+        .lock()
+        .expect("latency registry poisoned")
+        .get(session)
+        .cloned()
+}
+
 struct Active {
     measurement: Arc<FrameMeasurement>,
     acked: BTreeMap<u64, Instant>,
@@ -94,12 +103,33 @@ struct Active {
     last_post_after_driver_completion: Option<bool>,
 }
 
-#[derive(Default)]
+impl Active {
+    fn new(measurement: Arc<FrameMeasurement>) -> Self {
+        Self {
+            measurement,
+            acked: BTreeMap::new(),
+            cancel_started: None,
+            cancel_ns: None,
+            cancel_ack_ns: None,
+            finished: None,
+            last_post_after_driver_completion: None,
+        }
+    }
+}
+
 pub struct LatencyState {
+    session: String,
     active: Mutex<Option<Active>>,
 }
 
 impl LatencyState {
+    pub fn new(session: impl Into<String>) -> Self {
+        Self {
+            session: session.into(),
+            active: Mutex::new(None),
+        }
+    }
+
     pub fn frame_state(&self) -> Option<Arc<FrameMeasurement>> {
         self.active
             .lock()
@@ -113,11 +143,9 @@ impl LatencyState {
         if active.is_some() {
             return Err(Refusal::InvalidInput.into());
         }
-        *active = Some(Active::default());
-
-        let measurement = active.as_ref().map(|active| active.measurement.clone());
-        MEASUREMENT.with(|slot| *slot.borrow_mut() = measurement.clone());
-        *GLOBAL_MEASUREMENT.lock().expect("latency state poisoned") = measurement;
+        let measurement = Arc::new(FrameMeasurement::default());
+        register_measurement(&self.session, &measurement);
+        *active = Some(Active::new(measurement));
 
         Ok(0)
     }
@@ -192,19 +220,22 @@ impl LatencyState {
             return None;
         }
         let frames = active.measurement.frames(&active.acked);
-        MEASUREMENT.with(|measurement| *measurement.borrow_mut() = None);
-        let mut global = GLOBAL_MEASUREMENT.lock().expect("latency state poisoned");
-        if global
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &active.measurement))
-        {
-            *global = None;
-        }
+        unregister_measurement(&self.session, &active.measurement);
         Some(LatencyTurnView {
             frames,
             cancel_ns: active.cancel_ns,
             final_post_after_driver_completion: active.last_post_after_driver_completion,
         })
+    }
+}
+
+impl Drop for LatencyState {
+    fn drop(&mut self) {
+        if let Ok(active) = self.active.get_mut()
+            && let Some(active) = active.take()
+        {
+            unregister_measurement(&self.session, &active.measurement);
+        }
     }
 }
 
@@ -221,7 +252,7 @@ mod tests {
 
     #[test]
     fn report_waits_for_turn_completion_and_preserves_missing_acks() {
-        let state = LatencyState::default();
+        let state = LatencyState::new("report-waits");
         state.begin().expect("begin");
         let measurement = state.frame_state().expect("frame state");
         measurement.produce();
@@ -239,7 +270,7 @@ mod tests {
     #[test]
     fn report_records_whether_final_post_precedes_or_follows_turn_completion() {
         for after in [false, true] {
-            let state = LatencyState::default();
+            let state = LatencyState::new(format!("final-post-{after}"));
             state.begin().expect("begin");
             state.frame_state().expect("frame state").produce();
             if after {
@@ -257,7 +288,7 @@ mod tests {
     #[test]
     fn cancel_interval_ends_at_turn_completion_in_either_callback_order() {
         for ack_first in [true, false] {
-            let state = LatencyState::default();
+            let state = LatencyState::new(format!("cancel-order-{ack_first}"));
             state.begin().expect("begin");
             state.frame_state().expect("frame state").produce();
             let started = Instant::now();

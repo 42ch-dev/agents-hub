@@ -391,9 +391,11 @@ pub struct DevSession {
 
 impl DevSession {
     fn new(session: Session) -> Self {
+        let session = Instance::new(session);
+        let session_id = Session::id(session.clone()).unwrap_or_default();
         Self {
-            session: Instance::new(session),
-            latency: Arc::new(LatencyState::default()),
+            session,
+            latency: Arc::new(LatencyState::new(session_id)),
         }
     }
 }
