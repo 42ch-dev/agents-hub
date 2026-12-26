@@ -458,7 +458,7 @@ drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 - `pi-rpc` lacks a `PureReasoning` 8-step seal (`protocol_unsupported`).
 - The Codex SDK (`codex`) lacks typed HTTP MCP configuration (`stdio` MCP only).
 - `claude` CLI was absent locally; this parity is fixture-verified only.
-- `omp-structured-shot` keeps the **Experimental** label: a single live `omp` turn returned valid schema output (`usage=None`, `Reclaimed` on post-turn close), while idle session close returned `ReclaimClass::Unverified` (`leader_exit=NotObserved`) and no multi-turn/retry/error-path live soak has been run.
+- `omp-structured-shot` keeps the **Experimental** label: a single live `omp` turn returned valid schema output (`usage=None`, `Reclaimed` on post-turn close), idle session close returns `Cleanup::NotNeeded` (`Reclaimed`), and no multi-turn/retry/error-path live soak has been run.
 
 ## Verification tiers
 
@@ -477,7 +477,7 @@ does not execute real harness binaries. Dated installed-host evidence is recorde
 Register a custom ACP agent explicitly instead of editing the built-in manifest:
 
 - **Rust.** Call `AgentsHub::register_acp_agent(AcpAgentSpec, &ProbeEnv)`. It validates `id`, `program` (a bare name resolved on `PATH` or a trust-verified absolute path), NUL-free argv, and optional `client_info`, verifies executable trust, and returns an opaque `RuntimeHandle`. The runtime wraps one `ProfileBinding { id: "acp", profiles: [Agentic], transport: Acp { args: spec.argv } }` with no catalog binding. Build the spec with `AcpAgentSpec::new(id, program).with_argv(...).with_client_info(...)`.
-- **Native Shell.** Call `AgentsHub.registerAcpAgent(spec)` with `AcpAgentSpecView { id, program, argv, clientInfo? }` to receive an opaque `RuntimeView`.
+- **Native Shell.** Call `AgentsHub.registerAcpAgent(spec)` with `AcpAgentSpecView { id, program, argv?, clientInfo? }` to receive an opaque `RuntimeView`.
 
 Custom ACP children inherit your caller environment like every other driver child.
 See the [Rust quickstart](quickstart-rust.md) and [Native Shell
