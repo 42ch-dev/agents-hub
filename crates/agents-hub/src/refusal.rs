@@ -339,13 +339,10 @@ pub(crate) fn classify_upstream_refusal(raw: &str) -> Option<Refusal> {
     ]) {
         return Some(Refusal::QuotaExceeded);
     }
-    if contains_any(&[
-        "rate limit",
-        "rate_limit",
-        "ratelimit",
-        "too many requests",
-        "429",
-    ]) {
+    let status_429 = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| token == "429");
+    if contains_any(&["rate limit", "rate_limit", "ratelimit", "too many requests"]) || status_429 {
         return Some(Refusal::RateLimited);
     }
     if contains_any(&[
@@ -791,6 +788,9 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
                 redact_next = true;
             }
         } else {
+            if upstream_token_is_bare_sensitive_key(token) {
+                redact_next = true;
+            }
             redacted_only = false;
             parts.push(token.to_owned());
         }
@@ -885,6 +885,25 @@ mod tests {
     }
 
     #[test]
+    fn upstream_classification_matches_429_only_at_token_boundaries() {
+        for raw in [
+            "429 Too Many Requests",
+            "HTTP 429",
+            "status=429",
+            "429: slow down",
+        ] {
+            assert_eq!(
+                classify_upstream_refusal(raw),
+                Some(Refusal::RateLimited),
+                "{raw}"
+            );
+        }
+        for raw in ["request 4290 failed", "read 1429 bytes", "error code 4291"] {
+            assert_eq!(classify_upstream_refusal(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
     fn upstream_summary_sanitizes_secrets_tokens_and_host_paths() {
         let refusal = upstream_refusal(
             Refusal::ProtocolError,
@@ -961,6 +980,42 @@ mod tests {
             assert!(!refusal.message.contains(secret), "leaked {secret}");
         }
         assert!(refusal.message.ends_with("(retry later)"));
+    }
+
+    #[test]
+    fn upstream_summary_redacts_whitespace_separated_sensitive_key_values() {
+        assert_eq!(
+            sanitize_upstream_detail("failed x-api-key abc123"),
+            Some("failed x-api-key [redacted]".to_owned())
+        );
+        assert_eq!(
+            sanitize_upstream_detail("failed token hunter2"),
+            Some("failed token [redacted]".to_owned())
+        );
+        assert_eq!(
+            sanitize_upstream_detail("missing api key abc123"),
+            Some("missing api key [redacted]".to_owned())
+        );
+        let refusal = upstream_refusal(
+            Refusal::ProtocolError,
+            "upstream failed",
+            "429 Too Many Requests: x-api-key abc123 token hunter2 missing api key abc123",
+        );
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            concat!(
+                "upstream failed: 429 Too Many Requests: ",
+                "x-api-key [redacted] token [redacted] missing api key [redacted]"
+            )
+        );
+        for secret in ["abc123", "hunter2"] {
+            assert!(!refusal.message.contains(secret), "leaked {secret}");
+        }
+        assert_eq!(
+            sanitize_upstream_detail("the token expired"),
+            Some("the token [redacted]".to_owned())
+        );
     }
 
     #[test]
