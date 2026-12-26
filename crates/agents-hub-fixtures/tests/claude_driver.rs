@@ -1,11 +1,18 @@
 #![cfg(unix)]
 // Tests serialize environment mutations with a process-wide lock held across awaits.
 #![allow(clippy::await_holding_lock)]
+
+mod common;
+
+use common::{
+    Recorder, assert_error_chain_redacted, assert_no_group_members, current_uid, lock_env,
+    wait_for_file,
+};
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agents_hub::ClaudeDriver;
@@ -13,41 +20,13 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
-    FrameSink, HostAuthStatus, McpServer, McpTransport, PermissionMode, ProfileBinding,
-    PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, Usage,
-    VerifiedRuntime,
+    HostAuthStatus, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
+    PureReasoningSupport, Refusal, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    for _ in 0..16 {
-        let Some(error) = current else {
-            return;
-        };
-        for text in [format!("{error}"), format!("{error:?}")] {
-            for token in forbidden {
-                assert!(
-                    !text.contains(token),
-                    "error chain leaked {token:?}: {text}"
-                );
-            }
-        }
-        current = error.source();
-    }
-    panic!("error chain exceeded depth bound");
-}
 
 fn private_mcp_config_dirs() -> Vec<PathBuf> {
     let prefix = format!("claude-mcp-{}-", std::process::id());
@@ -199,43 +178,6 @@ impl Fixture {
     }
 }
 
-fn current_uid() -> u32 {
-    ProbeEnv::current().uid
-}
-
-#[derive(Default)]
-struct Recorder(Mutex<Vec<TurnFrame>>);
-
-impl Recorder {
-    fn frames(&self) -> Vec<TurnFrame> {
-        self.0.lock().expect("recorder lock").clone()
-    }
-}
-
-impl FrameSink for Recorder {
-    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
-        self.0.lock().expect("recorder lock").push(frame);
-        Ok(())
-    }
-}
-
-fn group_members(pgid: u32) -> Vec<u32> {
-    let output = Command::new("/bin/ps")
-        .args(["-axo", "pgid=,stat=,pid="])
-        .output()
-        .expect("ps");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let group: u32 = fields.next()?.parse().ok()?;
-            let stat = fields.next()?;
-            let pid: u32 = fields.next()?.parse().ok()?;
-            (group == pgid && !stat.starts_with('Z')).then_some(pid)
-        })
-        .collect()
-}
-
 fn fixture_pids(dir: &Path) -> Vec<u32> {
     fs::read_to_string(dir.join("fixture-pids"))
         .expect("fixture pids")
@@ -266,16 +208,6 @@ async fn wait_for_prompt(dir: &Path) {
     panic!("fixture never logged a prompt");
 }
 
-async fn wait_for_file(path: &Path) {
-    for _ in 0..1000 {
-        if path.exists() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("fixture never wrote {path:?}");
-}
-
 async fn wait_for_json_file(path: &Path) -> Value {
     for _ in 0..1000 {
         if let Ok(text) = fs::read_to_string(path)
@@ -286,16 +218,6 @@ async fn wait_for_json_file(path: &Path) -> Value {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("fixture never wrote complete JSON to {path:?}");
-}
-
-async fn assert_no_group_members(pgid: u32) {
-    for _ in 0..500 {
-        if group_members(pgid).is_empty() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("fixture process group {pgid} survived");
 }
 
 fn assert_clean_proof(proof: &ReclaimProof) {

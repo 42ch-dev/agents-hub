@@ -1,11 +1,15 @@
 #![cfg(unix)]
 // Tests serialize environment mutations with a process-wide lock held across awaits.
 #![allow(clippy::await_holding_lock)]
+
+mod common;
+
+use common::{Recorder, current_uid, group_members, lock_env};
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -13,10 +17,10 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
-    Driver, DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelInfo,
-    ModelSelection, PermissionMode, ProfileBinding, ProviderInfo, PureReasoning,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, classify,
+    Driver, DriverId, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection,
+    PermissionMode, ProfileBinding, ProviderInfo, PureReasoning, PureReasoningSupport, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnFrame, TurnRequest, classify,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use agents_hub_dev::supervise::{
@@ -25,14 +29,6 @@ use agents_hub_dev::supervise::{
 use agents_hub_dev::{OmpRpcCatalogDriver, OmpRpcLoopbackConfig, OmpRpcLoopbackDriver};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 struct HostEnv<'a> {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
@@ -251,43 +247,6 @@ impl Fixture {
             .expect("open omp RPC session");
         (session, dir)
     }
-}
-
-fn current_uid() -> u32 {
-    ProbeEnv::current().uid
-}
-
-#[derive(Default)]
-struct Recorder(Mutex<Vec<TurnFrame>>);
-
-impl Recorder {
-    fn frames(&self) -> Vec<TurnFrame> {
-        self.0.lock().expect("recorder lock").clone()
-    }
-}
-
-impl FrameSink for Recorder {
-    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
-        self.0.lock().expect("recorder lock").push(frame);
-        Ok(())
-    }
-}
-
-fn group_members(pgid: u32) -> Vec<u32> {
-    let output = Command::new("/bin/ps")
-        .args(["-axo", "pgid=,stat=,pid="])
-        .output()
-        .expect("ps");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let group: u32 = fields.next()?.parse().ok()?;
-            let stat = fields.next()?;
-            let pid: u32 = fields.next()?.parse().ok()?;
-            (group == pgid && !stat.starts_with('Z')).then_some(pid)
-        })
-        .collect()
 }
 
 fn run_dirs_in(root: &Path) -> Vec<PathBuf> {

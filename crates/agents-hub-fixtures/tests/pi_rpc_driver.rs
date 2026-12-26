@@ -1,18 +1,23 @@
 #![cfg(unix)]
 // Tests serialize environment mutations with a process-wide lock held across awaits.
 #![allow(clippy::await_holding_lock)]
+
+mod common;
+
+use common::{Recorder, current_uid, lock_env};
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
-    DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
+    DriverId, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
     ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
     RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
     TurnRequest, Usage,
@@ -21,14 +26,6 @@ use agents_hub::{PiRpcDriver, PiRpcTimeouts};
 use agents_hub_dev::supervise::{Cleanup, ReclaimClass, TreeExit};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-fn lock_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 struct HostEnv {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
@@ -180,26 +177,6 @@ impl Fixture {
             .await
             .expect("open pi RPC session");
         (session, dir)
-    }
-}
-
-fn current_uid() -> u32 {
-    ProbeEnv::current().uid
-}
-
-#[derive(Default, Clone)]
-struct Recorder(std::sync::Arc<Mutex<Vec<TurnFrame>>>);
-
-impl Recorder {
-    fn frames(&self) -> Vec<TurnFrame> {
-        self.0.lock().expect("recorder lock").clone()
-    }
-}
-
-impl FrameSink for Recorder {
-    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
-        self.0.lock().expect("recorder lock").push(frame);
-        Ok(())
     }
 }
 

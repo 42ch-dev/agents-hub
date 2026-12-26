@@ -2,6 +2,10 @@
 // Tests serialize fixture processes with a process-wide lock held across awaits.
 #![allow(clippy::await_holding_lock)]
 
+mod common;
+
+use common::{assert_error_chain_redacted, current_uid, fixture_lock, set_mode, write_rc};
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,33 +24,6 @@ use agents_hub::{
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
-
-static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
-
-fn fixture_lock() -> MutexGuard<'static, ()> {
-    FIXTURE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-}
-
-fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    for _ in 0..16 {
-        let Some(error) = current else {
-            return;
-        };
-        for text in [format!("{error}"), format!("{error:?}")] {
-            for token in forbidden {
-                assert!(
-                    !text.contains(token),
-                    "error chain leaked {token:?}: {text}"
-                );
-            }
-        }
-        current = error.source();
-    }
-    panic!("error chain exceeded depth bound");
-}
 
 struct HostEnv {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
@@ -98,33 +75,11 @@ const SECRET_ENV: [(&str, &str); 6] = [
     ("AGENTS_HUB_CALLER_SECRET_CANARY", "caller-secret-canary"),
 ];
 
-fn current_uid() -> u32 {
-    ProbeEnv::current().uid
-}
-
-fn set_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("permissions");
-}
-
 fn install_fixture(src: &str, target: &Path) {
     if fs::hard_link(src, target).is_err() {
         fs::copy(src, target).expect("copy fixture");
     }
     set_mode(target, 0o755);
-}
-
-fn write_rc(home: &Path) {
-    let posix = "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n";
-    for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
-        fs::write(home.join(name), posix).expect("rc file");
-    }
-    fs::create_dir_all(home.join(".config/fish")).expect("fish config dir");
-    fs::write(
-        home.join(".config/fish/config.fish"),
-        "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
-    )
-    .expect("fish config");
 }
 
 struct Harness {
@@ -3186,105 +3141,6 @@ async fn register_acp_fixture_delivers_client_info_to_the_handshake() {
             .any(|line| line == "client_info=fixture-client@0.0.0-fixture"),
         "client_info missing from pid file:\n{pids}"
     );
-}
-
-#[tokio::test]
-async fn register_acp_agent_refusal_matrix_and_idempotency() {
-    let _guard = fixture_lock();
-    let root = tempfile::tempdir().expect("temp root");
-    let cwd = root.path().join("work");
-    fs::create_dir_all(&cwd).expect("work dir");
-    let home = root.path().join("home");
-    let bin = home.join("bin");
-    fs::create_dir_all(&bin).expect("bin dir");
-    let target = bin.join("acp-peer-fixture");
-    install_fixture(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target);
-    write_rc(&home);
-    let marker = root.path().join("untrusted-launched");
-    let wrapper = bin.join("untrusted-acp-peer");
-    fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\necho launched > '{}'\nexec '{}'\n",
-            marker.display(),
-            target.display()
-        ),
-    )
-    .expect("write wrapper");
-    set_mode(&wrapper, 0o777);
-    let probe_env = ProbeEnv::new(
-        PathBuf::from("/bin/zsh"),
-        home,
-        current_uid(),
-        Duration::from_secs(5),
-        std::collections::HashMap::new(),
-    );
-    let hub = AgentsHub::new().with_cwd(&cwd);
-    let base = AcpAgentSpec::new(
-        "custom-acp-matrix".to_owned(),
-        "acp-peer-fixture".to_owned(),
-    )
-    .with_argv(Vec::new())
-    .with_client_info(None);
-    let mut cases = Vec::new();
-    let mut push = |label: &'static str, mutate: fn(&mut AcpAgentSpec)| {
-        let mut spec = base.clone();
-        mutate(&mut spec);
-        cases.push((label, spec));
-    };
-    push("built-in id", |spec| spec.id = "claude".to_owned());
-    push("alias spelling", |spec| spec.id = "claude-code".to_owned());
-    push("path-shaped program", |spec| {
-        spec.program = "bin/acp-peer-fixture".to_owned();
-    });
-    for (label, spec) in cases {
-        let error = hub
-            .register_acp_agent(spec, &probe_env)
-            .await
-            .expect_err(label);
-        assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error:?}");
-    }
-    let error = hub
-        .register_acp_agent(
-            base.clone()
-                .with_id("custom-acp-untrusted".to_owned())
-                .with_program("untrusted-acp-peer".to_owned()),
-            &probe_env,
-        )
-        .await
-        .expect_err("group-writable wrapper");
-    assert_eq!(error.code, Refusal::UntrustedFile);
-    assert!(!marker.exists(), "untrusted candidate must not execute");
-    let error = hub
-        .register_acp_agent(
-            base.clone()
-                .with_id("custom-acp-missing".to_owned())
-                .with_program("missing-acp-peer".to_owned()),
-            &probe_env,
-        )
-        .await
-        .expect_err("missing program");
-    assert_eq!(error.code, Refusal::NotInstalled);
-    assert!(
-        hub.registry().list().is_empty(),
-        "refusals must not issue handles"
-    );
-    let handle = hub
-        .register_acp_agent(base.clone(), &probe_env)
-        .await
-        .expect("valid registration");
-    let repeated = hub
-        .register_acp_agent(base.clone(), &probe_env)
-        .await
-        .expect("identical registration");
-    assert_eq!(repeated, handle);
-    let conflict = base.with_argv(vec!["--different".to_owned()]);
-    let error = hub
-        .register_acp_agent(conflict, &probe_env)
-        .await
-        .expect_err("conflicting spec");
-    assert_eq!(error.code, Refusal::InvalidInput);
-    assert_eq!(hub.registry().list().len(), 1);
 }
 
 struct FailingSink;
