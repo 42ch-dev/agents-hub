@@ -462,7 +462,7 @@ test("fixture-scripted permission modes decide allowAll and denyAll with full re
   await app.press("id:close-session");
   await app.waitFor("id:reclaim-proof", { timeout: 15_000 });
   let texts = app.texts();
-  for (const value of ["ReclaimProofView", "shutdown", "unverified", "not_needed", "gone", "not_requested", "false"]) {
+  for (const value of ["ReclaimProofView", "shutdown", "unverified", "failed", "gone", "not_requested", "false"]) {
     expect(texts).toContain(value);
   }
   expect(texts).toContain("survivors");

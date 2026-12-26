@@ -809,7 +809,6 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
 #[cfg(any(
     feature = "acp",
     feature = "claude",
-    feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
     feature = "pi-rpc",
