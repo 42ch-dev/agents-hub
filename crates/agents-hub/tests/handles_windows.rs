@@ -6,8 +6,8 @@ use std::path::Path;
 use std::ptr;
 
 use agents_hub::{
-    McpServer, McpTransport, ProfileBinding, Refusal, SessionProfile, Transport,
-    VerifiedRuntime, validate_mcp_server,
+    McpServer, McpTransport, ProfileBinding, Refusal, SessionProfile, Transport, VerifiedRuntime,
+    validate_mcp_server,
 };
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{

@@ -337,8 +337,8 @@ mod windows_acl {
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
         GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, IsValidSid,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
-        TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -477,8 +477,8 @@ mod windows_acl {
         if ace_type == ACCESS_DENIED_ACE_TYPE || ace_type == ACCESS_DENIED_OBJECT_ACE_TYPE {
             return Ok(None);
         }
-        let is_standard_allow = ace_type == ACCESS_ALLOWED_ACE_TYPE
-            || ace_type == ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+        let is_standard_allow =
+            ace_type == ACCESS_ALLOWED_ACE_TYPE || ace_type == ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
         let is_object_allow = ace_type == ACCESS_ALLOWED_OBJECT_ACE_TYPE
             || ace_type == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE;
         if !is_standard_allow && !is_object_allow {
