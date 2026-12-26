@@ -33,6 +33,7 @@ pub(crate) mod catalog;
 mod contracts;
 #[path = "discovery/mod.rs"]
 mod discovery_impl;
+mod driver_io;
 mod handles;
 mod hub;
 pub mod manifest;
@@ -49,27 +50,28 @@ pub use capability::{
     StructuredShotSupport,
 };
 pub use contracts::{
-    Attestation, CatalogReason, CatalogSource, CatalogTier, Destination, Driver, DriverId,
+    ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
+    CatalogReason, CatalogSource, CatalogTier, ContentBlock, Destination, Driver, DriverId,
     FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
-    ProbeReport, ProviderInfo, ProviderKind, PureReasoning, Sdk, Session, SessionOptions,
-    SessionProfile, SessionSeal, StopReason, StructuredShotTask, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, Usage, open_bounded, readonly_reason,
+    ProbeReport, ProviderInfo, ProviderKind, PureReasoning, SandboxPolicy, Sdk, Session,
+    SessionOptions, SessionProfile, SessionSeal, StopReason, StructuredShotTask, ToolCallStatus,
+    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, open_bounded, readonly_reason,
 };
 /// Documented discovery contract; implementation details stay crate-private.
 pub mod discovery {
     pub use crate::discovery_impl::{
-        BatchProbe, Discovered, Discovery, DiscoveryOptions, DiscoveryReport, PathEnrichment,
-        ProbeEnv, ProbeFailure, ProbeShell, ShellAnswer,
+        BatchProbe, Discovered, Discovery, DiscoveryClassification, DiscoveryOptions,
+        DiscoveryReport, PathEnrichment, ProbeEnv, ProbeFailure, ProbeShell, ShellAnswer,
     };
 }
 
 pub use discovery::{
-    BatchProbe, Discovered, Discovery, DiscoveryOptions, DiscoveryReport, PathEnrichment, ProbeEnv,
-    ProbeFailure, ProbeShell, ShellAnswer,
+    BatchProbe, Discovered, Discovery, DiscoveryClassification, DiscoveryOptions, DiscoveryReport,
+    PathEnrichment, ProbeEnv, ProbeFailure, ProbeShell, ShellAnswer,
 };
 pub use handles::{
-    FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedBinding,
-    VerifiedCatalogBinding, VerifiedRuntime,
+    FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, VerifiedBinding, VerifiedCatalogBinding,
+    VerifiedRuntime,
 };
 pub use hub::{AgentsHub, canonical_cwd, same_transport};
 pub use manifest::{CatalogBinding, CatalogParser, CliRecipe, ProfileBinding};

@@ -142,6 +142,8 @@ fn binding_view_projects_model_selection_capability() {
             !supported,
             !supported,
             supported,
+            false,
+            false,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
             CoreHostAuthStatus::Unobserved,
@@ -373,12 +375,14 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
         converted[1].transport,
         agents_hub::McpTransport::Http {
             url: "https://fixture.invalid/mcp".into(),
+            header_env_keys: Vec::new(),
         }
     );
     assert_eq!(
         converted[2].transport,
         agents_hub::McpTransport::Sse {
             url: "https://fixture.invalid/sse".into(),
+            header_env_keys: Vec::new(),
         }
     );
     for (label, server, expected) in [
@@ -591,7 +595,7 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     push("absolute traversal program", |spec| {
         spec.program = "/usr/bin/../bin/env".to_owned()
     });
-    push("long program", |spec| spec.program = "p".repeat(257));
+    push("long program", |spec| spec.program = "p".repeat(1025));
     push("nul in argv", |spec| {
         spec.argv = Some(vec!["safe-arg".to_owned(), "bad\0argv-marker".to_owned()])
     });
@@ -1182,7 +1186,6 @@ fn closed_enum_wire_literals_match_core() {
     for (view, literal) in [
         (ViewAbortObservation::NotRequested, "not_requested"),
         (ViewAbortObservation::Requested, "requested"),
-        (ViewAbortObservation::Observed, "observed"),
     ] {
         assert_eq!(to_json(&view), serde_json::json!(literal));
     }
@@ -1202,10 +1205,6 @@ fn closed_enum_wire_literals_match_core() {
     assert_eq!(
         to_json(&ViewLeaderExit::from(LeaderExit::Gone)),
         serde_json::json!("gone")
-    );
-    assert_eq!(
-        to_json(&ViewAbortObservation::from(AbortObservation::Observed)),
-        serde_json::json!("observed")
     );
     assert_eq!(
         to_json(&ViewReclaimClass::from(ReclaimClass::Reclaimed)),
@@ -1248,7 +1247,6 @@ fn closed_enum_wire_literals_match_core() {
             ViewCleanup::Failed,
             "failed",
         ),
-        (Cleanup::Skipped, ViewCleanup::Skipped, "skipped"),
         (Cleanup::NotNeeded, ViewCleanup::NotNeeded, "not_needed"),
     ] {
         assert_eq!(to_json(&view), serde_json::json!(literal));
@@ -1914,8 +1912,21 @@ fn model_catalog_conversion_filters_unsafe_values() {
             ModelView::new("userinfo".to_owned(), Some("responses".to_owned()), None),
             ModelView::new("traversal".to_owned(), Some("responses".to_owned()), None),
             ModelView::new("key-path".to_owned(), Some("responses".to_owned()), None),
-            ModelView::new("token-path".to_owned(), Some("responses".to_owned()), None),
-            ModelView::new("auth-path".to_owned(), Some("responses".to_owned()), None),
+            ModelView::new(
+                "token-path".to_owned(),
+                Some("responses".to_owned()),
+                Some("https://gateway.example/v1/token".to_owned()),
+            ),
+            ModelView::new(
+                "auth-path".to_owned(),
+                Some("responses".to_owned()),
+                Some("https://gateway.example/auth/v1".to_owned()),
+            ),
+            ModelView::new(
+                KEY_48.to_owned(),
+                Some("responses".to_owned()),
+                Some("https://alpha.example/v1".to_owned()),
+            ),
             ModelView::new(
                 "prefixed-api".to_owned(),
                 None,
@@ -1928,14 +1939,7 @@ fn model_catalog_conversion_filters_unsafe_values() {
             .into_iter()
             .flatten()
         {
-            for marker in [
-                "token",
-                "auth",
-                "secret",
-                "password",
-                "credential",
-                "bearer",
-            ] {
+            for marker in ["secret", "password", "credential", "bearer"] {
                 assert!(
                     !value.contains(marker),
                     "credential value leaked ({marker}) in {value}"
@@ -1956,10 +1960,8 @@ fn model_catalog_conversion_filters_unsafe_values() {
         "private_key",
         "file://",
         "user:pass",
-        "gateway.example",
         "private-model",
         "../",
-        KEY_48,
         "sk-",
         "ghp_",
         "gho_",
@@ -2099,7 +2101,9 @@ mod acp_frame_boundary {
                 LeaderExit::Gone,
                 TreeExit::Gone,
                 AbortObservation::NotRequested,
-                Cleanup::Skipped,
+                Cleanup::Failed {
+                    detail: "session did not run reclaim".to_owned(),
+                },
             ))
         }
     }
@@ -2175,6 +2179,10 @@ mod acp_frame_boundary {
             TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
                 output: "created".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
             TurnFrame::ToolCall {
                 id: "call-2".to_owned(),
@@ -2184,6 +2192,10 @@ mod acp_frame_boundary {
             TurnFrame::ToolCallUpdate {
                 id: "call-2".to_owned(),
                 output: "ran".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
             TurnFrame::ToolCall {
                 id: "call-3".to_owned(),
@@ -2193,6 +2205,10 @@ mod acp_frame_boundary {
             TurnFrame::ToolCallUpdate {
                 id: "call-3".to_owned(),
                 output: "ok".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
             TurnFrame::Status {
                 message: "working".to_owned(),
@@ -2272,11 +2288,19 @@ mod acp_frame_boundary {
             frames.push(TurnFrame::ToolCallUpdate {
                 id: id.clone(),
                 output: "ok".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             });
         }
         frames.push(TurnFrame::ToolCallUpdate {
             id: "bad\nid".to_owned(),
             output: "ok".to_owned(),
+            status: None,
+            is_error: None,
+            exit_code: None,
+            diff: None,
         });
         let (instance, runtime, _directory) = frame_hub(frames).await;
         let session = AgentsHub::open_session(

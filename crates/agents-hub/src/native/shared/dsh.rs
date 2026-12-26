@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::supervise::{
@@ -28,19 +28,20 @@ use deepseek_harness_sdk::{
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
-use crate::refusal::host_auth_unavailable;
+use crate::discovery_impl::AbortOnDrop;
+use crate::driver_io::{StderrTail, drain_stderr_tail};
+use crate::refusal::{host_auth_unavailable, upstream_refusal};
 
 const SEALED_ARGS: &[&str] = &["--profile", "sdk"];
 const SEALED_OPTIONS: &[&str] = &["--profile"];
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
 const DUMP_CONFIG_BUDGET: Duration = Duration::from_secs(10);
 const DUMP_CONFIG_MAX_STDOUT_BYTES: usize = 1024 * 1024;
-const STDERR_TAIL_MAX_BYTES: usize = 4096;
 const STDERR_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 const STDERR_CLASSIFY_BUDGET: Duration = Duration::from_millis(100);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
@@ -120,25 +121,34 @@ fn sdk_error(error: DshError) -> Refused {
     if auth_failure {
         return host_auth_unavailable(DriverId::Dsh);
     }
-    let code = match &error {
-        DshError::RequestTimeout { .. } => Refusal::Timeout,
-        DshError::RuntimeNotFound(_) => Refusal::NotInstalled,
-        DshError::Config(_) => Refusal::InvalidInput,
-        DshError::SdkProtocol { .. } | DshError::Json(_) => Refusal::ProtocolError,
-        DshError::TransportClosed(_) | DshError::JsonRpc { .. } | DshError::Io(_) => {
-            Refusal::ProtocolError
-        }
-    };
-    Refused {
-        code,
-        message: match code {
-            Refusal::NotInstalled => "DSH runtime is not installed".to_owned(),
-            Refusal::Timeout => "DSH protocol deadline elapsed".to_owned(),
-            Refusal::InvalidInput => "DSH runtime configuration is invalid".to_owned(),
-            _ => "DSH protocol failed".to_owned(),
+    match &error {
+        DshError::RequestTimeout { .. } => Refused {
+            code: Refusal::Timeout,
+            message: "DSH protocol deadline elapsed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
         },
-        source: None,
-        prompt_dispatched: false,
+        DshError::RuntimeNotFound(_) => Refused {
+            code: Refusal::NotInstalled,
+            message: "DSH runtime is not installed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
+        DshError::Config(_) => Refused {
+            code: Refusal::InvalidInput,
+            message: "DSH runtime configuration is invalid".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
+        DshError::JsonRpc { message, .. } | DshError::TransportClosed(message) => {
+            upstream_refusal(Refusal::ProtocolError, "DSH protocol failed", message)
+        }
+        _ => Refused {
+            code: Refusal::ProtocolError,
+            message: "DSH protocol failed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
     }
 }
 
@@ -203,21 +213,8 @@ impl Default for Timeouts {
 }
 
 fn create_run_dir() -> Result<PathBuf, Refused> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    for _ in 0..100 {
-        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("dsh-attempt-{}-{nonce}", std::process::id()));
-        match crate::catalog::create_private_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
-        }
-    }
-    Err(refused(
-        Refusal::InvalidInput,
-        "cannot create DSH attempt directory",
-    ))
+    crate::driver_io::create_private_temp_dir("dsh-attempt")
+        .map_err(|_| refused(Refusal::InvalidInput, "cannot create DSH attempt directory"))
 }
 
 /// Driver for the supervised DeepSeek Harness SDK protocol.
@@ -288,68 +285,8 @@ enum Incoming {
     Failed(Refused),
 }
 
-#[derive(Default)]
-struct StderrTail {
-    bytes: Vec<u8>,
-}
-
-impl StderrTail {
-    fn push(&mut self, chunk: &[u8]) {
-        if chunk.len() >= STDERR_TAIL_MAX_BYTES {
-            self.bytes.clear();
-            self.bytes
-                .extend_from_slice(&chunk[chunk.len() - STDERR_TAIL_MAX_BYTES..]);
-            return;
-        }
-        let overflow = self
-            .bytes
-            .len()
-            .saturating_add(chunk.len())
-            .saturating_sub(STDERR_TAIL_MAX_BYTES);
-        if overflow > 0 {
-            self.bytes.drain(..overflow);
-        }
-        self.bytes.extend_from_slice(chunk);
-    }
-
-    fn is_auth_failure(&self) -> bool {
-        is_auth_failure(&String::from_utf8_lossy(&self.bytes))
-    }
-}
-
-async fn drain_stderr(mut stderr: ChildStderr, state: Arc<std::sync::Mutex<StderrTail>>) {
-    let mut buffer = [0_u8; STDERR_TAIL_MAX_BYTES];
-    loop {
-        match stderr.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let mut state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.push(&buffer[..read]);
-            }
-        }
-    }
-}
-
-struct AbortOnDrop(Option<JoinHandle<()>>);
-
-impl AbortOnDrop {
-    fn new(handle: JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-
-    fn into_inner(mut self) -> Option<JoinHandle<()>> {
-        self.0.take()
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
+fn stderr_is_auth_failure(tail: &StderrTail) -> bool {
+    is_auth_failure(&String::from_utf8_lossy(&tail.snapshot()))
 }
 
 async fn stop_stderr_task(task: Option<JoinHandle<()>>) {
@@ -657,8 +594,10 @@ async fn dump_dsh_default_model_with_budget(
         })?;
     let (mut tree, stdio) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-    let stderr_task =
-        AbortOnDrop::new(tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail))));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+        stderr,
+        Arc::clone(&stderr_tail),
+    )));
     let stdin = stdio.stdin;
     let stdout = stdio.stdout;
     drop(stdin);
@@ -698,11 +637,13 @@ async fn dump_dsh_default_model_with_budget(
         )
     })?;
     if !status.success() {
-        if stderr_tail
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_auth_failure()
-        {
+        let auth_failure = {
+            let tail = stderr_tail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stderr_is_auth_failure(&tail)
+        };
+        if auth_failure {
             return Err(host_auth_unavailable(DriverId::Dsh));
         }
         return Err(refused(
@@ -846,12 +787,14 @@ impl Client {
         {
             self.stderr_task = Some(task);
         }
-        if self
-            .stderr_tail
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_auth_failure()
-        {
+        let auth_failure = {
+            let tail = self
+                .stderr_tail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stderr_is_auth_failure(&tail)
+        };
+        if auth_failure {
             host_auth_unavailable(DriverId::Dsh).with_prompt_dispatched(error.prompt_dispatched)
         } else {
             error
@@ -1113,6 +1056,7 @@ fn initialize_params(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_connected(
     verified: &VerifiedRuntime,
     cwd: &Path,
@@ -1121,6 +1065,7 @@ async fn spawn_connected(
     resolved: (&str, &str),
     reasoning_effort: Option<&str>,
     launch_args: &[String],
+    env: &[(String, OsString)],
 ) -> Result<Connected, Refused> {
     let (resolved_provider, resolved_model) = resolved;
     let args: Vec<OsString> = launch_args.iter().map(OsString::from).collect();
@@ -1128,7 +1073,7 @@ async fn spawn_connected(
         program: verified.canonical.as_path(),
         args: &args,
         cwd,
-        env: &[],
+        env,
         stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: StdioMode::Piped,
@@ -1145,7 +1090,7 @@ async fn spawn_connected(
         })?;
     let (tree, pipes) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-    let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail)));
+    let stderr_task = tokio::spawn(drain_stderr_tail(stderr, Arc::clone(&stderr_tail)));
     Ok(Connected {
         client: Client::new(
             pipes.stdout,
@@ -1220,6 +1165,18 @@ impl Driver for DshDriver {
         true
     }
 
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
+    fn supports_multimodal(&self) -> bool {
+        true
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         matches!(source, CatalogSource::DshDumpConfig)
     }
@@ -1284,6 +1241,7 @@ impl Driver for DshDriver {
             (&resolved_provider, &resolved_model),
             None,
             &launch_args,
+            &[],
         )
         .await?;
         let Connected { mut client, tree } = connected;
@@ -1369,6 +1327,13 @@ impl DshDriver {
         }
         let handle = SessionHandle::mint();
         let resume_pending = options.resume.is_some();
+        let observed = Capabilities {
+            streaming: true,
+            cancel: true,
+            resume: resume_pending,
+            ..Capabilities::default()
+        };
+        let capabilities = support_levels().narrowed(&observed).to_capabilities();
         let session_id = match options.resume {
             Some(token) => token,
             None => mint_session_id()?,
@@ -1379,26 +1344,54 @@ impl DshDriver {
             .model
             .as_ref()
             .and_then(|selection| selection.reasoning_effort.as_deref());
+        let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
         let connected = spawn_connected(
             &verified,
             &cwd,
-            session_id,
+            session_id.clone(),
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
             reasoning_effort,
             &launch_args,
+            &env_overlay,
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
-        let Connected { client, tree } = connected;
+        let Connected { mut client, tree } = connected;
+        let initialized = if resume_pending {
+            // Validate a resume token eagerly so a bad token fails open, not first turn.
+            let result = async {
+                client.initialize(&cwd).await?;
+                client.resume_session().await?;
+                Ok::<(), Refused>(())
+            }
+            .await;
+            if let Err(error) = result {
+                client.stop_stderr().await;
+                let proof = reclaim_tree(tree, reclaim_reason(&error)).await;
+                drop(client);
+                return match ensure_reclaimed(proof) {
+                    Ok(()) => Err(error),
+                    Err(reclaim) => Err(Refused {
+                        source: Some(Box::new(error)),
+                        ..reclaim
+                    }),
+                };
+            }
+            true
+        } else {
+            false
+        };
         Ok(DshSession {
             client: AsyncMutex::new(client),
             tree: AsyncMutex::new(Some(tree)),
             cwd,
-            initialized: AtomicBool::new(false),
-            resume_pending: AtomicBool::new(resume_pending),
+            session_id,
+            initialized: AtomicBool::new(initialized),
+            resume_pending: AtomicBool::new(false),
             handle,
-            capabilities: declared_capabilities(),
+            capabilities,
+            prompt_dispatched: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             turning: AsyncMutex::new(()),
             closed_tx,
@@ -1407,6 +1400,8 @@ impl DshDriver {
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
+            pending_steer: AsyncMutex::new(Vec::new()),
+            steer_notify: Notify::new(),
         })
     }
 }
@@ -1484,6 +1479,10 @@ fn map_event(event: &Value, sink: &mut dyn FrameSink) -> Result<Option<TurnOutco
                         Some(TurnFrame::ToolCallUpdate {
                             id: id.to_owned(),
                             output,
+                            status: None,
+                            is_error: None,
+                            exit_code: None,
+                            diff: None,
                         })
                     }
                     _ => None,
@@ -1524,18 +1523,88 @@ fn is_inbox_receipt(event: &Value, message_id: &str) -> bool {
         })
 }
 
+struct SteerRequest {
+    prompt: String,
+    reply: oneshot::Sender<Result<(), Refused>>,
+}
+
+enum TurnStep {
+    Steer,
+    Event(Result<Option<deepseek_harness_sdk::Notification>, Refused>),
+}
+
+fn dsh_content_blocks(content: Vec<crate::ContentBlock>) -> Result<Vec<ContentBlock>, Refused> {
+    content
+        .into_iter()
+        .map(|block| match block {
+            crate::ContentBlock::Text { text } => Ok(ContentBlock::Text { text }),
+            crate::ContentBlock::ImageBase64 { media_type, data } => {
+                Ok(inline_image_block(data, media_type))
+            }
+            crate::ContentBlock::ImagePath { path } => {
+                let (media_type, data) = crate::contracts::load_image_block(&path)?;
+                Ok(inline_image_block(data, media_type))
+            }
+            crate::ContentBlock::FileRef { .. } => Err(Refused::new(
+                Refusal::Unsupported,
+                "DSH prompt input does not accept local file references",
+            )),
+        })
+        .collect()
+}
+
+fn inline_image_block(data: String, mime_type: String) -> ContentBlock {
+    ContentBlock::Unknown(json!({
+        "type": "image",
+        "data": data,
+        "mimeType": mime_type,
+    }))
+}
+
+async fn deliver_steers(
+    client: &mut Client,
+    session_id: &str,
+    pending_steer: &AsyncMutex<Vec<SteerRequest>>,
+) {
+    let pending: Vec<SteerRequest> = pending_steer.lock().await.drain(..).collect();
+    for request in pending {
+        if request.reply.is_closed() {
+            continue;
+        }
+        let params = SessionPromptParams {
+            session_id: session_id.to_owned(),
+            content_blocks: vec![ContentBlock::Text {
+                text: request.prompt,
+            }],
+        };
+        let result = async {
+            let params =
+                serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?;
+            let value = client.request("session/prompt", params, true).await?;
+            let receipt: SessionPromptResult = serde_json::from_value(value)
+                .map_err(|_| protocol_error("session prompt receipt is invalid"))?;
+            if receipt.message_id.is_empty() {
+                return Err(protocol_error("session prompt message id is empty"));
+            }
+            Ok(())
+        }
+        .await;
+        let _ = request.reply.send(result);
+    }
+}
+
 async fn run_turn(
     client: &mut Client,
-    prompt: &str,
+    content_blocks: Vec<ContentBlock>,
     sink: &mut dyn FrameSink,
     dispatched: &AtomicBool,
+    pending_steer: &AsyncMutex<Vec<SteerRequest>>,
+    steer_notify: &Notify,
 ) -> Result<TurnOutcome, Refused> {
     let session_id = client.session_id.clone();
     let params = SessionPromptParams {
         session_id: session_id.clone(),
-        content_blocks: vec![ContentBlock::Text {
-            text: prompt.to_owned(),
-        }],
+        content_blocks,
     };
     let params = serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?;
     dispatched.store(true, Ordering::Release);
@@ -1551,12 +1620,26 @@ async fn run_turn(
         }
         let mut receipt_seen = false;
         loop {
-            let Some(notification) = client.next_event().await? else {
-                return Err(client
-                    .classify_error(protocol_error(
-                        "DSH transport closed before turn completion",
-                    ))
-                    .await);
+            let step = tokio::select! {
+                biased;
+                () = steer_notify.notified() => TurnStep::Steer,
+                event = client.next_event() => TurnStep::Event(event),
+            };
+            let notification = match step {
+                TurnStep::Steer => {
+                    deliver_steers(client, &session_id, pending_steer).await;
+                    continue;
+                }
+                TurnStep::Event(event) => match event? {
+                    Some(notification) => notification,
+                    None => {
+                        return Err(client
+                            .classify_error(protocol_error(
+                                "DSH transport closed before turn completion",
+                            ))
+                            .await);
+                    }
+                },
             };
             match notification.method.as_str() {
                 "session.event" => {
@@ -1604,10 +1687,12 @@ pub struct DshSession {
     client: AsyncMutex<Client>,
     tree: AsyncMutex<Option<ProcessTree>>,
     cwd: PathBuf,
+    session_id: String,
     initialized: AtomicBool,
     resume_pending: AtomicBool,
     handle: SessionHandle,
     capabilities: Capabilities,
+    prompt_dispatched: AtomicBool,
     closed: AtomicBool,
     turning: AsyncMutex<()>,
     closed_tx: watch::Sender<bool>,
@@ -1615,7 +1700,9 @@ pub struct DshSession {
     close_proof: AsyncMutex<Option<ReclaimProof>>,
     active_turn: AtomicBool,
     cancel_requested: AtomicBool,
-    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
+    cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
+    pending_steer: AsyncMutex<Vec<SteerRequest>>,
+    steer_notify: Notify,
 }
 
 impl DshSession {
@@ -1624,21 +1711,30 @@ impl DshSession {
         self.close_proof.lock().await.clone()
     }
 
+    async fn fail_pending_steers(&self) {
+        let pending: Vec<SteerRequest> = self.pending_steer.lock().await.drain(..).collect();
+        for request in pending {
+            let _ = request.reply.send(Err(Refused::new(
+                Refusal::InvalidInput,
+                "DSH turn ended before steer was delivered",
+            )));
+        }
+    }
+
     async fn run_turn_locked(
         &self,
         client: &mut Client,
-        prompt: &str,
+        content_blocks: Vec<ContentBlock>,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let mut cancelled = self.closed_rx.clone();
         if *cancelled.borrow_and_update() {
             return Err(refused(Refusal::Cancelled, "DSH turn cancelled"));
         }
-        let dispatched = AtomicBool::new(false);
         tokio::select! {
             biased;
             _ = cancelled.changed() => Err(refused(Refusal::Cancelled, "DSH turn cancelled")
-                .with_prompt_dispatched(dispatched.load(Ordering::Acquire))),
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
             result = async {
                 if !self.initialized.load(Ordering::Acquire) {
                     client.initialize(&self.cwd).await?;
@@ -1648,7 +1744,15 @@ impl DshSession {
                     client.resume_session().await?;
                     self.resume_pending.store(false, Ordering::Release);
                 }
-                run_turn(client, prompt, sink, &dispatched).await
+                run_turn(
+                    client,
+                    content_blocks,
+                    sink,
+                    &self.prompt_dispatched,
+                    &self.pending_steer,
+                    &self.steer_notify,
+                )
+                .await
             } => result,
         }
     }
@@ -1662,6 +1766,14 @@ impl Session for DshSession {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    fn resume_token(&self) -> Option<String> {
+        Some(self.session_id.clone())
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
@@ -1683,24 +1795,27 @@ impl Session for DshSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let prompt = match request {
-            TurnRequest::Agentic { prompt } => prompt,
+        let content = match request {
+            TurnRequest::Agentic { prompt } => vec![crate::ContentBlock::Text { text: prompt }],
+            TurnRequest::Multimodal { content } => content,
             TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
+        let content_blocks = dsh_content_blocks(content)?;
+        self.fail_pending_steers().await;
         let mut client = self.client.lock().await;
         self.cancel_requested.store(false, Ordering::Release);
+        self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
-        let result = self.run_turn_locked(&mut client, &prompt, sink).await;
+        let result = self
+            .run_turn_locked(&mut client, content_blocks, sink)
+            .await;
         drop(client);
+        self.fail_pending_steers().await;
         let cancelled_requested = self.cancel_requested.load(Ordering::Acquire);
         let closed_requested = self.closed.load(Ordering::Acquire);
-        let prompt_dispatched = result.is_ok()
-            || result
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.prompt_dispatched);
+        let prompt_dispatched = self.prompt_dispatched.load(Ordering::Acquire);
         let mut turn_result = result;
         let close_reason = match &turn_result {
             Ok(outcome) if outcome.stop == StopReason::Cancelled => Some(ReclaimReason::Cancelled),
@@ -1728,11 +1843,18 @@ impl Session for DshSession {
                     usage: None,
                 });
             }
-            let cancel_result = match &turn_result {
-                Ok(outcome) if outcome.stop == StopReason::Cancelled => Ok(()),
-                Ok(_) => Err(Refusal::InvalidInput),
-                Err(error) => Err(error.code),
-            };
+            let cancel_result =
+                match &turn_result {
+                    Ok(outcome) if outcome.stop == StopReason::Cancelled => Ok(()),
+                    Ok(_) => Err(Refused::from(Refusal::InvalidInput)
+                        .with_prompt_dispatched(prompt_dispatched)),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                        prompt_dispatched: error.prompt_dispatched,
+                    }),
+                };
             *self.cancel_complete.lock().await = Some(cancel_result);
         } else {
             *self.cancel_complete.lock().await = Some(Ok(()));
@@ -1740,6 +1862,32 @@ impl Session for DshSession {
         self.active_turn.store(false, Ordering::Release);
         self.cancel_requested.store(false, Ordering::Release);
         turn_result
+    }
+
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        if !self.active_turn.load(Ordering::Acquire) {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "no active turn to steer",
+            ));
+        }
+        let (sender, receiver) = oneshot::channel();
+        self.pending_steer.lock().await.push(SteerRequest {
+            prompt,
+            reply: sender,
+        });
+        self.steer_notify.notify_one();
+        match tokio::time::timeout(CANCEL_WAIT_BUDGET, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(Refused::new(
+                Refusal::InvalidInput,
+                "DSH turn ended before steer was delivered",
+            )),
+            Err(_) => Err(Refusal::Timeout.into()),
+        }
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
@@ -1752,23 +1900,40 @@ impl Session for DshSession {
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refusal::InvalidInput.into());
         }
+        // DSH exposes no cancel RPC; cancellation reclaims the process tree and
+        // the settled turn result carries the exact prompt_dispatched state.
         self.closed_tx.send_replace(true);
         let deadline = tokio::time::Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
-            if let Some(result) = *self.cancel_complete.lock().await {
-                return result.map_err(Refused::from);
+            let stored = self
+                .cancel_complete
+                .lock()
+                .await
+                .as_ref()
+                .map(|result| match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                        prompt_dispatched: error.prompt_dispatched,
+                    }),
+                });
+            if let Some(result) = stored {
+                return result;
             }
+            let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
             if !self.active_turn.load(Ordering::Acquire) {
                 return Err(if self.closed.load(Ordering::Acquire) {
-                    Refusal::HandleClosed
+                    Refused::from(Refusal::HandleClosed)
                 } else {
-                    Refusal::Timeout
+                    Refused::from(Refusal::Timeout)
                 }
-                .into());
+                .with_prompt_dispatched(dispatched));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Refusal::Timeout.into());
+                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -2414,7 +2579,7 @@ EOF
             .kill_on_drop(true)
             .spawn()
             .expect("client pipes");
-        let stderr_task = tokio::spawn(drain_stderr(
+        let stderr_task = tokio::spawn(drain_stderr_tail(
             client_child.stderr.take().expect("client stderr"),
             Arc::new(std::sync::Mutex::new(StderrTail::default())),
         ));
@@ -2450,10 +2615,12 @@ EOF
             client: AsyncMutex::new(client),
             tree: AsyncMutex::new(None),
             cwd: PathBuf::new(),
+            session_id: "test-session".to_owned(),
             initialized: AtomicBool::new(false),
             resume_pending: AtomicBool::new(false),
             handle: SessionHandle::mint(),
             capabilities: Capabilities::default(),
+            prompt_dispatched: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             turning: AsyncMutex::new(()),
             closed_tx,
@@ -2462,6 +2629,8 @@ EOF
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
+            pending_steer: AsyncMutex::new(Vec::new()),
+            steer_notify: Notify::new(),
         };
 
         for _ in 0..2 {
@@ -2641,5 +2810,59 @@ for line in sys.stdin:
         assert!(error.message.contains("notification"));
         assert!(client.notifications.is_empty());
         assert_eq!(client.retained_notification_bytes, 0);
+    }
+
+    #[test]
+    fn actionable_sdk_errors_classify_and_redact_detail() {
+        for (message, expected) in [
+            (
+                "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config",
+                Refusal::RateLimited,
+            ),
+            (
+                concat!(
+                    "insufficient_quota for account=alice",
+                    "@",
+                    "example.invalid"
+                ),
+                Refusal::QuotaExceeded,
+            ),
+            (
+                "model_not_found for requested model",
+                Refusal::ModelNotFound,
+            ),
+            (
+                "maximum context length exceeded for prompt",
+                Refusal::ContextOverflow,
+            ),
+        ] {
+            let refusal = sdk_error(DshError::JsonRpc {
+                code: Some(-32000),
+                message: message.to_owned(),
+                data: None,
+            });
+            assert_eq!(refusal.code, expected, "{message}");
+            assert!(!refusal.prompt_dispatched);
+            assert!(refusal.source.is_none());
+            for forbidden in [
+                "sk-live-secret",
+                "/Users/private",
+                "API_KEY",
+                concat!("alice", "@", "example.invalid"),
+            ] {
+                assert!(
+                    !refusal.message.contains(forbidden),
+                    "leaked {forbidden}: {}",
+                    refusal.message
+                );
+            }
+        }
+        let generic = sdk_error(DshError::JsonRpc {
+            code: None,
+            message: "opaque peer text".to_owned(),
+            data: None,
+        });
+        assert_eq!(generic.code, Refusal::ProtocolError);
+        assert_eq!(generic.message, "DSH protocol failed");
     }
 }

@@ -8,18 +8,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use codex_codes::protocol::methods;
 use codex_codes::{
-    AgentMessageDeltaNotification, AskForApproval, CommandExecutionRequestApprovalParams,
-    CommandExecutionRequestApprovalResponse, CommandExecutionStatus, ItemCompletedNotification,
-    ItemStartedNotification, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    AgentMessageDeltaNotification, ApplyPatchApprovalParams, ApplyPatchApprovalResponse,
+    AskForApproval, CodexErrorInfo, CommandExecutionOutputDeltaNotification,
+    CommandExecutionRequestApprovalParams, CommandExecutionRequestApprovalResponse,
+    CommandExecutionStatus, ExecCommandApprovalParams, ExecCommandApprovalResponse,
+    FileChangeOutputDeltaNotification, FileChangeRequestApprovalParams,
+    FileChangeRequestApprovalResponse, ItemCompletedNotification, ItemStartedNotification,
+    JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     ReasoningSummaryTextDeltaNotification, RequestId, Thread, ThreadItemPayload,
     ThreadResumeParams, ThreadResumeResponse, ThreadStartParams, ThreadStartResponse,
-    ThreadTokenUsage, ThreadTokenUsageUpdatedNotification, TokenUsageBreakdown, Turn,
-    TurnCompletedNotification, TurnInterruptParams, TurnInterruptResponse, TurnStartParams,
-    TurnStartResponse, TurnStartedNotification, TurnStatus,
+    ThreadTokenUsage, ThreadTokenUsageUpdatedNotification, TokenUsageBreakdown,
+    ToolRequestUserInputParams, ToolRequestUserInputQuestion, ToolRequestUserInputResponse, Turn,
+    TurnCompletedNotification, TurnDiffUpdatedNotification, TurnError, TurnInterruptParams,
+    TurnInterruptResponse, TurnPlanStep, TurnPlanStepStatus, TurnPlanUpdatedNotification,
+    TurnStartParams, TurnStartResponse, TurnStartedNotification, TurnStatus, TurnSteerParams,
+    TurnSteerResponse,
 };
 
 const SENTINEL_EMAIL: &str = "sentinel-email-value";
@@ -96,6 +103,7 @@ async fn run() {
     let mut turn_count = 0_u64;
     let mut active: Option<(String, String, mpsc::UnboundedSender<serde_json::Value>)> = None;
     let children = Arc::new(tokio::sync::Mutex::new(Vec::<Child>::new()));
+    let steer_notify = Arc::new(Notify::new());
     while let Some(line) = input_rx.recv().await {
         let message: JsonRpcMessage = serde_json::from_str(&line).expect("fixture JSON-RPC");
         let request = match message {
@@ -714,7 +722,9 @@ async fn run() {
                 let plan_thread_id = thread_id.clone();
                 let pid_file = pid_file.clone();
                 let plan_file = plan_file.clone();
+                let witness_file = requests_file.clone();
                 let children = children.clone();
+                let steer_notify = Arc::clone(&steer_notify);
                 tokio::spawn(async move {
                     run_plan(
                         &plan,
@@ -723,12 +733,36 @@ async fn run() {
                         &turn_id,
                         pid_file.as_deref(),
                         plan_file.as_deref(),
+                        witness_file.as_deref(),
                         turn_index,
                         &mut reply_rx,
                         &children,
+                        steer_notify,
                     )
                     .await;
                 });
+            }
+            methods::TURN_STEER => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                if let (Some(path), Some(params)) = (&requests_file, &request.params) {
+                    fs::write(
+                        format!("{path}.turn-steer"),
+                        serde_json::to_vec(params).expect("turn/steer params json"),
+                    )
+                    .expect("write turn/steer witness");
+                }
+                let params: TurnSteerParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("turn/steer params");
+                respond(
+                    &writer,
+                    &request.id,
+                    &TurnSteerResponse {
+                        turn_id: params.expected_turn_id,
+                    },
+                )
+                .await;
+                steer_notify.notify_one();
             }
             methods::TURN_INTERRUPT => {
                 let _params: TurnInterruptParams =
@@ -836,13 +870,41 @@ async fn run_plan(
     turn_id: &str,
     pid_file: Option<&str>,
     plan_file: Option<&str>,
+    witness_file: Option<&str>,
     turn_index: u64,
     replies: &mut mpsc::UnboundedReceiver<serde_json::Value>,
     children: &Arc<tokio::sync::Mutex<Vec<Child>>>,
+    steer_notify: Arc<Notify>,
 ) {
     let mut parts = plan.split_whitespace();
     let name = parts.next().unwrap_or("echo");
     match name {
+        "steer" => {
+            notify(
+                writer,
+                methods::AGENT_MESSAGE_DELTA,
+                &AgentMessageDeltaNotification {
+                    delta: "ready".to_owned(),
+                    item_id: "item-ready".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            steer_notify.notified().await;
+            notify(
+                writer,
+                methods::AGENT_MESSAGE_DELTA,
+                &AgentMessageDeltaNotification {
+                    delta: "steered".to_owned(),
+                    item_id: "item-steered".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
         "cancel-then-echo" => {
             if turn_index == 0 {
                 let _ = replies.recv().await;
@@ -922,6 +984,108 @@ async fn run_plan(
             )
             .await;
             complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "rich" => {
+            notify(
+                writer,
+                methods::CMD_OUTPUT_DELTA,
+                &CommandExecutionOutputDeltaNotification {
+                    delta: "out".to_owned(),
+                    item_id: "cmd-1".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            notify(
+                writer,
+                methods::FILE_CHANGE_OUTPUT_DELTA,
+                &FileChangeOutputDeltaNotification {
+                    delta: "+new".to_owned(),
+                    item_id: "fc-1".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            notify(
+                writer,
+                methods::TURN_DIFF_UPDATED,
+                &TurnDiffUpdatedNotification {
+                    diff: "--- a\n+++ b\n+line".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            notify(
+                writer,
+                methods::TURN_PLAN_UPDATED,
+                &TurnPlanUpdatedNotification {
+                    explanation: Some("Plan".to_owned()),
+                    plan: vec![TurnPlanStep {
+                        status: TurnPlanStepStatus::InProgress,
+                        step: "step one".to_owned(),
+                    }],
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            notify(
+                writer,
+                methods::THREAD_TOKEN_USAGE_UPDATED,
+                &ThreadTokenUsageUpdatedNotification {
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    token_usage: ThreadTokenUsage {
+                        last: TokenUsageBreakdown {
+                            cache_write_input_tokens: Some(10),
+                            cached_input_tokens: 40,
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            reasoning_output_tokens: 5,
+                            total_tokens: 120,
+                        },
+                        total: TokenUsageBreakdown {
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            total_tokens: 120,
+                            ..Default::default()
+                        },
+                        model_context_window: Some(200_000),
+                    },
+                },
+            )
+            .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "rate-limit" => {
+            notify(
+                writer,
+                methods::TURN_COMPLETED,
+                &TurnCompletedNotification {
+                    thread_id: thread_id.to_owned(),
+                    turn: Turn {
+                        id: turn_id.to_owned(),
+                        status: TurnStatus::Failed,
+                        items: Vec::new(),
+                        error: Some(TurnError {
+                            additional_details: None,
+                            codex_error_info: Some(CodexErrorInfo::RateLimitExceeded),
+                            message: "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config".to_owned(),
+                            misalignment: None,
+                        }),
+                        client_turn_id: None,
+                        completed_at: None,
+                        duration_ms: None,
+                        items_view: None,
+                        root_turn_id: None,
+                        started_at: None,
+                    },
+                },
+            )
+            .await;
         }
         "echo" => {
             let frames = parts
@@ -1064,6 +1228,128 @@ async fn run_plan(
                 },
             )
             .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "approval-kinds" => {
+            let mut witness = Vec::new();
+            let file_change = JsonRpcRequest {
+                id: RequestId::String("file-change-1".to_owned()),
+                method: methods::FILE_CHANGE_APPROVAL.to_owned(),
+                params: Some(
+                    serde_json::to_value(FileChangeRequestApprovalParams {
+                        grant_root: None,
+                        item_id: "file-item".to_owned(),
+                        reason: Some("write file".to_owned()),
+                        started_at_ms: 0,
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    })
+                    .expect("file change params"),
+                ),
+            };
+            let response = read(writer, file_change, replies).await.unwrap_or_default();
+            let parsed =
+                serde_json::from_value::<FileChangeRequestApprovalResponse>(response.clone())
+                    .unwrap_or(FileChangeRequestApprovalResponse::decline());
+            witness.push(serde_json::json!({
+                "kind": "file-change",
+                "response": response,
+                "decision": parsed.decision,
+            }));
+            let apply_patch = JsonRpcRequest {
+                id: RequestId::String("apply-patch-1".to_owned()),
+                method: methods::APPLY_PATCH_APPROVAL.to_owned(),
+                params: Some(
+                    serde_json::to_value(ApplyPatchApprovalParams {
+                        call_id: "patch-call".to_owned(),
+                        conversation_id: codex_codes::ThreadId(thread_id.to_owned()),
+                        file_changes: Default::default(),
+                        grant_root: None,
+                        reason: Some("patch files".to_owned()),
+                    })
+                    .expect("apply patch params"),
+                ),
+            };
+            let response = read(writer, apply_patch, replies).await.unwrap_or_default();
+            let parsed = serde_json::from_value::<ApplyPatchApprovalResponse>(response.clone())
+                .unwrap_or_else(|_| ApplyPatchApprovalResponse::denied("malformed"));
+            witness.push(serde_json::json!({
+                "kind": "apply-patch",
+                "response": response,
+                "decision": parsed.decision,
+            }));
+            let exec_command = JsonRpcRequest {
+                id: RequestId::String("exec-command-1".to_owned()),
+                method: methods::EXEC_COMMAND_APPROVAL.to_owned(),
+                params: Some(
+                    serde_json::to_value(ExecCommandApprovalParams {
+                        approval_id: None,
+                        call_id: "exec-call".to_owned(),
+                        command: vec!["echo".to_owned(), "hi".to_owned()],
+                        conversation_id: codex_codes::ThreadId(thread_id.to_owned()),
+                        cwd: "/fixture".to_owned(),
+                        parsed_cmd: Vec::new(),
+                        reason: Some("run echo".to_owned()),
+                    })
+                    .expect("exec command params"),
+                ),
+            };
+            let response = read(writer, exec_command, replies)
+                .await
+                .unwrap_or_default();
+            let parsed = serde_json::from_value::<ExecCommandApprovalResponse>(response.clone())
+                .unwrap_or_else(|_| ExecCommandApprovalResponse::denied("malformed"));
+            witness.push(serde_json::json!({
+                "kind": "exec-command",
+                "response": response,
+                "decision": parsed.decision,
+            }));
+            if let Some(path) = witness_file {
+                let body = witness
+                    .iter()
+                    .map(|entry| entry.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let _ = std::fs::write(format!("{path}.approvals"), body);
+            }
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "user-input" => {
+            let request = JsonRpcRequest {
+                id: RequestId::String("user-input-1".to_owned()),
+                method: methods::TOOL_REQUEST_USER_INPUT.to_owned(),
+                params: Some(
+                    serde_json::to_value(ToolRequestUserInputParams {
+                        auto_resolution_ms: None,
+                        is_blocking: true,
+                        item_id: "question-item".to_owned(),
+                        questions: vec![ToolRequestUserInputQuestion {
+                            header: "Question".to_owned(),
+                            id: "q1".to_owned(),
+                            is_other: None,
+                            is_secret: None,
+                            options: None,
+                            question: "What value?".to_owned(),
+                        }],
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    })
+                    .expect("user input params"),
+                ),
+            };
+            let response = read(writer, request, replies).await.unwrap_or_default();
+            let parsed = serde_json::from_value::<ToolRequestUserInputResponse>(response.clone())
+                .unwrap_or_default();
+            if let Some(path) = witness_file {
+                let _ = std::fs::write(
+                    format!("{path}.user-input-response"),
+                    serde_json::json!({
+                        "response": response,
+                        "answers": parsed.answers,
+                    })
+                    .to_string(),
+                );
+            }
             complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
         }
         "hang" | "hang-ignore-cancel" => {

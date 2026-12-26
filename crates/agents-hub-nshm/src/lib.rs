@@ -1706,7 +1706,9 @@ mod tests {
                 CoreLeaderExit::Gone,
                 CoreTreeExit::Gone,
                 CoreAbortObservation::NotRequested,
-                CoreCleanup::Skipped,
+                CoreCleanup::Failed {
+                    detail: "session did not run reclaim".to_owned(),
+                },
             ))
         }
     }

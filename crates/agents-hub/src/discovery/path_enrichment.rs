@@ -42,6 +42,7 @@ impl PathEnrichment {
     /// Detects existing login-equivalent directories without executing a shell.
     #[must_use]
     pub fn detect(home: &Path, env: &HashMap<String, String>) -> Self {
+        // `.local/bin` also hosts uv and pipx shims.
         let mut candidates: Vec<PathBuf> = [
             ".local/bin",
             "bin",
@@ -51,16 +52,34 @@ impl PathEnrichment {
             ".kimi-code/bin",
             ".asdf/shims",
             ".local/share/mise/shims",
+            ".pyenv/bin",
+            ".pyenv/shims",
+            "go/bin",
         ]
         .into_iter()
         .map(|relative| home.join(relative))
         .collect();
 
-        let volta = env
-            .get("VOLTA_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".volta"));
+        if let Some(dir) = env_dir(env, "CARGO_HOME") {
+            candidates.push(dir.join("bin"));
+        }
+        if let Some(dir) = env_dir(env, "PNPM_HOME") {
+            candidates.push(dir);
+        }
+        if let Some(dir) = env_dir(env, "BUN_INSTALL") {
+            candidates.push(dir.join("bin"));
+        }
+        if let Some(dir) = env_dir(env, "FNM_DIR") {
+            candidates.push(dir.join("aliases/default/bin"));
+        }
+        if let Some(dir) = env_dir(env, "MISE_DATA_DIR") {
+            candidates.push(dir.join("shims"));
+        }
+        if let Some(dir) = env_dir(env, "ASDF_DATA_DIR") {
+            candidates.push(dir.join("shims"));
+        }
+
+        let volta = env_dir(env, "VOLTA_HOME").unwrap_or_else(|| home.join(".volta"));
         candidates.push(volta.join("bin"));
 
         candidates.extend([
@@ -69,16 +88,13 @@ impl PathEnrichment {
             home.join(".fnm/current/bin"),
         ]);
 
-        let nvm = env
-            .get("NVM_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".nvm"));
+        let nvm = env_dir(env, "NVM_DIR").unwrap_or_else(|| home.join(".nvm"));
         candidates.push(nvm_node_bin(&nvm));
 
         candidates.extend([home.join("Library/pnpm"), home.join(".local/share/pnpm")]);
         candidates.push(home.join(".yarn/bin"));
         candidates.extend(nix_profile_dirs(home, env));
+        candidates.extend(linuxbrew_dirs(home));
 
         #[cfg(target_os = "macos")]
         candidates.extend(macos_system_paths());
@@ -90,6 +106,7 @@ impl PathEnrichment {
         candidates.extend([
             PathBuf::from("/usr/local/bin"),
             PathBuf::from("/usr/local/sbin"),
+            PathBuf::from("/usr/local/go/bin"),
         ]);
 
         let mut dirs = Vec::new();
@@ -129,11 +146,23 @@ impl PathEnrichment {
     }
 }
 
+fn env_dir(env: &HashMap<String, String>, key: &str) -> Option<PathBuf> {
+    env.get(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 fn nix_profile_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
+    let state_home = env_dir(env, "XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
     let mut dirs = vec![
         home.join(".nix-profile/bin"),
-        home.join(".local/state/nix/profile/bin"),
+        state_home.join("nix/profile/bin"),
     ];
+    if let Some(profiles) = env.get("NIX_PROFILES") {
+        for profile in profiles.split_whitespace() {
+            dirs.push(PathBuf::from(profile).join("bin"));
+        }
+    }
     if let Some(user) = env.get("USER").filter(|user| {
         !user.is_empty() && *user != "." && !user.contains('/') && !user.contains("..")
     }) {
@@ -142,6 +171,15 @@ fn nix_profile_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> 
     dirs.push(PathBuf::from("/nix/var/nix/profiles/default/bin"));
     dirs.push(PathBuf::from("/run/current-system/sw/bin"));
     dirs
+}
+
+fn linuxbrew_dirs(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".linuxbrew/bin"),
+        home.join(".linuxbrew/sbin"),
+        PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+        PathBuf::from("/home/linuxbrew/.linuxbrew/sbin"),
+    ]
 }
 
 #[cfg(target_os = "macos")]
@@ -261,6 +299,77 @@ mod tests {
         )
         .expect("second alias");
         assert_eq!(nvm_node_bin(&nvm), target.join("bin"));
+    }
+
+    #[test]
+    fn detect_honors_discovery_env_overrides_and_tool_paths() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let home = temp.path().join("home");
+        let cargo = temp.path().join("cargo");
+        let pnpm = temp.path().join("pnpm");
+        let bun = temp.path().join("bun");
+        let fnm = temp.path().join("fnm");
+        let mise = temp.path().join("mise");
+        let asdf = temp.path().join("asdf");
+        let state = temp.path().join("state");
+        let profile_a = temp.path().join("profile-a");
+        let profile_b = temp.path().join("profile-b");
+        let expected = [
+            cargo.join("bin"),
+            pnpm.clone(),
+            bun.join("bin"),
+            fnm.join("aliases/default/bin"),
+            mise.join("shims"),
+            asdf.join("shims"),
+            state.join("nix/profile/bin"),
+            profile_a.join("bin"),
+            profile_b.join("bin"),
+            home.join(".pyenv/bin"),
+            home.join(".pyenv/shims"),
+            home.join("go/bin"),
+            home.join(".linuxbrew/bin"),
+            home.join(".local/bin"),
+        ];
+        for dir in &expected {
+            fs::create_dir_all(dir).expect("candidate directory");
+        }
+        let env = HashMap::from([
+            (
+                "CARGO_HOME".to_owned(),
+                cargo.to_string_lossy().into_owned(),
+            ),
+            ("PNPM_HOME".to_owned(), pnpm.to_string_lossy().into_owned()),
+            ("BUN_INSTALL".to_owned(), bun.to_string_lossy().into_owned()),
+            ("FNM_DIR".to_owned(), fnm.to_string_lossy().into_owned()),
+            (
+                "MISE_DATA_DIR".to_owned(),
+                mise.to_string_lossy().into_owned(),
+            ),
+            (
+                "ASDF_DATA_DIR".to_owned(),
+                asdf.to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_STATE_HOME".to_owned(),
+                state.to_string_lossy().into_owned(),
+            ),
+            (
+                "NIX_PROFILES".to_owned(),
+                format!(
+                    "{} {}",
+                    profile_a.to_string_lossy(),
+                    profile_b.to_string_lossy()
+                ),
+            ),
+        ]);
+        let detected = PathEnrichment::detect(&home, &env);
+        for dir in &expected {
+            assert!(detected.dirs.contains(dir), "missing {dir:?}");
+        }
+        let brew = linuxbrew_dirs(&home);
+        assert!(brew.contains(&home.join(".linuxbrew/bin")));
+        assert!(brew.contains(&PathBuf::from("/home/linuxbrew/.linuxbrew/bin")));
+        assert!(brew.contains(&PathBuf::from("/home/linuxbrew/.linuxbrew/sbin")));
     }
 
     #[test]

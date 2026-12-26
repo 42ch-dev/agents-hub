@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Recorder, current_uid, lock_env};
+use common::{Recorder, assert_error_chain_redacted, current_uid, lock_env, wait_for_file};
 
 use std::collections::HashMap;
 use std::fs;
@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
-    DriverId, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
-    ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
-    TurnRequest, Usage,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, ContentBlock,
+    Destination, Driver, DriverId, HostAuthStatus, McpServer, McpTransport, ModelSelection,
+    PermissionMode, ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnRequest, Usage,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
 use agents_hub_dev::supervise::{Cleanup, ReclaimClass, TreeExit};
@@ -1249,6 +1249,8 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
         )
         .await
         .expect("open pi session with resume and model");
+    assert_eq!(session.resume_token(), Some("resume-token".to_owned()));
+    assert!(session.capabilities().resume);
     let args = read_args(&dir);
     assert_eq!(
         &args[1..],
@@ -1309,13 +1311,7 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
         .await
         .expect("tools and usage turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(
-        outcome.usage,
-        Some(Usage {
-            input_tokens: 10,
-            output_tokens: 20,
-        })
-    );
+    assert_eq!(outcome.usage, Some(Usage::new(10, 20)));
     assert_eq!(
         recorder.frames(),
         vec![
@@ -1327,10 +1323,18 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
             TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
                 output: "part".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
             TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
                 output: "done".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
         ]
     );
@@ -1344,13 +1348,13 @@ async fn session_set_model_and_model_snapshot_stay_in_sync() {
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("session-set-model");
     let driver = PiRpcDriver::new();
-    assert!(!driver.supports_reasoning_effort());
+    assert!(driver.supports_reasoning_effort());
     assert!(!driver.supports_service_tier());
     let session = driver
         .open(
             &runtime,
             &registry,
-            SessionOptions::new(dir).with_model(Some(
+            SessionOptions::new(dir.clone()).with_model(Some(
                 ModelSelection::new("custom-model").with_provider(Some("custom".to_owned())),
             )),
         )
@@ -1405,18 +1409,17 @@ async fn session_set_model_and_model_snapshot_stay_in_sync() {
             .code,
         Refusal::InvalidInput
     );
-    assert_eq!(
-        session
-            .set_model(
-                ModelSelection::new("next-model")
-                    .with_provider(Some("other".to_owned()))
-                    .with_reasoning_effort(Some("high".to_owned()))
-            )
-            .await
-            .expect_err("unsupported reasoning effort")
-            .code,
-        Refusal::Unsupported
-    );
+    session
+        .set_model(
+            ModelSelection::new("next-model")
+                .with_provider(Some("other".to_owned()))
+                .with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect("reasoning effort accepted");
+    let commands = fs::read_to_string(dir.join("fixture-commands.log")).expect("commands log");
+    assert!(commands.contains("\"type\":\"set_thinking_level\""));
+    assert!(commands.contains("\"level\":\"high\""));
     assert_eq!(
         session
             .set_model(
@@ -1798,5 +1801,224 @@ async fn live_admitted_pi_rpc_handshake() {
             "{tool} exceeded its probe bound: {:?}",
             started.elapsed()
         );
+    }
+}
+
+#[tokio::test]
+async fn persistent_session_opt_in_returns_resume_token_and_default_keeps_no_session() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+
+    let default_dir = fixture.run_dir("positive");
+    let session = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(default_dir.clone()).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open default pi session");
+    assert_eq!(session.resume_token(), None);
+    assert!(!session.capabilities().resume);
+    assert_eq!(
+        session.capabilities(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    );
+    assert!(read_args(&default_dir).contains(&"--no-session".to_owned()));
+    session.close().await.expect("close default session");
+
+    let persistent_dir = fixture.run_dir("positive");
+    let session = PiRpcDriver::new()
+        .with_persistent_sessions(true)
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(persistent_dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open persistent pi session");
+    assert_eq!(session.resume_token(), Some("fixture".to_owned()));
+    assert!(session.capabilities().resume);
+    let args = read_args(&persistent_dir);
+    assert_eq!(&args[1..], &["--mode", "rpc"]);
+    session.close().await.expect("close persistent session");
+}
+
+#[tokio::test]
+async fn stderr_auth_failure_classifies_without_echoing_raw_stderr() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    install_pi_script(
+        &fixture,
+        "#!/bin/sh\nprintf 'Unauthorized: API_KEY=sentinel-pi-key /private/pi/auth.json\\n' >&2\nexit 1\n",
+    );
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    let error = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .err()
+        .expect("auth stderr refuses open");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_eq!(
+        error.message,
+        "Pi host authentication is unavailable; run pi /login or configure credentials in Pi's own host configuration or the caller environment"
+    );
+    assert_error_chain_redacted(
+        &error,
+        &["sentinel-pi-key", "API_KEY", "/private/pi", "Unauthorized"],
+    );
+
+    let error = PiRpcDriver::new()
+        .probe(&runtime, &registry, SessionProfile::Agentic)
+        .await
+        .expect_err("auth stderr refuses probe");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_error_chain_redacted(&error, &["sentinel-pi-key", "API_KEY", "/private/pi"]);
+
+    let error = PiRpcDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("auth stderr refuses catalog");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_error_chain_redacted(&error, &["sentinel-pi-key", "API_KEY", "/private/pi"]);
+}
+
+#[tokio::test]
+async fn multimodal_request_is_refused_pre_send_on_pi_rpc() {
+    let _env = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let mut recorder = Recorder::default();
+    let refused = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+            ]),
+            &mut recorder,
+        )
+        .await
+        .expect_err("pi RPC refuses multimodal blocks");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(!refused.prompt_dispatched);
+    assert!(prompt_messages(&dir).is_empty());
+
+    let outcome = session
+        .turn(
+            TurnRequest::multimodal([ContentBlock::text("plain")]),
+            &mut recorder,
+        )
+        .await
+        .expect("text-only blocks still send");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(prompt_messages(&dir), vec!["plain".to_owned()]);
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn steer_delivers_mid_turn_and_refuses_without_active_turn_on_pi_rpc() {
+    let _env = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "steer-active").await;
+    let refused = session
+        .steer("too early".to_owned())
+        .await
+        .expect_err("steer without an active turn is invalid");
+    assert_eq!(refused.code, Refusal::InvalidInput);
+    let session = Arc::new(session);
+    let turn_session = Arc::clone(&session);
+    let turn = tokio::spawn(async move {
+        let mut recorder = Recorder::default();
+        let outcome = turn_session
+            .turn(TurnRequest::agentic("first"), &mut recorder)
+            .await;
+        (outcome, recorder.frames())
+    });
+    wait_for_file(&dir.join("fixture-prompt-received")).await;
+    session
+        .steer("redirect".to_owned())
+        .await
+        .expect("steer delivered");
+    let (outcome, frames) = turn.await.expect("join turn");
+    assert_eq!(
+        outcome.expect("steered turn completes").stop,
+        StopReason::EndTurn
+    );
+    assert!(frames.contains(&TurnFrame::Text {
+        delta: "steered".to_owned()
+    }));
+    let steers = fs::read_to_string(dir.join("fixture-steers.log")).expect("steers log");
+    let record: Value =
+        serde_json::from_str(steers.lines().next().expect("steer line")).expect("steer json");
+    assert_eq!(record["message"], "redirect");
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn reasoning_effort_accepts_off_none_low_at_open_and_set_model() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let driver = PiRpcDriver::new();
+    for effort in ["off", "none", "low"] {
+        let dir = fixture.run_dir(&format!("effort-{effort}"));
+        let session = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.clone())
+                    .with_permission_mode(PermissionMode::DenyAll)
+                    .with_model(Some(
+                        ModelSelection::new("fixture-model")
+                            .with_provider(Some("fixture".to_owned()))
+                            .with_reasoning_effort(Some(effort.to_owned())),
+                    )),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("open with effort {effort}: {error:?}"));
+        let commands = fs::read_to_string(dir.join("fixture-commands.log")).expect("commands log");
+        assert!(
+            commands.contains("\"type\":\"set_thinking_level\""),
+            "missing thinking level at open: {commands}"
+        );
+        assert!(
+            commands.contains(&format!("\"level\":\"{effort}\"")),
+            "missing effort {effort} at open: {commands}"
+        );
+        session
+            .set_model(
+                ModelSelection::new("other-model")
+                    .with_provider(Some("other".to_owned()))
+                    .with_reasoning_effort(Some(effort.to_owned())),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("set_model effort {effort}: {error:?}"));
+        let commands = fs::read_to_string(dir.join("fixture-commands.log")).expect("commands log");
+        let last_level = commands
+            .lines()
+            .rfind(|line| line.contains("\"set_thinking_level\""))
+            .expect("set_thinking_level command");
+        assert!(
+            last_level.contains(&format!("\"level\":\"{effort}\"")),
+            "missing effort {effort} after set_model: {last_level}"
+        );
+        session.close().await.expect("close effort session");
     }
 }

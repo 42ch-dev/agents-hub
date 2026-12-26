@@ -503,10 +503,7 @@ impl Session for ScriptedSession {
             })?;
             return Ok(TurnOutcome {
                 stop: StopReason::EndTurn,
-                usage: Some(Usage {
-                    input_tokens,
-                    output_tokens,
-                }),
+                usage: Some(Usage::new(input_tokens, output_tokens)),
             });
         }
         if let TurnRequest::StructuredShot(_) = &request {
@@ -544,6 +541,10 @@ impl Session for ScriptedSession {
                 TurnFrame::ToolCallUpdate {
                     id: "call-1".to_owned(),
                     output: "done".to_owned(),
+                    status: None,
+                    is_error: None,
+                    exit_code: None,
+                    diff: None,
                 },
                 TurnFrame::Text {
                     delta: "answer".to_owned(),
@@ -551,6 +552,10 @@ impl Session for ScriptedSession {
                 TurnFrame::ToolCallUpdate {
                     id: "unknown".to_owned(),
                     output: "stale".to_owned(),
+                    status: None,
+                    is_error: None,
+                    exit_code: None,
+                    diff: None,
                 },
                 TurnFrame::Text {
                     delta: "/Users/canary/private".to_owned(),
@@ -652,7 +657,9 @@ impl Session for ScriptedSession {
             agents_hub::LeaderExit::Gone,
             agents_hub::TreeExit::Gone,
             AbortObservation::NotRequested,
-            Cleanup::Skipped,
+            Cleanup::Failed {
+                detail: "session did not run reclaim".to_owned(),
+            },
         ))
     }
 }
@@ -770,6 +777,7 @@ mod tests {
                 name.to_owned(),
                 agents_hub::McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )
         };

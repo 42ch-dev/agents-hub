@@ -3,13 +3,17 @@
 //! Shared fixture-test plumbing compiled into each driver integration test binary.
 
 use std::fs;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use agents_hub::discovery::ProbeEnv;
-use agents_hub::{FrameSink, Refused, TurnFrame};
+use agents_hub::{
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, FrameSink, Refusal, Refused, TurnFrame,
+};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
@@ -117,5 +121,56 @@ impl FrameSink for Recorder {
     fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub enum ApprovalReply {
+    Decision(ApprovalDecision),
+    Error,
+}
+
+pub struct ScriptedApprovalHandler {
+    replies: Mutex<Vec<ApprovalReply>>,
+    requests: Mutex<Vec<ApprovalRequest>>,
+}
+
+impl ScriptedApprovalHandler {
+    pub fn new(replies: Vec<ApprovalReply>) -> Self {
+        Self {
+            replies: Mutex::new(replies),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn requests(&self) -> Vec<ApprovalRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+}
+
+impl ApprovalHandler for ScriptedApprovalHandler {
+    fn approve<'life0, 'async_trait>(
+        &'life0 self,
+        request: ApprovalRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ApprovalDecision, Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.requests.lock().expect("requests lock").push(request);
+            let reply = {
+                let mut replies = self.replies.lock().expect("replies lock");
+                if replies.len() > 1 {
+                    replies.remove(0)
+                } else {
+                    replies.first().cloned().unwrap_or(ApprovalReply::Error)
+                }
+            };
+            match reply {
+                ApprovalReply::Decision(decision) => Ok(decision),
+                ApprovalReply::Error => Err(Refused::new(Refusal::InvalidInput, "handler failed")),
+            }
+        })
     }
 }

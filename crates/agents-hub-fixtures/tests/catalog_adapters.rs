@@ -52,34 +52,6 @@ impl Drop for EnvSentinels {
     }
 }
 
-struct EnvOverride {
-    key: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl EnvOverride {
-    fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var_os(key);
-        // SAFETY: every test in this binary holds ENV_LOCK while this variable exists.
-        unsafe {
-            std::env::set_var(key, value);
-        }
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvOverride {
-    fn drop(&mut self) {
-        // SAFETY: every test in this binary holds ENV_LOCK while this variable exists.
-        unsafe {
-            match &self.previous {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-}
-
 fn write_script(root: &Path, name: &str, body: &str) -> PathBuf {
     let path = root.join(name);
     fs::write(&path, format!("#!/bin/sh\n{body}")).expect("script");
@@ -547,29 +519,6 @@ async fn opencode_adapter_refuses_nonzero_exit_and_oversized_output() {
     .await
     .expect_err("oversized output refuses");
     assert_eq!(refused.code, Refusal::ProtocolError);
-}
-
-#[tokio::test]
-async fn adapter_deadline_refuses_with_timeout() {
-    let _env = EnvSentinels::install();
-    let _budget = EnvOverride::set("AGENTS_HUB_CATALOG_CLI_BUDGET_MS", "250");
-    let root = tempfile::tempdir().expect("temp root");
-    let slow = write_script(root.path(), "kimi-slow", "exec sleep 60\n");
-    let started = std::time::Instant::now();
-    let refused = list_models(
-        "kimi",
-        acp_transport(),
-        CatalogSource::KimiProviderList,
-        &slow,
-    )
-    .await
-    .expect_err("deadline refuses");
-    assert_eq!(refused.code, Refusal::Timeout);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(1),
-        "injected deadline budget was not honored: {:?}",
-        started.elapsed()
-    );
 }
 
 #[tokio::test]

@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    Recorder, assert_error_chain_redacted, assert_no_group_members, current_uid, lock_env,
-    wait_for_file,
+    ApprovalReply, Recorder, ScriptedApprovalHandler, assert_error_chain_redacted,
+    assert_no_group_members, current_uid, lock_env, wait_for_file,
 };
 
 use std::collections::HashMap;
@@ -19,10 +19,11 @@ use agents_hub::ClaudeDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
-    HostAuthStatus, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
-    PureReasoningSupport, Refusal, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
+    ApprovalDecision, ApprovalKind, Capabilities, CapabilitySupport, CapabilitySupportSet,
+    ContentBlock, Destination, Driver, DriverId, HostAuthStatus, McpServer, McpTransport,
+    ModelSelection, PermissionMode, ProfileBinding, PureReasoning, PureReasoningSupport, Refusal,
+    RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile,
+    StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde_json::{Value, json};
@@ -346,7 +347,17 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
     ]);
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    assert_eq!(session.capabilities(), ClaudeDriver.declared());
+    assert_eq!(
+        session.capabilities(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            mcp_injection: false,
+            resume: false,
+        }
+    );
+    assert_eq!(session.resume_token(), None);
     let mut recorder = Recorder::default();
     let outcome = session
         .turn(
@@ -359,12 +370,10 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         .expect("positive turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_eq!(
-        outcome.usage,
-        Some(Usage {
-            input_tokens: 5,
-            output_tokens: 7,
-        })
+        session.resume_token(),
+        Some("00000000-0000-0000-0000-000000000001".to_owned())
     );
+    assert_eq!(outcome.usage, Some(Usage::new(5, 7)));
     assert_eq!(
         recorder.frames(),
         vec![
@@ -385,6 +394,10 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
             TurnFrame::ToolCallUpdate {
                 id: "toolu_1".to_owned(),
                 output: "done".to_owned(),
+                status: Some(ToolCallStatus::Completed),
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
         ]
     );
@@ -889,7 +902,10 @@ async fn between_turns_cancel_is_invalid_input() {
 #[tokio::test]
 async fn resume_and_mcp_config_map_to_cli_argv() {
     let _lock = lock_env();
-    let _host_env = HostEnv::set(&[("MCP_FIXTURE_VALUE", "sentinel-mcp-value")]);
+    let _host_env = HostEnv::set(&[
+        ("MCP_FIXTURE_VALUE", "sentinel-mcp-value"),
+        ("MCP_HEADER_VALUE", "sentinel-header-value"),
+    ]);
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -916,12 +932,14 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
                         "remote-http".to_owned(),
                         McpTransport::Http {
                             url: "https://http.example.test/mcp".to_owned(),
+                            header_env_keys: vec!["MCP_HEADER_VALUE".to_owned()],
                         },
                     ),
                     McpServer::new(
                         "remote-sse".to_owned(),
                         McpTransport::Sse {
                             url: "https://sse.example.test/mcp".to_owned(),
+                            header_env_keys: vec!["MCP_ABSENT_HEADER".to_owned()],
                         },
                     ),
                 ]),
@@ -944,6 +962,14 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
     assert!(
         !args_text.contains("sentinel-mcp-value"),
         "resolved MCP env value leaked into argv"
+    );
+    assert!(
+        !args_text.contains("sentinel-header-value"),
+        "resolved MCP header value leaked into argv"
+    );
+    assert!(
+        !args_text.contains("MCP_HEADER_VALUE"),
+        "MCP header env key leaked into argv"
     );
     assert!(
         !args_text.contains("MCP_FIXTURE_VALUE"),
@@ -992,7 +1018,8 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
                 },
                 "remote-http": {
                     "type": "http",
-                    "url": "https://http.example.test/mcp"
+                    "url": "https://http.example.test/mcp",
+                    "headers": {"MCP-HEADER-VALUE": "sentinel-header-value"}
                 },
                 "remote-sse": {
                     "type": "sse",
@@ -1114,6 +1141,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                 "Bad".to_owned(),
                 McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),
@@ -1145,6 +1173,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                 "remote".to_owned(),
                 McpTransport::Http {
                     url: "https://user:secret@example.test/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),
@@ -1359,6 +1388,250 @@ async fn permission_policy_routes_can_use_tool_by_mode() {
 }
 
 #[tokio::test]
+async fn interactive_permission_policy_routes_can_use_tool_to_handler() {
+    let _lock = lock_env();
+    for (label, reply, expected_behavior, expected_interrupt) in [
+        (
+            "allow once",
+            ApprovalReply::Decision(ApprovalDecision::AllowOnce),
+            "allow",
+            false,
+        ),
+        (
+            "allow always",
+            ApprovalReply::Decision(ApprovalDecision::AllowAlways),
+            "allow",
+            false,
+        ),
+        (
+            "deny once",
+            ApprovalReply::Decision(ApprovalDecision::DenyOnce),
+            "deny",
+            false,
+        ),
+        (
+            "deny always",
+            ApprovalReply::Decision(ApprovalDecision::DenyAlways),
+            "deny",
+            false,
+        ),
+        (
+            "cancel",
+            ApprovalReply::Decision(ApprovalDecision::Cancel),
+            "deny",
+            true,
+        ),
+        ("handler error", ApprovalReply::Error, "deny", false),
+    ] {
+        let fixture = Fixture::new();
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let dir = fixture.run_dir("permission-check");
+        let handler = Arc::new(ScriptedApprovalHandler::new(vec![reply]));
+        let session = ClaudeDriver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.clone())
+                    .with_permission_mode(PermissionMode::Interactive)
+                    .with_approval_handler(Some(handler.clone())),
+            )
+            .await
+            .expect("open interactive claude session");
+        let mut recorder = Recorder::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "run tool".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect("permission turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn, "{label}");
+        let log = fs::read_to_string(dir.join("fixture-permissions.log")).expect("perm log");
+        let line: Value = serde_json::from_str(log.trim()).expect("perm response json");
+        assert_eq!(
+            line["response"]["response"]["behavior"].as_str(),
+            Some(expected_behavior),
+            "{label}: {line}"
+        );
+        assert_eq!(
+            line["response"]["response"]["interrupt"]
+                .as_bool()
+                .unwrap_or(false),
+            expected_interrupt,
+            "{label}: {line}"
+        );
+        let requests = handler.requests();
+        assert_eq!(requests.len(), 1, "{label}");
+        assert_eq!(requests[0].kind, ApprovalKind::CommandExecution, "{label}");
+        assert!(
+            requests[0].title.contains("Bash"),
+            "{label}: {}",
+            requests[0].title
+        );
+        assert_clean_proof(&session.close().await.expect("close"));
+    }
+
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("permission-check");
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::Interactive),
+        )
+        .await
+        .expect("open interactive claude session without handler");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "run tool".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("permission turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let log = fs::read_to_string(dir.join("fixture-permissions.log")).expect("perm log");
+    let line: Value = serde_json::from_str(log.trim()).expect("perm response json");
+    assert_eq!(
+        line["response"]["response"]["behavior"].as_str(),
+        Some("deny"),
+        "missing handler must fail closed: {line}"
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn max_turns_passes_native_flag_and_reports_max_turns_stop() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("max-turns");
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_max_turns(Some(2)),
+        )
+        .await
+        .expect("open claude session with max turns");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "limited".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("max turns turn");
+    assert_eq!(outcome.stop, StopReason::MaxTurns);
+    let args = wait_for_json_file(&dir.join("fixture-args.json")).await;
+    let text_args: Vec<&str> = args
+        .as_array()
+        .expect("args array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let index = text_args
+        .iter()
+        .position(|arg| *arg == "--max-turns")
+        .expect("--max-turns flag");
+    assert_eq!(text_args[index + 1], "2");
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn instructions_and_env_reach_claude_child_natively() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    let options = SessionOptions::new(dir.clone())
+        .with_instructions(Some("follow the session rules".to_owned()))
+        .with_env(vec![(
+            "FIXTURE_SESSION_KEY".to_owned(),
+            "session-env-value".to_owned(),
+        )]);
+    assert!(!format!("{options:?}").contains("session-env-value"));
+    let session = ClaudeDriver
+        .open(&runtime, &registry, options)
+        .await
+        .expect("open claude session with instructions and env");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let args = wait_for_json_file(&dir.join("fixture-args.json")).await;
+    let text_args: Vec<&str> = args
+        .as_array()
+        .expect("args array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let index = text_args
+        .iter()
+        .position(|arg| *arg == "--system-prompt")
+        .expect("--system-prompt flag");
+    assert_eq!(text_args[index + 1], "follow the session rules");
+    let env = wait_for_json_file(&dir.join("fixture-env.json")).await;
+    let env = env.as_object().expect("env object");
+    assert_eq!(
+        env.get("FIXTURE_SESSION_KEY").and_then(Value::as_str),
+        Some("session-env-value")
+    );
+    assert!(
+        env.get("HOME").is_some(),
+        "inherited env must remain present"
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn sandbox_policy_is_refused_before_spawn_on_claude() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    for policy in [
+        SandboxPolicy::ReadOnly,
+        SandboxPolicy::WorkspaceWrite,
+        SandboxPolicy::FullAccess,
+    ] {
+        let error = ClaudeDriver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.clone()).with_sandbox_policy(policy),
+            )
+            .await
+            .err()
+            .expect("claude cannot enforce sandbox policy");
+        assert_eq!(error.code, Refusal::Unsupported, "{policy:?}");
+    }
+    assert!(
+        !dir.join("fixture-args.json").exists(),
+        "refusal must happen before spawn"
+    );
+}
+
+#[tokio::test]
 async fn structured_shot_passes_json_schema_and_emits_structured_output() {
     let _lock = lock_env();
     let fixture = Fixture::new();
@@ -1405,13 +1678,7 @@ async fn structured_shot_passes_json_schema_and_emits_structured_output() {
         .await
         .expect("structured shot turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(
-        outcome.usage,
-        Some(Usage {
-            input_tokens: 3,
-            output_tokens: 4,
-        })
-    );
+    assert_eq!(outcome.usage, Some(Usage::new(3, 4)));
     let recorded_schema = wait_for_json_file(&dir.join("fixture-json-schema.json")).await;
     assert_eq!(recorded_schema, schema);
     assert_eq!(
@@ -1573,13 +1840,7 @@ async fn stream_event_deltas_emit_without_duplicating_assistant_blocks() {
         .await
         .expect("stream turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(
-        outcome.usage,
-        Some(Usage {
-            input_tokens: 4,
-            output_tokens: 6,
-        })
-    );
+    assert_eq!(outcome.usage, Some(Usage::new(4, 6)));
     assert_eq!(
         recorder.frames(),
         vec![
@@ -1603,4 +1864,167 @@ async fn stream_event_deltas_emit_without_duplicating_assistant_blocks() {
         ]
     );
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn multimodal_turn_wires_claude_image_blocks_and_refuses_file_refs() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let png = dir.join("shot.png");
+    fs::write(&png, b"\x89PNG\r\n\x1a\nfixture").expect("write png");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+                ContentBlock::image_path(png.to_string_lossy().into_owned()),
+            ]),
+            &mut recorder,
+        )
+        .await
+        .expect("multimodal turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let lines = prompt_lines(&dir);
+    assert_eq!(lines.len(), 1);
+    let value: Value = serde_json::from_str(&lines[0]).expect("prompt json");
+    let content = value
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .expect("content array");
+    assert_eq!(content.len(), 3);
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "look");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["source"]["type"], "base64");
+    assert_eq!(content[1]["source"]["media_type"], "image/png");
+    assert_eq!(content[1]["source"]["data"], "AAAA");
+    assert_eq!(content[2]["type"], "image");
+    assert_eq!(content[2]["source"]["media_type"], "image/png");
+    assert_eq!(content[2]["source"]["data"], "iVBORw0KGgpmaXh0dXJl");
+
+    let refused = session
+        .turn(
+            TurnRequest::multimodal([ContentBlock::file_ref("notes.txt", None)]),
+            &mut recorder,
+        )
+        .await
+        .expect_err("file references are refused before send");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(!refused.prompt_dispatched);
+    assert_eq!(prompt_lines(&dir).len(), 1);
+
+    let refused = session
+        .steer("redirect".to_owned())
+        .await
+        .expect_err("claude steering is unsupported");
+    assert_eq!(refused.code, Refusal::Unsupported);
+
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn mcp_tool_frames_and_rich_usage_map_from_claude_metadata() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "mcp-tools-usage").await;
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "use mcp".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("mcp tools turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        recorder.frames(),
+        vec![
+            TurnFrame::ToolCall {
+                id: "mcp-1".to_owned(),
+                name: "read".to_owned(),
+                input: json!({"path": "README.md"}),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "mcp-1".to_owned(),
+                output: "mcp-ok".to_owned(),
+                status: Some(ToolCallStatus::Completed),
+                is_error: Some(false),
+                exit_code: None,
+                diff: None,
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "toolu_1".to_owned(),
+                output: "failed".to_owned(),
+                status: Some(ToolCallStatus::Failed),
+                is_error: Some(true),
+                exit_code: None,
+                diff: None,
+            },
+        ]
+    );
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: Some(40),
+            cache_write_tokens: Some(10),
+            reasoning_tokens: Some(5),
+            cost_usd: Some(0.25),
+            context_window_used: Some(100),
+            context_window_size: Some(200_000),
+        })
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn rate_limit_result_maps_to_sanitized_refusal_with_exact_dispatch_state() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "rate-limit-result").await;
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "limited".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("rate limit result must refuse");
+    assert_eq!(error.code, Refusal::RateLimited);
+    assert!(error.prompt_dispatched);
+    assert!(error.message.contains("rate limit exceeded"));
+    assert!(error.source.is_none());
+    for forbidden in ["sk-live-secret", "/Users/private", "API_KEY"] {
+        assert!(!error.message.contains(forbidden), "leaked {forbidden}");
+    }
+    assert_clean_proof(&session.close().await.expect("close"));
+
+    let bad_dir = fixture.run_dir("bad-effort");
+    let error = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(bad_dir).with_model(Some(
+                ModelSelection::new("claude-sonnet-4-20250514")
+                    .with_reasoning_effort(Some("bad effort".to_owned())),
+            )),
+        )
+        .await
+        .err()
+        .expect("invalid effort must refuse before dispatch");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!error.prompt_dispatched);
 }

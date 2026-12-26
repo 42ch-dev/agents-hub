@@ -4,7 +4,10 @@
 
 mod common;
 
-use common::{assert_error_chain_redacted, current_uid, fixture_lock, set_mode, write_rc};
+use common::{
+    ApprovalReply, ScriptedApprovalHandler, assert_error_chain_redacted, current_uid, fixture_lock,
+    set_mode, write_rc,
+};
 
 use std::collections::HashSet;
 use std::fs;
@@ -16,11 +19,12 @@ use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    AcpAgentSpec, AcpSession, AgentsHub, Capabilities, CapabilitySupport, CatalogSource,
-    ClientInfo, Driver, DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport,
-    ModelSelection, PermissionMode, ProfileBinding, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest, VerifiedRuntime, classify,
+    AcpAgentSpec, AcpSession, AgentsHub, ApprovalDecision, ApprovalKind, Capabilities,
+    CapabilitySupport, CatalogSource, ClientInfo, ContentBlock, Driver, DriverId, FrameSink,
+    HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode, ProfileBinding,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions,
+    SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    classify,
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
@@ -88,6 +92,7 @@ struct Harness {
     cwd: PathBuf,
     pid_file: PathBuf,
     requests_file: PathBuf,
+    prompts_file: PathBuf,
     registry: RuntimeRegistry,
     runtime: RuntimeHandle,
     driver: AcpDriver,
@@ -106,11 +111,13 @@ impl Harness {
         write_rc(&home);
         let pid_file = root.path().join("fixture-pids.txt");
         let requests_file = root.path().join("fixture-requests.jsonl");
+        let prompts_file = root.path().join("fixture-prompts.jsonl");
         // SAFETY: every test holds FIXTURE_LOCK while the fixture variables are read.
         unsafe {
             std::env::set_var("FIXTURE_PLAN", plan);
             std::env::set_var("FIXTURE_PID_FILE", &pid_file);
             std::env::set_var("FIXTURE_REQUESTS_FILE", &requests_file);
+            std::env::set_var("FIXTURE_PROMPTS_FILE", &prompts_file);
         }
         let manifest = Manifest::parse(
             r#"{"version":2,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
@@ -140,10 +147,20 @@ impl Harness {
             cwd,
             pid_file,
             requests_file,
+            prompts_file,
             registry,
             runtime,
             driver: AcpDriver::new(),
         }
+    }
+
+    fn read_prompts(&self) -> Vec<serde_json::Value> {
+        fs::read_to_string(&self.prompts_file)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).expect("fixture prompt JSON"))
+            .collect()
     }
 
     fn read_requests(&self) -> Vec<serde_json::Value> {
@@ -163,6 +180,15 @@ impl Harness {
         // SAFETY: the lock guard held by this harness serializes env mutation.
         unsafe {
             std::env::set_var("FIXTURE_PLAN", plan);
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        // SAFETY: the lock guard field is still held while this drop body runs.
+        unsafe {
+            std::env::remove_var("FIXTURE_PLAN");
         }
     }
 }
@@ -757,6 +783,7 @@ async fn attest_refuses_unsupported_and_unknown_runtime_is_deterministic() {
             ..Capabilities::default()
         }
     );
+    assert_eq!(session.resume_token(), Some("fixture-session".to_owned()));
     let refusal = session.attest().await.expect_err("attest must refuse");
     assert_eq!(refusal.code, Refusal::Unsupported);
     let unknown = harness
@@ -816,6 +843,189 @@ async fn permission_mode_decides_turn_by_option_kind() {
         .expect("denied turn");
     assert_eq!(outcome.stop, StopReason::Cancelled);
     let proof = denying.close().await.expect("close denying session");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+}
+
+#[tokio::test]
+async fn interactive_permission_policy_routes_request_permission_to_handler() {
+    for (label, reply, expected_stop) in [
+        (
+            "allow once",
+            ApprovalReply::Decision(ApprovalDecision::AllowOnce),
+            StopReason::EndTurn,
+        ),
+        (
+            "deny once",
+            ApprovalReply::Decision(ApprovalDecision::DenyOnce),
+            StopReason::Cancelled,
+        ),
+        (
+            "cancel",
+            ApprovalReply::Decision(ApprovalDecision::Cancel),
+            StopReason::Cancelled,
+        ),
+        ("handler error", ApprovalReply::Error, StopReason::Cancelled),
+    ] {
+        let harness = Harness::new("permission").await;
+        let handler = Arc::new(ScriptedApprovalHandler::new(vec![reply]));
+        let session = harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                harness
+                    .options(PermissionMode::Interactive)
+                    .with_approval_handler(Some(handler.clone())),
+            )
+            .await
+            .expect("open interactive acp session");
+        let mut collector = Collector::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "needs permission".to_owned(),
+                },
+                &mut collector,
+            )
+            .await
+            .expect("permission turn");
+        assert_eq!(outcome.stop, expected_stop, "{label}");
+        let requests = handler.requests();
+        assert_eq!(requests.len(), 1, "{label}");
+        assert_eq!(requests[0].kind, ApprovalKind::ToolCall, "{label}");
+        assert_eq!(requests[0].title, "Run the fixture tool", "{label}");
+        assert!(requests[0].options.iter().any(|option| {
+            option.id == "allow-once" && option.decision == ApprovalDecision::AllowOnce
+        }));
+        assert!(requests[0].options.iter().any(|option| {
+            option.id == "deny-once" && option.decision == ApprovalDecision::DenyOnce
+        }));
+        let proof = session.close().await.expect("close");
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    }
+
+    let harness = Harness::new("permission").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::Interactive),
+        )
+        .await
+        .expect("open interactive acp session without handler");
+    let mut collector = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "needs permission".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect("permission turn");
+    assert_eq!(
+        outcome.stop,
+        StopReason::Cancelled,
+        "missing handler must fail closed"
+    );
+    let proof = session.close().await.expect("close");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+}
+
+#[tokio::test]
+async fn instructions_are_sent_when_acp_agent_advertises_system_prompt() {
+    let harness = Harness::new("caps system-prompt").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_instructions(Some("acp system rules".to_owned())),
+        )
+        .await
+        .expect("open acp session with instructions");
+    let requests = harness.read_requests();
+    let new_session = requests
+        .iter()
+        .find(|entry| entry["method"] == "session/new")
+        .expect("session/new request");
+    assert_eq!(new_session["params"]["systemPrompt"]["mode"], "append");
+    assert_eq!(
+        new_session["params"]["systemPrompt"]["content"][0]["text"],
+        "acp system rules"
+    );
+    let proof = session.close().await.expect("close");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    drop(harness);
+
+    let harness = Harness::new("caps").await;
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_instructions(Some("acp system rules".to_owned())),
+        )
+        .await
+        .err()
+        .expect("unadvertised systemPrompt must be refused");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(
+        !harness
+            .read_requests()
+            .iter()
+            .any(|entry| entry["method"] == "session/new"),
+        "refusal must happen before session/new"
+    );
+}
+
+#[tokio::test]
+async fn session_env_reaches_acp_peer_and_merges_over_inherited_env() {
+    let harness = Harness::new("echo 1 8").await;
+    let env_file = harness._root.path().join("fixture-env.json");
+    let _env = HostEnv::set(&[(
+        "FIXTURE_ENV_FILE",
+        env_file.to_str().expect("env file path"),
+    )]);
+    let options = harness.options(PermissionMode::DenyAll).with_env(vec![(
+        "FIXTURE_SESSION_KEY".to_owned(),
+        "acp-env-value".to_owned(),
+    )]);
+    assert!(!format!("{options:?}").contains("acp-env-value"));
+    let session = harness
+        .driver
+        .open(&harness.runtime, &harness.registry, options)
+        .await
+        .expect("open acp session with env");
+    let mut collector = Collector::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect("turn");
+    let env: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&env_file).expect("fixture env"))
+            .expect("env json");
+    let env = env.as_object().expect("env object");
+    assert_eq!(
+        env.get("FIXTURE_SESSION_KEY")
+            .and_then(|value| value.as_str()),
+        Some("acp-env-value")
+    );
+    assert!(
+        env.get("HOME").is_some(),
+        "inherited env must remain present"
+    );
+    let proof = session.close().await.expect("close");
     assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
 }
 
@@ -1396,8 +1606,11 @@ async fn advertised_load_session_grants_resume_and_mcp_capabilities() {
 #[tokio::test]
 async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
     let harness = Harness::new("caps load-session http sse").await;
-    let _env = HostEnv::set(&[("MCP_EXTRA_VALUE", "wire-value")]);
-    let _absent = HostEnv::remove(&["MCP_ABSENT_VALUE"]);
+    let _env = HostEnv::set(&[
+        ("MCP_EXTRA_VALUE", "wire-value"),
+        ("MCP_HEADER_VALUE", "header-secret"),
+    ]);
+    let _absent = HostEnv::remove(&["MCP_ABSENT_VALUE", "MCP_ABSENT_HEADER"]);
     let options = harness
         .options(PermissionMode::DenyAll)
         .with_mcp_servers(vec![
@@ -1413,15 +1626,24 @@ async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
                 "remote-http".to_owned(),
                 McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: vec![
+                        "MCP_HEADER_VALUE".to_owned(),
+                        "MCP_ABSENT_HEADER".to_owned(),
+                    ],
                 },
             ),
             McpServer::new(
                 "remote-sse".to_owned(),
                 McpTransport::Sse {
                     url: "https://fixture.invalid/sse".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             ),
         ]);
+    assert!(
+        !format!("{options:?}").contains("header-secret"),
+        "header env value leaked into SessionOptions debug"
+    );
     let session = harness
         .driver
         .open(&harness.runtime, &harness.registry, options)
@@ -1453,10 +1675,42 @@ async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
     assert_eq!(servers[1]["name"], "remote-http");
     assert_eq!(servers[1]["type"], "http");
     assert_eq!(servers[1]["url"], "https://fixture.invalid/mcp");
+    assert_eq!(
+        servers[1]["headers"],
+        serde_json::json!([{"name": "MCP-HEADER-VALUE", "value": "header-secret"}])
+    );
     assert_eq!(servers[2]["name"], "remote-sse");
     assert_eq!(servers[2]["type"], "sse");
     assert_eq!(servers[2]["url"], "https://fixture.invalid/sse");
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn invalid_mcp_header_env_value_is_refused_without_echo() {
+    let harness = Harness::new("caps load-session http").await;
+    let _env = HostEnv::set(&[("MCP_BAD_HEADER", "bad\nsentinel-header-value")]);
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_mcp_servers(vec![McpServer::new(
+                    "remote-http".to_owned(),
+                    McpTransport::Http {
+                        url: "https://fixture.invalid/mcp".to_owned(),
+                        header_env_keys: vec!["MCP_BAD_HEADER".to_owned()],
+                    },
+                )]),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("control characters in header env value must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!error.message.contains("sentinel-header-value"));
+    assert!(!error.message.contains("MCP_BAD_HEADER"));
+    assert!(harness.read_requests().is_empty());
 }
 
 #[tokio::test]
@@ -1478,6 +1732,7 @@ async fn resume_sends_session_load_with_token_cwd_and_mcp_servers() {
                 "remote-http".to_owned(),
                 McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             ),
         ]);
@@ -1489,6 +1744,10 @@ async fn resume_sends_session_load_with_token_cwd_and_mcp_servers() {
     let capabilities = session.capabilities();
     assert!(capabilities.resume);
     assert!(capabilities.mcp_injection);
+    assert_eq!(
+        session.resume_token(),
+        Some("prior-session-token".to_owned())
+    );
     let requests = harness.read_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["method"], "session/load");
@@ -1558,6 +1817,7 @@ async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
         "remote-sse".to_owned(),
         McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
+            header_env_keys: Vec::new(),
         },
     );
     let error = harness
@@ -1581,6 +1841,7 @@ async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
             "http",
             McpTransport::Http {
                 url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: Vec::new(),
             },
         ),
         ("sse", sse.transport.clone()),
@@ -1737,7 +1998,7 @@ async fn multi_binding_dsh_fallback_and_explicit_acp_binding_launch_acp_args() {
 async fn model_selection_sets_advertised_config_option_and_refuses_when_absent() {
     let harness = Harness::new("caps model-config").await;
     assert!(harness.driver.supports_model_selection());
-    assert!(!harness.driver.supports_model_provider());
+    assert!(harness.driver.supports_model_provider());
 
     let session = harness
         .driver
@@ -1915,15 +2176,18 @@ async fn session_set_model_switches_config_option_and_rejects_invalid_paths() {
         "fixture-model-a"
     );
 
+    session
+        .set_model(ModelSelection::new("fixture-model-b").with_provider(Some("openai".to_owned())))
+        .await
+        .expect("catalog provider metadata is accepted");
     assert_eq!(
         session
-            .set_model(
-                ModelSelection::new("fixture-model-b").with_provider(Some("openai".to_owned()))
-            )
+            .current_model()
             .await
-            .expect_err("provider override must refuse")
-            .code,
-        Refusal::Unsupported
+            .expect("current model")
+            .expect("updated current model")
+            .model_id,
+        "fixture-model-b"
     );
     assert_eq!(
         session
@@ -2547,12 +2811,14 @@ async fn session_resume_uses_advertised_resume_and_sanitizes_rejection() {
                     "remote-http".to_owned(),
                     McpTransport::Http {
                         url: "https://fixture.invalid/mcp".to_owned(),
+                        header_env_keys: Vec::new(),
                     },
                 )]),
         )
         .await
         .expect("resume session via session/resume");
     assert!(session.capabilities().resume);
+    assert_eq!(session.resume_token(), Some("resume-tok-1".to_owned()));
     let requests = harness.read_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["method"], "session/resume");
@@ -2653,6 +2919,7 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
                 "Bad".to_owned(),
                 McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),
@@ -2693,6 +2960,7 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
                 "remote-http".to_owned(),
                 McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         )
@@ -2765,6 +3033,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                 "Bad".to_owned(),
                 McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),
@@ -2785,6 +3054,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                 "remote".to_owned(),
                 McpTransport::Http {
                     url: "https://user:secret@fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),
@@ -3188,4 +3458,281 @@ async fn prompt_dispatched_tracks_prompt_send_boundary() {
     assert_eq!(error.code, Refusal::Internal);
     assert!(error.prompt_dispatched);
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn multimodal_prompt_wires_acp_native_blocks_when_image_is_advertised() {
+    let harness = Harness::new("caps image").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open session");
+    let image = harness.cwd.join("shot.png");
+    fs::write(&image, b"\x89PNG\r\n\x1a\nfixture").expect("write png");
+    let notes = harness.cwd.join("notes.txt");
+    let mut collector = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+                ContentBlock::image_path(image.to_string_lossy().into_owned()),
+                ContentBlock::file_ref(
+                    notes.to_string_lossy().into_owned(),
+                    Some("text/plain".to_owned()),
+                ),
+            ]),
+            &mut collector,
+        )
+        .await
+        .expect("multimodal ACP turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let prompts = harness.read_prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["method"], "session/prompt");
+    let blocks = prompts[0]["params"]["prompt"]
+        .as_array()
+        .expect("prompt blocks");
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(
+        blocks[0],
+        serde_json::json!({"type": "text", "text": "look"})
+    );
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["data"], "AAAA");
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert_eq!(blocks[2]["type"], "image");
+    assert_eq!(blocks[2]["data"], "iVBORw0KGgpmaXh0dXJl");
+    assert_eq!(blocks[2]["mimeType"], "image/png");
+    assert_eq!(blocks[3]["type"], "resource_link");
+    assert_eq!(blocks[3]["name"], "notes.txt");
+    assert_eq!(blocks[3]["mimeType"], "text/plain");
+    assert_eq!(blocks[3]["uri"], format!("file://{}", notes.display()));
+    let refused = session
+        .steer("redirect".to_owned())
+        .await
+        .expect_err("ACP steering is unsupported");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn multimodal_image_is_refused_pre_send_without_acp_image_capability() {
+    let harness = Harness::new("echo 1 1").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open session");
+    let mut collector = Collector::default();
+    let refused = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+            ]),
+            &mut collector,
+        )
+        .await
+        .expect_err("unadvertised image must refuse");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(!refused.prompt_dispatched);
+    assert!(harness.read_prompts().is_empty());
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn rich_frames_and_usage_map_from_acp_updates() {
+    let harness = Harness::new("rich").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open rich session");
+    let mut collector = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "go".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect("rich turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let frames = collector.take();
+    assert!(frames.iter().any(|frame| matches!(
+        frame,
+        TurnFrame::Plan { text } if text == "inspect\nfix"
+    )));
+    assert!(frames.iter().any(|frame| matches!(
+        frame,
+        TurnFrame::ToolCallUpdate {
+            id,
+            status: Some(ToolCallStatus::Running),
+            ..
+        } if id == "call-1"
+    )));
+    let completed = frames
+        .iter()
+        .find(|frame| {
+            matches!(
+                frame,
+                TurnFrame::ToolCallUpdate {
+                    id,
+                    status: Some(ToolCallStatus::Completed),
+                    ..
+                } if id == "call-1"
+            )
+        })
+        .expect("completed tool update");
+    match completed {
+        TurnFrame::ToolCallUpdate {
+            output,
+            is_error,
+            exit_code,
+            diff,
+            ..
+        } => {
+            assert_eq!(output, r#"{"exitCode":0}"#);
+            assert_eq!(*is_error, Some(false));
+            assert_eq!(*exit_code, Some(0));
+            let diff = diff.as_deref().expect("diff content");
+            assert!(diff.contains("/tmp/fixture.rs"));
+            assert!(diff.contains("-old line"));
+            assert!(diff.contains("+new line"));
+        }
+        _ => unreachable!("matched completed tool update"),
+    }
+    let failed = frames
+        .iter()
+        .find(|frame| {
+            matches!(
+                frame,
+                TurnFrame::ToolCallUpdate {
+                    id,
+                    status: Some(ToolCallStatus::Failed),
+                    ..
+                } if id == "call-2"
+            )
+        })
+        .expect("failed tool update");
+    match failed {
+        TurnFrame::ToolCallUpdate {
+            output,
+            is_error,
+            exit_code,
+            diff,
+            ..
+        } => {
+            assert_eq!(output, "term-1");
+            assert_eq!(*is_error, Some(true));
+            assert_eq!(*exit_code, None);
+            assert_eq!(*diff, None);
+        }
+        _ => unreachable!("matched failed tool update"),
+    }
+    let usage = outcome.usage.expect("usage update recorded");
+    assert_eq!(usage.input_tokens, 0);
+    assert_eq!(usage.output_tokens, 0);
+    assert_eq!(usage.context_window_used, Some(1200));
+    assert_eq!(usage.context_window_size, Some(8192));
+    assert_eq!(usage.cost_usd, Some(0.25));
+    session.close().await.expect("close rich session");
+}
+
+#[tokio::test]
+async fn prompt_error_classifies_rate_limit_redacts_detail_and_keeps_exact_dispatch_state() {
+    let harness = Harness::new("prompt-error").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open prompt-error session");
+    let mut collector = Collector::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "limited".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect_err("prompt error must refuse");
+    assert_eq!(error.code, Refusal::RateLimited);
+    assert!(error.prompt_dispatched);
+    assert!(error.message.contains("rate limit exceeded"));
+    assert!(error.source.is_none());
+    for forbidden in ["sk-live-secret", "/Users/private", "API_KEY"] {
+        assert!(!error.message.contains(forbidden), "leaked {forbidden}");
+    }
+    session.close().await.expect("close prompt-error session");
+    drop(harness);
+
+    let harness = Harness::new("caps reject-new").await;
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("rejected session/new must refuse before dispatch");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(!error.prompt_dispatched);
+}
+
+#[tokio::test]
+async fn reasoning_effort_accepts_off_none_low_at_open_and_set_model() {
+    let harness = Harness::new("caps model-config thought-config").await;
+    for effort in ["off", "none", "low"] {
+        let session = harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                harness.options(PermissionMode::DenyAll).with_model(Some(
+                    ModelSelection::new("fixture-model-a")
+                        .with_reasoning_effort(Some(effort.to_owned())),
+                )),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("open with effort {effort}: {error:?}"));
+        let requests = harness.read_requests();
+        let last = requests.last().expect("thought level request");
+        assert_eq!(last["method"], "session/set_config_option");
+        assert_eq!(last["params"]["configId"], "thought-sel");
+        assert_eq!(last["params"]["value"], effort);
+        session
+            .set_model(
+                ModelSelection::new("fixture-model-b")
+                    .with_reasoning_effort(Some(effort.to_owned())),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("set_model effort {effort}: {error:?}"));
+        let requests = harness.read_requests();
+        let last = requests.last().expect("set_model thought request");
+        assert_eq!(last["params"]["configId"], "thought-sel");
+        assert_eq!(last["params"]["value"], effort);
+        session.close().await.expect("close effort session");
+    }
 }

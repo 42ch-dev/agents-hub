@@ -1,7 +1,7 @@
 //! Read-only, zero-credential model catalog adapters for headless CLIs.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::catalog::{CatalogCwd, is_unicode_format};
 use crate::discovery_impl::{AbortOnDrop, LeaderExitWait, flush_task};
+use crate::driver_io::StderrTail;
 use crate::manifest::{CatalogParser, CliRecipe};
 use crate::supervise::{
     AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec,
@@ -32,16 +33,6 @@ const STANDARD_AUTH_ERROR_MARKERS: [&str; 3] = [
     "not authenticated",
     "authentication required",
 ];
-
-/// Production CLI deadline; `AGENTS_HUB_CATALOG_CLI_BUDGET_MS` injects a shorter
-/// budget for fixture tests that exercise the deadline.
-fn cli_budget() -> Duration {
-    std::env::var("AGENTS_HUB_CATALOG_CLI_BUDGET_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|millis| *millis > 0)
-        .map_or(CLI_BUDGET, Duration::from_millis)
-}
 
 fn protocol_error(message: &str) -> Refused {
     Refused {
@@ -121,38 +112,6 @@ fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
     }
 }
 
-#[derive(Default)]
-struct StderrTail {
-    bytes: VecDeque<u8>,
-}
-
-impl StderrTail {
-    fn push(&mut self, chunk: &[u8]) {
-        self.bytes.extend(chunk.iter().copied());
-        while self.bytes.len() > MAX_CLI_STDERR_BYTES {
-            self.bytes.pop_front();
-        }
-    }
-
-    fn snapshot(&self) -> Vec<u8> {
-        self.bytes.iter().copied().collect()
-    }
-}
-
-async fn drain_stderr_tail(mut stderr: tokio::process::ChildStderr, tail: Arc<Mutex<StderrTail>>) {
-    let mut chunk = [0_u8; 4096];
-    loop {
-        match stderr.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                tail.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(&chunk[..count]);
-            }
-        }
-    }
-}
-
 fn stderr_matches_auth(tail: Option<&[u8]>, markers: &[String]) -> bool {
     let Some(tail) = tail else {
         return false;
@@ -219,9 +178,9 @@ async fn run_cli<S: AsRef<OsStr>>(
     let (mut tree, stdio) = spawned.into_parts();
     drop(stdio.stdin);
     let mut stdout = stdio.stdout;
-    let stderr_tail_state = Arc::new(Mutex::new(StderrTail::default()));
+    let stderr_tail_state = Arc::new(Mutex::new(StderrTail::new(MAX_CLI_STDERR_BYTES)));
     let stderr_task = stderr.map(|stderr| {
-        AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+        AbortOnDrop::new(tokio::spawn(crate::driver_io::drain_stderr_tail(
             stderr,
             Arc::clone(&stderr_tail_state),
         )))
@@ -349,14 +308,15 @@ async fn run_cli<S: AsRef<OsStr>>(
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected JSON shape.
 pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<ModelCatalog, Refused> {
+    list_kimi_with_budget(runtime, CLI_BUDGET).await
+}
+
+pub(crate) async fn list_kimi_with_budget(
+    runtime: &VerifiedRuntime,
+    budget: Duration,
+) -> Result<ModelCatalog, Refused> {
     let markers = standard_auth_error_markers();
-    let output = run_cli(
-        runtime,
-        &["provider", "list", "--json"],
-        &markers,
-        cli_budget(),
-    )
-    .await?;
+    let output = run_cli(runtime, &["provider", "list", "--json"], &markers, budget).await?;
     let providers = parse_kimi(&output)?;
     Ok(ModelCatalog::readonly(
         CatalogSource::KimiProviderList,
@@ -373,8 +333,15 @@ pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<ModelCatalog,
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected line shape.
 pub(crate) async fn list_opencode(runtime: &VerifiedRuntime) -> Result<ModelCatalog, Refused> {
+    list_opencode_with_budget(runtime, CLI_BUDGET).await
+}
+
+pub(crate) async fn list_opencode_with_budget(
+    runtime: &VerifiedRuntime,
+    budget: Duration,
+) -> Result<ModelCatalog, Refused> {
     let markers = standard_auth_error_markers();
-    let output = run_cli(runtime, &["models"], &markers, cli_budget()).await?;
+    let output = run_cli(runtime, &["models"], &markers, budget).await?;
     let providers = parse_opencode(&output)?;
     Ok(ModelCatalog::readonly(
         CatalogSource::OpencodeModels,
@@ -394,10 +361,18 @@ pub(crate) async fn list_cli_recipes(
     runtime: &VerifiedRuntime,
     recipes: &[CliRecipe],
 ) -> Result<ModelCatalog, Refused> {
+    list_cli_recipes_with_budget(runtime, recipes, CLI_BUDGET).await
+}
+
+pub(crate) async fn list_cli_recipes_with_budget(
+    runtime: &VerifiedRuntime,
+    recipes: &[CliRecipe],
+    budget: Duration,
+) -> Result<ModelCatalog, Refused> {
     let mut last_error = None;
     let mut saw_empty = false;
     for recipe in recipes {
-        match run_recipe(runtime, recipe).await {
+        match run_recipe(runtime, recipe, budget).await {
             Ok(providers) => {
                 let catalog = if recipe.provider_kind == ProviderKind::HostManaged {
                     ModelCatalog::readonly(
@@ -434,14 +409,9 @@ pub(crate) async fn list_cli_recipes(
 async fn run_recipe(
     runtime: &VerifiedRuntime,
     recipe: &CliRecipe,
+    budget: Duration,
 ) -> Result<Vec<ProviderInfo>, Refused> {
-    let output = run_cli(
-        runtime,
-        &recipe.args,
-        &recipe.auth_error_markers,
-        cli_budget(),
-    )
-    .await?;
+    let output = run_cli(runtime, &recipe.args, &recipe.auth_error_markers, budget).await?;
     parse_output(recipe.parser, &output)
 }
 
@@ -1873,6 +1843,24 @@ deepseek       bad model                 1M       1M       no        no\n",
             .expect_err("failure outside the bounded tail");
         assert_eq!(error.code, Refusal::ProtocolError);
         assert!(!error.message.contains("not authenticated"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deadline_budget_is_injected_without_environment_variable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(dir.path(), "slow-kimi", "exec sleep 60\n");
+        let runtime = verified_runtime(&script);
+        let started = std::time::Instant::now();
+        let error = list_kimi_with_budget(&runtime, Duration::from_millis(250))
+            .await
+            .expect_err("injected deadline budget refuses");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "injected deadline budget was not honored: {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(unix)]

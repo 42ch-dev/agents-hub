@@ -458,7 +458,7 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         .expect("prompt-free auth probe");
     assert_eq!(report.profile, SessionProfile::PureReasoning);
     assert_eq!(report.driver, DriverId::OmpRpc);
-    assert_eq!(report.host_auth, HostAuthStatus::Ready);
+    assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
 
     let caller = fixture.home.join("agentic-caller");
     fs::create_dir_all(&caller).expect("caller");
@@ -1133,7 +1133,16 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
                         None
                     ),
                     ModelInfo::new("key-path".to_owned(), Some("responses".to_owned()), None),
-                    ModelInfo::new("token-path".to_owned(), Some("responses".to_owned()), None),
+                    ModelInfo::new(
+                        "token-path".to_owned(),
+                        Some("responses".to_owned()),
+                        Some("https://gateway.example/v1/token".to_owned())
+                    ),
+                    ModelInfo::new(
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV".to_owned(),
+                        Some("responses".to_owned()),
+                        Some("https://alpha.example/v1".to_owned())
+                    ),
                     ModelInfo::new(
                         "prefixed-api".to_owned(),
                         None,
@@ -1162,7 +1171,6 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
         "user:pass",
         "private-model",
         "../",
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
         "sk-proj-",
         "eyJ",
     ] {
@@ -3270,13 +3278,7 @@ async fn streaming_message_update_deltas_and_usage_are_reported_without_duplicat
         .await
         .expect("streaming usage turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(
-        outcome.usage,
-        Some(agents_hub::Usage {
-            input_tokens: 7,
-            output_tokens: 13,
-        })
-    );
+    assert_eq!(outcome.usage, Some(agents_hub::Usage::new(7, 13)));
     assert_eq!(
         recorder.frames(),
         vec![

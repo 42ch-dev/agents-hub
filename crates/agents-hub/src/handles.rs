@@ -53,7 +53,6 @@ opaque_handle!(
     "ses_",
     "An opaque session token bound to one runtime."
 );
-opaque_handle!(TurnHandle, "turn_", "An opaque token identifying one turn.");
 
 /// The file identity observed when a runtime was verified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -523,7 +522,7 @@ impl RuntimeRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::{RuntimeHandle, SessionHandle, TurnHandle};
+    use super::{RuntimeHandle, SessionHandle};
 
     fn fixture_bindings() -> Vec<super::ProfileBinding> {
         vec![super::ProfileBinding {
@@ -862,7 +861,6 @@ mod tests {
         for (prefix, token) in [
             ("rt_", RuntimeHandle::mint().as_str().to_owned()),
             ("ses_", SessionHandle::mint().as_str().to_owned()),
-            ("turn_", TurnHandle::mint().as_str().to_owned()),
         ] {
             assert!(token.starts_with(prefix));
             assert_eq!(token.len(), prefix.len() + 32);
@@ -874,6 +872,5 @@ mod tests {
         }
         assert_ne!(RuntimeHandle::mint(), RuntimeHandle::mint());
         assert_ne!(SessionHandle::mint(), SessionHandle::mint());
-        assert_ne!(TurnHandle::mint(), TurnHandle::mint());
     }
 }

@@ -3,7 +3,6 @@
 pub(crate) mod cli;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "codex", feature = "omp-rpc"))]
 use std::time::Duration;
 
@@ -153,6 +152,39 @@ fn catalog_credential_like(segment: &str) -> bool {
     catalog_credential_prefixed(segment)
         || catalog_credential_word(segment)
         || catalog_long_unbroken_alnum(segment)
+}
+
+fn catalog_credential_word_or_prefix(segment: &str) -> bool {
+    catalog_credential_prefixed(segment) || catalog_credential_word(segment)
+}
+
+fn catalog_percent_encoded_safe(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let Some(high) = bytes
+                .get(index + 1)
+                .and_then(|byte| (*byte as char).to_digit(16))
+            else {
+                return false;
+            };
+            let Some(low) = bytes
+                .get(index + 2)
+                .and_then(|byte| (*byte as char).to_digit(16))
+            else {
+                return false;
+            };
+            let decoded = (high * 16 + low) as u8;
+            if matches!(decoded, 0 | b'.' | b'/' | b'\\') || decoded.is_ascii_control() {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    true
 }
 
 fn catalog_strict_long_unbroken_alnum(segment: &str) -> bool {
@@ -333,8 +365,7 @@ pub(crate) fn safe_catalog_text(value: &str) -> bool {
         || catalog_userinfo_like(value)
         || catalog_host_path_like(value)
         || catalog_credential_label(value)
-        || catalog_credential_like(value)
-        || catalog_long_unbroken_alnum(value)
+        || catalog_credential_word(value)
     {
         return false;
     }
@@ -367,8 +398,10 @@ pub(crate) fn safe_catalog_model_id(value: &str) -> bool {
     }
     if value.split('/').any(|segment| {
         catalog_userinfo_like(segment)
-            || catalog_credential_like(segment)
-            || segment.split([':', '@']).any(catalog_credential_like)
+            || catalog_credential_word_or_prefix(segment)
+            || segment
+                .split([':', '@'])
+                .any(catalog_credential_word_or_prefix)
     }) {
         return false;
     }
@@ -423,7 +456,7 @@ pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
         || value.trim() != value
         || value
             .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '#' | '\\' | '%'))
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '#' | '\\'))
     {
         return false;
     }
@@ -455,7 +488,7 @@ pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
             return false;
         };
         if !path.is_empty() {
-            if path.starts_with('/') {
+            if path.starts_with('/') || !catalog_percent_encoded_safe(path) {
                 return false;
             }
             let mut segments = path.split('/').peekable();
@@ -486,13 +519,13 @@ pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
                                 | b','
                                 | b';'
                                 | b'='
+                                | b'%'
                         )
                 }) {
                     return false;
                 }
-                if segment.split([':', '@']).any(|part| {
-                    catalog_credential_prefixed(part) || catalog_strict_credential_word(part)
-                }) || catalog_long_unbroken_alnum(segment)
+                if segment.split([':', '@']).any(catalog_credential_prefixed)
+                    || catalog_long_unbroken_alnum(segment)
                 {
                     return false;
                 }
@@ -753,23 +786,14 @@ pub(crate) struct CatalogCwd(PathBuf);
 
 impl CatalogCwd {
     pub(crate) fn new() -> Result<Self, Refused> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir();
-        for _ in 0..100 {
-            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!("agents-hub-catalog-{}-{nonce}", std::process::id()));
-            match create_private_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => break,
-            }
-        }
-        Err(Refused {
-            code: Refusal::SpawnFailed,
-            message: "catalog working directory cannot be created".to_owned(),
-            source: None,
-            prompt_dispatched: false,
-        })
+        crate::driver_io::create_private_temp_dir("agents-hub-catalog")
+            .map(Self)
+            .map_err(|_| Refused {
+                code: Refusal::SpawnFailed,
+                message: "catalog working directory cannot be created".to_owned(),
+                source: None,
+                prompt_dispatched: false,
+            })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -790,6 +814,8 @@ mod tests {
     #[test]
     fn catalog_sanitizer_accepts_benign_catalog_values() {
         let lowercase40 = "a".repeat(40);
+        let lowercase48 = "a".repeat(48);
+        let mixed32 = format!("aB3{}", "a".repeat(29));
         for value in [
             "openai",
             "provider:scoped",
@@ -813,6 +839,11 @@ mod tests {
             "provider:scoped/model@latest",
             "anthropic/claude@latest",
             lowercase40.as_str(),
+            lowercase48.as_str(),
+            mixed32.as_str(),
+            "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+            "projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-pro-preview-05-06",
+            "ft:gpt-4o-mini-2024-07-18:my-org:custom-model:9abc1234",
         ] {
             assert!(
                 safe_catalog_model_id(value),
@@ -839,6 +870,12 @@ mod tests {
             "https://host/?api-version=2024-06-01",
             "https://gateway.example/v1/accounts/023e105f4ecef8ad9ca31a8372d0c353/openai?region=us-east-1&api-version=2024-06-01",
             "https://gateway.example/v1/models/gemini-2.0-flash:generateContent",
+            "https://gateway.example/auth/v1",
+            "https://gateway.example/token",
+            "https://gateway.example/key",
+            "https://gateway.example/v1/my-auth",
+            "https://gateway.example/v1/public-key",
+            "https://gateway.example/v1/projects/p/locations/global/models/gemini%3Astream",
             "https://host/v1",
         ] {
             assert!(
@@ -896,8 +933,6 @@ mod tests {
             "openai/auth",
             "openai/to-ken",
             "user:pass@host/v1",
-            lowercase48.as_str(),
-            mixed.as_str(),
             "user:pass@gateway.example",
             "/absolute",
             "../escape",
@@ -922,24 +957,17 @@ mod tests {
             "https://example.test/v1?api-version=ghp_x",
             "https://example.test/v1?api-version=access_token",
             "https://example.test/v1?api-version=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "https://host/token",
-            "https://host/auth/v1",
-            "https://host/key",
             lowercase_path.as_str(),
             "https://host/?api-version=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "https://host/%2e",
+            "https://host/%2f",
+            "https://host/%5c",
+            "https://host/%00",
+            "https://host/%zz",
             "https://host\\path",
-            "https://host/secret/v1",
             "file://localhost/x",
             "https://host/\n",
             "https://host:0/v1",
-            "https://host/se-cret",
-            "https://host/pass.word",
-            "https://host/be-arer",
-            "https://host/to-ken",
-            "https://host/gpt-token",
-            "https://host/v1/my-auth",
-            "https://host/v1/public-key",
             "https://host/?api-version=se-cret",
             "https://host/?api-version=pass.word",
             "https://host/?api-version=be-arer",
@@ -1018,7 +1046,12 @@ mod tests {
                         "api_key".to_owned(),
                         "reasoning".to_owned(),
                     ])
-                    .with_reasoning_efforts(vec!["low".to_owned(), "sk-proj-abcdef".to_owned()])
+                    .with_reasoning_efforts(vec![
+                        "off".to_owned(),
+                        "none".to_owned(),
+                        "low".to_owned(),
+                        "sk-proj-abcdef".to_owned(),
+                    ])
                     .with_default_reasoning_effort(Some("secret".to_owned()))
                     .with_upgrade(Some("next".to_owned())),
                 ],
@@ -1034,7 +1067,7 @@ mod tests {
         assert_eq!(model.display_name.as_deref(), Some("Valid Model"));
         assert_eq!(model.description.as_deref(), Some("A safe description"));
         assert_eq!(model.capabilities, vec!["chat", "reasoning"]);
-        assert_eq!(model.reasoning_efforts, vec!["low"]);
+        assert_eq!(model.reasoning_efforts, vec!["off", "none", "low"]);
         assert!(model.default_reasoning_effort.is_none());
         assert_eq!(model.upgrade.as_deref(), Some("next"));
 
@@ -1201,7 +1234,20 @@ mod tests {
             assert!(!safe_catalog_text(value), "text should reject: {value:?}");
         }
         let long_description = "a".repeat(48);
-        assert!(!safe_catalog_text(&long_description));
+        assert!(safe_catalog_text(&long_description));
+        assert!(safe_catalog_text(
+            "Supports 1M token context and auth workflows"
+        ));
+        assert!(safe_catalog_text(
+            "Fine-tuned model us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+        ));
+        for value in [
+            "sk-proj-abcdefghijklmnopqrstuvwxyz",
+            "ghp_secret",
+            "user:pass@gateway",
+        ] {
+            assert!(!safe_catalog_text(value), "text should reject: {value:?}");
+        }
 
         let catalog = ModelCatalog::customizable(
             CatalogSource::CliRecipe,
@@ -1220,6 +1266,61 @@ mod tests {
         let model = &catalog.providers[0].models[0];
         assert_eq!(model.display_name.as_deref(), Some("gpt-token"));
         assert!(model.description.is_none());
+    }
+
+    #[test]
+    fn catalog_sanitizer_preserves_tier1_destination_tuple_and_provider_kind() {
+        use crate::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo, ProviderKind};
+
+        let real_model = ModelInfo::new(
+            "us.anthropic.claude-3-5-sonnet-20241022-v2:0".to_owned(),
+            Some("anthropic-messages".to_owned()),
+            Some("https://gateway.example/auth/v1/projects/p/locations/global/models/gemini%3Astream".to_owned()),
+        )
+        .with_provider(Some("corp-gateway".to_owned()));
+        let host_model = ModelInfo::new(
+            "managed-model".to_owned(),
+            Some("responses".to_owned()),
+            Some(
+                "https://gateway.example/v1/accounts/023e105f4ecef8ad9ca31a8372d0c353/openai"
+                    .to_owned(),
+            ),
+        );
+        let catalog = ModelCatalog::customizable(
+            CatalogSource::CliRecipe,
+            vec![
+                ProviderInfo::new("corp-gateway".to_owned(), vec![real_model]),
+                ProviderInfo::host_managed(vec![host_model]),
+            ],
+        )
+        .sanitized();
+        assert_eq!(catalog.dropped_count, 0);
+        assert_eq!(catalog.providers.len(), 2);
+        let real = &catalog.providers[0];
+        assert_eq!(real.id, "corp-gateway");
+        assert_eq!(real.kind, ProviderKind::Real);
+        let model = &real.models[0];
+        assert_eq!(
+            model.model_id,
+            "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+        );
+        assert_eq!(model.provider.as_deref(), Some("corp-gateway"));
+        assert_eq!(model.api.as_deref(), Some("anthropic-messages"));
+        assert_eq!(
+            model.base_url.as_deref(),
+            Some(
+                "https://gateway.example/auth/v1/projects/p/locations/global/models/gemini%3Astream"
+            )
+        );
+        let host = &catalog.providers[1];
+        assert_eq!(host.id, ProviderInfo::HOST_MANAGED_ID);
+        assert_eq!(host.kind, ProviderKind::HostManaged);
+        assert_eq!(host.models[0].model_id, "managed-model");
+        assert_eq!(host.models[0].api.as_deref(), Some("responses"));
+        assert_eq!(
+            host.models[0].base_url.as_deref(),
+            Some("https://gateway.example/v1/accounts/023e105f4ecef8ad9ca31a8372d0c353/openai")
+        );
     }
 
     #[test]

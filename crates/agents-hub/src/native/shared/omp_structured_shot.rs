@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
@@ -247,29 +247,14 @@ struct TurnGuard {
 
 impl TurnGuard {
     fn new(schema: Option<&Value>, overlay: Option<&str>) -> Result<Self, Refused> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut guard = None;
-        for _ in 0..100 {
-            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "omp-structured-shot-{}-{nonce}",
-                std::process::id()
-            ));
-            match crate::catalog::create_private_dir(&path) {
-                Ok(()) => {
-                    guard = Some(Self { path });
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => break,
-            }
-        }
-        let guard = guard.ok_or_else(|| {
-            refused(
-                Refusal::SpawnFailed,
-                "omp headless private guard cannot be created",
-            )
-        })?;
+        let path =
+            crate::driver_io::create_private_temp_dir("omp-structured-shot").map_err(|_| {
+                refused(
+                    Refusal::SpawnFailed,
+                    "omp headless private guard cannot be created",
+                )
+            })?;
+        let guard = Self { path };
         if let Some(overlay) = overlay {
             write_private_file(
                 &guard.overlay_path(),
@@ -483,34 +468,6 @@ async fn write_prompt(
     }
 }
 
-async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, ()> {
-    let mut line = Vec::new();
-    loop {
-        let buffer = reader.fill_buf().await.map_err(|_| ())?;
-        if buffer.is_empty() {
-            return if line.is_empty() { Ok(None) } else { Err(()) };
-        }
-        if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-            line.extend_from_slice(&buffer[..position]);
-            reader.consume(position + 1);
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            return if line.len() > MAX_LINE_BYTES {
-                Err(())
-            } else {
-                Ok(Some(line))
-            };
-        }
-        let available = buffer.len();
-        if line.len() + available > MAX_LINE_BYTES {
-            return Err(());
-        }
-        line.extend_from_slice(buffer);
-        reader.consume(available);
-    }
-}
-
 async fn next_line(
     reader: &mut BufReader<ChildStdout>,
     cancel_requested: &AtomicBool,
@@ -522,7 +479,7 @@ async fn next_line(
         if cancel_requested.load(Ordering::Acquire) {
             return Err(Refusal::Cancelled.into());
         }
-        let read = read_line_limited(reader);
+        let read = crate::driver_io::read_line_limited(reader, MAX_LINE_BYTES);
         tokio::pin!(read);
         let grace = async {
             let exited_at = loop {
@@ -952,7 +909,9 @@ impl Driver for OmpStructuredShotDriver {
         }
         Ok(Box::new(OmpStructuredShotSession {
             handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
+            capabilities: support_levels()
+                .narrowed(&declared_capabilities())
+                .to_capabilities(),
             program: verified.canonical.clone(),
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             extra_args: binding.transport.args().to_vec(),
@@ -1587,7 +1546,9 @@ exec sleep 60
     fn test_session(root: &Path, barrier: Option<Arc<SpawnBarrier>>) -> OmpStructuredShotSession {
         OmpStructuredShotSession {
             handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
+            capabilities: support_levels()
+                .narrowed(&declared_capabilities())
+                .to_capabilities(),
             program: root.join("omp"),
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             extra_args: Vec::new(),

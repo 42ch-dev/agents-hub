@@ -40,7 +40,7 @@ test("scripted permission modes decide the turn and close returns proof", async 
       treeExit: "gone",
       survivors: 0,
       abort: "not_requested",
-      cleanup: "skipped",
+      cleanup: "failed",
       escalatedToKill: false,
       class: "unverified",
     });

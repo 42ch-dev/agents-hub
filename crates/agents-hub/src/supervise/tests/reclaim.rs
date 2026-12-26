@@ -193,13 +193,13 @@ async fn live_cancel_keeps_class_when_child_ignores_term() {
     let proof = tree
         .reclaim(request(
             ReclaimReason::Cancelled,
-            AbortObservation::Observed,
+            AbortObservation::Requested,
         ))
         .await;
 
     assert_eq!(proof.pgid, Some(id.pgid));
     assert_eq!(proof.class(), ReclaimClass::Cancelled);
-    assert_eq!(proof.abort, AbortObservation::Observed);
+    assert_eq!(proof.abort, AbortObservation::Requested);
     assert_eq!(
         proof.cleanup,
         Cleanup::Done {
@@ -437,7 +437,7 @@ async fn alive_survivor_after_leader_exit_still_signals_the_group() {
     let proof = tree
         .reclaim(request(
             ReclaimReason::Cancelled,
-            AbortObservation::Observed,
+            AbortObservation::Requested,
         ))
         .await;
 

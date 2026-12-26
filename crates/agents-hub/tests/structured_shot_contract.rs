@@ -165,7 +165,9 @@ impl Session for ContractSession {
             LeaderExit::Gone,
             TreeExit::Gone,
             AbortObservation::NotRequested,
-            Cleanup::Skipped,
+            Cleanup::Failed {
+                detail: "session did not run reclaim".to_owned(),
+            },
         ))
     }
 }

@@ -9,14 +9,17 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
-    ResumeSessionResponse, SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
-    TextContent, ToolCallUpdate, ToolCallUpdateFields,
+    AgentCapabilities, CancelNotification, Content, ContentBlock, ContentChunk, Cost, Diff,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    McpCapabilities, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
+    Plan as AcpPlan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities,
+    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionId, SessionNotification,
+    SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, Terminal,
+    TextContent, ToolCallContent, ToolCallStatus as AcpToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, Result, Stdio};
 
@@ -38,6 +41,8 @@ enum Plan {
     LoadSession,
     OversizedLine,
     PaddedInit { bytes: usize },
+    Rich,
+    PromptError,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -52,6 +57,8 @@ struct Advertised {
     model_config: bool,
     thought_config: bool,
     reject_thought: bool,
+    system_prompt: bool,
+    image: bool,
 }
 
 fn session_config_options(
@@ -78,6 +85,8 @@ fn session_config_options(
                 "Thought level",
                 current_thought.to_owned(),
                 vec![
+                    SessionConfigSelectOption::new("off", "Off"),
+                    SessionConfigSelectOption::new("none", "None"),
                     SessionConfigSelectOption::new("low", "Low"),
                     SessionConfigSelectOption::new("medium", "Medium"),
                     SessionConfigSelectOption::new("high", "High"),
@@ -115,6 +124,8 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
                 advertised.model_config = tokens.contains(&"model-config");
                 advertised.thought_config = tokens.contains(&"thought-config");
                 advertised.reject_thought = tokens.contains(&"reject-thought-config");
+                advertised.system_prompt = tokens.contains(&"system-prompt");
+                advertised.image = tokens.contains(&"image");
                 Plan::Echo {
                     frames: 1,
                     bytes: 8,
@@ -131,6 +142,8 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
                     .unwrap_or(8),
             },
             "stream" => Plan::Stream,
+            "rich" => Plan::Rich,
+            "prompt-error" => Plan::PromptError,
             "permission" => Plan::Permission,
             "silent" => Plan::Silent,
             "delay-init" => Plan::DelayInit {
@@ -236,6 +249,7 @@ struct State {
     plan: Plan,
     pending: Mutex<Option<agent_client_protocol::v1::Responder<PromptResponse>>>,
     pid_file: Option<PathBuf>,
+    prompts_file: Option<PathBuf>,
 }
 
 fn first_initialize_id() -> String {
@@ -288,6 +302,7 @@ fn handle_prompt(
     cx: ConnectionTo<Client>,
     state: Arc<State>,
 ) -> Result<()> {
+    record_request(&state.prompts_file, "session/prompt", &prompt);
     let session_id = prompt.session_id.clone();
     match state.plan {
         Plan::Echo { frames, bytes } => {
@@ -348,6 +363,53 @@ fn handle_prompt(
             })?;
             Ok(())
         }
+        Plan::Rich => {
+            let plan = AcpPlan::new(vec![
+                PlanEntry::new("inspect", PlanEntryPriority::High, PlanEntryStatus::Pending),
+                PlanEntry::new("fix", PlanEntryPriority::Medium, PlanEntryStatus::InProgress),
+            ]);
+            cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::Plan(plan),
+            ))?;
+            let mut started = ToolCallUpdateFields::default();
+            started.status = Some(AcpToolCallStatus::InProgress);
+            cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("call-1", started)),
+            ))?;
+            let mut completed = ToolCallUpdateFields::default();
+            completed.status = Some(AcpToolCallStatus::Completed);
+            completed.content = Some(vec![
+                ToolCallContent::Diff(Diff::new("/tmp/fixture.rs", "new line").old_text("old line")),
+                ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(
+                    "done",
+                )))),
+            ]);
+            completed.raw_output = Some(serde_json::json!({"exitCode": 0}));
+            cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("call-1", completed)),
+            ))?;
+            let mut failed = ToolCallUpdateFields::default();
+            failed.status = Some(AcpToolCallStatus::Failed);
+            failed.content = Some(vec![ToolCallContent::Terminal(Terminal::new("term-1"))]);
+            cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("call-2", failed)),
+            ))?;
+            let usage = UsageUpdate::new(1200, 8192).cost(Cost::new(0.25, "USD"));
+            cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::UsageUpdate(usage),
+            ))?;
+            responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+            Ok(())
+        }
+        Plan::PromptError => responder.respond_with_internal_error(
+            "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config"
+                .to_owned(),
+        ),
         Plan::Hang { .. } => {
             *state.pending.lock().expect("pending lock") = Some(responder);
             Ok(())
@@ -407,6 +469,20 @@ async fn run() -> Result<()> {
             std::process::exit(2);
         }
     };
+    if let Some(path) = std::env::var_os("FIXTURE_ENV_FILE") {
+        let env: serde_json::Map<String, serde_json::Value> = std::env::vars_os()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    serde_json::Value::String(value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let _ = fs::write(
+            PathBuf::from(path),
+            serde_json::Value::Object(env).to_string(),
+        );
+    }
     if ignore_term {
         ignore_sigterm();
     }
@@ -502,6 +578,7 @@ async fn run() -> Result<()> {
         plan,
         pending: Mutex::new(None),
         pid_file,
+        prompts_file: std::env::var_os("FIXTURE_PROMPTS_FILE").map(PathBuf::from),
     });
     let prompt_state = state.clone();
     let cancel_state = state.clone();
@@ -544,9 +621,14 @@ async fn run() -> Result<()> {
                 if advertised.resume_session {
                     session_caps = session_caps.resume(SessionResumeCapabilities::new());
                 }
+                if advertised.system_prompt {
+                    session_caps =
+                        session_caps.system_prompt(SessionSystemPromptCapabilities::new());
+                }
                 let capabilities = AgentCapabilities::new()
                     .load_session(advertised.load_session)
                     .session_capabilities(session_caps)
+                    .prompt_capabilities(PromptCapabilities::new().image(advertised.image))
                     .mcp_capabilities(
                         McpCapabilities::new()
                             .http(advertised.http)

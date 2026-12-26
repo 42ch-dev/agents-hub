@@ -9,9 +9,9 @@ use agents_hub::{
     CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, Driver, DriverId, FrameSink,
     HostAuthStatus, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelSelection,
     PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, ReclaimProof, ReclaimReason,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome,
-    TurnRequest, VerifiedRuntime, same_transport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle,
+    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TreeExit,
+    TurnOutcome, TurnRequest, VerifiedRuntime, same_transport,
 };
 
 struct StubDriver {
@@ -623,9 +623,18 @@ async fn probe_narrowing_marks_unobserved_and_host_auth_unavailable() {
     assert!(!report.negotiated.permission_policy);
 }
 
+#[derive(Clone, Copy, Default)]
+struct DriverFeatures {
+    sandbox: bool,
+    instructions: bool,
+    max_turns: bool,
+    session_env: bool,
+}
+
 struct UnmanagedDriver {
     transport: Transport,
     declared: Capabilities,
+    features: DriverFeatures,
     opened: Arc<AtomicUsize>,
 }
 
@@ -641,6 +650,22 @@ impl Driver for UnmanagedDriver {
 
     fn declared(&self) -> Capabilities {
         self.declared
+    }
+
+    fn supports_sandbox_policy(&self) -> bool {
+        self.features.sandbox
+    }
+
+    fn supports_instructions(&self) -> bool {
+        self.features.instructions
+    }
+
+    fn supports_max_turns(&self) -> bool {
+        self.features.max_turns
+    }
+
+    fn supports_session_env(&self) -> bool {
+        self.features.session_env
     }
 
     async fn probe(
@@ -705,12 +730,29 @@ impl Session for UnmanagedSession {
             LeaderExit::Gone,
             TreeExit::Gone,
             AbortObservation::NotRequested,
-            Cleanup::Skipped,
+            Cleanup::Failed {
+                detail: "session did not run reclaim".to_owned(),
+            },
         ))
     }
 }
 
 fn unmanaged_hub() -> (AgentsHub, RuntimeHandle, Arc<AtomicUsize>) {
+    feature_hub(
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: false,
+            ..Capabilities::default()
+        },
+        DriverFeatures::default(),
+    )
+}
+
+fn feature_hub(
+    declared: Capabilities,
+    features: DriverFeatures,
+) -> (AgentsHub, RuntimeHandle, Arc<AtomicUsize>) {
     let transport = Transport::NativeSdk {
         sdk: Sdk::Claude,
         args: Vec::new(),
@@ -718,17 +760,29 @@ fn unmanaged_hub() -> (AgentsHub, RuntimeHandle, Arc<AtomicUsize>) {
     let opened = Arc::new(AtomicUsize::new(0));
     let driver = Arc::new(UnmanagedDriver {
         transport: transport.clone(),
-        declared: Capabilities {
-            streaming: true,
-            cancel: true,
-            permission_policy: false,
-            ..Capabilities::default()
-        },
+        declared,
+        features,
         opened: Arc::clone(&opened),
     });
     let hub = AgentsHub::with_drivers(vec![driver], std::env::temp_dir());
     let handle = issued_handle(&hub, transport);
     (hub, handle, opened)
+}
+
+#[tokio::test]
+async fn bounded_session_steer_forwards_default_unsupported() {
+    let (hub, handle, opened) = unmanaged_hub();
+    let session = hub
+        .open_session(&handle, SessionOptions::new(hub.cwd()))
+        .await
+        .expect("open session");
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    let refused = session
+        .steer("redirect".to_owned())
+        .await
+        .expect_err("default session steer is unsupported");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    session.close().await.expect("close");
 }
 
 #[tokio::test]
@@ -744,6 +798,198 @@ async fn allow_all_requires_permission_policy() {
         .expect("allow all needs a driver that routes permission requests");
     assert_eq!(refused.code, Refusal::Unsupported);
     assert_eq!(opened.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn interactive_requires_permission_policy_before_spawn() {
+    let (hub, handle, opened) = unmanaged_hub();
+    let refused = hub
+        .open_session(
+            &handle,
+            SessionOptions::new(hub.cwd()).with_permission_mode(PermissionMode::Interactive),
+        )
+        .await
+        .err()
+        .expect("interactive needs a driver that routes permission requests");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+
+    let (hub, handle, opened) = feature_hub(
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            ..Capabilities::default()
+        },
+        DriverFeatures::default(),
+    );
+    let session = hub
+        .open_session(
+            &handle,
+            SessionOptions::new(hub.cwd()).with_permission_mode(PermissionMode::Interactive),
+        )
+        .await
+        .expect("interactive opens on a permission-policy driver");
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn sandbox_policy_maps_only_on_supporting_drivers() {
+    let policies = [
+        SandboxPolicy::ReadOnly,
+        SandboxPolicy::WorkspaceWrite,
+        SandboxPolicy::FullAccess,
+    ];
+    let (hub, handle, opened) = unmanaged_hub();
+    for policy in policies {
+        let refused = hub
+            .open_session(
+                &handle,
+                SessionOptions::new(hub.cwd()).with_sandbox_policy(policy),
+            )
+            .await
+            .err()
+            .expect("sandbox policy needs driver support");
+        assert_eq!(refused.code, Refusal::Unsupported, "{policy:?}");
+    }
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    let session = hub
+        .open_session(&handle, SessionOptions::new(hub.cwd()))
+        .await
+        .expect("host default opens");
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    session.close().await.expect("close");
+
+    let (hub, handle, opened) = feature_hub(
+        streaming_and_cancel(),
+        DriverFeatures {
+            sandbox: true,
+            ..DriverFeatures::default()
+        },
+    );
+    for policy in policies {
+        let session = hub
+            .open_session(
+                &handle,
+                SessionOptions::new(hub.cwd()).with_sandbox_policy(policy),
+            )
+            .await
+            .expect("supporting driver accepts sandbox policy");
+        session.close().await.expect("close");
+    }
+    assert_eq!(opened.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn instructions_and_max_turns_require_driver_support_before_spawn() {
+    let (hub, handle, opened) = unmanaged_hub();
+    let refused = hub
+        .open_session(
+            &handle,
+            SessionOptions::new(hub.cwd()).with_instructions(Some("follow rules".to_owned())),
+        )
+        .await
+        .err()
+        .expect("instructions need driver support");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    let refused = hub
+        .open_session(
+            &handle,
+            SessionOptions::new(hub.cwd()).with_max_turns(Some(2)),
+        )
+        .await
+        .err()
+        .expect("max_turns needs driver support");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    let invalid = hub
+        .open_session(
+            &handle,
+            SessionOptions::new(hub.cwd()).with_max_turns(Some(0)),
+        )
+        .await
+        .err()
+        .expect("zero max_turns is invalid");
+    assert_eq!(invalid.code, Refusal::InvalidInput);
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+
+    let (hub, handle, opened) = feature_hub(
+        streaming_and_cancel(),
+        DriverFeatures {
+            instructions: true,
+            max_turns: true,
+            ..DriverFeatures::default()
+        },
+    );
+    let session = hub
+        .open_session(
+            &handle,
+            SessionOptions::new(hub.cwd())
+                .with_instructions(Some("follow rules".to_owned()))
+                .with_max_turns(Some(2)),
+        )
+        .await
+        .expect("supporting driver accepts instructions and max_turns");
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn session_env_overlay_is_validated_merged_and_never_leaked() {
+    const SECRET: &str = "sentinel-session-env-value";
+    let (hub, handle, opened) = unmanaged_hub();
+    for (label, env) in [
+        (
+            "invalid key",
+            vec![("BAD=KEY".to_owned(), SECRET.to_owned())],
+        ),
+        (
+            "invalid value",
+            vec![("FIXTURE_SESSION".to_owned(), format!("bad\0{SECRET}"))],
+        ),
+    ] {
+        let options = SessionOptions::new(hub.cwd()).with_env(env);
+        let debug = format!("{options:?}");
+        assert!(!debug.contains(SECRET), "{label}: Debug leaked env value");
+        let refused = hub
+            .open_session(&handle, options)
+            .await
+            .err()
+            .expect("invalid env overlay must be refused");
+        assert_eq!(refused.code, Refusal::InvalidInput, "{label}");
+        let text = format!("{refused} {refused:?}");
+        assert!(!text.contains(SECRET), "{label}: refusal leaked env value");
+        assert!(!text.contains("BAD=KEY"), "{label}: refusal leaked env key");
+    }
+    let options = SessionOptions::new(hub.cwd())
+        .with_env(vec![("FIXTURE_SESSION".to_owned(), SECRET.to_owned())]);
+    let refused = hub
+        .open_session(&handle, options)
+        .await
+        .err()
+        .expect("env overlay needs driver support");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    let text = format!("{refused} {refused:?}");
+    assert!(!text.contains(SECRET), "refusal leaked env value");
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+
+    let (hub, handle, opened) = feature_hub(
+        streaming_and_cancel(),
+        DriverFeatures {
+            session_env: true,
+            ..DriverFeatures::default()
+        },
+    );
+    let session = hub
+        .open_session(
+            &handle,
+            SessionOptions::new(hub.cwd())
+                .with_env(vec![("FIXTURE_SESSION".to_owned(), SECRET.to_owned())]),
+        )
+        .await
+        .expect("supporting driver accepts env overlay");
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    session.close().await.expect("close");
 }
 
 #[tokio::test]
@@ -1033,7 +1279,9 @@ impl Session for MatrixSession {
             LeaderExit::Gone,
             TreeExit::Gone,
             AbortObservation::NotRequested,
-            Cleanup::Skipped,
+            Cleanup::Failed {
+                detail: "session did not run reclaim".to_owned(),
+            },
         ))
     }
 }
@@ -1424,6 +1672,7 @@ fn mcp_http(name: &str) -> McpServer {
         name.to_owned(),
         McpTransport::Http {
             url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: Vec::new(),
         },
     )
 }
@@ -1444,6 +1693,7 @@ fn mcp_sse(name: &str) -> McpServer {
         name.to_owned(),
         McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
+            header_env_keys: Vec::new(),
         },
     )
 }
@@ -1486,6 +1736,7 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
         "bad-url".to_owned(),
         McpTransport::Http {
             url: "ftp://fixture.invalid/mcp".to_owned(),
+            header_env_keys: Vec::new(),
         },
     );
     let bad_env_key = McpServer::new(
@@ -2848,10 +3099,7 @@ impl Session for RunOnceTestSession {
         }
         Ok(TurnOutcome {
             stop: StopReason::EndTurn,
-            usage: Some(agents_hub::Usage {
-                input_tokens: 12,
-                output_tokens: 34,
-            }),
+            usage: Some(agents_hub::Usage::new(12, 34)),
         })
     }
 
@@ -2870,7 +3118,9 @@ impl Session for RunOnceTestSession {
             LeaderExit::Gone,
             TreeExit::Gone,
             AbortObservation::NotRequested,
-            Cleanup::Skipped,
+            Cleanup::Failed {
+                detail: "session did not run reclaim".to_owned(),
+            },
         ))
     }
 }

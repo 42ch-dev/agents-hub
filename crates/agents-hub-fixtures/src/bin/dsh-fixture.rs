@@ -173,6 +173,28 @@ fn main() {
                     .unwrap_or(SESSION_ID);
                 prompt_count += 1;
                 let message_id = format!("msg-{prompt_count}");
+                if scenario == "steer-active" {
+                    if prompt_count == 1 {
+                        respond(&mut out, &request, json!({"messageId": message_id}));
+                        write_json(&cwd.join("fixture-prompt-received"), &json!({}));
+                        continue;
+                    }
+                    if prompt_count == 2 {
+                        respond(&mut out, &request, json!({"messageId": message_id}));
+                        inbox_receipt(&mut out, session_id, "msg-1");
+                        notify(
+                            &mut out,
+                            "session.event",
+                            json!({"sessionId": session_id, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "steered"}]}}})}),
+                        );
+                        notify(
+                            &mut out,
+                            "session.event",
+                            json!({"sessionId": session_id, "event": json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}})}),
+                        );
+                        continue;
+                    }
+                }
                 if scenario == "cancel-waiting" || scenario == "cancel-stream" {
                     write_json(&cwd.join("prompt-received"), &json!({}));
                     wait_on_stdin();

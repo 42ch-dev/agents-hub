@@ -89,6 +89,7 @@ fn main() {
         let Some(object) = parsed.as_object() else {
             continue;
         };
+        append_line(&cwd.join("fixture-commands.log"), &line);
         let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
         let id = object.get("id").cloned().unwrap_or(Value::Null);
         match kind {
@@ -190,6 +191,35 @@ fn main() {
                     }
                 }),
             ),
+            "set_thinking_level" => {
+                let level = object.get("level").and_then(Value::as_str).unwrap_or("");
+                if matches!(
+                    level,
+                    "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+                ) {
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "set_thinking_level",
+                            "success": true,
+                            "data": {"level": level}
+                        }),
+                    );
+                } else {
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "set_thinking_level",
+                            "success": false,
+                            "error": "invalid thinking level"
+                        }),
+                    );
+                }
+            }
             "set_model" => {
                 let provider = object.get("provider").and_then(Value::as_str);
                 let model_id = object.get("modelId").and_then(Value::as_str);
@@ -576,6 +606,19 @@ fn main() {
                             &json!({"type": "agent_settled", "aborted": false}),
                         );
                     }
+                    "steer-active" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        let _ = fs::write(cwd.join("fixture-prompt-received"), "1");
+                    }
                     _ => {
                         send_line(
                             &mut out,
@@ -618,6 +661,40 @@ fn main() {
                             &json!({"type": "agent_settled", "aborted": false}),
                         );
                     }
+                }
+            }
+            "steer" => {
+                let message = object.get("message").and_then(Value::as_str).unwrap_or("");
+                append_line(
+                    &cwd.join("fixture-steers.log"),
+                    &json!({"message": message}).to_string(),
+                );
+                send_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "steer",
+                        "success": true,
+                        "data": {"disposition": "queued"}
+                    }),
+                );
+                if scenario == "steer-active" {
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "type": "message_update",
+                            "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "steered"}
+                        }),
+                    );
+                    send_line(
+                        &mut out,
+                        &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                    );
+                    send_line(
+                        &mut out,
+                        &json!({"type": "agent_settled", "aborted": false}),
+                    );
                 }
             }
             "abort" => {

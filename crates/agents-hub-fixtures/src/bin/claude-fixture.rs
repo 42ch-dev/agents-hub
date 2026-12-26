@@ -132,6 +132,87 @@ fn main() {
                         let _ = out.flush();
                         hang();
                     }
+                    "mcp-tools-usage" => {
+                        send_line(
+                            &mut out,
+                            &assistant(
+                                vec![json!({
+                                    "type": "mcp_tool_use",
+                                    "id": "mcp-1",
+                                    "name": "read",
+                                    "server_name": "docs",
+                                    "input": {"path": "README.md"}
+                                })],
+                                Some(json!({
+                                    "input_tokens": 10,
+                                    "output_tokens": 2,
+                                    "cache_read_input_tokens": 4,
+                                    "cache_creation_input_tokens": 1
+                                })),
+                            ),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "user",
+                                "message": {
+                                    "role": "user",
+                                    "content": [
+                                        {
+                                            "type": "mcp_tool_result",
+                                            "tool_use_id": "mcp-1",
+                                            "content": "mcp-ok",
+                                            "is_error": false
+                                        },
+                                        {
+                                            "type": "tool_result",
+                                            "tool_use_id": "toolu_1",
+                                            "content": "failed",
+                                            "is_error": true
+                                        }
+                                    ]
+                                },
+                                "session_id": SESSION_ID
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "result",
+                                "subtype": "success",
+                                "is_error": false,
+                                "duration_ms": 1,
+                                "duration_api_ms": 1,
+                                "num_turns": 1,
+                                "session_id": SESSION_ID,
+                                "total_cost_usd": 0.25,
+                                "usage": {
+                                    "input_tokens": 100,
+                                    "output_tokens": 20,
+                                    "cache_read_input_tokens": 40,
+                                    "cache_creation_input_tokens": 10,
+                                    "output_tokens_details": {"thinking_tokens": 5},
+                                    "iterations": [{"input_tokens": 90, "output_tokens": 10}]
+                                },
+                                "modelUsage": {"claude-fixture": {"contextWindow": 200000}}
+                            }),
+                        );
+                    }
+                    "rate-limit-result" => send_line(
+                        &mut out,
+                        &json!({
+                            "type": "result",
+                            "subtype": "error_during_execution",
+                            "is_error": true,
+                            "duration_ms": 1,
+                            "duration_api_ms": 1,
+                            "num_turns": 1,
+                            "session_id": SESSION_ID,
+                            "total_cost_usd": 0.0,
+                            "api_error_status": 429,
+                            "result": "rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config"
+                        }),
+                    ),
                     "error-result" => send_line(
                         &mut out,
                         &json!({
@@ -141,6 +222,19 @@ fn main() {
                             "duration_ms": 1,
                             "duration_api_ms": 1,
                             "num_turns": 1,
+                            "session_id": SESSION_ID,
+                            "total_cost_usd": 0.0
+                        }),
+                    ),
+                    "max-turns" => send_line(
+                        &mut out,
+                        &json!({
+                            "type": "result",
+                            "subtype": "error_max_turns",
+                            "is_error": true,
+                            "duration_ms": 1,
+                            "duration_api_ms": 1,
+                            "num_turns": 2,
                             "session_id": SESSION_ID,
                             "total_cost_usd": 0.0
                         }),

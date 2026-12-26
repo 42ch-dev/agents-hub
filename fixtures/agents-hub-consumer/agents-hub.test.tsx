@@ -133,7 +133,7 @@ test("scripted attestation refusal preserves zero prompt count", async () => {
   const outcome = await session.turn(pureRequest, () => {});
   expect(outcome.stop.reason).toBe("end_turn");
   expect(await app.fake("agents-hub", "prompt_count")).toBe(1);
-  expect((await session.close()).cleanup).toBe("skipped");
+  expect((await session.close()).cleanup).toBe("failed");
   await hub.close();
 });
 

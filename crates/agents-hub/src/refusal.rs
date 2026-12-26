@@ -86,6 +86,30 @@ pub enum Refusal {
     /// An internal kernel error occurred.
     #[error("internal error")]
     Internal,
+    /// The upstream provider rate-limited the request.
+    ///
+    /// `prompt_dispatched` is `false` when returned before prompt bytes are
+    /// written or sent, and `true` once they have been.
+    #[error("rate limited")]
+    RateLimited,
+    /// The upstream provider quota is exhausted.
+    ///
+    /// `prompt_dispatched` is `false` when returned before prompt bytes are
+    /// written or sent, and `true` once they have been.
+    #[error("quota exceeded")]
+    QuotaExceeded,
+    /// The requested model is unavailable at the destination.
+    ///
+    /// `prompt_dispatched` is `false` when returned before prompt bytes are
+    /// written or sent, and `true` once they have been.
+    #[error("model not found")]
+    ModelNotFound,
+    /// The request exceeded the model context window.
+    ///
+    /// `prompt_dispatched` is `false` when returned before prompt bytes are
+    /// written or sent, and `true` once they have been.
+    #[error("context overflow")]
+    ContextOverflow,
 }
 
 impl Refusal {
@@ -116,6 +140,10 @@ impl Refusal {
         Self::InvalidInput,
         Self::HandleClosed,
         Self::Internal,
+        Self::RateLimited,
+        Self::QuotaExceeded,
+        Self::ModelNotFound,
+        Self::ContextOverflow,
     ];
 
     /// Returns the stable wire literal for this code.
@@ -147,6 +175,10 @@ impl Refusal {
             Self::InvalidInput => "INVALID_INPUT",
             Self::HandleClosed => "HANDLE_CLOSED",
             Self::Internal => "INTERNAL",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::QuotaExceeded => "QUOTA_EXCEEDED",
+            Self::ModelNotFound => "MODEL_NOT_FOUND",
+            Self::ContextOverflow => "CONTEXT_OVERFLOW",
         }
     }
 
@@ -242,10 +274,855 @@ impl fmt::Display for Refused {
     }
 }
 
+/// Maximum characters kept from an upstream error summary.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+const MAX_UPSTREAM_DETAIL_CHARS: usize = 160;
+/// Maximum characters inspected before tokenizing an upstream error summary.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+const MAX_UPSTREAM_RAW_CHARS: usize = 1024;
+
+/// Classifies a bounded upstream error summary into an actionable refusal code.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+pub(crate) fn classify_upstream_refusal(raw: &str) -> Option<Refusal> {
+    let bounded: String = raw.chars().take(MAX_UPSTREAM_RAW_CHARS).collect();
+    let lower = bounded.to_ascii_lowercase();
+    let contains_any = |markers: &[&str]| markers.iter().any(|marker| lower.contains(marker));
+    if contains_any(&[
+        "context_length_exceeded",
+        "context window",
+        "context length",
+        "context_window_exceeded",
+        "context overflow",
+        "maximum context",
+        "too many tokens",
+        "prompt is too long",
+        "input is too long",
+        "input length exceeds",
+    ]) {
+        return Some(Refusal::ContextOverflow);
+    }
+    if contains_any(&[
+        "insufficient_quota",
+        "quota exceeded",
+        "quota exhausted",
+        "exceeded your current quota",
+        "usage limit",
+        "spend limit",
+        "billing hard limit",
+        "credit balance",
+        "budget exceeded",
+        "session budget",
+    ]) {
+        return Some(Refusal::QuotaExceeded);
+    }
+    let status_429 = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| token == "429");
+    if contains_any(&["rate limit", "rate_limit", "ratelimit", "too many requests"]) || status_429 {
+        return Some(Refusal::RateLimited);
+    }
+    if contains_any(&[
+        "model_not_found",
+        "model not found",
+        "model does not exist",
+        "unknown model",
+        "no such model",
+        "invalid model",
+        "model is not available",
+        "model unavailable",
+    ]) {
+        return Some(Refusal::ModelNotFound);
+    }
+    None
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn is_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{feff}'
+    )
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn upstream_key_is_sensitive(key: &str) -> bool {
+    let compact: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    matches!(
+        compact.as_str(),
+        "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "secret"
+            | "clientsecret"
+            | "key"
+            | "apikey"
+            | "xapikey"
+            | "password"
+            | "passwd"
+            | "auth"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "cookie"
+            | "session"
+            | "bearer"
+            | "privatekey"
+            | "user"
+            | "username"
+            | "email"
+            | "account"
+            | "accountid"
+            | "path"
+            | "file"
+            | "home"
+    ) || compact.ends_with("token")
+        || compact.ends_with("secret")
+        || compact.ends_with("password")
+        || compact.ends_with("apikey")
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn is_boundary_trim_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\''
+            | '`'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '<'
+            | '>'
+            | ','
+            | ';'
+            | ':'
+            | '.'
+            | '!'
+            | '?'
+            | '*'
+            | '_'
+            | '~'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{201c}'
+            | '\u{201d}'
+    )
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn trim_token_boundary_punctuation(token: &str) -> &str {
+    token.trim_matches(is_boundary_trim_char)
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn upstream_key_has_trailing_separator(token: &str) -> bool {
+    let trimmed =
+        token.trim_matches(|ch: char| is_boundary_trim_char(ch) && !matches!(ch, ':' | '='));
+    let Some(key) = trimmed
+        .strip_suffix(':')
+        .or_else(|| trimmed.strip_suffix('='))
+    else {
+        return false;
+    };
+    let key = key.trim_matches(is_boundary_trim_char);
+    !key.is_empty() && upstream_key_is_sensitive(key)
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn upstream_token_is_bare_sensitive_key(token: &str) -> bool {
+    let key = trim_token_boundary_punctuation(token);
+    !key.is_empty() && upstream_key_is_sensitive(key)
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn auth_scheme_label(token: &str) -> Option<&'static str> {
+    let trimmed = trim_token_boundary_punctuation(token);
+    if trimmed.eq_ignore_ascii_case("bearer") {
+        Some("Bearer")
+    } else if trimmed.eq_ignore_ascii_case("basic") {
+        Some("Basic")
+    } else {
+        None
+    }
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn is_auth_scheme(token: &str) -> bool {
+    auth_scheme_label(token).is_some()
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn token_ends_with_auth_scheme(token: &str) -> bool {
+    let trimmed = trim_token_boundary_punctuation(token).to_ascii_lowercase();
+    [
+        "=bearer",
+        ":bearer",
+        "=basic",
+        ":basic",
+        "=\"bearer",
+        ":\"bearer",
+        "='bearer",
+        ":'bearer",
+        "=`bearer",
+        ":`bearer",
+        "=\u{201c}bearer",
+        ":\u{201c}bearer",
+        "=\u{2018}bearer",
+        ":\u{2018}bearer",
+    ]
+    .iter()
+    .any(|suffix| trimmed.ends_with(*suffix))
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn opens_unclosed_quote(token: &str) -> Option<char> {
+    let mut chars = token.chars();
+    let first = chars.next()?;
+    if matches!(first, '"' | '\'' | '`') && !chars.as_str().contains(first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+fn upstream_token_is_sensitive(token: &str) -> bool {
+    let token = trim_token_boundary_punctuation(token);
+    let lower = token.to_ascii_lowercase();
+    if let Some((_scheme, rest)) = token.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+        if let Some((_, query)) = rest.split_once('?') {
+            for pair in query.split('&') {
+                if let Some((key, value)) = pair.split_once('=')
+                    && !value.is_empty()
+                    && upstream_key_is_sensitive(key)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if token.starts_with('/')
+        && [
+            "/users/",
+            "/home/",
+            "/root/",
+            "/private/",
+            "/var/",
+            "/etc/",
+            "/tmp/",
+            "/opt/",
+            "/library/",
+            "/applications/",
+            "/volumes/",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    if token.starts_with("~/")
+        || token.starts_with("~\\")
+        || lower.starts_with("c:\\")
+        || lower.starts_with("c:/")
+        || token.starts_with("\\\\")
+        || lower.contains("/users/")
+        || lower.contains("/home/")
+        || lower.contains("/private/")
+        || lower.contains("\\users\\")
+    {
+        return true;
+    }
+    if let Some((local, domain)) = token.split_once('@')
+        && !local.is_empty()
+        && domain.contains('.')
+        && !token.contains('/')
+    {
+        return true;
+    }
+    for separator in ['=', ':'] {
+        if let Some((key, value)) = token.split_once(separator)
+            && !value.is_empty()
+            && upstream_key_is_sensitive(key)
+        {
+            return true;
+        }
+    }
+    if [
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "akia",
+        "asia",
+        "aiza",
+        "xoxb-",
+        "xoxp-",
+        "eyj",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    if lower.contains("sk-") || lower.contains("ghp_") || lower.contains("github_pat_") {
+        return true;
+    }
+    let len = token.len();
+    if len >= 32
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '_' | '-'))
+    {
+        let hexish = token.chars().all(|ch| ch.is_ascii_hexdigit());
+        let has_base64_punctuation =
+            token.contains('=') || token.contains('+') || token.contains('/');
+        let has_digit = token.chars().any(|ch| ch.is_ascii_digit());
+        let has_alpha = token.chars().any(|ch| ch.is_ascii_alphabetic());
+        if hexish
+            || has_base64_punctuation
+            || (has_digit && has_alpha && len >= 40 && !token.contains('-'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns a bounded, secret-free upstream error summary, or `None` when no
+/// safe detail remains.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_UPSTREAM_RAW_CHARS));
+    for ch in raw.chars().take(MAX_UPSTREAM_RAW_CHARS) {
+        if ch.is_control() || is_format_char(ch) {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let mut parts = Vec::new();
+    let mut tokens = cleaned.split_whitespace().peekable();
+    let mut redact_next = false;
+    let mut redact_quote = None;
+    let mut redacted_only = true;
+    while let Some(token) = tokens.next() {
+        if let Some(quote) = redact_quote {
+            parts.push("[redacted]".to_owned());
+            if token.contains(quote) {
+                redact_quote = None;
+            }
+            continue;
+        }
+        if redact_next {
+            if let Some(label) = auth_scheme_label(token) {
+                parts.push(label.to_owned());
+                continue;
+            }
+            parts.push("[redacted]".to_owned());
+            redact_next = false;
+            redact_quote = opens_unclosed_quote(token);
+            continue;
+        }
+        if let Some(label) = auth_scheme_label(token) {
+            parts.push(label.to_owned());
+            redact_next = true;
+            continue;
+        }
+        let trailing_separator = upstream_key_has_trailing_separator(token);
+        let standalone_separator = !trailing_separator
+            && upstream_token_is_bare_sensitive_key(token)
+            && matches!(tokens.peek().copied(), Some(":") | Some("="));
+        if trailing_separator || standalone_separator {
+            parts.push("[redacted]".to_owned());
+            if standalone_separator && let Some(separator) = tokens.next() {
+                parts.push(separator.to_owned());
+            }
+            if matches!(tokens.peek().copied(), Some(next) if is_auth_scheme(next))
+                && let Some(label) = tokens.next().and_then(auth_scheme_label)
+            {
+                parts.push(label.to_owned());
+            }
+            redact_next = true;
+            continue;
+        }
+        if upstream_token_is_sensitive(token) {
+            parts.push("[redacted]".to_owned());
+            if token_ends_with_auth_scheme(token) {
+                redact_next = true;
+            }
+        } else {
+            if upstream_token_is_bare_sensitive_key(token) {
+                redact_next = true;
+            }
+            redacted_only = false;
+            parts.push(token.to_owned());
+        }
+    }
+    if redacted_only {
+        return None;
+    }
+    let joined = parts.join(" ");
+    let bounded: String = joined.chars().take(MAX_UPSTREAM_DETAIL_CHARS).collect();
+    let trimmed = bounded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Builds a refusal for an actionable upstream failure with a bounded,
+/// secret-free summary; unclassified failures keep only the static prefix.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+pub(crate) fn upstream_refusal(fallback: Refusal, prefix: &str, raw: &str) -> Refused {
+    let code = classify_upstream_refusal(raw).unwrap_or(fallback);
+    upstream_refusal_for(code, fallback, prefix, raw)
+}
+
+/// Builds a refusal for an explicitly classified upstream failure.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
+pub(crate) fn upstream_refusal_for(
+    code: Refusal,
+    fallback: Refusal,
+    prefix: &str,
+    raw: &str,
+) -> Refused {
+    let code = if code == fallback {
+        classify_upstream_refusal(raw).unwrap_or(fallback)
+    } else {
+        code
+    };
+    if code == fallback {
+        return Refused::new(fallback, prefix);
+    }
+    let message = match sanitize_upstream_detail(raw) {
+        Some(detail) => format!("{prefix}: {detail}"),
+        None => prefix.to_owned(),
+    };
+    Refused::new(code, message)
+}
+
 impl Error for Refused {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         self.source
             .as_deref()
             .map(|source| source as &(dyn Error + 'static))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_classification_maps_actionable_failures() {
+        assert_eq!(
+            classify_upstream_refusal("429 Too Many Requests: rate limit exceeded"),
+            Some(Refusal::RateLimited)
+        );
+        assert_eq!(
+            classify_upstream_refusal("insufficient_quota: billing limit reached"),
+            Some(Refusal::QuotaExceeded)
+        );
+        assert_eq!(
+            classify_upstream_refusal("model_not_found for gpt-9"),
+            Some(Refusal::ModelNotFound)
+        );
+        assert_eq!(
+            classify_upstream_refusal("maximum context length exceeded"),
+            Some(Refusal::ContextOverflow)
+        );
+        assert_eq!(classify_upstream_refusal("peer returned an error"), None);
+    }
+
+    #[test]
+    fn upstream_classification_matches_429_only_at_token_boundaries() {
+        for raw in [
+            "429 Too Many Requests",
+            "HTTP 429",
+            "status=429",
+            "429: slow down",
+        ] {
+            assert_eq!(
+                classify_upstream_refusal(raw),
+                Some(Refusal::RateLimited),
+                "{raw}"
+            );
+        }
+        for raw in ["request 4290 failed", "read 1429 bytes", "error code 4291"] {
+            assert_eq!(classify_upstream_refusal(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn upstream_summary_sanitizes_secrets_tokens_and_host_paths() {
+        let refusal = upstream_refusal(
+            Refusal::ProtocolError,
+            "upstream failed",
+            concat!(
+                "429 Too Many Requests for API_KEY=sk-live-secret-token user=alice",
+                "@",
+                "example.invalid path=/Users/alice/private/key.json Bearer abc123"
+            ),
+        );
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            "upstream failed: 429 Too Many Requests for [redacted] [redacted] [redacted] Bearer [redacted]"
+        );
+        for forbidden in [
+            "sk-live-secret-token",
+            concat!("alice", "@", "example.invalid"),
+            "/Users/alice",
+            "abc123",
+        ] {
+            assert!(!refusal.message.contains(forbidden), "leaked {forbidden}");
+        }
+        assert!(!refusal.prompt_dispatched);
+    }
+
+    #[test]
+    fn upstream_summary_redacts_quoted_and_bracketed_secrets() {
+        let raw = concat!(
+            "429 Too Many Requests: \"xoxb",
+            "-demo-token\" (AKIADEMOEXAMPLEKEY) [ghp_demo-token], ",
+            "\"eyJhbGciOiJIUzI1NiJ9.demo.sig\" ",
+            "\"sk-demo-token\" (retry later)"
+        );
+        let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            "upstream failed: 429 Too Many Requests: [redacted] [redacted] [redacted] [redacted] [redacted] (retry later)"
+        );
+        for secret in [
+            concat!("xoxb", "-demo-token"),
+            "AKIADEMOEXAMPLEKEY",
+            "ghp_demo-token",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "sk-demo-token",
+        ] {
+            assert!(!refusal.message.contains(secret), "leaked {secret}");
+        }
+        assert!(refusal.message.ends_with("(retry later)"));
+    }
+
+    #[test]
+    fn upstream_summary_redacts_cross_whitespace_key_values() {
+        assert_eq!(
+            sanitize_upstream_detail("failed token: hunter2 \"api_key\": hunter3"),
+            Some("failed [redacted] [redacted] [redacted] [redacted]".to_owned())
+        );
+        let raw = concat!(
+            "429 Too Many Requests: token: hunter2 \"api_key\": hunter3 ",
+            "secret = hunter4 authorization: Bearer hunter5 (retry later)"
+        );
+        let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            concat!(
+                "upstream failed: 429 Too Many Requests: ",
+                "[redacted] [redacted] [redacted] [redacted] [redacted] = ",
+                "[redacted] [redacted] Bearer [redacted] (retry later)"
+            )
+        );
+        for secret in ["hunter2", "hunter3", "hunter4", "hunter5"] {
+            assert!(!refusal.message.contains(secret), "leaked {secret}");
+        }
+        assert!(refusal.message.ends_with("(retry later)"));
+    }
+
+    #[test]
+    fn upstream_summary_redacts_whitespace_separated_sensitive_key_values() {
+        assert_eq!(
+            sanitize_upstream_detail("failed x-api-key abc123"),
+            Some("failed x-api-key [redacted]".to_owned())
+        );
+        assert_eq!(
+            sanitize_upstream_detail("failed token hunter2"),
+            Some("failed token [redacted]".to_owned())
+        );
+        assert_eq!(
+            sanitize_upstream_detail("missing api key abc123"),
+            Some("missing api key [redacted]".to_owned())
+        );
+        let refusal = upstream_refusal(
+            Refusal::ProtocolError,
+            "upstream failed",
+            "429 Too Many Requests: x-api-key abc123 token hunter2 missing api key abc123",
+        );
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            concat!(
+                "upstream failed: 429 Too Many Requests: ",
+                "x-api-key [redacted] token [redacted] missing api key [redacted]"
+            )
+        );
+        for secret in ["abc123", "hunter2"] {
+            assert!(!refusal.message.contains(secret), "leaked {secret}");
+        }
+        assert_eq!(
+            sanitize_upstream_detail("the token expired"),
+            Some("the token [redacted]".to_owned())
+        );
+    }
+
+    #[test]
+    fn upstream_summary_redacts_quoted_auth_schemes() {
+        let cases = [
+            (
+                "429 Too Many Requests: header \"Bearer opaqueTok123456\"",
+                "429 Too Many Requests: header Bearer [redacted]",
+            ),
+            (
+                "429 Too Many Requests: Authorization: \"Bearer opaqueTok123456\"",
+                "429 Too Many Requests: [redacted] Bearer [redacted]",
+            ),
+            (
+                "429 Too Many Requests: header 'Basic opaqueTok123456'",
+                "429 Too Many Requests: header Basic [redacted]",
+            ),
+            (
+                "429 Too Many Requests: Authorization:\"Bearer opaqueTok123456\"",
+                "429 Too Many Requests: [redacted] [redacted]",
+            ),
+            (
+                "429 Too Many Requests: api_key=\"Bearer opaqueTok123456\"",
+                "429 Too Many Requests: [redacted] [redacted]",
+            ),
+        ];
+        for (raw, expected) in cases {
+            let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
+            assert_eq!(refusal.code, Refusal::RateLimited);
+            assert_eq!(refusal.message, format!("upstream failed: {expected}"));
+            assert!(
+                !refusal.message.contains("opaqueTok123456"),
+                "leaked opaque token in {}",
+                refusal.message
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_summary_redacts_multi_word_quoted_values() {
+        let refusal = upstream_refusal(
+            Refusal::ProtocolError,
+            "upstream failed",
+            "429 Too Many Requests: password: \"alpha bravo\" (retry later)",
+        );
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            concat!(
+                "upstream failed: 429 Too Many Requests: ",
+                "[redacted] [redacted] [redacted] (retry later)"
+            )
+        );
+        for secret in ["alpha", "bravo"] {
+            assert!(!refusal.message.contains(secret), "leaked {secret}");
+        }
+        assert_eq!(
+            sanitize_upstream_detail("failed password: \"alpha bravo\""),
+            Some("failed [redacted] [redacted] [redacted]".to_owned())
+        );
+        assert_eq!(
+            sanitize_upstream_detail("failed password: 'alpha bravo' done"),
+            Some("failed [redacted] [redacted] [redacted] done".to_owned())
+        );
+    }
+
+    #[test]
+    fn upstream_summary_redacts_markdown_wrapped_secrets() {
+        assert_eq!(
+            sanitize_upstream_detail(concat!("failed *AKIADEMOEXAMPLEKEY* *xoxb", "-demo-token*")),
+            Some("failed [redacted] [redacted]".to_owned())
+        );
+        let raw = concat!(
+            "429 Too Many Requests: *AKIADEMOEXAMPLEKEY* *xoxb",
+            "-demo-token* **sk-demo-token** `ghp_demo-token` (retry later)"
+        );
+        let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            concat!(
+                "upstream failed: 429 Too Many Requests: ",
+                "[redacted] [redacted] [redacted] [redacted] (retry later)"
+            )
+        );
+        for secret in [
+            "AKIADEMOEXAMPLEKEY",
+            concat!("xoxb", "-demo-token"),
+            "sk-demo-token",
+            "ghp_demo-token",
+        ] {
+            assert!(!refusal.message.contains(secret), "leaked {secret}");
+        }
+        assert!(refusal.message.ends_with("(retry later)"));
+    }
+
+    #[test]
+    fn upstream_summary_bounds_length_and_keeps_generic_errors_static() {
+        let raw = format!("model not found: {}", "detail ".repeat(80));
+        let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", &raw);
+        assert_eq!(refusal.code, Refusal::ModelNotFound);
+        assert!(refusal.message.len() <= "upstream failed: ".len() + MAX_UPSTREAM_DETAIL_CHARS);
+        let generic = upstream_refusal(
+            Refusal::ProtocolError,
+            "upstream failed",
+            "opaque peer text",
+        );
+        assert_eq!(generic.code, Refusal::ProtocolError);
+        assert_eq!(generic.message, "upstream failed");
     }
 }

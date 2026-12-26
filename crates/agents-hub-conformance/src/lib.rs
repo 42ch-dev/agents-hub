@@ -341,7 +341,6 @@ impl ReclaimProofReport {
         let (cleanup, escalated_to_kill) = match &proof.cleanup {
             Cleanup::Done { escalated_to_kill } => (CleanupReport::Done, Some(*escalated_to_kill)),
             Cleanup::Failed { .. } => (CleanupReport::Failed, None),
-            Cleanup::Skipped => (CleanupReport::Skipped, None),
             Cleanup::NotNeeded => (CleanupReport::NotNeeded, None),
             _ => (CleanupReport::Failed, None),
         };

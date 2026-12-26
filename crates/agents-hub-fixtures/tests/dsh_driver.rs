@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, HostAuthStatus,
-    McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal, RuntimeHandle,
-    RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, ContentBlock, Driver, DriverId,
+    HostAuthStatus, McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal,
+    RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{DshDriver, DshTimeouts};
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, ReclaimReason, TreeExit};
@@ -905,6 +905,91 @@ async fn authenticated_proxy_values_are_inherited_for_dsh_spawn() {
 }
 
 #[tokio::test]
+async fn session_env_overlay_reaches_dsh_child_and_inherits() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    let options = SessionOptions::new(dir.clone()).with_env(vec![(
+        "FIXTURE_SESSION_KEY".to_owned(),
+        "dsh-env-value".to_owned(),
+    )]);
+    assert!(!format!("{options:?}").contains("dsh-env-value"));
+    let session = DshDriver::default()
+        .open(&runtime, &registry, options)
+        .await
+        .expect("open DSH session with env");
+    let mut recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".into(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("turn");
+    let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
+    let env: Value = serde_json::from_str(&env_text).expect("env json");
+    let env_object = env.as_object().expect("env object");
+    assert_eq!(
+        env_object
+            .get("FIXTURE_SESSION_KEY")
+            .and_then(Value::as_str),
+        Some("dsh-env-value")
+    );
+    assert!(env_object.get("HOME").is_some());
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn unsupported_governance_options_refuse_before_spawn_on_dsh() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    for (label, options) in [
+        (
+            "interactive",
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::Interactive),
+        ),
+        (
+            "instructions",
+            SessionOptions::new(dir.clone()).with_instructions(Some("rules".to_owned())),
+        ),
+        (
+            "max_turns",
+            SessionOptions::new(dir.clone()).with_max_turns(Some(2)),
+        ),
+        (
+            "read-only sandbox",
+            SessionOptions::new(dir.clone()).with_sandbox_policy(SandboxPolicy::ReadOnly),
+        ),
+        (
+            "workspace-write sandbox",
+            SessionOptions::new(dir.clone()).with_sandbox_policy(SandboxPolicy::WorkspaceWrite),
+        ),
+        (
+            "full-access sandbox",
+            SessionOptions::new(dir.clone()).with_sandbox_policy(SandboxPolicy::FullAccess),
+        ),
+    ] {
+        let error = DshDriver::default()
+            .open(&runtime, &registry, options)
+            .await
+            .err()
+            .expect("DSH must refuse unsupported governance option");
+        assert_eq!(error.code, Refusal::Unsupported, "{label}");
+    }
+    assert!(
+        !dir.join("fixture-pids").exists(),
+        "refusals must happen before spawn"
+    );
+}
+
+#[tokio::test]
 async fn turn_succeeds_without_receipt_files_and_removes_temp_attempt_dir() {
     let _lock = lock_env();
     let fixture = Fixture::new();
@@ -1370,6 +1455,15 @@ async fn cancel_between_turns_is_invalid_input() {
         .await
         .expect("open");
     assert_eq!(
+        session.capabilities(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    );
+    assert!(session.resume_token().is_some());
+    assert_eq!(
         session.cancel().await.expect_err("idle cancel").code,
         Refusal::InvalidInput
     );
@@ -1639,6 +1733,19 @@ async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
         )
         .await
         .expect("open resumed DSH session");
+    assert_eq!(
+        session.resume_token(),
+        Some("prior-session-token".to_owned())
+    );
+    assert_eq!(
+        session.capabilities(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            resume: true,
+            ..Capabilities::default()
+        }
+    );
     for prompt in ["first", "second"] {
         let mut recorder = Recorder::default();
         let outcome = session
@@ -1680,7 +1787,7 @@ async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
     assert_clean_proof(&session.close().await.expect("close"));
 
     let reject_dir = fixture.run_dir("reject-resume");
-    let rejected = driver
+    let error = driver
         .open(
             &runtime,
             &registry,
@@ -1688,16 +1795,8 @@ async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
                 .with_resume(Some("prior-session-token".to_owned())),
         )
         .await
-        .expect("open before lazy init");
-    let error = rejected
-        .turn(
-            TurnRequest::Agentic {
-                prompt: "trigger".to_owned(),
-            },
-            &mut Recorder::default(),
-        )
-        .await
-        .expect_err("rejected session/resume must refuse");
+        .err()
+        .expect("rejected session/resume must refuse at open");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert_error_chain_redacted(
         &error,
@@ -1708,7 +1807,6 @@ async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
         ],
     );
     assert!(prompt_lines(&reject_dir).is_empty());
-    assert_clean_proof(&rejected.close().await.expect("close after reject"));
 }
 
 #[tokio::test]
@@ -1850,6 +1948,7 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
                 "Bad".to_owned(),
                 McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),
@@ -1895,6 +1994,7 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
                 "remote".to_owned(),
                 McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             ),
         ),
@@ -2061,5 +2161,97 @@ async fn prompt_dispatched_tracks_prompt_send_boundary() {
         .expect_err("bad prompt receipt refuses");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert!(error.prompt_dispatched);
+    let _ = session.close().await;
+}
+
+#[tokio::test]
+async fn multimodal_turn_wires_dsh_inline_images_and_refuses_file_refs() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let png = dir.join("shot.png");
+    fs::write(&png, b"\x89PNG\r\n\x1a\nfixture").expect("write png");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+                ContentBlock::image_path(png.to_string_lossy().into_owned()),
+            ]),
+            &mut recorder,
+        )
+        .await
+        .expect("multimodal DSH turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let lines = prompt_lines(&dir);
+    assert_eq!(lines.len(), 1);
+    let value: Value = serde_json::from_str(&lines[0]).expect("prompt json");
+    let blocks = value
+        .pointer("/params/contentBlocks")
+        .and_then(Value::as_array)
+        .expect("contentBlocks array");
+    assert_eq!(
+        blocks,
+        &vec![
+            json!({"type": "text", "text": "look"}),
+            json!({"type": "image", "data": "AAAA", "mimeType": "image/png"}),
+            json!({"type": "image", "data": "iVBORw0KGgpmaXh0dXJl", "mimeType": "image/png"}),
+        ]
+    );
+
+    let refused = session
+        .turn(
+            TurnRequest::multimodal([ContentBlock::file_ref("notes.txt", None)]),
+            &mut recorder,
+        )
+        .await
+        .expect_err("file references are refused before send");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(!refused.prompt_dispatched);
+    assert_eq!(prompt_lines(&dir).len(), 1);
+    let _ = session.close().await;
+}
+
+#[tokio::test]
+async fn steer_splices_inbox_mid_turn_on_dsh() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "steer-active").await;
+    let session = Arc::new(session);
+    let turn_session = Arc::clone(&session);
+    let turn = tokio::spawn(async move {
+        let mut recorder = Recorder::default();
+        let outcome = turn_session
+            .turn(TurnRequest::agentic("first"), &mut recorder)
+            .await;
+        (outcome, recorder.frames())
+    });
+    wait_for_file(&dir.join("fixture-prompt-received")).await;
+    session
+        .steer("redirect".to_owned())
+        .await
+        .expect("steer delivered");
+    let (outcome, frames) = turn.await.expect("join turn");
+    assert_eq!(
+        outcome.expect("steered turn completes").stop,
+        StopReason::EndTurn
+    );
+    assert!(frames.contains(&TurnFrame::Text {
+        delta: "steered".to_owned()
+    }));
+    let prompts = prompt_lines(&dir);
+    assert_eq!(prompts.len(), 2);
+    let steer: Value = serde_json::from_str(&prompts[1]).expect("steer prompt json");
+    assert_eq!(
+        steer
+            .pointer("/params/contentBlocks/0/text")
+            .and_then(Value::as_str),
+        Some("redirect")
+    );
     let _ = session.close().await;
 }

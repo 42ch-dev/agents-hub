@@ -17,7 +17,7 @@ pub(crate) fn permission_response(
             PermissionOptionKind::AllowOnce,
             PermissionOptionKind::AllowAlways,
         ],
-        PermissionMode::Default => [
+        PermissionMode::Default | PermissionMode::Interactive => [
             PermissionOptionKind::RejectOnce,
             PermissionOptionKind::RejectAlways,
         ],

@@ -287,7 +287,7 @@ impl EventMapper {
                     None => failed(seq),
                 }
             }
-            TurnFrame::ToolCallUpdate { id, output } => {
+            TurnFrame::ToolCallUpdate { id, output, .. } => {
                 let Some(id) = sanitize_metadata(id) else {
                     return failed(seq);
                 };
@@ -436,6 +436,10 @@ mod tests {
             TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
                 output: "done".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
             TurnFrame::Text {
                 delta: "answer".to_owned(),
@@ -461,7 +465,11 @@ mod tests {
         assert!(matches!(
             second.map(TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
-                output: "stale".to_owned()
+                output: "stale".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             }),
             FrameView::Status {
                 message: StatusMessage::Failed,
@@ -496,6 +504,10 @@ mod tests {
             TurnFrame::ToolCallUpdate {
                 id: "missing".to_owned(),
                 output: "x".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
             TurnFrame::ToolCall {
                 id: "large".to_owned(),

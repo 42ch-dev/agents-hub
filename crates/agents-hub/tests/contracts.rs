@@ -2,14 +2,17 @@
 
 use std::error::Error;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agents_hub::{
-    Attestation, Capabilities, CatalogSource, Destination, DriverId, FrameSink, McpServer,
-    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProviderInfo,
-    PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionHandle,
-    SessionOptions, SessionProfile, SessionSeal, StructuredShotSupport, StructuredShotTask,
-    Transport, TurnFrame, TurnHandle, readonly_reason, validate_mcp_server,
+    AgentsHub, ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest,
+    Attestation, Capabilities, CatalogSource, ContentBlock, Destination, Driver, DriverId,
+    FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
+    ProbeReport, ProviderInfo, PureReasoning, ReclaimProof, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
+    SessionSeal, StructuredShotSupport, StructuredShotTask, ToolCallStatus, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -24,7 +27,7 @@ fn destination() -> Destination {
 
 #[test]
 fn every_refusal_round_trips_through_wire_and_json() {
-    assert_eq!(Refusal::ALL.len(), 25);
+    assert_eq!(Refusal::ALL.len(), 29);
     assert_eq!(
         Refusal::parse("PROTOCOL_ERROR"),
         Some(Refusal::ProtocolError)
@@ -490,6 +493,287 @@ fn pure_reasoning_validates_consent_and_accepts_plain_text_prompt() {
 }
 
 #[test]
+fn sandbox_policy_defaults_to_host_default_and_round_trips() {
+    assert_eq!(SandboxPolicy::default(), SandboxPolicy::HostDefault);
+    for (policy, literal) in [
+        (SandboxPolicy::HostDefault, "host_default"),
+        (SandboxPolicy::ReadOnly, "read_only"),
+        (SandboxPolicy::WorkspaceWrite, "workspace_write"),
+        (SandboxPolicy::FullAccess, "full_access"),
+    ] {
+        let encoded = serde_json::to_string(&policy).expect("serialize sandbox policy");
+        assert_eq!(encoded, format!("\"{literal}\""));
+        assert_eq!(
+            serde_json::from_str::<SandboxPolicy>(&encoded).expect("parse sandbox policy"),
+            policy
+        );
+    }
+}
+
+#[test]
+fn new_refusal_variants_keep_prompt_dispatched_false_by_default() {
+    for (code, literal) in [
+        (Refusal::RateLimited, "RATE_LIMITED"),
+        (Refusal::QuotaExceeded, "QUOTA_EXCEEDED"),
+        (Refusal::ModelNotFound, "MODEL_NOT_FOUND"),
+        (Refusal::ContextOverflow, "CONTEXT_OVERFLOW"),
+    ] {
+        assert_eq!(code.as_str(), literal);
+        assert_eq!(Refusal::parse(literal), Some(code));
+        let refused = Refused::from(code);
+        assert_eq!(refused.code, code);
+        assert!(!refused.prompt_dispatched);
+        assert!(!Refused::new(code, "detail").prompt_dispatched);
+    }
+}
+
+#[test]
+fn content_blocks_keep_plain_text_ergonomics_and_round_trip() {
+    assert_eq!(ContentBlock::from("hello").as_text(), Some("hello"));
+    assert_eq!(
+        ContentBlock::plain_text(&[ContentBlock::text("a"), "b".into()]),
+        Some("ab".to_owned())
+    );
+    let image = ContentBlock::image_base64("image/png", "AAAA");
+    assert!(!image.is_text());
+    assert_eq!(
+        ContentBlock::plain_text(&[ContentBlock::text("a"), image.clone()]),
+        None
+    );
+    let encoded = serde_json::to_value(&image).expect("serialize content block");
+    assert_eq!(
+        serde_json::from_value::<ContentBlock>(encoded).expect("parse content block"),
+        image
+    );
+    assert_eq!(
+        ContentBlock::file_ref("notes.txt", None),
+        ContentBlock::FileRef {
+            path: "notes.txt".to_owned(),
+            mime_type: None,
+        }
+    );
+    assert_eq!(
+        ContentBlock::image_path("a.png"),
+        ContentBlock::ImagePath {
+            path: "a.png".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn approval_vocabulary_round_trips_and_handles_user_input() {
+    let request = ApprovalRequest::new("req-1", ApprovalKind::ToolCall, "run tool")
+        .with_detail(Some(json!({"tool": "read"})))
+        .with_options(vec![ApprovalOption::new(
+            "allow",
+            "Allow",
+            ApprovalDecision::AllowOnce,
+        )]);
+    let encoded = serde_json::to_value(&request).expect("serialize approval request");
+    assert_eq!(
+        serde_json::from_value::<ApprovalRequest>(encoded).expect("parse approval request"),
+        request
+    );
+    let input = ApprovalDecision::UserInput {
+        text: "answer".to_owned(),
+    };
+    let encoded = serde_json::to_value(&input).expect("serialize approval decision");
+    assert_eq!(
+        serde_json::from_value::<ApprovalDecision>(encoded).expect("parse approval decision"),
+        input
+    );
+}
+
+#[test]
+fn turn_frame_plan_and_tool_update_optional_fields_round_trip() {
+    let plan = TurnFrame::Plan {
+        text: "1. inspect\n2. fix".to_owned(),
+    };
+    let encoded = serde_json::to_value(&plan).expect("serialize plan");
+    assert_eq!(
+        encoded,
+        json!({"kind": "plan", "text": "1. inspect\n2. fix"})
+    );
+    assert_eq!(
+        serde_json::from_value::<TurnFrame>(encoded).expect("parse plan"),
+        plan
+    );
+
+    let update = TurnFrame::ToolCallUpdate {
+        id: "call-1".to_owned(),
+        output: "failed".to_owned(),
+        status: Some(ToolCallStatus::Failed),
+        is_error: Some(true),
+        exit_code: Some(2),
+        diff: Some("-old\n+new".to_owned()),
+    };
+    let encoded = serde_json::to_value(&update).expect("serialize update");
+    assert_eq!(
+        serde_json::from_value::<TurnFrame>(encoded).expect("parse update"),
+        update
+    );
+    let old = serde_json::from_value::<TurnFrame>(json!({
+        "kind": "tool_call_update",
+        "id": "call-1",
+        "output": "done"
+    }))
+    .expect("parse old update");
+    assert_eq!(
+        old,
+        TurnFrame::ToolCallUpdate {
+            id: "call-1".to_owned(),
+            output: "done".to_owned(),
+            status: None,
+            is_error: None,
+            exit_code: None,
+            diff: None,
+        }
+    );
+}
+
+#[test]
+fn usage_optional_fields_round_trip_and_defaults_are_empty() {
+    let usage = Usage {
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_tokens: Some(40),
+        cache_write_tokens: Some(10),
+        reasoning_tokens: Some(5),
+        cost_usd: Some(0.25),
+        context_window_used: Some(120),
+        context_window_size: Some(200_000),
+    };
+    let encoded = serde_json::to_value(usage).expect("serialize usage");
+    assert_eq!(
+        serde_json::from_value::<Usage>(encoded).expect("parse usage"),
+        usage
+    );
+    let old = serde_json::from_value::<Usage>(json!({"input_tokens": 1, "output_tokens": 2}))
+        .expect("parse old usage");
+    assert_eq!(old, Usage::new(1, 2));
+    assert_eq!(Usage::default(), Usage::new(0, 0));
+}
+
+struct DummyApprovalHandler;
+
+#[async_trait::async_trait]
+impl ApprovalHandler for DummyApprovalHandler {
+    async fn approve(&self, request: ApprovalRequest) -> Result<ApprovalDecision, Refused> {
+        let _ = request;
+        Ok(ApprovalDecision::AllowOnce)
+    }
+}
+
+#[test]
+fn session_options_debug_never_prints_env_values_or_handler_internals() {
+    let handler: Arc<dyn ApprovalHandler> = Arc::new(DummyApprovalHandler);
+    let options = SessionOptions::new("/tmp/fixture")
+        .with_permission_mode(PermissionMode::Interactive)
+        .with_approval_handler(Some(handler))
+        .with_sandbox_policy(SandboxPolicy::ReadOnly)
+        .with_instructions(Some("be strict".to_owned()))
+        .with_max_turns(Some(4))
+        .with_env(vec![
+            ("API_KEY".to_owned(), "env-secret-value".to_owned()),
+            ("DEBUG".to_owned(), "another-secret".to_owned()),
+        ]);
+    assert!(options.approval_handler.is_some());
+    assert_eq!(options.sandbox_policy, SandboxPolicy::ReadOnly);
+    assert_eq!(options.instructions.as_deref(), Some("be strict"));
+    assert_eq!(options.max_turns, Some(4));
+    assert_eq!(options.env.len(), 2);
+    let debug = format!("{options:?}");
+    for secret in ["env-secret-value", "another-secret", "DummyApprovalHandler"] {
+        assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+    }
+    assert!(debug.contains("sandbox_policy: ReadOnly"));
+    assert!(debug.contains("has_approval_handler: true"));
+    assert!(debug.contains("API_KEY"));
+}
+
+struct DefaultContractSession;
+
+#[async_trait::async_trait]
+impl Session for DefaultContractSession {
+    fn id(&self) -> SessionHandle {
+        SessionHandle::mint()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        _request: TurnRequest,
+        _sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+struct DefaultContractDriver;
+
+#[async_trait::async_trait]
+impl Driver for DefaultContractDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Acp
+    }
+
+    fn transport(&self) -> Transport {
+        Transport::Acp { args: Vec::new() }
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+#[tokio::test]
+async fn default_session_and_driver_vocabulary_is_honest() {
+    let session = DefaultContractSession;
+    assert_eq!(session.resume_token(), None);
+    let refused = session
+        .steer("steer".to_owned())
+        .await
+        .expect_err("default steer refuses");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    let driver = DefaultContractDriver;
+    assert!(!driver.supports_multimodal());
+    assert!(!driver.supports_steering());
+}
+
+#[test]
 fn permission_mode_defaults_to_deny_all() {
     let mode = PermissionMode::default();
     assert_eq!(mode, PermissionMode::DenyAll);
@@ -616,10 +900,9 @@ fn minted_handles_are_128_bit_lowercase_hex_and_unique() {
     use std::collections::BTreeSet;
 
     type Minter = (&'static str, fn() -> String);
-    let minters: [Minter; 3] = [
+    let minters: [Minter; 2] = [
         ("rt_", || RuntimeHandle::mint().as_str().to_owned()),
         ("ses_", || SessionHandle::mint().as_str().to_owned()),
-        ("turn_", || TurnHandle::mint().as_str().to_owned()),
     ];
     for (prefix, mint) in minters {
         let mut seen = BTreeSet::new();
@@ -916,6 +1199,11 @@ fn model_selection_builders_preserve_reasoning_effort_and_service_tier() {
         .with_service_tier(Some("priority".to_owned()));
     assert_eq!(selection.provider.as_deref(), Some("provider"));
     assert_eq!(selection.reasoning_effort.as_deref(), Some("high"));
+    for level in ["off", "none", "low"] {
+        let selection =
+            ModelSelection::new("model-1").with_reasoning_effort(Some(level.to_owned()));
+        assert_eq!(selection.reasoning_effort.as_deref(), Some(level));
+    }
     assert_eq!(selection.service_tier.as_deref(), Some("priority"));
     let cleared = selection
         .with_reasoning_effort(None)
@@ -985,7 +1273,7 @@ fn assert_invalid(server: &McpServer, label: &str, forbidden: &[&str]) {
 #[test]
 fn mcp_server_validation_accepts_valid_transports_and_limits() {
     let max_name = "a".repeat(64);
-    let max_program = "p".repeat(256);
+    let max_program = "p".repeat(1024);
     let args: Vec<String> = (0..64).map(|_| "arg".to_owned()).collect();
     let env_keys: Vec<String> = (0..32).map(|index| format!("VAR_{index}")).collect();
     let stdio = McpServer::new(
@@ -1007,6 +1295,7 @@ fn mcp_server_validation_accepts_valid_transports_and_limits() {
             "http-server".to_owned(),
             McpTransport::Http {
                 url: url.to_owned(),
+                header_env_keys: Vec::new(),
             },
         ))
         .expect("valid http url");
@@ -1014,9 +1303,42 @@ fn mcp_server_validation_accepts_valid_transports_and_limits() {
             "sse-server".to_owned(),
             McpTransport::Sse {
                 url: url.to_owned(),
+                header_env_keys: Vec::new(),
             },
         ))
         .expect("valid sse url");
+    }
+    for transport in [
+        McpTransport::Http {
+            url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: vec!["MCP_AUTH_TOKEN".to_owned()],
+        },
+        McpTransport::Sse {
+            url: "https://fixture.invalid/sse".to_owned(),
+            header_env_keys: vec!["MCP_AUTH_TOKEN".to_owned()],
+        },
+    ] {
+        validate_mcp_server(&McpServer::new("header-server".to_owned(), transport))
+            .expect("valid header env key");
+    }
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        validate_mcp_server(&mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]))
+            .expect("proxy and CA env keys are allowed");
+        validate_mcp_server(&McpServer::new(
+            "proxy-header".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec![key.to_owned()],
+            },
+        ))
+        .expect("proxy env key may be named as a header source");
     }
     let max_arg = "a".repeat(4096);
     validate_mcp_server(&mcp_stdio(
@@ -1041,6 +1363,7 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
             name.to_owned(),
             McpTransport::Http {
                 url: "https://fixture.invalid/mcp".into(),
+                header_env_keys: Vec::new(),
             },
         );
         assert_invalid(&server, label, &[name]);
@@ -1065,7 +1388,7 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
             "traversal absolute program",
             "/usr/bin/../bin/env".to_owned(),
         ),
-        ("long program", "p".repeat(257)),
+        ("long program", "p".repeat(1025)),
         ("nul program", "bad\0program-marker".to_owned()),
     ] {
         let server = mcp_stdio(&program, Vec::new(), Vec::new());
@@ -1103,7 +1426,6 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         "PATH",
         "HOME",
         "XDG_CONFIG_HOME",
-        "HTTPS_PROXY",
         "CODEX_HOME",
         "FIXTURE_PLAN",
         "LD_PRELOAD",
@@ -1123,7 +1445,87 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
     ] {
         validate_mcp_server(&mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]))
             .expect("credential-shaped env key forwards by name only");
+        validate_mcp_server(&McpServer::new(
+            "credential-header".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec![key.to_owned()],
+            },
+        ))
+        .expect("credential-shaped header env key forwards by name only");
     }
+    let too_many_headers = McpServer::new(
+        "fixture".to_owned(),
+        McpTransport::Http {
+            url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: (0..33).map(|index| format!("HEADER_{index}")).collect(),
+        },
+    );
+    assert_invalid(
+        &too_many_headers,
+        "too many header env keys",
+        &["HEADER_32"],
+    );
+    for key in [
+        "custom".to_owned(),
+        "1TOKEN".to_owned(),
+        "CUSTOM-KEY".to_owned(),
+        "_LEADING".to_owned(),
+        "TRAILING_".to_owned(),
+        String::new(),
+        "A".repeat(129),
+    ] {
+        let server = McpServer::new(
+            "fixture".to_owned(),
+            McpTransport::Sse {
+                url: "https://fixture.invalid/sse".to_owned(),
+                header_env_keys: vec![key.clone()],
+            },
+        );
+        assert_invalid(&server, "invalid header env key", &[key.as_str()]);
+    }
+    let duplicate_headers = McpServer::new(
+        "fixture".to_owned(),
+        McpTransport::Http {
+            url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: vec!["CUSTOM_MODE".into(), "CUSTOM_MODE".into()],
+        },
+    );
+    assert_invalid(
+        &duplicate_headers,
+        "duplicate header env key",
+        &["CUSTOM_MODE"],
+    );
+    for key in [
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "CODEX_HOME",
+        "FIXTURE_PLAN",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
+        let server = McpServer::new(
+            "fixture".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec![key.to_owned()],
+            },
+        );
+        assert_invalid(&server, key, &[key]);
+    }
+    let header_debug = format!(
+        "{:?}",
+        McpServer::new(
+            "fixture".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec!["MCP_AUTH_TOKEN".to_owned()],
+            },
+        )
+    );
+    assert!(header_debug.contains("MCP_AUTH_TOKEN"));
+    assert!(!header_debug.contains("Bearer"));
     for server in [too_many, long_arg, nul_arg, too_many_keys, duplicate] {
         let error = validate_mcp_server(&server).expect_err("invalid stdio");
         assert!(
@@ -1183,8 +1585,14 @@ fn mcp_server_validation_rejects_bad_urls() {
     ];
     for (label, url) in invalid {
         for transport in [
-            McpTransport::Http { url: url.clone() },
-            McpTransport::Sse { url: url.clone() },
+            McpTransport::Http {
+                url: url.clone(),
+                header_env_keys: Vec::new(),
+            },
+            McpTransport::Sse {
+                url: url.clone(),
+                header_env_keys: Vec::new(),
+            },
         ] {
             let server = McpServer::new("fixture".to_owned(), transport);
             assert_invalid(&server, label, &[url.as_str()]);
@@ -1196,4 +1604,100 @@ fn mcp_server_validation_rejects_bad_urls() {
             );
         }
     }
+}
+
+#[test]
+fn driver_multimodal_and_steering_capability_matrix() {
+    let hub = AgentsHub::new();
+    let cases = [
+        (Transport::Acp { args: Vec::new() }, true, false),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            true,
+            false,
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            true,
+            true,
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            true,
+            true,
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            false,
+            false,
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            false,
+            true,
+        ),
+        (
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+            false,
+            false,
+        ),
+    ];
+    for (transport, multimodal, steering) in cases {
+        let driver = hub
+            .driver(&transport)
+            .expect("built-in driver is registered");
+        assert_eq!(driver.supports_multimodal(), multimodal, "{transport:?}");
+        assert_eq!(driver.supports_steering(), steering, "{transport:?}");
+    }
+}
+
+#[test]
+fn turn_request_multimodal_preserves_plain_text_ergonomics() {
+    assert_eq!(
+        TurnRequest::agentic("hello"),
+        TurnRequest::Agentic {
+            prompt: "hello".to_owned()
+        }
+    );
+    assert_eq!(
+        TurnRequest::agentic("hello").plain_prompt().as_deref(),
+        Some("hello")
+    );
+    let blocks = vec![
+        ContentBlock::text("look"),
+        ContentBlock::image_base64("image/png", "AAAA"),
+        ContentBlock::image_path("shot.png"),
+        ContentBlock::file_ref("notes.txt", Some("text/plain".to_owned())),
+    ];
+    let request = TurnRequest::multimodal(blocks.clone());
+    assert_eq!(request.clone().into_content_blocks(), Some(blocks));
+    assert_eq!(request.plain_prompt(), None);
+    let text = vec![ContentBlock::text("a"), ContentBlock::text("b")];
+    assert_eq!(
+        TurnRequest::multimodal(text).plain_prompt().as_deref(),
+        Some("ab")
+    );
+    assert_eq!(
+        TurnRequest::StructuredShot(StructuredShotTask::new("task", json!({"type": "object"})))
+            .into_content_blocks(),
+        None
+    );
 }

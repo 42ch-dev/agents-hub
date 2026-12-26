@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
-use crate::discovery::{Discovered, Discovery, DiscoveryOptions, DiscoveryReport, ProbeEnv};
+use crate::discovery::{
+    Discovered, Discovery, DiscoveryClassification, DiscoveryOptions, DiscoveryReport, ProbeEnv,
+};
 use crate::handles::{
     HostAuthStates, RuntimeHandle, RuntimeRegistry, VerifiedBinding, VerifiedCatalogBinding,
     VerifiedRuntime,
@@ -175,6 +177,19 @@ impl AgentsHub {
         let manifest = self.manifest()?;
         let env = ProbeEnv::current();
         Ok(Discovery::run_with_options(&manifest, &env, &self.registry, &options).await)
+    }
+
+    /// Runs discovery and returns merged, deduplicated classification buckets.
+    ///
+    /// # Errors
+    /// Returns `INTERNAL` when the built-in manifest is invalid.
+    pub async fn discover_classified(
+        &self,
+        env: &ProbeEnv,
+    ) -> Result<DiscoveryClassification, Refused> {
+        let manifest = self.manifest()?;
+        let report = Discovery::run(&manifest, env, &self.registry).await;
+        Ok(report.classify(&manifest))
     }
 
     /// Registers a custom ACP agent subprocess after validation and trust checks.
@@ -912,6 +927,14 @@ impl Session for BoundedSession {
         self.inner.capabilities()
     }
 
+    fn resume_token(&self) -> Option<String> {
+        self.inner.resume_token()
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.inner.prompt_dispatched()
+    }
+
     async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
         let models = self.inner.advertised_models().await?;
         Ok(models
@@ -928,6 +951,10 @@ impl Session for BoundedSession {
     async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
         crate::contracts::validate_model_switch(&selection)?;
         self.inner.set_model(selection).await
+    }
+
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        self.inner.steer(prompt).await
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -1017,7 +1044,7 @@ impl Session for BoundedSession {
                     Ok((cancel_result, turn_result)) => {
                         let prompt_dispatched = match &turn_result {
                             Some(Err(error)) => error.prompt_dispatched,
-                            _ => true,
+                            _ => self.inner.prompt_dispatched(),
                         };
                         if let Some(Err(error)) = turn_result
                             && error.code == Refusal::HostAuthUnavailable
@@ -1037,7 +1064,8 @@ impl Session for BoundedSession {
                         }
                     }
                     Err(_) => {
-                        return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true));
+                        return Err(Refused::from(Refusal::Timeout)
+                            .with_prompt_dispatched(self.inner.prompt_dispatched()));
                     }
                 }
             }
@@ -2630,5 +2658,90 @@ mod tests {
             .expect_err("close fails after successful turn");
         assert_eq!(error.code, Refusal::ReclaimUnverified);
         assert!(error.prompt_dispatched);
+    }
+
+    struct TruthSession {
+        dispatched: bool,
+        settle_with: Option<bool>,
+        signal: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Session for TruthSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn prompt_dispatched(&self) -> bool {
+            self.dispatched
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            self.signal.notified().await;
+            match self.settle_with {
+                Some(prompt_dispatched) => {
+                    Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(prompt_dispatched))
+                }
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            self.signal.notify_one();
+            if self.settle_with.is_some() {
+                Err(Refusal::HandleClosed.into())
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_timeout_prompt_dispatched_follows_turn_error_and_inner_state() {
+        for (dispatched, settle_with, expected) in [
+            (false, Some(false), false),
+            (true, Some(true), true),
+            (false, None, false),
+            (true, None, true),
+        ] {
+            let session = BoundedSession::new(
+                Box::new(TruthSession {
+                    dispatched,
+                    settle_with,
+                    signal: Arc::new(tokio::sync::Notify::new()),
+                }),
+                Some(Duration::from_millis(20)),
+            );
+            let error = session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "truth".to_owned(),
+                    },
+                    &mut (),
+                )
+                .await
+                .expect_err("bounded turn must time out");
+            assert_eq!(error.code, Refusal::Timeout);
+            assert_eq!(
+                error.prompt_dispatched, expected,
+                "dispatched={dispatched} settle={settle_with:?}"
+            );
+        }
     }
 }

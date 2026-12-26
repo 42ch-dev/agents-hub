@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc};
@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::native::pure::omp_rpc as pure_omp;
-use crate::refusal::host_auth_unavailable;
+use crate::refusal::{host_auth_unavailable, upstream_refusal};
 
 const SEALED_ARGS: &[&str] = &[
     "--mode",
@@ -156,10 +156,7 @@ fn parse_usage(value: &Value) -> Option<Usage> {
     if input.is_none() && output.is_none() {
         return None;
     }
-    Some(Usage {
-        input_tokens: input.unwrap_or(0),
-        output_tokens: output.unwrap_or(0),
-    })
+    Some(Usage::new(input.unwrap_or(0), output.unwrap_or(0)))
 }
 
 fn add_usage(total: &mut Option<Usage>, delta: Usage) {
@@ -328,9 +325,16 @@ impl OmpRpcDriver {
                 "omp RPC working directory is not a directory",
             ));
         }
+        let capabilities = support_levels()
+            .narrowed(&Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            })
+            .to_capabilities();
         Ok(Box::new(OmpRpcSession {
             handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
+            capabilities,
             timeouts: self.timeouts,
             runtime: runtime.clone(),
             registry: registry.clone(),
@@ -338,11 +342,13 @@ impl OmpRpcDriver {
             active: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
             close_proof: AsyncMutex::new(None),
             extra_args: binding.transport.args().to_vec(),
+            env: crate::supervise::env::spawn_overlay(&options.env),
         }))
     }
 
@@ -466,15 +472,16 @@ fn failed_response_error(frame: &Map<String, Value>, message: &str) -> Refused {
         .and_then(Value::as_object)
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str);
-    if ["error", "message"]
+    let detail = ["error", "message"]
         .iter()
         .filter_map(|key| frame.get(*key).and_then(Value::as_str))
         .chain(nested_message)
-        .any(is_auth_failure_text)
-    {
+        .collect::<Vec<_>>()
+        .join(" ");
+    if is_auth_failure_text(&detail) {
         host_auth_unavailable(DriverId::OmpRpc)
     } else {
-        protocol_error(message)
+        upstream_refusal(Refusal::ProtocolError, message, &detail)
     }
 }
 
@@ -791,6 +798,10 @@ impl Driver for OmpRpcDriver {
         matches!(source, CatalogSource::OmpRpcAvailableModels)
     }
 
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -825,7 +836,7 @@ impl Driver for OmpRpcDriver {
             supported_profiles: vec![SessionProfile::PureReasoning],
             pure_reasoning_support: pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
-            host_auth: HostAuthStatus::Ready,
+            host_auth: HostAuthStatus::Unobserved,
             handshake: started.elapsed(),
         })
     }
@@ -1100,41 +1111,11 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
-async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, ()> {
-    let mut line = Vec::new();
-    loop {
-        let buffer = reader.fill_buf().await.map_err(|_| ())?;
-        if buffer.is_empty() {
-            if line.is_empty() {
-                return Ok(None);
-            }
-            return Err(());
-        }
-        if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-            line.extend_from_slice(&buffer[..position]);
-            reader.consume(position + 1);
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if line.len() > MAX_LINE_BYTES {
-                return Err(());
-            }
-            return Ok(Some(line));
-        }
-        let available = buffer.len();
-        if line.len() + available > MAX_LINE_BYTES {
-            return Err(());
-        }
-        line.extend_from_slice(buffer);
-        reader.consume(available);
-    }
-}
-
 async fn read_frames(stdout: ChildStdout, sender: mpsc::Sender<FrameEvent>) {
     let mut reader = BufReader::new(stdout);
     let mut assembler = FrameAssembler::default();
     loop {
-        match read_line_limited(&mut reader).await {
+        match crate::driver_io::read_line_limited(&mut reader, MAX_LINE_BYTES).await {
             Ok(None) => {
                 let _ = sender.send(FrameEvent::Closed).await;
                 break;
@@ -1367,7 +1348,7 @@ async fn write_line(
     deadline: Instant,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
-    prompt: bool,
+    prompt: Option<&AtomicBool>,
 ) -> Result<(), Refused> {
     let Some(stdin) = stdin.as_mut() else {
         return Err(protocol_error("omp RPC stdin is closed"));
@@ -1377,7 +1358,7 @@ async fn write_line(
     let sleep = tokio::time::sleep(deadline.saturating_duration_since(Instant::now()));
     tokio::pin!(sleep);
     while written < bytes.len() {
-        let body = prompt && written > 0;
+        let body = prompt.is_some() && written > 0;
         tokio::select! {
             biased;
             _ = cancel_notify.notified() => {
@@ -1396,11 +1377,17 @@ async fn write_line(
                     return Err(protocol_error("omp RPC write failed").with_prompt_dispatched(body));
                 }
                 written += accepted;
+                if let Some(dispatched) = prompt {
+                    dispatched.store(true, Ordering::Release);
+                }
             }
         }
     }
+    if let Some(dispatched) = prompt {
+        dispatched.store(true, Ordering::Release);
+    }
     // The line body is written; only newline and flush can still fail.
-    let post_write = |error: Refused| error.with_prompt_dispatched(prompt);
+    let post_write = |error: Refused| error.with_prompt_dispatched(prompt.is_some());
     tokio::select! {
         biased;
         _ = cancel_notify.notified() => {
@@ -1451,7 +1438,7 @@ async fn request(
         deadline,
         cancel_requested,
         cancel_notify,
-        false,
+        None,
     )
     .await?;
     let frame = process
@@ -1607,6 +1594,7 @@ async fn send_prompt(
     cancel_notify: &Notify,
     consent: &Destination,
     sink: &mut dyn FrameSink,
+    dispatched: &AtomicBool,
 ) -> Result<TurnOutcome, Refused> {
     process.matched_assistant = false;
     process.turn_usage = None;
@@ -1627,7 +1615,7 @@ async fn send_prompt(
         deadline,
         cancel_requested,
         cancel_notify,
-        true,
+        Some(dispatched),
     )
     .await?;
     let result = async {
@@ -1807,21 +1795,12 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
 }
 
 fn create_run_dir() -> Result<PathBuf, Refused> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    for _ in 0..100 {
-        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        let run_dir = base.join(format!("omp-run-{}-{nonce}", std::process::id()));
-        match crate::catalog::create_private_dir(&run_dir) {
-            Ok(()) => return Ok(run_dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
-        }
-    }
-    Err(refused(
-        Refusal::SpawnFailed,
-        "omp RPC private run directory cannot be created",
-    ))
+    crate::driver_io::create_private_temp_dir("omp-run").map_err(|_| {
+        refused(
+            Refusal::SpawnFailed,
+            "omp RPC private run directory cannot be created",
+        )
+    })
 }
 
 /// A live supervised `omp --mode rpc` session.
@@ -1834,13 +1813,15 @@ pub struct OmpRpcSession {
     registry: RuntimeRegistry,
     closed: AtomicBool,
     active: AtomicBool,
-    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
+    cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
     cancel_requested: AtomicBool,
+    prompt_dispatched: AtomicBool,
     cancel_notify: Arc<Notify>,
     turning: AsyncMutex<()>,
     process: AsyncMutex<Option<Process>>,
     close_proof: AsyncMutex<Option<ReclaimProof>>,
     extra_args: Vec<String>,
+    env: Vec<(String, OsString)>,
 }
 
 impl OmpRpcSession {
@@ -1853,7 +1834,9 @@ impl OmpRpcSession {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
         let run_dir = create_run_dir()?;
-        let result = Self::create_process_in(&verified, &run_dir, consent, &self.extra_args).await;
+        let result =
+            Self::create_process_in(&verified, &run_dir, consent, &self.extra_args, &self.env)
+                .await;
         match result {
             Ok(mut process) => {
                 process.run_dir = Some(run_dir);
@@ -1871,6 +1854,7 @@ impl OmpRpcSession {
         cwd: &Path,
         consent: &Destination,
         extra_args: &[String],
+        env: &[(String, OsString)],
     ) -> Result<Process, Refused> {
         let env_file = cwd.join(".env");
         let overlay_file = cwd.join("overlay.yml");
@@ -1911,7 +1895,7 @@ impl OmpRpcSession {
             program: verified.canonical.as_path(),
             args: &args,
             cwd,
-            env: &[],
+            env,
             stdin: StdioMode::Piped,
             stdout: StdioMode::Piped,
             stderr: StdioMode::Piped,
@@ -1988,6 +1972,7 @@ impl OmpRpcSession {
             &self.cancel_notify,
             &pure.destination,
             sink,
+            &self.prompt_dispatched,
         )
         .await
     }
@@ -2005,6 +1990,10 @@ impl Session for OmpRpcSession {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -2075,6 +2064,7 @@ impl Session for OmpRpcSession {
             return Err(Refused::from(Refusal::ConsentMissing));
         }
         self.cancel_requested.store(false, Ordering::Release);
+        self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
         let result = self.run_turn(pure, sink).await;
@@ -2089,7 +2079,12 @@ impl Session for OmpRpcSession {
         };
         let process = self.process.lock().await.take();
         let Some(process) = process else {
-            *self.cancel_complete.lock().await = Some(Err(error.code));
+            *self.cancel_complete.lock().await = Some(Err(Refused {
+                code: error.code,
+                message: error.message.clone(),
+                source: None,
+                prompt_dispatched: error.prompt_dispatched,
+            }));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
             return Err(error);
@@ -2111,9 +2106,19 @@ impl Session for OmpRpcSession {
         let cancelled = error.code == Refusal::Cancelled;
         let reclaim = ensure_reclaimed(proof);
         let cancel_result = match &reclaim {
-            Err(reclaim) => Err(reclaim.code),
+            Err(reclaim) => Err(Refused {
+                code: reclaim.code,
+                message: reclaim.message.clone(),
+                source: None,
+                prompt_dispatched: reclaim.prompt_dispatched || error.prompt_dispatched,
+            }),
             Ok(()) if cancelled => Ok(()),
-            Ok(()) => Err(error.code),
+            Ok(()) => Err(Refused {
+                code: error.code,
+                message: error.message.clone(),
+                source: None,
+                prompt_dispatched: error.prompt_dispatched,
+            }),
         };
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
@@ -2131,22 +2136,39 @@ impl Session for OmpRpcSession {
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refused::from(Refusal::InvalidInput));
         }
+        // omp RPC exposes no cancel request; cancellation retires the transport
+        // and the settled turn result carries the exact prompt_dispatched state.
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(result) = *self.cancel_complete.lock().await {
-                return result.map_err(Refused::from);
+            let stored = self
+                .cancel_complete
+                .lock()
+                .await
+                .as_ref()
+                .map(|result| match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                        prompt_dispatched: error.prompt_dispatched,
+                    }),
+                });
+            if let Some(result) = stored {
+                return result;
             }
+            let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
             if !self.active.load(Ordering::Acquire) {
                 return if self.closed.load(Ordering::Acquire) {
-                    Err(Refused::from(Refusal::HandleClosed))
+                    Err(Refused::from(Refusal::HandleClosed).with_prompt_dispatched(dispatched))
                 } else {
-                    Err(Refused::from(Refusal::Timeout))
+                    Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched))
                 };
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Refused::from(Refusal::Timeout));
+                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -2197,7 +2219,7 @@ mod tests {
     use super::{
         AbortObservation, Cleanup, FrameAssembler, LeaderExit, MAX_PENDING_CHUNKS,
         MAX_REASSEMBLED_BYTES, OmpRpcSession, ReclaimProof, ReclaimReason, TreeExit, decode_base64,
-        ensure_reclaimed, with_reclaim_verdict,
+        ensure_reclaimed, failed_response_error, with_reclaim_verdict,
     };
     use crate::{Refusal, RuntimeRegistry, Session, SessionHandle};
     use serde_json::json;
@@ -2216,11 +2238,13 @@ mod tests {
             active: AtomicBool::new(false),
             cancel_complete: Mutex::new(None),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
             turning: Mutex::new(()),
             process: Mutex::new(None),
             close_proof: Mutex::new(Some(proof)),
             extra_args: Vec::new(),
+            env: Vec::new(),
         }
     }
 
@@ -2280,11 +2304,12 @@ mod tests {
             base_url: "https://fixture.invalid".to_owned(),
         };
         let mut process =
-            super::OmpRpcSession::create_process_in(&verified, root.path(), &consent, &[])
+            super::OmpRpcSession::create_process_in(&verified, root.path(), &consent, &[], &[])
                 .await
                 .expect("spawn prompt fixture");
         let cancel_requested = AtomicBool::new(false);
         let cancel_notify = Notify::new();
+        let dispatched = AtomicBool::new(false);
         let mut sink = DiscardSink;
         let error = super::send_prompt(
             &mut process,
@@ -2294,6 +2319,7 @@ mod tests {
             &cancel_notify,
             &consent,
             &mut sink,
+            &dispatched,
         )
         .await
         .expect_err("failed prompt response must refuse");
@@ -2657,9 +2683,10 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "http://127.0.0.1:43117/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
-            .await
-            .expect("spawn");
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[], &[])
+                .await
+                .expect("spawn");
         assert!(
             !run_dir.join("fixture-scenario").exists(),
             "non-fixture spawn copied caller fixture scenario"
@@ -2872,9 +2899,10 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "https://api.stepfun.com/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
-            .await
-            .expect("spawn");
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[], &[])
+                .await
+                .expect("spawn");
         assert_eq!(
             std::fs::read_to_string(run_dir.join(".env")).expect(".env"),
             "NULL_PROMPT=true\n"
@@ -3051,6 +3079,7 @@ mod tests {
     async fn write_line_pre_write_failures_report_not_dispatched() {
         let cancel_requested = AtomicBool::new(false);
         let cancel_notify = Notify::new();
+        let dispatched = AtomicBool::new(false);
         let mut closed: Option<tokio::process::ChildStdin> = None;
         let error = super::write_line(
             &mut closed,
@@ -3058,7 +3087,7 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             &cancel_requested,
             &cancel_notify,
-            true,
+            Some(&dispatched),
         )
         .await
         .expect_err("closed stdin must refuse");
@@ -3081,7 +3110,7 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             &cancel_requested,
             &cancel_notify,
-            true,
+            Some(&dispatched),
         )
         .await
         .expect_err("cancel before write must refuse");
@@ -3095,6 +3124,7 @@ mod tests {
     async fn write_line_partial_body_timeout_reports_dispatched() {
         let cancel_requested = AtomicBool::new(false);
         let cancel_notify = Notify::new();
+        let dispatched = AtomicBool::new(false);
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", "sleep 5"])
             .stdin(std::process::Stdio::piped())
@@ -3110,7 +3140,7 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_millis(200),
             &cancel_requested,
             &cancel_notify,
-            true,
+            Some(&dispatched),
         )
         .await
         .expect_err("pipe-full body write must time out");
@@ -3120,5 +3150,66 @@ mod tests {
             "partial body prefix reached the pipe before the deadline"
         );
         let _ = child.kill().await;
+    }
+
+    #[test]
+    fn failed_responses_classify_actionable_errors_and_redact_detail() {
+        for (detail, expected) in [
+            (
+                "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config",
+                Refusal::RateLimited,
+            ),
+            (
+                concat!(
+                    "insufficient_quota for account=alice",
+                    "@",
+                    "example.invalid"
+                ),
+                Refusal::QuotaExceeded,
+            ),
+            (
+                "model_not_found for requested model",
+                Refusal::ModelNotFound,
+            ),
+            (
+                "maximum context length exceeded for prompt",
+                Refusal::ContextOverflow,
+            ),
+        ] {
+            let frame = json!({
+                "type": "response",
+                "success": false,
+                "error": detail
+            });
+            let refusal = failed_response_error(
+                frame.as_object().expect("frame object"),
+                "omp RPC command was not successful",
+            );
+            assert_eq!(refusal.code, expected, "{detail}");
+            assert!(!refusal.prompt_dispatched);
+            for forbidden in [
+                "sk-live-secret",
+                "/Users/private",
+                "API_KEY",
+                concat!("alice", "@", "example.invalid"),
+            ] {
+                assert!(
+                    !refusal.message.contains(forbidden),
+                    "leaked {forbidden}: {}",
+                    refusal.message
+                );
+            }
+        }
+        let generic = json!({
+            "type": "response",
+            "success": false,
+            "error": "opaque peer text"
+        });
+        let refusal = failed_response_error(
+            generic.as_object().expect("frame object"),
+            "omp RPC command was not successful",
+        );
+        assert_eq!(refusal.code, Refusal::ProtocolError);
+        assert_eq!(refusal.message, "omp RPC command was not successful");
     }
 }

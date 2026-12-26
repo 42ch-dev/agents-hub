@@ -10,25 +10,29 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::refusal::{upstream_refusal, upstream_refusal_for};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, Supervisor, TreeExit, TreeGuard, ensure_reclaimed,
 };
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, HostAuthStatus, McpServer, McpTransport, PermissionMode, ProbeReport,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, Usage,
+    ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
+    HostAuthStatus, McpServer, McpTransport, PermissionMode, ProbeReport, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, ToolCallStatus, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, Usage,
 };
 use async_trait::async_trait;
 use claude_codes::io::{
-    AssistantErrorKind, ContentDelta, ControlRequestPayload, ControlResponse, ResultSubtype,
-    StreamEvent, ToolPermissionRequest,
+    AssistantErrorKind, ClaudeInput, ContentDelta, ControlRequestPayload, ControlResponse,
+    ImageBlock, ImageSource, ImageSourceType, MediaType, ResultSubtype, StreamEvent, TextBlock,
+    ToolPermissionRequest,
 };
 use claude_codes::{
     AsyncClient, ClaudeCliBuilder, ClaudeOutput, CliFlag, ContentBlock, EffortLevel,
@@ -58,6 +62,7 @@ const SEALED_OPTIONS: &[&str] = &[
     "--include-partial-messages",
     "--json-schema",
     "--system-prompt",
+    "--max-turns",
 ];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
@@ -102,6 +107,109 @@ fn host_auth_unavailable() -> Refused {
     }
 }
 
+fn claude_error_code(error_type: &str, status: Option<u16>) -> Option<Refusal> {
+    match error_type {
+        "rate_limit_error" => Some(Refusal::RateLimited),
+        "not_found_error" => Some(Refusal::ModelNotFound),
+        _ if status == Some(429) => Some(Refusal::RateLimited),
+        _ => None,
+    }
+}
+
+fn claude_result_error_text(result: &claude_codes::io::ResultMessage) -> String {
+    let mut parts = Vec::new();
+    if let Some(text) = result.result.as_deref().filter(|text| !text.is_empty()) {
+        parts.push(text.to_owned());
+    }
+    for error in &result.errors {
+        if !error.is_empty() {
+            parts.push(error.clone());
+        }
+    }
+    if let Some(api_error) = result.api_error.as_deref().filter(|text| !text.is_empty()) {
+        parts.push(api_error.to_owned());
+    }
+    if let Some(api_error_type) = result
+        .api_error_type
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        parts.push(api_error_type.to_owned());
+    }
+    if parts.is_empty() {
+        parts.push(result.subtype.as_str().to_owned());
+    }
+    parts.join("; ")
+}
+
+fn mcp_tool_result_frame(result: &claude_codes::McpToolResultBlock) -> TurnFrame {
+    let output = match &result.content {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => String::new(),
+        content => serde_json::to_string(content).unwrap_or_default(),
+    };
+    TurnFrame::ToolCallUpdate {
+        id: result.tool_use_id.clone(),
+        output,
+        status: Some(if result.is_error == Some(true) {
+            ToolCallStatus::Failed
+        } else {
+            ToolCallStatus::Completed
+        }),
+        is_error: result.is_error,
+        exit_code: None,
+        diff: None,
+    }
+}
+
+fn apply_result_usage(state: &mut Option<Usage>, result: &claude_codes::io::ResultMessage) {
+    let had_usage = state.is_some();
+    let mut usage = state.take().unwrap_or_else(|| Usage::new(0, 0));
+    let mut reported_any = had_usage;
+    if let Some(reported) = &result.usage {
+        reported_any = true;
+        usage.input_tokens = u64::from(reported.input_tokens);
+        usage.output_tokens = u64::from(reported.output_tokens);
+        if reported.cache_read_input_tokens > 0 {
+            usage.cache_read_tokens = Some(u64::from(reported.cache_read_input_tokens));
+        }
+        if reported.cache_creation_input_tokens > 0 {
+            usage.cache_write_tokens = Some(u64::from(reported.cache_creation_input_tokens));
+        }
+        if let Some(thinking) = reported
+            .output_tokens_details
+            .as_ref()
+            .and_then(|details| details.thinking_tokens)
+            .filter(|tokens| *tokens > 0)
+        {
+            usage.reasoning_tokens = Some(thinking);
+        }
+        if let Some(last) = reported.iterations.last() {
+            let used = u64::from(last.input_tokens) + u64::from(last.output_tokens);
+            if used > 0 {
+                usage.context_window_used = Some(used);
+            }
+        }
+    }
+    if result.total_cost_usd > 0.0 {
+        reported_any = true;
+        usage.cost_usd = Some(result.total_cost_usd);
+    }
+    if let Some(size) = result.model_usage.as_ref().and_then(|models| {
+        models
+            .values()
+            .map(|entry| entry.context_window)
+            .filter(|window| *window > 0)
+            .max()
+    }) {
+        reported_any = true;
+        usage.context_window_size = Some(size);
+    }
+    if reported_any {
+        *state = Some(usage);
+    }
+}
+
 fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
     if servers.is_empty() {
         return Ok(None);
@@ -124,16 +232,30 @@ fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
                     env: (!env.is_empty()).then_some(env),
                 })
             }
-            McpTransport::Http { url } => {
+            McpTransport::Http {
+                url,
+                header_env_keys,
+            } => {
+                let headers: std::collections::HashMap<String, String> =
+                    crate::contracts::resolve_mcp_headers(header_env_keys)?
+                        .into_iter()
+                        .collect();
                 claude_codes::io::McpServerConfig::Http(claude_codes::io::McpHttpServerConfig {
                     url: url.clone(),
-                    headers: None,
+                    headers: (!headers.is_empty()).then_some(headers),
                 })
             }
-            McpTransport::Sse { url } => {
+            McpTransport::Sse {
+                url,
+                header_env_keys,
+            } => {
+                let headers: std::collections::HashMap<String, String> =
+                    crate::contracts::resolve_mcp_headers(header_env_keys)?
+                        .into_iter()
+                        .collect();
                 claude_codes::io::McpServerConfig::Sse(claude_codes::io::McpSseServerConfig {
                     url: url.clone(),
-                    headers: None,
+                    headers: (!headers.is_empty()).then_some(headers),
                 })
             }
         };
@@ -194,27 +316,14 @@ fn write_private_mcp_config_in(
     current_dir: Option<&Path>,
     contents: &str,
 ) -> Result<McpConfigGuard, Refused> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let base = resolve_config_base(temp_dir, current_dir)?;
-    let mut dir = None;
-    for _ in 0..100 {
-        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        let candidate = base.join(format!("claude-mcp-{}-{nonce}", std::process::id()));
-        match crate::catalog::create_private_dir(&candidate) {
-            Ok(()) => {
-                dir = Some(candidate);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
-        }
-    }
-    let dir = dir.ok_or_else(|| Refused {
-        code: Refusal::Internal,
-        message: "claude MCP config directory cannot be created".to_owned(),
-        source: None,
-        prompt_dispatched: false,
-    })?;
+    let dir =
+        crate::driver_io::create_private_temp_dir_in(&base, "claude-mcp").map_err(|_| Refused {
+            code: Refusal::Internal,
+            message: "claude MCP config directory cannot be created".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        })?;
     let file = dir.join("mcp.json");
     let cli_path = match file.to_str() {
         Some(path) => path.to_owned(),
@@ -298,6 +407,8 @@ struct LaunchConfig<'a> {
     mcp_config_guard: Option<McpConfigGuard>,
     json_schema: Option<&'a str>,
     system_prompt: Option<&'a str>,
+    max_turns: Option<u32>,
+    env: &'a [(String, String)],
     enable_permission_routing: bool,
     enable_partial_messages: bool,
 }
@@ -338,6 +449,17 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
     }
     if let Some(system_prompt) = config.system_prompt {
         command.args(CliFlag::SystemPrompt(system_prompt.to_owned()).to_args());
+    }
+    if let Some(max_turns) = config.max_turns {
+        command.arg("--max-turns").arg(max_turns.to_string());
+    }
+    if !config.env.is_empty() {
+        command.envs(
+            config
+                .env
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
     }
     // The SDK stores piped stderr without draining it.
     command.stderr(Stdio::null());
@@ -459,6 +581,22 @@ impl Driver for ClaudeDriver {
         true
     }
 
+    fn supports_instructions(&self) -> bool {
+        true
+    }
+
+    fn supports_max_turns(&self) -> bool {
+        true
+    }
+
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
+    fn supports_multimodal(&self) -> bool {
+        true
+    }
+
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
@@ -502,6 +640,8 @@ impl Driver for ClaudeDriver {
             mcp_config_guard: None,
             json_schema: None,
             system_prompt: None,
+            max_turns: None,
+            env: &[],
             enable_permission_routing: false,
             enable_partial_messages: false,
         })
@@ -575,6 +715,15 @@ impl Driver for ClaudeDriver {
         if !cwd.is_dir() {
             return Err(Refusal::InvalidInput.into());
         }
+        let observed = Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            mcp_injection: options.profile == SessionProfile::Agentic
+                && !options.mcp_servers.is_empty(),
+            resume: options.resume.is_some(),
+        };
+        let capabilities = support_levels().narrowed(&observed).to_capabilities();
         let model = match options.model.as_ref() {
             Some(selection) => Some(validate_model_id(&selection.model_id)?.to_owned()),
             None => None,
@@ -599,7 +748,9 @@ impl Driver for ClaudeDriver {
                     mcp_config_path,
                     mcp_config_guard,
                     json_schema: None,
-                    system_prompt: None,
+                    system_prompt: options.instructions.as_deref(),
+                    max_turns: options.max_turns,
+                    env: &options.env,
                     enable_permission_routing: true,
                     enable_partial_messages: true,
                 })
@@ -619,12 +770,14 @@ impl Driver for ClaudeDriver {
             mcp_config_guard: AsyncMutex::new(mcp_config_guard),
             profile: options.profile,
             permission_mode: options.permission_mode,
+            approval_handler: options.approval_handler,
             executable: verified.canonical.clone(),
             cwd,
             model,
             effort,
             handle: SessionHandle::mint(),
-            capabilities: self.declared(),
+            capabilities,
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -672,7 +825,7 @@ fn permission_response(
 ) -> ControlResponse {
     match mode {
         PermissionMode::AllowAll => request.allow(request_id),
-        PermissionMode::DenyAll | PermissionMode::Default => {
+        PermissionMode::DenyAll | PermissionMode::Default | PermissionMode::Interactive => {
             request.deny("denied by session permission policy", request_id)
         }
     }
@@ -715,17 +868,31 @@ fn process_output(
                     _ => {}
                 },
                 StreamEvent::Error(err) => {
-                    if err.error.get("type").and_then(serde_json::Value::as_str)
-                        == Some("authentication_error")
-                    {
+                    let error_type = err
+                        .error
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if error_type == "authentication_error" {
                         return Err(host_auth_unavailable());
                     }
-                    return Err(Refused {
-                        code: Refusal::ProtocolError,
-                        message: "claude protocol failed".to_owned(),
-                        source: None,
-                        prompt_dispatched: false,
-                    });
+                    let message = err
+                        .error
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let raw = match (error_type.is_empty(), message.is_empty()) {
+                        (false, false) => format!("{error_type} {message}"),
+                        (false, true) => error_type.to_owned(),
+                        (true, false) => message.to_owned(),
+                        (true, true) => String::new(),
+                    };
+                    return Err(upstream_refusal_for(
+                        claude_error_code(error_type, None).unwrap_or(Refusal::ProtocolError),
+                        Refusal::ProtocolError,
+                        "claude protocol failed",
+                        &raw,
+                    ));
                 }
                 _ => {}
             }
@@ -742,6 +909,14 @@ fn process_output(
                 state.usage = Some(Usage {
                     input_tokens: u64::from(reported.input_tokens),
                     output_tokens: u64::from(reported.output_tokens),
+                    cache_read_tokens: (reported.cache_read_input_tokens > 0)
+                        .then(|| u64::from(reported.cache_read_input_tokens)),
+                    cache_write_tokens: (reported.cache_creation_input_tokens > 0)
+                        .then(|| u64::from(reported.cache_creation_input_tokens)),
+                    reasoning_tokens: None,
+                    cost_usd: None,
+                    context_window_used: None,
+                    context_window_size: None,
                 });
             }
             for block in &message.message.content {
@@ -772,6 +947,14 @@ fn process_output(
                         name: tool.name.clone(),
                         input: tool.input.clone(),
                     })?,
+                    ContentBlock::McpToolUse(tool) => sink.push(TurnFrame::ToolCall {
+                        id: tool.id.clone(),
+                        name: tool.name.clone(),
+                        input: tool.input.clone(),
+                    })?,
+                    ContentBlock::McpToolResult(result) => {
+                        sink.push(mcp_tool_result_frame(result))?;
+                    }
                     _ => {}
                 }
             }
@@ -779,18 +962,32 @@ fn process_output(
         }
         ClaudeOutput::User(message) => {
             for block in &message.message.content {
-                if let ContentBlock::ToolResult(result) = block {
-                    let output = match &result.content {
-                        Some(ToolResultContent::Text(text)) => text.clone(),
-                        Some(ToolResultContent::Structured(blocks)) => {
-                            serde_json::Value::Array(blocks.clone()).to_string()
-                        }
-                        None => String::new(),
-                    };
-                    sink.push(TurnFrame::ToolCallUpdate {
-                        id: result.tool_use_id.clone(),
-                        output,
-                    })?;
+                match block {
+                    ContentBlock::ToolResult(result) => {
+                        let output = match &result.content {
+                            Some(ToolResultContent::Text(text)) => text.clone(),
+                            Some(ToolResultContent::Structured(blocks)) => {
+                                serde_json::Value::Array(blocks.clone()).to_string()
+                            }
+                            None => String::new(),
+                        };
+                        sink.push(TurnFrame::ToolCallUpdate {
+                            id: result.tool_use_id.clone(),
+                            output,
+                            status: Some(if result.is_error == Some(true) {
+                                ToolCallStatus::Failed
+                            } else {
+                                ToolCallStatus::Completed
+                            }),
+                            is_error: result.is_error,
+                            exit_code: None,
+                            diff: None,
+                        })?;
+                    }
+                    ContentBlock::McpToolResult(result) => {
+                        sink.push(mcp_tool_result_frame(result))?;
+                    }
+                    _ => {}
                 }
             }
             Ok(ProcessAction::Continue)
@@ -816,12 +1013,7 @@ fn process_output(
             }
         }
         ClaudeOutput::Result(result) => {
-            if let Some(reported) = &result.usage {
-                state.usage = Some(Usage {
-                    input_tokens: u64::from(reported.input_tokens),
-                    output_tokens: u64::from(reported.output_tokens),
-                });
-            }
+            apply_result_usage(&mut state.usage, &result);
             if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
                 if state.is_structured_shot {
                     let Some(value) = result.structured_output else {
@@ -858,14 +1050,35 @@ fn process_output(
                     prompt_dispatched: false,
                 })
             } else {
-                Err(Refusal::ProtocolError.into())
+                let raw = claude_result_error_text(&result);
+                let structured = claude_error_code(
+                    result.api_error_type.as_deref().unwrap_or(""),
+                    result.api_error_status,
+                );
+                Err(upstream_refusal_for(
+                    structured.unwrap_or(Refusal::ProtocolError),
+                    Refusal::ProtocolError,
+                    "claude protocol failed",
+                    &raw,
+                ))
             }
         }
         ClaudeOutput::Error(error) => {
             if error.is_authentication_error() {
                 Err(host_auth_unavailable())
             } else {
-                Err(Refusal::ProtocolError.into())
+                let raw = format!(
+                    "{} {}",
+                    error.error.error_type.as_str(),
+                    error.error.message
+                );
+                Err(upstream_refusal_for(
+                    claude_error_code(error.error.error_type.as_str(), None)
+                        .unwrap_or(Refusal::ProtocolError),
+                    Refusal::ProtocolError,
+                    "claude protocol failed",
+                    &raw,
+                ))
             }
         }
         _ => Ok(ProcessAction::Continue),
@@ -878,6 +1091,56 @@ struct TurnConfig {
     is_structured_shot: bool,
 }
 
+fn claude_approval_request(request: &ToolPermissionRequest, request_id: &str) -> ApprovalRequest {
+    let kind = match request.tool_name.as_str() {
+        "Bash" => ApprovalKind::CommandExecution,
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => ApprovalKind::FileChange,
+        _ => ApprovalKind::ToolCall,
+    };
+    let title = format!("Claude tool permission: {}", request.tool_name);
+    ApprovalRequest::new(request_id.to_owned(), kind, title)
+        .with_detail(Some(serde_json::json!({
+            "toolName": request.tool_name,
+            "input": request.input,
+            "toolUseId": request.tool_use_id,
+        })))
+        .with_options(vec![
+            ApprovalOption::new("allow-once", "Allow once", ApprovalDecision::AllowOnce),
+            ApprovalOption::new(
+                "allow-always",
+                "Allow always",
+                ApprovalDecision::AllowAlways,
+            ),
+            ApprovalOption::new("deny-once", "Deny once", ApprovalDecision::DenyOnce),
+            ApprovalOption::new("deny-always", "Deny always", ApprovalDecision::DenyAlways),
+        ])
+}
+
+async fn interactive_permission_response(
+    request: &ToolPermissionRequest,
+    request_id: &str,
+    handler: Option<&dyn ApprovalHandler>,
+) -> ControlResponse {
+    let Some(handler) = handler else {
+        return request.deny("denied by session permission policy", request_id);
+    };
+    match handler
+        .approve(claude_approval_request(request, request_id))
+        .await
+    {
+        Ok(ApprovalDecision::AllowOnce) => request.allow(request_id),
+        Ok(ApprovalDecision::AllowAlways) => request
+            .allow_and_remember_suggestion(request_id)
+            .unwrap_or_else(|| request.allow(request_id)),
+        Ok(ApprovalDecision::Cancel) => {
+            request.deny_and_stop("cancelled by approval handler", request_id)
+        }
+        Ok(_) => request.deny("denied by approval handler", request_id),
+        Err(_) => request.deny("denied by session permission policy", request_id),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drain_stream(
     client: &mut AsyncClient,
     config: TurnConfig,
@@ -886,6 +1149,8 @@ async fn drain_stream(
     cancel_notify: &Notify,
     closed: &AtomicBool,
     close_notify: &Notify,
+    session_id: &StdMutex<Option<String>>,
+    approval_handler: Option<&dyn ApprovalHandler>,
 ) -> StreamPhase {
     let mut state = TurnState {
         is_structured_shot: config.is_structured_shot,
@@ -919,16 +1184,42 @@ async fn drain_stream(
             next = client.receive() => next,
         };
         match next {
-            Ok(output) => match process_output(output, config.permission_mode, sink, &mut state) {
-                Ok(ProcessAction::Done(outcome)) => return StreamPhase::Done(Ok(outcome)),
-                Ok(ProcessAction::Continue) => {}
-                Ok(ProcessAction::RespondControl(response)) => {
+            Ok(output) => {
+                if let Some(id) = output.session_id()
+                    && crate::acp_agent::validate_resume(id).is_ok()
+                    && let Ok(mut slot) = session_id.lock()
+                {
+                    *slot = Some(id.to_owned());
+                }
+                if let ClaudeOutput::ControlRequest(req) = &output
+                    && let ControlRequestPayload::CanUseTool(perm_req) = &req.request
+                    && config.permission_mode == PermissionMode::Interactive
+                {
+                    if perm_req.non_blocking == Some(true) {
+                        continue;
+                    }
+                    let response = interactive_permission_response(
+                        perm_req,
+                        &req.request_id,
+                        approval_handler,
+                    )
+                    .await;
                     if let Err(error) = client.send_control_response(response).await {
                         return StreamPhase::Done(Err(sdk_error(error)));
                     }
+                    continue;
                 }
-                Err(error) => return StreamPhase::Done(Err(error)),
-            },
+                match process_output(output, config.permission_mode, sink, &mut state) {
+                    Ok(ProcessAction::Done(outcome)) => return StreamPhase::Done(Ok(outcome)),
+                    Ok(ProcessAction::Continue) => {}
+                    Ok(ProcessAction::RespondControl(response)) => {
+                        if let Err(error) = client.send_control_response(response).await {
+                            return StreamPhase::Done(Err(sdk_error(error)));
+                        }
+                    }
+                    Err(error) => return StreamPhase::Done(Err(error)),
+                }
+            }
             Err(error) => return StreamPhase::Done(Err(sdk_error(error))),
         }
     }
@@ -1002,20 +1293,28 @@ async fn probe_protocol_evidence(client: &mut AsyncClient) -> Result<(), Refused
 }
 
 pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
-    let code = match &error {
-        ClaudeError::BinaryNotFound { .. } => Refusal::NotInstalled,
-        ClaudeError::Timeout => Refusal::Timeout,
-        _ => Refusal::ProtocolError,
-    };
-    Refused {
-        code,
-        message: match code {
-            Refusal::NotInstalled => "claude runtime is not installed".to_owned(),
-            Refusal::Timeout => "claude protocol deadline elapsed".to_owned(),
-            _ => "claude protocol failed".to_owned(),
+    match &error {
+        ClaudeError::BinaryNotFound { .. } => Refused {
+            code: Refusal::NotInstalled,
+            message: "claude runtime is not installed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
         },
-        source: None,
-        prompt_dispatched: false,
+        ClaudeError::Timeout => Refused {
+            code: Refusal::Timeout,
+            message: "claude protocol deadline elapsed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
+        ClaudeError::Protocol(message) | ClaudeError::Unknown(message) => {
+            upstream_refusal(Refusal::ProtocolError, "claude protocol failed", message)
+        }
+        _ => Refused {
+            code: Refusal::ProtocolError,
+            message: "claude protocol failed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
     }
 }
 
@@ -1027,12 +1326,14 @@ pub struct ClaudeSession {
     mcp_config_guard: AsyncMutex<Option<McpConfigGuard>>,
     profile: SessionProfile,
     permission_mode: PermissionMode,
+    approval_handler: Option<Arc<dyn ApprovalHandler>>,
     executable: PathBuf,
     cwd: PathBuf,
     model: Option<String>,
     effort: Option<EffortLevel>,
     handle: SessionHandle,
     capabilities: Capabilities,
+    session_id: StdMutex<Option<String>>,
     closed: AtomicBool,
     active_turn: AtomicBool,
     cancel_requested: AtomicBool,
@@ -1052,7 +1353,7 @@ impl ClaudeSession {
 
     async fn run_turn(
         &self,
-        prompt: &str,
+        prompt: ClaudePrompt,
         is_structured_shot: bool,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
@@ -1062,22 +1363,45 @@ impl ClaudeSession {
         };
         let closed = {
             self.prompt_dispatched.store(true, Ordering::Release);
-            let query = client.query_stream(prompt);
-            tokio::pin!(query);
-            tokio::select! {
-                biased;
-                () = async {
-                    loop {
-                        self.close_notify.notified().await;
-                        if self.closed.load(Ordering::Acquire) {
-                            break;
+            let close_wait = async {
+                loop {
+                    self.close_notify.notified().await;
+                    if self.closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            };
+            match prompt {
+                ClaudePrompt::Text(prompt) => {
+                    let query = client.query_stream(&prompt);
+                    tokio::pin!(query);
+                    tokio::select! {
+                        biased;
+                        () = close_wait => true,
+                        result = &mut query => {
+                            result
+                                .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
+                            false
                         }
                     }
-                } => true,
-                result = &mut query => {
-                    result
-                        .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
-                    false
+                }
+                ClaudePrompt::Blocks(blocks) => {
+                    let send = async {
+                        let input = claude_input(blocks)?;
+                        client
+                            .send(&input)
+                            .await
+                            .map_err(|error| sdk_error(error).with_prompt_dispatched(true))
+                    };
+                    tokio::pin!(send);
+                    tokio::select! {
+                        biased;
+                        () = close_wait => true,
+                        result = &mut send => {
+                            result?;
+                            false
+                        }
+                    }
                 }
             }
         };
@@ -1095,6 +1419,8 @@ impl ClaudeSession {
             &self.cancel_notify,
             &self.closed,
             &self.close_notify,
+            &self.session_id,
+            self.approval_handler.as_deref(),
         )
         .await;
         match phase {
@@ -1141,6 +1467,61 @@ impl ClaudeSession {
     }
 }
 
+enum ClaudePrompt {
+    Text(String),
+    Blocks(Vec<ContentBlock>),
+}
+
+fn claude_content_blocks(content: Vec<crate::ContentBlock>) -> Result<Vec<ContentBlock>, Refused> {
+    content
+        .into_iter()
+        .map(|block| match block {
+            crate::ContentBlock::Text { text } => Ok(ContentBlock::Text(TextBlock {
+                text,
+                citations: Vec::new(),
+            })),
+            crate::ContentBlock::ImageBase64 { media_type, data } => {
+                claude_image_block(data, &media_type)
+            }
+            crate::ContentBlock::ImagePath { path } => {
+                let (media_type, data) = crate::contracts::load_image_block(&path)?;
+                claude_image_block(data, &media_type)
+            }
+            crate::ContentBlock::FileRef { .. } => Err(Refused::new(
+                Refusal::Unsupported,
+                "claude input does not accept file references",
+            )),
+        })
+        .collect()
+}
+
+fn claude_image_block(data: String, media_type: &str) -> Result<ContentBlock, Refused> {
+    let parsed = MediaType::from(media_type);
+    if matches!(parsed, MediaType::Unknown(_)) {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "claude image media type is not supported",
+        ));
+    }
+    Ok(ContentBlock::Image(ImageBlock {
+        source: ImageSource {
+            source_type: ImageSourceType::Base64,
+            media_type: parsed,
+            data,
+        },
+    }))
+}
+
+fn claude_input(blocks: Vec<ContentBlock>) -> Result<ClaudeInput, Refused> {
+    let content = serde_json::to_value(&blocks)
+        .map_err(|_| Refused::new(Refusal::InvalidInput, "claude content blocks are invalid"))?;
+    serde_json::from_value(serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": content},
+    }))
+    .map_err(|_| Refused::new(Refusal::InvalidInput, "claude content blocks are invalid"))
+}
+
 #[async_trait]
 impl Session for ClaudeSession {
     fn id(&self) -> SessionHandle {
@@ -1149,6 +1530,17 @@ impl Session for ClaudeSession {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    fn resume_token(&self) -> Option<String> {
+        self.session_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
@@ -1172,7 +1564,14 @@ impl Session for ClaudeSession {
         }
         self.prompt_dispatched.store(false, Ordering::Release);
         let (prompt, schema_json, instructions) = match (self.profile, request) {
-            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (prompt, None, None),
+            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => {
+                (ClaudePrompt::Text(prompt), None, None)
+            }
+            (SessionProfile::Agentic, TurnRequest::Multimodal { content }) => (
+                ClaudePrompt::Blocks(claude_content_blocks(content)?),
+                None,
+                None,
+            ),
             (SessionProfile::StructuredShot, TurnRequest::StructuredShot(task)) => {
                 let schema_json =
                     serde_json::to_string(&task.output_schema).map_err(|_| Refused {
@@ -1181,7 +1580,11 @@ impl Session for ClaudeSession {
                         source: None,
                         prompt_dispatched: false,
                     })?;
-                (task.prompt, Some(schema_json), task.instructions)
+                (
+                    ClaudePrompt::Text(task.prompt),
+                    Some(schema_json),
+                    task.instructions,
+                )
             }
             _ => return Err(Refusal::Unsupported.into()),
         };
@@ -1197,6 +1600,8 @@ impl Session for ClaudeSession {
                 mcp_config_guard: None,
                 json_schema: Some(schema_json),
                 system_prompt: instructions.as_deref(),
+                max_turns: None,
+                env: &[],
                 enable_permission_routing: true,
                 enable_partial_messages: true,
             })
@@ -1223,7 +1628,7 @@ impl Session for ClaudeSession {
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
-        let result = self.run_turn(&prompt, is_structured_shot, sink).await;
+        let result = self.run_turn(prompt, is_structured_shot, sink).await;
         let was_cancelled = self.cancel_requested.load(Ordering::Acquire);
         match result {
             Ok(outcome) => {
@@ -1425,6 +1830,8 @@ mod tests {
             mcp_config_guard: Some(guard),
             json_schema: None,
             system_prompt: None,
+            max_turns: None,
+            env: &[],
             enable_permission_routing: true,
             enable_partial_messages: true,
         })
@@ -1591,12 +1998,14 @@ mod tests {
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1638,6 +2047,7 @@ mod tests {
                 usage: Some(Usage {
                     input_tokens: 11,
                     output_tokens: 7,
+                    ..
                 }),
             })
         ));
@@ -1684,6 +2094,8 @@ exec sleep 15
             mcp_config_guard: None,
             json_schema: None,
             system_prompt: None,
+            max_turns: None,
+            env: &[],
             enable_permission_routing: true,
             enable_partial_messages: true,
         })
@@ -1695,12 +2107,14 @@ exec sleep 15
             mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
             profile: SessionProfile::Agentic,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: verified.canonical.clone(),
             cwd: root.path().to_path_buf(),
             model: None,
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1732,12 +2146,14 @@ exec sleep 15
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::Agentic,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(true),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1847,12 +2263,14 @@ exec sleep 15
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: verified.canonical.clone(),
             cwd: root.path().to_path_buf(),
             model: None,
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1906,12 +2324,14 @@ exec sleep 15
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1941,12 +2361,14 @@ exec sleep 15
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),

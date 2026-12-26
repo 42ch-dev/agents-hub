@@ -1,6 +1,7 @@
 //! Execution profiles and the asynchronous headless-driver boundary.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -261,6 +262,163 @@ impl PureReasoning {
     }
 }
 
+/// Sandbox policy requested for an agentic session.
+///
+/// Drivers map this honestly onto their native sandbox controls or refuse
+/// when they cannot enforce it; `HostDefault` leaves the host configuration
+/// untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SandboxPolicy {
+    /// Use the host's configured sandbox behavior.
+    #[default]
+    HostDefault,
+    /// Restrict writes to the host's read-only surface.
+    ReadOnly,
+    /// Allow writes confined to the session workspace.
+    WorkspaceWrite,
+    /// Allow unrestricted filesystem and network access.
+    FullAccess,
+}
+
+/// Semantic kind of an interactive approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ApprovalKind {
+    /// A tool invocation request.
+    ToolCall,
+    /// A shell command execution request.
+    CommandExecution,
+    /// A file change or patch application request.
+    FileChange,
+    /// A permissions-profile grant request.
+    Permissions,
+    /// A request for free-form user input.
+    UserInput,
+    /// A protocol-specific approval request not covered above.
+    Other,
+}
+
+/// The decision an [`ApprovalHandler`] returns for an approval request.
+///
+/// A missing handler, a handler error, or [`ApprovalDecision::Cancel`] is
+/// fail-closed: drivers must deny or cancel the request rather than allow it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ApprovalDecision {
+    /// Allow this single request.
+    AllowOnce,
+    /// Allow this and matching future requests.
+    AllowAlways,
+    /// Deny this single request.
+    DenyOnce,
+    /// Deny this and matching future requests.
+    DenyAlways,
+    /// Cancel the request or the active turn.
+    Cancel,
+    /// Supply human-entered input for a [`ApprovalKind::UserInput`] request.
+    UserInput {
+        /// Text entered by the operator.
+        text: String,
+    },
+}
+
+/// One selectable option offered for an approval request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ApprovalOption {
+    /// Protocol option identifier echoed back to the harness when selected.
+    pub id: String,
+    /// Human-readable label presented to the operator.
+    pub label: String,
+    /// Decision semantics of this option; options carry an allow or deny
+    /// decision, while `Cancel` and `UserInput` are handler-only responses.
+    pub decision: ApprovalDecision,
+}
+
+impl ApprovalOption {
+    /// Creates one selectable approval option.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        decision: ApprovalDecision,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            decision,
+        }
+    }
+}
+
+/// One interactive approval request routed to an [`ApprovalHandler`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ApprovalRequest {
+    /// Protocol or harness identifier for this request.
+    pub id: String,
+    /// Semantic kind of action being approved.
+    pub kind: ApprovalKind,
+    /// Human-readable summary of the requested action.
+    pub title: String,
+    /// Optional structured detail describing the action.
+    #[serde(default)]
+    pub detail: Option<serde_json::Value>,
+    /// Selectable options offered by the harness; empty when the protocol
+    /// offers no explicit choices.
+    #[serde(default)]
+    pub options: Vec<ApprovalOption>,
+}
+
+impl ApprovalRequest {
+    /// Creates one interactive approval request with no detail or options.
+    #[must_use]
+    pub fn new(id: impl Into<String>, kind: ApprovalKind, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            title: title.into(),
+            detail: None,
+            options: Vec::new(),
+        }
+    }
+
+    /// Replaces the optional structured detail.
+    #[must_use]
+    pub fn with_detail(mut self, detail: Option<serde_json::Value>) -> Self {
+        self.detail = detail;
+        self
+    }
+
+    /// Replaces the selectable options.
+    #[must_use]
+    pub fn with_options(mut self, options: Vec<ApprovalOption>) -> Self {
+        self.options = options;
+        self
+    }
+}
+
+/// Decides interactive approval requests for sessions opened with
+/// [`PermissionMode::Interactive`].
+///
+/// Handlers are invoked from the driver turn loop. Returning an error or
+/// [`ApprovalDecision::Cancel`] is fail-closed and must never allow the
+/// requested action.
+#[async_trait]
+pub trait ApprovalHandler: Send + Sync {
+    /// Decides one approval request.
+    ///
+    /// # Errors
+    ///
+    /// Returning a refusal fails closed: the driver denies or cancels the
+    /// request instead of allowing it.
+    async fn approve(&self, request: ApprovalRequest) -> Result<ApprovalDecision, Refused>;
+}
+
 /// Static permission mode for a driver session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -280,6 +438,12 @@ pub enum PermissionMode {
     /// `AllowAll`; only `AllowAll` accepts. Drivers without permission routing
     /// preserve their host/SDK default behavior.
     Default,
+    /// Route every permission request to the session's [`ApprovalHandler`].
+    ///
+    /// Fail-closed: a missing handler, a handler error, or a cancel decision
+    /// denies the request. Drivers without `permission_policy` refuse
+    /// `Interactive` before spawn.
+    Interactive,
 }
 
 /// The calling mode a session is admitted for.
@@ -364,7 +528,9 @@ impl From<SessionProfile> for String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ModelSelection {
-    /// Provider identifier; the runtime default applies when absent.
+    /// Provider identifier; the runtime default applies when absent. Pi-RPC
+    /// requires an explicit provider, while ACP accepts it as catalog-selection
+    /// metadata and routes by the exact `model_id` value.
     pub provider: Option<String>,
     /// Exact model identifier.
     pub model_id: String,
@@ -425,10 +591,42 @@ pub enum McpTransport {
         args: Vec<String>,
         env_keys: Vec<String>,
     },
-    /// A remote MCP endpoint.
-    Http { url: String },
+    /// A remote MCP endpoint. `header_env_keys` names hub-process environment
+    /// variables whose values are sent as HTTP headers at spawn; each variable
+    /// name becomes the header name with `_` replaced by `-`. The transport
+    /// carries only variable names, never plaintext values.
+    Http {
+        url: String,
+        header_env_keys: Vec<String>,
+    },
     /// A remote MCP endpoint over SSE.
-    Sse { url: String },
+    Sse {
+        url: String,
+        header_env_keys: Vec<String>,
+    },
+}
+
+#[cfg(any(feature = "acp", feature = "claude"))]
+pub(crate) fn mcp_header_name(env_key: &str) -> String {
+    env_key.replace('_', "-")
+}
+
+#[cfg(any(feature = "acp", feature = "claude"))]
+pub(crate) fn resolve_mcp_headers(env_keys: &[String]) -> Result<Vec<(String, String)>, Refused> {
+    let mut headers = Vec::new();
+    for key in env_keys {
+        let Ok(value) = std::env::var(key) else {
+            continue;
+        };
+        if value.is_empty() || !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "MCP header environment value is invalid",
+            ));
+        }
+        headers.push((mcp_header_name(key), value));
+    }
+    Ok(headers)
 }
 
 /// One MCP server requested for an agentic session.
@@ -523,6 +721,178 @@ impl StructuredShotTask {
     }
 }
 
+/// One input block for an agentic request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ContentBlock {
+    /// Plain UTF-8 text.
+    Text {
+        /// Text content.
+        text: String,
+    },
+    /// Base64-encoded image bytes.
+    ImageBase64 {
+        /// MIME media type, for example `image/png`.
+        media_type: String,
+        /// Base64-encoded image bytes.
+        data: String,
+    },
+    /// An image referenced by a local file path.
+    ImagePath {
+        /// Path to the image file.
+        path: String,
+    },
+    /// A file reference attached to the request.
+    FileRef {
+        /// Path to the referenced file.
+        path: String,
+        /// Optional MIME type of the referenced file.
+        #[serde(default)]
+        mime_type: Option<String>,
+    },
+}
+
+impl ContentBlock {
+    /// Creates a plain-text block.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+
+    /// Creates a base64-encoded image block.
+    #[must_use]
+    pub fn image_base64(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self::ImageBase64 {
+            media_type: media_type.into(),
+            data: data.into(),
+        }
+    }
+
+    /// Creates an image block referencing a local file path.
+    #[must_use]
+    pub fn image_path(path: impl Into<String>) -> Self {
+        Self::ImagePath { path: path.into() }
+    }
+
+    /// Creates a file-reference block.
+    #[must_use]
+    pub fn file_ref(path: impl Into<String>, mime_type: Option<String>) -> Self {
+        Self::FileRef {
+            path: path.into(),
+            mime_type,
+        }
+    }
+
+    /// Returns the text when this block is plain text.
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this block is plain text.
+    #[must_use]
+    pub fn is_text(&self) -> bool {
+        self.as_text().is_some()
+    }
+
+    /// Joins the text of a sequence of plain-text blocks; returns `None` when
+    /// any block is not plain text.
+    #[must_use]
+    pub fn plain_text(blocks: &[Self]) -> Option<String> {
+        let mut text = String::new();
+        for block in blocks {
+            text.push_str(block.as_text()?);
+        }
+        Some(text)
+    }
+}
+
+impl From<String> for ContentBlock {
+    fn from(text: String) -> Self {
+        Self::Text { text }
+    }
+}
+
+impl From<&str> for ContentBlock {
+    fn from(text: &str) -> Self {
+        Self::Text {
+            text: text.to_owned(),
+        }
+    }
+}
+
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes bytes as canonical padded base64 for native image blocks that carry
+/// encoded data.
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = chunk.get(1).map_or(0, |byte| u32::from(*byte));
+        let third = chunk.get(2).map_or(0, |byte| u32::from(*byte));
+        let triple = (first << 16) | (second << 8) | third;
+        out.push(BASE64_TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Detects the image media type supported by native multimodal image blocks.
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
+pub(crate) fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Maximum local image file size loaded into a native image block (32 MiB).
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
+const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Reads a local image path into `(media_type, base64_data)` for drivers whose
+/// native image blocks accept only encoded data.
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
+pub(crate) fn load_image_block(path: &str) -> Result<(String, String), Refused> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| Refused::new(Refusal::InvalidInput, "image path could not be read"))?;
+    if metadata.len() > MAX_IMAGE_BYTES {
+        return Err(Refused::new(
+            Refusal::InvalidInput,
+            "image path exceeds the 32 MiB size limit",
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|_| Refused::new(Refusal::InvalidInput, "image path could not be read"))?;
+    let media_type = detect_image_media_type(&bytes)
+        .ok_or_else(|| Refused::new(Refusal::Unsupported, "image type is not supported"))?;
+    Ok((media_type.to_owned(), encode_base64(&bytes)))
+}
+
 /// A request that starts exactly one turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -531,8 +901,62 @@ pub enum TurnRequest {
     PureReasoning(PureReasoning),
     /// An agentic prompt using the session's permission mode.
     Agentic { prompt: String },
+    /// An agentic prompt carrying ordered content blocks using the session's
+    /// permission mode.
+    Multimodal { content: Vec<ContentBlock> },
     /// A stateless structured task.
     StructuredShot(StructuredShotTask),
+}
+
+impl TurnRequest {
+    /// Builds a plain-text agentic request.
+    #[must_use]
+    pub fn agentic(prompt: impl Into<String>) -> Self {
+        Self::Agentic {
+            prompt: prompt.into(),
+        }
+    }
+
+    /// Builds an agentic request from ordered content blocks.
+    #[must_use]
+    pub fn multimodal(blocks: impl IntoIterator<Item = ContentBlock>) -> Self {
+        Self::Multimodal {
+            content: blocks.into_iter().collect(),
+        }
+    }
+
+    /// Returns the content blocks of an agentic request; plain-text agentic
+    /// requests normalize to a single text block.
+    #[must_use]
+    pub fn into_content_blocks(self) -> Option<Vec<ContentBlock>> {
+        match self {
+            Self::Agentic { prompt } => Some(vec![ContentBlock::Text { text: prompt }]),
+            Self::Multimodal { content } => Some(content),
+            Self::PureReasoning(_) | Self::StructuredShot(_) => None,
+        }
+    }
+
+    /// Returns the joined text when every block of an agentic request is text.
+    #[must_use]
+    pub fn plain_prompt(self) -> Option<String> {
+        self.into_content_blocks()
+            .and_then(|blocks| ContentBlock::plain_text(&blocks))
+    }
+}
+
+/// Lifecycle status of a tool call reported by a harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolCallStatus {
+    /// The call has been accepted but not started.
+    Pending,
+    /// The call is executing.
+    Running,
+    /// The call completed successfully.
+    Completed,
+    /// The call failed.
+    Failed,
 }
 
 /// One streamed frame emitted during a turn.
@@ -559,9 +983,26 @@ pub enum TurnFrame {
         id: String,
         /// New tool output.
         output: String,
+        /// Optional lifecycle status of the call.
+        #[serde(default)]
+        status: Option<ToolCallStatus>,
+        /// Whether the harness reported the call as failed.
+        #[serde(default)]
+        is_error: Option<bool>,
+        /// Optional process exit code for command tools.
+        #[serde(default)]
+        exit_code: Option<i32>,
+        /// Optional unified diff or file-change output.
+        #[serde(default)]
+        diff: Option<String>,
     },
     /// A human-readable session status update.
     Status { message: String },
+    /// A plan update reported by the model.
+    Plan {
+        /// Plan text as reported by the harness.
+        text: String,
+    },
 }
 
 /// The reason a turn stopped.
@@ -578,16 +1019,51 @@ pub enum StopReason {
 }
 
 /// Token usage reported for a completed turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     /// Number of input tokens consumed.
     pub input_tokens: u64,
     /// Number of output tokens produced.
     pub output_tokens: u64,
+    /// Prompt cache read tokens reported by the harness.
+    #[serde(default)]
+    pub cache_read_tokens: Option<u64>,
+    /// Prompt cache write tokens reported by the harness.
+    #[serde(default)]
+    pub cache_write_tokens: Option<u64>,
+    /// Reasoning tokens reported by the harness.
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
+    /// Reported cost in USD.
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    /// Tokens currently occupying the context window.
+    #[serde(default)]
+    pub context_window_used: Option<u64>,
+    /// Total context window size in tokens.
+    #[serde(default)]
+    pub context_window_size: Option<u64>,
+}
+
+impl Usage {
+    /// Creates usage with input and output tokens and no optional details.
+    #[must_use]
+    pub const fn new(input_tokens: u64, output_tokens: u64) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: None,
+            context_window_used: None,
+            context_window_size: None,
+        }
+    }
 }
 
 /// The single final outcome of a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TurnOutcome {
     /// Why the turn stopped.
     pub stop: StopReason,
@@ -974,6 +1450,17 @@ pub struct SessionOptions {
     pub binding: Option<String>,
     /// Static permission mode; agentic profiles only.
     pub permission_mode: PermissionMode,
+    /// Interactive approval handler; used by [`PermissionMode::Interactive`].
+    pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
+    /// Sandbox policy requested for the session.
+    pub sandbox_policy: SandboxPolicy,
+    /// Optional system or developer instructions for an agentic session.
+    pub instructions: Option<String>,
+    /// Optional maximum number of turns for an agentic session.
+    pub max_turns: Option<u32>,
+    /// Additional environment variables overlaid on the inherited caller
+    /// environment. Values are never printed in `Debug`, logs, or refusals.
+    pub env: Vec<(String, String)>,
     /// Working directory owned by the caller.
     pub cwd: PathBuf,
     /// Wall-clock bound for one turn when set.
@@ -1001,6 +1488,11 @@ impl SessionOptions {
             profile: SessionProfile::Agentic,
             binding: None,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
+            sandbox_policy: SandboxPolicy::HostDefault,
+            instructions: None,
+            max_turns: None,
+            env: Vec::new(),
             cwd: cwd.into(),
             timeout: None,
             model: None,
@@ -1027,6 +1519,44 @@ impl SessionOptions {
     #[must_use]
     pub fn with_permission_mode(mut self, permission_mode: PermissionMode) -> Self {
         self.permission_mode = permission_mode;
+        self
+    }
+
+    /// Replaces the interactive approval handler.
+    #[must_use]
+    pub fn with_approval_handler(
+        mut self,
+        approval_handler: Option<Arc<dyn ApprovalHandler>>,
+    ) -> Self {
+        self.approval_handler = approval_handler;
+        self
+    }
+
+    /// Replaces the sandbox policy.
+    #[must_use]
+    pub fn with_sandbox_policy(mut self, sandbox_policy: SandboxPolicy) -> Self {
+        self.sandbox_policy = sandbox_policy;
+        self
+    }
+
+    /// Replaces the optional system or developer instructions.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: Option<String>) -> Self {
+        self.instructions = instructions;
+        self
+    }
+
+    /// Replaces the optional maximum number of turns.
+    #[must_use]
+    pub fn with_max_turns(mut self, max_turns: Option<u32>) -> Self {
+        self.max_turns = max_turns;
+        self
+    }
+
+    /// Replaces the per-session environment overlay.
+    #[must_use]
+    pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.env = env;
         self
     }
 
@@ -1068,11 +1598,17 @@ impl SessionOptions {
 
 impl std::fmt::Debug for SessionOptions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_keys: Vec<&str> = self.env.iter().map(|(key, _)| key.as_str()).collect();
         formatter
             .debug_struct("SessionOptions")
             .field("profile", &self.profile)
             .field("binding", &self.binding)
             .field("permission_mode", &self.permission_mode)
+            .field("has_approval_handler", &self.approval_handler.is_some())
+            .field("sandbox_policy", &self.sandbox_policy)
+            .field("has_instructions", &self.instructions.is_some())
+            .field("max_turns", &self.max_turns)
+            .field("env_keys", &env_keys)
             .field("cwd", &self.cwd)
             .field("timeout", &self.timeout)
             .field("model", &self.model)
@@ -1094,6 +1630,9 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
 ) -> Result<(), Refused> {
     if options.profile != SessionProfile::Agentic
         && (options.permission_mode == PermissionMode::AllowAll
+            || options.permission_mode == PermissionMode::Interactive
+            || options.instructions.is_some()
+            || options.max_turns.is_some()
             || options.resume.is_some()
             || !options.mcp_servers.is_empty())
     {
@@ -1111,6 +1650,17 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
         validate_resume(resume)?;
     }
     validate_mcp_servers(&options.mcp_servers)?;
+    if !options.env.is_empty() {
+        crate::supervise::env::validate_overlay(&options.env)?;
+    }
+    if let Some(max_turns) = options.max_turns
+        && max_turns == 0
+    {
+        return Err(Refused::new(
+            Refusal::InvalidInput,
+            "max_turns must be positive",
+        ));
+    }
     if !driver.supported_profiles().contains(&options.profile) {
         return Err(Refusal::Unsupported.into());
     }
@@ -1119,6 +1669,38 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
         && !driver.declared().permission_policy
     {
         return Err(Refusal::Unsupported.into());
+    }
+    if options.permission_mode == PermissionMode::Interactive
+        && !driver.declared().permission_policy
+    {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not implement interactive permission policy",
+        ));
+    }
+    if options.sandbox_policy != SandboxPolicy::HostDefault && !driver.supports_sandbox_policy() {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not enforce the requested sandbox policy",
+        ));
+    }
+    if options.instructions.is_some() && !driver.supports_instructions() {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not accept session instructions",
+        ));
+    }
+    if options.max_turns.is_some() && !driver.supports_max_turns() {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not enforce max_turns",
+        ));
+    }
+    if !options.env.is_empty() && !driver.supports_session_env() {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not apply session environment overlays",
+        ));
     }
     if let Some(model) = &options.model {
         if !driver.supports_model_selection() {
@@ -1883,6 +2465,30 @@ pub trait Driver: Send + Sync {
     fn supports_service_tier(&self) -> bool {
         false
     }
+    /// Returns whether the driver accepts multimodal content blocks natively.
+    fn supports_multimodal(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver can steer an active turn mid-flight.
+    fn supports_steering(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver enforces a non-default [`SandboxPolicy`].
+    fn supports_sandbox_policy(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver accepts [`SessionOptions::instructions`] natively.
+    fn supports_instructions(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver enforces [`SessionOptions::max_turns`] natively.
+    fn supports_max_turns(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver applies [`SessionOptions::env`] to spawned processes.
+    fn supports_session_env(&self) -> bool {
+        false
+    }
     /// Lists the models a runtime reports, without sending a prompt.
     ///
     /// # Errors
@@ -1997,6 +2603,20 @@ pub trait Session: Send + Sync {
     fn id(&self) -> SessionHandle;
     /// Returns declared capabilities intersected with observed capabilities.
     fn capabilities(&self) -> super::Capabilities;
+    /// Returns the native session identifier needed to resume this session.
+    ///
+    /// Returns `None` when the driver does not expose a resumable identifier.
+    fn resume_token(&self) -> Option<String> {
+        None
+    }
+    /// Returns whether the active or most recent turn wrote or sent prompt
+    /// bytes to the runtime.
+    ///
+    /// Timeout wrappers use this to keep `prompt_dispatched` exact: `true`
+    /// only after the driver entered its prompt write/send stage.
+    fn prompt_dispatched(&self) -> bool {
+        false
+    }
     /// Returns models advertised by an open session.
     ///
     /// # Errors
@@ -2015,12 +2635,26 @@ pub trait Session: Send + Sync {
     }
     /// Switches the model of an open session in place.
     ///
+    /// ACP switches by exact `model_id` and treats `provider` as optional
+    /// catalog-selection metadata; Codex stores the selection for the next
+    /// turn; Pi-RPC requires `provider` alongside `model_id`. Other drivers
+    /// return `UNSUPPORTED`.
+    ///
     /// # Errors
     ///
     /// Returns `UNSUPPORTED` when the session cannot switch models in place,
     /// or a deterministic refusal when the switch is rejected.
     async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
         let _ = selection;
+        Err(Refusal::Unsupported.into())
+    }
+    /// Delivers a mid-turn steering prompt to the active turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNSUPPORTED` when the session cannot steer an active turn.
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        let _ = prompt;
         Err(Refusal::Unsupported.into())
     }
     /// Returns PureReasoning-scoped seal and attestation support levels.
@@ -2289,6 +2923,15 @@ mod tests {
         };
         assert!(validate_admission(&capable, &effort).is_ok());
         assert!(validate_admission(&capable, &tier).is_ok());
+        for level in ["off", "none", "low"] {
+            let option = SessionOptions::new(".").with_model(Some(
+                ModelSelection::new("model-1").with_reasoning_effort(Some(level.to_owned())),
+            ));
+            assert!(
+                validate_admission(&capable, &option).is_ok(),
+                "reasoning effort {level} must be admitted"
+            );
+        }
         let bad_effort = SessionOptions::new(".").with_model(Some(
             ModelSelection::new("model-1").with_reasoning_effort(Some("bad effort".to_owned())),
         ));
@@ -2705,5 +3348,29 @@ mod tests {
         assert_eq!(options.model, constructed.model);
         assert_eq!(options.resume, constructed.resume);
         assert_eq!(options.mcp_servers, constructed.mcp_servers);
+    }
+
+    #[test]
+    fn load_image_block_refuses_files_above_size_ceiling() {
+        let small = tempfile::NamedTempFile::new().expect("small image");
+        std::fs::write(small.path(), b"\x89PNG\r\n\x1a\n").expect("write small png");
+        let (media_type, _) =
+            load_image_block(small.path().to_str().expect("utf8 path")).expect("small image loads");
+        assert_eq!(media_type, "image/png");
+
+        let large = tempfile::NamedTempFile::new().expect("large image");
+        std::fs::write(large.path(), b"\x89PNG\r\n\x1a\n").expect("write png magic");
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
+            .open(large.path())
+            .expect("open large image");
+        handle
+            .set_len(MAX_IMAGE_BYTES + 1)
+            .expect("extend sparse image");
+        drop(handle);
+        let refused = load_image_block(large.path().to_str().expect("utf8 path"))
+            .expect_err("oversized image must refuse");
+        assert_eq!(refused.code, Refusal::InvalidInput);
+        assert_eq!(refused.message, "image path exceeds the 32 MiB size limit");
     }
 }

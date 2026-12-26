@@ -12,26 +12,31 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::ChildStdout;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::refusal::upstream_refusal;
 use crate::supervise::{
     AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest,
     SpawnSpec, StdioMode, Supervisor, TreeStdio, ensure_reclaimed,
 };
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, HostAuthStatus, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
+    HostAuthStatus, ModelInfo, ModelSelection, PermissionMode, ProbeReport, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Usage,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, EnvVariable, Implementation,
-    InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer, McpServerHttp, McpServerSse,
-    McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionRequest,
-    ResumeSessionRequest, SessionConfigId, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason as AcpStopReason,
-    TextContent, ToolCallContent, ToolCallUpdate,
+    AgentCapabilities, CancelNotification, ContentBlock, EnvVariable, HttpHeader, ImageContent,
+    Implementation, InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer,
+    McpServerHttp, McpServerSse, McpServerStdio, NewSessionRequest, PermissionOptionKind,
+    PromptCapabilities, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, ResourceLink, ResumeSessionRequest, SelectedPermissionOutcome,
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, StopReason as AcpStopReason, SystemPrompt,
+    TextContent, ToolCallContent, ToolCallStatus as AcpToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
@@ -442,18 +447,35 @@ fn map_acp_error(error: AcpError) -> Refused {
     if error.code == ErrorCode::AUTH_REQUIRED {
         return refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE);
     }
-    let code = if error.code == ErrorCode::REQUEST_CANCELLED {
-        Refusal::Cancelled
-    } else {
-        Refusal::ProtocolError
-    };
-    Refused {
-        code,
-        // Peer text may echo request or credential material.
-        message: "ACP peer returned an error".to_owned(),
-        source: None,
-        prompt_dispatched: false,
+    if error.code == ErrorCode::REQUEST_CANCELLED {
+        return refused(Refusal::Cancelled, "ACP peer returned an error");
     }
+    // Peer text is classified and summarized only when it maps to an
+    // actionable refusal, so unclassified peer text never reaches callers.
+    upstream_refusal(
+        Refusal::ProtocolError,
+        "ACP peer returned an error",
+        &acp_error_detail(&error),
+    )
+}
+
+fn acp_error_detail(error: &AcpError) -> String {
+    let mut parts = Vec::new();
+    if !error.message.is_empty() {
+        parts.push(error.message.clone());
+    }
+    if let Some(data) = &error.data {
+        match data {
+            serde_json::Value::Null => {}
+            serde_json::Value::String(text) => {
+                if !text.is_empty() {
+                    parts.push(text.clone());
+                }
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    parts.join(" ")
 }
 
 fn map_session_load_error(error: AcpError) -> Refused {
@@ -597,6 +619,50 @@ fn refine_process_exit_refusal(
     }
 }
 
+fn acp_content_blocks(
+    content: Vec<crate::ContentBlock>,
+    prompt: &PromptCapabilities,
+) -> Result<Vec<ContentBlock>, Refused> {
+    content
+        .into_iter()
+        .map(|block| match block {
+            crate::ContentBlock::Text { text } => Ok(ContentBlock::Text(TextContent::new(text))),
+            crate::ContentBlock::ImageBase64 { media_type, data } => {
+                if !prompt.image {
+                    return Err(refused(
+                        Refusal::Unsupported,
+                        "ACP agent does not advertise image prompts",
+                    ));
+                }
+                Ok(ContentBlock::Image(ImageContent::new(data, media_type)))
+            }
+            crate::ContentBlock::ImagePath { path } => {
+                if !prompt.image {
+                    return Err(refused(
+                        Refusal::Unsupported,
+                        "ACP agent does not advertise image prompts",
+                    ));
+                }
+                let (media_type, data) = crate::contracts::load_image_block(&path)?;
+                Ok(ContentBlock::Image(ImageContent::new(data, media_type)))
+            }
+            crate::ContentBlock::FileRef { path, mime_type } => {
+                let name = Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                let link = ResourceLink::new(name, format!("file://{path}"));
+                let link = match mime_type {
+                    Some(mime_type) => link.mime_type(Some(mime_type)),
+                    None => link,
+                };
+                Ok(ContentBlock::ResourceLink(link))
+            }
+        })
+        .collect()
+}
+
 fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
     // v1 requires stdio MCP transport and advertises resume via either
     // `sessionCapabilities.resume` or legacy `loadSession`.
@@ -648,23 +714,37 @@ fn map_mcp_servers(
                         .env(env),
                 )
             }
-            crate::McpTransport::Http { url } => {
+            crate::McpTransport::Http {
+                url,
+                header_env_keys,
+            } => {
                 if !capabilities.mcp_capabilities.http {
                     return Err(refused(
                         Refusal::Unsupported,
                         "ACP peer does not advertise HTTP MCP transport",
                     ));
                 }
-                AcpMcpServer::Http(McpServerHttp::new(server.name, url))
+                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys)?
+                    .into_iter()
+                    .map(|(name, value)| HttpHeader::new(name, value))
+                    .collect();
+                AcpMcpServer::Http(McpServerHttp::new(server.name, url).headers(headers))
             }
-            crate::McpTransport::Sse { url } => {
+            crate::McpTransport::Sse {
+                url,
+                header_env_keys,
+            } => {
                 if !capabilities.mcp_capabilities.sse {
                     return Err(refused(
                         Refusal::Unsupported,
                         "ACP peer does not advertise SSE MCP transport",
                     ));
                 }
-                AcpMcpServer::Sse(McpServerSse::new(server.name, url))
+                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys)?
+                    .into_iter()
+                    .map(|(name, value)| HttpHeader::new(name, value))
+                    .collect();
+                AcpMcpServer::Sse(McpServerSse::new(server.name, url).headers(headers))
             }
         };
         mapped.push(transport);
@@ -704,8 +784,77 @@ fn tool_update_output(update: &ToolCallUpdate) -> String {
         if !joined.is_empty() {
             return joined;
         }
+        if let Some(terminal) = content.iter().find_map(|entry| match entry {
+            ToolCallContent::Terminal(terminal) => Some(terminal.terminal_id.0.to_string()),
+            _ => None,
+        }) {
+            return terminal;
+        }
     }
     String::new()
+}
+
+fn map_tool_status(status: Option<AcpToolCallStatus>) -> Option<ToolCallStatus> {
+    match status? {
+        AcpToolCallStatus::Pending => Some(ToolCallStatus::Pending),
+        AcpToolCallStatus::InProgress => Some(ToolCallStatus::Running),
+        AcpToolCallStatus::Completed => Some(ToolCallStatus::Completed),
+        AcpToolCallStatus::Failed => Some(ToolCallStatus::Failed),
+        _ => None,
+    }
+}
+
+fn tool_update_exit_code(update: &ToolCallUpdate) -> Option<i32> {
+    let raw = update.fields.raw_output.as_ref()?.as_object()?;
+    ["exit_code", "exitCode"].iter().find_map(|key| {
+        raw.get(*key)
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|code| i32::try_from(code).ok())
+    })
+}
+
+fn tool_update_diff(update: &ToolCallUpdate) -> Option<String> {
+    let content = update.fields.content.as_ref()?;
+    let mut diffs = String::new();
+    for entry in content {
+        if let ToolCallContent::Diff(diff) = entry {
+            diffs.push_str(&format!(
+                "--- {}\n+++ {}\n",
+                diff.path.display(),
+                diff.path.display()
+            ));
+            if let Some(old) = &diff.old_text {
+                for line in old.lines() {
+                    diffs.push('-');
+                    diffs.push_str(line);
+                    diffs.push('\n');
+                }
+            }
+            for line in diff.new_text.lines() {
+                diffs.push('+');
+                diffs.push_str(line);
+                diffs.push('\n');
+            }
+        }
+    }
+    (!diffs.is_empty()).then_some(diffs)
+}
+
+fn map_tool_call_update(update: &ToolCallUpdate) -> TurnFrame {
+    let status = map_tool_status(update.fields.status);
+    let is_error = match status {
+        Some(ToolCallStatus::Failed) => Some(true),
+        Some(ToolCallStatus::Completed) => Some(false),
+        _ => None,
+    };
+    TurnFrame::ToolCallUpdate {
+        id: update.tool_call_id.0.to_string(),
+        output: tool_update_output(update),
+        status,
+        is_error,
+        exit_code: tool_update_exit_code(update),
+        diff: tool_update_diff(update),
+    }
 }
 
 fn map_update(update: &SessionUpdate) -> Option<TurnFrame> {
@@ -721,12 +870,9 @@ fn map_update(update: &SessionUpdate) -> Option<TurnFrame> {
             name: call.name.clone().unwrap_or_else(|| call.title.clone()),
             input: call.raw_input.clone().unwrap_or_default(),
         }),
-        SessionUpdate::ToolCallUpdate(update) => Some(TurnFrame::ToolCallUpdate {
-            id: update.tool_call_id.0.to_string(),
-            output: tool_update_output(update),
-        }),
-        SessionUpdate::Plan(plan) => Some(TurnFrame::Status {
-            message: plan
+        SessionUpdate::ToolCallUpdate(update) => Some(map_tool_call_update(update)),
+        SessionUpdate::Plan(plan) => Some(TurnFrame::Plan {
+            text: plan
                 .entries
                 .iter()
                 .map(|entry| entry.content.as_str())
@@ -741,6 +887,8 @@ enum TurnEvent {
     Frame(TurnFrame),
     Done(Result<TurnOutcome, Refused>),
 }
+
+const REPLAY_FRAME_LIMIT: usize = 256;
 
 #[derive(Default)]
 struct ModelSnapshot {
@@ -759,6 +907,12 @@ struct SessionShared {
     next_turn: AtomicU64,
     active: watch::Sender<bool>,
     models: Mutex<ModelSnapshot>,
+    /// Set while `session/load` is in flight so replayed history is retained.
+    replaying: AtomicBool,
+    /// Bounded buffer of frames replayed by `session/load`.
+    replay: Mutex<Vec<TurnFrame>>,
+    /// Latest context-window and cost usage reported during a turn.
+    usage: Mutex<Option<Usage>>,
 }
 
 fn map_notification(
@@ -767,6 +921,27 @@ fn map_notification(
 ) -> Option<TurnFrame> {
     let expected = shared.session.lock().ok()?.clone()?;
     if notification.session_id != expected {
+        return None;
+    }
+    if let SessionUpdate::UsageUpdate(update) = &notification.update {
+        let usage = Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: update
+                .cost
+                .as_ref()
+                .filter(|cost| cost.currency.eq_ignore_ascii_case("USD"))
+                .map(|cost| cost.amount),
+            context_window_used: Some(update.used),
+            context_window_size: Some(update.size),
+        };
+        *shared
+            .usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(usage);
         return None;
     }
     if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
@@ -796,6 +971,14 @@ async fn route_notification(notification: SessionNotification, shared: &SessionS
         .map(|(_, tx)| tx.clone());
     if let Some(tx) = tx {
         let _ = tx.send(TurnEvent::Frame(frame)).await;
+    } else if shared.replaying.load(Ordering::SeqCst) {
+        let mut replay = shared
+            .replay
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if replay.len() < REPLAY_FRAME_LIMIT {
+            replay.push(frame);
+        }
     }
 }
 
@@ -821,6 +1004,7 @@ async fn finish_turn(
     let _ = tx.send(TurnEvent::Done(result)).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_acp(
     supervisor: &Supervisor,
     runtime: &RuntimeHandle,
@@ -829,6 +1013,7 @@ async fn spawn_acp(
     profile: SessionProfile,
     binding_id: Option<&str>,
     transport: &Transport,
+    env: &[(String, OsString)],
 ) -> Result<(ProcessTree, TreeStdio, RuntimeHandle, Option<ClientInfo>), Refused> {
     registry.revalidate(runtime)?;
     let verified = registry.resolve(runtime)?;
@@ -849,7 +1034,7 @@ async fn spawn_acp(
         program: &program,
         args: &os_args,
         cwd,
-        env: &[],
+        env,
         stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: StdioMode::Null,
@@ -857,6 +1042,108 @@ async fn spawn_acp(
     let spawned = supervisor.spawn(spec).await?;
     let (tree, stdio) = spawned.into_parts();
     Ok((tree, stdio, runtime.clone(), client_info))
+}
+
+fn approval_kind_from_tool_kind(kind: Option<&ToolKind>) -> ApprovalKind {
+    match kind {
+        Some(ToolKind::Execute) => ApprovalKind::CommandExecution,
+        Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => ApprovalKind::FileChange,
+        _ => ApprovalKind::ToolCall,
+    }
+}
+
+fn acp_approval_request(request: &RequestPermissionRequest) -> ApprovalRequest {
+    let fields = &request.tool_call.fields;
+    let title = fields
+        .title
+        .clone()
+        .or_else(|| fields.name.clone())
+        .unwrap_or_else(|| "ACP permission request".to_owned());
+    let options = request
+        .options
+        .iter()
+        .map(|option| {
+            let decision = match option.kind {
+                PermissionOptionKind::AllowOnce => ApprovalDecision::AllowOnce,
+                PermissionOptionKind::AllowAlways => ApprovalDecision::AllowAlways,
+                PermissionOptionKind::RejectOnce => ApprovalDecision::DenyOnce,
+                PermissionOptionKind::RejectAlways => ApprovalDecision::DenyAlways,
+                _ => ApprovalDecision::DenyOnce,
+            };
+            ApprovalOption::new(
+                option.option_id.0.as_ref().to_owned(),
+                option.name.clone(),
+                decision,
+            )
+        })
+        .collect();
+    ApprovalRequest::new(
+        request.tool_call.tool_call_id.0.as_ref().to_owned(),
+        approval_kind_from_tool_kind(fields.kind.as_ref()),
+        title,
+    )
+    .with_detail(fields.raw_input.clone())
+    .with_options(options)
+}
+
+fn acp_select(
+    request: &RequestPermissionRequest,
+    kind: PermissionOptionKind,
+) -> Option<RequestPermissionResponse> {
+    request
+        .options
+        .iter()
+        .find(|option| option.kind == kind)
+        .map(|option| {
+            RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+                SelectedPermissionOutcome::new(option.option_id.clone()),
+            ))
+        })
+}
+
+fn acp_cancelled() -> RequestPermissionResponse {
+    RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
+}
+
+fn acp_denied(request: &RequestPermissionRequest) -> RequestPermissionResponse {
+    acp_select(request, PermissionOptionKind::RejectOnce)
+        .or_else(|| acp_select(request, PermissionOptionKind::RejectAlways))
+        .unwrap_or_else(acp_cancelled)
+}
+
+fn acp_response_for_decision(
+    request: &RequestPermissionRequest,
+    decision: ApprovalDecision,
+) -> RequestPermissionResponse {
+    match decision {
+        ApprovalDecision::AllowOnce => acp_select(request, PermissionOptionKind::AllowOnce)
+            .or_else(|| acp_select(request, PermissionOptionKind::AllowAlways))
+            .unwrap_or_else(|| acp_denied(request)),
+        ApprovalDecision::AllowAlways => acp_select(request, PermissionOptionKind::AllowAlways)
+            .or_else(|| acp_select(request, PermissionOptionKind::AllowOnce))
+            .unwrap_or_else(|| acp_denied(request)),
+        ApprovalDecision::DenyOnce => acp_select(request, PermissionOptionKind::RejectOnce)
+            .or_else(|| acp_select(request, PermissionOptionKind::RejectAlways))
+            .unwrap_or_else(acp_cancelled),
+        ApprovalDecision::DenyAlways => acp_select(request, PermissionOptionKind::RejectAlways)
+            .or_else(|| acp_select(request, PermissionOptionKind::RejectOnce))
+            .unwrap_or_else(acp_cancelled),
+        ApprovalDecision::Cancel => acp_cancelled(),
+        ApprovalDecision::UserInput { .. } => acp_denied(request),
+    }
+}
+
+async fn interactive_permission_response(
+    request: &RequestPermissionRequest,
+    handler: Option<&dyn ApprovalHandler>,
+) -> RequestPermissionResponse {
+    let Some(handler) = handler else {
+        return acp_denied(request);
+    };
+    match handler.approve(acp_approval_request(request)).await {
+        Ok(decision) => acp_response_for_decision(request, decision),
+        Err(_) => acp_denied(request),
+    }
 }
 
 fn initialize_request(client_info: Option<&ClientInfo>) -> InitializeRequest {
@@ -896,6 +1183,7 @@ impl AcpDriver {
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
         let deadlines = Deadlines::new();
+        let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
             &self.supervisor,
             runtime,
@@ -904,6 +1192,7 @@ impl AcpDriver {
             options.profile,
             options.binding.as_deref(),
             &self.transport(),
+            &env_overlay,
         )
         .await?;
 
@@ -916,12 +1205,26 @@ impl AcpDriver {
             next_turn: AtomicU64::new(0),
             active: active.clone(),
             models: Mutex::new(ModelSnapshot::default()),
+            replaying: AtomicBool::new(false),
+            replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         });
         let trace = HandshakeTrace::new(deadlines.started);
-        let (ready_tx, mut ready_rx) =
-            oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
+        let (ready_tx, mut ready_rx) = oneshot::channel::<
+            Result<
+                (
+                    ConnectionTo<Agent>,
+                    SessionId,
+                    Capabilities,
+                    PromptCapabilities,
+                ),
+                Refused,
+            >,
+        >();
 
         let mode = options.permission_mode;
+        let approval_handler = options.approval_handler;
+        let instructions = options.instructions;
         let cwd = options.cwd.clone();
         let resume = options.resume;
         let model = options.model;
@@ -941,7 +1244,12 @@ impl AcpDriver {
             )
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _cx| {
-                    responder.respond(permission_response(&request, mode))
+                    let response = if mode == PermissionMode::Interactive {
+                        interactive_permission_response(&request, approval_handler.as_deref()).await
+                    } else {
+                        permission_response(&request, mode)
+                    };
+                    responder.respond(response)
                 },
                 on_receive_request!(),
             );
@@ -978,8 +1286,29 @@ impl AcpDriver {
                         }
                     };
                     task_trace.mark_stage(HandshakeStage::Initialize);
+                    let system_prompt = match instructions.as_deref() {
+                        Some(text) => {
+                            if init
+                                .agent_capabilities
+                                .session_capabilities
+                                .system_prompt
+                                .is_none()
+                            {
+                                let _ = ready_tx.send(Err(refused(
+                                    Refusal::Unsupported,
+                                    "ACP agent does not advertise systemPrompt",
+                                )));
+                                return Ok(());
+                            }
+                            Some(SystemPrompt::new(vec![ContentBlock::Text(
+                                TextContent::new(text.to_owned()),
+                            )]))
+                        }
+                        None => None,
+                    };
                     let support = support_from_agent(&init.agent_capabilities);
                     let negotiated = support.to_capabilities();
+                    let prompt_capabilities = init.agent_capabilities.prompt_capabilities.clone();
                     let supports_resume = init
                         .agent_capabilities
                         .session_capabilities
@@ -1005,7 +1334,8 @@ impl AcpDriver {
                     let (session_id, mut config_options) = if let Some(token) = resume {
                         if supports_resume {
                             let request = ResumeSessionRequest::new(token.clone(), cwd)
-                                .mcp_servers(mcp_servers);
+                                .mcp_servers(mcp_servers)
+                                .system_prompt(system_prompt.clone());
                             match tokio::time::timeout(
                                 deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
                                 connection.send_request(request).block_task(),
@@ -1026,14 +1356,19 @@ impl AcpDriver {
                                 }
                             }
                         } else {
+                            *init_shared.session.lock().expect("session slot lock") =
+                                Some(SessionId::new(token.clone()));
+                            init_shared.replaying.store(true, Ordering::SeqCst);
                             let request = LoadSessionRequest::new(token.clone(), cwd)
-                                .mcp_servers(mcp_servers);
-                            match tokio::time::timeout(
+                                .mcp_servers(mcp_servers)
+                                .system_prompt(system_prompt.clone());
+                            let load_result = tokio::time::timeout(
                                 deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
                                 connection.send_request(request).block_task(),
                             )
-                            .await
-                            {
+                            .await;
+                            init_shared.replaying.store(false, Ordering::SeqCst);
+                            match load_result {
                                 Ok(Ok(response)) => {
                                     (SessionId::new(token), response.config_options)
                                 }
@@ -1049,7 +1384,9 @@ impl AcpDriver {
                             }
                         }
                     } else {
-                        let request = NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+                        let request = NewSessionRequest::new(cwd)
+                            .mcp_servers(mcp_servers)
+                            .system_prompt(system_prompt.clone());
                         match tokio::time::timeout(
                             deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
                             connection.send_request(request).block_task(),
@@ -1133,7 +1470,12 @@ impl AcpDriver {
                     task_trace.mark_stage(HandshakeStage::SessionNew);
                     *init_shared.session.lock().expect("session slot lock") =
                         Some(session_id.clone());
-                    let _ = ready_tx.send(Ok((connection.clone(), session_id, negotiated)));
+                    let _ = ready_tx.send(Ok((
+                        connection.clone(),
+                        session_id,
+                        negotiated,
+                        prompt_capabilities,
+                    )));
 
                     connection.incoming_closed().await;
                     Ok(())
@@ -1143,9 +1485,10 @@ impl AcpDriver {
         });
         let handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
         match handshake {
-            Ok((connection, session_id, negotiated)) => Ok(AcpSession {
+            Ok((connection, session_id, negotiated, prompt_capabilities)) => Ok(AcpSession {
                 id: SessionHandle::mint(),
                 negotiated,
+                prompt_capabilities,
                 connection,
                 session_id,
                 shared,
@@ -1155,6 +1498,7 @@ impl AcpDriver {
                 runtime: runtime_handle,
                 closed: AtomicBool::new(false),
                 close_proof: Mutex::new(None),
+                prompt_dispatched: Arc::new(AtomicBool::new(false)),
             }),
             Err(mut refusal) => {
                 if let Some(exited_successfully) = observe_leader_exit(&mut tree, &deadlines).await
@@ -1204,7 +1548,23 @@ impl Driver for AcpDriver {
         true
     }
 
+    fn supports_model_provider(&self) -> bool {
+        true
+    }
+
     fn supports_reasoning_effort(&self) -> bool {
+        true
+    }
+
+    fn supports_instructions(&self) -> bool {
+        true
+    }
+
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
+    fn supports_multimodal(&self) -> bool {
         true
     }
 
@@ -1238,6 +1598,7 @@ impl Driver for AcpDriver {
             profile,
             binding_id,
             &self.transport(),
+            &[],
         )
         .await?;
 
@@ -1367,6 +1728,7 @@ impl Driver for AcpDriver {
 pub struct AcpSession {
     id: SessionHandle,
     negotiated: Capabilities,
+    prompt_capabilities: PromptCapabilities,
     connection: ConnectionTo<Agent>,
     session_id: SessionId,
     shared: Arc<SessionShared>,
@@ -1376,6 +1738,7 @@ pub struct AcpSession {
     runtime: RuntimeHandle,
     closed: AtomicBool,
     close_proof: Mutex<Option<ReclaimProof>>,
+    prompt_dispatched: Arc<AtomicBool>,
 }
 
 impl AcpSession {
@@ -1383,6 +1746,21 @@ impl AcpSession {
     #[must_use]
     pub fn runtime(&self) -> &RuntimeHandle {
         &self.runtime
+    }
+
+    /// Returns and clears frames replayed by `session/load` during open.
+    ///
+    /// `session/load` replays prior history as session updates before the
+    /// response arrives; those frames are retained here instead of dropped.
+    #[must_use]
+    pub fn take_replayed_frames(&self) -> Vec<TurnFrame> {
+        std::mem::take(
+            &mut *self
+                .shared
+                .replay
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
     }
 
     async fn set_config_option(
@@ -1424,13 +1802,10 @@ impl AcpSession {
         };
     }
 
+    /// ACP routes model selection by the exact advertised `model_id` value.
+    /// A catalog `provider` is accepted as selection metadata (validated as a
+    /// safe catalog name) and is not sent on the wire.
     async fn switch_model(&self, selection: ModelSelection) -> Result<(), Refused> {
-        if selection.provider.is_some() {
-            return Err(refused(
-                Refusal::Unsupported,
-                "ACP set_model does not accept a provider override",
-            ));
-        }
         if selection.service_tier.is_some() {
             return Err(refused(
                 Refusal::Unsupported,
@@ -1629,6 +2004,14 @@ impl Session for AcpSession {
         self.negotiated
     }
 
+    fn resume_token(&self) -> Option<String> {
+        Some(self.session_id.0.to_string())
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
+    }
+
     async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
         AcpSession::advertised_models(self).await
     }
@@ -1653,11 +2036,15 @@ impl Session for AcpSession {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Refusal::HandleClosed.into());
         }
-        let prompt = match request {
-            TurnRequest::PureReasoning(pure) => crate::acp::pure::prepare_pure(pure).await?,
-            TurnRequest::Agentic { prompt } => prompt,
+        let content = match request {
+            TurnRequest::PureReasoning(pure) => vec![crate::ContentBlock::Text {
+                text: crate::acp::pure::prepare_pure(pure).await?,
+            }],
+            TurnRequest::Agentic { prompt } => vec![crate::ContentBlock::Text { text: prompt }],
+            TurnRequest::Multimodal { content } => content,
             TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
         };
+        let blocks = acp_content_blocks(content, &self.prompt_capabilities)?;
         let turn_id = self.shared.next_turn.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
         {
@@ -1674,6 +2061,12 @@ impl Session for AcpSession {
             }
             *slot = Some((turn_id, tx.clone()));
             self.shared.active.send_replace(true);
+            self.prompt_dispatched.store(false, Ordering::Release);
+            *self
+                .shared
+                .usage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = None;
         }
         let mut guard = TurnGuard {
             shared: self.shared.clone(),
@@ -1685,18 +2078,23 @@ impl Session for AcpSession {
         let shared = self.shared.clone();
         let connection = self.connection.clone();
         let session_id = self.session_id.clone();
+        let prompt_dispatched = Arc::clone(&self.prompt_dispatched);
         tokio::spawn(async move {
+            prompt_dispatched.store(true, Ordering::Release);
             let result = connection
-                .send_request(PromptRequest::new(
-                    session_id,
-                    vec![ContentBlock::Text(TextContent::new(prompt))],
-                ))
+                .send_request(PromptRequest::new(session_id, blocks))
                 .block_task()
                 .await
                 .map_err(|error| map_acp_error(error).with_prompt_dispatched(true))
                 .and_then(|response| {
                     map_stop(response.stop_reason)
-                        .map(|stop| TurnOutcome { stop, usage: None })
+                        .map(|stop| TurnOutcome {
+                            stop,
+                            usage: *shared
+                                .usage
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()),
+                        })
                         .map_err(|error| error.with_prompt_dispatched(true))
                 });
             finish_turn(&shared, turn_id, &tx, result).await;
@@ -1769,6 +2167,9 @@ mod tests {
             next_turn: AtomicU64::new(0),
             active,
             models: Mutex::new(ModelSnapshot::default()),
+            replaying: AtomicBool::new(false),
+            replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         };
 
         let commands: SessionNotification = serde_json::from_value(serde_json::json!({
@@ -1811,19 +2212,30 @@ mod tests {
         ));
 
         // Stable ACP v1 `usage_update` carries context-window fill/size rather
-        // than turn input/output tokens (`cumulativeUsage` requires unstable_token_usage),
-        // so it must deserialize cleanly and be ignored rather than misreported.
+        // than turn input/output tokens, so it records context usage without
+        // emitting a frame or misreporting input/output tokens.
         let usage: SessionNotification = serde_json::from_value(serde_json::json!({
             "sessionId": "sess_1",
             "update": {
                 "sessionUpdate": "usage_update",
                 "used": 1200,
-                "size": 8192
+                "size": 8192,
+                "cost": {"amount": 0.25, "currency": "USD"}
             }
         }))
         .expect("usage_update deserializes");
         assert!(matches!(usage.update, SessionUpdate::UsageUpdate(_)));
         assert!(map_notification(&usage, &shared).is_none());
+        let recorded = shared
+            .usage
+            .lock()
+            .expect("usage lock")
+            .expect("usage recorded");
+        assert_eq!(recorded.input_tokens, 0);
+        assert_eq!(recorded.output_tokens, 0);
+        assert_eq!(recorded.context_window_used, Some(1200));
+        assert_eq!(recorded.context_window_size, Some(8192));
+        assert_eq!(recorded.cost_usd, Some(0.25));
     }
 
     #[test]
@@ -2114,6 +2526,9 @@ mod tests {
             next_turn: AtomicU64::new(0),
             active: watch::channel(false).0,
             models: Mutex::new(models),
+            replaying: AtomicBool::new(false),
+            replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         });
         let notify_shared = shared.clone();
         let (client_channel, agent_channel) = agent_client_protocol::Channel::duplex();
@@ -2180,6 +2595,7 @@ mod tests {
         let session = AcpSession {
             id: SessionHandle::mint(),
             negotiated: Capabilities::default(),
+            prompt_capabilities: PromptCapabilities::default(),
             connection,
             session_id,
             shared,
@@ -2188,6 +2604,7 @@ mod tests {
             runtime: RuntimeHandle::mint(),
             closed: AtomicBool::new(false),
             close_proof: Mutex::new(None),
+            prompt_dispatched: Arc::new(AtomicBool::new(false)),
         };
         (session, cancel_rx)
     }
@@ -2464,6 +2881,9 @@ mod tests {
             next_turn: AtomicU64::new(7),
             active,
             models: Mutex::new(ModelSnapshot::default()),
+            replaying: AtomicBool::new(false),
+            replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         });
         let outcome = Ok(TurnOutcome {
             stop: StopReason::EndTurn,
@@ -2492,6 +2912,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_frames_are_retained_while_session_load_is_inflight() {
+        let (active, _active_rx) = watch::channel(false);
+        let shared = Arc::new(SessionShared {
+            session: Mutex::new(Some(SessionId::new("sess_1"))),
+            turn: Mutex::new(None),
+            enqueue: tokio::sync::Mutex::new(()),
+            switch: tokio::sync::Mutex::new(()),
+            next_turn: AtomicU64::new(0),
+            active,
+            models: Mutex::new(ModelSnapshot::default()),
+            replaying: AtomicBool::new(true),
+            replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
+        });
+        route_notification(text_notification(), &shared).await;
+        shared.replaying.store(false, Ordering::SeqCst);
+        let replayed = std::mem::take(&mut *shared.replay.lock().expect("replay lock"));
+        assert_eq!(
+            replayed,
+            vec![TurnFrame::Text {
+                delta: "hello".to_owned()
+            }]
+        );
+    }
+
+    #[tokio::test]
     async fn routed_frame_is_enqueued_before_done_when_lock_won_first() {
         let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
         let (active, _active_rx) = watch::channel(true);
@@ -2503,6 +2949,9 @@ mod tests {
             next_turn: AtomicU64::new(7),
             active,
             models: Mutex::new(ModelSnapshot::default()),
+            replaying: AtomicBool::new(false),
+            replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         });
         let outcome = Ok(TurnOutcome {
             stop: StopReason::EndTurn,
@@ -2633,5 +3082,148 @@ mod tests {
             .await
             .expect("aborted task dropped")
             .expect("drop signal sent");
+    }
+
+    #[test]
+    fn plan_update_maps_to_plan_frame_and_tool_updates_carry_structured_fields() {
+        let plan: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                {"content": "inspect", "priority": "high", "status": "pending"},
+                {"content": "fix", "priority": "medium", "status": "in_progress"}
+            ]
+        }))
+        .expect("plan update");
+        assert_eq!(
+            map_update(&plan),
+            Some(TurnFrame::Plan {
+                text: "inspect\nfix".to_owned()
+            })
+        );
+
+        let running: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "in_progress",
+            "content": [
+                {
+                    "type": "diff",
+                    "path": "/tmp/fixture.rs",
+                    "oldText": "old",
+                    "newText": "new"
+                }
+            ],
+            "rawOutput": {"exit_code": 3}
+        }))
+        .expect("running tool update");
+        match map_update(&running).expect("running frame") {
+            TurnFrame::ToolCallUpdate {
+                id,
+                output,
+                status,
+                is_error,
+                exit_code,
+                diff,
+            } => {
+                assert_eq!(id, "call-1");
+                assert_eq!(status, Some(ToolCallStatus::Running));
+                assert_eq!(is_error, None);
+                assert_eq!(exit_code, Some(3));
+                assert_eq!(output, r#"{"exit_code":3}"#);
+                let diff = diff.expect("diff content");
+                assert!(diff.contains("/tmp/fixture.rs"));
+                assert!(diff.contains("-old"));
+                assert!(diff.contains("+new"));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let failed: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-2",
+            "status": "failed",
+            "content": [{"type": "terminal", "terminalId": "term-1"}]
+        }))
+        .expect("failed tool update");
+        match map_update(&failed).expect("failed frame") {
+            TurnFrame::ToolCallUpdate {
+                id,
+                output,
+                status,
+                is_error,
+                exit_code,
+                diff,
+            } => {
+                assert_eq!(id, "call-2");
+                assert_eq!(output, "term-1");
+                assert_eq!(status, Some(ToolCallStatus::Failed));
+                assert_eq!(is_error, Some(true));
+                assert_eq!(exit_code, None);
+                assert_eq!(diff, None);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let completed: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-3",
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "done"}}]
+        }))
+        .expect("completed tool update");
+        assert_eq!(
+            map_update(&completed),
+            Some(TurnFrame::ToolCallUpdate {
+                id: "call-3".to_owned(),
+                output: "done".to_owned(),
+                status: Some(ToolCallStatus::Completed),
+                is_error: Some(false),
+                exit_code: None,
+                diff: None,
+            })
+        );
+    }
+
+    #[test]
+    fn actionable_peer_errors_classify_and_redact_upstream_detail() {
+        for (message, expected) in [
+            (
+                "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config",
+                Refusal::RateLimited,
+            ),
+            (
+                concat!(
+                    "insufficient_quota: billing limit reached for account=alice",
+                    "@",
+                    "example.invalid"
+                ),
+                Refusal::QuotaExceeded,
+            ),
+            (
+                "model_not_found for requested model",
+                Refusal::ModelNotFound,
+            ),
+            (
+                "maximum context length exceeded for prompt",
+                Refusal::ContextOverflow,
+            ),
+        ] {
+            let refusal = map_acp_error(AcpError::new(ErrorCode::INTERNAL_ERROR, message));
+            assert_eq!(refusal.code, expected, "{message}");
+            assert!(!refusal.prompt_dispatched);
+            assert!(refusal.source.is_none());
+            for forbidden in [
+                "sk-live-secret",
+                "/Users/private",
+                "API_KEY",
+                concat!("alice", "@", "example.invalid"),
+            ] {
+                assert!(
+                    !refusal.message.contains(forbidden),
+                    "leaked {forbidden}: {}",
+                    refusal.message
+                );
+            }
+        }
     }
 }

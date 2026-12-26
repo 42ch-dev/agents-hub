@@ -263,7 +263,7 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         .expect("prompt-free omp RPC probe");
     assert_eq!(pure_probe.profile, SessionProfile::PureReasoning);
     assert_eq!(pure_probe.driver, DriverId::OmpRpc);
-    assert_eq!(pure_probe.host_auth, HostAuthStatus::Ready);
+    assert_eq!(pure_probe.host_auth, HostAuthStatus::Unobserved);
 
     let catalog = host
         .hub

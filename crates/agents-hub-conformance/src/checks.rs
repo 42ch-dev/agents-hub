@@ -780,7 +780,7 @@ async fn stream_pipeline(
 
 fn expected_stream_kinds(fixture: FixtureKind, frames: usize) -> Vec<&'static str> {
     let cycle: &[&str] = match fixture {
-        FixtureKind::Acp => &["text", "thought", "tool_call", "status"],
+        FixtureKind::Acp => &["text", "thought", "tool_call", "plan"],
         FixtureKind::PiRpc => &["text", "thought"],
         FixtureKind::Codex | FixtureKind::Claude | FixtureKind::Dsh | FixtureKind::OmpRpc => {
             &["text", "thought", "tool_call", "tool_call_update"]
@@ -808,8 +808,8 @@ fn frame_matches(fixture: FixtureKind, index: usize, frame: &TurnFrame, expected
                     && *input == json!({"command": "fixture-command"})
             }
         },
-        ("status", TurnFrame::Status { message }) => message == "running",
-        ("tool_call_update", TurnFrame::ToolCallUpdate { id, output }) => {
+        ("plan", TurnFrame::Plan { text }) => text == "running",
+        ("tool_call_update", TurnFrame::ToolCallUpdate { id, output, .. }) => {
             *id == format!("call-{}", index.saturating_sub(1)) && output == "done"
         }
         _ => false,
@@ -1463,7 +1463,6 @@ fn proof_summary(proof: &ReclaimProof) -> String {
             }
         }
         Cleanup::Failed { .. } => "failed",
-        Cleanup::Skipped => "skipped",
         Cleanup::NotNeeded => "not_needed",
         _ => "unknown",
     };
@@ -1948,6 +1947,7 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
         "factory-http".to_owned(),
         McpTransport::Http {
             url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: Vec::new(),
         },
     );
     let temp = tempfile::tempdir().map_err(|_| Refusal::Internal)?;
@@ -2002,6 +2002,7 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
         "bad name".to_owned(),
         McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
+            header_env_keys: Vec::new(),
         },
     );
     let options = SessionOptions::new(temp.path()).with_mcp_servers(vec![bad]);
