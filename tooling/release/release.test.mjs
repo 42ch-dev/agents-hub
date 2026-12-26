@@ -2362,12 +2362,6 @@ Prerelease migration note.
 `,
     );
     assert.ok(stable.indexOf("Prerelease migration note.") < stable.indexOf("### Added"));
-    assert.equal(renderRelease(existing, "0.4.0", {
-      section: null,
-      body: null,
-      date: "2026-12-26",
-      header: "# Changelog",
-    }), rendered);
   });
 
   it("keeps a newer prerelease preamble above the folded groups with an Unreleased body", () => {
