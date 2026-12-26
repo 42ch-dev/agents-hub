@@ -29,8 +29,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -57,6 +57,70 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     poll: Duration::from_millis(10),
 };
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+const STDERR_TAIL_MAX_BYTES: usize = 4096;
+const STDERR_CLASSIFY_BUDGET: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct StderrTail {
+    bytes: Vec<u8>,
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.len() >= STDERR_TAIL_MAX_BYTES {
+            self.bytes.clear();
+            self.bytes
+                .extend_from_slice(&chunk[chunk.len() - STDERR_TAIL_MAX_BYTES..]);
+            return;
+        }
+        let overflow = self
+            .bytes
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_sub(STDERR_TAIL_MAX_BYTES);
+        if overflow > 0 {
+            self.bytes.drain(..overflow);
+        }
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    fn is_auth_failure(&self) -> bool {
+        let text = String::from_utf8_lossy(&self.bytes);
+        let bounded = text
+            .char_indices()
+            .nth(4096)
+            .map_or(text.as_ref(), |(index, _)| &text[..index]);
+        let lower = bounded.to_ascii_lowercase();
+        [
+            "unauthorized",
+            "not logged in",
+            "login required",
+            "invalid api key",
+            "no api key",
+            "missing api key",
+            "authentication required",
+            "authentication failed",
+            "/login",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    }
+}
+
+async fn drain_stderr(mut stderr: ChildStderr, state: Arc<StdMutex<StderrTail>>) {
+    let mut buffer = [0_u8; STDERR_TAIL_MAX_BYTES];
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.push(&buffer[..read]);
+            }
+        }
+    }
+}
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
@@ -164,6 +228,7 @@ impl From<PiRpcTimeouts> for Timeouts {
 #[non_exhaustive]
 pub struct PiRpcDriver {
     timeouts: Timeouts,
+    persistent_sessions: bool,
 }
 
 impl Default for PiRpcDriver {
@@ -178,6 +243,7 @@ impl PiRpcDriver {
     pub fn new() -> Self {
         Self {
             timeouts: Timeouts::default(),
+            persistent_sessions: false,
         }
     }
 
@@ -186,7 +252,15 @@ impl PiRpcDriver {
     pub fn with_timeouts(timeouts: PiRpcTimeouts) -> Self {
         Self {
             timeouts: timeouts.into(),
+            persistent_sessions: false,
         }
+    }
+
+    /// Opts into persistent sessions instead of `--no-session`.
+    #[must_use]
+    pub fn with_persistent_sessions(mut self, persistent: bool) -> Self {
+        self.persistent_sessions = persistent;
+        self
     }
 }
 
@@ -280,12 +354,13 @@ fn validate_model_selection(selection: &ModelSelection) -> Result<(), Refused> {
 fn build_launch_args(
     resume: Option<&str>,
     model: Option<&ModelSelection>,
+    persistent: bool,
 ) -> Result<Vec<String>, Refused> {
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
     if let Some(token) = resume {
         args.push("--session".to_owned());
         args.push(token.to_owned());
-    } else {
+    } else if !persistent {
         args.push("--no-session".to_owned());
     }
     if let Some(selection) = model {
@@ -311,10 +386,25 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     }
 }
 
-fn new_session(stdin: ChildStdin, process: Process, timeouts: Timeouts) -> PiRpcSession {
+fn new_session(
+    stdin: ChildStdin,
+    process: Process,
+    timeouts: Timeouts,
+    persistent: bool,
+) -> PiRpcSession {
+    let capabilities = support_levels()
+        .narrowed(&Capabilities {
+            streaming: true,
+            cancel: true,
+            resume: persistent,
+            ..Capabilities::default()
+        })
+        .to_capabilities();
     PiRpcSession {
         handle: SessionHandle::mint(),
-        capabilities: declared_capabilities(),
+        capabilities,
+        persistent,
+        session_id: StdMutex::new(None),
         timeouts,
         closed: AtomicBool::new(false),
         active: AtomicBool::new(false),
@@ -388,7 +478,7 @@ async fn read_catalog(
     )?;
     let cwd = CatalogCwd::new()?;
     let (stdin, process) = spawn_process(&verified, &launch_args, cwd.path()).await?;
-    let session = new_session(stdin, process, timeouts);
+    let session = new_session(stdin, process, timeouts, false);
     let result = async {
         let destination = session.handshake(None).await?;
         let providers = session.available_models_raw().await?;
@@ -498,7 +588,7 @@ impl Driver for PiRpcDriver {
         )?;
         let cwd = std::env::temp_dir();
         let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
-        let session = new_session(stdin, process, self.timeouts);
+        let session = new_session(stdin, process, self.timeouts, false);
         let handshake = session.handshake(None).await;
         let elapsed = started.elapsed();
         let _ = session.stdin.lock().await.take();
@@ -575,7 +665,12 @@ impl Driver for PiRpcDriver {
             )
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
-        let base_args = build_launch_args(options.resume.as_deref(), options.model.as_ref())?;
+        let persistent = self.persistent_sessions || options.resume.is_some();
+        let base_args = build_launch_args(
+            options.resume.as_deref(),
+            options.model.as_ref(),
+            persistent,
+        )?;
         let base_refs: Vec<&str> = base_args.iter().map(String::as_str).collect();
         let launch_args = compose_launch_args(
             &base_refs,
@@ -592,7 +687,7 @@ impl Driver for PiRpcDriver {
             ));
         }
         let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
-        let session = new_session(stdin, process, self.timeouts);
+        let session = new_session(stdin, process, self.timeouts, persistent);
         if let Err(error) = session.handshake(options.model.as_ref()).await {
             let _ = session.stdin.lock().await.take();
             if let Some(process) = session.process.lock().await.take() {
@@ -635,11 +730,41 @@ struct Process {
     tree: Option<ProcessTree>,
     frames: mpsc::Receiver<FrameEvent>,
     reader: JoinHandle<()>,
+    stderr: Arc<StdMutex<StderrTail>>,
+    stderr_task: Option<JoinHandle<()>>,
+}
+
+impl Process {
+    async fn classify(&mut self, error: Refused) -> Refused {
+        if error.code != Refusal::ProtocolError {
+            return error;
+        }
+        if let Some(task) = self.stderr_task.as_mut()
+            && tokio::time::timeout(STDERR_CLASSIFY_BUDGET, &mut *task)
+                .await
+                .is_ok()
+        {
+            self.stderr_task = None;
+        }
+        if self
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_auth_failure()
+        {
+            return host_auth_unavailable(DriverId::PiRpc)
+                .with_prompt_dispatched(error.prompt_dispatched);
+        }
+        error
+    }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
         self.reader.abort();
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -719,8 +844,8 @@ async fn spawn_process(
     cwd: &Path,
 ) -> Result<(ChildStdin, Process), Refused> {
     let args: Vec<OsString> = launch_args.iter().map(OsString::from).collect();
-    let spawned = match Supervisor::new()
-        .spawn(SpawnSpec {
+    let (spawned, stderr) = match Supervisor::new()
+        .spawn_with_stderr(SpawnSpec {
             program: verified.canonical.as_path(),
             args: &args,
             cwd,
@@ -742,6 +867,8 @@ async fn spawn_process(
         }
     };
     let (tree, stdio) = spawned.into_parts();
+    let stderr_state = Arc::new(StdMutex::new(StderrTail::default()));
+    let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
     let (sender, frames) = mpsc::channel(64);
     let reader = tokio::spawn(read_frames(stdio.stdout, sender));
     Ok((
@@ -750,6 +877,8 @@ async fn spawn_process(
             tree: Some(tree),
             frames,
             reader,
+            stderr: stderr_state,
+            stderr_task: Some(stderr_task),
         },
     ))
 }
@@ -829,29 +958,38 @@ async fn request(
     for (key, value) in extra {
         fields.insert(key, value);
     }
-    write_command(stdin, &Value::Object(fields), budget).await?;
+    if let Err(error) = write_command(stdin, &Value::Object(fields), budget).await {
+        return Err(process.classify(error).await);
+    }
     let deadline = Instant::now() + budget;
-    loop {
-        let frame = next_frame(&mut process.frames, Some(deadline)).await?;
-        let Some(kind) = frame.get("type").and_then(Value::as_str) else {
-            return Err(protocol_error("pi RPC record type is missing or invalid"));
-        };
-        if kind == "error" {
-            return Err(pi_error(&frame, "pi RPC returned an error"));
+    let result = async {
+        loop {
+            let frame = next_frame(&mut process.frames, Some(deadline)).await?;
+            let Some(kind) = frame.get("type").and_then(Value::as_str) else {
+                return Err(protocol_error("pi RPC record type is missing or invalid"));
+            };
+            if kind == "error" {
+                return Err(pi_error(&frame, "pi RPC returned an error"));
+            }
+            if kind != "response" {
+                continue;
+            }
+            if frame.get("id").and_then(Value::as_str) != Some(id) {
+                return Err(protocol_error("pi RPC response id does not match"));
+            }
+            if frame.get("command").and_then(Value::as_str) != Some(command) {
+                return Err(protocol_error("pi RPC response command does not match"));
+            }
+            if frame.get("success").and_then(Value::as_bool) != Some(true) {
+                return Err(pi_error(&frame, "pi RPC command was not successful"));
+            }
+            return Ok(frame.get("data").cloned().unwrap_or(Value::Null));
         }
-        if kind != "response" {
-            continue;
-        }
-        if frame.get("id").and_then(Value::as_str) != Some(id) {
-            return Err(protocol_error("pi RPC response id does not match"));
-        }
-        if frame.get("command").and_then(Value::as_str) != Some(command) {
-            return Err(protocol_error("pi RPC response command does not match"));
-        }
-        if frame.get("success").and_then(Value::as_bool) != Some(true) {
-            return Err(pi_error(&frame, "pi RPC command was not successful"));
-        }
-        return Ok(frame.get("data").cloned().unwrap_or(Value::Null));
+    }
+    .await;
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(process.classify(error).await),
     }
 }
 
@@ -871,9 +1009,10 @@ async fn send_prompt(
     fields.insert("type".to_owned(), Value::String("prompt".to_owned()));
     fields.insert("message".to_owned(), Value::String(message.to_owned()));
     dispatched.store(true, Ordering::Release);
-    write_command(stdin, &Value::Object(fields), timeouts.command)
-        .await
-        .map_err(|error| error.with_prompt_dispatched(true))?;
+    if let Err(error) = write_command(stdin, &Value::Object(fields), timeouts.command).await {
+        let error = process.classify(error).await;
+        return Err(error.with_prompt_dispatched(true));
+    }
     let result = async {
         let ack_deadline = Instant::now() + timeouts.command;
         let mut accepted = false;
@@ -1075,7 +1214,10 @@ async fn send_prompt(
         }
     }
     .await;
-    result.map_err(|error| error.with_prompt_dispatched(true))
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => Err(process.classify(error).await.with_prompt_dispatched(true)),
+    }
 }
 
 fn missing_proof(reason: ReclaimReason, abort: AbortObservation) -> ReclaimProof {
@@ -1097,6 +1239,9 @@ async fn reclaim_process(
     abort: AbortObservation,
 ) -> ReclaimProof {
     process.reader.abort();
+    if let Some(task) = process.stderr_task.take() {
+        task.abort();
+    }
     match process.tree.take() {
         Some(tree) => {
             tree.reclaim(ReclaimRequest {
@@ -1185,6 +1330,8 @@ impl CloseShared {
 pub struct PiRpcSession {
     handle: SessionHandle,
     capabilities: Capabilities,
+    persistent: bool,
+    session_id: StdMutex<Option<String>>,
     timeouts: Timeouts,
     closed: AtomicBool,
     active: AtomicBool,
@@ -1237,6 +1384,12 @@ impl PiRpcSession {
         let state = data
             .as_object()
             .ok_or_else(|| protocol_error("pi RPC get_state data is missing or invalid"))?;
+        if let Some(id) = state.get("sessionId").and_then(Value::as_str)
+            && validate_resume(id).is_ok()
+            && let Ok(mut slot) = self.session_id.lock()
+        {
+            *slot = Some(id.to_owned());
+        }
         match state.get("isStreaming") {
             None | Some(Value::Bool(false)) => {}
             Some(Value::Bool(true)) => {
@@ -1510,6 +1663,20 @@ impl Session for PiRpcSession {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    fn resume_token(&self) -> Option<String> {
+        if !self.persistent {
+            return None;
+        }
+        self.session_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
     }
 
     async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
@@ -2010,6 +2177,8 @@ done
         PiRpcSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
+            persistent: false,
+            session_id: StdMutex::new(None),
             timeouts: Timeouts::default(),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),

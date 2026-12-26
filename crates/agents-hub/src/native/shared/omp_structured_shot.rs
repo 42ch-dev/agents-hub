@@ -952,7 +952,9 @@ impl Driver for OmpStructuredShotDriver {
         }
         Ok(Box::new(OmpStructuredShotSession {
             handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
+            capabilities: support_levels()
+                .narrowed(&declared_capabilities())
+                .to_capabilities(),
             program: verified.canonical.clone(),
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             extra_args: binding.transport.args().to_vec(),
@@ -1587,7 +1589,9 @@ exec sleep 60
     fn test_session(root: &Path, barrier: Option<Arc<SpawnBarrier>>) -> OmpStructuredShotSession {
         OmpStructuredShotSession {
             handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
+            capabilities: support_levels()
+                .narrowed(&declared_capabilities())
+                .to_capabilities(),
             program: root.join("omp"),
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             extra_args: Vec::new(),

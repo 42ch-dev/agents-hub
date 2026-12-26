@@ -516,7 +516,7 @@ async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
         Some(readonly_reason::RUNTIME_MANAGED_DESTINATION)
     );
     assert_eq!(catalog.default_provider.as_deref(), Some("openai"));
-    assert_eq!(catalog.default_model, None);
+    assert_eq!(catalog.default_model.as_deref(), Some("fixture-visible"));
     assert_eq!(
         catalog.providers,
         vec![fixture_provider(
@@ -1335,7 +1335,21 @@ async fn probe_and_session_capabilities_are_honest() {
         Transport::NativeSdk { .. }
     ));
     let session = fixture.open(&registry, &runtime, None).await;
-    assert_eq!(session.capabilities(), CodexDriver.declared());
+    assert_eq!(
+        session.capabilities(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            mcp_injection: false,
+            resume: false,
+        }
+    );
+    assert!(
+        session
+            .resume_token()
+            .is_some_and(|token| token.starts_with("thread-"))
+    );
     assert_eq!(
         session
             .attest()
@@ -1843,13 +1857,7 @@ async fn echo_streams_text_thoughts_tools_and_usage() {
         .await
         .expect("echo turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(
-        outcome.usage,
-        Some(agents_hub::Usage {
-            input_tokens: 2,
-            output_tokens: 4
-        })
-    );
+    assert_eq!(outcome.usage, Some(agents_hub::Usage::new(2, 4)));
     let frames = recorder.0.lock().unwrap();
     assert_eq!(
         frames
@@ -2414,11 +2422,14 @@ async fn codex_structured_shot_instructions_isolate_ephemeral_thread_and_map_inv
         .await
         .expect("plain turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
+    let params = params_witness(&fixture.home.join("requests.thread-start"));
+    assert_eq!(params["ephemeral"], true);
+    assert!(params.get("developerInstructions").is_none());
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert_eq!(
         requests.matches("thread/start").count(),
-        2,
-        "turn without instructions reuses the persistent thread"
+        3,
+        "structured shot turns always start an ephemeral thread"
     );
     assert_eq!(requests.matches("turn/start").count(), 2);
     session.close().await.expect("close");
@@ -2588,7 +2599,7 @@ async fn timeout_during_turn_start_reclaims_submitted_turn() {
 }
 
 #[tokio::test]
-async fn timeout_before_prompt_dispatch_defaults_to_dispatched() {
+async fn timeout_before_prompt_dispatch_reports_not_dispatched() {
     let _lock = lock_env();
     let fixture = Fixture::new("withhold-ephemeral-thread-start");
     let _env = FixtureEnv::set(&fixture, "withhold-ephemeral-thread-start");
@@ -2622,8 +2633,8 @@ async fn timeout_before_prompt_dispatch_defaults_to_dispatched() {
         .expect_err("pre-dispatch timeout must not succeed");
     assert_eq!(error.code, Refusal::Timeout);
     assert!(
-        error.prompt_dispatched,
-        "cancelled startup outcome defaults to dispatched at the hub deadline"
+        !error.prompt_dispatched,
+        "prompt was never written before the hub deadline"
     );
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert_eq!(requests.matches("thread/start").count(), 2);
@@ -2837,10 +2848,9 @@ async fn queued_second_turn_waits_for_active_codex_turn_without_interrupting_it(
     let second = tokio::spawn(async move {
         second_session
             .turn(
-                TurnRequest::StructuredShot(StructuredShotTask::new(
-                    "second".to_owned(),
-                    serde_json::json!({"type": "object"}),
-                )),
+                TurnRequest::Agentic {
+                    prompt: "second".to_owned(),
+                },
                 &mut second_sink,
             )
             .await
@@ -3047,6 +3057,11 @@ async fn codex_permission_params_are_explicit_for_every_mode() {
             start["approvalsReviewer"], "user",
             "thread/start reviewer for {mode:?}"
         );
+        if mode == PermissionMode::DenyAll {
+            assert_eq!(start["sandbox"], "read-only", "thread/start sandbox");
+        } else {
+            assert!(start.get("sandbox").is_none(), "thread/start sandbox");
+        }
         let turn = params_witness(&fixture.home.join("requests.turn-start"));
         assert_eq!(
             turn["approvalPolicy"], expected_policy,
@@ -3056,6 +3071,14 @@ async fn codex_permission_params_are_explicit_for_every_mode() {
             turn["approvalsReviewer"], "user",
             "turn/start reviewer for {mode:?}"
         );
+        if mode == PermissionMode::DenyAll {
+            assert_eq!(
+                turn["sandboxPolicy"]["type"], "readOnly",
+                "turn/start sandbox policy"
+            );
+        } else {
+            assert!(turn.get("sandboxPolicy").is_none(), "turn/start sandbox");
+        }
         session.close().await.expect("close");
 
         let fixture = Fixture::new("echo 1 1");
@@ -3080,8 +3103,74 @@ async fn codex_permission_params_are_explicit_for_every_mode() {
             resume["approvalsReviewer"], "user",
             "thread/resume reviewer for {mode:?}"
         );
+        if mode == PermissionMode::DenyAll {
+            assert_eq!(resume["sandbox"], "read-only", "thread/resume sandbox");
+        } else {
+            assert!(resume.get("sandbox").is_none(), "thread/resume sandbox");
+        }
+        assert_eq!(
+            session.resume_token(),
+            Some("thread-resume-token".to_owned())
+        );
         session.close().await.expect("close");
     }
+}
+
+#[tokio::test]
+async fn codex_rejects_profile_mismatched_turn_requests() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let agentic = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()),
+        )
+        .await
+        .expect("open agentic session");
+    let mut recorder = Recorder::default();
+    let error = agentic
+        .turn(
+            TurnRequest::StructuredShot(StructuredShotTask::new(
+                "wrong".to_owned(),
+                serde_json::json!({"type": "object"}),
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect_err("agentic session rejects structured shot");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(!error.prompt_dispatched);
+    agentic.close().await.expect("close agentic");
+
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let runtime = fixture.discover(&registry).await;
+    let structured = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::StructuredShot),
+        )
+        .await
+        .expect("open structured shot session");
+    let error = structured
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "wrong".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("structured shot session rejects agentic turn");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(!error.prompt_dispatched);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("turn/start").count(), 0);
+    structured.close().await.expect("close structured");
 }
 
 #[tokio::test]

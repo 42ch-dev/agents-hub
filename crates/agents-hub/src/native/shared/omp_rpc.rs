@@ -325,9 +325,16 @@ impl OmpRpcDriver {
                 "omp RPC working directory is not a directory",
             ));
         }
+        let capabilities = support_levels()
+            .narrowed(&Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            })
+            .to_capabilities();
         Ok(Box::new(OmpRpcSession {
             handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
+            capabilities,
             timeouts: self.timeouts,
             runtime: runtime.clone(),
             registry: registry.clone(),
@@ -335,6 +342,7 @@ impl OmpRpcDriver {
             active: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
@@ -822,7 +830,7 @@ impl Driver for OmpRpcDriver {
             supported_profiles: vec![SessionProfile::PureReasoning],
             pure_reasoning_support: pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
-            host_auth: HostAuthStatus::Ready,
+            host_auth: HostAuthStatus::Unobserved,
             handshake: started.elapsed(),
         })
     }
@@ -1364,7 +1372,7 @@ async fn write_line(
     deadline: Instant,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
-    prompt: bool,
+    prompt: Option<&AtomicBool>,
 ) -> Result<(), Refused> {
     let Some(stdin) = stdin.as_mut() else {
         return Err(protocol_error("omp RPC stdin is closed"));
@@ -1374,7 +1382,7 @@ async fn write_line(
     let sleep = tokio::time::sleep(deadline.saturating_duration_since(Instant::now()));
     tokio::pin!(sleep);
     while written < bytes.len() {
-        let body = prompt && written > 0;
+        let body = prompt.is_some() && written > 0;
         tokio::select! {
             biased;
             _ = cancel_notify.notified() => {
@@ -1393,11 +1401,17 @@ async fn write_line(
                     return Err(protocol_error("omp RPC write failed").with_prompt_dispatched(body));
                 }
                 written += accepted;
+                if let Some(dispatched) = prompt {
+                    dispatched.store(true, Ordering::Release);
+                }
             }
         }
     }
+    if let Some(dispatched) = prompt {
+        dispatched.store(true, Ordering::Release);
+    }
     // The line body is written; only newline and flush can still fail.
-    let post_write = |error: Refused| error.with_prompt_dispatched(prompt);
+    let post_write = |error: Refused| error.with_prompt_dispatched(prompt.is_some());
     tokio::select! {
         biased;
         _ = cancel_notify.notified() => {
@@ -1448,7 +1462,7 @@ async fn request(
         deadline,
         cancel_requested,
         cancel_notify,
-        false,
+        None,
     )
     .await?;
     let frame = process
@@ -1604,6 +1618,7 @@ async fn send_prompt(
     cancel_notify: &Notify,
     consent: &Destination,
     sink: &mut dyn FrameSink,
+    dispatched: &AtomicBool,
 ) -> Result<TurnOutcome, Refused> {
     process.matched_assistant = false;
     process.turn_usage = None;
@@ -1624,7 +1639,7 @@ async fn send_prompt(
         deadline,
         cancel_requested,
         cancel_notify,
-        true,
+        Some(dispatched),
     )
     .await?;
     let result = async {
@@ -1831,8 +1846,9 @@ pub struct OmpRpcSession {
     registry: RuntimeRegistry,
     closed: AtomicBool,
     active: AtomicBool,
-    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
+    cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
     cancel_requested: AtomicBool,
+    prompt_dispatched: AtomicBool,
     cancel_notify: Arc<Notify>,
     turning: AsyncMutex<()>,
     process: AsyncMutex<Option<Process>>,
@@ -1985,6 +2001,7 @@ impl OmpRpcSession {
             &self.cancel_notify,
             &pure.destination,
             sink,
+            &self.prompt_dispatched,
         )
         .await
     }
@@ -2002,6 +2019,10 @@ impl Session for OmpRpcSession {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -2072,6 +2093,7 @@ impl Session for OmpRpcSession {
             return Err(Refused::from(Refusal::ConsentMissing));
         }
         self.cancel_requested.store(false, Ordering::Release);
+        self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
         let result = self.run_turn(pure, sink).await;
@@ -2086,7 +2108,12 @@ impl Session for OmpRpcSession {
         };
         let process = self.process.lock().await.take();
         let Some(process) = process else {
-            *self.cancel_complete.lock().await = Some(Err(error.code));
+            *self.cancel_complete.lock().await = Some(Err(Refused {
+                code: error.code,
+                message: error.message.clone(),
+                source: None,
+                prompt_dispatched: error.prompt_dispatched,
+            }));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
             return Err(error);
@@ -2108,9 +2135,19 @@ impl Session for OmpRpcSession {
         let cancelled = error.code == Refusal::Cancelled;
         let reclaim = ensure_reclaimed(proof);
         let cancel_result = match &reclaim {
-            Err(reclaim) => Err(reclaim.code),
+            Err(reclaim) => Err(Refused {
+                code: reclaim.code,
+                message: reclaim.message.clone(),
+                source: None,
+                prompt_dispatched: reclaim.prompt_dispatched || error.prompt_dispatched,
+            }),
             Ok(()) if cancelled => Ok(()),
-            Ok(()) => Err(error.code),
+            Ok(()) => Err(Refused {
+                code: error.code,
+                message: error.message.clone(),
+                source: None,
+                prompt_dispatched: error.prompt_dispatched,
+            }),
         };
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
@@ -2128,22 +2165,39 @@ impl Session for OmpRpcSession {
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refused::from(Refusal::InvalidInput));
         }
+        // omp RPC exposes no cancel request; cancellation retires the transport
+        // and the settled turn result carries the exact prompt_dispatched state.
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(result) = *self.cancel_complete.lock().await {
-                return result.map_err(Refused::from);
+            let stored = self
+                .cancel_complete
+                .lock()
+                .await
+                .as_ref()
+                .map(|result| match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                        prompt_dispatched: error.prompt_dispatched,
+                    }),
+                });
+            if let Some(result) = stored {
+                return result;
             }
+            let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
             if !self.active.load(Ordering::Acquire) {
                 return if self.closed.load(Ordering::Acquire) {
-                    Err(Refused::from(Refusal::HandleClosed))
+                    Err(Refused::from(Refusal::HandleClosed).with_prompt_dispatched(dispatched))
                 } else {
-                    Err(Refused::from(Refusal::Timeout))
+                    Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched))
                 };
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Refused::from(Refusal::Timeout));
+                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -2213,6 +2267,7 @@ mod tests {
             active: AtomicBool::new(false),
             cancel_complete: Mutex::new(None),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
             turning: Mutex::new(()),
             process: Mutex::new(None),
@@ -2282,6 +2337,7 @@ mod tests {
                 .expect("spawn prompt fixture");
         let cancel_requested = AtomicBool::new(false);
         let cancel_notify = Notify::new();
+        let dispatched = AtomicBool::new(false);
         let mut sink = DiscardSink;
         let error = super::send_prompt(
             &mut process,
@@ -2291,6 +2347,7 @@ mod tests {
             &cancel_notify,
             &consent,
             &mut sink,
+            &dispatched,
         )
         .await
         .expect_err("failed prompt response must refuse");
@@ -3048,6 +3105,7 @@ mod tests {
     async fn write_line_pre_write_failures_report_not_dispatched() {
         let cancel_requested = AtomicBool::new(false);
         let cancel_notify = Notify::new();
+        let dispatched = AtomicBool::new(false);
         let mut closed: Option<tokio::process::ChildStdin> = None;
         let error = super::write_line(
             &mut closed,
@@ -3055,7 +3113,7 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             &cancel_requested,
             &cancel_notify,
-            true,
+            Some(&dispatched),
         )
         .await
         .expect_err("closed stdin must refuse");
@@ -3078,7 +3136,7 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             &cancel_requested,
             &cancel_notify,
-            true,
+            Some(&dispatched),
         )
         .await
         .expect_err("cancel before write must refuse");
@@ -3092,6 +3150,7 @@ mod tests {
     async fn write_line_partial_body_timeout_reports_dispatched() {
         let cancel_requested = AtomicBool::new(false);
         let cancel_notify = Notify::new();
+        let dispatched = AtomicBool::new(false);
         let mut child = tokio::process::Command::new("/bin/sh")
             .args(["-c", "sleep 5"])
             .stdin(std::process::Stdio::piped())
@@ -3107,7 +3166,7 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_millis(200),
             &cancel_requested,
             &cancel_notify,
-            true,
+            Some(&dispatched),
         )
         .await
         .expect_err("pipe-full body write must time out");

@@ -1370,6 +1370,15 @@ async fn cancel_between_turns_is_invalid_input() {
         .await
         .expect("open");
     assert_eq!(
+        session.capabilities(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    );
+    assert!(session.resume_token().is_some());
+    assert_eq!(
         session.cancel().await.expect_err("idle cancel").code,
         Refusal::InvalidInput
     );
@@ -1639,6 +1648,19 @@ async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
         )
         .await
         .expect("open resumed DSH session");
+    assert_eq!(
+        session.resume_token(),
+        Some("prior-session-token".to_owned())
+    );
+    assert_eq!(
+        session.capabilities(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            resume: true,
+            ..Capabilities::default()
+        }
+    );
     for prompt in ["first", "second"] {
         let mut recorder = Recorder::default();
         let outcome = session
@@ -1680,7 +1702,7 @@ async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
     assert_clean_proof(&session.close().await.expect("close"));
 
     let reject_dir = fixture.run_dir("reject-resume");
-    let rejected = driver
+    let error = driver
         .open(
             &runtime,
             &registry,
@@ -1688,16 +1710,8 @@ async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
                 .with_resume(Some("prior-session-token".to_owned())),
         )
         .await
-        .expect("open before lazy init");
-    let error = rejected
-        .turn(
-            TurnRequest::Agentic {
-                prompt: "trigger".to_owned(),
-            },
-            &mut Recorder::default(),
-        )
-        .await
-        .expect_err("rejected session/resume must refuse");
+        .err()
+        .expect("rejected session/resume must refuse at open");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert_error_chain_redacted(
         &error,
@@ -1708,7 +1722,6 @@ async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
         ],
     );
     assert!(prompt_lines(&reject_dir).is_empty());
-    assert_clean_proof(&rejected.close().await.expect("close after reject"));
 }
 
 #[tokio::test]

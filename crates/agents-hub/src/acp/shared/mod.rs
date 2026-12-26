@@ -746,6 +746,8 @@ enum TurnEvent {
     Done(Result<TurnOutcome, Refused>),
 }
 
+const REPLAY_FRAME_LIMIT: usize = 256;
+
 #[derive(Default)]
 struct ModelSnapshot {
     advertised: Vec<ModelInfo>,
@@ -763,6 +765,10 @@ struct SessionShared {
     next_turn: AtomicU64,
     active: watch::Sender<bool>,
     models: Mutex<ModelSnapshot>,
+    /// Set while `session/load` is in flight so replayed history is retained.
+    replaying: AtomicBool,
+    /// Bounded buffer of frames replayed by `session/load`.
+    replay: Mutex<Vec<TurnFrame>>,
 }
 
 fn map_notification(
@@ -800,6 +806,14 @@ async fn route_notification(notification: SessionNotification, shared: &SessionS
         .map(|(_, tx)| tx.clone());
     if let Some(tx) = tx {
         let _ = tx.send(TurnEvent::Frame(frame)).await;
+    } else if shared.replaying.load(Ordering::SeqCst) {
+        let mut replay = shared
+            .replay
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if replay.len() < REPLAY_FRAME_LIMIT {
+            replay.push(frame);
+        }
     }
 }
 
@@ -920,6 +934,8 @@ impl AcpDriver {
             next_turn: AtomicU64::new(0),
             active: active.clone(),
             models: Mutex::new(ModelSnapshot::default()),
+            replaying: AtomicBool::new(false),
+            replay: Mutex::new(Vec::new()),
         });
         let trace = HandshakeTrace::new(deadlines.started);
         let (ready_tx, mut ready_rx) =
@@ -1030,14 +1046,18 @@ impl AcpDriver {
                                 }
                             }
                         } else {
+                            *init_shared.session.lock().expect("session slot lock") =
+                                Some(SessionId::new(token.clone()));
+                            init_shared.replaying.store(true, Ordering::SeqCst);
                             let request = LoadSessionRequest::new(token.clone(), cwd)
                                 .mcp_servers(mcp_servers);
-                            match tokio::time::timeout(
+                            let load_result = tokio::time::timeout(
                                 deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
                                 connection.send_request(request).block_task(),
                             )
-                            .await
-                            {
+                            .await;
+                            init_shared.replaying.store(false, Ordering::SeqCst);
+                            match load_result {
                                 Ok(Ok(response)) => {
                                     (SessionId::new(token), response.config_options)
                                 }
@@ -1159,6 +1179,7 @@ impl AcpDriver {
                 runtime: runtime_handle,
                 closed: AtomicBool::new(false),
                 close_proof: Mutex::new(None),
+                prompt_dispatched: Arc::new(AtomicBool::new(false)),
             }),
             Err(mut refusal) => {
                 if let Some(exited_successfully) = observe_leader_exit(&mut tree, &deadlines).await
@@ -1380,6 +1401,7 @@ pub struct AcpSession {
     runtime: RuntimeHandle,
     closed: AtomicBool,
     close_proof: Mutex<Option<ReclaimProof>>,
+    prompt_dispatched: Arc<AtomicBool>,
 }
 
 impl AcpSession {
@@ -1387,6 +1409,21 @@ impl AcpSession {
     #[must_use]
     pub fn runtime(&self) -> &RuntimeHandle {
         &self.runtime
+    }
+
+    /// Returns and clears frames replayed by `session/load` during open.
+    ///
+    /// `session/load` replays prior history as session updates before the
+    /// response arrives; those frames are retained here instead of dropped.
+    #[must_use]
+    pub fn take_replayed_frames(&self) -> Vec<TurnFrame> {
+        std::mem::take(
+            &mut *self
+                .shared
+                .replay
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
     }
 
     async fn set_config_option(
@@ -1633,6 +1670,14 @@ impl Session for AcpSession {
         self.negotiated
     }
 
+    fn resume_token(&self) -> Option<String> {
+        Some(self.session_id.0.to_string())
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
+    }
+
     async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
         AcpSession::advertised_models(self).await
     }
@@ -1678,6 +1723,7 @@ impl Session for AcpSession {
             }
             *slot = Some((turn_id, tx.clone()));
             self.shared.active.send_replace(true);
+            self.prompt_dispatched.store(false, Ordering::Release);
         }
         let mut guard = TurnGuard {
             shared: self.shared.clone(),
@@ -1689,7 +1735,9 @@ impl Session for AcpSession {
         let shared = self.shared.clone();
         let connection = self.connection.clone();
         let session_id = self.session_id.clone();
+        let prompt_dispatched = Arc::clone(&self.prompt_dispatched);
         tokio::spawn(async move {
+            prompt_dispatched.store(true, Ordering::Release);
             let result = connection
                 .send_request(PromptRequest::new(
                     session_id,
@@ -1773,6 +1821,8 @@ mod tests {
             next_turn: AtomicU64::new(0),
             active,
             models: Mutex::new(ModelSnapshot::default()),
+            replaying: AtomicBool::new(false),
+            replay: Mutex::new(Vec::new()),
         };
 
         let commands: SessionNotification = serde_json::from_value(serde_json::json!({
@@ -2118,6 +2168,8 @@ mod tests {
             next_turn: AtomicU64::new(0),
             active: watch::channel(false).0,
             models: Mutex::new(models),
+            replaying: AtomicBool::new(false),
+            replay: Mutex::new(Vec::new()),
         });
         let notify_shared = shared.clone();
         let (client_channel, agent_channel) = agent_client_protocol::Channel::duplex();
@@ -2192,6 +2244,7 @@ mod tests {
             runtime: RuntimeHandle::mint(),
             closed: AtomicBool::new(false),
             close_proof: Mutex::new(None),
+            prompt_dispatched: Arc::new(AtomicBool::new(false)),
         };
         (session, cancel_rx)
     }
@@ -2468,6 +2521,8 @@ mod tests {
             next_turn: AtomicU64::new(7),
             active,
             models: Mutex::new(ModelSnapshot::default()),
+            replaying: AtomicBool::new(false),
+            replay: Mutex::new(Vec::new()),
         });
         let outcome = Ok(TurnOutcome {
             stop: StopReason::EndTurn,
@@ -2496,6 +2551,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_frames_are_retained_while_session_load_is_inflight() {
+        let (active, _active_rx) = watch::channel(false);
+        let shared = Arc::new(SessionShared {
+            session: Mutex::new(Some(SessionId::new("sess_1"))),
+            turn: Mutex::new(None),
+            enqueue: tokio::sync::Mutex::new(()),
+            switch: tokio::sync::Mutex::new(()),
+            next_turn: AtomicU64::new(0),
+            active,
+            models: Mutex::new(ModelSnapshot::default()),
+            replaying: AtomicBool::new(true),
+            replay: Mutex::new(Vec::new()),
+        });
+        route_notification(text_notification(), &shared).await;
+        shared.replaying.store(false, Ordering::SeqCst);
+        let replayed = std::mem::take(&mut *shared.replay.lock().expect("replay lock"));
+        assert_eq!(
+            replayed,
+            vec![TurnFrame::Text {
+                delta: "hello".to_owned()
+            }]
+        );
+    }
+
+    #[tokio::test]
     async fn routed_frame_is_enqueued_before_done_when_lock_won_first() {
         let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
         let (active, _active_rx) = watch::channel(true);
@@ -2507,6 +2587,8 @@ mod tests {
             next_turn: AtomicU64::new(7),
             active,
             models: Mutex::new(ModelSnapshot::default()),
+            replaying: AtomicBool::new(false),
+            replay: Mutex::new(Vec::new()),
         });
         let outcome = Ok(TurnOutcome {
             stop: StopReason::EndTurn,

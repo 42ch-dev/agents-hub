@@ -916,6 +916,10 @@ impl Session for BoundedSession {
         self.inner.resume_token()
     }
 
+    fn prompt_dispatched(&self) -> bool {
+        self.inner.prompt_dispatched()
+    }
+
     async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
         let models = self.inner.advertised_models().await?;
         Ok(models
@@ -1025,7 +1029,7 @@ impl Session for BoundedSession {
                     Ok((cancel_result, turn_result)) => {
                         let prompt_dispatched = match &turn_result {
                             Some(Err(error)) => error.prompt_dispatched,
-                            _ => true,
+                            _ => self.inner.prompt_dispatched(),
                         };
                         if let Some(Err(error)) = turn_result
                             && error.code == Refusal::HostAuthUnavailable
@@ -1045,7 +1049,8 @@ impl Session for BoundedSession {
                         }
                     }
                     Err(_) => {
-                        return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true));
+                        return Err(Refused::from(Refusal::Timeout)
+                            .with_prompt_dispatched(self.inner.prompt_dispatched()));
                     }
                 }
             }
@@ -2638,5 +2643,90 @@ mod tests {
             .expect_err("close fails after successful turn");
         assert_eq!(error.code, Refusal::ReclaimUnverified);
         assert!(error.prompt_dispatched);
+    }
+
+    struct TruthSession {
+        dispatched: bool,
+        settle_with: Option<bool>,
+        signal: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Session for TruthSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn prompt_dispatched(&self) -> bool {
+            self.dispatched
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            self.signal.notified().await;
+            match self.settle_with {
+                Some(prompt_dispatched) => {
+                    Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(prompt_dispatched))
+                }
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            self.signal.notify_one();
+            if self.settle_with.is_some() {
+                Err(Refusal::HandleClosed.into())
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_timeout_prompt_dispatched_follows_turn_error_and_inner_state() {
+        for (dispatched, settle_with, expected) in [
+            (false, Some(false), false),
+            (true, Some(true), true),
+            (false, None, false),
+            (true, None, true),
+        ] {
+            let session = BoundedSession::new(
+                Box::new(TruthSession {
+                    dispatched,
+                    settle_with,
+                    signal: Arc::new(tokio::sync::Notify::new()),
+                }),
+                Some(Duration::from_millis(20)),
+            );
+            let error = session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "truth".to_owned(),
+                    },
+                    &mut (),
+                )
+                .await
+                .expect_err("bounded turn must time out");
+            assert_eq!(error.code, Refusal::Timeout);
+            assert_eq!(
+                error.prompt_dispatched, expected,
+                "dispatched={dispatched} settle={settle_with:?}"
+            );
+        }
     }
 }

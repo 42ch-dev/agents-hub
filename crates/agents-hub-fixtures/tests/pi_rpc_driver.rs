@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Recorder, current_uid, lock_env};
+use common::{Recorder, assert_error_chain_redacted, current_uid, lock_env};
 
 use std::collections::HashMap;
 use std::fs;
@@ -1249,6 +1249,8 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
         )
         .await
         .expect("open pi session with resume and model");
+    assert_eq!(session.resume_token(), Some("resume-token".to_owned()));
+    assert!(session.capabilities().resume);
     let args = read_args(&dir);
     assert_eq!(
         &args[1..],
@@ -1309,13 +1311,7 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
         .await
         .expect("tools and usage turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(
-        outcome.usage,
-        Some(Usage {
-            input_tokens: 10,
-            output_tokens: 20,
-        })
-    );
+    assert_eq!(outcome.usage, Some(Usage::new(10, 20)));
     assert_eq!(
         recorder.frames(),
         vec![
@@ -1327,10 +1323,18 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
             TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
                 output: "part".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
             TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
                 output: "done".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
         ]
     );
@@ -1799,4 +1803,96 @@ async fn live_admitted_pi_rpc_handshake() {
             started.elapsed()
         );
     }
+}
+
+#[tokio::test]
+async fn persistent_session_opt_in_returns_resume_token_and_default_keeps_no_session() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+
+    let default_dir = fixture.run_dir("positive");
+    let session = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(default_dir.clone()).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open default pi session");
+    assert_eq!(session.resume_token(), None);
+    assert!(!session.capabilities().resume);
+    assert_eq!(
+        session.capabilities(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    );
+    assert!(read_args(&default_dir).contains(&"--no-session".to_owned()));
+    session.close().await.expect("close default session");
+
+    let persistent_dir = fixture.run_dir("positive");
+    let session = PiRpcDriver::new()
+        .with_persistent_sessions(true)
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(persistent_dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open persistent pi session");
+    assert_eq!(session.resume_token(), Some("fixture".to_owned()));
+    assert!(session.capabilities().resume);
+    let args = read_args(&persistent_dir);
+    assert_eq!(&args[1..], &["--mode", "rpc"]);
+    session.close().await.expect("close persistent session");
+}
+
+#[tokio::test]
+async fn stderr_auth_failure_classifies_without_echoing_raw_stderr() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    install_pi_script(
+        &fixture,
+        "#!/bin/sh\nprintf 'Unauthorized: API_KEY=sentinel-pi-key /private/pi/auth.json\\n' >&2\nexit 1\n",
+    );
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    let error = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .err()
+        .expect("auth stderr refuses open");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_eq!(
+        error.message,
+        "Pi host authentication is unavailable; run pi /login or configure credentials in Pi's own host configuration or the caller environment"
+    );
+    assert_error_chain_redacted(
+        &error,
+        &["sentinel-pi-key", "API_KEY", "/private/pi", "Unauthorized"],
+    );
+
+    let error = PiRpcDriver::new()
+        .probe(&runtime, &registry, SessionProfile::Agentic)
+        .await
+        .expect_err("auth stderr refuses probe");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_error_chain_redacted(&error, &["sentinel-pi-key", "API_KEY", "/private/pi"]);
+
+    let error = PiRpcDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("auth stderr refuses catalog");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_error_chain_redacted(&error, &["sentinel-pi-key", "API_KEY", "/private/pi"]);
 }

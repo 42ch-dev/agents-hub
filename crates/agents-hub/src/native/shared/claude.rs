@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -575,6 +576,15 @@ impl Driver for ClaudeDriver {
         if !cwd.is_dir() {
             return Err(Refusal::InvalidInput.into());
         }
+        let observed = Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            mcp_injection: options.profile == SessionProfile::Agentic
+                && !options.mcp_servers.is_empty(),
+            resume: options.resume.is_some(),
+        };
+        let capabilities = support_levels().narrowed(&observed).to_capabilities();
         let model = match options.model.as_ref() {
             Some(selection) => Some(validate_model_id(&selection.model_id)?.to_owned()),
             None => None,
@@ -624,7 +634,8 @@ impl Driver for ClaudeDriver {
             model,
             effort,
             handle: SessionHandle::mint(),
-            capabilities: self.declared(),
+            capabilities,
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -882,6 +893,7 @@ struct TurnConfig {
     is_structured_shot: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drain_stream(
     client: &mut AsyncClient,
     config: TurnConfig,
@@ -890,6 +902,7 @@ async fn drain_stream(
     cancel_notify: &Notify,
     closed: &AtomicBool,
     close_notify: &Notify,
+    session_id: &StdMutex<Option<String>>,
 ) -> StreamPhase {
     let mut state = TurnState {
         is_structured_shot: config.is_structured_shot,
@@ -923,16 +936,24 @@ async fn drain_stream(
             next = client.receive() => next,
         };
         match next {
-            Ok(output) => match process_output(output, config.permission_mode, sink, &mut state) {
-                Ok(ProcessAction::Done(outcome)) => return StreamPhase::Done(Ok(outcome)),
-                Ok(ProcessAction::Continue) => {}
-                Ok(ProcessAction::RespondControl(response)) => {
-                    if let Err(error) = client.send_control_response(response).await {
-                        return StreamPhase::Done(Err(sdk_error(error)));
-                    }
+            Ok(output) => {
+                if let Some(id) = output.session_id()
+                    && crate::acp_agent::validate_resume(id).is_ok()
+                    && let Ok(mut slot) = session_id.lock()
+                {
+                    *slot = Some(id.to_owned());
                 }
-                Err(error) => return StreamPhase::Done(Err(error)),
-            },
+                match process_output(output, config.permission_mode, sink, &mut state) {
+                    Ok(ProcessAction::Done(outcome)) => return StreamPhase::Done(Ok(outcome)),
+                    Ok(ProcessAction::Continue) => {}
+                    Ok(ProcessAction::RespondControl(response)) => {
+                        if let Err(error) = client.send_control_response(response).await {
+                            return StreamPhase::Done(Err(sdk_error(error)));
+                        }
+                    }
+                    Err(error) => return StreamPhase::Done(Err(error)),
+                }
+            }
             Err(error) => return StreamPhase::Done(Err(sdk_error(error))),
         }
     }
@@ -1037,6 +1058,7 @@ pub struct ClaudeSession {
     effort: Option<EffortLevel>,
     handle: SessionHandle,
     capabilities: Capabilities,
+    session_id: StdMutex<Option<String>>,
     closed: AtomicBool,
     active_turn: AtomicBool,
     cancel_requested: AtomicBool,
@@ -1099,6 +1121,7 @@ impl ClaudeSession {
             &self.cancel_notify,
             &self.closed,
             &self.close_notify,
+            &self.session_id,
         )
         .await;
         match phase {
@@ -1153,6 +1176,17 @@ impl Session for ClaudeSession {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    fn resume_token(&self) -> Option<String> {
+        self.session_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
@@ -1601,6 +1635,7 @@ mod tests {
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1706,6 +1741,7 @@ exec sleep 15
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1743,6 +1779,7 @@ exec sleep 15
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(true),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1858,6 +1895,7 @@ exec sleep 15
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1917,6 +1955,7 @@ exec sleep 15
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1952,6 +1991,7 @@ exec sleep 15
             effort: None,
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),

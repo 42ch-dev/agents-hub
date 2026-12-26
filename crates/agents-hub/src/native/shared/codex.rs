@@ -16,7 +16,7 @@ use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
     DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelCatalog, ModelInfo,
     ModelSelection, PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    Refused, RuntimeHandle, RuntimeRegistry, SandboxPolicy, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame,
     TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
@@ -378,6 +378,14 @@ impl Driver for CodexDriver {
     ) -> Result<Box<dyn Session>, Refused> {
         let mcp_config = codex_mcp_config(&options.mcp_servers)?;
         let thread_config = mcp_config.clone();
+        let observed = Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            mcp_injection: thread_config.is_some(),
+            resume: options.resume.is_some(),
+        };
+        let capabilities = support_levels().narrowed(&observed).to_capabilities();
         let connected = spawn_connected(
             runtime,
             registry,
@@ -388,6 +396,7 @@ impl Driver for CodexDriver {
             mcp_config,
             options.profile,
             options.binding.as_deref(),
+            options.sandbox_policy,
         )
         .await?;
         Ok(Box::new(CodexSession {
@@ -396,11 +405,13 @@ impl Driver for CodexDriver {
             thread_id: connected.thread_id,
             tree: AsyncMutex::new(Some(connected.tree)),
             mode: connected.mode,
+            profile: options.profile,
+            sandbox_policy: options.sandbox_policy,
             cwd: options.cwd.clone(),
             model: options.model.clone(),
             mcp_config: thread_config,
             handle: SessionHandle::mint(),
-            capabilities: self.declared(),
+            capabilities,
             closed: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
@@ -422,6 +433,27 @@ pub struct Connected {
     thread_id: String,
     tree: TreeGuard,
     mode: PermissionMode,
+}
+
+fn thread_sandbox(mode: PermissionMode, policy: SandboxPolicy) -> Option<codex_codes::SandboxMode> {
+    // DenyAll without an explicit policy must not inherit a host write sandbox.
+    match (mode, policy) {
+        (PermissionMode::DenyAll, SandboxPolicy::HostDefault) => {
+            Some(codex_codes::SandboxMode::Read_only)
+        }
+        _ => None,
+    }
+}
+
+fn turn_sandbox(mode: PermissionMode, policy: SandboxPolicy) -> Option<codex_codes::SandboxPolicy> {
+    match (mode, policy) {
+        (PermissionMode::DenyAll, SandboxPolicy::HostDefault) => {
+            Some(codex_codes::SandboxPolicy::ReadOnly {
+                network_access: None,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn approval_policy(mode: PermissionMode) -> codex_codes::AskForApproval {
@@ -512,6 +544,7 @@ pub(crate) async fn spawn_connected(
     mcp_config: Option<serde_json::Value>,
     profile: SessionProfile,
     binding_id: Option<&str>,
+    sandbox_policy: SandboxPolicy,
 ) -> Result<Connected, Refused> {
     let (mut client, tree) =
         spawn_app_client(runtime, registry, cwd, Some(profile), binding_id).await?;
@@ -551,6 +584,7 @@ pub(crate) async fn spawn_connected(
                         .and_then(|selection| selection.provider.clone()),
                     service_tier: effective_model
                         .and_then(|selection| selection.service_tier.clone()),
+                    sandbox: thread_sandbox(mode, sandbox_policy),
                     config: mcp_config,
                     ..Default::default()
                 }),
@@ -578,6 +612,7 @@ pub(crate) async fn spawn_connected(
                         .and_then(|selection| selection.provider.clone()),
                     service_tier: effective_model
                         .and_then(|selection| selection.service_tier.clone()),
+                    sandbox: thread_sandbox(mode, sandbox_policy),
                     config: mcp_config,
                     ..Default::default()
                 }),
@@ -855,15 +890,13 @@ async fn list_codex_models(
         .await;
     drop(client);
     ensure_reclaimed(proof)?;
-    let mut catalog = ModelCatalog::readonly(
+    let catalog = ModelCatalog::readonly(
         CatalogSource::CodexModelList,
         providers,
         readonly_reason::RUNTIME_MANAGED_DESTINATION,
     )
     .with_default_provider(default_provider)
     .sanitized();
-    // Codex model/list does not declare a catalog default model.
-    catalog.default_model = None;
     Ok(catalog)
 }
 
@@ -891,6 +924,8 @@ pub struct CodexSession {
     thread_id: String,
     tree: AsyncMutex<Option<TreeGuard>>,
     mode: PermissionMode,
+    profile: SessionProfile,
+    sandbox_policy: SandboxPolicy,
     cwd: PathBuf,
     model: Option<ModelSelection>,
     mcp_config: Option<serde_json::Value>,
@@ -966,6 +1001,14 @@ impl Session for CodexSession {
         self.capabilities
     }
 
+    fn resume_token(&self) -> Option<String> {
+        Some(self.thread_id.clone())
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
+    }
+
     async fn attest(&self) -> Result<Attestation, Refused> {
         crate::native::pure::attest().await
     }
@@ -982,16 +1025,20 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let (prompt, schema, instructions) = match request {
-            TurnRequest::Agentic { prompt } => (prompt, None, None),
-            TurnRequest::PureReasoning(_) => {
+        let (prompt, schema, instructions) = match (self.profile, request) {
+            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (prompt, None, None),
+            (
+                SessionProfile::StructuredShot,
+                TurnRequest::StructuredShot(StructuredShotTask {
+                    prompt,
+                    output_schema,
+                    instructions,
+                }),
+            ) => (prompt, Some(output_schema), instructions),
+            (_, TurnRequest::PureReasoning(_)) => {
                 return Err(crate::native::pure::unsupported_turn());
             }
-            TurnRequest::StructuredShot(StructuredShotTask {
-                prompt,
-                output_schema,
-                instructions,
-            }) => (prompt, Some(output_schema), instructions),
+            _ => return Err(Refusal::Unsupported.into()),
         };
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
@@ -1012,7 +1059,8 @@ impl Session for CodexSession {
                 self.startup.store(true, Ordering::Release);
             }
             let prepare = async {
-                let thread_id = if let Some(instructions) = instructions {
+                let ephemeral = self.profile == SessionProfile::StructuredShot;
+                let thread_id = if ephemeral {
                     let started = client
                         .thread_start(&ThreadStartParams {
                             cwd: Some(self.cwd.to_string_lossy().into_owned()),
@@ -1030,9 +1078,10 @@ impl Session for CodexSession {
                                 .model
                                 .as_ref()
                                 .and_then(|selection| selection.service_tier.clone()),
+                            sandbox: thread_sandbox(self.mode, self.sandbox_policy),
                             config: self.mcp_config.clone(),
                             ephemeral: Some(true),
-                            developer_instructions: Some(instructions),
+                            developer_instructions: instructions,
                             ..Default::default()
                         })
                         .await
@@ -1066,6 +1115,7 @@ impl Session for CodexSession {
                         .model
                         .as_ref()
                         .and_then(|selection| selection.service_tier.clone()),
+                    sandbox_policy: turn_sandbox(self.mode, self.sandbox_policy),
                     ..Default::default()
                 };
                 self.prompt_dispatched.store(true, Ordering::Release);
@@ -2433,6 +2483,8 @@ mod tests {
             thread_id: "thread-fixture".to_owned(),
             tree: AsyncMutex::new(tree),
             mode: PermissionMode::DenyAll,
+            profile: SessionProfile::Agentic,
+            sandbox_policy: SandboxPolicy::HostDefault,
             cwd: PathBuf::new(),
             model: None,
             mcp_config: None,

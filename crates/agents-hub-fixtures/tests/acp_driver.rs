@@ -757,6 +757,7 @@ async fn attest_refuses_unsupported_and_unknown_runtime_is_deterministic() {
             ..Capabilities::default()
         }
     );
+    assert_eq!(session.resume_token(), Some("fixture-session".to_owned()));
     let refusal = session.attest().await.expect_err("attest must refuse");
     assert_eq!(refusal.code, Refusal::Unsupported);
     let unknown = harness
@@ -1489,6 +1490,10 @@ async fn resume_sends_session_load_with_token_cwd_and_mcp_servers() {
     let capabilities = session.capabilities();
     assert!(capabilities.resume);
     assert!(capabilities.mcp_injection);
+    assert_eq!(
+        session.resume_token(),
+        Some("prior-session-token".to_owned())
+    );
     let requests = harness.read_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["method"], "session/load");
@@ -2553,6 +2558,7 @@ async fn session_resume_uses_advertised_resume_and_sanitizes_rejection() {
         .await
         .expect("resume session via session/resume");
     assert!(session.capabilities().resume);
+    assert_eq!(session.resume_token(), Some("resume-tok-1".to_owned()));
     let requests = harness.read_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["method"], "session/resume");

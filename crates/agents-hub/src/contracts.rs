@@ -2406,6 +2406,14 @@ pub trait Session: Send + Sync {
     fn resume_token(&self) -> Option<String> {
         None
     }
+    /// Returns whether the active or most recent turn wrote or sent prompt
+    /// bytes to the runtime.
+    ///
+    /// Timeout wrappers use this to keep `prompt_dispatched` exact: `true`
+    /// only after the driver entered its prompt write/send stage.
+    fn prompt_dispatched(&self) -> bool {
+        false
+    }
     /// Returns models advertised by an open session.
     ///
     /// # Errors

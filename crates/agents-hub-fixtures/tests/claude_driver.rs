@@ -346,7 +346,17 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
     ]);
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    assert_eq!(session.capabilities(), ClaudeDriver.declared());
+    assert_eq!(
+        session.capabilities(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            mcp_injection: false,
+            resume: false,
+        }
+    );
+    assert_eq!(session.resume_token(), None);
     let mut recorder = Recorder::default();
     let outcome = session
         .turn(
@@ -359,12 +369,10 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         .expect("positive turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_eq!(
-        outcome.usage,
-        Some(Usage {
-            input_tokens: 5,
-            output_tokens: 7,
-        })
+        session.resume_token(),
+        Some("00000000-0000-0000-0000-000000000001".to_owned())
     );
+    assert_eq!(outcome.usage, Some(Usage::new(5, 7)));
     assert_eq!(
         recorder.frames(),
         vec![
@@ -385,6 +393,10 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
             TurnFrame::ToolCallUpdate {
                 id: "toolu_1".to_owned(),
                 output: "done".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             },
         ]
     );
@@ -1405,13 +1417,7 @@ async fn structured_shot_passes_json_schema_and_emits_structured_output() {
         .await
         .expect("structured shot turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(
-        outcome.usage,
-        Some(Usage {
-            input_tokens: 3,
-            output_tokens: 4,
-        })
-    );
+    assert_eq!(outcome.usage, Some(Usage::new(3, 4)));
     let recorded_schema = wait_for_json_file(&dir.join("fixture-json-schema.json")).await;
     assert_eq!(recorded_schema, schema);
     assert_eq!(
@@ -1573,13 +1579,7 @@ async fn stream_event_deltas_emit_without_duplicating_assistant_blocks() {
         .await
         .expect("stream turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(
-        outcome.usage,
-        Some(Usage {
-            input_tokens: 4,
-            output_tokens: 6,
-        })
-    );
+    assert_eq!(outcome.usage, Some(Usage::new(4, 6)));
     assert_eq!(
         recorder.frames(),
         vec![

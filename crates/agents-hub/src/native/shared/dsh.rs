@@ -1369,6 +1369,13 @@ impl DshDriver {
         }
         let handle = SessionHandle::mint();
         let resume_pending = options.resume.is_some();
+        let observed = Capabilities {
+            streaming: true,
+            cancel: true,
+            resume: resume_pending,
+            ..Capabilities::default()
+        };
+        let capabilities = support_levels().narrowed(&observed).to_capabilities();
         let session_id = match options.resume {
             Some(token) => token,
             None => mint_session_id()?,
@@ -1382,7 +1389,7 @@ impl DshDriver {
         let connected = spawn_connected(
             &verified,
             &cwd,
-            session_id,
+            session_id.clone(),
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
             reasoning_effort,
@@ -1390,15 +1397,41 @@ impl DshDriver {
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
-        let Connected { client, tree } = connected;
+        let Connected { mut client, tree } = connected;
+        let initialized = if resume_pending {
+            // Validate a resume token eagerly so a bad token fails open, not first turn.
+            let result = async {
+                client.initialize(&cwd).await?;
+                client.resume_session().await?;
+                Ok::<(), Refused>(())
+            }
+            .await;
+            if let Err(error) = result {
+                client.stop_stderr().await;
+                let proof = reclaim_tree(tree, reclaim_reason(&error)).await;
+                drop(client);
+                return match ensure_reclaimed(proof) {
+                    Ok(()) => Err(error),
+                    Err(reclaim) => Err(Refused {
+                        source: Some(Box::new(error)),
+                        ..reclaim
+                    }),
+                };
+            }
+            true
+        } else {
+            false
+        };
         Ok(DshSession {
             client: AsyncMutex::new(client),
             tree: AsyncMutex::new(Some(tree)),
             cwd,
-            initialized: AtomicBool::new(false),
-            resume_pending: AtomicBool::new(resume_pending),
+            session_id,
+            initialized: AtomicBool::new(initialized),
+            resume_pending: AtomicBool::new(false),
             handle,
-            capabilities: declared_capabilities(),
+            capabilities,
+            prompt_dispatched: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             turning: AsyncMutex::new(()),
             closed_tx,
@@ -1608,10 +1641,12 @@ pub struct DshSession {
     client: AsyncMutex<Client>,
     tree: AsyncMutex<Option<ProcessTree>>,
     cwd: PathBuf,
+    session_id: String,
     initialized: AtomicBool,
     resume_pending: AtomicBool,
     handle: SessionHandle,
     capabilities: Capabilities,
+    prompt_dispatched: AtomicBool,
     closed: AtomicBool,
     turning: AsyncMutex<()>,
     closed_tx: watch::Sender<bool>,
@@ -1619,7 +1654,7 @@ pub struct DshSession {
     close_proof: AsyncMutex<Option<ReclaimProof>>,
     active_turn: AtomicBool,
     cancel_requested: AtomicBool,
-    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
+    cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
 }
 
 impl DshSession {
@@ -1638,11 +1673,10 @@ impl DshSession {
         if *cancelled.borrow_and_update() {
             return Err(refused(Refusal::Cancelled, "DSH turn cancelled"));
         }
-        let dispatched = AtomicBool::new(false);
         tokio::select! {
             biased;
             _ = cancelled.changed() => Err(refused(Refusal::Cancelled, "DSH turn cancelled")
-                .with_prompt_dispatched(dispatched.load(Ordering::Acquire))),
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
             result = async {
                 if !self.initialized.load(Ordering::Acquire) {
                     client.initialize(&self.cwd).await?;
@@ -1652,7 +1686,7 @@ impl DshSession {
                     client.resume_session().await?;
                     self.resume_pending.store(false, Ordering::Release);
                 }
-                run_turn(client, prompt, sink, &dispatched).await
+                run_turn(client, prompt, sink, &self.prompt_dispatched).await
             } => result,
         }
     }
@@ -1666,6 +1700,14 @@ impl Session for DshSession {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    fn resume_token(&self) -> Option<String> {
+        Some(self.session_id.clone())
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
@@ -1694,17 +1736,14 @@ impl Session for DshSession {
         };
         let mut client = self.client.lock().await;
         self.cancel_requested.store(false, Ordering::Release);
+        self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
         let result = self.run_turn_locked(&mut client, &prompt, sink).await;
         drop(client);
         let cancelled_requested = self.cancel_requested.load(Ordering::Acquire);
         let closed_requested = self.closed.load(Ordering::Acquire);
-        let prompt_dispatched = result.is_ok()
-            || result
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.prompt_dispatched);
+        let prompt_dispatched = self.prompt_dispatched.load(Ordering::Acquire);
         let mut turn_result = result;
         let close_reason = match &turn_result {
             Ok(outcome) if outcome.stop == StopReason::Cancelled => Some(ReclaimReason::Cancelled),
@@ -1732,11 +1771,18 @@ impl Session for DshSession {
                     usage: None,
                 });
             }
-            let cancel_result = match &turn_result {
-                Ok(outcome) if outcome.stop == StopReason::Cancelled => Ok(()),
-                Ok(_) => Err(Refusal::InvalidInput),
-                Err(error) => Err(error.code),
-            };
+            let cancel_result =
+                match &turn_result {
+                    Ok(outcome) if outcome.stop == StopReason::Cancelled => Ok(()),
+                    Ok(_) => Err(Refused::from(Refusal::InvalidInput)
+                        .with_prompt_dispatched(prompt_dispatched)),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                        prompt_dispatched: error.prompt_dispatched,
+                    }),
+                };
             *self.cancel_complete.lock().await = Some(cancel_result);
         } else {
             *self.cancel_complete.lock().await = Some(Ok(()));
@@ -1756,23 +1802,40 @@ impl Session for DshSession {
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refusal::InvalidInput.into());
         }
+        // DSH exposes no cancel RPC; cancellation reclaims the process tree and
+        // the settled turn result carries the exact prompt_dispatched state.
         self.closed_tx.send_replace(true);
         let deadline = tokio::time::Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
-            if let Some(result) = *self.cancel_complete.lock().await {
-                return result.map_err(Refused::from);
+            let stored = self
+                .cancel_complete
+                .lock()
+                .await
+                .as_ref()
+                .map(|result| match result {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                        prompt_dispatched: error.prompt_dispatched,
+                    }),
+                });
+            if let Some(result) = stored {
+                return result;
             }
+            let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
             if !self.active_turn.load(Ordering::Acquire) {
                 return Err(if self.closed.load(Ordering::Acquire) {
-                    Refusal::HandleClosed
+                    Refused::from(Refusal::HandleClosed)
                 } else {
-                    Refusal::Timeout
+                    Refused::from(Refusal::Timeout)
                 }
-                .into());
+                .with_prompt_dispatched(dispatched));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Refusal::Timeout.into());
+                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -2454,10 +2517,12 @@ EOF
             client: AsyncMutex::new(client),
             tree: AsyncMutex::new(None),
             cwd: PathBuf::new(),
+            session_id: "test-session".to_owned(),
             initialized: AtomicBool::new(false),
             resume_pending: AtomicBool::new(false),
             handle: SessionHandle::mint(),
             capabilities: Capabilities::default(),
+            prompt_dispatched: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             turning: AsyncMutex::new(()),
             closed_tx,
