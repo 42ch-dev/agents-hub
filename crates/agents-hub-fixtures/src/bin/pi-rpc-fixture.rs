@@ -89,6 +89,7 @@ fn main() {
         let Some(object) = parsed.as_object() else {
             continue;
         };
+        append_line(&cwd.join("fixture-commands.log"), &line);
         let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
         let id = object.get("id").cloned().unwrap_or(Value::Null);
         match kind {
@@ -190,6 +191,35 @@ fn main() {
                     }
                 }),
             ),
+            "set_thinking_level" => {
+                let level = object.get("level").and_then(Value::as_str).unwrap_or("");
+                if matches!(
+                    level,
+                    "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+                ) {
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "set_thinking_level",
+                            "success": true,
+                            "data": {"level": level}
+                        }),
+                    );
+                } else {
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "set_thinking_level",
+                            "success": false,
+                            "error": "invalid thinking level"
+                        }),
+                    );
+                }
+            }
             "set_model" => {
                 let provider = object.get("provider").and_then(Value::as_str);
                 let model_id = object.get("modelId").and_then(Value::as_str);

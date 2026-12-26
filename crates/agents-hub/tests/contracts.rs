@@ -1200,6 +1200,11 @@ fn model_selection_builders_preserve_reasoning_effort_and_service_tier() {
         .with_service_tier(Some("priority".to_owned()));
     assert_eq!(selection.provider.as_deref(), Some("provider"));
     assert_eq!(selection.reasoning_effort.as_deref(), Some("high"));
+    for level in ["off", "none", "low"] {
+        let selection =
+            ModelSelection::new("model-1").with_reasoning_effort(Some(level.to_owned()));
+        assert_eq!(selection.reasoning_effort.as_deref(), Some(level));
+    }
     assert_eq!(selection.service_tier.as_deref(), Some("priority"));
     let cleared = selection
         .with_reasoning_effort(None)

@@ -4483,3 +4483,165 @@ async fn steer_delivers_mid_turn_and_refuses_without_active_turn_on_codex() {
     assert!(!steer["threadId"].as_str().unwrap_or("").is_empty());
     session.close().await.expect("close");
 }
+
+#[tokio::test]
+async fn codex_rich_frames_and_usage_map_from_notifications() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("rich");
+    let _env = FixtureEnv::set(&fixture, "rich");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open rich codex session");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(TurnRequest::agentic("rich"), &mut recorder)
+        .await
+        .expect("rich turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let frames = recorder.0.lock().expect("frames lock").clone();
+    assert!(frames.iter().any(|frame| matches!(
+        frame,
+        TurnFrame::Plan { text } if text == "Plan\n[inProgress] step one"
+    )));
+    assert!(frames.iter().any(|frame| matches!(
+        frame,
+        TurnFrame::ToolCallUpdate { id, output, .. } if id == "cmd-1" && output == "out"
+    )));
+    assert!(frames.iter().any(|frame| matches!(
+        frame,
+        TurnFrame::ToolCallUpdate { id, output, diff: Some(diff), .. }
+            if id == "fc-1" && output == "+new" && diff == "+new"
+    )));
+    assert!(frames.iter().any(|frame| matches!(
+        frame,
+        TurnFrame::ToolCallUpdate { diff: Some(diff), .. }
+            if diff == "--- a\n+++ b\n+line"
+    )));
+    assert_eq!(
+        outcome.usage,
+        Some(agents_hub::Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: Some(40),
+            cache_write_tokens: Some(10),
+            reasoning_tokens: Some(5),
+            cost_usd: None,
+            context_window_used: Some(120),
+            context_window_size: Some(200_000),
+        })
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn codex_rate_limit_turn_maps_to_sanitized_refusal_with_exact_dispatch_state() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("rate-limit");
+    let _env = FixtureEnv::set(&fixture, "rate-limit");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open rate-limit session");
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(TurnRequest::agentic("limited"), &mut recorder)
+        .await
+        .expect_err("rate limit turn must refuse");
+    assert_eq!(error.code, Refusal::RateLimited);
+    assert!(error.prompt_dispatched);
+    assert!(error.message.contains("rate limit exceeded"));
+    assert!(error.source.is_none());
+    for forbidden in ["sk-live-secret", "/Users/private", "API_KEY"] {
+        assert!(!error.message.contains(forbidden), "leaked {forbidden}");
+    }
+    session.close().await.expect("close");
+    drop(_env);
+    drop(fixture);
+
+    let fixture = Fixture::new("model-mismatch");
+    let _env = FixtureEnv::set(&fixture, "model-mismatch");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let error = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_model(Some(ModelSelection::new("requested-model".to_owned()))),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("model mismatch must refuse before dispatch");
+    assert_eq!(error.code, Refusal::CapabilityUnproven);
+    assert!(!error.prompt_dispatched);
+}
+
+#[tokio::test]
+async fn codex_reasoning_effort_off_none_low_and_mid_session_set_model() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_model(Some(
+                    ModelSelection::new("requested-model".to_owned())
+                        .with_provider(Some("requested-provider".to_owned()))
+                        .with_reasoning_effort(Some("off".to_owned())),
+                )),
+        )
+        .await
+        .expect("open codex session with off effort");
+    for (model, effort) in [
+        ("requested-model", "off"),
+        ("requested-model-2", "none"),
+        ("requested-model-3", "low"),
+    ] {
+        if model != "requested-model" {
+            session
+                .set_model(
+                    ModelSelection::new(model.to_owned())
+                        .with_provider(Some("requested-provider".to_owned()))
+                        .with_reasoning_effort(Some(effort.to_owned())),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("set_model {model}/{effort}: {error:?}"));
+        }
+        let mut recorder = Recorder::default();
+        session
+            .turn(TurnRequest::agentic("effort"), &mut recorder)
+            .await
+            .unwrap_or_else(|error| panic!("turn {model}/{effort}: {error:?}"));
+        let turn = params_witness(&fixture.home.join("requests.turn-start"));
+        assert_eq!(turn["model"], model);
+        assert_eq!(turn["effort"], effort);
+    }
+    assert_eq!(
+        session
+            .set_model(ModelSelection::new("bad model".to_owned()))
+            .await
+            .expect_err("invalid model id must refuse")
+            .code,
+        Refusal::InvalidInput
+    );
+    session.close().await.expect("close");
+}

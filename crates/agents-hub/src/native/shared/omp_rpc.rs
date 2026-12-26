@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::native::pure::omp_rpc as pure_omp;
-use crate::refusal::host_auth_unavailable;
+use crate::refusal::{host_auth_unavailable, upstream_refusal};
 
 const SEALED_ARGS: &[&str] = &[
     "--mode",
@@ -472,15 +472,16 @@ fn failed_response_error(frame: &Map<String, Value>, message: &str) -> Refused {
         .and_then(Value::as_object)
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str);
-    if ["error", "message"]
+    let detail = ["error", "message"]
         .iter()
         .filter_map(|key| frame.get(*key).and_then(Value::as_str))
         .chain(nested_message)
-        .any(is_auth_failure_text)
-    {
+        .collect::<Vec<_>>()
+        .join(" ");
+    if is_auth_failure_text(&detail) {
         host_auth_unavailable(DriverId::OmpRpc)
     } else {
-        protocol_error(message)
+        upstream_refusal(Refusal::ProtocolError, message, &detail)
     }
 }
 
@@ -2218,7 +2219,7 @@ mod tests {
     use super::{
         AbortObservation, Cleanup, FrameAssembler, LeaderExit, MAX_PENDING_CHUNKS,
         MAX_REASSEMBLED_BYTES, OmpRpcSession, ReclaimProof, ReclaimReason, TreeExit, decode_base64,
-        ensure_reclaimed, with_reclaim_verdict,
+        ensure_reclaimed, failed_response_error, with_reclaim_verdict,
     };
     use crate::{Refusal, RuntimeRegistry, Session, SessionHandle};
     use serde_json::json;
@@ -3149,5 +3150,66 @@ mod tests {
             "partial body prefix reached the pipe before the deadline"
         );
         let _ = child.kill().await;
+    }
+
+    #[test]
+    fn failed_responses_classify_actionable_errors_and_redact_detail() {
+        for (detail, expected) in [
+            (
+                "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config",
+                Refusal::RateLimited,
+            ),
+            (
+                concat!(
+                    "insufficient_quota for account=alice",
+                    "@",
+                    "example.invalid"
+                ),
+                Refusal::QuotaExceeded,
+            ),
+            (
+                "model_not_found for requested model",
+                Refusal::ModelNotFound,
+            ),
+            (
+                "maximum context length exceeded for prompt",
+                Refusal::ContextOverflow,
+            ),
+        ] {
+            let frame = json!({
+                "type": "response",
+                "success": false,
+                "error": detail
+            });
+            let refusal = failed_response_error(
+                frame.as_object().expect("frame object"),
+                "omp RPC command was not successful",
+            );
+            assert_eq!(refusal.code, expected, "{detail}");
+            assert!(!refusal.prompt_dispatched);
+            for forbidden in [
+                "sk-live-secret",
+                "/Users/private",
+                "API_KEY",
+                concat!("alice", "@", "example.invalid"),
+            ] {
+                assert!(
+                    !refusal.message.contains(forbidden),
+                    "leaked {forbidden}: {}",
+                    refusal.message
+                );
+            }
+        }
+        let generic = json!({
+            "type": "response",
+            "success": false,
+            "error": "opaque peer text"
+        });
+        let refusal = failed_response_error(
+            generic.as_object().expect("frame object"),
+            "omp RPC command was not successful",
+        );
+        assert_eq!(refusal.code, Refusal::ProtocolError);
+        assert_eq!(refusal.message, "omp RPC command was not successful");
     }
 }

@@ -13,16 +13,20 @@ use tokio::sync::{Notify, mpsc};
 use codex_codes::protocol::methods;
 use codex_codes::{
     AgentMessageDeltaNotification, ApplyPatchApprovalParams, ApplyPatchApprovalResponse,
-    AskForApproval, CommandExecutionRequestApprovalParams, CommandExecutionRequestApprovalResponse,
+    AskForApproval, CodexErrorInfo, CommandExecutionOutputDeltaNotification,
+    CommandExecutionRequestApprovalParams, CommandExecutionRequestApprovalResponse,
     CommandExecutionStatus, ExecCommandApprovalParams, ExecCommandApprovalResponse,
-    FileChangeRequestApprovalParams, FileChangeRequestApprovalResponse, ItemCompletedNotification,
-    ItemStartedNotification, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    FileChangeOutputDeltaNotification, FileChangeRequestApprovalParams,
+    FileChangeRequestApprovalResponse, ItemCompletedNotification, ItemStartedNotification,
+    JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     ReasoningSummaryTextDeltaNotification, RequestId, Thread, ThreadItemPayload,
     ThreadResumeParams, ThreadResumeResponse, ThreadStartParams, ThreadStartResponse,
     ThreadTokenUsage, ThreadTokenUsageUpdatedNotification, TokenUsageBreakdown,
     ToolRequestUserInputParams, ToolRequestUserInputQuestion, ToolRequestUserInputResponse, Turn,
-    TurnCompletedNotification, TurnInterruptParams, TurnInterruptResponse, TurnStartParams,
-    TurnStartResponse, TurnStartedNotification, TurnStatus, TurnSteerParams, TurnSteerResponse,
+    TurnCompletedNotification, TurnDiffUpdatedNotification, TurnError, TurnInterruptParams,
+    TurnInterruptResponse, TurnPlanStep, TurnPlanStepStatus, TurnPlanUpdatedNotification,
+    TurnStartParams, TurnStartResponse, TurnStartedNotification, TurnStatus, TurnSteerParams,
+    TurnSteerResponse,
 };
 
 const SENTINEL_EMAIL: &str = "sentinel-email-value";
@@ -980,6 +984,108 @@ async fn run_plan(
             )
             .await;
             complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "rich" => {
+            notify(
+                writer,
+                methods::CMD_OUTPUT_DELTA,
+                &CommandExecutionOutputDeltaNotification {
+                    delta: "out".to_owned(),
+                    item_id: "cmd-1".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            notify(
+                writer,
+                methods::FILE_CHANGE_OUTPUT_DELTA,
+                &FileChangeOutputDeltaNotification {
+                    delta: "+new".to_owned(),
+                    item_id: "fc-1".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            notify(
+                writer,
+                methods::TURN_DIFF_UPDATED,
+                &TurnDiffUpdatedNotification {
+                    diff: "--- a\n+++ b\n+line".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            notify(
+                writer,
+                methods::TURN_PLAN_UPDATED,
+                &TurnPlanUpdatedNotification {
+                    explanation: Some("Plan".to_owned()),
+                    plan: vec![TurnPlanStep {
+                        status: TurnPlanStepStatus::InProgress,
+                        step: "step one".to_owned(),
+                    }],
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            notify(
+                writer,
+                methods::THREAD_TOKEN_USAGE_UPDATED,
+                &ThreadTokenUsageUpdatedNotification {
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    token_usage: ThreadTokenUsage {
+                        last: TokenUsageBreakdown {
+                            cache_write_input_tokens: Some(10),
+                            cached_input_tokens: 40,
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            reasoning_output_tokens: 5,
+                            total_tokens: 120,
+                        },
+                        total: TokenUsageBreakdown {
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            total_tokens: 120,
+                            ..Default::default()
+                        },
+                        model_context_window: Some(200_000),
+                    },
+                },
+            )
+            .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "rate-limit" => {
+            notify(
+                writer,
+                methods::TURN_COMPLETED,
+                &TurnCompletedNotification {
+                    thread_id: thread_id.to_owned(),
+                    turn: Turn {
+                        id: turn_id.to_owned(),
+                        status: TurnStatus::Failed,
+                        items: Vec::new(),
+                        error: Some(TurnError {
+                            additional_details: None,
+                            codex_error_info: Some(CodexErrorInfo::RateLimitExceeded),
+                            message: "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config".to_owned(),
+                            misalignment: None,
+                        }),
+                        client_turn_id: None,
+                        completed_at: None,
+                        duration_ms: None,
+                        items_view: None,
+                        root_turn_id: None,
+                        started_at: None,
+                    },
+                },
+            )
+            .await;
         }
         "echo" => {
             let frames = parts

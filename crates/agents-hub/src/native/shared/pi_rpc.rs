@@ -17,7 +17,7 @@ use crate::catalog::cli::parse_available_models;
 use crate::catalog::{CatalogCwd, safe_catalog_model_id, safe_catalog_name};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::driver_io::{StderrTail, drain_stderr_tail, read_line_limited};
-use crate::refusal::host_auth_unavailable;
+use crate::refusal::{host_auth_unavailable, upstream_refusal};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
@@ -125,7 +125,17 @@ fn pi_error(frame: &Map<String, Value>, fallback: &str) -> Refused {
     if is_host_auth_error(frame) {
         host_auth_unavailable(DriverId::PiRpc)
     } else {
-        protocol_error(fallback)
+        let detail = [frame.get("error"), frame.get("message")]
+            .into_iter()
+            .flatten()
+            .filter_map(|value| {
+                value
+                    .as_str()
+                    .or_else(|| value.get("message").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        upstream_refusal(Refusal::ProtocolError, fallback, &detail)
     }
 }
 
@@ -308,6 +318,16 @@ fn validate_model_selection(selection: &ModelSelection) -> Result<(), Refused> {
         return Err(refused(
             Refusal::InvalidInput,
             "pi RPC model provider is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_effort_level(level: &str) -> Result<(), Refused> {
+    if !safe_catalog_name(level) || level.starts_with('-') {
+        return Err(refused(
+            Refusal::InvalidInput,
+            "pi RPC reasoning effort is invalid",
         ));
     }
     Ok(())
@@ -516,6 +536,10 @@ impl Driver for PiRpcDriver {
         true
     }
 
+    fn supports_reasoning_effort(&self) -> bool {
+        true
+    }
+
     fn supports_session_env(&self) -> bool {
         true
     }
@@ -660,7 +684,19 @@ impl Driver for PiRpcDriver {
         let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
         let (stdin, process) = spawn_process(&verified, &launch_args, &cwd, &env_overlay).await?;
         let session = new_session(stdin, process, self.timeouts, persistent);
-        if let Err(error) = session.handshake(options.model.as_ref()).await {
+        let startup = async {
+            session.handshake(options.model.as_ref()).await?;
+            if let Some(effort) = options
+                .model
+                .as_ref()
+                .and_then(|selection| selection.reasoning_effort.as_deref())
+            {
+                session.set_thinking_level(effort).await?;
+            }
+            Ok::<(), Refused>(())
+        }
+        .await;
+        if let Err(error) = startup {
             let _ = session.stdin.lock().await.take();
             if let Some(process) = session.process.lock().await.take() {
                 let proof = reclaim_process(
@@ -1458,6 +1494,9 @@ impl PiRpcSession {
     /// unsafe, or a protocol/auth refusal if the RPC command fails.
     pub async fn set_model(&self, selection: &ModelSelection) -> Result<(), Refused> {
         validate_model_selection(selection)?;
+        if let Some(effort) = selection.reasoning_effort.as_deref() {
+            validate_effort_level(effort)?;
+        }
         let provider = selection.provider.as_deref().ok_or_else(|| {
             refused(
                 Refusal::InvalidInput,
@@ -1487,6 +1526,48 @@ impl PiRpcSession {
             process,
             &id,
             "set_model",
+            extra,
+            self.timeouts.command,
+        )
+        .await?;
+        if let Some(effort) = selection.reasoning_effort.as_deref() {
+            drop(guard);
+            self.set_thinking_level_locked(effort).await?;
+        }
+        Ok(())
+    }
+
+    /// Sets the active session's thinking level via the `set_thinking_level` RPC command.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_INPUT` when `level` is unsafe, or a protocol/auth
+    /// refusal if the RPC command fails.
+    pub async fn set_thinking_level(&self, level: &str) -> Result<(), Refused> {
+        validate_effort_level(level)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        self.set_thinking_level_locked(level).await
+    }
+
+    async fn set_thinking_level_locked(&self, level: &str) -> Result<(), Refused> {
+        let id = self.next_id("thinking");
+        let mut extra = Map::new();
+        extra.insert("level".to_owned(), Value::String(level.to_owned()));
+        let mut guard = self.process.lock().await;
+        let Some(process) = guard.as_mut() else {
+            return Err(protocol_error("pi RPC process is not running"));
+        };
+        request(
+            &self.stdin,
+            process,
+            &id,
+            "set_thinking_level",
             extra,
             self.timeouts.command,
         )
@@ -1679,12 +1760,6 @@ impl Session for PiRpcSession {
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
-        if selection.reasoning_effort.is_some() {
-            return Err(refused(
-                Refusal::Unsupported,
-                "pi RPC set_model does not accept a reasoning effort override",
-            ));
-        }
         if selection.service_tier.is_some() {
             return Err(refused(
                 Refusal::Unsupported,
@@ -2417,5 +2492,52 @@ done
             .expect("turn task")
             .expect_err("closed turn must refuse");
         assert_eq!(error.code, Refusal::HandleClosed);
+    }
+
+    #[test]
+    fn actionable_error_frames_classify_and_redact_detail() {
+        for (message, expected) in [
+            (
+                "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config",
+                Refusal::RateLimited,
+            ),
+            (
+                concat!(
+                    "insufficient_quota for account=alice",
+                    "@",
+                    "example.invalid"
+                ),
+                Refusal::QuotaExceeded,
+            ),
+            (
+                "model_not_found for requested model",
+                Refusal::ModelNotFound,
+            ),
+            (
+                "maximum context length exceeded for prompt",
+                Refusal::ContextOverflow,
+            ),
+        ] {
+            let frame = serde_json::json!({"type": "error", "message": message});
+            let error = pi_error(
+                frame.as_object().expect("frame object"),
+                "pi RPC returned an error",
+            );
+            assert_eq!(error.code, expected, "{message}");
+            assert!(!error.prompt_dispatched);
+            assert!(error.source.is_none());
+            for forbidden in [
+                "sk-live-secret",
+                "/Users/private",
+                "API_KEY",
+                concat!("alice", "@", "example.invalid"),
+            ] {
+                assert!(
+                    !error.message.contains(forbidden),
+                    "leaked {forbidden}: {}",
+                    error.message
+                );
+            }
+        }
     }
 }

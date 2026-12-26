@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::ChildStdout;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::refusal::upstream_refusal;
 use crate::supervise::{
     AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest,
     SpawnSpec, StdioMode, Supervisor, TreeStdio, ensure_reclaimed,
@@ -21,7 +22,8 @@ use crate::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
     HostAuthStatus, ModelInfo, ModelSelection, PermissionMode, ProbeReport, PureReasoningSupport,
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Usage,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -34,7 +36,7 @@ use agent_client_protocol::v1::schema::{
     SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
     SessionUpdate, SetSessionConfigOptionRequest, StopReason as AcpStopReason, SystemPrompt,
-    TextContent, ToolCallContent, ToolCallUpdate, ToolKind,
+    TextContent, ToolCallContent, ToolCallStatus as AcpToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
@@ -445,18 +447,35 @@ fn map_acp_error(error: AcpError) -> Refused {
     if error.code == ErrorCode::AUTH_REQUIRED {
         return refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE);
     }
-    let code = if error.code == ErrorCode::REQUEST_CANCELLED {
-        Refusal::Cancelled
-    } else {
-        Refusal::ProtocolError
-    };
-    Refused {
-        code,
-        // Peer text may echo request or credential material.
-        message: "ACP peer returned an error".to_owned(),
-        source: None,
-        prompt_dispatched: false,
+    if error.code == ErrorCode::REQUEST_CANCELLED {
+        return refused(Refusal::Cancelled, "ACP peer returned an error");
     }
+    // Peer text is classified and summarized only when it maps to an
+    // actionable refusal, so unclassified peer text never reaches callers.
+    upstream_refusal(
+        Refusal::ProtocolError,
+        "ACP peer returned an error",
+        &acp_error_detail(&error),
+    )
+}
+
+fn acp_error_detail(error: &AcpError) -> String {
+    let mut parts = Vec::new();
+    if !error.message.is_empty() {
+        parts.push(error.message.clone());
+    }
+    if let Some(data) = &error.data {
+        match data {
+            serde_json::Value::Null => {}
+            serde_json::Value::String(text) => {
+                if !text.is_empty() {
+                    parts.push(text.clone());
+                }
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    parts.join(" ")
 }
 
 fn map_session_load_error(error: AcpError) -> Refused {
@@ -765,8 +784,77 @@ fn tool_update_output(update: &ToolCallUpdate) -> String {
         if !joined.is_empty() {
             return joined;
         }
+        if let Some(terminal) = content.iter().find_map(|entry| match entry {
+            ToolCallContent::Terminal(terminal) => Some(terminal.terminal_id.0.to_string()),
+            _ => None,
+        }) {
+            return terminal;
+        }
     }
     String::new()
+}
+
+fn map_tool_status(status: Option<AcpToolCallStatus>) -> Option<ToolCallStatus> {
+    match status? {
+        AcpToolCallStatus::Pending => Some(ToolCallStatus::Pending),
+        AcpToolCallStatus::InProgress => Some(ToolCallStatus::Running),
+        AcpToolCallStatus::Completed => Some(ToolCallStatus::Completed),
+        AcpToolCallStatus::Failed => Some(ToolCallStatus::Failed),
+        _ => None,
+    }
+}
+
+fn tool_update_exit_code(update: &ToolCallUpdate) -> Option<i32> {
+    let raw = update.fields.raw_output.as_ref()?.as_object()?;
+    ["exit_code", "exitCode"].iter().find_map(|key| {
+        raw.get(*key)
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|code| i32::try_from(code).ok())
+    })
+}
+
+fn tool_update_diff(update: &ToolCallUpdate) -> Option<String> {
+    let content = update.fields.content.as_ref()?;
+    let mut diffs = String::new();
+    for entry in content {
+        if let ToolCallContent::Diff(diff) = entry {
+            diffs.push_str(&format!(
+                "--- {}\n+++ {}\n",
+                diff.path.display(),
+                diff.path.display()
+            ));
+            if let Some(old) = &diff.old_text {
+                for line in old.lines() {
+                    diffs.push('-');
+                    diffs.push_str(line);
+                    diffs.push('\n');
+                }
+            }
+            for line in diff.new_text.lines() {
+                diffs.push('+');
+                diffs.push_str(line);
+                diffs.push('\n');
+            }
+        }
+    }
+    (!diffs.is_empty()).then_some(diffs)
+}
+
+fn map_tool_call_update(update: &ToolCallUpdate) -> TurnFrame {
+    let status = map_tool_status(update.fields.status);
+    let is_error = match status {
+        Some(ToolCallStatus::Failed) => Some(true),
+        Some(ToolCallStatus::Completed) => Some(false),
+        _ => None,
+    };
+    TurnFrame::ToolCallUpdate {
+        id: update.tool_call_id.0.to_string(),
+        output: tool_update_output(update),
+        status,
+        is_error,
+        exit_code: tool_update_exit_code(update),
+        diff: tool_update_diff(update),
+    }
 }
 
 fn map_update(update: &SessionUpdate) -> Option<TurnFrame> {
@@ -782,16 +870,9 @@ fn map_update(update: &SessionUpdate) -> Option<TurnFrame> {
             name: call.name.clone().unwrap_or_else(|| call.title.clone()),
             input: call.raw_input.clone().unwrap_or_default(),
         }),
-        SessionUpdate::ToolCallUpdate(update) => Some(TurnFrame::ToolCallUpdate {
-            id: update.tool_call_id.0.to_string(),
-            output: tool_update_output(update),
-            status: None,
-            is_error: None,
-            exit_code: None,
-            diff: None,
-        }),
-        SessionUpdate::Plan(plan) => Some(TurnFrame::Status {
-            message: plan
+        SessionUpdate::ToolCallUpdate(update) => Some(map_tool_call_update(update)),
+        SessionUpdate::Plan(plan) => Some(TurnFrame::Plan {
+            text: plan
                 .entries
                 .iter()
                 .map(|entry| entry.content.as_str())
@@ -830,6 +911,8 @@ struct SessionShared {
     replaying: AtomicBool,
     /// Bounded buffer of frames replayed by `session/load`.
     replay: Mutex<Vec<TurnFrame>>,
+    /// Latest context-window and cost usage reported during a turn.
+    usage: Mutex<Option<Usage>>,
 }
 
 fn map_notification(
@@ -838,6 +921,27 @@ fn map_notification(
 ) -> Option<TurnFrame> {
     let expected = shared.session.lock().ok()?.clone()?;
     if notification.session_id != expected {
+        return None;
+    }
+    if let SessionUpdate::UsageUpdate(update) = &notification.update {
+        let usage = Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: update
+                .cost
+                .as_ref()
+                .filter(|cost| cost.currency.eq_ignore_ascii_case("USD"))
+                .map(|cost| cost.amount),
+            context_window_used: Some(update.used),
+            context_window_size: Some(update.size),
+        };
+        *shared
+            .usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(usage);
         return None;
     }
     if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
@@ -1103,6 +1207,7 @@ impl AcpDriver {
             models: Mutex::new(ModelSnapshot::default()),
             replaying: AtomicBool::new(false),
             replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         });
         let trace = HandshakeTrace::new(deadlines.started);
         let (ready_tx, mut ready_rx) = oneshot::channel::<
@@ -1957,6 +2062,11 @@ impl Session for AcpSession {
             *slot = Some((turn_id, tx.clone()));
             self.shared.active.send_replace(true);
             self.prompt_dispatched.store(false, Ordering::Release);
+            *self
+                .shared
+                .usage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = None;
         }
         let mut guard = TurnGuard {
             shared: self.shared.clone(),
@@ -1978,7 +2088,13 @@ impl Session for AcpSession {
                 .map_err(|error| map_acp_error(error).with_prompt_dispatched(true))
                 .and_then(|response| {
                     map_stop(response.stop_reason)
-                        .map(|stop| TurnOutcome { stop, usage: None })
+                        .map(|stop| TurnOutcome {
+                            stop,
+                            usage: *shared
+                                .usage
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()),
+                        })
                         .map_err(|error| error.with_prompt_dispatched(true))
                 });
             finish_turn(&shared, turn_id, &tx, result).await;
@@ -2053,6 +2169,7 @@ mod tests {
             models: Mutex::new(ModelSnapshot::default()),
             replaying: AtomicBool::new(false),
             replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         };
 
         let commands: SessionNotification = serde_json::from_value(serde_json::json!({
@@ -2095,19 +2212,30 @@ mod tests {
         ));
 
         // Stable ACP v1 `usage_update` carries context-window fill/size rather
-        // than turn input/output tokens (`cumulativeUsage` requires unstable_token_usage),
-        // so it must deserialize cleanly and be ignored rather than misreported.
+        // than turn input/output tokens, so it records context usage without
+        // emitting a frame or misreporting input/output tokens.
         let usage: SessionNotification = serde_json::from_value(serde_json::json!({
             "sessionId": "sess_1",
             "update": {
                 "sessionUpdate": "usage_update",
                 "used": 1200,
-                "size": 8192
+                "size": 8192,
+                "cost": {"amount": 0.25, "currency": "USD"}
             }
         }))
         .expect("usage_update deserializes");
         assert!(matches!(usage.update, SessionUpdate::UsageUpdate(_)));
         assert!(map_notification(&usage, &shared).is_none());
+        let recorded = shared
+            .usage
+            .lock()
+            .expect("usage lock")
+            .expect("usage recorded");
+        assert_eq!(recorded.input_tokens, 0);
+        assert_eq!(recorded.output_tokens, 0);
+        assert_eq!(recorded.context_window_used, Some(1200));
+        assert_eq!(recorded.context_window_size, Some(8192));
+        assert_eq!(recorded.cost_usd, Some(0.25));
     }
 
     #[test]
@@ -2400,6 +2528,7 @@ mod tests {
             models: Mutex::new(models),
             replaying: AtomicBool::new(false),
             replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         });
         let notify_shared = shared.clone();
         let (client_channel, agent_channel) = agent_client_protocol::Channel::duplex();
@@ -2754,6 +2883,7 @@ mod tests {
             models: Mutex::new(ModelSnapshot::default()),
             replaying: AtomicBool::new(false),
             replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         });
         let outcome = Ok(TurnOutcome {
             stop: StopReason::EndTurn,
@@ -2794,6 +2924,7 @@ mod tests {
             models: Mutex::new(ModelSnapshot::default()),
             replaying: AtomicBool::new(true),
             replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         });
         route_notification(text_notification(), &shared).await;
         shared.replaying.store(false, Ordering::SeqCst);
@@ -2820,6 +2951,7 @@ mod tests {
             models: Mutex::new(ModelSnapshot::default()),
             replaying: AtomicBool::new(false),
             replay: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         });
         let outcome = Ok(TurnOutcome {
             stop: StopReason::EndTurn,
@@ -2950,5 +3082,148 @@ mod tests {
             .await
             .expect("aborted task dropped")
             .expect("drop signal sent");
+    }
+
+    #[test]
+    fn plan_update_maps_to_plan_frame_and_tool_updates_carry_structured_fields() {
+        let plan: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                {"content": "inspect", "priority": "high", "status": "pending"},
+                {"content": "fix", "priority": "medium", "status": "in_progress"}
+            ]
+        }))
+        .expect("plan update");
+        assert_eq!(
+            map_update(&plan),
+            Some(TurnFrame::Plan {
+                text: "inspect\nfix".to_owned()
+            })
+        );
+
+        let running: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "in_progress",
+            "content": [
+                {
+                    "type": "diff",
+                    "path": "/tmp/fixture.rs",
+                    "oldText": "old",
+                    "newText": "new"
+                }
+            ],
+            "rawOutput": {"exit_code": 3}
+        }))
+        .expect("running tool update");
+        match map_update(&running).expect("running frame") {
+            TurnFrame::ToolCallUpdate {
+                id,
+                output,
+                status,
+                is_error,
+                exit_code,
+                diff,
+            } => {
+                assert_eq!(id, "call-1");
+                assert_eq!(status, Some(ToolCallStatus::Running));
+                assert_eq!(is_error, None);
+                assert_eq!(exit_code, Some(3));
+                assert_eq!(output, r#"{"exit_code":3}"#);
+                let diff = diff.expect("diff content");
+                assert!(diff.contains("/tmp/fixture.rs"));
+                assert!(diff.contains("-old"));
+                assert!(diff.contains("+new"));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let failed: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-2",
+            "status": "failed",
+            "content": [{"type": "terminal", "terminalId": "term-1"}]
+        }))
+        .expect("failed tool update");
+        match map_update(&failed).expect("failed frame") {
+            TurnFrame::ToolCallUpdate {
+                id,
+                output,
+                status,
+                is_error,
+                exit_code,
+                diff,
+            } => {
+                assert_eq!(id, "call-2");
+                assert_eq!(output, "term-1");
+                assert_eq!(status, Some(ToolCallStatus::Failed));
+                assert_eq!(is_error, Some(true));
+                assert_eq!(exit_code, None);
+                assert_eq!(diff, None);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let completed: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-3",
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "done"}}]
+        }))
+        .expect("completed tool update");
+        assert_eq!(
+            map_update(&completed),
+            Some(TurnFrame::ToolCallUpdate {
+                id: "call-3".to_owned(),
+                output: "done".to_owned(),
+                status: Some(ToolCallStatus::Completed),
+                is_error: Some(false),
+                exit_code: None,
+                diff: None,
+            })
+        );
+    }
+
+    #[test]
+    fn actionable_peer_errors_classify_and_redact_upstream_detail() {
+        for (message, expected) in [
+            (
+                "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config",
+                Refusal::RateLimited,
+            ),
+            (
+                concat!(
+                    "insufficient_quota: billing limit reached for account=alice",
+                    "@",
+                    "example.invalid"
+                ),
+                Refusal::QuotaExceeded,
+            ),
+            (
+                "model_not_found for requested model",
+                Refusal::ModelNotFound,
+            ),
+            (
+                "maximum context length exceeded for prompt",
+                Refusal::ContextOverflow,
+            ),
+        ] {
+            let refusal = map_acp_error(AcpError::new(ErrorCode::INTERNAL_ERROR, message));
+            assert_eq!(refusal.code, expected, "{message}");
+            assert!(!refusal.prompt_dispatched);
+            assert!(refusal.source.is_none());
+            for forbidden in [
+                "sk-live-secret",
+                "/Users/private",
+                "API_KEY",
+                concat!("alice", "@", "example.invalid"),
+            ] {
+                assert!(
+                    !refusal.message.contains(forbidden),
+                    "leaked {forbidden}: {}",
+                    refusal.message
+                );
+            }
+        }
     }
 }

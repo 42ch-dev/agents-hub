@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::refusal::{upstream_refusal, upstream_refusal_for};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, Supervisor, TreeExit, TreeGuard, ensure_reclaimed,
@@ -24,8 +25,8 @@ use crate::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
     HostAuthStatus, McpServer, McpTransport, PermissionMode, ProbeReport, PureReasoningSupport,
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, Usage,
+    SessionProfile, StopReason, StructuredShotSupport, ToolCallStatus, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, Usage,
 };
 use async_trait::async_trait;
 use claude_codes::io::{
@@ -103,6 +104,109 @@ fn host_auth_unavailable() -> Refused {
         message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
         source: None,
         prompt_dispatched: false,
+    }
+}
+
+fn claude_error_code(error_type: &str, status: Option<u16>) -> Option<Refusal> {
+    match error_type {
+        "rate_limit_error" => Some(Refusal::RateLimited),
+        "not_found_error" => Some(Refusal::ModelNotFound),
+        _ if status == Some(429) => Some(Refusal::RateLimited),
+        _ => None,
+    }
+}
+
+fn claude_result_error_text(result: &claude_codes::io::ResultMessage) -> String {
+    let mut parts = Vec::new();
+    if let Some(text) = result.result.as_deref().filter(|text| !text.is_empty()) {
+        parts.push(text.to_owned());
+    }
+    for error in &result.errors {
+        if !error.is_empty() {
+            parts.push(error.clone());
+        }
+    }
+    if let Some(api_error) = result.api_error.as_deref().filter(|text| !text.is_empty()) {
+        parts.push(api_error.to_owned());
+    }
+    if let Some(api_error_type) = result
+        .api_error_type
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        parts.push(api_error_type.to_owned());
+    }
+    if parts.is_empty() {
+        parts.push(result.subtype.as_str().to_owned());
+    }
+    parts.join("; ")
+}
+
+fn mcp_tool_result_frame(result: &claude_codes::McpToolResultBlock) -> TurnFrame {
+    let output = match &result.content {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => String::new(),
+        content => serde_json::to_string(content).unwrap_or_default(),
+    };
+    TurnFrame::ToolCallUpdate {
+        id: result.tool_use_id.clone(),
+        output,
+        status: Some(if result.is_error == Some(true) {
+            ToolCallStatus::Failed
+        } else {
+            ToolCallStatus::Completed
+        }),
+        is_error: result.is_error,
+        exit_code: None,
+        diff: None,
+    }
+}
+
+fn apply_result_usage(state: &mut Option<Usage>, result: &claude_codes::io::ResultMessage) {
+    let had_usage = state.is_some();
+    let mut usage = state.take().unwrap_or_else(|| Usage::new(0, 0));
+    let mut reported_any = had_usage;
+    if let Some(reported) = &result.usage {
+        reported_any = true;
+        usage.input_tokens = u64::from(reported.input_tokens);
+        usage.output_tokens = u64::from(reported.output_tokens);
+        if reported.cache_read_input_tokens > 0 {
+            usage.cache_read_tokens = Some(u64::from(reported.cache_read_input_tokens));
+        }
+        if reported.cache_creation_input_tokens > 0 {
+            usage.cache_write_tokens = Some(u64::from(reported.cache_creation_input_tokens));
+        }
+        if let Some(thinking) = reported
+            .output_tokens_details
+            .as_ref()
+            .and_then(|details| details.thinking_tokens)
+            .filter(|tokens| *tokens > 0)
+        {
+            usage.reasoning_tokens = Some(thinking);
+        }
+        if let Some(last) = reported.iterations.last() {
+            let used = u64::from(last.input_tokens) + u64::from(last.output_tokens);
+            if used > 0 {
+                usage.context_window_used = Some(used);
+            }
+        }
+    }
+    if result.total_cost_usd > 0.0 {
+        reported_any = true;
+        usage.cost_usd = Some(result.total_cost_usd);
+    }
+    if let Some(size) = result.model_usage.as_ref().and_then(|models| {
+        models
+            .values()
+            .map(|entry| entry.context_window)
+            .filter(|window| *window > 0)
+            .max()
+    }) {
+        reported_any = true;
+        usage.context_window_size = Some(size);
+    }
+    if reported_any {
+        *state = Some(usage);
     }
 }
 
@@ -764,17 +868,31 @@ fn process_output(
                     _ => {}
                 },
                 StreamEvent::Error(err) => {
-                    if err.error.get("type").and_then(serde_json::Value::as_str)
-                        == Some("authentication_error")
-                    {
+                    let error_type = err
+                        .error
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if error_type == "authentication_error" {
                         return Err(host_auth_unavailable());
                     }
-                    return Err(Refused {
-                        code: Refusal::ProtocolError,
-                        message: "claude protocol failed".to_owned(),
-                        source: None,
-                        prompt_dispatched: false,
-                    });
+                    let message = err
+                        .error
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let raw = match (error_type.is_empty(), message.is_empty()) {
+                        (false, false) => format!("{error_type} {message}"),
+                        (false, true) => error_type.to_owned(),
+                        (true, false) => message.to_owned(),
+                        (true, true) => String::new(),
+                    };
+                    return Err(upstream_refusal_for(
+                        claude_error_code(error_type, None).unwrap_or(Refusal::ProtocolError),
+                        Refusal::ProtocolError,
+                        "claude protocol failed",
+                        &raw,
+                    ));
                 }
                 _ => {}
             }
@@ -788,10 +906,18 @@ fn process_output(
                 return Err(host_auth_unavailable());
             }
             if let Some(reported) = &message.message.usage {
-                state.usage = Some(Usage::new(
-                    u64::from(reported.input_tokens),
-                    u64::from(reported.output_tokens),
-                ));
+                state.usage = Some(Usage {
+                    input_tokens: u64::from(reported.input_tokens),
+                    output_tokens: u64::from(reported.output_tokens),
+                    cache_read_tokens: (reported.cache_read_input_tokens > 0)
+                        .then(|| u64::from(reported.cache_read_input_tokens)),
+                    cache_write_tokens: (reported.cache_creation_input_tokens > 0)
+                        .then(|| u64::from(reported.cache_creation_input_tokens)),
+                    reasoning_tokens: None,
+                    cost_usd: None,
+                    context_window_used: None,
+                    context_window_size: None,
+                });
             }
             for block in &message.message.content {
                 match block {
@@ -821,6 +947,14 @@ fn process_output(
                         name: tool.name.clone(),
                         input: tool.input.clone(),
                     })?,
+                    ContentBlock::McpToolUse(tool) => sink.push(TurnFrame::ToolCall {
+                        id: tool.id.clone(),
+                        name: tool.name.clone(),
+                        input: tool.input.clone(),
+                    })?,
+                    ContentBlock::McpToolResult(result) => {
+                        sink.push(mcp_tool_result_frame(result))?;
+                    }
                     _ => {}
                 }
             }
@@ -828,22 +962,32 @@ fn process_output(
         }
         ClaudeOutput::User(message) => {
             for block in &message.message.content {
-                if let ContentBlock::ToolResult(result) = block {
-                    let output = match &result.content {
-                        Some(ToolResultContent::Text(text)) => text.clone(),
-                        Some(ToolResultContent::Structured(blocks)) => {
-                            serde_json::Value::Array(blocks.clone()).to_string()
-                        }
-                        None => String::new(),
-                    };
-                    sink.push(TurnFrame::ToolCallUpdate {
-                        id: result.tool_use_id.clone(),
-                        output,
-                        status: None,
-                        is_error: None,
-                        exit_code: None,
-                        diff: None,
-                    })?;
+                match block {
+                    ContentBlock::ToolResult(result) => {
+                        let output = match &result.content {
+                            Some(ToolResultContent::Text(text)) => text.clone(),
+                            Some(ToolResultContent::Structured(blocks)) => {
+                                serde_json::Value::Array(blocks.clone()).to_string()
+                            }
+                            None => String::new(),
+                        };
+                        sink.push(TurnFrame::ToolCallUpdate {
+                            id: result.tool_use_id.clone(),
+                            output,
+                            status: Some(if result.is_error == Some(true) {
+                                ToolCallStatus::Failed
+                            } else {
+                                ToolCallStatus::Completed
+                            }),
+                            is_error: result.is_error,
+                            exit_code: None,
+                            diff: None,
+                        })?;
+                    }
+                    ContentBlock::McpToolResult(result) => {
+                        sink.push(mcp_tool_result_frame(result))?;
+                    }
+                    _ => {}
                 }
             }
             Ok(ProcessAction::Continue)
@@ -869,12 +1013,7 @@ fn process_output(
             }
         }
         ClaudeOutput::Result(result) => {
-            if let Some(reported) = &result.usage {
-                state.usage = Some(Usage::new(
-                    u64::from(reported.input_tokens),
-                    u64::from(reported.output_tokens),
-                ));
-            }
+            apply_result_usage(&mut state.usage, &result);
             if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
                 if state.is_structured_shot {
                     let Some(value) = result.structured_output else {
@@ -911,14 +1050,35 @@ fn process_output(
                     prompt_dispatched: false,
                 })
             } else {
-                Err(Refusal::ProtocolError.into())
+                let raw = claude_result_error_text(&result);
+                let structured = claude_error_code(
+                    result.api_error_type.as_deref().unwrap_or(""),
+                    result.api_error_status,
+                );
+                Err(upstream_refusal_for(
+                    structured.unwrap_or(Refusal::ProtocolError),
+                    Refusal::ProtocolError,
+                    "claude protocol failed",
+                    &raw,
+                ))
             }
         }
         ClaudeOutput::Error(error) => {
             if error.is_authentication_error() {
                 Err(host_auth_unavailable())
             } else {
-                Err(Refusal::ProtocolError.into())
+                let raw = format!(
+                    "{} {}",
+                    error.error.error_type.as_str(),
+                    error.error.message
+                );
+                Err(upstream_refusal_for(
+                    claude_error_code(error.error.error_type.as_str(), None)
+                        .unwrap_or(Refusal::ProtocolError),
+                    Refusal::ProtocolError,
+                    "claude protocol failed",
+                    &raw,
+                ))
             }
         }
         _ => Ok(ProcessAction::Continue),
@@ -1133,20 +1293,28 @@ async fn probe_protocol_evidence(client: &mut AsyncClient) -> Result<(), Refused
 }
 
 pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
-    let code = match &error {
-        ClaudeError::BinaryNotFound { .. } => Refusal::NotInstalled,
-        ClaudeError::Timeout => Refusal::Timeout,
-        _ => Refusal::ProtocolError,
-    };
-    Refused {
-        code,
-        message: match code {
-            Refusal::NotInstalled => "claude runtime is not installed".to_owned(),
-            Refusal::Timeout => "claude protocol deadline elapsed".to_owned(),
-            _ => "claude protocol failed".to_owned(),
+    match &error {
+        ClaudeError::BinaryNotFound { .. } => Refused {
+            code: Refusal::NotInstalled,
+            message: "claude runtime is not installed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
         },
-        source: None,
-        prompt_dispatched: false,
+        ClaudeError::Timeout => Refused {
+            code: Refusal::Timeout,
+            message: "claude protocol deadline elapsed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
+        ClaudeError::Protocol(message) | ClaudeError::Unknown(message) => {
+            upstream_refusal(Refusal::ProtocolError, "claude protocol failed", message)
+        }
+        _ => Refused {
+            code: Refusal::ProtocolError,
+            message: "claude protocol failed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
     }
 }
 

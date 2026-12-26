@@ -1046,7 +1046,12 @@ mod tests {
                         "api_key".to_owned(),
                         "reasoning".to_owned(),
                     ])
-                    .with_reasoning_efforts(vec!["low".to_owned(), "sk-proj-abcdef".to_owned()])
+                    .with_reasoning_efforts(vec![
+                        "off".to_owned(),
+                        "none".to_owned(),
+                        "low".to_owned(),
+                        "sk-proj-abcdef".to_owned(),
+                    ])
                     .with_default_reasoning_effort(Some("secret".to_owned()))
                     .with_upgrade(Some("next".to_owned())),
                 ],
@@ -1062,7 +1067,7 @@ mod tests {
         assert_eq!(model.display_name.as_deref(), Some("Valid Model"));
         assert_eq!(model.description.as_deref(), Some("A safe description"));
         assert_eq!(model.capabilities, vec!["chat", "reasoning"]);
-        assert_eq!(model.reasoning_efforts, vec!["low"]);
+        assert_eq!(model.reasoning_efforts, vec!["off", "none", "low"]);
         assert!(model.default_reasoning_effort.is_none());
         assert_eq!(model.upgrade.as_deref(), Some("next"));
 

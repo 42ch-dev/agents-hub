@@ -9,15 +9,17 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
-    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, SessionId,
-    SessionNotification, SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, TextContent,
-    ToolCallUpdate, ToolCallUpdateFields,
+    AgentCapabilities, CancelNotification, Content, ContentBlock, ContentChunk, Cost, Diff,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    McpCapabilities, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
+    Plan as AcpPlan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities,
+    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionId, SessionNotification,
+    SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, Terminal,
+    TextContent, ToolCallContent, ToolCallStatus as AcpToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, Result, Stdio};
 
@@ -39,6 +41,8 @@ enum Plan {
     LoadSession,
     OversizedLine,
     PaddedInit { bytes: usize },
+    Rich,
+    PromptError,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -81,6 +85,8 @@ fn session_config_options(
                 "Thought level",
                 current_thought.to_owned(),
                 vec![
+                    SessionConfigSelectOption::new("off", "Off"),
+                    SessionConfigSelectOption::new("none", "None"),
                     SessionConfigSelectOption::new("low", "Low"),
                     SessionConfigSelectOption::new("medium", "Medium"),
                     SessionConfigSelectOption::new("high", "High"),
@@ -136,6 +142,8 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
                     .unwrap_or(8),
             },
             "stream" => Plan::Stream,
+            "rich" => Plan::Rich,
+            "prompt-error" => Plan::PromptError,
             "permission" => Plan::Permission,
             "silent" => Plan::Silent,
             "delay-init" => Plan::DelayInit {
@@ -355,6 +363,53 @@ fn handle_prompt(
             })?;
             Ok(())
         }
+        Plan::Rich => {
+            let plan = AcpPlan::new(vec![
+                PlanEntry::new("inspect", PlanEntryPriority::High, PlanEntryStatus::Pending),
+                PlanEntry::new("fix", PlanEntryPriority::Medium, PlanEntryStatus::InProgress),
+            ]);
+            cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::Plan(plan),
+            ))?;
+            let mut started = ToolCallUpdateFields::default();
+            started.status = Some(AcpToolCallStatus::InProgress);
+            cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("call-1", started)),
+            ))?;
+            let mut completed = ToolCallUpdateFields::default();
+            completed.status = Some(AcpToolCallStatus::Completed);
+            completed.content = Some(vec![
+                ToolCallContent::Diff(Diff::new("/tmp/fixture.rs", "new line").old_text("old line")),
+                ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(
+                    "done",
+                )))),
+            ]);
+            completed.raw_output = Some(serde_json::json!({"exitCode": 0}));
+            cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("call-1", completed)),
+            ))?;
+            let mut failed = ToolCallUpdateFields::default();
+            failed.status = Some(AcpToolCallStatus::Failed);
+            failed.content = Some(vec![ToolCallContent::Terminal(Terminal::new("term-1"))]);
+            cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("call-2", failed)),
+            ))?;
+            let usage = UsageUpdate::new(1200, 8192).cost(Cost::new(0.25, "USD"));
+            cx.send_notification(SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::UsageUpdate(usage),
+            ))?;
+            responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+            Ok(())
+        }
+        Plan::PromptError => responder.respond_with_internal_error(
+            "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config"
+                .to_owned(),
+        ),
         Plan::Hang { .. } => {
             *state.pending.lock().expect("pending lock") = Some(responder);
             Ok(())

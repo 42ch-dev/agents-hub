@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::discovery_impl::AbortOnDrop;
 use crate::driver_io::{StderrTail, drain_stderr_tail};
-use crate::refusal::host_auth_unavailable;
+use crate::refusal::{host_auth_unavailable, upstream_refusal};
 
 const SEALED_ARGS: &[&str] = &["--profile", "sdk"];
 const SEALED_OPTIONS: &[&str] = &["--profile"];
@@ -121,25 +121,34 @@ fn sdk_error(error: DshError) -> Refused {
     if auth_failure {
         return host_auth_unavailable(DriverId::Dsh);
     }
-    let code = match &error {
-        DshError::RequestTimeout { .. } => Refusal::Timeout,
-        DshError::RuntimeNotFound(_) => Refusal::NotInstalled,
-        DshError::Config(_) => Refusal::InvalidInput,
-        DshError::SdkProtocol { .. } | DshError::Json(_) => Refusal::ProtocolError,
-        DshError::TransportClosed(_) | DshError::JsonRpc { .. } | DshError::Io(_) => {
-            Refusal::ProtocolError
-        }
-    };
-    Refused {
-        code,
-        message: match code {
-            Refusal::NotInstalled => "DSH runtime is not installed".to_owned(),
-            Refusal::Timeout => "DSH protocol deadline elapsed".to_owned(),
-            Refusal::InvalidInput => "DSH runtime configuration is invalid".to_owned(),
-            _ => "DSH protocol failed".to_owned(),
+    match &error {
+        DshError::RequestTimeout { .. } => Refused {
+            code: Refusal::Timeout,
+            message: "DSH protocol deadline elapsed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
         },
-        source: None,
-        prompt_dispatched: false,
+        DshError::RuntimeNotFound(_) => Refused {
+            code: Refusal::NotInstalled,
+            message: "DSH runtime is not installed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
+        DshError::Config(_) => Refused {
+            code: Refusal::InvalidInput,
+            message: "DSH runtime configuration is invalid".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
+        DshError::JsonRpc { message, .. } | DshError::TransportClosed(message) => {
+            upstream_refusal(Refusal::ProtocolError, "DSH protocol failed", message)
+        }
+        _ => Refused {
+            code: Refusal::ProtocolError,
+            message: "DSH protocol failed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
     }
 }
 
@@ -2801,5 +2810,59 @@ for line in sys.stdin:
         assert!(error.message.contains("notification"));
         assert!(client.notifications.is_empty());
         assert_eq!(client.retained_notification_bytes, 0);
+    }
+
+    #[test]
+    fn actionable_sdk_errors_classify_and_redact_detail() {
+        for (message, expected) in [
+            (
+                "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private/.config",
+                Refusal::RateLimited,
+            ),
+            (
+                concat!(
+                    "insufficient_quota for account=alice",
+                    "@",
+                    "example.invalid"
+                ),
+                Refusal::QuotaExceeded,
+            ),
+            (
+                "model_not_found for requested model",
+                Refusal::ModelNotFound,
+            ),
+            (
+                "maximum context length exceeded for prompt",
+                Refusal::ContextOverflow,
+            ),
+        ] {
+            let refusal = sdk_error(DshError::JsonRpc {
+                code: Some(-32000),
+                message: message.to_owned(),
+                data: None,
+            });
+            assert_eq!(refusal.code, expected, "{message}");
+            assert!(!refusal.prompt_dispatched);
+            assert!(refusal.source.is_none());
+            for forbidden in [
+                "sk-live-secret",
+                "/Users/private",
+                "API_KEY",
+                concat!("alice", "@", "example.invalid"),
+            ] {
+                assert!(
+                    !refusal.message.contains(forbidden),
+                    "leaked {forbidden}: {}",
+                    refusal.message
+                );
+            }
+        }
+        let generic = sdk_error(DshError::JsonRpc {
+            code: None,
+            message: "opaque peer text".to_owned(),
+            data: None,
+        });
+        assert_eq!(generic.code, Refusal::ProtocolError);
+        assert_eq!(generic.message, "DSH protocol failed");
     }
 }

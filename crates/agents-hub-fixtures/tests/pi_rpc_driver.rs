@@ -1348,13 +1348,13 @@ async fn session_set_model_and_model_snapshot_stay_in_sync() {
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("session-set-model");
     let driver = PiRpcDriver::new();
-    assert!(!driver.supports_reasoning_effort());
+    assert!(driver.supports_reasoning_effort());
     assert!(!driver.supports_service_tier());
     let session = driver
         .open(
             &runtime,
             &registry,
-            SessionOptions::new(dir).with_model(Some(
+            SessionOptions::new(dir.clone()).with_model(Some(
                 ModelSelection::new("custom-model").with_provider(Some("custom".to_owned())),
             )),
         )
@@ -1409,18 +1409,17 @@ async fn session_set_model_and_model_snapshot_stay_in_sync() {
             .code,
         Refusal::InvalidInput
     );
-    assert_eq!(
-        session
-            .set_model(
-                ModelSelection::new("next-model")
-                    .with_provider(Some("other".to_owned()))
-                    .with_reasoning_effort(Some("high".to_owned()))
-            )
-            .await
-            .expect_err("unsupported reasoning effort")
-            .code,
-        Refusal::Unsupported
-    );
+    session
+        .set_model(
+            ModelSelection::new("next-model")
+                .with_provider(Some("other".to_owned()))
+                .with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect("reasoning effort accepted");
+    let commands = fs::read_to_string(dir.join("fixture-commands.log")).expect("commands log");
+    assert!(commands.contains("\"type\":\"set_thinking_level\""));
+    assert!(commands.contains("\"level\":\"high\""));
     assert_eq!(
         session
             .set_model(
@@ -1970,4 +1969,57 @@ async fn steer_delivers_mid_turn_and_refuses_without_active_turn_on_pi_rpc() {
         serde_json::from_str(steers.lines().next().expect("steer line")).expect("steer json");
     assert_eq!(record["message"], "redirect");
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn reasoning_effort_accepts_off_none_low_at_open_and_set_model() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let driver = PiRpcDriver::new();
+    for effort in ["off", "none", "low"] {
+        let dir = fixture.run_dir(&format!("effort-{effort}"));
+        let session = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.clone())
+                    .with_permission_mode(PermissionMode::DenyAll)
+                    .with_model(Some(
+                        ModelSelection::new("fixture-model")
+                            .with_provider(Some("fixture".to_owned()))
+                            .with_reasoning_effort(Some(effort.to_owned())),
+                    )),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("open with effort {effort}: {error:?}"));
+        let commands = fs::read_to_string(dir.join("fixture-commands.log")).expect("commands log");
+        assert!(
+            commands.contains("\"type\":\"set_thinking_level\""),
+            "missing thinking level at open: {commands}"
+        );
+        assert!(
+            commands.contains(&format!("\"level\":\"{effort}\"")),
+            "missing effort {effort} at open: {commands}"
+        );
+        session
+            .set_model(
+                ModelSelection::new("other-model")
+                    .with_provider(Some("other".to_owned()))
+                    .with_reasoning_effort(Some(effort.to_owned())),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("set_model effort {effort}: {error:?}"));
+        let commands = fs::read_to_string(dir.join("fixture-commands.log")).expect("commands log");
+        let last_level = commands
+            .lines()
+            .filter(|line| line.contains("\"set_thinking_level\""))
+            .last()
+            .expect("set_thinking_level command");
+        assert!(
+            last_level.contains(&format!("\"level\":\"{effort}\"")),
+            "missing effort {effort} after set_model: {last_level}"
+        );
+        session.close().await.expect("close effort session");
+    }
 }

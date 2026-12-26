@@ -2618,8 +2618,9 @@ pub trait Session: Send + Sync {
     /// Switches the model of an open session in place.
     ///
     /// ACP switches by exact `model_id` and treats `provider` as optional
-    /// catalog-selection metadata; Pi-RPC requires `provider` alongside
-    /// `model_id`. Other drivers return `UNSUPPORTED`.
+    /// catalog-selection metadata; Codex stores the selection for the next
+    /// turn; Pi-RPC requires `provider` alongside `model_id`. Other drivers
+    /// return `UNSUPPORTED`.
     ///
     /// # Errors
     ///
@@ -2904,6 +2905,15 @@ mod tests {
         };
         assert!(validate_admission(&capable, &effort).is_ok());
         assert!(validate_admission(&capable, &tier).is_ok());
+        for level in ["off", "none", "low"] {
+            let option = SessionOptions::new(".").with_model(Some(
+                ModelSelection::new("model-1").with_reasoning_effort(Some(level.to_owned())),
+            ));
+            assert!(
+                validate_admission(&capable, &option).is_ok(),
+                "reasoning effort {level} must be admitted"
+            );
+        }
         let bad_effort = SessionOptions::new(".").with_model(Some(
             ModelSelection::new("model-1").with_reasoning_effort(Some("bad effort".to_owned())),
         ));

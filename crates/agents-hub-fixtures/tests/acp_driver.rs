@@ -23,7 +23,8 @@ use agents_hub::{
     CapabilitySupport, CatalogSource, ClientInfo, ContentBlock, Driver, DriverId, FrameSink,
     HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode, ProfileBinding,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify,
+    SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    classify,
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
@@ -179,6 +180,15 @@ impl Harness {
         // SAFETY: the lock guard held by this harness serializes env mutation.
         unsafe {
             std::env::set_var("FIXTURE_PLAN", plan);
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        // SAFETY: the lock guard field is still held while this drop body runs.
+        unsafe {
+            std::env::remove_var("FIXTURE_PLAN");
         }
     }
 }
@@ -3538,4 +3548,191 @@ async fn multimodal_image_is_refused_pre_send_without_acp_image_capability() {
     assert!(!refused.prompt_dispatched);
     assert!(harness.read_prompts().is_empty());
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn rich_frames_and_usage_map_from_acp_updates() {
+    let harness = Harness::new("rich").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open rich session");
+    let mut collector = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "go".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect("rich turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let frames = collector.take();
+    assert!(frames.iter().any(|frame| matches!(
+        frame,
+        TurnFrame::Plan { text } if text == "inspect\nfix"
+    )));
+    assert!(frames.iter().any(|frame| matches!(
+        frame,
+        TurnFrame::ToolCallUpdate {
+            id,
+            status: Some(ToolCallStatus::Running),
+            ..
+        } if id == "call-1"
+    )));
+    let completed = frames
+        .iter()
+        .find(|frame| {
+            matches!(
+                frame,
+                TurnFrame::ToolCallUpdate {
+                    id,
+                    status: Some(ToolCallStatus::Completed),
+                    ..
+                } if id == "call-1"
+            )
+        })
+        .expect("completed tool update");
+    match completed {
+        TurnFrame::ToolCallUpdate {
+            output,
+            is_error,
+            exit_code,
+            diff,
+            ..
+        } => {
+            assert_eq!(output, r#"{"exitCode":0}"#);
+            assert_eq!(*is_error, Some(false));
+            assert_eq!(*exit_code, Some(0));
+            let diff = diff.as_deref().expect("diff content");
+            assert!(diff.contains("/tmp/fixture.rs"));
+            assert!(diff.contains("-old line"));
+            assert!(diff.contains("+new line"));
+        }
+        _ => unreachable!("matched completed tool update"),
+    }
+    let failed = frames
+        .iter()
+        .find(|frame| {
+            matches!(
+                frame,
+                TurnFrame::ToolCallUpdate {
+                    id,
+                    status: Some(ToolCallStatus::Failed),
+                    ..
+                } if id == "call-2"
+            )
+        })
+        .expect("failed tool update");
+    match failed {
+        TurnFrame::ToolCallUpdate {
+            output,
+            is_error,
+            exit_code,
+            diff,
+            ..
+        } => {
+            assert_eq!(output, "term-1");
+            assert_eq!(*is_error, Some(true));
+            assert_eq!(*exit_code, None);
+            assert_eq!(*diff, None);
+        }
+        _ => unreachable!("matched failed tool update"),
+    }
+    let usage = outcome.usage.expect("usage update recorded");
+    assert_eq!(usage.input_tokens, 0);
+    assert_eq!(usage.output_tokens, 0);
+    assert_eq!(usage.context_window_used, Some(1200));
+    assert_eq!(usage.context_window_size, Some(8192));
+    assert_eq!(usage.cost_usd, Some(0.25));
+    session.close().await.expect("close rich session");
+}
+
+#[tokio::test]
+async fn prompt_error_classifies_rate_limit_redacts_detail_and_keeps_exact_dispatch_state() {
+    let harness = Harness::new("prompt-error").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open prompt-error session");
+    let mut collector = Collector::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "limited".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect_err("prompt error must refuse");
+    assert_eq!(error.code, Refusal::RateLimited);
+    assert!(error.prompt_dispatched);
+    assert!(error.message.contains("rate limit exceeded"));
+    assert!(error.source.is_none());
+    for forbidden in ["sk-live-secret", "/Users/private", "API_KEY"] {
+        assert!(!error.message.contains(forbidden), "leaked {forbidden}");
+    }
+    session.close().await.expect("close prompt-error session");
+    drop(harness);
+
+    let harness = Harness::new("caps reject-new").await;
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("rejected session/new must refuse before dispatch");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(!error.prompt_dispatched);
+}
+
+#[tokio::test]
+async fn reasoning_effort_accepts_off_none_low_at_open_and_set_model() {
+    let harness = Harness::new("caps model-config thought-config").await;
+    for effort in ["off", "none", "low"] {
+        let session = harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                harness.options(PermissionMode::DenyAll).with_model(Some(
+                    ModelSelection::new("fixture-model-a")
+                        .with_reasoning_effort(Some(effort.to_owned())),
+                )),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("open with effort {effort}: {error:?}"));
+        let requests = harness.read_requests();
+        let last = requests.last().expect("thought level request");
+        assert_eq!(last["method"], "session/set_config_option");
+        assert_eq!(last["params"]["configId"], "thought-sel");
+        assert_eq!(last["params"]["value"], effort);
+        session
+            .set_model(
+                ModelSelection::new("fixture-model-b")
+                    .with_reasoning_effort(Some(effort.to_owned())),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("set_model effort {effort}: {error:?}"));
+        let requests = harness.read_requests();
+        let last = requests.last().expect("set_model thought request");
+        assert_eq!(last["params"]["configId"], "thought-sel");
+        assert_eq!(last["params"]["value"], effort);
+        session.close().await.expect("close effort session");
+    }
 }

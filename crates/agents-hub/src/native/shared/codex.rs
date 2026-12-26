@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_name};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::refusal::upstream_refusal_for;
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
     TreeGuard, classify_reclaim, ensure_reclaimed,
@@ -18,8 +19,8 @@ use crate::{
     FrameSink, HostAuthStatus, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection,
     PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, SandboxPolicy, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, Usage, readonly_reason,
+    SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, ToolCallStatus,
+    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
@@ -137,6 +138,47 @@ fn is_auth_error_info(info: &codex_codes::CodexErrorInfo) -> bool {
     matches!(info, codex_codes::CodexErrorInfo::Unauthorized) || is_http_auth_status(info)
 }
 
+fn codex_error_code(info: &codex_codes::CodexErrorInfo) -> Option<Refusal> {
+    use codex_codes::CodexErrorInfo as Info;
+    match info {
+        Info::ContextWindowExceeded => Some(Refusal::ContextOverflow),
+        Info::RateLimitExceeded => Some(Refusal::RateLimited),
+        Info::UsageLimitExceeded
+        | Info::SessionBudgetExceeded
+        | Info::ApiKeySpendLimitExceeded
+        | Info::ProjectSpendLimitExceeded
+        | Info::OrganizationSpendLimitExceeded
+        | Info::GatewaySpendLimitExceeded => Some(Refusal::QuotaExceeded),
+        Info::ModelNotFound => Some(Refusal::ModelNotFound),
+        Info::HttpConnectionFailed {
+            http_status_code: Some(429),
+        }
+        | Info::ResponseStreamConnectionFailed {
+            http_status_code: Some(429),
+        } => Some(Refusal::RateLimited),
+        _ => None,
+    }
+}
+
+fn codex_error_info_from_error(error: &codex_codes::Error) -> Option<codex_codes::CodexErrorInfo> {
+    match error {
+        codex_codes::Error::JsonRpc {
+            data: Some(data), ..
+        } => data
+            .get("codexErrorInfo")
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
+        _ => None,
+    }
+}
+
+fn codex_error_message(error: &codex_codes::Error) -> String {
+    match error {
+        codex_codes::Error::JsonRpc { message, .. } => message.clone(),
+        codex_codes::Error::ProcessFailed(_, message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn is_unauthorized_error(error: &codex_codes::Error) -> bool {
     matches!(
         error,
@@ -154,18 +196,35 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
     if is_unauthorized_error(&error) {
         return host_auth_unavailable();
     }
-    let code = match error {
-        codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
-        codex_codes::Error::JsonRpc { code: -32602, .. } => Refusal::InvalidInput,
-        _ if stage == "thread/resume" => Refusal::CapabilityUnproven,
-        _ => Refusal::ProtocolError,
-    };
-    // Peer text may echo request config values; never retain it in the public chain.
-    Refused {
-        code,
-        message: format!("Codex {stage} failed"),
-        source: None,
-        prompt_dispatched: false,
+    match &error {
+        codex_codes::Error::BinaryNotFound { .. } => Refused {
+            code: Refusal::NotInstalled,
+            message: "codex runtime is not installed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
+        codex_codes::Error::JsonRpc { code: -32602, .. } => Refused {
+            code: Refusal::InvalidInput,
+            message: format!("Codex {stage} failed"),
+            source: None,
+            prompt_dispatched: false,
+        },
+        _ if stage == "thread/resume" => Refused {
+            code: Refusal::CapabilityUnproven,
+            message: format!("Codex {stage} failed"),
+            source: None,
+            prompt_dispatched: false,
+        },
+        _ => {
+            let structured =
+                codex_error_info_from_error(&error).and_then(|info| codex_error_code(&info));
+            upstream_refusal_for(
+                structured.unwrap_or(Refusal::ProtocolError),
+                Refusal::ProtocolError,
+                &format!("Codex {stage} failed"),
+                &codex_error_message(&error),
+            )
+        }
     }
 }
 
@@ -434,7 +493,7 @@ impl Driver for CodexDriver {
             profile: options.profile,
             sandbox_policy: options.sandbox_policy,
             cwd: options.cwd.clone(),
-            model: options.model.clone(),
+            model: AsyncMutex::new(options.model.clone()),
             mcp_config: thread_config,
             handle: SessionHandle::mint(),
             capabilities,
@@ -981,7 +1040,7 @@ pub struct CodexSession {
     profile: SessionProfile,
     sandbox_policy: SandboxPolicy,
     cwd: PathBuf,
-    model: Option<ModelSelection>,
+    model: AsyncMutex<Option<ModelSelection>>,
     mcp_config: Option<serde_json::Value>,
     handle: SessionHandle,
     capabilities: Capabilities,
@@ -1134,6 +1193,27 @@ impl Session for CodexSession {
         self.prompt_dispatched.load(Ordering::Acquire)
     }
 
+    async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        crate::contracts::validate_model_switch(&selection)?;
+        let _turning = match self.turning.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(Refused::new(
+                    Refusal::InvalidInput,
+                    "cannot switch models during an active turn",
+                ));
+            }
+        };
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        *self.model.lock().await = Some(selection);
+        Ok(())
+    }
+
     async fn attest(&self) -> Result<Attestation, Refused> {
         crate::native::pure::attest().await
     }
@@ -1191,6 +1271,7 @@ impl Session for CodexSession {
         let Some(client) = client_guard.as_mut() else {
             return Err(Refusal::HandleClosed.into());
         };
+        let model_selection = self.model.lock().await.clone();
         enum Startup {
             Done(Result<(String, String), Refused>),
             Close,
@@ -1209,16 +1290,13 @@ impl Session for CodexSession {
                             cwd: Some(self.cwd.to_string_lossy().into_owned()),
                             approval_policy: Some(approval_policy(self.mode)),
                             approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
-                            model: self
-                                .model
+                            model: model_selection
                                 .as_ref()
                                 .map(|selection| selection.model_id.clone()),
-                            model_provider: self
-                                .model
+                            model_provider: model_selection
                                 .as_ref()
                                 .and_then(|selection| selection.provider.clone()),
-                            service_tier: self
-                                .model
+                            service_tier: model_selection
                                 .as_ref()
                                 .and_then(|selection| selection.service_tier.clone()),
                             sandbox: thread_sandbox(self.mode, self.sandbox_policy),
@@ -1234,7 +1312,7 @@ impl Session for CodexSession {
                         started.thread.id,
                         &started.model,
                         &started.model_provider,
-                        self.model.as_ref(),
+                        model_selection.as_ref(),
                         None,
                     )?
                 } else {
@@ -1246,13 +1324,14 @@ impl Session for CodexSession {
                     output_schema: schema,
                     approval_policy: Some(approval_policy(self.mode)),
                     approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
-                    effort: self
-                        .model
+                    model: model_selection
+                        .as_ref()
+                        .map(|selection| selection.model_id.clone()),
+                    effort: model_selection
                         .as_ref()
                         .and_then(|selection| selection.reasoning_effort.clone())
                         .map(codex_codes::ReasoningEffort),
-                    service_tier: self
-                        .model
+                    service_tier: model_selection
                         .as_ref()
                         .and_then(|selection| selection.service_tier.clone()),
                     sandbox_policy: turn_sandbox(self.mode, self.sandbox_policy),
@@ -1561,11 +1640,7 @@ async fn stream_turn(
             }
             ServerMessage::Notification(notification) => {
                 if let Notification::ThreadTokenUsageUpdated(update) = &notification {
-                    let last = &update.token_usage.last;
-                    usage = Some(Usage::new(
-                        u64::try_from(last.input_tokens).unwrap_or(0),
-                        u64::try_from(last.output_tokens).unwrap_or(0),
-                    ));
+                    usage = Some(codex_usage(update));
                 }
                 if let Notification::Error(error) = &notification
                     && let Some(refusal) = error_notification_refusal(error)
@@ -1826,6 +1901,36 @@ async fn respond_interactive_request(
     }
 }
 
+fn codex_usage(update: &codex_codes::ThreadTokenUsageUpdatedNotification) -> Usage {
+    let last = &update.token_usage.last;
+    let positive = |value: i64| u64::try_from(value).ok().filter(|value| *value > 0);
+    Usage {
+        input_tokens: u64::try_from(last.input_tokens).unwrap_or(0),
+        output_tokens: u64::try_from(last.output_tokens).unwrap_or(0),
+        cache_read_tokens: positive(last.cached_input_tokens),
+        cache_write_tokens: last.cache_write_input_tokens.and_then(positive),
+        reasoning_tokens: positive(last.reasoning_output_tokens),
+        cost_usd: None,
+        context_window_used: positive(last.total_tokens),
+        context_window_size: update.token_usage.model_context_window.and_then(positive),
+    }
+}
+
+fn codex_plan_text(update: &codex_codes::TurnPlanUpdatedNotification) -> String {
+    let mut lines = Vec::new();
+    if let Some(explanation) = update
+        .explanation
+        .as_deref()
+        .filter(|explanation| !explanation.is_empty())
+    {
+        lines.push(explanation.to_owned());
+    }
+    for step in &update.plan {
+        lines.push(format!("[{}] {}", json_status_str(&step.status), step.step));
+    }
+    lines.join("\n")
+}
+
 fn notification_frame(notification: &Notification) -> Option<TurnFrame> {
     match notification {
         Notification::AgentMessageDelta(delta) => Some(TurnFrame::Text {
@@ -1836,6 +1941,37 @@ fn notification_frame(notification: &Notification) -> Option<TurnFrame> {
         }),
         Notification::ReasoningTextDelta(delta) => Some(TurnFrame::Thought {
             delta: delta.delta.clone(),
+        }),
+        Notification::CmdOutputDelta(delta) => Some(TurnFrame::ToolCallUpdate {
+            id: delta.item_id.clone(),
+            output: delta.delta.clone(),
+            status: None,
+            is_error: None,
+            exit_code: None,
+            diff: None,
+        }),
+        Notification::FileChangeOutputDelta(delta) => Some(TurnFrame::ToolCallUpdate {
+            id: delta.item_id.clone(),
+            output: delta.delta.clone(),
+            status: None,
+            is_error: None,
+            exit_code: None,
+            diff: Some(delta.delta.clone()),
+        }),
+        Notification::TurnDiffUpdated(update) => Some(TurnFrame::ToolCallUpdate {
+            id: if update.turn_id.is_empty() {
+                "turn-diff".to_owned()
+            } else {
+                update.turn_id.clone()
+            },
+            output: String::new(),
+            status: None,
+            is_error: None,
+            exit_code: None,
+            diff: Some(update.diff.clone()),
+        }),
+        Notification::TurnPlanUpdated(update) => Some(TurnFrame::Plan {
+            text: codex_plan_text(update),
         }),
         Notification::ItemStarted(item) => item_frame(&item.item, true),
         Notification::ItemCompleted(item) => item_frame(&item.item, false),
@@ -1856,6 +1992,8 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
             id,
             command,
             aggregated_output,
+            exit_code,
+            status,
             ..
         } => {
             if started {
@@ -1865,12 +2003,22 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                     input: json!({ "command": command }),
                 })
             } else {
+                let mapped_status = match status {
+                    codex_codes::CommandExecutionStatus::InProgress => ToolCallStatus::Running,
+                    codex_codes::CommandExecutionStatus::Completed => ToolCallStatus::Completed,
+                    codex_codes::CommandExecutionStatus::Failed
+                    | codex_codes::CommandExecutionStatus::Declined => ToolCallStatus::Failed,
+                };
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
                     output: aggregated_output.clone().unwrap_or_default(),
-                    status: None,
-                    is_error: None,
-                    exit_code: None,
+                    status: Some(mapped_status),
+                    is_error: match mapped_status {
+                        ToolCallStatus::Failed => Some(true),
+                        ToolCallStatus::Completed => Some(false),
+                        _ => None,
+                    },
+                    exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
                     diff: None,
                 })
             }
@@ -1882,6 +2030,7 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
             arguments,
             result,
             error,
+            status,
             ..
         } => {
             if started {
@@ -1923,11 +2072,21 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                 } else {
                     String::new()
                 };
+                let mapped_status = match status {
+                    codex_codes::McpToolCallStatus::InProgress => ToolCallStatus::Running,
+                    codex_codes::McpToolCallStatus::Completed => ToolCallStatus::Completed,
+                    codex_codes::McpToolCallStatus::Failed => ToolCallStatus::Failed,
+                };
+                let failed = error.is_some() || mapped_status == ToolCallStatus::Failed;
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
                     output,
-                    status: None,
-                    is_error: None,
+                    status: Some(if failed {
+                        ToolCallStatus::Failed
+                    } else {
+                        mapped_status
+                    }),
+                    is_error: Some(failed),
                     exit_code: None,
                     diff: None,
                 })
@@ -1955,13 +2114,29 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                     input: json!({ "changes": entries }),
                 })
             } else {
+                let mapped_status = match status {
+                    codex_codes::PatchApplyStatus::InProgress => ToolCallStatus::Running,
+                    codex_codes::PatchApplyStatus::Completed => ToolCallStatus::Completed,
+                    codex_codes::PatchApplyStatus::Failed
+                    | codex_codes::PatchApplyStatus::Declined => ToolCallStatus::Failed,
+                };
+                let joined = changes
+                    .iter()
+                    .map(|change| change.diff.as_str())
+                    .filter(|diff| !diff.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
                     output: json_status_str(status),
-                    status: None,
-                    is_error: None,
+                    status: Some(mapped_status),
+                    is_error: match mapped_status {
+                        ToolCallStatus::Failed => Some(true),
+                        ToolCallStatus::Completed => Some(false),
+                        _ => None,
+                    },
                     exit_code: None,
-                    diff: None,
+                    diff: (!joined.is_empty()).then_some(joined),
                 })
             }
         }
@@ -1972,6 +2147,7 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
             arguments,
             content_items,
             status,
+            success,
             ..
         } => {
             if started {
@@ -2007,11 +2183,25 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                         }
                     })
                     .unwrap_or_else(|| json_status_str(status));
+                let mapped_status = match status {
+                    codex_codes::DynamicToolCallStatus::InProgress => ToolCallStatus::Running,
+                    codex_codes::DynamicToolCallStatus::Completed => ToolCallStatus::Completed,
+                    codex_codes::DynamicToolCallStatus::Failed => ToolCallStatus::Failed,
+                };
+                let failed = mapped_status == ToolCallStatus::Failed || success == &Some(false);
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
                     output,
-                    status: None,
-                    is_error: None,
+                    status: Some(if failed {
+                        ToolCallStatus::Failed
+                    } else {
+                        mapped_status
+                    }),
+                    is_error: match (failed, mapped_status) {
+                        (true, _) => Some(true),
+                        (false, ToolCallStatus::Completed) => Some(false),
+                        _ => None,
+                    },
                     exit_code: None,
                     diff: None,
                 })
@@ -2116,10 +2306,23 @@ fn is_unauthorized_turn_error(error: &codex_codes::TurnError) -> bool {
 
 fn turn_error(error: &codex_codes::TurnError) -> Refused {
     if is_unauthorized_turn_error(error) {
-        host_auth_unavailable()
-    } else {
-        Refusal::ProtocolError.into()
+        return host_auth_unavailable();
     }
+    let raw = match error
+        .additional_details
+        .as_deref()
+        .filter(|details| !details.is_empty())
+    {
+        Some(details) => format!("{} {details}", error.message),
+        None => error.message.clone(),
+    };
+    let structured = error.codex_error_info.as_ref().and_then(codex_error_code);
+    upstream_refusal_for(
+        structured.unwrap_or(Refusal::ProtocolError),
+        Refusal::ProtocolError,
+        "codex turn failed",
+        &raw,
+    )
 }
 
 fn error_notification_refusal(error: &codex_codes::ErrorNotification) -> Option<Refused> {
@@ -2139,20 +2342,29 @@ pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
     if is_unauthorized_error(&error) {
         return host_auth_unavailable();
     }
-    let code = match error {
-        codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
-        codex_codes::Error::JsonRpc { code: -32602, .. } => Refusal::InvalidInput,
-        _ => Refusal::ProtocolError,
-    };
-    Refused {
-        code,
-        message: match code {
-            Refusal::NotInstalled => "codex runtime is not installed".to_owned(),
-            Refusal::InvalidInput => "codex rejected the request parameters".to_owned(),
-            _ => "codex SDK request failed".to_owned(),
+    match &error {
+        codex_codes::Error::BinaryNotFound { .. } => Refused {
+            code: Refusal::NotInstalled,
+            message: "codex runtime is not installed".to_owned(),
+            source: None,
+            prompt_dispatched: false,
         },
-        source: None,
-        prompt_dispatched: false,
+        codex_codes::Error::JsonRpc { code: -32602, .. } => Refused {
+            code: Refusal::InvalidInput,
+            message: "codex rejected the request parameters".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        },
+        _ => {
+            let structured =
+                codex_error_info_from_error(&error).and_then(|info| codex_error_code(&info));
+            upstream_refusal_for(
+                structured.unwrap_or(Refusal::ProtocolError),
+                Refusal::ProtocolError,
+                "codex SDK request failed",
+                &codex_error_message(&error),
+            )
+        }
     }
 }
 
@@ -2780,8 +2992,8 @@ mod tests {
             Some(TurnFrame::ToolCallUpdate {
                 id: "mcp-1".to_owned(),
                 output: "ok".to_owned(),
-                status: None,
-                is_error: None,
+                status: Some(ToolCallStatus::Completed),
+                is_error: Some(false),
                 exit_code: None,
                 diff: None,
             })
@@ -2813,10 +3025,10 @@ mod tests {
             Some(TurnFrame::ToolCallUpdate {
                 id: "fc-1".to_owned(),
                 output: "completed".to_owned(),
-                status: None,
-                is_error: None,
+                status: Some(ToolCallStatus::Completed),
+                is_error: Some(false),
                 exit_code: None,
-                diff: None,
+                diff: Some("+line".to_owned()),
             })
         );
 
@@ -2848,8 +3060,8 @@ mod tests {
             Some(TurnFrame::ToolCallUpdate {
                 id: "dyn-1".to_owned(),
                 output: "dyn-ok".to_owned(),
-                status: None,
-                is_error: None,
+                status: Some(ToolCallStatus::Completed),
+                is_error: Some(false),
                 exit_code: None,
                 diff: None,
             })
@@ -2927,7 +3139,7 @@ mod tests {
             profile: SessionProfile::Agentic,
             sandbox_policy: SandboxPolicy::HostDefault,
             cwd: PathBuf::new(),
-            model: None,
+            model: AsyncMutex::new(None),
             mcp_config: None,
             handle: SessionHandle::mint(),
             capabilities: CodexDriver.declared(),

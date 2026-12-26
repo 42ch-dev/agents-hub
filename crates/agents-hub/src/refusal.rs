@@ -274,10 +274,369 @@ impl fmt::Display for Refused {
     }
 }
 
+/// Maximum characters kept from an upstream error summary.
+const MAX_UPSTREAM_DETAIL_CHARS: usize = 160;
+/// Maximum characters inspected before tokenizing an upstream error summary.
+const MAX_UPSTREAM_RAW_CHARS: usize = 1024;
+
+/// Classifies a bounded upstream error summary into an actionable refusal code.
+pub(crate) fn classify_upstream_refusal(raw: &str) -> Option<Refusal> {
+    let bounded: String = raw.chars().take(MAX_UPSTREAM_RAW_CHARS).collect();
+    let lower = bounded.to_ascii_lowercase();
+    let contains_any = |markers: &[&str]| markers.iter().any(|marker| lower.contains(marker));
+    if contains_any(&[
+        "context_length_exceeded",
+        "context window",
+        "context length",
+        "context_window_exceeded",
+        "context overflow",
+        "maximum context",
+        "too many tokens",
+        "prompt is too long",
+        "input is too long",
+        "input length exceeds",
+    ]) {
+        return Some(Refusal::ContextOverflow);
+    }
+    if contains_any(&[
+        "insufficient_quota",
+        "quota exceeded",
+        "quota exhausted",
+        "exceeded your current quota",
+        "usage limit",
+        "spend limit",
+        "billing hard limit",
+        "credit balance",
+        "budget exceeded",
+        "session budget",
+    ]) {
+        return Some(Refusal::QuotaExceeded);
+    }
+    if contains_any(&[
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "429",
+    ]) {
+        return Some(Refusal::RateLimited);
+    }
+    if contains_any(&[
+        "model_not_found",
+        "model not found",
+        "model does not exist",
+        "unknown model",
+        "no such model",
+        "invalid model",
+        "model is not available",
+        "model unavailable",
+    ]) {
+        return Some(Refusal::ModelNotFound);
+    }
+    None
+}
+
+fn is_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{feff}'
+    )
+}
+
+fn upstream_key_is_sensitive(key: &str) -> bool {
+    let compact: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    matches!(
+        compact.as_str(),
+        "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "secret"
+            | "clientsecret"
+            | "key"
+            | "apikey"
+            | "xapikey"
+            | "password"
+            | "passwd"
+            | "auth"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "cookie"
+            | "session"
+            | "bearer"
+            | "privatekey"
+            | "user"
+            | "username"
+            | "email"
+            | "account"
+            | "accountid"
+            | "path"
+            | "file"
+            | "home"
+    ) || compact.ends_with("token")
+        || compact.ends_with("secret")
+        || compact.ends_with("password")
+        || compact.ends_with("apikey")
+}
+
+fn upstream_token_is_sensitive(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if let Some((_scheme, rest)) = token.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+        if let Some((_, query)) = rest.split_once('?') {
+            for pair in query.split('&') {
+                if let Some((key, value)) = pair.split_once('=')
+                    && !value.is_empty()
+                    && upstream_key_is_sensitive(key)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if token.starts_with('/')
+        && [
+            "/users/",
+            "/home/",
+            "/root/",
+            "/private/",
+            "/var/",
+            "/etc/",
+            "/tmp/",
+            "/opt/",
+            "/library/",
+            "/applications/",
+            "/volumes/",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    if token.starts_with("~/")
+        || token.starts_with("~\\")
+        || lower.starts_with("c:\\")
+        || lower.starts_with("c:/")
+        || token.starts_with("\\\\")
+        || lower.contains("/users/")
+        || lower.contains("/home/")
+        || lower.contains("/private/")
+        || lower.contains("\\users\\")
+    {
+        return true;
+    }
+    if let Some((local, domain)) = token.split_once('@')
+        && !local.is_empty()
+        && domain.contains('.')
+        && !token.contains('/')
+    {
+        return true;
+    }
+    for separator in ['=', ':'] {
+        if let Some((key, value)) = token.split_once(separator)
+            && !value.is_empty()
+            && upstream_key_is_sensitive(key)
+        {
+            return true;
+        }
+    }
+    if [
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "akia",
+        "asia",
+        "aiza",
+        "xoxb-",
+        "xoxp-",
+        "eyj",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    if lower.contains("sk-") || lower.contains("ghp_") || lower.contains("github_pat_") {
+        return true;
+    }
+    let len = token.len();
+    if len >= 32
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '_' | '-'))
+    {
+        let hexish = token.chars().all(|ch| ch.is_ascii_hexdigit());
+        let has_base64_punctuation =
+            token.contains('=') || token.contains('+') || token.contains('/');
+        let has_digit = token.chars().any(|ch| ch.is_ascii_digit());
+        let has_alpha = token.chars().any(|ch| ch.is_ascii_alphabetic());
+        if hexish
+            || has_base64_punctuation
+            || (has_digit && has_alpha && len >= 40 && !token.contains('-'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns a bounded, secret-free upstream error summary, or `None` when no
+/// safe detail remains.
+pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_UPSTREAM_RAW_CHARS));
+    for ch in raw.chars().take(MAX_UPSTREAM_RAW_CHARS) {
+        if ch.is_control() || is_format_char(ch) {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let mut parts = Vec::new();
+    let mut redact_next = false;
+    let mut redacted_only = true;
+    for token in cleaned.split_whitespace() {
+        if redact_next {
+            parts.push("[redacted]".to_owned());
+            redact_next = false;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("bearer") || token.eq_ignore_ascii_case("basic") {
+            parts.push(token.to_owned());
+            redact_next = true;
+            continue;
+        }
+        if upstream_token_is_sensitive(token) {
+            parts.push("[redacted]".to_owned());
+        } else {
+            redacted_only = false;
+            parts.push(token.to_owned());
+        }
+    }
+    if redacted_only {
+        return None;
+    }
+    let joined = parts.join(" ");
+    let bounded: String = joined.chars().take(MAX_UPSTREAM_DETAIL_CHARS).collect();
+    let trimmed = bounded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Builds a refusal for an actionable upstream failure with a bounded,
+/// secret-free summary; unclassified failures keep only the static prefix.
+pub(crate) fn upstream_refusal(fallback: Refusal, prefix: &str, raw: &str) -> Refused {
+    let code = classify_upstream_refusal(raw).unwrap_or(fallback);
+    upstream_refusal_for(code, fallback, prefix, raw)
+}
+
+/// Builds a refusal for an explicitly classified upstream failure.
+pub(crate) fn upstream_refusal_for(
+    code: Refusal,
+    fallback: Refusal,
+    prefix: &str,
+    raw: &str,
+) -> Refused {
+    let code = if code == fallback {
+        classify_upstream_refusal(raw).unwrap_or(fallback)
+    } else {
+        code
+    };
+    if code == fallback {
+        return Refused::new(fallback, prefix);
+    }
+    let message = match sanitize_upstream_detail(raw) {
+        Some(detail) => format!("{prefix}: {detail}"),
+        None => prefix.to_owned(),
+    };
+    Refused::new(code, message)
+}
+
 impl Error for Refused {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         self.source
             .as_deref()
             .map(|source| source as &(dyn Error + 'static))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_classification_maps_actionable_failures() {
+        assert_eq!(
+            classify_upstream_refusal("429 Too Many Requests: rate limit exceeded"),
+            Some(Refusal::RateLimited)
+        );
+        assert_eq!(
+            classify_upstream_refusal("insufficient_quota: billing limit reached"),
+            Some(Refusal::QuotaExceeded)
+        );
+        assert_eq!(
+            classify_upstream_refusal("model_not_found for gpt-9"),
+            Some(Refusal::ModelNotFound)
+        );
+        assert_eq!(
+            classify_upstream_refusal("maximum context length exceeded"),
+            Some(Refusal::ContextOverflow)
+        );
+        assert_eq!(classify_upstream_refusal("peer returned an error"), None);
+    }
+
+    #[test]
+    fn upstream_summary_sanitizes_secrets_tokens_and_host_paths() {
+        let refusal = upstream_refusal(
+            Refusal::ProtocolError,
+            "upstream failed",
+            concat!(
+                "429 Too Many Requests for API_KEY=sk-live-secret-token user=alice",
+                "@",
+                "example.invalid path=/Users/alice/private/key.json Bearer abc123"
+            ),
+        );
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            "upstream failed: 429 Too Many Requests for [redacted] [redacted] [redacted] Bearer [redacted]"
+        );
+        for forbidden in [
+            "sk-live-secret-token",
+            concat!("alice", "@", "example.invalid"),
+            "/Users/alice",
+            "abc123",
+        ] {
+            assert!(!refusal.message.contains(forbidden), "leaked {forbidden}");
+        }
+        assert!(!refusal.prompt_dispatched);
+    }
+
+    #[test]
+    fn upstream_summary_bounds_length_and_keeps_generic_errors_static() {
+        let raw = format!("model not found: {}", "detail ".repeat(80));
+        let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", &raw);
+        assert_eq!(refusal.code, Refusal::ModelNotFound);
+        assert!(refusal.message.len() <= "upstream failed: ".len() + MAX_UPSTREAM_DETAIL_CHARS);
+        let generic = upstream_refusal(
+            Refusal::ProtocolError,
+            "upstream failed",
+            "opaque peer text",
+        );
+        assert_eq!(generic.code, Refusal::ProtocolError);
+        assert_eq!(generic.message, "upstream failed");
     }
 }

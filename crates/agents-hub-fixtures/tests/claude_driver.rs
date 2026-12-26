@@ -21,9 +21,9 @@ use agents_hub::manifest::Manifest;
 use agents_hub::{
     ApprovalDecision, ApprovalKind, Capabilities, CapabilitySupport, CapabilitySupportSet,
     ContentBlock, Destination, Driver, DriverId, HostAuthStatus, McpServer, McpTransport,
-    PermissionMode, ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, RuntimeHandle,
-    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
+    ModelSelection, PermissionMode, ProfileBinding, PureReasoning, PureReasoningSupport, Refusal,
+    RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile,
+    StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde_json::{Value, json};
@@ -394,7 +394,7 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
             TurnFrame::ToolCallUpdate {
                 id: "toolu_1".to_owned(),
                 output: "done".to_owned(),
-                status: None,
+                status: Some(ToolCallStatus::Completed),
                 is_error: None,
                 exit_code: None,
                 diff: None,
@@ -1924,4 +1924,107 @@ async fn multimodal_turn_wires_claude_image_blocks_and_refuses_file_refs() {
     assert_eq!(refused.code, Refusal::Unsupported);
 
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn mcp_tool_frames_and_rich_usage_map_from_claude_metadata() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "mcp-tools-usage").await;
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "use mcp".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("mcp tools turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        recorder.frames(),
+        vec![
+            TurnFrame::ToolCall {
+                id: "mcp-1".to_owned(),
+                name: "read".to_owned(),
+                input: json!({"path": "README.md"}),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "mcp-1".to_owned(),
+                output: "mcp-ok".to_owned(),
+                status: Some(ToolCallStatus::Completed),
+                is_error: Some(false),
+                exit_code: None,
+                diff: None,
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "toolu_1".to_owned(),
+                output: "failed".to_owned(),
+                status: Some(ToolCallStatus::Failed),
+                is_error: Some(true),
+                exit_code: None,
+                diff: None,
+            },
+        ]
+    );
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: Some(40),
+            cache_write_tokens: Some(10),
+            reasoning_tokens: Some(5),
+            cost_usd: Some(0.25),
+            context_window_used: Some(100),
+            context_window_size: Some(200_000),
+        })
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn rate_limit_result_maps_to_sanitized_refusal_with_exact_dispatch_state() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "rate-limit-result").await;
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "limited".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("rate limit result must refuse");
+    assert_eq!(error.code, Refusal::RateLimited);
+    assert!(error.prompt_dispatched);
+    assert!(error.message.contains("rate limit exceeded"));
+    assert!(error.source.is_none());
+    for forbidden in ["sk-live-secret", "/Users/private", "API_KEY"] {
+        assert!(!error.message.contains(forbidden), "leaked {forbidden}");
+    }
+    assert_clean_proof(&session.close().await.expect("close"));
+
+    let bad_dir = fixture.run_dir("bad-effort");
+    let error = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(bad_dir).with_model(Some(
+                ModelSelection::new("claude-sonnet-4-20250514")
+                    .with_reasoning_effort(Some("bad effort".to_owned())),
+            )),
+        )
+        .await
+        .err()
+        .expect("invalid effort must refuse before dispatch");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!error.prompt_dispatched);
 }
