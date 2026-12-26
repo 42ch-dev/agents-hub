@@ -6839,3 +6839,49 @@ test("v0.5.0 G4 UI surfaces sanitized discovery reasons in sidebar and Inspector
     { timeout: 10_000 },
   );
 });
+
+test("theme toggle switches color scheme and resolved background tokens without hex assertions", async () => {
+  const app = await launch();
+  const cardBackground = () => app.viewStyle("id:console-card")?.backgroundColor ?? null;
+  try {
+    await app.waitFor("id:theme-light", { timeout: 15_000 });
+    const lightSelected = app.accessibility("id:theme-light")?.selected === true;
+    if (!lightSelected) {
+      await app.press("id:theme-light");
+      await app.waitUntil(() => app.accessibility("id:theme-light")?.selected === true, {
+        timeout: 5_000,
+      });
+    }
+    const lightBackground = cardBackground();
+    expect(lightBackground).toBeTruthy();
+    expect(app.accessibility("id:theme-light")?.selected).toBe(true);
+    expect(app.accessibility("id:theme-dark")?.selected).toBe(false);
+
+    await app.press("id:theme-dark");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:theme-dark")?.selected === true &&
+        cardBackground() !== null &&
+        cardBackground() !== lightBackground,
+      { timeout: 5_000 },
+    );
+    const darkBackground = cardBackground();
+    expect(app.accessibility("id:theme-dark")?.selected).toBe(true);
+    expect(app.accessibility("id:theme-light")?.selected).toBe(false);
+    expect(darkBackground).not.toBe(lightBackground);
+
+    await app.press("id:theme-light");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:theme-light")?.selected === true &&
+        cardBackground() === lightBackground,
+      { timeout: 5_000 },
+    );
+    expect(app.accessibility("id:theme-light")?.selected).toBe(true);
+    expect(app.accessibility("id:theme-dark")?.selected).toBe(false);
+    expect(cardBackground()).toBe(lightBackground);
+    expect(cardBackground()).not.toBe(darkBackground);
+  } finally {
+    if (app.accessibility("id:theme-dark")?.selected) await app.press("id:theme-light");
+  }
+});

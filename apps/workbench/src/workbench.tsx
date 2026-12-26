@@ -43,7 +43,6 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
 }
 
 export {
-  ADAPTATION_LEGEND_GROUPS,
   adaptationControls,
   adaptationCopy,
   adaptationFor,

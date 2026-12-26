@@ -1,55 +1,29 @@
 import type {
-  AdaptationView,
-  CapabilitySupport,
-  CapabilitySupportView,
-  CatalogReason,
-  CatalogTier,
-  DiscoveryFailureReason,
-  DiscoveryFailureView,
-  DiscoveryView,
-  HostAuthStatus,
-  ProfileBindingView,
-  ProviderKind,
-  PureReasoningSupportView,
-  StructuredShotSupportView,
+  AdaptationView, CapabilitySupport, CapabilitySupportView, CatalogReason, CatalogTier,
+  DiscoveryFailureReason, DiscoveryFailureView, DiscoveryView, HostAuthStatus, ProfileBindingView,
+  ProviderKind, PureReasoningSupportView, StructuredShotSupportView,
 } from "agents-hub";
 import { t } from "nsh/i18n";
 import { styles } from "../theme/styles";
 import type { Profile, ProfileFilter, Selection } from "./format";
 
+export type AdaptationStatus = "ready" | "unadapted" | "probe_failed";
+type AdaptationTone = "good" | "bad";
+type AdaptationControls = { probe: boolean; session: boolean };
+type TaskKey = keyof CapabilitySupportView | keyof PureReasoningSupportView | keyof StructuredShotSupportView;
+
 export const ADAPTATION_ORDER: AdaptationStatus[] = ["ready", "unadapted", "probe_failed"];
 export const PROFILE_ORDER: Profile[] = ["agentic", "structured_shot", "pure_reasoning"];
-type TaskKey =
-  | keyof CapabilitySupportView
-  | keyof PureReasoningSupportView
-  | keyof StructuredShotSupportView;
-const AGENTIC_CORE_KEYS: TaskKey[] = [
-  "streaming",
-  "cancel",
-  "permissionPolicy",
-  "mcpInjection",
-  "resume",
-];
-const PURE_REASONING_TASK_KEYS: TaskKey[] = [
-  "streaming",
-  "zeroToolSeal",
-  "destinationAttestation",
-];
-const STRUCTURED_SHOT_TASK_KEYS: TaskKey[] = ["streaming", "cancel", "outputSchema"];
+export const ADAPTATION_TONES: Record<AdaptationStatus, AdaptationTone> = { ready: "good", unadapted: "bad", probe_failed: "bad" };
 const PROFILE_TASK_KEYS: Record<Profile, readonly TaskKey[]> = {
-  agentic: AGENTIC_CORE_KEYS,
-  pure_reasoning: PURE_REASONING_TASK_KEYS,
-  structured_shot: STRUCTURED_SHOT_TASK_KEYS,
+  agentic: ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"],
+  pure_reasoning: ["streaming", "zeroToolSeal", "destinationAttestation"],
+  structured_shot: ["streaming", "cancel", "outputSchema"],
 };
-
-export type AdaptationStatus = "ready" | "unadapted" | "probe_failed";
-export type AdaptationTone = "good" | "bad";
-export type AdaptationControls = { probe: boolean; session: boolean };
-
-export const ADAPTATION_TONES: Record<AdaptationStatus, AdaptationTone> = {
-  ready: "good",
-  unadapted: "bad",
-  probe_failed: "bad",
+export const ADAPTATION_REASONS: Record<AdaptationStatus, string[]> = {
+  ready: ["none"],
+  unadapted: ["not_installed", "driver_not_registered"],
+  probe_failed: ["untrusted_file", "discovery_probe_failed"],
 };
 
 export function normalizeAdaptationStatus(status: string | null | undefined): AdaptationStatus | null {
@@ -58,66 +32,27 @@ export function normalizeAdaptationStatus(status: string | null | undefined): Ad
 }
 
 export function adaptationLabel(status: string | null | undefined): string {
-  const normalized = normalizeAdaptationStatus(status) ?? "unadapted";
-  switch (normalized) {
-    case "ready":
-      return t("legend.status.ready");
-    case "probe_failed":
-      return t("legend.status.probe_failed");
-    default:
-      return t("legend.status.unadapted");
+  switch (normalizeAdaptationStatus(status) ?? "unadapted") {
+    case "ready": return t("legend.status.ready");
+    case "probe_failed": return t("legend.status.probe_failed");
+    default: return t("legend.status.unadapted");
   }
 }
 
 export function adaptationCopy(status: string, reason: string): string {
   switch (normalizeAdaptationStatus(status)) {
-    case "ready":
-      return t("adaptation.reason.none");
+    case "ready": return t("adaptation.reason.none");
     case "unadapted":
-      return reason === "not_installed"
-        ? t("adaptation.reason.not_installed")
-        : t("adaptation.reason.driver_not_registered");
+      return reason === "not_installed" ? t("adaptation.reason.not_installed") : t("adaptation.reason.driver_not_registered");
     case "probe_failed":
-      return reason === "untrusted_file"
-        ? t("adaptation.reason.untrusted_file")
-        : t("adaptation.reason.discovery_probe_failed");
-    default:
-      return t("adaptation.reason.driver_not_registered");
+      return reason === "untrusted_file" ? t("adaptation.reason.untrusted_file") : t("adaptation.reason.discovery_probe_failed");
+    default: return t("adaptation.reason.driver_not_registered");
   }
 }
 
-function legendRow(status: AdaptationStatus, reason: string) {
-  return {
-    reason,
-    get copy(): string {
-      return adaptationCopy(status, reason);
-    },
-  };
-}
-
-export const ADAPTATION_LEGEND_GROUPS: Record<AdaptationStatus, { reason: string; copy: string }[]> = {
-  ready: [legendRow("ready", "none")],
-  unadapted: [
-    legendRow("unadapted", "not_installed"),
-    legendRow("unadapted", "driver_not_registered"),
-  ],
-  probe_failed: [
-    legendRow("probe_failed", "untrusted_file"),
-    legendRow("probe_failed", "discovery_probe_failed"),
-  ],
-};
-
-export const ADAPTATION_REASONS: Record<AdaptationStatus, string[]> = {
-  ready: ["none"],
-  unadapted: ["not_installed", "driver_not_registered"],
-  probe_failed: ["untrusted_file", "discovery_probe_failed"],
-};
-
 export function adaptationControls(status: string | null): AdaptationControls {
   const normalized = normalizeAdaptationStatus(status);
-  if (normalized === "ready") return { probe: true, session: true };
-  if (normalized === "probe_failed") return { probe: true, session: false };
-  return { probe: false, session: false };
+  return { probe: normalized === "ready" || normalized === "probe_failed", session: normalized === "ready" };
 }
 
 export function resolveSpelling(discovery: DiscoveryView | null, spelling: string): string {
@@ -130,85 +65,49 @@ export function adaptationFor(discovery: DiscoveryView | null, spelling: string)
 }
 
 export function unobservedSupport(): CapabilitySupportView {
-  return {
-    streaming: "unobserved",
-    cancel: "unobserved",
-    permissionPolicy: "unobserved",
-    mcpInjection: "unobserved",
-    resume: "unobserved",
-  };
+  return { streaming: "unobserved", cancel: "unobserved", permissionPolicy: "unobserved", mcpInjection: "unobserved", resume: "unobserved" };
 }
-
 export function unobservedPureReasoningSupport(): PureReasoningSupportView {
-  return {
-    zeroToolSeal: "unobserved",
-    destinationAttestation: "unobserved",
-  };
+  return { zeroToolSeal: "unobserved", destinationAttestation: "unobserved" };
 }
-
 export function unobservedStructuredShotSupport(): StructuredShotSupportView {
-  return {
-    outputSchema: "unobserved",
-  };
+  return { outputSchema: "unobserved" };
 }
 
-export function bindingsForProfile(
-  adaptation: AdaptationView | null,
-  profile: Profile,
-): ProfileBindingView[] {
-  if (!adaptation) return [];
-  return adaptation.profileBindings.filter((row) => row.profile === profile);
+export function bindingsForProfile(adaptation: AdaptationView | null, profile: Profile): ProfileBindingView[] {
+  return adaptation ? adaptation.profileBindings.filter((row) => row.profile === profile) : [];
 }
 
-export function defaultBindingIdForProfile(
-  adaptation: AdaptationView | null,
-  profile: Profile,
-): string | null {
-  const candidates = bindingsForProfile(adaptation, profile);
-  if (candidates.length === 0) return null;
-  return candidates.find((row) => row.status === "ready")?.binding ?? candidates[0].binding;
+export function defaultBindingIdForProfile(adaptation: AdaptationView | null, profile: Profile): string | null {
+  return bindingForProfile(adaptation, profile)?.binding ?? null;
 }
 
 export function bindingForProfile(
-  adaptation: AdaptationView | null,
-  profile: Profile,
-  bindingId?: string | null,
+  adaptation: AdaptationView | null, profile: Profile, bindingId?: string | null,
 ): ProfileBindingView | null {
   const candidates = bindingsForProfile(adaptation, profile);
   if (candidates.length === 0) return null;
-  if (bindingId) {
-    return candidates.find((row) => row.binding === bindingId) ?? null;
-  }
+  if (bindingId) return candidates.find((row) => row.binding === bindingId) ?? null;
   return candidates.find((row) => row.status === "ready") ?? candidates[0];
 }
 
 export function catalogTierLabel(tier: CatalogTier): string {
   switch (tier) {
-    case "catalog":
-      return t("catalog.tier.catalog");
-    case "default_only":
-      return t("catalog.tier.default_only");
-    case "session_advertised":
-      return t("catalog.tier.session_advertised");
-    case "unavailable":
-      return t("catalog.tier.unavailable");
+    case "catalog": return t("catalog.tier.catalog");
+    case "default_only": return t("catalog.tier.default_only");
+    case "session_advertised": return t("catalog.tier.session_advertised");
+    case "unavailable": return t("catalog.tier.unavailable");
   }
 }
 
 export function catalogReasonLabel(reason: CatalogReason | null | undefined): string {
   switch (reason) {
-    case "no_recipe":
-      return t("catalog.reason.no_recipe");
-    case "driver_not_registered":
-      return t("catalog.reason.driver_not_registered");
-    case "source_unsupported":
-      return t("catalog.reason.source_unsupported");
-    case "runtime_unverified":
-      return t("catalog.reason.runtime_unverified");
-    case "protocol_has_no_listing":
-      return t("catalog.reason.protocol_has_no_listing");
-    default:
-      return "";
+    case "no_recipe": return t("catalog.reason.no_recipe");
+    case "driver_not_registered": return t("catalog.reason.driver_not_registered");
+    case "source_unsupported": return t("catalog.reason.source_unsupported");
+    case "runtime_unverified": return t("catalog.reason.runtime_unverified");
+    case "protocol_has_no_listing": return t("catalog.reason.protocol_has_no_listing");
+    default: return "";
   }
 }
 
@@ -217,57 +116,41 @@ export function providerKindLabel(kind: ProviderKind): string {
 }
 
 export function hostAuthLabel(status: HostAuthStatus): string {
-  switch (status) {
-    case "ready":
-      return t("inspector.hostAuth.ready");
-    case "unavailable":
-      return t("inspector.hostAuth.unavailable");
-    default:
-      return t("inspector.hostAuth.unobserved");
-  }
+  return status === "ready" ? t("inspector.hostAuth.ready") : status === "unavailable" ? t("inspector.hostAuth.unavailable") : t("inspector.hostAuth.unobserved");
 }
-
 export function hostAuthToneStyle(status: HostAuthStatus) {
-  if (status === "ready") return styles.tagGood;
-  if (status === "unavailable") return styles.tagWarn;
-  return styles.tagNeutral;
+  return status === "ready" ? styles.tagGood : status === "unavailable" ? styles.tagWarn : styles.tagNeutral;
+}
+export function hostAuthTextStyle(status: HostAuthStatus) {
+  return status === "ready" ? styles.tagTextGood : status === "unavailable" ? styles.tagTextWarn : styles.tagTextNeutral;
 }
 
-export function hostAuthTextStyle(status: HostAuthStatus) {
-  if (status === "ready") return styles.tagTextGood;
-  if (status === "unavailable") return styles.tagTextWarn;
-  return styles.tagTextNeutral;
+export function primaryProfile(profiles: readonly Profile[]): Profile {
+  return profiles[0] ?? PROFILE_ORDER[0];
+}
+
+export function inspectorProfile(filter: ProfileFilter, supportedProfiles: readonly Profile[] | null | undefined): Profile {
+  if (filter !== "all" && (supportedProfiles == null || supportedProfiles.includes(filter))) return filter;
+  return primaryProfile(supportedProfiles ?? []);
 }
 
 export function resolveInspectorProfile(
-  filter: ProfileFilter,
-  supportedProfiles: readonly Profile[] | null | undefined,
+  filter: ProfileFilter, supportedProfiles: readonly Profile[] | null | undefined,
   adaptation?: AdaptationView | null,
 ): Profile {
-  if (filter !== "all" && bindingForProfile(adaptation ?? null, filter)) {
-    return filter;
-  }
-  return inspectorProfile(filter, supportedProfiles);
+  return filter !== "all" && bindingForProfile(adaptation ?? null, filter)
+    ? filter : inspectorProfile(filter, supportedProfiles);
 }
 
-export type CanonicalRuntimeRow = {
-  entry: string;
-  handle: string;
-  aliases: string[];
-  adaptation: AdaptationView | null;
-};
-
+export type CanonicalRuntimeRow = { entry: string; handle: string; aliases: string[]; adaptation: AdaptationView | null };
 export type BucketRow = {
-  spelling: string;
-  entry: string;
-  aliases: string[];
-  adaptation: AdaptationView | null;
-  failureReason?: DiscoveryFailureReason | null;
+  spelling: string; entry: string; aliases: string[];
+  adaptation: AdaptationView | null; failureReason?: DiscoveryFailureReason | null;
 };
+export type AttentionRow = BucketRow & { bucket: "untrusted" | "probeFailed" };
 
 export function discoveryFailureForEntry(
-  discovery: DiscoveryView | null,
-  entry: string | null | undefined,
+  discovery: DiscoveryView | null, entry: string | null | undefined,
 ): DiscoveryFailureView | null {
   if (!discovery || !entry) return null;
   const target = resolveSpelling(discovery, entry);
@@ -280,20 +163,13 @@ export function discoveryFailureForEntry(
 
 export function discoveryFailureReasonCopy(reason: DiscoveryFailureReason): string {
   switch (reason) {
-    case "untrusted_executable":
-      return t("discovery.failureReason.untrusted_executable");
-    case "probe_batches_failed":
-      return t("discovery.failureReason.probe_batches_failed");
-    case "probe_timeout":
-      return t("discovery.failureReason.probe_timeout");
-    case "probe_exited":
-      return t("discovery.failureReason.probe_exited");
-    case "probe_output_limit":
-      return t("discovery.failureReason.probe_output_limit");
-    case "probe_spawn_failed":
-      return t("discovery.failureReason.probe_spawn_failed");
-    case "probe_failed":
-      return t("discovery.failureReason.probe_failed");
+    case "untrusted_executable": return t("discovery.failureReason.untrusted_executable");
+    case "probe_batches_failed": return t("discovery.failureReason.probe_batches_failed");
+    case "probe_timeout": return t("discovery.failureReason.probe_timeout");
+    case "probe_exited": return t("discovery.failureReason.probe_exited");
+    case "probe_output_limit": return t("discovery.failureReason.probe_output_limit");
+    case "probe_spawn_failed": return t("discovery.failureReason.probe_spawn_failed");
+    case "probe_failed": return t("discovery.failureReason.probe_failed");
   }
 }
 
@@ -306,43 +182,19 @@ function aliasesForEntry(discovery: DiscoveryView, entry: string): string[] {
   return aliases;
 }
 
-export function primaryProfile(profiles: readonly Profile[]): Profile {
-  return profiles[0] ?? PROFILE_ORDER[0];
-}
-
-export function inspectorProfile(
-  filter: ProfileFilter,
-  supportedProfiles: readonly Profile[] | null | undefined,
-): Profile {
-  if (
-    filter !== "all" &&
-    (supportedProfiles === null || supportedProfiles === undefined || supportedProfiles.includes(filter))
-  ) {
-    return filter;
-  }
-  return primaryProfile(supportedProfiles ?? []);
-}
-
 export function filterRowsByProfile<T extends { adaptation: AdaptationView | null }>(
-  rows: readonly T[],
-  filter: ProfileFilter,
+  rows: readonly T[], filter: ProfileFilter,
 ): T[] {
-  if (filter === "all") return [...rows];
-  return rows.filter((row) => (row.adaptation?.supportedProfiles ?? []).includes(filter));
+  return filter === "all" ? [...rows] : rows.filter((row) => (row.adaptation?.supportedProfiles ?? []).includes(filter));
 }
 
-export function runtimeProfileGroups(
-  discovery: DiscoveryView | null,
-  filter: ProfileFilter,
-): { profile: Profile; rows: CanonicalRuntimeRow[] }[] {
+export function runtimeProfileGroups(discovery: DiscoveryView | null, filter: ProfileFilter) {
   const rows = canonicalRuntimeRows(discovery);
   return PROFILE_ORDER.map((profile) => ({
     profile,
     rows: rows.filter((row) => {
       const supported = row.adaptation?.supportedProfiles ?? [];
-      return filter === "all"
-        ? primaryProfile(supported) === profile
-        : filter === profile && supported.includes(filter);
+      return filter === "all" ? primaryProfile(supported) === profile : filter === profile && supported.includes(filter);
     }),
   })).filter((group) => group.rows.length > 0);
 }
@@ -355,40 +207,22 @@ export function canonicalRuntimeRows(discovery: DiscoveryView | null): Canonical
     if (seen.has(runtime.entry)) continue;
     seen.add(runtime.entry);
     rows.push({
-      entry: runtime.entry,
-      handle: runtime.handle,
-      aliases: aliasesForEntry(discovery, runtime.entry),
+      entry: runtime.entry, handle: runtime.handle, aliases: aliasesForEntry(discovery, runtime.entry),
       adaptation: discovery.adaptations.find((item) => item.entry === runtime.entry) ?? null,
     });
   }
   return rows;
 }
 
-function bucketAdaptation(
-  bucket: "notInstalled" | "untrusted" | "probeFailed",
-  entry: string,
-  adaptation: AdaptationView | null,
-): AdaptationView | null {
+type BucketKind = "notInstalled" | "untrusted" | "probeFailed";
+
+function bucketAdaptation(bucket: BucketKind, entry: string, adaptation: AdaptationView | null): AdaptationView | null {
   if (adaptation && adaptation.status !== "ready") return adaptation;
-  if (bucket === "notInstalled") {
-    return {
-      entry,
-      status: "unadapted",
-      reason: adaptation?.reason && adaptation.reason !== "none" ? adaptation.reason : "not_installed",
-      supportedProfiles: adaptation?.supportedProfiles ?? [],
-      profileBindings: adaptation?.profileBindings ?? [],
-      catalogAvailable: adaptation?.catalogAvailable ?? false,
-      catalogSource: adaptation?.catalogSource ?? null,
-      catalogTier: adaptation?.catalogTier ?? "unavailable",
-      catalogReason: adaptation ? (adaptation.catalogReason ?? null) : "no_recipe",
-    };
-  }
-  const fallback = bucket === "untrusted" ? "untrusted_file" : "discovery_probe_failed";
-  const reason = adaptation?.reason && adaptation.reason !== "none" ? adaptation.reason : fallback;
+  const fallback = bucket === "notInstalled" ? "not_installed" : bucket === "untrusted" ? "untrusted_file" : "discovery_probe_failed";
   return {
     entry,
-    status: "probe_failed",
-    reason,
+    status: bucket === "notInstalled" ? "unadapted" : "probe_failed",
+    reason: adaptation?.reason && adaptation.reason !== "none" ? adaptation.reason : fallback,
     supportedProfiles: adaptation?.supportedProfiles ?? [],
     profileBindings: adaptation?.profileBindings ?? [],
     catalogAvailable: adaptation?.catalogAvailable ?? false,
@@ -398,52 +232,29 @@ function bucketAdaptation(
   };
 }
 
-export function canonicalBucketRows(
-  discovery: DiscoveryView | null,
-  bucket: "notInstalled" | "untrusted" | "probeFailed",
-): BucketRow[] {
+export function canonicalBucketRows(discovery: DiscoveryView | null, bucket: BucketKind): BucketRow[] {
   if (!discovery) return [];
   const verified = new Set(discovery.runtimes.map((runtime) => runtime.entry));
   const seen = new Set<string>();
   const rows: BucketRow[] = [];
-  const failureReasons =
-    bucket === "probeFailed"
-      ? (discovery.probeFailedReasons ?? [])
-      : bucket === "untrusted"
-        ? (discovery.untrustedReasons ?? [])
-        : [];
+  const failureReasons = bucket === "probeFailed" ? (discovery.probeFailedReasons ?? []) : bucket === "untrusted" ? (discovery.untrustedReasons ?? []) : [];
   for (const rawSpelling of discovery[bucket]) {
     const entry = resolveSpelling(discovery, rawSpelling);
     if (verified.has(entry) || seen.has(entry)) continue;
     seen.add(entry);
-    const failureReason = failureReasons.find(
-      (row) => resolveSpelling(discovery, row.entry) === entry,
-    )?.reason;
+    const failureReason = failureReasons.find((row) => resolveSpelling(discovery, row.entry) === entry)?.reason;
     rows.push({
-      spelling: entry,
-      entry,
-      aliases: aliasesForEntry(discovery, entry),
-      adaptation: bucketAdaptation(
-        bucket,
-        entry,
-        discovery.adaptations.find((item) => item.entry === entry) ?? null,
-      ),
+      spelling: entry, entry, aliases: aliasesForEntry(discovery, entry),
+      adaptation: bucketAdaptation(bucket, entry, discovery.adaptations.find((item) => item.entry === entry) ?? null),
       ...(failureReason ? { failureReason } : {}),
     });
   }
   return rows;
 }
 
-export function bucketRows(
-  discovery: DiscoveryView | null,
-  bucket: "notInstalled" | "untrusted" | "probeFailed",
-): BucketRow[] {
+export function bucketRows(discovery: DiscoveryView | null, bucket: BucketKind): BucketRow[] {
   return canonicalBucketRows(discovery, bucket);
 }
-
-export type AttentionRow = BucketRow & {
-  bucket: "untrusted" | "probeFailed";
-};
 
 export function attentionRows(discovery: DiscoveryView | null): AttentionRow[] {
   if (!discovery) return [];
@@ -468,266 +279,137 @@ export function attentionReason(row: AttentionRow): "untrusted_file" | "discover
 export function selectionAdaptation(discovery: DiscoveryView | null, spelling: string): AdaptationView | null {
   if (!discovery) return null;
   const entry = resolveSpelling(discovery, spelling);
-  if (discovery.runtimes.some((runtime) => runtime.entry === entry)) {
-    return adaptationFor(discovery, spelling);
-  }
+  const adaptation = adaptationFor(discovery, spelling);
+  if (discovery.runtimes.some((runtime) => runtime.entry === entry)) return adaptation;
   for (const bucket of ["notInstalled", "untrusted", "probeFailed"] as const) {
     if (discovery[bucket].some((raw) => resolveSpelling(discovery, raw) === entry)) {
-      return bucketAdaptation(bucket, entry, adaptationFor(discovery, spelling));
+      return bucketAdaptation(bucket, entry, adaptation);
     }
   }
-  return adaptationFor(discovery, spelling);
+  return adaptation;
 }
 
-export function selectionAdaptationFor(
-  discovery: DiscoveryView | null,
-  selection: Selection | null,
-): AdaptationView | null {
+export function selectionAdaptationFor(discovery: DiscoveryView | null, selection: Selection | null): AdaptationView | null {
   return selection ? selectionAdaptation(discovery, selection.spelling) : null;
 }
 
-export function probeMode(
-  status: string | null,
-  hasHandle: boolean,
-  reason?: string | null,
-): "probe" | "retry" | "disabled" {
+export function probeMode(status: string | null, hasHandle: boolean, reason?: string | null): "probe" | "retry" | "disabled" {
   if (!adaptationControls(status).probe) return "disabled";
   if (hasHandle) return "probe";
-  if (normalizeAdaptationStatus(status) === "probe_failed") {
-    return reason === "untrusted_file" ? "disabled" : "retry";
-  }
-  return "disabled";
+  return normalizeAdaptationStatus(status) === "probe_failed" && reason !== "untrusted_file" ? "retry" : "disabled";
 }
 
 export type ReasonCategory =
-  | "supported"
-  | "not-implemented"
-  | "protocol-unsupported"
-  | "unobserved"
-  | "failed"
-  | "not-installed";
-
-export type UserTaskRow = {
-  key: string;
-  technicalId: string;
-  label: string;
-  status: "supported" | "blocked";
-  category: ReasonCategory;
-};
-
+  | "supported" | "not-implemented" | "protocol-unsupported" | "unobserved" | "failed" | "not-installed";
+export type UserTaskRow = { key: string; technicalId: string; label: string; status: "supported" | "blocked"; category: ReasonCategory };
 type TaskSupport = CapabilitySupportView & PureReasoningSupportView & StructuredShotSupportView;
 
 export function taskReasonCategory(support: CapabilitySupport | null | undefined): ReasonCategory {
   switch (support) {
-    case "supported":
-      return "supported";
-    case "not_implemented":
-      return "not-implemented";
-    case "protocol_unsupported":
-      return "protocol-unsupported";
-    case "unobserved":
-      return "unobserved";
-    default:
-      return "unobserved";
+    case "supported": return "supported";
+    case "not_implemented": return "not-implemented";
+    case "protocol_unsupported": return "protocol-unsupported";
+    default: return "unobserved";
   }
 }
 
 function taskLabel(key: TaskKey): string {
   switch (key) {
-    case "streaming":
-      return t("inspector.tasks.streaming");
-    case "cancel":
-      return t("inspector.tasks.cancel");
-    case "zeroToolSeal":
-      return t("inspector.tasks.zeroToolSeal");
-    case "destinationAttestation":
-      return t("inspector.tasks.destinationAttestation");
-    case "permissionPolicy":
-      return t("inspector.tasks.permissionPolicy");
-    case "mcpInjection":
-      return t("inspector.tasks.mcpInjection");
-    case "resume":
-      return t("inspector.tasks.resume");
-    case "outputSchema":
-      return t("inspector.tasks.outputSchema");
+    case "streaming": return t("inspector.tasks.streaming");
+    case "cancel": return t("inspector.tasks.cancel");
+    case "zeroToolSeal": return t("inspector.tasks.zeroToolSeal");
+    case "destinationAttestation": return t("inspector.tasks.destinationAttestation");
+    case "permissionPolicy": return t("inspector.tasks.permissionPolicy");
+    case "mcpInjection": return t("inspector.tasks.mcpInjection");
+    case "resume": return t("inspector.tasks.resume");
+    case "outputSchema": return t("inspector.tasks.outputSchema");
   }
 }
 
 export function categoryLabel(category: ReasonCategory): string {
   switch (category) {
-    case "supported":
-      return "✓";
-    case "not-implemented":
-      return t("inspector.categories.notImplemented");
-    case "protocol-unsupported":
-      return t("inspector.categories.protocolUnsupported");
-    case "unobserved":
-      return t("inspector.categories.unobserved");
-    case "failed":
-      return t("inspector.categories.failed");
-    case "not-installed":
-      return t("inspector.categories.notInstalled");
+    case "supported": return "✓";
+    case "not-implemented": return t("inspector.categories.notImplemented");
+    case "protocol-unsupported": return t("inspector.categories.protocolUnsupported");
+    case "unobserved": return t("inspector.categories.unobserved");
+    case "failed": return t("inspector.categories.failed");
+    case "not-installed": return t("inspector.categories.notInstalled");
   }
 }
 
 export function categoryToneStyle(category: ReasonCategory) {
-  if (category === "supported") return styles.tagGood;
-  if (category === "unobserved") return styles.tagWarn;
-  if (category === "failed") return styles.tagBad;
-  return styles.tagNeutral;
+  return category === "supported" ? styles.tagGood : category === "unobserved" ? styles.tagWarn : category === "failed" ? styles.tagBad : styles.tagNeutral;
 }
-
 export function categoryTextStyle(category: ReasonCategory) {
-  if (category === "supported") return styles.tagTextGood;
-  if (category === "unobserved") return styles.tagTextWarn;
-  if (category === "failed") return styles.tagTextBad;
-  return styles.tagTextNeutral;
+  return category === "supported" ? styles.tagTextGood : category === "unobserved" ? styles.tagTextWarn : category === "failed" ? styles.tagTextBad : styles.tagTextNeutral;
 }
 
 function combineSupport(
   support: CapabilitySupportView | TaskSupport | null | undefined,
   pureSupport?: PureReasoningSupportView | null,
   structuredShotSupport?: StructuredShotSupportView | null,
-): TaskSupport | null {
+): Partial<TaskSupport> | null {
   if (!support && !pureSupport && !structuredShotSupport) return null;
-  const base = support ?? unobservedSupport();
-  const candidate = support as Partial<TaskSupport> | null | undefined;
-  const pure = pureSupport ?? {
-    zeroToolSeal: candidate?.zeroToolSeal ?? "unobserved",
-    destinationAttestation: candidate?.destinationAttestation ?? "unobserved",
-  };
-  const structuredShot = structuredShotSupport ?? {
-    outputSchema: candidate?.outputSchema ?? "unobserved",
-  };
   return {
-    streaming: base.streaming,
-    cancel: base.cancel,
-    zeroToolSeal: pure.zeroToolSeal,
-    destinationAttestation: pure.destinationAttestation,
-    permissionPolicy: base.permissionPolicy,
-    mcpInjection: base.mcpInjection,
-    resume: base.resume,
-    outputSchema: structuredShot.outputSchema,
+    streaming: support?.streaming ?? "unobserved",
+    cancel: support?.cancel ?? "unobserved",
+    permissionPolicy: support?.permissionPolicy ?? "unobserved",
+    mcpInjection: support?.mcpInjection ?? "unobserved",
+    resume: support?.resume ?? "unobserved",
+    zeroToolSeal: pureSupport?.zeroToolSeal ?? (support as Partial<TaskSupport>)?.zeroToolSeal ?? "unobserved",
+    destinationAttestation: pureSupport?.destinationAttestation ?? (support as Partial<TaskSupport>)?.destinationAttestation ?? "unobserved",
+    outputSchema: structuredShotSupport?.outputSchema ?? (support as Partial<TaskSupport>)?.outputSchema ?? "unobserved",
   };
 }
 
 export function capabilityTasks(
-  support: CapabilitySupportView | TaskSupport | null,
-  profile: Profile = "agentic",
-  overrideCategory: ReasonCategory | null = null,
-  pureSupport?: PureReasoningSupportView | null,
+  support: CapabilitySupportView | TaskSupport | null, profile: Profile = "agentic",
+  overrideCategory: ReasonCategory | null = null, pureSupport?: PureReasoningSupportView | null,
   structuredShotSupport?: StructuredShotSupportView | null,
 ): UserTaskRow[] {
   const combined = combineSupport(support, pureSupport, structuredShotSupport);
   return PROFILE_TASK_KEYS[profile].map((key) => {
-    const category =
-      overrideCategory ?? taskReasonCategory(combined ? combined[key] : null);
-    return {
-      key,
-      technicalId: key,
-      label: taskLabel(key),
-      status: category === "supported" ? "supported" : "blocked",
-      category,
-    };
+    const category = overrideCategory ?? taskReasonCategory(combined?.[key] as CapabilitySupport | undefined);
+    return { key, technicalId: key, label: taskLabel(key), status: category === "supported" ? "supported" : "blocked", category };
   });
 }
 
 export function capabilitySummary(
-  support: CapabilitySupportView | TaskSupport | null,
-  profile: Profile = "agentic",
-  overrideCategory: ReasonCategory | null = null,
-  pureSupport?: PureReasoningSupportView | null,
+  support: CapabilitySupportView | TaskSupport | null, profile: Profile = "agentic",
+  overrideCategory: ReasonCategory | null = null, pureSupport?: PureReasoningSupportView | null,
   structuredShotSupport?: StructuredShotSupportView | null,
 ): { ready: boolean; supported: number; total: number } {
   const rows = capabilityTasks(support, profile, null, pureSupport, structuredShotSupport);
-  const total = rows.length;
-  if (overrideCategory) {
-    return { ready: false, supported: 0, total };
-  }
+  if (overrideCategory) return { ready: false, supported: 0, total: rows.length };
   const combined = combineSupport(support, pureSupport, structuredShotSupport);
-  if (!combined) return { ready: false, supported: 0, total };
-  const supported = rows.filter((row) => row.category === "supported").length;
+  if (!combined) return { ready: false, supported: 0, total: rows.length };
   return {
     ready: taskReasonCategory(combined.streaming) === "supported",
-    supported,
-    total,
+    supported: rows.filter((row) => row.category === "supported").length,
+    total: rows.length,
   };
 }
 
-export type CapabilityTableRow = {
-  key: string;
-  technicalId: string;
-  label: string;
-  onText: string;
-  offText: string;
-};
+type CapabilityTableRow = { key: string; technicalId: string; label: string; onText: string; offText: string };
 
 function capabilityTableRow(key: TaskKey): CapabilityTableRow {
   switch (key) {
     case "streaming":
-      return {
-        key,
-        technicalId: key,
-        label: t("capabilities.streaming.label"),
-        onText: t("capabilities.streaming.on"),
-        offText: t("capabilities.streaming.off"),
-      };
+      return { key, technicalId: key, label: t("capabilities.streaming.label"), onText: t("capabilities.streaming.on"), offText: t("capabilities.streaming.off") };
     case "cancel":
-      return {
-        key,
-        technicalId: key,
-        label: t("capabilities.cancel.label"),
-        onText: t("capabilities.cancel.on"),
-        offText: t("capabilities.cancel.off"),
-      };
+      return { key, technicalId: key, label: t("capabilities.cancel.label"), onText: t("capabilities.cancel.on"), offText: t("capabilities.cancel.off") };
     case "permissionPolicy":
-      return {
-        key,
-        technicalId: key,
-        label: t("capabilities.permissionPolicy.label"),
-        onText: t("capabilities.permissionPolicy.on"),
-        offText: t("capabilities.permissionPolicy.off"),
-      };
+      return { key, technicalId: key, label: t("capabilities.permissionPolicy.label"), onText: t("capabilities.permissionPolicy.on"), offText: t("capabilities.permissionPolicy.off") };
     case "mcpInjection":
-      return {
-        key,
-        technicalId: key,
-        label: t("capabilities.mcpInjection.label"),
-        onText: t("capabilities.mcpInjection.on"),
-        offText: t("capabilities.mcpInjection.off"),
-      };
+      return { key, technicalId: key, label: t("capabilities.mcpInjection.label"), onText: t("capabilities.mcpInjection.on"), offText: t("capabilities.mcpInjection.off") };
     case "resume":
-      return {
-        key,
-        technicalId: key,
-        label: t("capabilities.resume.label"),
-        onText: t("capabilities.resume.on"),
-        offText: t("capabilities.resume.off"),
-      };
+      return { key, technicalId: key, label: t("capabilities.resume.label"), onText: t("capabilities.resume.on"), offText: t("capabilities.resume.off") };
     case "zeroToolSeal":
-      return {
-        key,
-        technicalId: key,
-        label: t("capabilities.zeroToolSeal.label"),
-        onText: t("capabilities.zeroToolSeal.on"),
-        offText: t("capabilities.zeroToolSeal.off"),
-      };
+      return { key, technicalId: key, label: t("capabilities.zeroToolSeal.label"), onText: t("capabilities.zeroToolSeal.on"), offText: t("capabilities.zeroToolSeal.off") };
     case "destinationAttestation":
-      return {
-        key,
-        technicalId: key,
-        label: t("capabilities.destinationAttestation.label"),
-        onText: t("capabilities.destinationAttestation.on"),
-        offText: t("capabilities.destinationAttestation.off"),
-      };
+      return { key, technicalId: key, label: t("capabilities.destinationAttestation.label"), onText: t("capabilities.destinationAttestation.on"), offText: t("capabilities.destinationAttestation.off") };
     case "outputSchema":
-      return {
-        key,
-        technicalId: key,
-        label: t("capabilities.outputSchema.label"),
-        onText: t("capabilities.outputSchema.on"),
-        offText: t("capabilities.outputSchema.off"),
-      };
+      return { key, technicalId: key, label: t("capabilities.outputSchema.label"), onText: t("capabilities.outputSchema.on"), offText: t("capabilities.outputSchema.off") };
   }
 }
 
