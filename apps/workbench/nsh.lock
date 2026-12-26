@@ -3,13 +3,13 @@
   "packages": [
     {
       "name": "agents-hub-dev",
-      "version": "0.4.0-rc.1",
+      "version": "0.4.0",
       "path": "../../crates/agents-hub-dev",
       "module": "agents-hub-dev"
     },
     {
       "name": "agents-hub-nshm",
-      "version": "0.4.0-rc.1",
+      "version": "0.4.0",
       "path": "../../crates/agents-hub-nshm",
       "module": "agents-hub"
     }
