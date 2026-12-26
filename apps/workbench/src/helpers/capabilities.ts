@@ -4,6 +4,8 @@ import type {
   CapabilitySupportView,
   CatalogReason,
   CatalogTier,
+  DiscoveryFailureReason,
+  DiscoveryFailureView,
   DiscoveryView,
   HostAuthStatus,
   ProfileBindingView,
@@ -260,7 +262,40 @@ export type BucketRow = {
   entry: string;
   aliases: string[];
   adaptation: AdaptationView | null;
+  failureReason?: DiscoveryFailureReason | null;
 };
+
+export function discoveryFailureForEntry(
+  discovery: DiscoveryView | null,
+  entry: string | null | undefined,
+): DiscoveryFailureView | null {
+  if (!discovery || !entry) return null;
+  const target = resolveSpelling(discovery, entry);
+  for (const list of [discovery.probeFailedReasons ?? [], discovery.untrustedReasons ?? []]) {
+    const match = list.find((row) => resolveSpelling(discovery, row.entry) === target);
+    if (match) return match;
+  }
+  return null;
+}
+
+export function discoveryFailureReasonCopy(reason: DiscoveryFailureReason): string {
+  switch (reason) {
+    case "untrusted_executable":
+      return t("discovery.failureReason.untrusted_executable");
+    case "probe_batches_failed":
+      return t("discovery.failureReason.probe_batches_failed");
+    case "probe_timeout":
+      return t("discovery.failureReason.probe_timeout");
+    case "probe_exited":
+      return t("discovery.failureReason.probe_exited");
+    case "probe_output_limit":
+      return t("discovery.failureReason.probe_output_limit");
+    case "probe_spawn_failed":
+      return t("discovery.failureReason.probe_spawn_failed");
+    case "probe_failed":
+      return t("discovery.failureReason.probe_failed");
+  }
+}
 
 function aliasesForEntry(discovery: DiscoveryView, entry: string): string[] {
   const aliases: string[] = [];
@@ -371,10 +406,19 @@ export function canonicalBucketRows(
   const verified = new Set(discovery.runtimes.map((runtime) => runtime.entry));
   const seen = new Set<string>();
   const rows: BucketRow[] = [];
+  const failureReasons =
+    bucket === "probeFailed"
+      ? (discovery.probeFailedReasons ?? [])
+      : bucket === "untrusted"
+        ? (discovery.untrustedReasons ?? [])
+        : [];
   for (const rawSpelling of discovery[bucket]) {
     const entry = resolveSpelling(discovery, rawSpelling);
     if (verified.has(entry) || seen.has(entry)) continue;
     seen.add(entry);
+    const failureReason = failureReasons.find(
+      (row) => resolveSpelling(discovery, row.entry) === entry,
+    )?.reason;
     rows.push({
       spelling: entry,
       entry,
@@ -384,6 +428,7 @@ export function canonicalBucketRows(
         entry,
         discovery.adaptations.find((item) => item.entry === entry) ?? null,
       ),
+      ...(failureReason ? { failureReason } : {}),
     });
   }
   return rows;

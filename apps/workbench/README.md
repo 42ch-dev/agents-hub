@@ -1,6 +1,6 @@
 # agents-hub desktop acceptance workbench
 
-This Native Shell 0.10 desktop app exercises the `agents-hub` opaque runtime boundary.
+This Native Shell 0.11 desktop app exercises the `agents-hub` opaque runtime boundary.
 It discovers runtimes, inspects profile bindings, probes runtimes, and runs Agentic,
 PureReasoning, and Structured Schema Shot sessions with streaming frames, structured
 refusals, and reclaim proofs.
@@ -326,14 +326,17 @@ value, matching `openSession()` forwarding, and omitted otherwise) or `modelId`.
 
 ### Permission modes and session console
 
-For `agentic` sessions, `none`, `denyAll`, `allowAll`, and `default` map to
-`ContractView.permissionMode`. Choosing `none` omits the field so the kernel applies
-its default `DenyAll` policy; the other choices send `"denyAll"`, `"allowAll"`, or
-`"default"`. `default` is accepted by every driver, never widens permissions, and
-falls back to the driver family's default behavior (for example, ACP prefers
-`reject_once`, while drivers without permission routing keep the host or SDK default).
-Read the [permission mode rules](../../docs/concepts-and-security.md#permission-modes)
-for driver behavior.
+For `agentic` sessions, `none`, `denyAll`, `default`, `allowAll`, and `interactive` map to
+`ContractView.permissionMode`. The selector default stays `denyAll`; choosing `none`
+omits the field so the kernel applies its default `DenyAll` policy, and the other
+choices send `"denyAll"`, `"default"`, `"allowAll"`, or `"interactive"`. `default` is
+accepted by every driver, never widens permissions, and falls back to the driver
+family's default behavior (for example, ACP prefers `reject_once`, while drivers
+without permission routing keep the host or SDK default). `interactive` routes
+permission requests to the Workbench approval prompt through the session's
+`onApproval` callback. Read the
+[permission mode rules](../../docs/concepts-and-security.md#permission-modes) for
+driver behavior.
 
 `allowAll` is enabled only when the Console profile is `agentic` and
 `consoleCapabilities.permissionPolicy` from `hub.inspectProfile` is `true`. Switching
@@ -370,7 +373,67 @@ sends its parsed JSON as `TurnRequestView.outputSchema` with session `timeoutMs:
 invalid JSON is refused client-side with `INVALID_INPUT` and `promptDispatched: false`
 before `session.turn` is called. `pure_reasoning` and `structured_shot` also show
 `id:instructions-input` (`store.instructions()`); non-blank trimmed text is sent as
-`TurnRequestView.instructions` and blank text omits it.
+`TurnRequestView.instructions` and blank text omits it. The `tool_call_update` frame
+row renders its output in `id:frame-detail` alongside structured `status`, `isError`,
+`exitCode`, and `diff` rows (`id:tool-update-status`, `id:tool-update-is-error`,
+`id:tool-update-exit-code`, `id:tool-update-diff`) whenever those fields are non-null.
+When `TurnOutcomeView.usage` reports them, `id:outcome-usage-details` also renders
+`cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`, `costUsd`,
+`contextWindowUsed`, and `contextWindowSize` (`id:usage-cache-read`,
+`id:usage-cache-write`, `id:usage-reasoning`, `id:usage-cost`, `id:usage-context-used`,
+`id:usage-context-size`).
+
+### v0.5.0 interactive approvals, attachments, resume and steering
+
+- **HITL approvals (`interactive`)**: `store` passes an `onApproval` callback to
+  `Session.turn`. Each incoming `ApprovalRequestView` is stored in
+  `store.pendingApproval` and rendered as `id:approval-prompt` with its `kind`,
+  `title`, and optional `detail`. Every `ApprovalOptionView` renders a button
+  `id:approval-option-<option.id>` that resolves the pending callback with that
+  option's `ApprovalDecisionView` (`allow_once`, `allow_always`, `deny_once`,
+  `deny_always`, or `cancel`). When `kind === "user_input"`, `id:approval-user-input`
+  and `id:approval-user-input-submit` resolve `{ kind: "user_input", text }`.
+  `store.resolveApproval` settles the callback at most once. Pending state is cleared
+  (and any unresolved callback settled with `cancel` so no promise dangles) on
+  decision, turn completion, turn refusal, Cancel (`cancelTurn`), Close Session
+  (`closeSession`), or store disposal.
+- **Multimodal attachments**: for the `agentic` profile the Console shows the
+  attachment composer `id:attachment-kind` (`text`, `image_base64`, `image_path`,
+  `file_ref` buttons), the matching draft inputs (`id:attachment-text`,
+  `id:attachment-media-type` + `id:attachment-data`, `id:attachment-path`, and
+  optional `id:attachment-mime-type`), and `id:attachment-add`. Added blocks render
+  as removable rows with `id:attachment-remove-<index>` under `id:attachment-list`.
+  `store.validateAttachment` / `addAttachment` reject blank text, path, mediaType, or
+  base64 data (and non-base64 payloads) with an `INVALID_INPUT` refusal before
+  sending. `sendPrompt` forwards non-empty `store.attachments` as
+  `TurnRequestView.attachments` for `agentic` turns only; an empty list omits
+  `attachments` so prompt-only request shapes stay unchanged, and non-agentic sends
+  with attachments refuse client-side with `INVALID_INPUT` before `session.turn`.
+- **Closed-loop resume and agentic contract controls**: after `openSession` and each
+  completed turn the store reads `Session.resumeToken()`. A non-null token renders in
+  `id:resume-token` with `id:resume-copy` (`Clipboard.writeText`) and one-click
+  `id:resume-button` (Resume). Resume prefills `store.resumePrefill` (shown in
+  `id:resume-prefill` with `id:resume-clear`), which the next `openSession` passes as
+  `ContractView.resume` and consumes. Prefill clears on host/runtime change, mode
+  change, profile change, or explicit Clear. For `agentic` sessions the Console also
+  provides the `SandboxPolicy` selector (`id:sandbox-policy` buttons
+  `id:sandbox-policy-host_default`, `id:sandbox-policy-read_only`,
+  `id:sandbox-policy-workspace_write`, `id:sandbox-policy-full_access`, plus
+  `id:sandbox-policy-clear` to omit), `id:instructions` (`ContractView.instructions`
+  for agentic sessions), and numeric `id:max-turns` (`ContractView.maxTurns`, positive
+  integer validated before open, omitted by default along with `sandboxPolicy`).
+- **Mid-turn steering**: `id:steer-input` and `id:steer-send` call
+  `store.steer(text)` -> `Session.steer(text)`. Blank text or steering while no turn
+  is actively sending sets an `INVALID_INPUT` `turnRefusal` without calling the
+  session; a driver refusal also surfaces in `turnRefusal`. Turn state (`sending()`,
+  streamed frames, and outcome) is left intact.
+- **Sanitized discovery failure reasons**: `DiscoveryView.probeFailedReasons` and
+  `untrustedReasons` map onto sidebar `Needs attention` rows as localized category
+  copy (`id:attention-reason-<entry>`) and appear in the Inspector's selected
+  adaptation box as `id:inspector-discovery-failure-reason` with both the entry id
+  and the localized `DiscoveryFailureReason` category. All new UI copy is localized
+  in `en.yml` and `zh-CN.yml`; test IDs, `testID` literals, and protocol strings stay
+  untranslated.
 
 ## Localization
 
@@ -416,9 +479,14 @@ real `omp` and `pure_reasoning`.
 - theme switching, token colors, locale switching, and untranslated test IDs.
 - profile filtering, grouping, collapsed buckets, and adaptation tags.
 - sidebar states, Retry behavior, disabled controls, and destination validation.
-- `none`, `denyAll`, `allowAll`, and `default` permission demos, `permissionPolicy`
-  gating, multi-binding selection, `hostAuth` badges, outcome `usage`, and reclaim
-  proofs.
+- `none`, `denyAll`, `allowAll`, `default`, and `interactive` permission demos,
+  `permissionPolicy` gating, multi-binding selection, `hostAuth` badges, outcome
+  `usage`, and reclaim proofs.
+- HITL option and `user_input` resolution, exactly-once settlement and pending
+  cleanup on refusal/cancel/close/dispose; attachment add/validate/remove, agentic
+  forwarding and non-agentic/empty omission; resume token prefill/clear, contract
+  controls and `steer()` success/refusals; rich `UsageView` fields, structured
+  `tool_call_update` and sanitized discovery failure reasons in both locales.
 - structured streaming frames, the 500-frame window, and `PRELUDE_STATE_MISSING` refusals.
 - catalog selection, global search, read-only and `UNSUPPORTED` states, and 381-model fixtures.
 - decoupled `modelId` editing without a catalog, on non-`catalog`/`default_only` tiers, and on `UNSUPPORTED` refusals (while `api`/`baseUrl` stay gated by `customizable && customize()`), provider override/forwarding of typed ids including unknown ids and `harnessId` without catalog membership whenever `supportsModelProvider` is true and either no catalog is loaded or a loaded catalog has a `real` row — regardless of `customizable`, tier, or catalog refusal (including read-only `codex` `openai` forwarding, unknown ids with no catalog, and `dsh` `default_only` loading without an `UNSUPPORTED` banner) — while omitting the `"host_managed"` sentinel and blocking loaded `host_managed`-only catalogs, read-only override hints (both the provider + Model ID copy and the Model-ID-only variant, hidden when no destination field is editable or while a session is open and restored after close), customizable vs read-only `catalog-source` copy, manual `targetSource` copy without `· Catalog`, and `model-override-note` visibility on catalog refusal.

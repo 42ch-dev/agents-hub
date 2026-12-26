@@ -1,4 +1,5 @@
 import type {
+  ContentBlockView,
   DestinationView,
   DiscoveryView,
   FrameView,
@@ -14,7 +15,7 @@ import { t } from "nsh/i18n";
 export type ExecutionMode = "real" | "loopback";
 export type Profile = "agentic" | "pure_reasoning" | "structured_shot";
 export type ProfileFilter = "all" | Profile;
-export type PolicyChoice = "none" | "denyAll" | "default" | "allowAll";
+export type PolicyChoice = "none" | "denyAll" | "default" | "allowAll" | "interactive";
 export type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed" | "attention";
 
 export const MAX_FRAMES = 500;
@@ -210,6 +211,43 @@ export function frameDetail(frame: FrameView): string {
       return frame.message;
     case "plan":
       return frame.text;
+  }
+}
+
+export function isBase64Data(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    trimmed.length > 0 &&
+    trimmed.length % 4 === 0 &&
+    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(trimmed)
+  );
+}
+
+export function validateAttachment(block: ContentBlockView): string | null {
+  switch (block.type) {
+    case "text":
+      return block.text.trim() === "" ? t("console.attachmentTextRequired") : null;
+    case "image_base64":
+      if (block.mediaType.trim() === "") return t("console.attachmentMediaTypeRequired");
+      if (block.data.trim() === "") return t("console.attachmentDataRequired");
+      return isBase64Data(block.data) ? null : t("console.attachmentInvalidBase64");
+    case "image_path":
+      return block.path.trim() === "" ? t("console.attachmentPathRequired") : null;
+    case "file_ref":
+      return block.path.trim() === "" ? t("console.attachmentPathRequired") : null;
+  }
+}
+
+export function attachmentSummary(block: ContentBlockView): string {
+  switch (block.type) {
+    case "text":
+      return block.text;
+    case "image_base64":
+      return `${block.mediaType} · ${block.data.length}`;
+    case "image_path":
+      return block.path;
+    case "file_ref":
+      return block.mimeType ? `${block.path} (${block.mimeType})` : block.path;
   }
 }
 

@@ -2,8 +2,11 @@ import { AgentsHub } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
 import type {
   AdaptationView,
+  ApprovalDecisionView,
+  ApprovalRequestView,
   CapabilitySupportView,
   CapabilityView,
+  ContentBlockView,
   ContractView,
   DestinationView,
   DiscoveryView,
@@ -17,6 +20,7 @@ import type {
   ReclaimProofView,
   RefusalView,
   RuntimeView,
+  SandboxPolicyView,
   Session,
   StructuredShotSupportView,
   TurnOutcomeView,
@@ -46,6 +50,7 @@ import {
   isFixtureEntry,
   loopbackDefaults,
   realDefaults,
+  validateAttachment,
   validateDestination,
   zeroCostBlock,
 } from "../helpers/format";
@@ -102,6 +107,20 @@ export interface WorkbenchStore {
   prompt: Signal<string>;
   outputSchema: Signal<string>;
   instructions: Signal<string>;
+  pendingApproval: Signal<ApprovalRequestView | null>;
+  approvalInput: Signal<string>;
+  attachments: Signal<ContentBlockView[]>;
+  attachmentKind: Signal<ContentBlockView["type"]>;
+  attachmentText: Signal<string>;
+  attachmentMediaType: Signal<string>;
+  attachmentData: Signal<string>;
+  attachmentPath: Signal<string>;
+  attachmentMimeType: Signal<string>;
+  resumeToken: Signal<string | null>;
+  resumePrefill: Signal<string | null>;
+  sandboxPolicy: Signal<SandboxPolicyView | null>;
+  maxTurns: Signal<string>;
+  steerText: Signal<string>;
   effectiveConsent: () => DestinationView;
   inputsEditable: () => boolean;
   destinationFieldEditable: (field: keyof DestinationView) => boolean;
@@ -125,6 +144,12 @@ export interface WorkbenchStore {
   runProbe: () => Promise<void>;
   openSession: () => Promise<void>;
   sendPrompt: () => Promise<void>;
+  resolveApproval: (decision: ApprovalDecisionView) => void;
+  addAttachment: (block?: ContentBlockView) => boolean;
+  removeAttachment: (index: number) => void;
+  applyResume: () => void;
+  clearResume: () => void;
+  steer: (text?: string) => Promise<void>;
   cancelTurn: () => Promise<void>;
   closeSession: () => Promise<void>;
   start: () => Promise<void>;
@@ -214,6 +239,20 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const prompt = signal('{"ok":true}');
   const outputSchema = signal('{"type":"object"}');
   const instructions = signal("");
+  const pendingApproval = signal<ApprovalRequestView | null>(null);
+  const approvalInput = signal("");
+  const attachments = signal<ContentBlockView[]>([]);
+  const attachmentKind = signal<ContentBlockView["type"]>("text");
+  const attachmentText = signal("");
+  const attachmentMediaType = signal("image/png");
+  const attachmentData = signal("");
+  const attachmentPath = signal("");
+  const attachmentMimeType = signal("");
+  const resumeToken = signal<string | null>(null);
+  const resumePrefill = signal<string | null>(null);
+  const sandboxPolicy = signal<SandboxPolicyView | null>(null);
+  const maxTurns = signal("");
+  const steerText = signal("");
 
   const setSelection = selection.set;
   const setCapabilities = capabilities.set;
@@ -264,6 +303,29 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   let turnToken = 0;
   let closeToken = 0;
   let sessionModelsToken = 0;
+  let approvalSettler: ((decision: ApprovalDecisionView) => void) | null = null;
+
+  function settlePendingApproval(decision: ApprovalDecisionView = { kind: "cancel" }) {
+    const settle = approvalSettler;
+    approvalSettler = null;
+    if (pendingApproval() !== null) pendingApproval.set(null);
+    if (approvalInput() !== "") approvalInput.set("");
+    settle?.(decision);
+  }
+
+  function resolveApproval(decision: ApprovalDecisionView) {
+    settlePendingApproval(decision);
+  }
+
+  function readResumeToken(activeSession: Session) {
+    if (disposed || session !== activeSession) return;
+    try {
+      const token = activeSession.resumeToken?.() ?? null;
+      resumeToken.set(token && token.trim() !== "" ? token : null);
+    } catch {
+      // Resume tokens are optional per driver.
+    }
+  }
 
   function effectiveConsent(): DestinationView {
     return override() ?? consent();
@@ -382,6 +444,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setFrames([]);
     setOutputSchema('{"type":"object"}');
     setInstructions("");
+    settlePendingApproval();
+    attachments.set([]);
+    resumeToken.set(null);
+    resumePrefill.set(null);
+    sandboxPolicy.set(null);
+    maxTurns.set("");
+    steerText.set("");
     setOutcome(null);
     setReclaim(null);
     setOpenRefusal(null);
@@ -471,6 +540,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   function setProfile(next: Profile) {
     if (sessionOpen() || opening() || closing()) return;
     profile.set(next);
+    resumePrefill.set(null);
     const runtime = selectedRuntime();
     syncSelectedBinding(runtime ? adaptationFor(discovery(), runtime.entry) : null, next);
     loadConsoleCapabilities(runtime, next);
@@ -807,7 +877,23 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       setOpenRefusal({ code: "UNSUPPORTED", message: blocked, promptDispatched: false });
       return;
     }
+    const maxTurnsRaw = maxTurns().trim();
+    let parsedMaxTurns: number | null = null;
+    if (profile() === "agentic" && maxTurnsRaw !== "") {
+      const value = Number(maxTurnsRaw);
+      if (!Number.isInteger(value) || value <= 0) {
+        setOpenRefusal({
+          code: "INVALID_INPUT",
+          message: t("console.invalidMaxTurns"),
+          promptDispatched: false,
+        });
+        return;
+      }
+      parsedMaxTurns = value;
+    }
     const token = ++openToken;
+    settlePendingApproval();
+    resumeToken.set(null);
     setOpening(true);
     setOpenRefusal(null);
     setTurnRefusal(null);
@@ -842,6 +928,15 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         contract.model = provider !== null ? { provider, modelId } : { modelId };
       }
     }
+    const resumeValue = resumePrefill()?.trim() ?? "";
+    if (resumeValue) contract.resume = resumeValue;
+    if (requestedProfile === "agentic") {
+      const sandbox = sandboxPolicy();
+      if (sandbox !== null) contract.sandboxPolicy = sandbox;
+      const agentInstructions = instructions().trim();
+      if (agentInstructions) contract.instructions = agentInstructions;
+      if (parsedMaxTurns !== null) contract.maxTurns = parsedMaxTurns;
+    }
     try {
       const opened = await hub.openSession(runtime, contract);
       if (disposed || token !== openToken) {
@@ -857,6 +952,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         mode: requestedMode,
       });
       setSessionOpen(true);
+      resumePrefill.set(null);
+      readResumeToken(opened);
       void loadSessionModels(opened);
     } catch (error) {
       if (!disposed && token === openToken) setOpenRefusal(toRefusal(error));
@@ -886,6 +983,17 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       setTurnRefusal({ code: "UNSUPPORTED", message: blocked, promptDispatched: false });
       return;
     }
+    const attachmentBlocks = attachments();
+    if (attachmentBlocks.length > 0) {
+      const attachmentError =
+        requestedProfile !== "agentic"
+          ? t("console.attachmentsAgenticOnly")
+          : attachmentBlocks.map(validateAttachment).find((message) => message !== null);
+      if (attachmentError) {
+        setTurnRefusal({ code: "INVALID_INPUT", message: attachmentError, promptDispatched: false });
+        return;
+      }
+    }
     const request: TurnRequestView = { profile: requestedProfile, prompt: prompt() };
     const instructionsText = instructions().trim();
     if (requestedProfile === "pure_reasoning") {
@@ -910,34 +1018,146 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       request.outputSchema = parsed;
       if (instructionsText) request.instructions = instructionsText;
     }
+    if (requestedProfile === "agentic" && attachmentBlocks.length > 0) {
+      request.attachments = attachmentBlocks;
+    }
     const token = ++turnToken;
+    settlePendingApproval();
     setSending(true);
     setCancelling(false);
     setTurnRefusal(null);
     setOutcome(null);
     setFrames([]);
     const activeSession = session;
-    try {
-      const result = await activeSession.turn(request, (frame) => {
-        if (disposed || token !== turnToken) return;
-        frames.update((previous) => {
-          const next = previous.length >= MAX_FRAMES ? previous.slice(1) : previous.slice();
-          next.push(frame);
-          return next;
-        });
+    const onApproval = (approvalRequest: ApprovalRequestView): Promise<ApprovalDecisionView> => {
+      if (disposed || token !== turnToken || session !== activeSession) {
+        return Promise.resolve({ kind: "cancel" });
+      }
+      settlePendingApproval();
+      pendingApproval.set(approvalRequest);
+      return new Promise<ApprovalDecisionView>((resolve) => {
+        approvalSettler = resolve;
       });
+    };
+    try {
+      const result = await activeSession.turn(
+        request,
+        (frame) => {
+          if (disposed || token !== turnToken) return;
+          frames.update((previous) => {
+            const next = previous.length >= MAX_FRAMES ? previous.slice(1) : previous.slice();
+            next.push(frame);
+            return next;
+          });
+        },
+        onApproval,
+      );
       if (!disposed && token === turnToken && session === activeSession) setOutcome(result);
     } catch (error) {
       if (!disposed && token === turnToken && session === activeSession) {
         setTurnRefusal(toRefusal(error));
       }
     } finally {
-      if (!disposed && token === turnToken && session === activeSession) setSending(false);
+      if (!disposed && token === turnToken && session === activeSession) {
+        settlePendingApproval();
+        readResumeToken(activeSession);
+        setSending(false);
+      }
+    }
+  }
+
+  function addAttachment(block?: ContentBlockView): boolean {
+    let candidate = block;
+    if (!candidate) {
+      switch (attachmentKind()) {
+        case "text":
+          candidate = { type: "text", text: attachmentText() };
+          break;
+        case "image_base64":
+          candidate = {
+            type: "image_base64",
+            mediaType: attachmentMediaType().trim(),
+            data: attachmentData().trim(),
+          };
+          break;
+        case "image_path":
+          candidate = { type: "image_path", path: attachmentPath().trim() };
+          break;
+        case "file_ref": {
+          const mimeType = attachmentMimeType().trim();
+          candidate = {
+            type: "file_ref",
+            path: attachmentPath().trim(),
+            ...(mimeType ? { mimeType } : {}),
+          };
+          break;
+        }
+      }
+    }
+    const invalid = validateAttachment(candidate);
+    if (invalid) {
+      setTurnRefusal({ code: "INVALID_INPUT", message: invalid, promptDispatched: false });
+      return false;
+    }
+    attachments.set([...attachments(), candidate]);
+    if (!block) {
+      attachmentText.set("");
+      attachmentData.set("");
+      attachmentPath.set("");
+      attachmentMimeType.set("");
+    }
+    setTurnRefusal(null);
+    return true;
+  }
+
+  function removeAttachment(index: number) {
+    const list = attachments();
+    if (index < 0 || index >= list.length) return;
+    attachments.set(list.filter((_, position) => position !== index));
+  }
+
+  function applyResume() {
+    const token = resumeToken()?.trim() ?? "";
+    if (token) resumePrefill.set(token);
+  }
+
+  function clearResume() {
+    resumePrefill.set(null);
+  }
+
+  async function steer(text?: string): Promise<void> {
+    const content = (text ?? steerText()).trim();
+    const activeSession = session;
+    if (!content) {
+      setTurnRefusal({
+        code: "INVALID_INPUT",
+        message: t("console.steerBlank"),
+        promptDispatched: false,
+      });
+      return;
+    }
+    if (!activeSession || !sending() || !sessionOpen() || disposed) {
+      setTurnRefusal({
+        code: "INVALID_INPUT",
+        message: t("console.steerInactive"),
+        promptDispatched: false,
+      });
+      return;
+    }
+    try {
+      await activeSession.steer(content);
+      if (!disposed && session === activeSession) {
+        steerText.set("");
+        setTurnRefusal(null);
+      }
+    } catch (error) {
+      if (!disposed && session === activeSession) setTurnRefusal(toRefusal(error));
     }
   }
 
   async function cancelTurn() {
     if (!session || !sending() || cancelling() || closing()) return;
+    settlePendingApproval();
     const activeSession = session;
     const token = turnToken;
     setCancelling(true);
@@ -954,6 +1174,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   async function closeSession() {
     if (!session || closing()) return;
+    settlePendingApproval();
     const activeSession = session;
     const token = ++closeToken;
     setClosing(true);
@@ -982,6 +1203,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
 
   function dispose() {
     disposed = true;
+    settlePendingApproval();
     hubOpening = null;
     discoverToken += 1;
     catalogToken += 1;
@@ -1042,6 +1264,20 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     prompt,
     outputSchema,
     instructions,
+    pendingApproval,
+    approvalInput,
+    attachments,
+    attachmentKind,
+    attachmentText,
+    attachmentMediaType,
+    attachmentData,
+    attachmentPath,
+    attachmentMimeType,
+    resumeToken,
+    resumePrefill,
+    sandboxPolicy,
+    maxTurns,
+    steerText,
     effectiveConsent,
     inputsEditable,
     destinationFieldEditable,
@@ -1065,6 +1301,12 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     runProbe,
     openSession,
     sendPrompt,
+    resolveApproval,
+    addAttachment,
+    removeAttachment,
+    applyResume,
+    clearResume,
+    steer,
     cancelTurn,
     closeSession,
     start,

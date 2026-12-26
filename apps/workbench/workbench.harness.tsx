@@ -5,9 +5,11 @@ import type {
   CapabilitySupportView,
   CapabilityView,
   DiscoveryView,
+  FrameView,
   ModelCatalogView,
   PureReasoningSupportView,
   RuntimeView,
+  TurnOutcomeView,
 } from "agents-hub";
 import { App } from "./src/workbench";
 import {
@@ -169,7 +171,9 @@ const DISCOVERY_TEMPLATE: DiscoveryView = {
   runtimes: [{ handle: "rt_00000000000000000000000000000201", entry: "omp" }],
   notInstalled: ["kimi", "claude", "dsh"],
   probeFailed: ["hermes", "pi"],
+  probeFailedReasons: [],
   untrusted: ["grok"],
+  untrustedReasons: [],
   adaptations: DISCOVERY_ADAPTATIONS,
   spellings: DISCOVERY_SPELLINGS,
 };
@@ -196,7 +200,9 @@ const INSPECTION_DISCOVERY: DiscoveryView = {
   runtimes: [],
   notInstalled: ["kimi"],
   probeFailed: ["hermes"],
+  probeFailedReasons: [],
   untrusted: ["grok"],
+  untrustedReasons: [],
   adaptations: [
     makeAdaptation("kimi", { status: "unadapted", reason: "not_installed" }),
     makeAdaptation("grok", { status: "probe_failed", reason: "untrusted_file" }),
@@ -213,7 +219,9 @@ const ATTENTION_RETRY_INITIAL: DiscoveryView = {
   runtimes: [],
   notInstalled: [],
   probeFailed: ["hermes"],
+  probeFailedReasons: [],
   untrusted: ["grok"],
+  untrustedReasons: [],
   adaptations: [
     makeAdaptation("grok", { status: "probe_failed", reason: "untrusted_file" }),
     makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
@@ -298,7 +306,9 @@ const CAPTURE_DISCOVERY: DiscoveryView = {
   runtimes: [OMP_RUNTIME, CAPTURE_CODEX_RUNTIME, OPENCODE_RUNTIME],
   notInstalled: ["kimi", "claude", "dsh"],
   probeFailed: ["hermes", "pi"],
+  probeFailedReasons: [],
   untrusted: ["grok"],
+  untrustedReasons: [],
   adaptations: [
     makeAdaptation("omp", {
       profileBindings: [
@@ -389,7 +399,9 @@ const AC5_DISCOVERY: DiscoveryView = {
   runtimes: [AC5_CODEX_RUNTIME, AC5_OMP_RUNTIME],
   notInstalled: [],
   probeFailed: [],
+  probeFailedReasons: [],
   untrusted: [],
+  untrustedReasons: [],
   adaptations: [
     makeAdaptation("codex", {
       profileBindings: [
@@ -434,7 +446,9 @@ const PARTIAL_BINDING_DISCOVERY: DiscoveryView = {
   runtimes: [PARTIAL_RUNTIME],
   notInstalled: [],
   probeFailed: [],
+  probeFailedReasons: [],
   untrusted: [],
+  untrustedReasons: [],
   adaptations: [
     makeAdaptation("partial-host", {
       status: "ready",
@@ -522,6 +536,145 @@ function createScenarioHub(): AgentsHub {
     case "refusal-dispatched":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
         openSession: async () => REFUSAL_DISPATCHED_SESSION,
+      });
+    case "v050-hitl": {
+      let turnCalls = 0;
+      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
+        openSession: async () => ({
+          turn: async (_request, onFrame, onApproval) => {
+            turnCalls += 1;
+            if (!onApproval) throw new Error("missing onApproval");
+            if (turnCalls % 2 === 0) {
+              const decision = await onApproval({
+                id: "req-input",
+                kind: "user_input",
+                title: "Operator input required",
+                detail: { question: "Region?" },
+                options: [],
+              });
+              onFrame?.({
+                kind: "text",
+                seq: turnCalls,
+                delta:
+                  decision.kind === "user_input"
+                    ? `input:${decision.text}`
+                    : `decision:${decision.kind}`,
+              });
+            } else {
+              const decision = await onApproval({
+                id: "req-tool",
+                kind: "command_execution",
+                title: "Run shell command",
+                detail: "echo hello",
+                options: [
+                  { id: "allow_once", label: "Allow once", decision: { kind: "allow_once" } },
+                  { id: "allow_always", label: "Allow always", decision: { kind: "allow_always" } },
+                  { id: "deny_once", label: "Deny once", decision: { kind: "deny_once" } },
+                  { id: "deny_always", label: "Deny always", decision: { kind: "deny_always" } },
+                  { id: "cancel", label: "Cancel", decision: { kind: "cancel" } },
+                ],
+              });
+              onFrame?.({ kind: "text", seq: turnCalls, delta: `decision:${decision.kind}` });
+            }
+            return { stop: { reason: "end_turn" }, usage: null };
+          },
+          cancel: async () => undefined,
+          close: async () => RECLAIM_PROOF,
+        }),
+      });
+    }
+    case "v050-attachments":
+      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
+        openSession: async () => ({
+          turn: async (rawRequest, onFrame) => {
+            const count =
+              rawRequest !== null &&
+              typeof rawRequest === "object" &&
+              "attachments" in rawRequest &&
+              Array.isArray(rawRequest.attachments)
+                ? rawRequest.attachments.length
+                : 0;
+            onFrame?.({ kind: "text", seq: 1, delta: `attachments:${String(count)}` });
+            return { stop: { reason: "end_turn" }, usage: null };
+          },
+          close: async () => RECLAIM_PROOF,
+        }),
+      });
+    case "v050-frames-usage":
+      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
+        openSession: async () => ({
+          turn: async (_request, onFrame) => {
+            onFrame?.({ kind: "plan", seq: 1, text: "Inspect\nPatch" });
+            onFrame?.({
+              kind: "tool_call_update",
+              seq: 2,
+              id: "call-1",
+              output: "build failed",
+              status: "failed",
+              isError: true,
+              exitCode: 7,
+              diff: "-old line\n+new line",
+            });
+            return {
+              stop: { reason: "end_turn" },
+              usage: {
+                inputTokens: 120,
+                outputTokens: 45,
+                cacheReadTokens: 30,
+                cacheWriteTokens: 12,
+                reasoningTokens: 18,
+                costUsd: 0.025,
+                contextWindowUsed: 210,
+                contextWindowSize: 8192,
+              },
+            };
+          },
+          resumeToken: () => "resume-token-v050",
+          close: async () => RECLAIM_PROOF,
+        }),
+      });
+    case "v050-steer": {
+      let steerSeq = 10;
+      let activeFrame: ((frame: FrameView) => void) | undefined;
+      let resolveTurn: ((outcome: TurnOutcomeView) => void) | undefined;
+      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
+        openSession: async () => ({
+          turn: (_request, onFrame) => {
+            activeFrame = onFrame;
+            return new Promise<TurnOutcomeView>((resolve) => {
+              resolveTurn = resolve;
+            });
+          },
+          steer: async (prompt) => {
+            if (prompt === "fail-steer") throw new Error("steer rejected");
+            activeFrame?.({ kind: "text", seq: steerSeq++, delta: `steered:${prompt}` });
+          },
+          cancel: async () => {
+            resolveTurn?.({ stop: { reason: "cancelled" }, usage: null });
+          },
+          close: async () => {
+            resolveTurn?.({ stop: { reason: "cancelled" }, usage: null });
+            return RECLAIM_PROOF;
+          },
+        }),
+      });
+    }
+    case "v050-discovery-reasons":
+      return fakeHub({
+        runtimes: [],
+        notInstalled: [],
+        probeFailed: ["hermes"],
+        probeFailedReasons: [{ entry: "hermes", reason: "probe_timeout" }],
+        untrusted: ["grok"],
+        untrustedReasons: [{ entry: "grok", reason: "untrusted_executable" }],
+        adaptations: [
+          makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
+          makeAdaptation("grok", { status: "probe_failed", reason: "untrusted_file" }),
+        ],
+        spellings: [
+          { spelling: "hermes", entry: "hermes" },
+          { spelling: "grok", entry: "grok" },
+        ],
       });
     case "discovery-raw":
       return fakeHub(DISCOVERY_RAW);

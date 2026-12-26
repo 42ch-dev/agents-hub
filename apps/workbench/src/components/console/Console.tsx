@@ -1,14 +1,21 @@
-import { Scroll, Text, View, computed } from "nsh";
+import { Clipboard, Scroll, Text, View, computed } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { JSX } from "nsh/jsx-runtime";
 import { t } from "nsh/i18n";
+import type { FrameView } from "agents-hub";
 import {
   adaptationControls,
   adaptationCopy,
   bindingForProfile,
   selectionAdaptationFor,
 } from "../../helpers/capabilities";
-import { entryProfiles, frameDetail, isFixtureEntry, zeroCostBlock } from "../../helpers/format";
+import {
+  attachmentSummary,
+  entryProfiles,
+  frameDetail,
+  isFixtureEntry,
+  zeroCostBlock,
+} from "../../helpers/format";
 import type { Profile } from "../../helpers/format";
 import { effectiveProviderOverride } from "../../store/create-store";
 import type { WorkbenchStore } from "../../store/create-store";
@@ -121,6 +128,9 @@ export function Console(props: { store: WorkbenchStore }) {
     if (store.sessionOpen()) return t("console.sessionOpenStatus");
     return t("console.noSession");
   }
+
+  const contractControlsDisabled = () =>
+    store.sessionOpen() || store.opening() || store.closing();
 
   return (
     <View testID="console-card" style={[styles.card, consoleDisabled() && styles.cardDisabled]}>
@@ -305,6 +315,128 @@ export function Console(props: { store: WorkbenchStore }) {
         )}
       </If>
 
+      <If when={store.pendingApproval()}>
+        {(approval) => (
+          <View testID="approval-prompt" style={styles.warningBox}>
+            <Text testID="approval-kind" style={styles.label}>
+              {approval().kind}
+            </Text>
+            <Text testID="approval-title" style={styles.sectionTitle}>
+              {approval().title}
+            </Text>
+            <If when={approval().detail !== null && approval().detail !== undefined}>
+              {() => (
+                <Text testID="approval-detail" style={styles.body}>
+                  {typeof approval().detail === "string"
+                    ? String(approval().detail)
+                    : (JSON.stringify(approval().detail) ?? String(approval().detail))}
+                </Text>
+              )}
+            </If>
+            <View style={styles.row}>
+              <Each of={approval().options} key={(option, index) => `${option.id}-${String(index)}`}>
+                {(option) => (
+                  <Button
+                    testID={`approval-option-${option().id}`}
+                    onPress={() => store.resolveApproval(option().decision)}
+                    style={styles.button}
+                    disabledStyle={styles.disabledStyle}
+                  >
+                    <Text style={styles.buttonText}>{option().label}</Text>
+                  </Button>
+                )}
+              </Each>
+            </View>
+            <If when={approval().kind === "user_input"}>
+              {() => (
+                <View style={styles.entryRow}>
+                  <Input
+                    testID="approval-user-input"
+                    value={store.approvalInput()}
+                    onChange={(event) => store.approvalInput.set(event.value)}
+                    onSubmit={() =>
+                      store.resolveApproval({ kind: "user_input", text: store.approvalInput() })
+                    }
+                    style={styles.input}
+                  />
+                  <Button
+                    testID="approval-user-input-submit"
+                    onPress={() =>
+                      store.resolveApproval({ kind: "user_input", text: store.approvalInput() })
+                    }
+                    style={styles.primaryButton}
+                    disabledStyle={styles.disabledStyle}
+                  >
+                    <Text style={styles.primaryButtonText}>{t("console.approvalSubmitInput")}</Text>
+                  </Button>
+                </View>
+              )}
+            </If>
+            <Button
+              testID="approval-cancel"
+              onPress={() => store.resolveApproval({ kind: "cancel" })}
+              style={styles.button}
+              disabledStyle={styles.disabledStyle}
+            >
+              <Text style={styles.buttonText}>{t("console.approvalCancel")}</Text>
+            </Button>
+          </View>
+        )}
+      </If>
+
+      <If when={store.resumeToken() !== null || store.resumePrefill() !== null}>
+        {() => (
+          <View testID="resume-panel" style={styles.infoBox}>
+            <If when={store.resumeToken()}>
+              {(token) => (
+                <>
+                  <Text testID="resume-token" style={styles.mono}>
+                    {token()}
+                  </Text>
+                  <View style={styles.row}>
+                    <Button
+                      testID="resume-copy"
+                      onPress={() => {
+                        void Clipboard.writeText(token()).catch(() => undefined);
+                      }}
+                      style={styles.button}
+                      disabledStyle={styles.disabledStyle}
+                    >
+                      <Text style={styles.buttonText}>{t("console.copyResumeToken")}</Text>
+                    </Button>
+                    <Button
+                      testID="resume-button"
+                      onPress={() => store.applyResume()}
+                      style={styles.primaryButton}
+                      disabledStyle={styles.disabledStyle}
+                    >
+                      <Text style={styles.primaryButtonText}>{t("console.resume")}</Text>
+                    </Button>
+                  </View>
+                </>
+              )}
+            </If>
+            <If when={store.resumePrefill()}>
+              {(prefill) => (
+                <>
+                  <Text testID="resume-prefill" style={styles.body}>
+                    {t("console.resumePrefill", { token: prefill() })}
+                  </Text>
+                  <Button
+                    testID="resume-clear"
+                    onPress={() => store.clearResume()}
+                    style={styles.button}
+                    disabledStyle={styles.disabledStyle}
+                  >
+                    <Text style={styles.buttonText}>{t("console.resumeClear")}</Text>
+                  </Button>
+                </>
+              )}
+            </If>
+          </View>
+        )}
+      </If>
+
       <Text style={styles.label}>{t("console.prompt")}</Text>
       <Input
         testID="prompt-input"
@@ -350,6 +482,198 @@ export function Console(props: { store: WorkbenchStore }) {
           </>
         )}
       </If>
+      <If when={store.profile() === "agentic"}>
+        {() => (
+          <>
+            <Text style={styles.label}>{t("console.sandboxPolicy")}</Text>
+            <View testID="sandbox-policy" style={styles.row}>
+              <ToggleButton
+                testID="sandbox-policy-host_default"
+                label="host_default"
+                selected={store.sandboxPolicy() === "host_default"}
+                disabled={contractControlsDisabled()}
+                onPress={() => store.sandboxPolicy.set("host_default")}
+              />
+              <ToggleButton
+                testID="sandbox-policy-read_only"
+                label="read_only"
+                selected={store.sandboxPolicy() === "read_only"}
+                disabled={contractControlsDisabled()}
+                onPress={() => store.sandboxPolicy.set("read_only")}
+              />
+              <ToggleButton
+                testID="sandbox-policy-workspace_write"
+                label="workspace_write"
+                selected={store.sandboxPolicy() === "workspace_write"}
+                disabled={contractControlsDisabled()}
+                onPress={() => store.sandboxPolicy.set("workspace_write")}
+              />
+              <ToggleButton
+                testID="sandbox-policy-full_access"
+                label="full_access"
+                selected={store.sandboxPolicy() === "full_access"}
+                disabled={contractControlsDisabled()}
+                onPress={() => store.sandboxPolicy.set("full_access")}
+              />
+              <ToggleButton
+                testID="sandbox-policy-clear"
+                label={() => t("console.sandboxOmit")}
+                selected={store.sandboxPolicy() === null}
+                disabled={contractControlsDisabled()}
+                onPress={() => store.sandboxPolicy.set(null)}
+              />
+            </View>
+            <Text style={styles.label}>{t("console.instructions")}</Text>
+            <Input
+              testID="instructions"
+              value={store.instructions()}
+              onChange={(event) => store.instructions.set(event.value)}
+              readonly={contractControlsDisabled()}
+              disabled={contractControlsDisabled()}
+              style={[styles.input, contractControlsDisabled() && styles.readOnlyInput]}
+              disabledStyle={styles.disabledInput}
+            />
+            <Text style={styles.label}>{t("console.maxTurns")}</Text>
+            <Input
+              testID="max-turns"
+              keyboardType="numeric"
+              value={store.maxTurns()}
+              onChange={(event) => store.maxTurns.set(event.value)}
+              placeholder={t("console.maxTurnsPlaceholder")}
+              readonly={contractControlsDisabled()}
+              disabled={contractControlsDisabled()}
+              style={[styles.input, contractControlsDisabled() && styles.readOnlyInput]}
+              disabledStyle={styles.disabledInput}
+            />
+
+            <Text style={styles.label}>{t("console.attachments")}</Text>
+            <View testID="attachment-composer" style={styles.entryRow}>
+              <View testID="attachment-kind" style={styles.row}>
+                <ToggleButton
+                  testID="attachment-kind-text"
+                  label="text"
+                  selected={store.attachmentKind() === "text"}
+                  disabled={consoleDisabled()}
+                  onPress={() => store.attachmentKind.set("text")}
+                />
+                <ToggleButton
+                  testID="attachment-kind-image_base64"
+                  label="image_base64"
+                  selected={store.attachmentKind() === "image_base64"}
+                  disabled={consoleDisabled()}
+                  onPress={() => store.attachmentKind.set("image_base64")}
+                />
+                <ToggleButton
+                  testID="attachment-kind-image_path"
+                  label="image_path"
+                  selected={store.attachmentKind() === "image_path"}
+                  disabled={consoleDisabled()}
+                  onPress={() => store.attachmentKind.set("image_path")}
+                />
+                <ToggleButton
+                  testID="attachment-kind-file_ref"
+                  label="file_ref"
+                  selected={store.attachmentKind() === "file_ref"}
+                  disabled={consoleDisabled()}
+                  onPress={() => store.attachmentKind.set("file_ref")}
+                />
+              </View>
+              <If when={store.attachmentKind() === "text"}>
+                {() => (
+                  <Input
+                    testID="attachment-text"
+                    value={store.attachmentText()}
+                    onChange={(event) => store.attachmentText.set(event.value)}
+                    placeholder={t("console.attachmentTextPlaceholder")}
+                    style={styles.input}
+                  />
+                )}
+              </If>
+              <If when={store.attachmentKind() === "image_base64"}>
+                {() => (
+                  <>
+                    <Input
+                      testID="attachment-media-type"
+                      value={store.attachmentMediaType()}
+                      onChange={(event) => store.attachmentMediaType.set(event.value)}
+                      placeholder="image/png"
+                      style={styles.input}
+                    />
+                    <Input
+                      testID="attachment-data"
+                      value={store.attachmentData()}
+                      onChange={(event) => store.attachmentData.set(event.value)}
+                      placeholder="base64"
+                      style={styles.input}
+                    />
+                  </>
+                )}
+              </If>
+              <If
+                when={
+                  store.attachmentKind() === "image_path" || store.attachmentKind() === "file_ref"
+                }
+              >
+                {() => (
+                  <Input
+                    testID="attachment-path"
+                    value={store.attachmentPath()}
+                    onChange={(event) => store.attachmentPath.set(event.value)}
+                    placeholder={t("console.attachmentPathPlaceholder")}
+                    style={styles.input}
+                  />
+                )}
+              </If>
+              <If when={store.attachmentKind() === "file_ref"}>
+                {() => (
+                  <Input
+                    testID="attachment-mime-type"
+                    value={store.attachmentMimeType()}
+                    onChange={(event) => store.attachmentMimeType.set(event.value)}
+                    placeholder={t("console.attachmentMimeTypePlaceholder")}
+                    style={styles.input}
+                  />
+                )}
+              </If>
+              <Button
+                testID="attachment-add"
+                onPress={() => store.addAttachment()}
+                disabled={consoleDisabled()}
+                style={styles.button}
+                disabledStyle={styles.disabledStyle}
+              >
+                <Text style={styles.buttonText}>{t("console.attachmentAdd")}</Text>
+              </Button>
+              <View testID="attachment-list" style={styles.entryRow}>
+                <Each of={store.attachments()} key="index">
+                  {(block, index) => (
+                    <View testID={`attachment-row-${String(index())}`} style={styles.runtimeRow}>
+                      <View style={styles.field}>
+                        <Text style={styles.muted}>{block().type}</Text>
+                        <Text
+                          testID={`attachment-summary-${String(index())}`}
+                          style={styles.body}
+                        >
+                          {attachmentSummary(block())}
+                        </Text>
+                      </View>
+                      <Button
+                        testID={`attachment-remove-${String(index())}`}
+                        onPress={() => store.removeAttachment(index())}
+                        style={styles.button}
+                        disabledStyle={styles.disabledStyle}
+                      >
+                        <Text style={styles.buttonText}>{t("console.attachmentRemove")}</Text>
+                      </Button>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </View>
+          </>
+        )}
+      </If>
+
       <View style={styles.row}>
         <Button
           testID="send-button"
@@ -387,6 +711,25 @@ export function Console(props: { store: WorkbenchStore }) {
         </Text>
       </View>
 
+      <View style={styles.row}>
+        <Input
+          testID="steer-input"
+          value={store.steerText()}
+          onChange={(event) => store.steerText.set(event.value)}
+          onSubmit={() => void store.steer()}
+          placeholder={t("console.steerPlaceholder")}
+          style={styles.input}
+        />
+        <Button
+          testID="steer-send"
+          onPress={() => void store.steer()}
+          style={styles.button}
+          disabledStyle={styles.disabledStyle}
+        >
+          <Text style={styles.buttonText}>{t("console.steer")}</Text>
+        </Button>
+      </View>
+
       <Text style={styles.label}>{t("console.eventsLabel")}</Text>
       <Scroll
         testID="event-feed-scroll"
@@ -410,6 +753,46 @@ export function Console(props: { store: WorkbenchStore }) {
                 >
                   {frameDetail(frame())}
                 </Text>
+                <If
+                  when={
+                    frame().kind === "tool_call_update"
+                      ? (frame() as Extract<FrameView, { kind: "tool_call_update" }>)
+                      : null
+                  }
+                >
+                  {(update) => (
+                    <View testID="tool-update-structured" style={styles.entryRow}>
+                      <If when={update().status != null}>
+                        {() => (
+                          <Text testID="tool-update-status" style={styles.muted}>
+                            {t("console.toolStatus", { value: update().status ?? "" })}
+                          </Text>
+                        )}
+                      </If>
+                      <If when={update().isError != null}>
+                        {() => (
+                          <Text testID="tool-update-is-error" style={styles.muted}>
+                            {t("console.toolIsError", { value: String(update().isError) })}
+                          </Text>
+                        )}
+                      </If>
+                      <If when={update().exitCode != null}>
+                        {() => (
+                          <Text testID="tool-update-exit-code" style={styles.muted}>
+                            {t("console.toolExitCode", { value: update().exitCode ?? 0 })}
+                          </Text>
+                        )}
+                      </If>
+                      <If when={update().diff != null}>
+                        {() => (
+                          <Text testID="tool-update-diff" style={styles.mono}>
+                            {t("console.toolDiff", { diff: update().diff ?? "" })}
+                          </Text>
+                        )}
+                      </If>
+                    </View>
+                  )}
+                </If>
               </View>
             )}
           </Each>
@@ -450,6 +833,54 @@ export function Console(props: { store: WorkbenchStore }) {
             <Text testID="outcome-reason" style={styles.body}>
               {t("console.stopReason", { reason: result().stop.reason })}
             </Text>
+            <If when={result().usage}>
+              {(usage) => (
+                <View testID="outcome-usage-details" style={styles.entryRow}>
+                  <If when={usage().cacheReadTokens != null}>
+                    {() => (
+                      <Text testID="usage-cache-read" style={styles.body}>
+                        {t("console.usageCacheRead", { value: usage().cacheReadTokens ?? 0 })}
+                      </Text>
+                    )}
+                  </If>
+                  <If when={usage().cacheWriteTokens != null}>
+                    {() => (
+                      <Text testID="usage-cache-write" style={styles.body}>
+                        {t("console.usageCacheWrite", { value: usage().cacheWriteTokens ?? 0 })}
+                      </Text>
+                    )}
+                  </If>
+                  <If when={usage().reasoningTokens != null}>
+                    {() => (
+                      <Text testID="usage-reasoning" style={styles.body}>
+                        {t("console.usageReasoning", { value: usage().reasoningTokens ?? 0 })}
+                      </Text>
+                    )}
+                  </If>
+                  <If when={usage().costUsd != null}>
+                    {() => (
+                      <Text testID="usage-cost" style={styles.body}>
+                        {t("console.usageCost", { value: String(usage().costUsd) })}
+                      </Text>
+                    )}
+                  </If>
+                  <If when={usage().contextWindowUsed != null}>
+                    {() => (
+                      <Text testID="usage-context-used" style={styles.body}>
+                        {t("console.usageContextUsed", { value: usage().contextWindowUsed ?? 0 })}
+                      </Text>
+                    )}
+                  </If>
+                  <If when={usage().contextWindowSize != null}>
+                    {() => (
+                      <Text testID="usage-context-size" style={styles.body}>
+                        {t("console.usageContextSize", { value: usage().contextWindowSize ?? 0 })}
+                      </Text>
+                    )}
+                  </If>
+                </View>
+              )}
+            </If>
           </View>
         )}
       </If>

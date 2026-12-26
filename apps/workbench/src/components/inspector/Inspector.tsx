@@ -21,6 +21,8 @@ import {
   categoryToneStyle,
   catalogReasonLabel,
   catalogTierLabel,
+  discoveryFailureForEntry,
+  discoveryFailureReasonCopy,
   hostAuthLabel,
   hostAuthTextStyle,
   hostAuthToneStyle,
@@ -488,6 +490,16 @@ export function Inspector(props: { store: WorkbenchStore }) {
             <Text testID="selected-adaptation-copy" style={styles.body}>
               {adaptationCopy(effectiveAdaptationStatus() ?? "", effectiveAdaptationReason())}
             </Text>
+            <If when={discoveryFailureForEntry(store.discovery(), selected()?.entry)}>
+              {(failure) => (
+                <Text testID="inspector-discovery-failure-reason" style={styles.taskCause}>
+                  {t("inspector.discoveryFailureReason", {
+                    entry: failure().entry,
+                    reason: discoveryFailureReasonCopy(failure().reason),
+                  })}
+                </Text>
+              )}
+            </If>
             <If when={selectedAdaptationRow()}>
               {(adaptation) => (
                 <>
