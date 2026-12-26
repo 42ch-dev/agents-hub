@@ -1,8 +1,13 @@
 //! Cross-platform detached command construction.
 
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
+
+#[cfg(any(windows, test))]
+use crate::refusal::{Refusal, Refused};
 
 /// How a child's standard streams are wired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,4 +89,105 @@ pub fn detached_command(program: &Path) -> Command {
 #[cfg(not(any(unix, windows)))]
 pub fn detached_command(program: &Path) -> Command {
     Command::new(program)
+}
+
+#[cfg(any(windows, test))]
+fn is_batch_program(program: &Path) -> bool {
+    let lossy = program.to_string_lossy();
+    // Windows resolution strips trailing dots/spaces, so `tool.cmd.` still launches tool.cmd.
+    let trimmed = lossy.trim_end_matches(['.', ' ']);
+    Path::new(trimmed)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        })
+}
+
+/// Rejects `.cmd`/`.bat` programs whose argv contains `cmd.exe` metacharacters or quoting hazards.
+///
+/// The refusal never echoes the offending argument so diagnostics stay secret-free.
+#[cfg(any(windows, test))]
+pub(crate) fn validate_batch_argv<I, S>(program: &Path, args: I) -> Result<(), Refused>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    if !is_batch_program(program) {
+        return Ok(());
+    }
+    let unsafe_argument = args.into_iter().any(|argument| {
+        argument.as_ref().to_string_lossy().chars().any(|ch| {
+            matches!(
+                ch,
+                '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\r' | '\n'
+            )
+        })
+    });
+    if unsafe_argument {
+        return Err(Refused::new(
+            Refusal::InvalidInput,
+            "batch-file arguments must not contain cmd.exe metacharacters or quoting hazards",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn batch_programs_accept_simple_arguments() {
+        for program in ["tool.cmd", "tool.bat", "TOOL.CMD"] {
+            assert!(
+                validate_batch_argv(Path::new(program), args(&["--mode", "acp", "a=b", "/c"]))
+                    .is_ok(),
+                "{program}"
+            );
+            assert!(
+                validate_batch_argv(Path::new(program), args(&[])).is_ok(),
+                "{program}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_programs_reject_cmd_metacharacters_without_echoing_argv() {
+        for hazard in [
+            "a&b", "a|b", "a<b", "a>b", "a^b", "%PATH%", "!x!", "a\"b", "line\r", "line\n",
+        ] {
+            let error = validate_batch_argv(Path::new("tool.cmd"), args(&["--mode", hazard]))
+                .expect_err(hazard);
+            assert_eq!(error.code, Refusal::InvalidInput, "{hazard}");
+            assert!(!error.message.contains(hazard), "{hazard}");
+            assert!(!error.message.contains("PATH"), "{hazard}");
+        }
+    }
+
+    #[test]
+    fn batch_programs_ignore_trailing_dots_and_spaces() {
+        for program in [
+            "claude.cmd.",
+            "claude.cmd ",
+            "claude.BAT.",
+            "dir/claude.cmd. ",
+        ] {
+            assert!(is_batch_program(Path::new(program)), "{program}");
+        }
+        for program in ["claude.exe.", "tool", "tool "] {
+            assert!(!is_batch_program(Path::new(program)), "{program}");
+        }
+    }
+
+    #[test]
+    fn executable_programs_are_not_restricted() {
+        let argv = args(&["a&b", "a|b", "%PATH%", "\"quoted\"", "line\n"]);
+        assert!(validate_batch_argv(Path::new("tool.exe"), &argv).is_ok());
+        assert!(validate_batch_argv(Path::new("tool"), &argv).is_ok());
+    }
 }

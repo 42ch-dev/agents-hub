@@ -1,6 +1,8 @@
 //! Kernel-private process-tree ownership and spawn facade.
 
 use std::process::ExitStatus;
+#[cfg(windows)]
+use std::time::Duration;
 
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
@@ -86,6 +88,24 @@ impl TreeJob {
             return Ok(());
         }
         reclaim::kill_now(id)
+    }
+
+    /// Terminates the Windows job and polls its pid list until empty or `grace`
+    /// elapses. The job handle closes after observation, preserving kill-on-close.
+    #[cfg(windows)]
+    pub(crate) async fn terminate_and_observe(
+        &mut self,
+        id: TreeId,
+        grace: Duration,
+        poll: Duration,
+    ) -> Result<Vec<u32>, String> {
+        let Some(job) = self.job.take() else {
+            reclaim::kill_now(id)?;
+            return Err("job object was not created; tree exit cannot be observed".to_owned());
+        };
+        let observation = job.terminate_and_observe(grace, poll).await;
+        job.close();
+        observation
     }
 }
 
@@ -259,6 +279,8 @@ impl Supervisor {
             }
         }
 
+        #[cfg(windows)]
+        spawn::validate_batch_argv(spec.program, spec.args)?;
         let mut command = spawn::detached_command(spec.program);
         command.args(spec.args);
         command.current_dir(spec.cwd);
@@ -302,6 +324,11 @@ impl Supervisor {
         command: tokio::process::Command,
     ) -> Result<SpawnedTree, Refused> {
         let mut command = command;
+        #[cfg(windows)]
+        spawn::validate_batch_argv(
+            std::path::Path::new(command.as_std().get_program()),
+            command.as_std().get_args(),
+        )?;
         spawn::apply_detached_hygiene(command.as_std_mut());
         let job = TreeJob::create()?;
         let child = command.spawn().map_err(|error| Refused {
@@ -774,8 +801,8 @@ mod drop_tests {
             })
             .await;
 
-        assert_eq!(proof.tree_exit, TreeExit::Unverified);
-        assert_eq!(proof.class(), ReclaimClass::Unverified);
+        assert_eq!(proof.tree_exit, TreeExit::Gone);
+        assert_eq!(proof.class(), ReclaimClass::Reclaimed);
         assert_eq!(
             proof.cleanup,
             Cleanup::Done {
@@ -1160,5 +1187,58 @@ mod tests {
             matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
             "observation failure must not skip the group reclaim ladder: {proof:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn unix_spawn_does_not_apply_windows_batch_refusal() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tool.cmd");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let args = vec![OsString::from("a&b"), OsString::from("%PATH%")];
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: &script,
+                args: &args,
+                cwd: dir.path(),
+                env: &[],
+                stdin: StdioMode::Null,
+                stdout: StdioMode::Null,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .expect("unix spawn keeps batch-named executables");
+        let (mut child, guard) = spawned.hand_over();
+        let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .expect("fixture child stalled")
+            .expect("fixture child wait");
+        assert!(status.success());
+        let proof = guard
+            .reclaim(ReclaimRequest {
+                reason: ReclaimReason::Shutdown,
+                abort: AbortObservation::NotRequested,
+                budget: ReclaimBudget::default(),
+            })
+            .await;
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
+    }
+}
+
+#[cfg(all(test, windows, any(feature = "claude", feature = "codex")))]
+mod spawn_command_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spawn_command_refuses_batch_metacharacter_arguments() {
+        let mut command = tokio::process::Command::new("tool.cmd");
+        command.arg("--mode").arg("a&b");
+        let error = match Supervisor::new().spawn_command(command).await {
+            Ok(_) => panic!("batch metacharacters are refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, Refusal::InvalidInput);
     }
 }

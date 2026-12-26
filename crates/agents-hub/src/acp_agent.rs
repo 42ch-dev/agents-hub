@@ -139,6 +139,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
 }
 
+#[cfg(not(windows))]
 pub(crate) fn valid_program(program: &str) -> bool {
     if program.is_empty()
         || program.len() > MAX_PROGRAM_BYTES
@@ -157,6 +158,29 @@ pub(crate) fn valid_program(program: &str) -> bool {
                 .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
     }
     !program.contains('/')
+}
+
+#[cfg(windows)]
+pub(crate) fn valid_program(program: &str) -> bool {
+    if program.is_empty()
+        || program.len() > MAX_PROGRAM_BYTES
+        || program == "."
+        || program == ".."
+        || program.contains('\0')
+        || program.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let bytes = program.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes[2] != b'\\' && bytes[2] != b'/' {
+            return false;
+        }
+        return program[3..]
+            .split(['\\', '/'])
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+    }
+    !program.contains(['/', '\\', ':'])
 }
 
 fn trusted_absolute_program(program: &str) -> bool {

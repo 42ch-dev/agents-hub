@@ -303,6 +303,71 @@ fn merged_path(env: &ProbeEnv, extra_dirs: &[PathBuf]) -> Result<OsString, Probe
         })
 }
 
+/// Default Windows executable extensions in `PATHEXT` order.
+#[cfg(any(windows, test))]
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// Parses `PATHEXT` from the caller environment case-insensitively, always placing `.exe` first.
+#[cfg(any(windows, test))]
+fn parse_pathext(env: &std::collections::HashMap<String, String>) -> Vec<String> {
+    let raw = env
+        .iter()
+        .find(|(key, value)| key.eq_ignore_ascii_case("PATHEXT") && !value.is_empty())
+        .map_or(DEFAULT_PATHEXT, |(_, value)| value.as_str());
+    let mut extensions: Vec<String> = Vec::new();
+    for entry in raw.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let extension = if entry.starts_with('.') {
+            entry.to_ascii_lowercase()
+        } else {
+            format!(".{}", entry.to_ascii_lowercase())
+        };
+        if extension.len() > 1 && !extensions.contains(&extension) {
+            extensions.push(extension);
+        }
+    }
+    if extensions.is_empty() {
+        extensions.push(".exe".to_owned());
+    }
+    if let Some(index) = extensions.iter().position(|extension| extension == ".exe") {
+        let exe = extensions.remove(index);
+        extensions.insert(0, exe);
+    } else {
+        extensions.insert(0, ".exe".to_owned());
+    }
+    extensions
+}
+
+/// Returns the bare command when it already has an extension, else the command with each extension appended.
+#[cfg(any(windows, test))]
+fn command_candidates(command: &str, extensions: &[String]) -> Vec<PathBuf> {
+    let path = Path::new(command);
+    if path.extension().is_some() {
+        return vec![path.to_path_buf()];
+    }
+    extensions
+        .iter()
+        .map(|extension| PathBuf::from(format!("{command}{extension}")))
+        .collect()
+}
+
+/// Checks whether a path's extension is one of the allowed `PATHEXT` extensions.
+#[cfg(any(windows, test))]
+fn has_allowed_extension(path: &Path, extensions: &[String]) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            extensions.iter().any(|allowed| {
+                allowed
+                    .trim_start_matches('.')
+                    .eq_ignore_ascii_case(extension)
+            })
+        })
+}
+
 fn scan_path(
     commands: &[String],
     env: &ProbeEnv,
@@ -318,15 +383,24 @@ fn scan_path(
     let dirs: Vec<PathBuf> = std::env::split_paths(&merged)
         .filter(|dir| dir.is_absolute())
         .collect();
+    #[cfg(windows)]
+    let extensions = parse_pathext(&env.env);
+    #[cfg(not(windows))]
+    let extensions: Vec<String> = Vec::new();
     let mut found = Vec::new();
     for command in commands {
+        #[cfg(windows)]
+        let names = command_candidates(command, &extensions);
+        #[cfg(not(windows))]
+        let names = vec![PathBuf::from(command.as_str())];
         let candidate = if Path::new(command).is_absolute() {
-            let path = PathBuf::from(command);
-            executable_candidate(&path).then_some(path)
+            names
+                .into_iter()
+                .find(|path| executable_candidate(path, &extensions))
         } else {
             dirs.iter()
-                .map(|dir| dir.join(command))
-                .find(|candidate| executable_candidate(candidate))
+                .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+                .find(|candidate| executable_candidate(candidate, &extensions))
         };
         if let Some(candidate) = candidate {
             found.push((command.clone(), candidate));
@@ -347,18 +421,27 @@ fn valid_command(command: &str) -> bool {
         .is_some_and(|name| name == OsStr::new(command))
 }
 
-fn executable_candidate(path: &Path) -> bool {
+fn executable_candidate(path: &Path, extensions: &[String]) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
+    if !metadata.is_file() {
+        return false;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        let _ = extensions;
+        metadata.permissions().mode() & 0o111 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        metadata.is_file()
+        has_allowed_extension(path, extensions)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = extensions;
+        true
     }
 }
 
@@ -451,6 +534,52 @@ fn failed_report(manifest: &Manifest, failure: ProbeFailure) -> DiscoveryReport 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_pathext_defaults_to_exe_first_and_honors_case_insensitive_env() {
+        let defaults = parse_pathext(&std::collections::HashMap::new());
+        assert_eq!(defaults, vec![".exe", ".com", ".bat", ".cmd"]);
+        let custom = std::collections::HashMap::from([(
+            "PathExt".to_owned(),
+            "CMD;.BAT;.exe;.CMD;".to_owned(),
+        )]);
+        assert_eq!(parse_pathext(&custom), vec![".exe", ".cmd", ".bat"]);
+        let empty = std::collections::HashMap::from([("PATHEXT".to_owned(), ";;".to_owned())]);
+        assert_eq!(parse_pathext(&empty), vec![".exe"]);
+    }
+
+    #[test]
+    fn command_candidates_try_bare_extensions_and_append_otherwise() {
+        let extensions = vec![".exe".to_owned(), ".bat".to_owned(), ".cmd".to_owned()];
+        assert_eq!(
+            command_candidates("tool", &extensions),
+            vec![
+                PathBuf::from("tool.exe"),
+                PathBuf::from("tool.bat"),
+                PathBuf::from("tool.cmd"),
+            ]
+        );
+        assert_eq!(
+            command_candidates("tool.cmd", &extensions),
+            vec![PathBuf::from("tool.cmd")]
+        );
+        assert_eq!(
+            command_candidates("tool.ps1", &extensions),
+            vec![PathBuf::from("tool.ps1")]
+        );
+    }
+
+    #[test]
+    fn allowed_extensions_match_case_insensitively() {
+        let extensions = vec![".exe".to_owned(), ".cmd".to_owned()];
+        assert!(has_allowed_extension(Path::new("tool.EXE"), &extensions));
+        assert!(has_allowed_extension(
+            Path::new("dir/tool.cmd"),
+            &extensions
+        ));
+        assert!(!has_allowed_extension(Path::new("tool.ps1"), &extensions));
+        assert!(!has_allowed_extension(Path::new("tool"), &extensions));
+    }
 
     #[test]
     fn discovery_options_builders_preserve_defaults() {

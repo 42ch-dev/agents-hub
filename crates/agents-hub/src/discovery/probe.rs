@@ -14,7 +14,7 @@ use crate::supervise::{
 };
 
 const MAX_PROBE_STDOUT_BYTES: usize = 1024 * 1024;
-const FORWARDED_ENV: [&str; 12] = [
+const FORWARDED_ENV: [&str; 16] = [
     "PATH",
     "VOLTA_HOME",
     "NVM_DIR",
@@ -27,6 +27,10 @@ const FORWARDED_ENV: [&str; 12] = [
     "FNM_DIR",
     "MISE_DATA_DIR",
     "ASDF_DATA_DIR",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
 ];
 
 #[cfg(test)]
@@ -122,7 +126,7 @@ impl ProbeEnv {
     #[must_use]
     pub fn current() -> Self {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
-        let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
+        let home = current_home(|key| std::env::var_os(key));
         let env = forwarded_env(|key| std::env::var(key).ok());
         Self {
             shell: PathBuf::from(shell),
@@ -139,6 +143,14 @@ fn forwarded_env(mut lookup: impl FnMut(&str) -> Option<String>) -> HashMap<Stri
         .into_iter()
         .filter_map(|key| lookup(key).map(|value| (key.to_owned(), value)))
         .collect()
+}
+
+fn current_home(mut lookup: impl FnMut(&str) -> Option<OsString>) -> PathBuf {
+    #[cfg(windows)]
+    let preferred = lookup("USERPROFILE").or_else(|| lookup("HOME"));
+    #[cfg(not(windows))]
+    let preferred = lookup("HOME");
+    preferred.map_or_else(std::env::temp_dir, PathBuf::from)
 }
 
 /// One discovery batch, including an opt-in `/bin/sh` fallback.
@@ -1038,6 +1050,10 @@ mod tests {
             "FNM_DIR",
             "MISE_DATA_DIR",
             "ASDF_DATA_DIR",
+            "PATHEXT",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
         ];
         let forwarded = forwarded_env(|key| {
             (expected.contains(&key) || key == "OPENAI_API_KEY").then(|| format!("value-{key}"))
@@ -1052,6 +1068,37 @@ mod tests {
         }
         assert!(!forwarded.contains_key("OPENAI_API_KEY"));
         assert!(forwarded_env(|_| None).is_empty());
+    }
+
+    #[test]
+    fn home_prefers_platform_profile_variable() {
+        let lookup = |key: &str| match key {
+            "HOME" => Some(OsString::from("/unix-home")),
+            "USERPROFILE" => Some(OsString::from("C:\\Users\\runner")),
+            _ => None,
+        };
+        let home = current_home(lookup);
+        #[cfg(windows)]
+        assert_eq!(home, PathBuf::from("C:\\Users\\runner"));
+        #[cfg(not(windows))]
+        assert_eq!(home, PathBuf::from("/unix-home"));
+        assert_eq!(current_home(|_| None), std::env::temp_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn current_probe_env_forwards_windows_home_and_discovery_variables() {
+        let env = ProbeEnv::current();
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            assert_eq!(env.home, PathBuf::from(&profile));
+            assert_eq!(
+                env.env.get("USERPROFILE").map(String::as_str),
+                profile.to_str()
+            );
+        }
+        for key in ["PATHEXT", "APPDATA", "LOCALAPPDATA"] {
+            assert_eq!(env.env.get(key), std::env::var(key).ok().as_ref(), "{key}");
+        }
     }
 
     #[test]
