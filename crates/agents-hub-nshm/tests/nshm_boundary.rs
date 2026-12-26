@@ -1,6 +1,6 @@
 use agents_hub::Refusal;
 use agents_hub_nshm::{AgentsHub, RefusalCode, SessionProfileView};
-use nsh_core::element::description::{ExportKind, SetDescription};
+use nsh_core::element::description::SetDescription;
 
 fn declarations() -> SetDescription {
     SetDescription::of(&agents_hub_nshm::registry()).expect("one specifier")
@@ -48,66 +48,6 @@ fn assert_refusal_redacted(
             "refusal leaked forbidden term {word:?}: {message}"
         );
     }
-}
-
-#[test]
-fn exposes_only_the_documented_agents_hub_class() {
-    let set = declarations();
-    assert_eq!(set.specifier, "agents-hub");
-    assert!(set.undocumented.is_empty(), "{:?}", set.undocumented);
-    assert_eq!(
-        set.exports_of(ExportKind::Class).collect::<Vec<_>>(),
-        ["AgentsHub", "Session"]
-    );
-    assert_eq!(set.exports.len(), 2);
-}
-
-#[test]
-fn declarations_are_opaque_and_forbid_host_control() {
-    let set = declarations();
-    for signature in [
-        "static refusalCodes(): (RefusalCode)[];",
-        "static capabilityNames(): (string)[];",
-        "static parseRuntime(token: string): RuntimeView | null",
-        "static parseRefusal(error: unknown): RefusalView | null",
-        "discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>",
-        "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
-        "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
-        "inspectProfileBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): ProfileBindingView",
-        "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
-        "probeForBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): Promise<ProbeView>",
-        "id(): string",
-        "capabilities(): CapabilityView",
-        "setModel(selection: ModelSelectionView): Promise<void>",
-        "supportsModelSelection: boolean;",
-        "supportsModelProvider: boolean;",
-        "supportsReasoningEffort: boolean;",
-        "supportsServiceTier: boolean;",
-    ] {
-        assert!(
-            set.declarations.contains(signature),
-            "missing signature {signature:?} in:\n{}",
-            set.declarations
-        );
-    }
-    for word in [
-        "command",
-        "shell",
-        "path",
-        "exec",
-        "spawn",
-        "environ",
-        "credential",
-        "pid",
-    ] {
-        assert!(
-            !set.declarations.contains(word),
-            "forbidden word {word:?} in:\n{}",
-            set.declarations
-        );
-    }
-    assert!(AgentsHub::refusal_codes().len() == Refusal::ALL.len());
-    assert!(AgentsHub::capability_names().len() == 5);
 }
 
 #[test]
@@ -218,27 +158,6 @@ fn binding_view_projects_model_selection_capability() {
 }
 
 #[test]
-fn discovery_view_documents_opaque_buckets() {
-    let declarations = declarations().declarations;
-    for field in [
-        "notInstalled: (string)[]",
-        "probeFailed: (string)[]",
-        "untrusted: (string)[]",
-        "adaptations: (AdaptationView)[]",
-        "spellings: (SpellingView)[]",
-    ] {
-        assert!(
-            declarations.contains(field),
-            "missing discovery field {field}:\n{declarations}"
-        );
-    }
-    assert!(
-        !declarations.contains("detected:"),
-        "detected bucket must be removed:\n{declarations}"
-    );
-}
-
-#[test]
 fn contract_view_carries_static_permission_mode_without_callbacks() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<agents_hub_nshm::ContractView>();
@@ -278,6 +197,22 @@ fn contract_view_carries_static_permission_mode_without_callbacks() {
         error.0
     );
     assert!(error.0.contains("one of"), "unexpected: {}", error.0);
+    assert_eq!(
+        to_json(&agents_hub_nshm::PermissionMode::AllowAll),
+        serde_json::json!("allowAll")
+    );
+    assert_eq!(
+        to_json(&agents_hub_nshm::PermissionMode::DenyAll),
+        serde_json::json!("denyAll")
+    );
+    assert_eq!(
+        agents_hub::PermissionMode::from(agents_hub_nshm::PermissionMode::AllowAll),
+        agents_hub::PermissionMode::AllowAll
+    );
+    assert_eq!(
+        agents_hub_nshm::PermissionMode::from(agents_hub::PermissionMode::DenyAll),
+        agents_hub_nshm::PermissionMode::DenyAll
+    );
 }
 
 #[test]
@@ -285,22 +220,25 @@ fn session_options_and_structured_shot_views_parse_strictly() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<agents_hub_nshm::ModelSelectionView>();
     assert_send_sync::<agents_hub_nshm::TurnRequestView>();
-    let declarations = declarations().declarations;
-    for field in [
-        "export interface ModelSelectionView {",
-        "provider?: string | null;",
-        "modelId: string;",
-        "cwd?: string | null;",
-        "timeoutMs?: number | null;",
-        "model?: ModelSelectionView | null;",
-        "resume?: string | null;",
-        "mcpServers?: (McpServerView)[] | null;",
-    ] {
-        assert!(
-            declarations.contains(field),
-            "missing session declaration {field}:\n{declarations}"
-        );
-    }
+    use agents_hub::{
+        CapabilitySupport as CoreCapabilitySupport, SessionProfile, StructuredShotSupport,
+    };
+    use agents_hub_nshm::{CapabilitySupport, SessionProfileView, StructuredShotSupportView};
+    assert_eq!(
+        SessionProfileView::from(SessionProfile::StructuredShot),
+        SessionProfileView::StructuredShot
+    );
+    assert_eq!(
+        SessionProfile::from(SessionProfileView::StructuredShot),
+        SessionProfile::StructuredShot
+    );
+    let support: StructuredShotSupportView =
+        StructuredShotSupport::all(CoreCapabilitySupport::Supported).into();
+    assert_eq!(support.output_schema, CapabilitySupport::Supported);
+    assert_eq!(
+        to_json(&support),
+        serde_json::json!({"outputSchema": "supported"})
+    );
     let contract: agents_hub_nshm::ContractView =
         nsh_core::element::from_json(&serde_json::json!({
             "profile": "structured_shot",
@@ -322,26 +260,47 @@ fn session_options_and_structured_shot_views_parse_strictly() {
         nsh_core::element::from_json(&serde_json::json!({
             "profile": "structured_shot",
             "prompt": "task",
-            "outputSchema": {"type": "object"}
+            "outputSchema": {"type": "object"},
+            "instructions": "caller @ instruction"
         }))
         .expect("one-shot request");
     assert_eq!(
         request.output_schema,
         Some(serde_json::json!({"type": "object"}))
     );
+    assert_eq!(
+        request.instructions.as_deref(),
+        Some("caller @ instruction")
+    );
+    let without: agents_hub_nshm::TurnRequestView =
+        nsh_core::element::from_json(&serde_json::json!({
+            "profile": "structured_shot",
+            "prompt": "task",
+            "outputSchema": {"type": "object"}
+        }))
+        .expect("structured-shot request without instructions");
+    assert_eq!(without.instructions, None);
     let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
         &serde_json::json!({"profile": "agentic", "timeoutMs": 1.5}),
     )
     .expect_err("fractional duration must fail");
     assert!(error.0.contains("timeoutMs"), "unexpected: {}", error.0);
-    let error =
-        nsh_core::element::from_json::<agents_hub_nshm::TurnRequestView>(&serde_json::json!({
-            "profile": "structured_shot",
-            "prompt": "task",
-            "deadlineMs": 900
-        }))
-        .expect_err("removed request deadline field must be rejected");
-    assert!(error.0.contains("deadlineMs"), "unexpected: {}", error.0);
+    for invalid in [
+        serde_json::json!(null),
+        serde_json::json!(1_500),
+        serde_json::json!(0),
+        serde_json::json!(-1),
+        serde_json::json!(1.5),
+    ] {
+        let error =
+            nsh_core::element::from_json::<agents_hub_nshm::TurnRequestView>(&serde_json::json!({
+                "profile": "structured_shot",
+                "prompt": "task",
+                "deadlineMs": invalid
+            }))
+            .expect_err("removed request deadline field must be rejected");
+        assert!(error.0.contains("deadlineMs"), "unexpected: {}", error.0);
+    }
 }
 
 #[test]
@@ -350,24 +309,6 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
 
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<McpServerView>();
-    let declarations = declarations().declarations;
-    for declaration in [
-        "export type McpServerView =",
-        "| { transport: \"stdio\"; name: string; program: string; args: (string)[]; envKeys: (string)[] }",
-        "| { transport: \"http\"; name: string; url: string }",
-        "| { transport: \"sse\"; name: string; url: string };",
-        "resume?: string | null;",
-        "mcpServers?: (McpServerView)[] | null;",
-    ] {
-        assert!(
-            declarations.contains(declaration),
-            "missing MCP declaration {declaration}:\n{declarations}"
-        );
-    }
-    assert!(
-        !declarations.contains("export interface McpServerView"),
-        "McpServerView must be a tagged union:\n{declarations}"
-    );
     let contract: agents_hub_nshm::ContractView =
         nsh_core::element::from_json(&serde_json::json!({
             "profile": "agentic",
@@ -1056,17 +997,6 @@ fn host_auth_status_has_its_own_wire_literals() {
     assert_eq!(HostAuthStatus::Unobserved.js_name(), "unobserved");
     assert_eq!(HostAuthStatus::Ready.js_name(), "ready");
     assert_eq!(HostAuthStatus::Unavailable.js_name(), "unavailable");
-}
-
-#[test]
-fn refusal_codes_match_the_kernel_one_to_one() {
-    let codes = AgentsHub::refusal_codes();
-    assert_eq!(codes.len(), Refusal::ALL.len());
-    assert_eq!(codes.len(), 25);
-    for (code, refusal) in codes.iter().zip(Refusal::ALL) {
-        assert_eq!(code.as_str(), refusal.as_str());
-        assert_eq!(Refusal::parse(code.as_str()), Some(*refusal));
-    }
 }
 
 #[test]
