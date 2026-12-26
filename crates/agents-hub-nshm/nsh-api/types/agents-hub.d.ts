@@ -43,6 +43,48 @@ export interface AdaptationView {
   catalogReason?: CatalogReason | null;
 }
 
+/** Decision returned by an approval callback. */
+export type ApprovalDecisionView =
+  /** Allow this single request. */
+  | { kind: "allow_once" }
+  /** Allow this and matching future requests. */
+  | { kind: "allow_always" }
+  /** Deny this single request. */
+  | { kind: "deny_once" }
+  /** Deny this and matching future requests. */
+  | { kind: "deny_always" }
+  /** Cancel the request or the active turn. */
+  | { kind: "cancel" }
+  /** Supply human-entered input for a user-input request. */
+  | { kind: "user_input"; text: string };
+
+/** Semantic kind of an interactive approval request. */
+export type ApprovalKindView = "tool_call" | "command_execution" | "file_change" | "permissions" | "user_input" | "other";
+
+/** One selectable option offered for an approval request. */
+export interface ApprovalOptionView {
+  /** Protocol option identifier echoed back to the harness when selected. */
+  id: string;
+  /** Human-readable label presented to the operator. */
+  label: string;
+  /** Decision semantics of this option. */
+  decision: ApprovalDecisionView;
+}
+
+/** One interactive approval request routed to the approval callback. */
+export interface ApprovalRequestView {
+  /** Protocol or harness identifier for this request. */
+  id: string;
+  /** Semantic kind of action being approved. */
+  kind: ApprovalKindView;
+  /** Human-readable summary of the requested action. */
+  title: string;
+  /** Optional structured detail describing the requested action. */
+  detail?: unknown | null;
+  /** Selectable options offered by the harness; empty when none are offered. */
+  options: (ApprovalOptionView)[];
+}
+
 /** What a driver can prove about one capability on this host. */
 export type CapabilitySupport = "supported" | "not_implemented" | "protocol_unsupported" | "unobserved";
 
@@ -94,6 +136,17 @@ export interface ClientInfoView {
   version: string;
 }
 
+/** One input block attached to an agentic turn. */
+export type ContentBlockView =
+  /** Plain UTF-8 text. */
+  | { type: "text"; text: string }
+  /** Base64-encoded image bytes. */
+  | { type: "image_base64"; mediaType: string; data: string }
+  /** An image referenced by a local file path. */
+  | { type: "image_path"; path: string }
+  /** A file reference attached to the request. */
+  | { type: "file_ref"; path: string; mimeType?: string | null };
+
 /** Exact session contract selector. */
 export interface ContractView {
   /** Requested profile. */
@@ -112,6 +165,14 @@ export interface ContractView {
   resume?: string | null;
   /** MCP servers requested for an agentic session. */
   mcpServers?: (McpServerView)[] | null;
+  /** Sandbox policy requested for an agentic session; absent means host default. */
+  sandboxPolicy?: SandboxPolicyView | null;
+  /** Optional system or developer instructions for an agentic session. */
+  instructions?: string | null;
+  /** Optional maximum number of turns for an agentic session. */
+  maxTurns?: number | null;
+  /** Additional environment variables overlaid on an agentic session; values stay redacted in Debug output. */
+  env?: (EnvVarView)[] | null;
 }
 
 /** Consent-bound destination supplied by the consumer. */
@@ -124,6 +185,17 @@ export interface DestinationView {
   api: string;
   /** Upstream base URL. */
   baseUrl: string;
+}
+
+/** Stable sanitized category for a discovery failure reason. */
+export type DiscoveryFailureReason = "untrusted_executable" | "probe_batches_failed" | "probe_timeout" | "probe_exited" | "probe_output_limit" | "probe_spawn_failed" | "probe_failed";
+
+/** One sanitized discovery failure reason category keyed by manifest entry id. */
+export interface DiscoveryFailureView {
+  /** Canonical manifest entry id. */
+  entry: string;
+  /** Stable sanitized failure reason category. */
+  reason: DiscoveryFailureReason;
 }
 
 /** Options controlling how discovery resolves runtimes. */
@@ -142,8 +214,12 @@ export interface DiscoveryView {
   notInstalled: (string)[];
   /** Canonical manifest entry ids whose runtime probe failed, at most one per entry, omitting entries in `runtimes`. */
   probeFailed: (string)[];
+  /** Sanitized probe-failure reason categories parallel to `probe_failed`. */
+  probeFailedReasons: (DiscoveryFailureView)[];
   /** Canonical manifest entry ids whose runtime failed trust checks, at most one per entry, omitting entries in `runtimes`. */
   untrusted: (string)[];
+  /** Sanitized trust-failure reason categories parallel to `untrusted`. */
+  untrustedReasons: (DiscoveryFailureView)[];
   /** One adaptation verdict per manifest entry, in manifest order. */
   adaptations: (AdaptationView)[];
   /** Every manifest spelling and alias mapped to its canonical entry id, in manifest order. */
@@ -152,6 +228,14 @@ export interface DiscoveryView {
 
 /** Registered driver identifier. */
 export type DriverId = "acp" | "claude" | "codex" | "dsh" | "omp_rpc" | "omp_structured_shot" | "pi_rpc";
+
+/** One environment variable overlaid on an agentic session; the value stays redacted in Debug output. */
+export interface EnvVarView {
+  /** Environment variable name. */
+  key: string;
+  /** Environment variable value; never printed in Debug output. */
+  value: string;
+}
 
 export type FrameView =
   | { kind: "text";
@@ -168,7 +252,11 @@ export type FrameView =
   | { kind: "tool_call_update";
   seq: number;
   id: string;
-  output: string; }
+  output: string;
+  status?: ToolCallStatusView | null;
+  isError?: boolean | null;
+  exitCode?: number | null;
+  diff?: string | null; }
   | { kind: "status";
   seq: number;
   message: "starting" | "running" | "cancelling" | "completed" | "failed"; }
@@ -187,9 +275,9 @@ export type McpServerView =
   /** Local stdio transport. */
   | { transport: "stdio"; name: string; program: string; args: (string)[]; envKeys: (string)[] }
   /** Remote HTTP transport. */
-  | { transport: "http"; name: string; url: string }
+  | { transport: "http"; name: string; url: string; headerEnvKeys?: (string)[] }
   /** Remote SSE transport. */
-  | { transport: "sse"; name: string; url: string };
+  | { transport: "sse"; name: string; url: string; headerEnvKeys?: (string)[] };
 
 /** Opaque provider and model catalog for one runtime. */
 export interface ModelCatalogView {
@@ -264,7 +352,7 @@ export interface OpenOptions {
 }
 
 /** Closed permission mode for an agentic session. */
-export type PermissionMode = "denyAll" | "allowAll" | "default";
+export type PermissionMode = "denyAll" | "allowAll" | "default" | "interactive";
 
 /** Negotiated handshake facts without host runtime details. */
 export interface ProbeView {
@@ -380,7 +468,7 @@ export interface ReclaimProofView {
 export type ReclaimReason = "cancelled" | "timeout" | "shutdown";
 
 /** A stable refusal code exposed as a string literal. */
-export type RefusalCode = "NOT_INSTALLED" | "PROBE_FAILED" | "HOST_AUTH_UNAVAILABLE" | "UNTRUSTED_FILE" | "UNKNOWN_RUNTIME" | "UNSUPPORTED" | "CAPABILITY_UNPROVEN" | "CONSENT_MISSING" | "PRELUDE_STATE_MISSING" | "SEAL_SYSTEM_PROMPT_NOT_EMPTY" | "SEAL_TOOLS_NOT_EMPTY" | "SEAL_HISTORY_NOT_EMPTY" | "PRELUDE_MODEL_UNREADABLE" | "PRELUDE_MODEL_LIST_NOT_PINNED" | "DESTINATION_CHANGED" | "UPSTREAM_CHANGED" | "SPAWN_FAILED" | "PROTOCOL_ERROR" | "TIMEOUT" | "CANCELLED" | "DESCENDANTS_ALIVE" | "RECLAIM_UNVERIFIED" | "INVALID_INPUT" | "HANDLE_CLOSED" | "INTERNAL";
+export type RefusalCode = "NOT_INSTALLED" | "PROBE_FAILED" | "HOST_AUTH_UNAVAILABLE" | "UNTRUSTED_FILE" | "UNKNOWN_RUNTIME" | "UNSUPPORTED" | "CAPABILITY_UNPROVEN" | "CONSENT_MISSING" | "PRELUDE_STATE_MISSING" | "SEAL_SYSTEM_PROMPT_NOT_EMPTY" | "SEAL_TOOLS_NOT_EMPTY" | "SEAL_HISTORY_NOT_EMPTY" | "PRELUDE_MODEL_UNREADABLE" | "PRELUDE_MODEL_LIST_NOT_PINNED" | "DESTINATION_CHANGED" | "UPSTREAM_CHANGED" | "SPAWN_FAILED" | "PROTOCOL_ERROR" | "TIMEOUT" | "CANCELLED" | "DESCENDANTS_ALIVE" | "RECLAIM_UNVERIFIED" | "INVALID_INPUT" | "HANDLE_CLOSED" | "INTERNAL" | "RATE_LIMITED" | "QUOTA_EXCEEDED" | "MODEL_NOT_FOUND" | "CONTEXT_OVERFLOW";
 
 /** A stable refusal code with caller-facing detail. */
 export interface RefusalView {
@@ -408,6 +496,9 @@ export interface RuntimeView {
   entry: string;
 }
 
+/** Sandbox policy requested for an agentic session. */
+export type SandboxPolicyView = "host_default" | "read_only" | "workspace_write" | "full_access";
+
 /** Exact session profile selector. */
 export type SessionProfileView = "agentic" | "pure_reasoning" | "structured_shot";
 
@@ -434,6 +525,9 @@ export interface StructuredShotSupportView {
   outputSchema: CapabilitySupport;
 }
 
+/** Lifecycle status of a tool call crossing the boundary. */
+export type ToolCallStatusView = "pending" | "running" | "completed" | "failed";
+
 /** Fact 2: every descendant in the group. */
 export type TreeExit = "gone" | "zombies_only" | "alive" | "unverified";
 
@@ -457,6 +551,8 @@ export interface TurnRequestView {
   outputSchema?: unknown | null;
   /** Optional caller-supplied instructions for a pure-reasoning or structured-shot turn. */
   instructions?: string | null;
+  /** Ordered multimodal content blocks attached to an agentic turn. */
+  attachments?: (ContentBlockView)[];
 }
 
 /** Reported token usage for one completed turn. */
@@ -465,6 +561,18 @@ export interface UsageView {
   inputTokens: number;
   /** Output tokens produced. */
   outputTokens: number;
+  /** Prompt cache read tokens reported by the harness. */
+  cacheReadTokens?: number | null;
+  /** Prompt cache write tokens reported by the harness. */
+  cacheWriteTokens?: number | null;
+  /** Reasoning tokens reported by the harness. */
+  reasoningTokens?: number | null;
+  /** Reported cost in USD. */
+  costUsd?: number | null;
+  /** Tokens currently occupying the context window. */
+  contextWindowUsed?: number | null;
+  /** Total context window size in tokens. */
+  contextWindowSize?: number | null;
 }
 
 /** The static boundary for opaque kernel values. */
@@ -498,7 +606,7 @@ export declare class AgentsHub {
   /** Opens an opaque session after checking the exact contract. */
   openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>;
   /** Opens a session, runs one turn streaming sanitized frames, and always closes the session. Returns the turn error when the turn fails and the session closes, the close error when closing fails (retaining a failed turn error as context), or `{ outcome, proof }`. A close error after a successful turn is marked as prompt-dispatched. */
-  runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<RunOnceResultView>;
+  runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<RunOnceResultView>;
   /** Releases this hub boundary. */
   close(): Promise<void>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */
@@ -511,9 +619,13 @@ export declare class Session {
   /** Made by the class's members only. */
   private constructor();
   /** Streams one turn, posting sanitized frames before resolving the outcome. */
-  turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>;
+  turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<TurnOutcomeView>;
   /** Returns the opaque session identifier without host details. */
   id(): string;
+  /** Returns the native resume token when the driver exposes one. */
+  resumeToken(): string | null;
+  /** Delivers a mid-turn steering prompt to the active turn. */
+  steer(prompt: string): Promise<void>;
   /** Returns the measured narrowed capabilities of the open session. */
   capabilities(): CapabilityView;
   /** Returns models advertised by the open session. */

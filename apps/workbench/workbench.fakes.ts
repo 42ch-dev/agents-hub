@@ -329,7 +329,9 @@ export function readyDiscovery(runtime: RuntimeView = FIXTURE_RUNTIME): Discover
     runtimes: [runtime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation(runtime.entry)],
     spellings: [{ spelling: runtime.entry, entry: runtime.entry }],
   };

@@ -9,6 +9,7 @@ import type {
   TurnOutcomeView,
   TurnRequestView,
 } from "agents-hub";
+import type { DevAgentsHub, DevSession } from "agents-hub-dev";
 
 export type PureReasoningConsent = {
   provider: string;
@@ -51,26 +52,26 @@ export function loopbackConsent(caseName?: string): PureReasoningConsent {
   };
 }
 
-export async function openPureReasoning(hub: AgentsHub, runtime: RuntimeView, cwd?: string) {
-  const session: Session = await hub.openSession(
+export async function openPureReasoning(hub: AgentsHub | DevAgentsHub, runtime: RuntimeView, cwd?: string) {
+  const session: Session | DevSession = await hub.openSession(
     runtime,
     cwd ? { profile: "pure_reasoning", cwd } : { profile: "pure_reasoning" },
   );
   return { hub, session };
 }
 
-export function pureReasoningBinding(hub: AgentsHub, runtime: RuntimeView): ProfileBindingView {
+export function pureReasoningBinding(hub: AgentsHub | DevAgentsHub, runtime: RuntimeView): ProfileBindingView {
   const row = hub.inspectProfile(runtime, "pure_reasoning");
   return hub.inspectProfileBinding(runtime, row.binding, "pure_reasoning");
 }
 
-export function probePureReasoningBinding(hub: AgentsHub, runtime: RuntimeView): Promise<ProbeView> {
+export function probePureReasoningBinding(hub: AgentsHub | DevAgentsHub, runtime: RuntimeView): Promise<ProbeView> {
   const binding = pureReasoningBinding(hub, runtime);
   return hub.probeForBinding(runtime, binding.binding, "pure_reasoning");
 }
 
 export function turnPureReasoning(
-  session: Session,
+  session: Session | DevSession,
   prompt: string,
   onFrame: (frame: FrameView) => void,
   consent = syntheticConsent,
@@ -86,7 +87,7 @@ export function turnPureReasoning(
   return session.turn(request, onFrame);
 }
 
-export async function pureReasoningSessionSnapshot(session: Session) {
+export async function pureReasoningSessionSnapshot(session: Session | DevSession) {
   return {
     id: session.id(),
     capabilities: session.capabilities(),

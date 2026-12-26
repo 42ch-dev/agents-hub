@@ -108,7 +108,12 @@ test("mcpServers are validated, wired into ContractView, and gated on mcpInjecti
   if (server.transport !== "stdio") throw new Error("expected stdio MCP server");
   expect(server.program.includes("/")).toBe(false);
   expect(EXAMPLE_REMOTE_MCP_SERVERS).toEqual([
-    { transport: "http", name: "mstar-http", url: "https://mcp.example.invalid/http" },
+    {
+      transport: "http",
+      name: "mstar-http",
+      url: "https://mcp.example.invalid/http",
+      headerEnvKeys: ["MSTAR_HTTP_TOKEN"],
+    },
     { transport: "sse", name: "mstar-sse", url: "https://mcp.example.invalid/sse" },
   ]);
 

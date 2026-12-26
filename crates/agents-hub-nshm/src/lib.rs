@@ -52,22 +52,25 @@ mod session;
 mod views;
 #[cfg(test)]
 use events::EventMapper;
-pub use events::{FrameView, StatusMessage};
+pub use events::{FrameView, StatusMessage, ToolCallStatusView};
 pub use session::Session;
+use session::{ApprovalBridge, DEFAULT_APPROVAL_TIMEOUT, close_session, stream_turn};
 #[cfg(test)]
-use session::{FRAME_CHANNEL_CAPACITY, FrameBudget, JsFrameSink};
-use session::{close_session, stream_turn};
+use session::{FrameBudget, JsFrameSink};
 use views::handle_closed;
 pub use views::{
     AbortObservation, AcpAgentSpecView, AdaptationReason, AdaptationStatus, AdaptationView,
-    CapabilitySupport, CapabilitySupportView, CapabilityView, CatalogReason, CatalogSource,
-    CatalogTier, Cleanup, ClientInfoView, ContractView, DestinationView, DiscoveryOptionsView,
-    DiscoveryView, DriverId, HostAuthStatus, LeaderExit, McpServerView, ModelCatalogView,
-    ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView, ProfileBindingView,
-    ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass, ReclaimProofView,
-    ReclaimReason, RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView,
-    SessionProfileView, SpellingView, StopReason, StopView, StructuredShotSupportView, TreeExit,
-    TurnOutcomeView, TurnRequestView, UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
+    ApprovalAnswer, ApprovalDecisionView, ApprovalKindView, ApprovalOptionView,
+    ApprovalRequestView, CapabilitySupport, CapabilitySupportView, CapabilityView, CatalogReason,
+    CatalogSource, CatalogTier, Cleanup, ClientInfoView, ContentBlockView, ContractView,
+    DestinationView, DiscoveryFailureReason, DiscoveryFailureView, DiscoveryOptionsView,
+    DiscoveryView, DriverId, EnvVarView, HostAuthStatus, LeaderExit, McpServerView,
+    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
+    ProfileBindingView, ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass,
+    ReclaimProofView, ReclaimReason, RefusalCode, RefusalProbe, RefusalView, RunOnceResultView,
+    RuntimeView, SandboxPolicyView, SessionProfileView, SpellingView, StopReason, StopView,
+    StructuredShotSupportView, TreeExit, TurnOutcomeView, TurnRequestView, UsageView,
+    parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -252,7 +255,9 @@ impl AgentsHub {
             runtimes: Vec::new(),
             not_installed: Vec::new(),
             probe_failed: Vec::new(),
+            probe_failed_reasons: Vec::new(),
             untrusted: Vec::new(),
+            untrusted_reasons: Vec::new(),
             adaptations: Vec::new(),
             spellings,
         };
@@ -285,11 +290,29 @@ impl AgentsHub {
                 continue;
             }
             match discovered {
-                Discovered::UntrustedFile(_) => view.untrusted.push(entry.id.clone()),
-                Discovered::ProbeFailed(_) => view.probe_failed.push(entry.id.clone()),
+                Discovered::UntrustedFile(detail) => {
+                    view.untrusted.push(entry.id.clone());
+                    view.untrusted_reasons.push(DiscoveryFailureView {
+                        entry: entry.id.clone(),
+                        reason: crate::views::untrusted_failure_reason(&detail),
+                    });
+                }
+                Discovered::ProbeFailed(detail) => {
+                    view.probe_failed.push(entry.id.clone());
+                    view.probe_failed_reasons.push(DiscoveryFailureView {
+                        entry: entry.id.clone(),
+                        reason: crate::views::probe_failed_reason(&detail),
+                    });
+                }
                 Discovered::NotInstalled => view.not_installed.push(entry.id.clone()),
                 Discovered::Verified(_) => {}
-                _ => view.probe_failed.push(entry.id.clone()),
+                _ => {
+                    view.probe_failed.push(entry.id.clone());
+                    view.probe_failed_reasons.push(DiscoveryFailureView {
+                        entry: entry.id.clone(),
+                        reason: DiscoveryFailureReason::ProbeFailed,
+                    });
+                }
             }
         }
         for extra in extra_runtimes {
@@ -484,8 +507,8 @@ impl AgentsHub {
             return Err(handle_closed());
         }
         let profile_name = contract.profile;
-        let session = open_core_session(&this, runtime, contract).await?;
-        Ok(Session::new(session, profile_name))
+        let opened = open_core_session(&this, runtime, contract).await?;
+        Ok(Session::new(opened.session, profile_name, opened.approval))
     }
 
     /// Opens a session, runs one turn streaming sanitized frames, and always closes the session.
@@ -503,13 +526,15 @@ impl AgentsHub {
         contract: ContractView,
         request: TurnRequestView,
         #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
+        #[args(request)] on_approval: Option<Callback<ApprovalRequestView, ApprovalAnswer>>,
     ) -> Result<RunOnceResultView, JsError> {
         if this.is_disposed() {
             return Err(handle_closed());
         }
         let profile_name = contract.profile;
-        let session: Arc<dyn agents_hub::Session> =
-            Arc::from(open_core_session(&this, runtime, contract).await?);
+        let opened = open_core_session(&this, runtime, contract).await?;
+        let approval = opened.approval;
+        let session: Arc<dyn agents_hub::Session> = Arc::from(opened.session);
         let request = match Session::prepare_turn(&session, profile_name, request).await {
             Ok(request) => request,
             Err(error) => {
@@ -521,7 +546,14 @@ impl AgentsHub {
                 };
             }
         };
-        let turn_result = stream_turn(Arc::clone(&session), request, on_frame.as_ref()).await;
+        let turn_result = stream_turn(
+            Arc::clone(&session),
+            request,
+            on_frame.as_ref(),
+            on_approval.as_ref(),
+            approval.as_deref(),
+        )
+        .await;
         let close_result = close_session(session).await;
         match (turn_result, close_result) {
             (Ok(outcome), Ok(proof)) => Ok(RunOnceResultView {
@@ -579,11 +611,16 @@ fn probe_view(
     })
 }
 
+struct OpenedSession {
+    session: Box<dyn agents_hub::Session>,
+    approval: Option<Arc<ApprovalBridge>>,
+}
+
 async fn open_core_session(
     this: &Instance<AgentsHub>,
     runtime: RuntimeView,
     contract: ContractView,
-) -> Result<Box<dyn agents_hub::Session>, JsError> {
+) -> Result<OpenedSession, JsError> {
     let (hub, hub_cwd) = this.with(|value| (value.hub.clone(), value.hub.cwd().to_path_buf()));
     let cwd_input = contract
         .cwd
@@ -602,6 +639,15 @@ async fn open_core_session(
     let permission_mode = contract
         .permission_mode
         .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
+    let interactive = contract.permission_mode == Some(PermissionMode::Interactive);
+    let approval = interactive.then(|| {
+        Arc::new(ApprovalBridge::new(
+            timeout.unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
+        ))
+    });
+    let approval_handler: Option<Arc<dyn agents_hub::ApprovalHandler>> = approval
+        .as_ref()
+        .map(|bridge| Arc::clone(bridge) as Arc<dyn agents_hub::ApprovalHandler>);
     let resume = contract.resume;
     let mcp_servers: Vec<agents_hub::McpServer> = contract
         .mcp_servers
@@ -609,23 +655,38 @@ async fn open_core_session(
         .unwrap_or_default();
     let model = contract.model.map(Into::into);
     let binding = contract.binding;
-    nsh_core::element::background(async move {
+    let sandbox_policy = contract
+        .sandbox_policy
+        .map_or(agents_hub::SandboxPolicy::HostDefault, Into::into);
+    let instructions = contract.instructions;
+    let max_turns = contract.max_turns;
+    let env: Vec<(String, String)> = contract
+        .env
+        .map(|env| env.into_iter().map(Into::into).collect())
+        .unwrap_or_default();
+    let session = nsh_core::element::background(async move {
         hub.open_session(
             &runtime,
             SessionOptions::new(cwd)
                 .with_profile(profile)
                 .with_binding(binding)
                 .with_permission_mode(permission_mode)
+                .with_sandbox_policy(sandbox_policy)
+                .with_instructions(instructions)
+                .with_max_turns(max_turns)
+                .with_env(env)
                 .with_timeout(timeout)
                 .with_model(model)
                 .with_resume(resume)
-                .with_mcp_servers(mcp_servers),
+                .with_mcp_servers(mcp_servers)
+                .with_approval_handler(approval_handler),
         )
         .await
     })
     .await
     .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-    .map_err(refusal_to_js_error)
+    .map_err(refusal_to_js_error)?;
+    Ok(OpenedSession { session, approval })
 }
 
 fn merge_close_error(close_error: Refused, context: &JsError, label: &str) -> JsError {
@@ -758,6 +819,7 @@ mod tests {
         Instance::new(Session::new(
             Box::new(StubSession { state }),
             SessionProfileView::Agentic,
+            None,
         ))
     }
 
@@ -1297,7 +1359,9 @@ mod tests {
             runtimes: Vec::new(),
             not_installed: Vec::new(),
             probe_failed: Vec::new(),
+            probe_failed_reasons: Vec::new(),
             untrusted: Vec::new(),
+            untrusted_reasons: Vec::new(),
             adaptations,
             spellings: vec![SpellingView {
                 spelling: "claude-code".to_owned(),
@@ -1440,7 +1504,7 @@ mod tests {
 
     #[test]
     fn concurrent_producers_publish_in_sequence_order() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(FRAME_CHANNEL_CAPACITY);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(std::sync::Mutex::new(JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1476,7 +1540,7 @@ mod tests {
 
     #[test]
     fn sink_delivers_burst_and_closure_refusal() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(FRAME_CHANNEL_CAPACITY);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -1505,27 +1569,48 @@ mod tests {
     }
 
     #[test]
-    fn sink_refuses_turn_budget_overflow() {
-        let (sender, _receiver) = tokio::sync::mpsc::channel(FRAME_CHANNEL_CAPACITY);
+    fn sink_streams_more_than_the_old_frame_limit() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
         };
-        for _ in 0..crate::events::MAX_FRAMES_PER_TURN {
+        let count = 8193;
+        for _ in 0..count {
             sink.push(TurnFrame::Text {
-                delta: String::new(),
+                delta: "x".to_owned(),
             })
-            .expect("within frame budget");
+            .expect("frame within byte budget");
         }
-        assert_eq!(
-            sink.push(TurnFrame::Text {
-                delta: String::new(),
-            })
-            .expect_err("frame budget")
-            .code,
-            Refusal::ProtocolError
-        );
+        let mut frames = 0;
+        while receiver.try_recv().is_ok() {
+            frames += 1;
+        }
+        assert_eq!(frames, count);
+    }
+
+    #[test]
+    fn sink_refuses_turn_byte_budget_overflow_with_clear_error() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
+        };
+        let chunk = "x".repeat(1024 * 1024);
+        let mut error = None;
+        for _ in 0..=crate::events::MAX_BYTES_PER_TURN / chunk.len() {
+            if let Err(refused) = sink.push(TurnFrame::Text {
+                delta: chunk.clone(),
+            }) {
+                error = Some(refused);
+                break;
+            }
+        }
+        let error = error.expect("byte budget overflow");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(error.message.contains("turn frame budget"));
     }
 
     #[test]
@@ -1806,6 +1891,10 @@ mod tests {
             model: None,
             resume: None,
             mcp_servers: None,
+            sandbox_policy: None,
+            instructions: None,
+            max_turns: None,
+            env: None,
         }
     }
 
@@ -1829,7 +1918,9 @@ mod tests {
                 prompt: "hello".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
+            None,
             None,
         )
         .await
@@ -1867,7 +1958,9 @@ mod tests {
                 prompt: "hello".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
+            None,
             None,
         )
         .await
@@ -1900,6 +1993,7 @@ mod tests {
             runtime,
             agentic_contract(),
             TurnRequestView::new("hello".to_owned()),
+            None,
             None,
         )
         .await
@@ -1950,7 +2044,9 @@ mod tests {
                 prompt: "hello".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
+            None,
             None,
         )
         .await
@@ -1964,6 +2060,7 @@ mod tests {
             runtime.clone(),
             agentic_contract(),
             TurnRequestView::new("hello".to_owned()),
+            None,
             None,
         )
         .await
@@ -1990,6 +2087,7 @@ mod tests {
             Instance::new(session),
             TurnRequestView::new("hello".to_owned()),
             None,
+            None,
         )
         .await
         .expect_err("session turn post-send refusal");
@@ -2013,6 +2111,7 @@ mod tests {
             runtime,
             agentic_contract(),
             TurnRequestView::new("hello".to_owned()),
+            None,
             None,
         )
         .await
@@ -2054,6 +2153,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2078,6 +2181,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2110,6 +2217,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2132,6 +2243,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2166,6 +2281,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2187,6 +2306,7 @@ mod tests {
                 prompt: r#"{"task":true}"#.to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2201,6 +2321,7 @@ mod tests {
                 prompt: r#"{"task":true}"#.to_owned(),
                 output_schema: Some(json!({"type": "object"})),
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2226,6 +2347,7 @@ mod tests {
                 prompt: "{}".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2240,6 +2362,7 @@ mod tests {
                 prompt: "hello".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2272,6 +2395,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2295,6 +2422,10 @@ mod tests {
                 ),
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2336,6 +2467,10 @@ mod tests {
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2350,6 +2485,7 @@ mod tests {
                 prompt: "hang".to_owned(),
                 output_schema: None,
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -2409,6 +2545,10 @@ mod tests {
             model: None,
             resume: None,
             mcp_servers: None,
+            sandbox_policy: None,
+            instructions: None,
+            max_turns: None,
+            env: None,
         };
         let error = match AgentsHub::open_session(
             instance.clone(),
@@ -2612,6 +2752,10 @@ mod tests {
                     model: None,
                     resume: None,
                     mcp_servers: None,
+                    sandbox_policy: None,
+                    instructions: None,
+                    max_turns: None,
+                    env: None,
                 },
             )
             .await
@@ -2761,6 +2905,10 @@ done
                 model: None,
                 resume: None,
                 mcp_servers: None,
+                sandbox_policy: None,
+                instructions: None,
+                max_turns: None,
+                env: None,
             },
         )
         .await
@@ -2777,6 +2925,7 @@ done
             prompt: r#"{"hello":"world"}"#.to_owned(),
             output_schema: Some(serde_json::json!({"type": "object"})),
             instructions: None,
+            attachments: Vec::new(),
         }
     }
 

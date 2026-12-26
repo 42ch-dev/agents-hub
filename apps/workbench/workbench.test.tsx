@@ -762,7 +762,9 @@ test("bucket aliases resolve through spellings without reordering", () => {
     runtimes: [],
     notInstalled: ["claude-code", "hermes"],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
       makeAdaptation("hermes", { status: "unadapted", reason: "not_installed" }),
@@ -831,7 +833,9 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
     runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME, OMP_RUNTIME],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("codex"),
       makeAdaptation("fixture-scripted"),
@@ -901,7 +905,9 @@ test("real mode selection resets an incompatible Console profile to a supported 
     runtimes: [CODEX_RUNTIME, OMP_RUNTIME],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("codex"),
       makeAdaptation("omp", { supportedProfiles: ["pure_reasoning"] }),
@@ -941,7 +947,9 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
     runtimes: [OMP_RUNTIME],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("omp", { supportedProfiles: ["pure_reasoning"] })],
     spellings: [{ spelling: "omp", entry: "omp" }],
   };
@@ -1100,7 +1108,9 @@ test("null catalog fields display not provided and loopback preset stays concret
     runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME, OMP_RUNTIME],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("codex"),
       makeAdaptation("fixture-scripted"),
@@ -1151,7 +1161,9 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
     runtimes: [FIXTURE_RUNTIME],
     notInstalled: ["grok"],
     probeFailed: ["hermes"],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("fixture-scripted"),
       makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
@@ -1203,7 +1215,9 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     runtimes: [runtime],
     notInstalled: ["grok"],
     probeFailed: ["hermes"],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("omp", { status: "ready", reason: "none" }),
       makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
@@ -1329,7 +1343,9 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
     runtimes: [FIXTURE_RUNTIME],
     notInstalled: ["claude-code"],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("fixture-scripted"),
       makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
@@ -1361,7 +1377,9 @@ test("refused session close keeps the session open and retry succeeds", async ()
     runtimes: [FIXTURE_RUNTIME],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("fixture-scripted")],
     spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
   };
@@ -1578,7 +1596,9 @@ test("structured_shot turns send outputSchema without deadlineMs and agentic sen
     runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("codex"), makeAdaptation("fixture-scripted")],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -1656,7 +1676,9 @@ test("Real mode passes selected catalog model to structured_shot on model-select
     runtimes: [OMP_RUNTIME, CODEX_RUNTIME],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("omp", {
         profileBindings: [
@@ -1917,7 +1939,9 @@ test("Real mode forwards structured_shot model exactly when the selected binding
     runtimes: [dshRuntime, claudeRuntime, opencodeRuntime, CODEX_RUNTIME, acpFlagRuntime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("dsh", {
         supportedProfiles: ["agentic", "structured_shot"],
@@ -2109,7 +2133,9 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
       "claude-code",
     ],
     untrusted: ["oh-my-pi", "hermes", "probe-x"],
+    untrustedReasons: [],
     probeFailed: ["probe-x", "probe-x"],
+    probeFailedReasons: [],
     adaptations,
     spellings,
   };
@@ -2157,7 +2183,9 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
     runtimes: [],
     notInstalled: [],
     probeFailed: ["hermes"],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" })],
     spellings: [{ spelling: "hermes", entry: "hermes" }],
   });
@@ -2490,7 +2518,9 @@ test("runtimeProfileGroups derives primary groups and strict filters from suppor
     runtimes: [CODEX_RUNTIME, OMP_RUNTIME, FIXTURE_RUNTIME],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("codex"),
       makeAdaptation("omp"),
@@ -3387,7 +3417,9 @@ test("untrusted and probe_failed inspection states stay handle-less and disable 
     runtimes: [],
     notInstalled: ["kimi"],
     probeFailed: ["hermes"],
+    probeFailedReasons: [],
     untrusted: ["grok"],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("kimi", { status: "unadapted", reason: "not_installed" }),
       makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
@@ -3433,7 +3465,9 @@ test("stale discover completions cannot overwrite newer discovery or selection",
     runtimes: [{ handle: "rt_00000000000000000000000000000010", entry: "initial-runtime" }],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("initial-runtime")],
     spellings: [{ spelling: "initial-runtime", entry: "initial-runtime" }],
   };
@@ -3441,7 +3475,9 @@ test("stale discover completions cannot overwrite newer discovery or selection",
     runtimes: [{ handle: "rt_00000000000000000000000000000011", entry: "older-runtime" }],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("older-runtime")],
     spellings: [{ spelling: "older-runtime", entry: "older-runtime" }],
   };
@@ -3449,7 +3485,9 @@ test("stale discover completions cannot overwrite newer discovery or selection",
     runtimes: [{ handle: "rt_00000000000000000000000000000012", entry: "newer-runtime" }],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("newer-runtime")],
     spellings: [{ spelling: "newer-runtime", entry: "newer-runtime" }],
   };
@@ -3490,7 +3528,9 @@ test("discovery completion does not replace selection while a session is opening
     runtimes: [{ handle: "rt_00000000000000000000000000000021", entry: "other-runtime" }],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("other-runtime")],
     spellings: [{ spelling: "other-runtime", entry: "other-runtime" }],
   };
@@ -3567,7 +3607,9 @@ test("stale loadCatalog completions cannot clobber an open session or a newer se
     runtimes: [runtimeA, runtimeB],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("alpha-runtime", { catalogAvailable: true, catalogSource: "cli_recipe" }),
       makeAdaptation("beta-runtime", { catalogAvailable: true, catalogSource: "cli_recipe" }),
@@ -3687,7 +3729,9 @@ test("selection and mode changes are ignored during open and close transitions",
     runtimes: [runtimeA, runtimeB],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("runtime-a"), makeAdaptation("runtime-b")],
     spellings: [
       { spelling: "runtime-a", entry: "runtime-a" },
@@ -3739,7 +3783,9 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
     runtimes: [FIXTURE_RUNTIME],
     notInstalled: ["grok"],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("fixture-scripted"),
       makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
@@ -3802,7 +3848,9 @@ test("loopback mode resets unsupported structured_shot profiles and never autofi
     runtimes: [OMP_RUNTIME],
     notInstalled: ["grok"],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("omp"),
       makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
@@ -3846,7 +3894,9 @@ test("customize destination validation rejects invalid URLs before opening and l
     runtimes: [OMP_RUNTIME],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("omp")],
     spellings: [{ spelling: "omp", entry: "omp" }],
   };
@@ -4121,7 +4171,9 @@ test("catalogAvailable false on non-default_only tiers skips listModels spawn an
     runtimes: [partialRuntime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [adaptation],
     spellings: [{ spelling: "omp", entry: "omp" }],
   };
@@ -4180,7 +4232,9 @@ test("dsh default_only loadCatalog calls listModels and keeps explicit UNSUPPORT
     runtimes: [runtime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("dsh", {
         supportedProfiles: ["agentic"],
@@ -4248,7 +4302,9 @@ test("structured_shot selection consumes inspectStructuredShotSupport and render
     runtimes: [CODEX_RUNTIME],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("codex")],
     spellings: [{ spelling: "codex", entry: "codex" }],
   };
@@ -4408,7 +4464,9 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
     runtimes: [dshRuntime, opencodeRuntime, claudeRuntime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       dshAdaptation,
       makeAdaptation("opencode", {
@@ -4651,7 +4709,9 @@ test("manual modelId and provider overrides stay decoupled and follow supportsMo
         runtimes: [runtime],
         notInstalled: [],
         probeFailed: [],
+        probeFailedReasons: [],
         untrusted: [],
+        untrustedReasons: [],
         adaptations: [
           makeAdaptation(spec.entry, {
             supportedProfiles: ["agentic"],
@@ -4796,7 +4856,9 @@ test("manual provider override forwards typed providers on catalog and default_o
       runtimes: [runtime],
       notInstalled: [],
       probeFailed: [],
+      probeFailedReasons: [],
       untrusted: [],
+      untrustedReasons: [],
       adaptations: [
         makeAdaptation("dsh", {
           supportedProfiles: ["agentic"],
@@ -5401,7 +5463,9 @@ test("track4 Real pure_reasoning Customize edits provider/modelId and Loopback s
     runtimes: [runtime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("omp", {
         supportedProfiles: ["pure_reasoning"],
@@ -5504,7 +5568,9 @@ test("track4 multi-binding Inspector and Console follow inspectProfileBinding on
     runtimes: [runtime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("dsh", {
         supportedProfiles: ["agentic"],
@@ -5579,7 +5645,9 @@ test("track4 session_advertised skips fake refusal and preserves/selects models 
     runtimes: [runtime, other],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("kimi", {
         supportedProfiles: ["agentic"],
@@ -5679,7 +5747,9 @@ test("track4 advertised click fills override on closed click, ACP setModel succe
     runtimes: [runtime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("opencode", {
         catalogAvailable: false,
@@ -5750,7 +5820,9 @@ test("track4 pi_rpc advertised click forwards trimmed provider or only fills ove
     runtimes: [runtime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("pi", {
         catalogAvailable: false,
@@ -5826,7 +5898,9 @@ test("pi_rpc advertised click prefers model.provider and syncs override.provider
     runtimes: [runtime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("pi", {
         catalogAvailable: false,
@@ -5903,7 +5977,9 @@ test("track4 advertised click skips setModel while sending and clears turnRefusa
     runtimes: [runtime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       makeAdaptation("opencode", {
         catalogAvailable: false,
@@ -5973,7 +6049,9 @@ test("track4 Console sends custom outputSchema/instructions and refuses invalid 
     runtimes: [runtime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [makeAdaptation("codex")],
     spellings: [{ spelling: "codex", entry: "codex" }],
   };

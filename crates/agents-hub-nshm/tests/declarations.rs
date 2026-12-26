@@ -50,10 +50,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             "missing adaptation view field {field}:\n{dts}"
         );
     }
+    let tokens: Vec<&str> = dts
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .collect();
     for word in [
         "command",
         "shell",
-        "path",
         "exec",
         "spawn",
         "environ",
@@ -61,7 +63,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "pid",
     ] {
         assert!(
-            !dts.contains(word),
+            !tokens.contains(&word),
             "declaration exposes forbidden term {word}:\n{dts}"
         );
     }
@@ -74,11 +76,13 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "probeForBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
-        "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<RunOnceResultView>",
+        "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<RunOnceResultView>",
         "registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>",
         "close(): Promise<void>",
-        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
+        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<TurnOutcomeView>",
         "id(): string",
+        "resumeToken(): string | null",
+        "steer(prompt: string): Promise<void>",
         "capabilities(): CapabilityView",
         "setModel(selection: ModelSelectionView): Promise<void>",
         "cancel(): Promise<void>",
@@ -101,7 +105,9 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "missing capability field:\n{dts}"
     );
     assert!(
-        dts.contains("export type PermissionMode = \"denyAll\" | \"allowAll\" | \"default\";"),
+        dts.contains(
+            "export type PermissionMode = \"denyAll\" | \"allowAll\" | \"default\" | \"interactive\";"
+        ),
         "missing PermissionMode union declaration:\n{dts}"
     );
     assert!(
@@ -134,8 +140,23 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "export type ReclaimClass = \"reclaimed\" | \"cancelled\" | \"timeout\" | \"descendants_alive\" | \"unverified\";",
         "export type McpServerView =",
         "| { transport: \"stdio\"; name: string; program: string; args: (string)[]; envKeys: (string)[] }",
-        "| { transport: \"http\"; name: string; url: string }",
-        "| { transport: \"sse\"; name: string; url: string };",
+        "| { transport: \"http\"; name: string; url: string; headerEnvKeys?: (string)[] }",
+        "| { transport: \"sse\"; name: string; url: string; headerEnvKeys?: (string)[] };",
+        "export type SandboxPolicyView = \"host_default\" | \"read_only\" | \"workspace_write\" | \"full_access\";",
+        "export type ContentBlockView =",
+        "| { type: \"text\"; text: string }",
+        "| { type: \"image_base64\"; mediaType: string; data: string }",
+        "| { type: \"image_path\"; path: string }",
+        "| { type: \"file_ref\"; path: string; mimeType?: string | null };",
+        "export type DiscoveryFailureReason = \"untrusted_executable\" | \"probe_batches_failed\" | \"probe_timeout\" | \"probe_exited\" | \"probe_output_limit\" | \"probe_spawn_failed\" | \"probe_failed\";",
+        "export type ApprovalKindView = \"tool_call\" | \"command_execution\" | \"file_change\" | \"permissions\" | \"user_input\" | \"other\";",
+        "export type ApprovalDecisionView =",
+        "| { kind: \"allow_once\" }",
+        "| { kind: \"allow_always\" }",
+        "| { kind: \"deny_once\" }",
+        "| { kind: \"deny_always\" }",
+        "| { kind: \"cancel\" }",
+        "| { kind: \"user_input\"; text: string };",
     ] {
         assert!(
             dts.contains(declaration),
@@ -185,18 +206,25 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 23] = [
+    let expectations: [(&str, &[&str]); 27] = [
         (
             "DiscoveryView",
             &[
                 "runtimes: (RuntimeView)[];",
                 "notInstalled: (string)[];",
                 "probeFailed: (string)[];",
+                "probeFailedReasons: (DiscoveryFailureView)[];",
                 "untrusted: (string)[];",
+                "untrustedReasons: (DiscoveryFailureView)[];",
                 "adaptations: (AdaptationView)[];",
                 "spellings: (SpellingView)[];",
             ],
         ),
+        (
+            "DiscoveryFailureView",
+            &["entry: string;", "reason: DiscoveryFailureReason;"],
+        ),
+        ("EnvVarView", &["key: string;", "value: string;"]),
         ("SpellingView", &["spelling: string;", "entry: string;"]),
         (
             "CapabilityView",
@@ -379,6 +407,10 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "model?: ModelSelectionView | null;",
                 "resume?: string | null;",
                 "mcpServers?: (McpServerView)[] | null;",
+                "sandboxPolicy?: SandboxPolicyView | null;",
+                "instructions?: string | null;",
+                "maxTurns?: number | null;",
+                "env?: (EnvVarView)[] | null;",
             ],
         ),
         (
@@ -389,15 +421,43 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "prompt: string;",
                 "outputSchema?: unknown | null;",
                 "instructions?: string | null;",
+                "attachments?: (ContentBlockView)[];",
             ],
         ),
         (
             "UsageView",
-            &["inputTokens: number;", "outputTokens: number;"],
+            &[
+                "inputTokens: number;",
+                "outputTokens: number;",
+                "cacheReadTokens?: number | null;",
+                "cacheWriteTokens?: number | null;",
+                "reasoningTokens?: number | null;",
+                "costUsd?: number | null;",
+                "contextWindowUsed?: number | null;",
+                "contextWindowSize?: number | null;",
+            ],
         ),
         (
             "RunOnceResultView",
             &["outcome: TurnOutcomeView;", "proof: ReclaimProofView;"],
+        ),
+        (
+            "ApprovalRequestView",
+            &[
+                "id: string;",
+                "kind: ApprovalKindView;",
+                "title: string;",
+                "detail?: unknown | null;",
+                "options: (ApprovalOptionView)[];",
+            ],
+        ),
+        (
+            "ApprovalOptionView",
+            &[
+                "id: string;",
+                "label: string;",
+                "decision: ApprovalDecisionView;",
+            ],
         ),
     ];
     for (interface, expected) in expectations {
@@ -437,9 +497,19 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         "input: unknown",
         "output: string",
         "text: string",
+        "status?: ToolCallStatusView | null;",
+        "isError?: boolean | null;",
+        "exitCode?: number | null;",
+        "diff?: string | null;",
     ] {
         assert!(dts.contains(field), "missing event field {field}:\n{dts}");
     }
+    assert!(
+        dts.contains(
+            "export type ToolCallStatusView = \"pending\" | \"running\" | \"completed\" | \"failed\";"
+        ),
+        "missing tool call status union:\n{dts}"
+    );
     assert!(
         dts.contains("export type FrameView ="),
         "missing tagged union:\n{dts}"
@@ -479,8 +549,19 @@ fn refusal_codes_match_the_kernel_contract() {
         .map(|refusal| refusal.as_str())
         .collect();
     let exposed: Vec<&str> = codes.iter().map(|code| code.as_str()).collect();
-    assert_eq!(exposed, &kernel[..exposed.len()]);
-    assert_eq!(codes.len(), 25);
+    assert_eq!(exposed, kernel);
+    assert_eq!(codes.len(), 29);
+    for literal in [
+        "RATE_LIMITED",
+        "QUOTA_EXCEEDED",
+        "MODEL_NOT_FOUND",
+        "CONTEXT_OVERFLOW",
+    ] {
+        assert!(
+            exposed.contains(&literal),
+            "missing refusal literal {literal}: {exposed:?}"
+        );
+    }
     for (code, refusal) in codes.iter().zip(Refusal::ALL) {
         assert_eq!(code.as_str(), refusal.as_str());
         assert_eq!(Refusal::parse(code.as_str()), Some(*refusal));

@@ -686,6 +686,27 @@ macro_rules! tagged_variant {
     };
 }
 
+macro_rules! unit_tagged_variant {
+    ($ty:ty, $variant:ident, $kind:literal, $fields:expr) => {
+        TaggedVariant {
+            rust: stringify!($variant),
+            derived: {
+                fn probe(_value: &$ty) {
+                    type Ty = $ty;
+                    let _ = Ty::$variant;
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    stringify!($variant)
+                }
+                derived
+            },
+            kind: $kind,
+            fields: $fields,
+        }
+    };
+}
+
 macro_rules! payload_field {
     ($ty:ty, $variant:ident, $field:ident, $nshm:literal) => {
         FieldPair {
@@ -849,22 +870,45 @@ const REFUSAL_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::Refusal, ContextOverflow, "CONTEXT_OVERFLOW"),
 ];
 
-/// Kernel refusal codes not yet projected into the frozen NSHM 0.4.0 surface.
-const NSHM_DEFERRED_REFUSAL_CODES: &[&str] = &[
-    "RATE_LIMITED",
-    "QUOTA_EXCEEDED",
-    "MODEL_NOT_FOUND",
-    "CONTEXT_OVERFLOW",
-];
+/// Kernel refusal codes not yet projected into the frozen NSHM surface.
+const NSHM_DEFERRED_REFUSAL_CODES: &[&str] = &[];
 
 /// Published NSHM 0.4.0 union members whose kernel variants were removed.
 const LEGACY_NSHM_UNION_MEMBERS: &[(&str, &str)] =
     &[("AbortObservation", "observed"), ("Cleanup", "skipped")];
 
+const TOOL_CALL_STATUS_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::ToolCallStatus, Pending, "pending"),
+    string_member!(agents_hub::ToolCallStatus, Running, "running"),
+    string_member!(agents_hub::ToolCallStatus, Completed, "completed"),
+    string_member!(agents_hub::ToolCallStatus, Failed, "failed"),
+];
+
 const PERMISSION_MODE_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::PermissionMode, DenyAll, "denyAll"),
     string_member!(agents_hub::PermissionMode, AllowAll, "allowAll"),
     string_member!(agents_hub::PermissionMode, Default, "default"),
+    string_member!(agents_hub::PermissionMode, Interactive, "interactive"),
+];
+
+const APPROVAL_KIND_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::ApprovalKind, ToolCall, "tool_call"),
+    string_member!(
+        agents_hub::ApprovalKind,
+        CommandExecution,
+        "command_execution"
+    ),
+    string_member!(agents_hub::ApprovalKind, FileChange, "file_change"),
+    string_member!(agents_hub::ApprovalKind, Permissions, "permissions"),
+    string_member!(agents_hub::ApprovalKind, UserInput, "user_input"),
+    string_member!(agents_hub::ApprovalKind, Other, "other"),
+];
+
+const SANDBOX_POLICY_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::SandboxPolicy, HostDefault, "host_default"),
+    string_member!(agents_hub::SandboxPolicy, ReadOnly, "read_only"),
+    string_member!(agents_hub::SandboxPolicy, WorkspaceWrite, "workspace_write"),
+    string_member!(agents_hub::SandboxPolicy, FullAccess, "full_access"),
 ];
 
 const CAPABILITY_SUPPORT_MEMBERS: &[FieldPair] = &[
@@ -1189,6 +1233,11 @@ const PAIRS: &[Pair] = &[
         "static refusalCodes(): (RefusalCode)[]",
     ),
     Pair::string_union("Refusal::ALL", "RefusalCode", REFUSAL_MEMBERS),
+    Pair::string_union(
+        "ToolCallStatus",
+        "ToolCallStatusView",
+        TOOL_CALL_STATUS_MEMBERS,
+    ),
     Pair::method(
         "Capabilities::NAMES",
         "AgentsHub::capabilityNames",
@@ -1381,11 +1430,21 @@ const PAIRS: &[Pair] = &[
                 ProbeFailed,
                 "probeFailed: (string)[]"
             ),
+            type_field!(
+                agents_hub_nshm::DiscoveryFailureView,
+                DiscoveryFailureView,
+                "probeFailedReasons: (DiscoveryFailureView)[]"
+            ),
             variant_field!(
                 agents_hub::discovery::Discovered,
                 Discovered,
                 UntrustedFile,
                 "untrusted: (string)[]"
+            ),
+            type_field!(
+                agents_hub_nshm::DiscoveryFailureView,
+                DiscoveryFailureView,
+                "untrustedReasons: (DiscoveryFailureView)[]"
             ),
             type_field!(
                 agents_hub::Adaptation,
@@ -1590,6 +1649,30 @@ const PAIRS: &[Pair] = &[
                         output,
                         "output: string"
                     ),
+                    payload_field!(
+                        agents_hub::TurnFrame,
+                        ToolCallUpdate,
+                        status,
+                        "status?: ToolCallStatusView | null"
+                    ),
+                    payload_field!(
+                        agents_hub::TurnFrame,
+                        ToolCallUpdate,
+                        is_error,
+                        "isError?: boolean | null"
+                    ),
+                    payload_field!(
+                        agents_hub::TurnFrame,
+                        ToolCallUpdate,
+                        exit_code,
+                        "exitCode?: number | null"
+                    ),
+                    payload_field!(
+                        agents_hub::TurnFrame,
+                        ToolCallUpdate,
+                        diff,
+                        "diff?: string | null"
+                    ),
                 ]
             ),
             tagged_variant!(
@@ -1606,8 +1689,8 @@ const PAIRS: &[Pair] = &[
                     ),
                 ]
             ),
-            // ACP Plan and non-vocabulary status text project from TurnFrame::Status
-            // into a sanitized FrameView::Plan arm.
+            // Non-vocabulary status text still projects from TurnFrame::Status into
+            // a sanitized FrameView::Plan arm.
             tagged_variant!(
                 agents_hub::TurnFrame,
                 Status,
@@ -1615,6 +1698,15 @@ const PAIRS: &[Pair] = &[
                 &[
                     method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
                     payload_field!(agents_hub::TurnFrame, Status, message, "text: string"),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::TurnFrame,
+                Plan,
+                "plan",
+                &[
+                    method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
+                    payload_field!(agents_hub::TurnFrame, Plan, text, "text: string"),
                 ]
             ),
         ],
@@ -1637,6 +1729,32 @@ const PAIRS: &[Pair] = &[
         &[
             field!(agents_hub::Usage, input_tokens, "inputTokens: number"),
             field!(agents_hub::Usage, output_tokens, "outputTokens: number"),
+            field!(
+                agents_hub::Usage,
+                cache_read_tokens,
+                "cacheReadTokens?: number | null"
+            ),
+            field!(
+                agents_hub::Usage,
+                cache_write_tokens,
+                "cacheWriteTokens?: number | null"
+            ),
+            field!(
+                agents_hub::Usage,
+                reasoning_tokens,
+                "reasoningTokens?: number | null"
+            ),
+            field!(agents_hub::Usage, cost_usd, "costUsd?: number | null"),
+            field!(
+                agents_hub::Usage,
+                context_window_used,
+                "contextWindowUsed?: number | null"
+            ),
+            field!(
+                agents_hub::Usage,
+                context_window_size,
+                "contextWindowSize?: number | null"
+            ),
         ],
     ),
     Pair::dto(
@@ -1680,6 +1798,123 @@ const PAIRS: &[Pair] = &[
         ],
     ),
     Pair::string_union("PermissionMode", "PermissionMode", PERMISSION_MODE_MEMBERS),
+    Pair::string_union("ApprovalKind", "ApprovalKindView", APPROVAL_KIND_MEMBERS),
+    Pair::tagged_union(
+        "ApprovalDecision",
+        "ApprovalDecisionView",
+        &[
+            unit_tagged_variant!(agents_hub::ApprovalDecision, AllowOnce, "allow_once", &[]),
+            unit_tagged_variant!(
+                agents_hub::ApprovalDecision,
+                AllowAlways,
+                "allow_always",
+                &[]
+            ),
+            unit_tagged_variant!(agents_hub::ApprovalDecision, DenyOnce, "deny_once", &[]),
+            unit_tagged_variant!(agents_hub::ApprovalDecision, DenyAlways, "deny_always", &[]),
+            unit_tagged_variant!(agents_hub::ApprovalDecision, Cancel, "cancel", &[]),
+            tagged_variant!(
+                agents_hub::ApprovalDecision,
+                UserInput,
+                "user_input",
+                &[payload_field!(
+                    agents_hub::ApprovalDecision,
+                    UserInput,
+                    text,
+                    "text: string"
+                )]
+            ),
+        ],
+    ),
+    Pair::dto(
+        "ApprovalOption",
+        "ApprovalOptionView",
+        &[
+            field!(agents_hub::ApprovalOption, id, "id: string"),
+            field!(agents_hub::ApprovalOption, label, "label: string"),
+            field!(
+                agents_hub::ApprovalOption,
+                decision,
+                "decision: ApprovalDecisionView"
+            ),
+        ],
+    ),
+    Pair::dto(
+        "ApprovalRequest",
+        "ApprovalRequestView",
+        &[
+            field!(agents_hub::ApprovalRequest, id, "id: string"),
+            field!(agents_hub::ApprovalRequest, kind, "kind: ApprovalKindView"),
+            field!(agents_hub::ApprovalRequest, title, "title: string"),
+            field!(
+                agents_hub::ApprovalRequest,
+                detail,
+                "detail?: unknown | null"
+            ),
+            field!(
+                agents_hub::ApprovalRequest,
+                options,
+                "options: (ApprovalOptionView)[]"
+            ),
+        ],
+    ),
+    Pair::string_union("SandboxPolicy", "SandboxPolicyView", SANDBOX_POLICY_MEMBERS),
+    Pair::tagged_union(
+        "ContentBlock",
+        "ContentBlockView",
+        &[
+            tagged_variant!(
+                agents_hub::ContentBlock,
+                Text,
+                "text",
+                &[payload_field!(
+                    agents_hub::ContentBlock,
+                    Text,
+                    text,
+                    "text: string"
+                )]
+            ),
+            tagged_variant!(
+                agents_hub::ContentBlock,
+                ImageBase64,
+                "image_base64",
+                &[
+                    payload_field!(
+                        agents_hub::ContentBlock,
+                        ImageBase64,
+                        media_type,
+                        "mediaType: string"
+                    ),
+                    payload_field!(agents_hub::ContentBlock, ImageBase64, data, "data: string"),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::ContentBlock,
+                ImagePath,
+                "image_path",
+                &[payload_field!(
+                    agents_hub::ContentBlock,
+                    ImagePath,
+                    path,
+                    "path: string"
+                )]
+            ),
+            tagged_variant!(
+                agents_hub::ContentBlock,
+                FileRef,
+                "file_ref",
+                &[
+                    payload_field!(agents_hub::ContentBlock, FileRef, path, "path: string"),
+                    payload_field!(
+                        agents_hub::ContentBlock,
+                        FileRef,
+                        mime_type,
+                        "mimeType?: string | null"
+                    ),
+                ]
+            ),
+        ],
+    ),
     Pair::dto(
         "ModelSelection",
         "ModelSelectionView",
@@ -1742,6 +1977,26 @@ const PAIRS: &[Pair] = &[
                 mcp_servers,
                 "mcpServers?: (McpServerView)[] | null"
             ),
+            field!(
+                agents_hub_nshm::ContractView,
+                sandbox_policy,
+                "sandboxPolicy?: SandboxPolicyView | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
+                instructions,
+                "instructions?: string | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
+                max_turns,
+                "maxTurns?: number | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
+                env,
+                "env?: (EnvVarView)[] | null"
+            ),
         ],
     ),
     Pair::dto(
@@ -1793,6 +2048,12 @@ const PAIRS: &[Pair] = &[
                 &[
                     field!(agents_hub::McpServer, name, "name: string"),
                     payload_field!(agents_hub::McpTransport, Http, url, "url: string"),
+                    payload_field!(
+                        agents_hub::McpTransport,
+                        Http,
+                        header_env_keys,
+                        "headerEnvKeys?: (string)[]"
+                    ),
                 ]
             ),
             tagged_variant!(
@@ -1802,6 +2063,12 @@ const PAIRS: &[Pair] = &[
                 &[
                     field!(agents_hub::McpServer, name, "name: string"),
                     payload_field!(agents_hub::McpTransport, Sse, url, "url: string"),
+                    payload_field!(
+                        agents_hub::McpTransport,
+                        Sse,
+                        header_env_keys,
+                        "headerEnvKeys?: (string)[]"
+                    ),
                 ]
             ),
         ],
@@ -1847,6 +2114,11 @@ const PAIRS: &[Pair] = &[
                 instructions,
                 "instructions?: string | null"
             ),
+            field!(
+                agents_hub_nshm::TurnRequestView,
+                attachments,
+                "attachments?: (ContentBlockView)[]"
+            ),
         ],
     ),
     Pair::method(
@@ -1887,7 +2159,7 @@ const PAIRS: &[Pair] = &[
     Pair::method(
         "AgentsHub::run_once",
         "AgentsHub::runOnce",
-        "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<RunOnceResultView>",
+        "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<RunOnceResultView>",
     ),
     Pair::method(
         "AgentsHub::register_acp_agent",
@@ -1906,13 +2178,23 @@ const PAIRS: &[Pair] = &[
     Pair::method(
         "Session::turn",
         "Session::turn",
-        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
+        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<TurnOutcomeView>",
     ),
     Pair::method("Session::id", "Session::id", "id(): string"),
     Pair::method(
         "Session::capabilities",
         "Session::capabilities",
         "capabilities(): CapabilityView",
+    ),
+    Pair::method(
+        "Session::resume_token",
+        "Session::resumeToken",
+        "resumeToken(): string | null",
+    ),
+    Pair::method(
+        "Session::steer",
+        "Session::steer",
+        "steer(prompt: string): Promise<void>",
     ),
     Pair::method(
         "Session::set_model",
@@ -2147,48 +2429,12 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust discovery classification type; NSHM discovery reports adaptation rows",
     ),
     (
-        "ApprovalDecision",
-        "Rust HITL approval contract; NSHM exposes no approval callbacks",
-    ),
-    (
         "ApprovalHandler",
-        "Rust HITL approval handler; NSHM exposes no approval callbacks",
-    ),
-    (
-        "ApprovalKind",
-        "Rust HITL approval kind; NSHM exposes no approval callbacks",
-    ),
-    (
-        "ApprovalOption",
-        "Rust HITL approval option; NSHM exposes no approval callbacks",
-    ),
-    (
-        "ApprovalRequest",
-        "Rust HITL approval request; NSHM exposes no approval callbacks",
-    ),
-    (
-        "ContentBlock",
-        "Rust multimodal content block; NSHM turn requests stay plain text",
-    ),
-    (
-        "SandboxPolicy",
-        "Rust sandbox policy contract; NSHM exposes no sandbox policy field",
-    ),
-    (
-        "ToolCallStatus",
-        "Rust tool-call status enum; NSHM FrameView keeps the lossless payload surface",
+        "Rust HITL approval handler trait; NSHM bridges it to per-turn onApproval callbacks",
     ),
     (
         "Session::prompt_dispatched",
         "Rust session dispatch-state accessor; NSHM reports promptDispatched on refusals",
-    ),
-    (
-        "Session::resume_token",
-        "Rust session resume-token accessor; NSHM session contract has no resume token field",
-    ),
-    (
-        "Session::steer",
-        "Rust mid-turn steering method; NSHM session exposes no steer method",
     ),
 ];
 
@@ -2221,6 +2467,18 @@ const NSHM_ONLY: &[(&str, &str)] = &[
     (
         "RunOnceResultView",
         "NSHM result wrapper pairing TurnOutcomeView and ReclaimProofView returned by runOnce",
+    ),
+    (
+        "EnvVarView",
+        "NSHM environment overlay entry with redacted Debug output; kernel stores (String, String) pairs",
+    ),
+    (
+        "DiscoveryFailureReason",
+        "NSHM sanitized discovery failure reason category without kernel counterpart",
+    ),
+    (
+        "DiscoveryFailureView",
+        "NSHM sanitized discovery failure entry keyed by manifest entry id",
     ),
 ];
 
@@ -2371,7 +2629,11 @@ fn diff_tagged_union(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
         ));
         return;
     };
+    let mut checked_kinds = BTreeSet::new();
     for variant in pair.variants {
+        if !checked_kinds.insert(variant.kind) {
+            continue;
+        }
         let Some(actual_fields) = actual_arms.get(variant.kind) else {
             gaps.push(Gap::NshmFieldMismatch(
                 pair.rust.to_owned(),
@@ -2613,6 +2875,18 @@ fn rust_names_exist() {
     let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_model_provider;
     let _ = agents_hub_nshm::PermissionMode::DenyAll;
     let _ = agents_hub_nshm::PermissionMode::AllowAll;
+    let _ = agents_hub_nshm::PermissionMode::Interactive;
+    let _: fn(agents_hub::ApprovalKind) -> agents_hub_nshm::ApprovalKindView =
+        agents_hub_nshm::ApprovalKindView::from;
+    let _: fn(agents_hub::ApprovalOption) -> agents_hub_nshm::ApprovalOptionView =
+        agents_hub_nshm::ApprovalOptionView::from;
+    let _: fn(agents_hub::ApprovalRequest) -> agents_hub_nshm::ApprovalRequestView =
+        agents_hub_nshm::ApprovalRequestView::from;
+    let _: fn(agents_hub_nshm::ApprovalDecisionView) -> agents_hub::ApprovalDecision =
+        agents_hub::ApprovalDecision::from;
+    let _: fn(agents_hub::ApprovalDecision) -> agents_hub_nshm::ApprovalDecisionView =
+        agents_hub_nshm::ApprovalDecisionView::from;
+    let _ = std::any::type_name::<agents_hub_nshm::ApprovalAnswer>();
     let _: fn(agents_hub_nshm::PermissionMode) -> agents_hub::PermissionMode =
         agents_hub::PermissionMode::from;
     let _: fn(agents_hub::PermissionMode) -> agents_hub_nshm::PermissionMode =
@@ -2706,6 +2980,7 @@ fn turn_frame_variant_name(frame: &agents_hub::TurnFrame) -> &'static str {
         agents_hub::TurnFrame::ToolCall { .. } => "ToolCall",
         agents_hub::TurnFrame::ToolCallUpdate { .. } => "ToolCallUpdate",
         agents_hub::TurnFrame::Status { .. } => "Status",
+        agents_hub::TurnFrame::Plan { .. } => "Plan",
         _ => "Unknown",
     }
 }
@@ -2889,6 +3164,9 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::TurnFrame::Status { message } => {
             let _: String = message;
         }
+        agents_hub::TurnFrame::Plan { text } => {
+            let _: String = text;
+        }
         _ => {}
     };
     let _ = |frame: agents_hub_nshm::FrameView| {
@@ -2923,6 +3201,9 @@ fn rust_projection_sources_are_anchored() {
         }),
         turn_frame_variant_name(&agents_hub::TurnFrame::Status {
             message: String::new(),
+        }),
+        turn_frame_variant_name(&agents_hub::TurnFrame::Plan {
+            text: String::new(),
         }),
     ]
     .into_iter()
@@ -2985,11 +3266,39 @@ fn rust_projection_sources_are_anchored() {
         let _: &agents_hub::SessionProfile = &options.profile;
         let _: &Option<String> = &options.binding;
         let _: &agents_hub::PermissionMode = &options.permission_mode;
+        let _: &agents_hub::SandboxPolicy = &options.sandbox_policy;
+        let _: &Option<String> = &options.instructions;
+        let _: &Option<u32> = &options.max_turns;
+        let _: &Vec<(String, String)> = &options.env;
         let _: &std::path::PathBuf = &options.cwd;
         let _: &Option<std::time::Duration> = &options.timeout;
         let _: &Option<agents_hub::ModelSelection> = &options.model;
         let _: &Option<String> = &options.resume;
         let _: &Vec<agents_hub::McpServer> = &options.mcp_servers;
+    };
+    let _ = |request: &agents_hub::TurnRequest| match request {
+        agents_hub::TurnRequest::Multimodal { content } => {
+            let _: &Vec<agents_hub::ContentBlock> = content;
+        }
+        agents_hub::TurnRequest::Agentic { prompt } => {
+            let _: &String = prompt;
+        }
+        _ => {}
+    };
+    let _ = |block: &agents_hub::ContentBlock| match block {
+        agents_hub::ContentBlock::Text { text } => {
+            let _: &String = text;
+        }
+        agents_hub::ContentBlock::ImageBase64 { media_type, data } => {
+            let _: (&String, &String) = (media_type, data);
+        }
+        agents_hub::ContentBlock::ImagePath { path } => {
+            let _: &String = path;
+        }
+        agents_hub::ContentBlock::FileRef { path, mime_type } => {
+            let _: (&String, &Option<String>) = (path, mime_type);
+        }
+        _ => {}
     };
     let _ = |task: &agents_hub::StructuredShotTask| {
         let _: &String = &task.prompt;
@@ -3050,6 +3359,18 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<agents_hub_nshm::ModelSelectionView> = &view.model;
         let _: &Option<String> = &view.resume;
         let _: &Option<Vec<agents_hub_nshm::McpServerView>> = &view.mcp_servers;
+        let _: &Option<agents_hub_nshm::SandboxPolicyView> = &view.sandbox_policy;
+        let _: &Option<String> = &view.instructions;
+        let _: &Option<u32> = &view.max_turns;
+        let _: &Option<Vec<agents_hub_nshm::EnvVarView>> = &view.env;
+    };
+    let _: fn(agents_hub_nshm::SandboxPolicyView) -> agents_hub::SandboxPolicy =
+        agents_hub::SandboxPolicy::from;
+    let _: fn(agents_hub_nshm::ContentBlockView) -> agents_hub::ContentBlock =
+        agents_hub::ContentBlock::from;
+    let _ = |var: &agents_hub_nshm::EnvVarView| {
+        let _: &String = &var.key;
+        let _: &String = &var.value;
     };
     // McpServer/McpTransport -> McpServerView tagged union
     let _ = |server: &agents_hub::McpServer| {
@@ -3066,8 +3387,15 @@ fn rust_projection_sources_are_anchored() {
             let _: &Vec<String> = args;
             let _: &Vec<String> = env_keys;
         }
-        agents_hub::McpTransport::Http { url, .. } | agents_hub::McpTransport::Sse { url, .. } => {
-            let _: &String = url;
+        agents_hub::McpTransport::Http {
+            url,
+            header_env_keys,
+        }
+        | agents_hub::McpTransport::Sse {
+            url,
+            header_env_keys,
+        } => {
+            let _: (&String, &Vec<String>) = (url, header_env_keys);
         }
         _ => {}
     };
@@ -3080,9 +3408,17 @@ fn rust_projection_sources_are_anchored() {
         } => {
             let _: (&String, &String, &Vec<String>, &Vec<String>) = (name, program, args, env_keys);
         }
-        agents_hub_nshm::McpServerView::Http { name, url }
-        | agents_hub_nshm::McpServerView::Sse { name, url } => {
-            let _: (&String, &String) = (name, url);
+        agents_hub_nshm::McpServerView::Http {
+            name,
+            url,
+            header_env_keys,
+        }
+        | agents_hub_nshm::McpServerView::Sse {
+            name,
+            url,
+            header_env_keys,
+        } => {
+            let _: (&String, &String, &Vec<String>) = (name, url, header_env_keys);
         }
         _ => {}
     };
@@ -3094,6 +3430,22 @@ fn rust_projection_sources_are_anchored() {
         let _: &String = &view.prompt;
         let _: &Option<serde_json::Value> = &view.output_schema;
         let _: &Option<String> = &view.instructions;
+        let _: &Vec<agents_hub_nshm::ContentBlockView> = &view.attachments;
+    };
+    let _ = |block: &agents_hub_nshm::ContentBlockView| match block {
+        agents_hub_nshm::ContentBlockView::Text { text } => {
+            let _: &String = text;
+        }
+        agents_hub_nshm::ContentBlockView::ImageBase64 { media_type, data } => {
+            let _: (&String, &String) = (media_type, data);
+        }
+        agents_hub_nshm::ContentBlockView::ImagePath { path } => {
+            let _: &String = path;
+        }
+        agents_hub_nshm::ContentBlockView::FileRef { path, mime_type } => {
+            let _: (&String, &Option<String>) = (path, mime_type);
+        }
+        _ => {}
     };
     let _ = |view: &agents_hub_nshm::OpenOptions| {
         let _: &Option<String> = &view.cwd;

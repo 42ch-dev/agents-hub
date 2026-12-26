@@ -10,7 +10,7 @@
 //! proof.
 
 use agents_hub::discovery::Discovered;
-use agents_hub::{AgentsHub, SessionOptions, SessionProfile, collapse_verdicts};
+use agents_hub::{AgentsHub, SandboxPolicy, SessionOptions, SessionProfile, collapse_verdicts};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -119,7 +119,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let options = SessionOptions::new(cwd)
         .with_profile(profile)
-        .with_binding(Some(binding.binding));
+        .with_binding(Some(binding.binding))
+        .with_sandbox_policy(SandboxPolicy::HostDefault);
     match hub.open_session(handle, options).await {
         Ok(session) => match session.close().await {
             Ok(proof) => println!("{name}: session closed, reclaim class {:?}", proof.class()),

@@ -367,7 +367,7 @@ impl DevAgentsHub {
             return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
-        AgentsHub::run_once(hub, runtime, contract, request, on_frame).await
+        AgentsHub::run_once(hub, runtime, contract, request, on_frame, None).await
     }
 
     /// Releases this development hub boundary.
@@ -410,7 +410,7 @@ impl DevSession {
             return Err(handle_closed());
         }
         let (session, latency) = this.with(|value| (value.session.clone(), value.latency.clone()));
-        let result = Session::turn(session, request, on_frame).await;
+        let result = Session::turn(session, request, on_frame, None).await;
         latency.finish();
         result
     }
@@ -422,6 +422,24 @@ impl DevSession {
         }
         let session = this.with(|value| value.session.clone());
         Session::id(session)
+    }
+
+    /// Returns the native resume token when the driver exposes one.
+    pub fn resume_token(this: Instance<Self>) -> Result<Option<String>, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let session = this.with(|value| value.session.clone());
+        Session::resume_token(session)
+    }
+
+    /// Delivers a mid-turn steering prompt to the active turn.
+    pub async fn steer(this: Instance<Self>, prompt: String) -> Result<(), JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let session = this.with(|value| value.session.clone());
+        Session::steer(session, prompt).await
     }
 
     /// Returns the measured narrowed capabilities of the open session.

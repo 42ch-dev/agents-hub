@@ -297,3 +297,7 @@ refusal:
   HANDLE_CLOSED: "The runtime handle is closed."
   HOST_AUTH_UNAVAILABLE: "The host runtime authentication is unavailable; log in or configure credentials in the host's own configuration."
   INTERNAL: "An internal error occurred."
+  RATE_LIMITED: "The upstream provider rate-limited the request."
+  QUOTA_EXCEEDED: "The upstream provider quota was exceeded."
+  MODEL_NOT_FOUND: "The requested model was not found."
+  CONTEXT_OVERFLOW: "The request exceeded the model context window."

@@ -265,6 +265,14 @@ export function refusalCopy(code: RefusalCode): string {
       return t("refusal.HOST_AUTH_UNAVAILABLE");
     case "INTERNAL":
       return t("refusal.INTERNAL");
+    case "RATE_LIMITED":
+      return t("refusal.RATE_LIMITED");
+    case "QUOTA_EXCEEDED":
+      return t("refusal.QUOTA_EXCEEDED");
+    case "MODEL_NOT_FOUND":
+      return t("refusal.MODEL_NOT_FOUND");
+    case "CONTEXT_OVERFLOW":
+      return t("refusal.CONTEXT_OVERFLOW");
   }
 }
 

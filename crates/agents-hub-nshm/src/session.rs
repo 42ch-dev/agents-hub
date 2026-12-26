@@ -2,23 +2,131 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use agents_hub::{
-    FrameSink, PureReasoning, ReclaimProof, Refusal, Refused, Session as DriverSession,
-    StructuredShotTask, TurnFrame, TurnRequest,
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, FrameSink, PureReasoning, ReclaimProof,
+    Refusal, Refused, Session as DriverSession, StructuredShotTask, TurnFrame, TurnRequest,
 };
-use nsh_core::element::{Callback, Instance, JsError, class};
+use async_trait::async_trait;
+use nsh_core::element::{Answer, Callback, Instance, JsError, class};
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
-use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_TURN};
+use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN};
 use crate::views::{
-    CapabilityView, ModelSelectionView, ModelView, ReclaimProofView, SessionProfileView,
-    TurnOutcomeView, TurnRequestView, handle_closed, refusal_to_js_error,
+    ApprovalAnswer, ApprovalRequestView, CapabilityView, ModelSelectionView, ModelView,
+    ReclaimProofView, SessionProfileView, TurnOutcomeView, TurnRequestView, handle_closed,
+    refusal_to_js_error,
 };
+
+/// Default wall-clock bound for one approval callback when no turn timeout is set.
+pub(crate) const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn approval_unavailable() -> Refused {
+    Refused::new(Refusal::Cancelled, "approval callback unavailable")
+}
+
+struct ApprovalJob {
+    request: ApprovalRequestView,
+    reply: oneshot::Sender<Result<ApprovalDecision, Refused>>,
+}
+
+/// Send-safe bridge from the kernel approval handler to the engine-thread callback pump.
+pub(crate) struct ApprovalBridge {
+    active: Mutex<Option<(u64, mpsc::UnboundedSender<ApprovalJob>)>>,
+    next_id: AtomicU64,
+    timeout: Duration,
+}
+
+impl ApprovalBridge {
+    pub(crate) fn new(timeout: Duration) -> Self {
+        Self {
+            active: Mutex::new(None),
+            next_id: AtomicU64::new(0),
+            timeout,
+        }
+    }
+
+    fn activate(&self, sender: mpsc::UnboundedSender<ApprovalJob>) -> ApprovalActivation<'_> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        *self.active.lock().expect("approval bridge poisoned") = Some((id, sender));
+        ApprovalActivation { bridge: self, id }
+    }
+}
+
+struct ApprovalActivation<'a> {
+    bridge: &'a ApprovalBridge,
+    id: u64,
+}
+
+impl Drop for ApprovalActivation<'_> {
+    fn drop(&mut self) {
+        let mut active = self.bridge.active.lock().expect("approval bridge poisoned");
+        if active.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            *active = None;
+        }
+    }
+}
+
+#[async_trait]
+impl ApprovalHandler for ApprovalBridge {
+    async fn approve(&self, request: ApprovalRequest) -> Result<ApprovalDecision, Refused> {
+        let sender = self
+            .active
+            .lock()
+            .expect("approval bridge poisoned")
+            .as_ref()
+            .map(|(_, sender)| sender.clone());
+        let Some(sender) = sender else {
+            return Err(approval_unavailable());
+        };
+        let (reply, receiver) = oneshot::channel();
+        if sender
+            .send(ApprovalJob {
+                request: ApprovalRequestView::from(request),
+                reply,
+            })
+            .is_err()
+        {
+            return Err(approval_unavailable());
+        }
+        match tokio::time::timeout(self.timeout, receiver).await {
+            Ok(Ok(decision)) => decision,
+            Ok(Err(_)) => Err(approval_unavailable()),
+            Err(_) => Err(Refused::new(
+                Refusal::Timeout,
+                "approval callback timed out",
+            )),
+        }
+    }
+}
+
+struct PendingApproval {
+    answer: Answer<Result<ApprovalAnswer, String>>,
+    reply: oneshot::Sender<Result<ApprovalDecision, Refused>>,
+}
+
+async fn next_approval(
+    pending: &mut Vec<PendingApproval>,
+) -> (
+    Result<ApprovalAnswer, String>,
+    oneshot::Sender<Result<ApprovalDecision, Refused>>,
+) {
+    std::future::poll_fn(|cx| {
+        for index in 0..pending.len() {
+            if let Poll::Ready(result) = Pin::new(&mut pending[index].answer).poll(cx) {
+                let done = pending.swap_remove(index);
+                return Poll::Ready((result, done.reply));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
 
 struct CancelState {
     handle: tokio::task::JoinHandle<Result<(), Refused>>,
@@ -77,8 +185,10 @@ pub(crate) async fn stream_turn(
     session: Arc<dyn DriverSession>,
     request: TurnRequest,
     on_frame: Option<&Callback<FrameView, ()>>,
+    on_approval: Option<&Callback<ApprovalRequestView, ApprovalAnswer>>,
+    approval: Option<&ApprovalBridge>,
 ) -> Result<TurnOutcomeView, JsError> {
-    let (sender, mut receiver) = mpsc::channel(FRAME_CHANNEL_CAPACITY);
+    let (sender, mut receiver) = mpsc::unbounded_channel();
     let task = BackgroundTask::spawn(async move {
         let mut sink = JsFrameSink {
             sender,
@@ -87,7 +197,15 @@ pub(crate) async fn stream_turn(
         };
         session.turn(request, &mut sink).await
     });
-    pump_frames(task, &mut receiver, on_frame)
+    let (approval_rx, _activation) = match (approval, on_approval) {
+        (Some(bridge), Some(_)) => {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let activation = bridge.activate(sender);
+            (Some(receiver), Some(activation))
+        }
+        _ => (None, None),
+    };
+    pump_frames(task, &mut receiver, on_frame, on_approval, approval_rx)
         .await
         .map(TurnOutcomeView::from)
         .map_err(refusal_to_js_error)
@@ -95,10 +213,13 @@ pub(crate) async fn stream_turn(
 
 async fn pump_frames<T>(
     mut task: BackgroundTask<Result<T, Refused>>,
-    receiver: &mut mpsc::Receiver<FrameView>,
+    receiver: &mut mpsc::UnboundedReceiver<FrameView>,
     on_frame: Option<&Callback<FrameView, ()>>,
+    on_approval: Option<&Callback<ApprovalRequestView, ApprovalAnswer>>,
+    mut approval_rx: Option<mpsc::UnboundedReceiver<ApprovalJob>>,
 ) -> Result<T, Refused> {
-    loop {
+    let mut pending: Vec<PendingApproval> = Vec::new();
+    let result = loop {
         tokio::select! {
             biased;
             joined = &mut task => {
@@ -119,8 +240,47 @@ async fn pump_frames<T>(
                 }
                 None => break join_refusal((&mut task).await),
             },
+            job = async {
+                approval_rx
+                    .as_mut()
+                    .expect("approval channel")
+                    .recv()
+                    .await
+            }, if approval_rx.is_some() => match job {
+                Some(job) => match on_approval {
+                    Some(callback) => {
+                        let answer = callback.call_async(job.request);
+                        pending.push(PendingApproval {
+                            answer,
+                            reply: job.reply,
+                        });
+                    }
+                    None => {
+                        let _ = job.reply.send(Err(approval_unavailable()));
+                    }
+                },
+                None => approval_rx = None,
+            },
+            done = next_approval(&mut pending), if !pending.is_empty() => {
+                let (result, reply) = done;
+                let decision = match result {
+                    Ok(answer) => Ok(ApprovalDecision::from(answer.0)),
+                    Err(_) => Err(approval_unavailable()),
+                };
+                let _ = reply.send(decision);
+            }
+        }
+    };
+    for pending in pending.drain(..) {
+        let _ = pending.reply.send(Err(approval_unavailable()));
+    }
+    if let Some(rx) = approval_rx.as_mut() {
+        rx.close();
+        while let Ok(job) = rx.try_recv() {
+            let _ = job.reply.send(Err(approval_unavailable()));
         }
     }
+    result
 }
 
 /// Opaque live session with streaming and cancellation.
@@ -129,14 +289,20 @@ pub struct Session {
     pub(crate) session: Arc<dyn DriverSession>,
     profile: SessionProfileView,
     cancel: Arc<AsyncMutex<Option<CancelState>>>,
+    approval: Option<Arc<ApprovalBridge>>,
 }
 
 impl Session {
-    pub(crate) fn new(session: Box<dyn DriverSession>, profile: SessionProfileView) -> Self {
+    pub(crate) fn new(
+        session: Box<dyn DriverSession>,
+        profile: SessionProfileView,
+        approval: Option<Arc<ApprovalBridge>>,
+    ) -> Self {
         Self {
             session: Arc::from(session),
             profile,
             cancel: Arc::new(AsyncMutex::new(None)),
+            approval,
         }
     }
 
@@ -164,11 +330,33 @@ impl Session {
                 {
                     return Err(invalid());
                 }
-                TurnRequest::Agentic {
-                    prompt: request.prompt,
+                if request.attachments.is_empty() {
+                    TurnRequest::Agentic {
+                        prompt: request.prompt,
+                    }
+                } else {
+                    if request.attachments.iter().any(|block| !block.is_valid()) {
+                        return Err(invalid());
+                    }
+                    let mut content = Vec::with_capacity(request.attachments.len() + 1);
+                    if !request.prompt.is_empty() {
+                        content.push(agents_hub::ContentBlock::Text {
+                            text: request.prompt,
+                        });
+                    }
+                    content.extend(
+                        request
+                            .attachments
+                            .into_iter()
+                            .map(agents_hub::ContentBlock::from),
+                    );
+                    TurnRequest::Multimodal { content }
                 }
             }
             SessionProfileView::PureReasoning => {
+                if !request.attachments.is_empty() {
+                    return Err(invalid());
+                }
                 let consent = request
                     .consent
                     .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::ConsentMissing)))?;
@@ -188,7 +376,7 @@ impl Session {
                 )
             }
             SessionProfileView::StructuredShot => {
-                if request.consent.is_some() {
+                if request.consent.is_some() || !request.attachments.is_empty() {
                     return Err(invalid());
                 }
                 let output_schema = request.output_schema.ok_or_else(invalid)?;
@@ -223,13 +411,22 @@ impl Session {
         this: Instance<Self>,
         request: TurnRequestView,
         #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
+        #[args(request)] on_approval: Option<Callback<ApprovalRequestView, ApprovalAnswer>>,
     ) -> Result<TurnOutcomeView, JsError> {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let (session, profile) = this.with(|value| (value.session.clone(), value.profile));
+        let (session, profile, approval) =
+            this.with(|value| (value.session.clone(), value.profile, value.approval.clone()));
         let request = Self::prepare_turn(&session, profile, request).await?;
-        stream_turn(session, request, on_frame.as_ref()).await
+        stream_turn(
+            session,
+            request,
+            on_frame.as_ref(),
+            on_approval.as_ref(),
+            approval.as_deref(),
+        )
+        .await
     }
 
     /// Returns the opaque session identifier without host details.
@@ -241,6 +438,30 @@ impl Session {
             return Err(handle_closed());
         }
         Ok(this.with(|value| value.session.id().as_str().to_owned()))
+    }
+
+    /// Returns the native resume token when the driver exposes one.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` after the session is disposed.
+    pub fn resume_token(this: Instance<Self>) -> Result<Option<String>, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        Ok(this.with(|value| value.session.resume_token()))
+    }
+
+    /// Delivers a mid-turn steering prompt to the active turn.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic refusal or `HANDLE_CLOSED` after disposal.
+    pub async fn steer(this: Instance<Self>, prompt: String) -> Result<(), JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let session = this.with(|value| value.session.clone());
+        join_refusal(BackgroundTask::spawn(async move { session.steer(prompt).await }).await)
+            .map_err(refusal_to_js_error)
     }
 
     /// Returns the measured narrowed capabilities of the open session.
@@ -418,17 +639,13 @@ impl Session {
     }
 }
 
-/// Bounded frame queue sized to the per-turn frame budget so no valid burst can fill it.
-pub(crate) const FRAME_CHANNEL_CAPACITY: usize = MAX_FRAMES_PER_TURN;
-
 #[derive(Default)]
 pub(crate) struct FrameBudget {
-    frames: usize,
     bytes: usize,
 }
 
 pub(crate) struct JsFrameSink {
-    pub(crate) sender: mpsc::Sender<FrameView>,
+    pub(crate) sender: mpsc::UnboundedSender<FrameView>,
     pub(crate) mapper: Mutex<EventMapper>,
     pub(crate) budget: Mutex<FrameBudget>,
 }
@@ -439,26 +656,18 @@ impl FrameSink for JsFrameSink {
         let frame = mapper.map(frame);
         let bytes = frame.budget_bytes();
         let mut budget = self.budget.lock().expect("frame budget poisoned");
-        let frames = budget.frames.saturating_add(1);
         let total_bytes = budget.bytes.saturating_add(bytes);
-        if frames > MAX_FRAMES_PER_TURN || total_bytes > MAX_BYTES_PER_TURN {
-            return Err(Refusal::ProtocolError.into());
+        if total_bytes > MAX_BYTES_PER_TURN {
+            return Err(Refused::new(
+                Refusal::ProtocolError,
+                format!("turn frame budget of {MAX_BYTES_PER_TURN} bytes exceeded"),
+            ));
         }
-        budget.frames = frames;
         budget.bytes = total_bytes;
         drop(budget);
-        // The channel accepts MAX_FRAMES_PER_TURN frames, so the budget above makes
-        // `Full` unreachable for one turn; keep it a deterministic protocol failure.
-        match self.sender.try_send(frame) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(Refusal::Cancelled.into()),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(Refused {
-                code: Refusal::ProtocolError,
-                message: "frame channel is full".to_owned(),
-                source: None,
-                prompt_dispatched: false,
-            }),
-        }
+        self.sender
+            .send(frame)
+            .map_err(|_| Refusal::Cancelled.into())
     }
 }
 
@@ -577,9 +786,9 @@ mod tests {
 
     #[tokio::test]
     async fn pump_frames_awaits_task_when_channel_closes_first() {
-        let (sender, mut receiver) = mpsc::channel::<FrameView>(4);
+        let (sender, mut receiver) = mpsc::unbounded_channel::<FrameView>();
         sender
-            .try_send(FrameView::Plan {
+            .send(FrameView::Plan {
                 seq: 1,
                 text: "first".to_owned(),
             })
@@ -589,7 +798,7 @@ mod tests {
             tokio::task::yield_now().await;
             Ok::<_, Refused>(7_u32)
         });
-        let outcome = pump_frames(task, &mut receiver, None).await;
+        let outcome = pump_frames(task, &mut receiver, None, None, None).await;
         assert_eq!(outcome.expect("turn outcome"), 7);
     }
 
@@ -598,6 +807,7 @@ mod tests {
         let instance = Instance::new(Session::new(
             Box::new(ZombieDriver),
             SessionProfileView::Agentic,
+            None,
         ));
         let proof = Session::close(instance.clone())
             .await
@@ -628,6 +838,7 @@ mod tests {
                         ),
                     }),
                     SessionProfileView::Agentic,
+                    None,
                 ));
                 let close_instance = instance.clone();
                 let close =
@@ -671,6 +882,7 @@ mod tests {
                 prompt: prompt.clone(),
                 output_schema: Some(output_schema.clone()),
                 instructions: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -695,6 +907,7 @@ mod tests {
             prompt: "{}".to_owned(),
             output_schema: None,
             instructions: None,
+            attachments: Vec::new(),
         };
         let driver = |support| {
             Arc::new(GatedDriver {
@@ -745,6 +958,7 @@ mod tests {
             prompt: "{}".to_owned(),
             output_schema: None,
             instructions: Some("caller @ instruction".to_owned()),
+            attachments: Vec::new(),
         };
         let prepared = Session::prepare_turn(&driver(), SessionProfileView::PureReasoning, pure)
             .await
@@ -760,6 +974,7 @@ mod tests {
             prompt: r#"{"task":true}"#.to_owned(),
             output_schema: Some(json!({"type": "object"})),
             instructions: Some("structured @ instruction".to_owned()),
+            attachments: Vec::new(),
         };
         let prepared =
             Session::prepare_turn(&driver(), SessionProfileView::StructuredShot, structured)
@@ -779,10 +994,57 @@ mod tests {
             prompt: "hello".to_owned(),
             output_schema: None,
             instructions: Some("nope".to_owned()),
+            attachments: Vec::new(),
         };
         let error = Session::prepare_turn(&driver(), SessionProfileView::Agentic, agentic)
             .await
             .expect_err("instructions are rejected for agentic turns");
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+    }
+
+    #[tokio::test]
+    async fn prepare_turn_rejects_attachments_on_non_agentic_profiles() {
+        let driver = || {
+            Arc::new(GatedDriver {
+                cancel_entered: Arc::new(Notify::new()),
+                close_entered: Arc::new(Notify::new()),
+                release_cancel: Arc::new(Notify::new()),
+                release_close: Arc::new(Notify::new()),
+                pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
+            }) as Arc<dyn DriverSession>
+        };
+        let attachment = || crate::views::ContentBlockView::Text {
+            text: "x".to_owned(),
+        };
+        let pure = TurnRequestView {
+            profile: Some(SessionProfileView::PureReasoning),
+            consent: Some(crate::views::DestinationView {
+                provider: "test".to_owned(),
+                model_id: "test-model".to_owned(),
+                api: "test".to_owned(),
+                base_url: "https://test.invalid".to_owned(),
+            }),
+            prompt: "{}".to_owned(),
+            output_schema: None,
+            instructions: None,
+            attachments: vec![attachment()],
+        };
+        let error = Session::prepare_turn(&driver(), SessionProfileView::PureReasoning, pure)
+            .await
+            .expect_err("pure-reasoning turns reject attachments");
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        let structured = TurnRequestView {
+            profile: Some(SessionProfileView::StructuredShot),
+            consent: None,
+            prompt: r#"{"task":true}"#.to_owned(),
+            output_schema: Some(json!({"type": "object"})),
+            instructions: None,
+            attachments: vec![attachment()],
+        };
+        let error =
+            Session::prepare_turn(&driver(), SessionProfileView::StructuredShot, structured)
+                .await
+                .expect_err("structured-shot turns reject attachments");
         assert_eq!(error.code(), Some("INVALID_INPUT"));
     }
 }
