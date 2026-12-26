@@ -180,33 +180,46 @@ pub struct VerifiedRuntime {
     pub catalog: Option<VerifiedCatalogBinding>,
 }
 
+fn trusted_canonical_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
+    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+    validate_mode(path, &metadata, uid)?;
+    let canonical = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    if !canonical.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    let identity =
+        FileId::observe(&canonical).ok_or_else(|| "cannot observe file identity".to_owned())?;
+    Ok((canonical, identity))
+}
+
 /// Applies the executable trust rules and bounded shebang chain validation.
 pub(crate) fn trusted_file_chain(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
-    let mut current = path.to_path_buf();
-    let mut root: Option<(PathBuf, FileId)> = None;
-    for depth in 0..4 {
-        let metadata = fs::metadata(&current).map_err(|error| error.to_string())?;
-        validate_mode(&metadata, uid)?;
-        let canonical = fs::canonicalize(&current).map_err(|error| error.to_string())?;
-        if !canonical.is_file() {
-            return Err("not a regular file".to_owned());
-        }
-        let identity =
-            FileId::observe(&canonical).ok_or_else(|| "cannot observe file identity".to_owned())?;
-        let entry = root.get_or_insert_with(|| (canonical.clone(), identity));
-        let Some(interpreter) = shebang_interpreter(&canonical)? else {
-            return Ok(entry.clone());
-        };
-        if depth == 3 {
-            return Err("shebang interpreter chain exceeds four files".to_owned());
-        }
-        current = interpreter;
+    #[cfg(windows)]
+    {
+        // Windows verifies one canonical file and does not follow shebang lines.
+        trusted_canonical_file(path, uid)
     }
-    Err("shebang interpreter chain exceeds four files".to_owned())
+    #[cfg(not(windows))]
+    {
+        let mut current = path.to_path_buf();
+        let mut root: Option<(PathBuf, FileId)> = None;
+        for depth in 0..4 {
+            let (canonical, identity) = trusted_canonical_file(&current, uid)?;
+            let entry = root.get_or_insert_with(|| (canonical.clone(), identity));
+            let Some(interpreter) = shebang_interpreter(&canonical)? else {
+                return Ok(entry.clone());
+            };
+            if depth == 3 {
+                return Err("shebang interpreter chain exceeds four files".to_owned());
+            }
+            current = interpreter;
+        }
+        Err("shebang interpreter chain exceeds four files".to_owned())
+    }
 }
 
 #[cfg(unix)]
-fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
+fn validate_mode(_path: &Path, metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     if !metadata.is_file() {
         return Err("not a regular file".to_owned());
@@ -220,13 +233,21 @@ fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     validate_owner(metadata.uid(), uid)
 }
 
-#[cfg(not(unix))]
-fn validate_mode(metadata: &fs::Metadata, _uid: u32) -> Result<(), String> {
+#[cfg(windows)]
+fn validate_mode(path: &Path, metadata: &fs::Metadata, _uid: u32) -> Result<(), String> {
     if !metadata.is_file() {
         return Err("not a regular file".to_owned());
     }
-    // Non-Unix owner and ACL trust is not implemented; fail closed instead.
-    Err("unsupported executable trust on non-Unix platforms".to_owned())
+    windows_acl::validate_dacl(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn validate_mode(_path: &Path, metadata: &fs::Metadata, _uid: u32) -> Result<(), String> {
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    // Unsupported platforms fail closed instead of trusting unknown file modes.
+    Err("unsupported executable trust on this platform".to_owned())
 }
 
 #[cfg(unix)]
@@ -248,8 +269,10 @@ pub(crate) fn current_uid() -> u32 {
     0
 }
 
+#[cfg(not(windows))]
 const SHEBANG_LINE_LIMIT: usize = 4096;
 
+#[cfg(not(windows))]
 fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
     use std::io::Read as _;
 
@@ -298,6 +321,299 @@ fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
         return Err("shebang interpreter is not absolute".to_owned());
     }
     Ok(Some(PathBuf::from(interpreter)))
+}
+
+#[cfg(windows)]
+mod windows_acl {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+        GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, IsValidSid,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
+        TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // Win32 ACE type values; object and callback ACEs share allow/deny semantics.
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 5;
+    const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
+    const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
+    const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 11;
+    // Access mask bits that let a trustee modify, replace or delete the file.
+    const WRITE_ACCESS_MASK: u32 = 0x0000_0002 // FILE_WRITE_DATA
+        | 0x0000_0004 // FILE_APPEND_DATA
+        | 0x0000_0010 // FILE_WRITE_EA
+        | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x4000_0000; // GENERIC_WRITE
+
+    struct LocalDescriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for LocalDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: GetNamedSecurityInfoW allocates the descriptor with LocalAlloc.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: token handles returned by OpenProcessToken are owned.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedSid {
+        buffer: Vec<usize>,
+    }
+
+    impl OwnedSid {
+        fn copy_from(sid: PSID) -> Result<Self, String> {
+            if sid.is_null() {
+                return Err("missing sid".to_owned());
+            }
+            // SAFETY: sid comes from an OS security descriptor or token.
+            if unsafe { IsValidSid(sid) } == 0 {
+                return Err("invalid sid".to_owned());
+            }
+            // SAFETY: IsValidSid accepted the SID before reading its length.
+            let len = unsafe { GetLengthSid(sid) } as usize;
+            if len == 0 {
+                return Err("invalid sid".to_owned());
+            }
+            let mut buffer = vec![0_usize; len.div_ceil(size_of::<usize>())];
+            // SAFETY: buffer holds at least len bytes and is pointer-aligned.
+            unsafe {
+                ptr::copy_nonoverlapping(sid.cast::<u8>(), buffer.as_mut_ptr().cast::<u8>(), len);
+            }
+            Ok(Self { buffer })
+        }
+
+        fn as_ptr(&self) -> PSID {
+            self.buffer.as_ptr().cast_mut().cast::<c_void>()
+        }
+    }
+
+    fn current_user_sid() -> Result<OwnedSid, String> {
+        let mut token: HANDLE = ptr::null_mut();
+        // SAFETY: OpenProcessToken writes an owned token handle on success.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err("cannot read process token".to_owned());
+        }
+        let token = OwnedHandle(token);
+        let mut needed = 0_u32;
+        // SAFETY: a null buffer query reports the required byte length in needed.
+        unsafe {
+            GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return Err("cannot read token user".to_owned());
+        }
+        let mut buffer = vec![0_usize; (needed as usize).div_ceil(size_of::<usize>())];
+        // SAFETY: buffer is aligned and holds at least needed bytes.
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err("cannot read token user".to_owned());
+        }
+        // SAFETY: a successful TokenUser query starts the buffer with TOKEN_USER.
+        let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+        OwnedSid::copy_from(user.User.Sid)
+    }
+
+    fn well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> Result<OwnedSid, String> {
+        let mut buffer = [0_u64; 12];
+        let mut len = (buffer.len() * size_of::<u64>()) as u32;
+        // SAFETY: buffer is aligned and larger than SECURITY_MAX_SID_SIZE.
+        if unsafe {
+            CreateWellKnownSid(
+                kind,
+                ptr::null_mut(),
+                buffer.as_mut_ptr().cast::<c_void>(),
+                &mut len,
+            )
+        } == 0
+        {
+            return Err("cannot resolve well-known sid".to_owned());
+        }
+        // SAFETY: CreateWellKnownSid wrote a valid SID into buffer.
+        OwnedSid::copy_from(buffer.as_mut_ptr().cast::<c_void>())
+    }
+
+    fn ace_sid_and_mask(ace: *const c_void) -> Result<Option<(PSID, u32)>, String> {
+        // SAFETY: GetAce returned a pointer to a complete ACE inside the ACL.
+        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        let ace_type = header.AceType;
+        if ace_type == ACCESS_DENIED_ACE_TYPE || ace_type == ACCESS_DENIED_OBJECT_ACE_TYPE {
+            return Ok(None);
+        }
+        let is_standard_allow = ace_type == ACCESS_ALLOWED_ACE_TYPE
+            || ace_type == ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+        let is_object_allow = ace_type == ACCESS_ALLOWED_OBJECT_ACE_TYPE
+            || ace_type == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE;
+        if !is_standard_allow && !is_object_allow {
+            // Audit and unknown ACE types grant no access; skip them.
+            return Ok(None);
+        }
+        let ace_size = usize::from(header.AceSize);
+        if ace_size < size_of::<ACCESS_ALLOWED_ACE>() {
+            return Err("malformed dacl entry".to_owned());
+        }
+        // SAFETY: ace_size covers the fixed header and access mask.
+        let mask = unsafe { ptr::read_unaligned(ace.cast::<u8>().add(4).cast::<u32>()) };
+        let sid_offset = if is_standard_allow {
+            8
+        } else {
+            // Object ACEs add flags and optional GUIDs before the trustee SID.
+            // SAFETY: ace_size covers the flags field at offset 8.
+            let flags = unsafe { ptr::read_unaligned(ace.cast::<u8>().add(8).cast::<u32>()) };
+            let mut offset = 12;
+            if flags & 1 != 0 {
+                offset += 16;
+            }
+            if flags & 2 != 0 {
+                offset += 16;
+            }
+            offset
+        };
+        if sid_offset >= ace_size || ace_size - sid_offset < 8 {
+            return Err("malformed dacl entry".to_owned());
+        }
+        let sid_bytes = ace.cast::<u8>();
+        // SAFETY: sid_offset is inside the ACE and the SID header fits.
+        let sub_authority_count = unsafe { *sid_bytes.add(sid_offset + 1) } as usize;
+        if ace_size - sid_offset < 8 + sub_authority_count * 4 {
+            return Err("malformed dacl entry".to_owned());
+        }
+        // SAFETY: sid_offset is inside the ACE allocation.
+        let sid = unsafe { sid_bytes.add(sid_offset).cast_mut().cast::<c_void>() };
+        Ok(Some((sid, mask)))
+    }
+
+    pub(super) fn validate_dacl(path: &Path) -> Result<(), String> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut owner: PSID = ptr::null_mut();
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: wide is NUL-terminated and every out pointer is valid.
+        let result = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if result != ERROR_SUCCESS {
+            return Err("cannot read file security descriptor".to_owned());
+        }
+        let descriptor = LocalDescriptor(descriptor);
+        let mut present = 0_i32;
+        let mut checked_dacl: *mut ACL = ptr::null_mut();
+        let mut defaulted = 0_i32;
+        // SAFETY: descriptor stays alive until the end of this function.
+        if unsafe {
+            GetSecurityDescriptorDacl(
+                descriptor.0,
+                &mut present,
+                &mut checked_dacl,
+                &mut defaulted,
+            )
+        } == 0
+            || present == 0
+            || checked_dacl.is_null()
+        {
+            return Err("missing file dacl".to_owned());
+        }
+        if owner.is_null() {
+            return Err("missing file owner".to_owned());
+        }
+        let owner = OwnedSid::copy_from(owner)?;
+        let current = current_user_sid()?;
+        let system = well_known_sid(WinLocalSystemSid)?;
+        let admins = well_known_sid(WinBuiltinAdministratorsSid)?;
+        let trusted_owners = [&current, &system, &admins];
+        // SAFETY: every SID is a valid owned copy alive for this comparison.
+        if !trusted_owners
+            .iter()
+            .any(|trusted| unsafe { EqualSid(owner.as_ptr(), trusted.as_ptr()) } != 0)
+        {
+            return Err("untrusted file owner".to_owned());
+        }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        // SAFETY: checked_dacl is a valid ACL and info has the matching layout.
+        if unsafe {
+            GetAclInformation(
+                checked_dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast::<c_void>(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err("cannot read file dacl".to_owned());
+        }
+        let trusted_sids = [&owner, &current, &system, &admins];
+        for index in 0..info.AceCount {
+            let mut ace: *mut c_void = ptr::null_mut();
+            // SAFETY: index is below AceCount and ace receives an ACL entry pointer.
+            if unsafe { GetAce(checked_dacl, index, &mut ace) } == 0 || ace.is_null() {
+                return Err("cannot read file dacl".to_owned());
+            }
+            let Some((sid, mask)) = ace_sid_and_mask(ace)? else {
+                continue;
+            };
+            if mask & WRITE_ACCESS_MASK == 0 {
+                continue;
+            }
+            // SAFETY: sid points inside the ACE and trusted SIDs stay alive.
+            let trustee_trusted = trusted_sids
+                .iter()
+                .any(|trusted| unsafe { EqualSid(sid, trusted.as_ptr()) } != 0);
+            if !trustee_trusted {
+                return Err("untrusted writable dacl".to_owned());
+            }
+        }
+        Ok(())
+    }
 }
 
 impl VerifiedRuntime {
@@ -639,7 +955,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn verify_rejects_regular_files_where_trust_is_unsupported() {
         use std::fs;
