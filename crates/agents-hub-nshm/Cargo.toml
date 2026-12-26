@@ -10,7 +10,7 @@ publish = true
 description = "Opaque Native Shell (nsh) module boundary for agents-hub streaming, cancel and reclaim"
 categories = ["development-tools", "api-bindings"]
 keywords = ["nshm", "agents", "native-shell", "harness"]
-include = ["src/**", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
+include = ["src/**", "nsh-api/**", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
 
 [package.metadata.docs.rs]
 all-features = true
