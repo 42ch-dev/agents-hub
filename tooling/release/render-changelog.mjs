@@ -436,7 +436,9 @@ export function withCuratedBody(section, version, { body, date, keep = null, cor
 /**
  * Prepend the new version section to the committed file and drop the
  * `[Unreleased]` section (and, unless `preserve` keeps it, any section for the
- * same version). Every other section survives untouched. Pure.
+ * same version). Every other section survives untouched. A stable version with
+ * no `core` copy also folds the same-core prerelease sections into its body,
+ * oldest first, keeping those historical prerelease sections below. Pure.
  *
  * @param {string} existing Committed `CHANGELOG.md` ("" when there is none).
  * @param {string} version
@@ -454,10 +456,35 @@ export function renderRelease(existing, version, { section, body, date, header, 
   });
   const find = (label) =>
     label === null ? null : (sections.find((entry) => sectionLabel(entry) === label) ?? null);
+  const keep = preserve ? find(version) : null;
+  const parsed = parseVersion(version);
+  let curated = body;
+  if (parsed?.prerelease === null && core === null && !hasAuthoredBody(keep)) {
+    const prereleases = sections
+      .filter((entry) => {
+        const label = sectionLabel(entry);
+        const parsedLabel = label === null ? null : parseVersion(label);
+        return (
+          parsedLabel !== null &&
+          parsedLabel.prerelease !== null &&
+          parsedLabel.major === parsed.major &&
+          parsedLabel.minor === parsed.minor &&
+          parsedLabel.patch === parsed.patch
+        );
+      })
+      .reverse();
+    if (prereleases.length > 0) {
+      let folded = sectionBody(prereleases[0]);
+      for (const entry of prereleases.slice(1)) {
+        folded = mergeGenerated(folded, sectionBody(entry));
+      }
+      curated = body ? mergeGenerated(body, folded) : folded;
+    }
+  }
   const next = withCuratedBody(section ?? null, version, {
-    body,
+    body: curated,
     date,
-    keep: preserve ? find(version) : null,
+    keep,
     core: find(core),
   });
   const head = preamble.length > 0 ? preamble : (header?.trim() ?? "");

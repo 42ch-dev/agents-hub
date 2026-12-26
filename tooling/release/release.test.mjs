@@ -2148,6 +2148,249 @@ _No user-visible changes._
     assert.equal(rendered.includes("\n\n\n"), false);
     assert.equal(rendered.includes("### EmptyGroup"), false);
   });
+
+  it("folds a single same-core prerelease into a stable section with no new commits", () => {
+    const existing = `# Changelog
+
+## [Unreleased]
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### Breaking
+
+- Remove the legacy bridge.
+
+### agents-hub
+
+- Kernel change.
+
+### agents-hub-nshm
+
+- Shell change.
+
+### Dependencies
+
+- **deps:** Bump alpha-sdk from 1.0.0 to 1.1.0.
+`;
+    const rendered = renderRelease(existing, "0.4.0", {
+      section: null,
+      body: null,
+      date: "2026-12-26",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.4.0] - 2026-12-26
+
+### Breaking
+
+- Remove the legacy bridge.
+
+### agents-hub
+
+- Kernel change.
+
+### agents-hub-nshm
+
+- Shell change.
+
+### Dependencies
+
+- **deps:** Bump alpha-sdk from 1.0.0 to 1.1.0.
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### Breaking
+
+- Remove the legacy bridge.
+
+### agents-hub
+
+- Kernel change.
+
+### agents-hub-nshm
+
+- Shell change.
+
+### Dependencies
+
+- **deps:** Bump alpha-sdk from 1.0.0 to 1.1.0.
+`,
+    );
+    assert.equal(rendered.includes("_No user-visible changes._"), false);
+  });
+
+  it("folds multiple same-core prereleases oldest first and layers new post-rc entries by group", () => {
+    const existing = `# Changelog
+
+## [0.4.0-rc.2] - 2026-12-22
+
+### agents-hub
+
+- Newer kernel fix.
+
+### Breaking
+
+- Drop old config.
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### agents-hub
+
+- Older kernel fix.
+- Newer kernel fix.
+
+### agents-hub-nshm
+
+- Shell change.
+
+### Dependencies
+
+- **deps:** Bump alpha-sdk from 1.0.0 to 1.1.0.
+`;
+    const rendered = renderRelease(existing, "0.4.0", {
+      section: `## [0.4.0] - 2026-12-26
+
+### agents-hub
+
+- Post-rc2 kernel fix.
+- Newer kernel fix.
+
+### Breaking
+
+- Drop old config.
+
+### Documentation
+
+- Document the release flow.`,
+      body: null,
+      date: "2026-12-26",
+      header: "# Changelog",
+    });
+    const stable = rendered.slice(
+      rendered.indexOf("## [0.4.0]"),
+      rendered.indexOf("## [0.4.0-rc.2]"),
+    );
+    assert.equal(
+      stable,
+      `## [0.4.0] - 2026-12-26
+
+### agents-hub
+
+- Older kernel fix.
+- Newer kernel fix.
+- Post-rc2 kernel fix.
+
+### agents-hub-nshm
+
+- Shell change.
+
+### Dependencies
+
+- **deps:** Bump alpha-sdk from 1.0.0 to 1.1.0.
+
+### Breaking
+
+- Drop old config.
+
+### Documentation
+
+- Document the release flow.
+
+`,
+    );
+    const headings = stable.match(/^### .+$/gm) ?? [];
+    assert.equal(new Set(headings).size, headings.length);
+    for (const entry of [
+      "- Older kernel fix.",
+      "- Newer kernel fix.",
+      "- Post-rc2 kernel fix.",
+      "- Shell change.",
+      "- **deps:** Bump alpha-sdk from 1.0.0 to 1.1.0.",
+      "- Drop old config.",
+      "- Document the release flow.",
+    ]) {
+      assert.equal(stable.split(entry).length - 1, 1, entry);
+    }
+    assert.ok(stable.indexOf("- Older kernel fix.") < stable.indexOf("- Newer kernel fix."));
+    assert.ok(stable.indexOf("- Newer kernel fix.") < stable.indexOf("- Post-rc2 kernel fix."));
+    assert.match(rendered, /## \[0\.4\.0-rc\.2\] - 2026-12-22\n\n### agents-hub\n\n- Newer kernel fix\./);
+    assert.match(rendered, /## \[0\.4\.0-rc\.1\] - 2026-12-20\n\n### agents-hub\n\n- Older kernel fix\./);
+  });
+
+  it("extracts the folded stable notes and keeps the prerelease notes extractable", () => {
+    const root = createFixture();
+    const existing = `# Changelog
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### Breaking
+
+- Drop old config.
+
+### agents-hub
+
+- Kernel change.
+`;
+    const folded = renderRelease(existing, "0.4.0", {
+      section: null,
+      body: null,
+      date: "2026-12-26",
+      header: "# Changelog",
+    });
+    writeFileSync(join(root, "CHANGELOG.md"), folded);
+
+    const notes = run(root, "extract-changelog-notes.mjs", ["0.4.0"]);
+    assert.equal(notes.status, 0, notes.stderr);
+    assert.equal(
+      notes.stdout,
+      `### Breaking
+
+- Drop old config.
+
+### agents-hub
+
+- Kernel change.
+`,
+    );
+
+    const rcNotes = run(root, "extract-changelog-notes.mjs", ["0.4.0-rc.1"]);
+    assert.equal(rcNotes.status, 0, rcNotes.stderr);
+    assert.equal(rcNotes.stdout, notes.stdout);
+  });
+
+  it("never folds a different-core prerelease into the stable section", () => {
+    const existing = `# Changelog
+
+## [0.4.0-rc.1] - 2026-12-20
+
+### Added
+
+- Same core change.
+
+## [0.1.0-alpha.0] - 2026-01-01
+
+### Added
+
+- Ancient alpha change.
+`;
+    const rendered = renderRelease(existing, "0.4.0", {
+      section: null,
+      body: null,
+      date: "2026-12-26",
+      header: "# Changelog",
+    });
+    const stable = rendered.slice(0, rendered.indexOf("## [0.4.0-rc.1]"));
+    assert.match(stable, /- Same core change\./);
+    assert.doesNotMatch(stable, /Ancient alpha change/);
+    assert.match(
+      rendered,
+      /## \[0\.1\.0-alpha\.0\] - 2026-01-01\n\n### Added\n\n- Ancient alpha change\./,
+    );
+  });
 });
 
 /**
