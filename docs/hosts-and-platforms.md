@@ -31,10 +31,10 @@ which does not change its code-level support levels.
 | Host | Crate | Surface |
 |---|---|---|
 | Rust | `agents-hub` | Kernel contracts, manifest, pure-Rust discovery, executable trust, opaque runtime handles, supervision and reclaim proofs, host traits, and feature-gated drivers. |
-| Native Shell | `agents-hub-nshm` | Native Shell 0.10 module exposing only `AgentsHub` and `Session` over the kernel. Forwards individual driver features and `all-drivers`. |
+| Native Shell | `agents-hub-nshm` | Native Shell 0.11 module exposing only `AgentsHub` and `Session` over the kernel. Forwards individual driver features and `all-drivers`. |
 
 Choose `agents-hub` for Rust services, CLIs, and applications that embed the kernel
-in process. Choose `agents-hub-nshm` for Native Shell 0.10 apps that need a JavaScript
+in process. Choose `agents-hub-nshm` for Native Shell 0.11 apps that need a JavaScript
 boundary that hides commands, paths, process handles, and environment details. Both
 crates publish docs.rs metadata with `all-features` and `docsrs` doc-cfg annotations.
 
@@ -49,17 +49,17 @@ authoritative credential, environment, and host-auth policy.
 |---|---|---|
 | Linux (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. Pull-request CI runs Linux jobs on `ubuntu-latest`. |
 | macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. A dedicated off-PR macOS workflow runs on `macos-latest` for main pushes, the daily schedule, and manual dispatch. |
-| Windows | Compile and supervision verified off-PR; runtime unsupported | `.github/workflows/windows.yml` verifies `agents-hub` compilation and Win32 Job Object supervision/`Drop` reclaim on `windows-latest`. Windows ACL executable trust and runtime discovery remain fail-closed (`UNTRUSTED_FILE`); there is no PowerShell or `cmd` probe. |
+| Windows | Supported in code | NTFS DACL/SID executable trust, `PATHEXT`/`.cmd` discovery with validated batch invocation, and Win32 Job Object supervision with PID-list reclaim observation. A dedicated off-PR Windows workflow runs on `windows-latest` for main pushes, the daily schedule, and manual dispatch. |
 
 Pull-request CI runs on Ubuntu Linux only. The dedicated `.github/workflows/macos.yml`,
 `.github/workflows/windows.yml`, and `.github/workflows/nix.yml` workflows run off PR
 on pushes to `main`, the daily `schedule`, and `workflow_dispatch`: macOS tests
-`agents-hub` and `agents-hub-fixtures` on `macos-latest`, Windows checks all targets
-and features and runs library tests on `windows-latest`, and Nix validates the locked
-flake and dev shell on `ubuntu-latest`. The Windows lane proves compilation and
-Win32 Job Object supervision/`Drop` reclaim only. Windows ACL executable trust and
-runtime discovery remain fail-closed (`UNTRUSTED_FILE`) and are a future follow-up,
-so Windows runtime sessions are not supported yet.
+`agents-hub` and `agents-hub-fixtures` on `macos-latest`, Windows runs clippy, checks
+`agents-hub-nshm` and runs library plus explicit Windows integration tests
+(`handles_windows`, `discovery_windows`, and the Windows reclaim tests) on
+`windows-latest`, and Nix validates the locked flake and dev shell on `ubuntu-latest`.
+The Windows lane covers NTFS DACL executable trust, `PATHEXT`/`.cmd` discovery and
+Win32 Job Object supervision with PID-list reclaim observation.
 
 Discovery scans the merged caller `PATH` (or an explicit `ProbeEnv` `PATH` override)
 in pure Rust and applies cross-platform `PathEnrichment`: heuristic directories are
@@ -72,10 +72,16 @@ it. Heuristic candidates include home-managed tool directories, `VOLTA_HOME` or
 `extra_dirs`) and `AgentsHub::discover_with_options` (NSHM `hub.discover(options?)`)
 carry explicit overrides. Login-shell probing through
 `Discovery::run_with_login_shell` is an explicit opt-in. It probes `zsh`, `bash`, and
-`fish` with `/bin/sh` fallback in an isolated temporary `HOME`. Discovery runs no
-login shell by default and has no PowerShell or `cmd` probe. On Windows,
-executable ACL trust is not implemented, so verification refuses with
-`UNTRUSTED_FILE` rather than accepting an untrusted runtime.
+`fish` with `/bin/sh` fallback under the real `HOME` of the invoking user. Discovery
+runs no login shell by default and has no PowerShell or `cmd` probe. On Windows,
+bare command names resolve through case-insensitive `PATHEXT` extensions (`.exe`
+first; default `.COM;.EXE;.BAT;.CMD`), `.cmd`/`.bat` programs are invoked through a
+validated batch path that rejects `cmd.exe` metacharacters and quoting hazards with
+`INVALID_INPUT` without echoing argv, and executable trust validates the file's NTFS
+owner and DACL instead of Unix mode bits: the owner must be the current user,
+`SYSTEM`, `Administrators`, or `TrustedInstaller`, and write-capable ACEs may name
+only those trusted SIDs; one canonical file is verified without following shebang
+lines.
 
 ### Optional Nix container-mode tooling
 
@@ -106,7 +112,7 @@ refusal](concepts-and-security.md#host-owned-authentication-and-sanitized-refusa
 
 ## Desktop workbench
 
-[`apps/workbench`](../apps/workbench/README.md) is the Native Shell 0.10 desktop
+[`apps/workbench`](../apps/workbench/README.md) is the Native Shell 0.11 desktop
 acceptance app `dev.42ch.agents-hub.workbench` (manifest name `agents-hub-workbench`).
 It discovers runtimes, inspects profile bindings, probes runtimes, and runs Agentic,
 PureReasoning, and StructuredShot sessions with streaming frames, refusal views, and
@@ -139,8 +145,11 @@ omit `provider` when the catalog is `host_managed`-only or marks that provider
 driver adjudicates the model/provider pair. `api` and `baseUrl` inputs still
 require `customizable && customize()`. It displays a
 binding selector when more than one binding owns the active profile, per-binding
-`hostAuth` badges, the `PermissionMode::Default` (`default`) policy option alongside
-`denyAll` (default) and `allowAll`, and `outcome.usage` summaries. Sessions pass an
+`hostAuth` badges, the `PermissionMode` selector (`none` / `denyAll` default /
+`default` / `allowAll` / `interactive`), HITL approval prompts, multimodal
+attachments, resume token + Resume, `SandboxPolicy`/`instructions`/`maxTurns`,
+mid-turn `steer()`, `Plan`/structured `tool_call_update`/rich `UsageView` rendering,
+sanitized discovery failure reasons, and `outcome.usage` summaries. Sessions pass an
 explicit `timeoutMs` of `30_000` and have no request-level deadline field.
 Inspection resolves a binding row via `bindingForProfile` for the profile: an
 explicitly selected binding is used only when it is among the profile's binding
@@ -224,8 +233,8 @@ warm across runs (`nsh` target directories and `~/.cache/nsh`) keyed by toolchai
 | Crate | Publishable | Role |
 |---|---|---|
 | `crates/agents-hub` | yes | Kernel contracts, manifest, pure-Rust discovery, trust verification, supervision, reclaim proofs, drivers, and examples. |
-| `crates/agents-hub-nshm` | yes | Opaque Native Shell 0.10 boundary over `agents-hub`. |
-| `crates/agents-hub-dev` | no (`publish = false`) | Development-only `DevAgentsHub` and `DevSession`, Mock fixtures, and optional loopback wrapping. |
+| `crates/agents-hub-nshm` | yes | Opaque Native Shell 0.11 boundary over `agents-hub`. |
+| `crates/agents-hub-dev` | no (`publish = false`) | Development-only `DevAgentsHub` and `DevSession`, Mock fixtures, and optional loopback wrapping. Its `supervise` module re-includes `crates/agents-hub/src/supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows) through `#[path]` attributes. |
 | `crates/agents-hub-fixtures` | no (`publish = false`) | Deterministic fixture binaries and fixture-driven driver tests. |
 | `crates/agents-hub-conformance` | no (`publish = false`) | Black-box conformance suite and real-binary matrix runner. |
 | `crates/agents-hub-loopback` | no (`publish = false`) | Test-only deterministic OpenAI and Anthropic loopback fixture crate. |
@@ -244,12 +253,13 @@ through public extension points such as `Driver`, `AgentsHub::with_drivers`,
 - [`examples/mind-viewer-pure-reasoning`](../examples/mind-viewer-pure-reasoning/README.md): Native Shell PureReasoning prototype.
 - [`examples/mstar-factory-desktop`](../examples/mstar-factory-desktop/README.md): Native Shell probe, session, `mcpServers` wiring, and reclaim prototype.
 - `fixtures/agents-hub-consumer`: Native Shell boundary consumer tests.
-- [`apps/workbench`](../apps/workbench/README.md): Native Shell 0.10 desktop workbench.
+- [`apps/workbench`](../apps/workbench/README.md): Native Shell 0.11 desktop workbench.
 
 ## Known limitations and roadmap
 
-- **Local-only testing crate:** Native Shell testing helpers live in the non-published workspace crate `crates/agents-hub-dev` (`publish = false`); no standalone testing crate is published to crates.io.
+- **Local-only testing crate:** Native Shell testing helpers live in the non-published workspace crate `crates/agents-hub-dev` (`publish = false`); no standalone testing crate is published to crates.io. Its `supervise` module re-includes `crates/agents-hub/src/supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows) through `#[path]` attributes.
 - **Optional Nix container tooling:** `flake.lock` is committed and the off-PR `nix.yml` workflow validates it; `nix develop` provides pinned Rust/Node development tooling (not the harness CLIs) and remains optional tooling outside PR CI. This does not affect crate publishing.
-- **Windows runtime:** compilation and Win32 Job Object supervision/`Drop` reclaim are verified off-PR, but runtime sessions remain unsupported because ACL executable trust and discovery fail closed with `UNTRUSTED_FILE`.
+- **Windows runtime:** supported in code and verified off-PR on `windows-latest` (NTFS DACL/SID executable trust, `PATHEXT`/`.cmd` discovery with validated batch invocation, and Win32 Job Object supervision with PID-list reclaim observation). There is no PowerShell or `cmd` login-shell probe.
+- **Unix process-group scope:** reclaim observes and signals the supervised process group; a descendant that calls `setsid()` escapes that group and is not observed by the group-scoped ladder.
 - **Dated verification:** installed-host observations and limits are recorded per date in [CHANGELOG.md](../CHANGELOG.md) rather than generalized as current guarantees.
 - **Terminal UI:** There is no PTY or TUI transport.

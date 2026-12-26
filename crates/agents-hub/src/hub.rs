@@ -196,7 +196,7 @@ impl AgentsHub {
     ///
     /// # Errors
     /// Returns `INVALID_INPUT` for an invalid or conflicting specification,
-    /// `NOT_INSTALLED` or `PROBE_FAILED` when login-`PATH` resolution fails, and
+    /// `NOT_INSTALLED` or `PROBE_FAILED` when pure-Rust `PATH` discovery fails, and
     /// `UNTRUSTED_FILE` when the program or its shebang chain is not trusted.
     pub async fn register_acp_agent(
         &self,
@@ -286,14 +286,14 @@ impl AgentsHub {
                     return Err(refusal(
                         Refusal::NotInstalled,
                         &spec.id,
-                        "program is not installed on the login PATH",
+                        "program is not installed on the PATH",
                     ));
                 }
                 Some(Discovered::ProbeFailed(_)) => {
                     return Err(refusal(
                         Refusal::ProbeFailed,
                         &spec.id,
-                        "login PATH resolution probe failed",
+                        "PATH discovery probe failed",
                     ));
                 }
                 Some(Discovered::UntrustedFile(_)) => {
@@ -307,7 +307,7 @@ impl AgentsHub {
                     return Err(refusal(
                         Refusal::ProbeFailed,
                         &spec.id,
-                        "login PATH resolution produced no verdict",
+                        "PATH discovery produced no verdict",
                     ));
                 }
             }

@@ -13,7 +13,7 @@ never from internal process ceremony or speculative defensive checks. That prior
 shapes three defaults:
 
 - **Caller environment inheritance.** Driver children inherit the caller environment like ordinary OS processes. Adding a new harness or environment variable requires no kernel allowlist change, and you control isolation through the environment you launch with.
-- **Pure-Rust `PATH` discovery.** Discovery scans `PATH` in Rust without spawning a login shell. You can opt into isolated login-shell probing explicitly when you need it.
+- **Pure-Rust `PATH` discovery.** Discovery scans `PATH` in Rust without spawning a login shell. You can opt into a login-shell probe explicitly when you need it.
 - **Default drivers out of the box.** `agents-hub` enables `all-drivers` by default so a first session can run immediately. Use `default-features = false` for a slim kernel-only build. When a feature is disabled, the refusal names the Cargo feature that provides the driver.
 
 Public request and manifest types are constructible without private-module access.
@@ -92,25 +92,47 @@ name resolved on `PATH` or a trust-verified absolute executable path. `http` and
 
 ## Permission modes
 
-`PermissionMode` is a closed enum with `DenyAll`, `AllowAll`, and `Default`.
+`PermissionMode` is a closed enum with `DenyAll`, `AllowAll`, `Default`, and `Interactive`.
 `DenyAll` is the Rust default, and an omitted Native Shell `permissionMode` also means
-`DenyAll`. Native Shell accepts the strings `"denyAll"`, `"allowAll"`, and `"default"`.
-There are no JavaScript permission callbacks.
+`DenyAll`. Native Shell accepts the strings `"denyAll"`, `"allowAll"`, `"default"`, and
+`"interactive"`. Static modes use no JavaScript permission callback; `Interactive`
+routes each request to the session's `ApprovalHandler` (Rust) or `onApproval`
+callback (Native Shell).
 
 - **`DenyAll`.** Rejects permission requests the driver routes and never widens what the harness already allows.
 - **`AllowAll`.** Accepts permission requests the driver routes. On an `agentic` session it requires declared `permission_policy` support (`acp`, `claude`, and `codex`). Any other driver refuses `UNSUPPORTED` before spawning a session process.
 - **`Default`.** Accepted by every driver, with driver-family behavior described below. It never promises to widen permissions.
+- **`Interactive`.** Routes every permission request the driver routes to the session's `ApprovalHandler` (Rust) or `onApproval` callback (Native Shell), which returns an `ApprovalDecision` / `ApprovalDecisionView`. It is fail-closed: a missing handler, a handler error, a timeout, or a `Cancel` decision denies or cancels the request and never allows it. On an `agentic` session it requires declared `permission_policy` support (`acp`, `claude`, and `codex`); any other driver refuses `UNSUPPORTED` before spawning a session process.
 
 Driver-specific behavior:
 
 - **ACP** selects an option by kind. `DenyAll` and `Default` prefer `reject_once` and then `reject_always`. `AllowAll` prefers `allow_once` and then `allow_always`. When no matching option kind is offered, ACP responds `Cancelled`, so `Default` fails closed.
 - **Claude** routes tool permission requests: `AllowAll` allows requests, while `DenyAll` and `Default` deny them with the session permission policy reason.
-- **Codex** sets `AskForApproval::Never` for `DenyAll` and `AskForApproval::OnRequest` for `Default` and `AllowAll` at thread start and resume, and sets `ApprovalsReviewer::User` on thread start, resume and structured-shot turn start so host `auto_review` configuration cannot widen the client policy. It answers command-execution, file-change, apply-patch, and exec-command approval requests. Only `AllowAll` accepts requests; `Default` declines or denies them. This setting is request-only and does not override an existing `danger-full-access` configuration. Unsupported server requests receive fixed safe responses or errors.
+- **Codex** sets `AskForApproval::Never` for `DenyAll` and `AskForApproval::OnRequest` for `Default`, `AllowAll`, and `Interactive` at thread start and resume, and sets `ApprovalsReviewer::User` on thread start, resume and structured-shot turn start so host `auto_review` configuration cannot widen the client policy. Under `DenyAll` with no explicit `SandboxPolicy`, it also pins a read-only sandbox so a host write sandbox is not inherited; an explicit `SandboxPolicy` maps to Codex's read-only, workspace-write, or danger-full-access sandbox. It answers command-execution, file-change, apply-patch, and exec-command approval requests: `AllowAll` accepts requests, `Interactive` asks the approval handler, and `Default` declines or denies them. Unsupported server requests receive fixed safe responses or errors.
 - **Drivers without permission routing** are `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`. Their `permission_policy` level is unsupported. `AllowAll` is refused on `agentic`, while `DenyAll` and `Default` are accepted. Under `Default`, these drivers preserve the host or SDK default behavior.
 
+### Interactive approvals
+
+Rust `ApprovalRequest { id, kind, title, detail, options }` carries `ApprovalKind`
+values `ToolCall`, `CommandExecution`, `FileChange`, `Permissions`, `UserInput`,
+and `Other`; each `ApprovalOption` carries `id`, `label`, and `decision`
+(`AllowOnce`, `AllowAlways`, `DenyOnce`, `DenyAlways`, `Cancel`, or
+`UserInput { text }`). Native Shell projects `ApprovalRequestView`,
+`ApprovalOptionView`, `ApprovalDecisionView` (`allow_once`, `allow_always`,
+`deny_once`, `deny_always`, `cancel`, `user_input { text }`), and
+`ApprovalKindView`. `session.turn(request, onFrame?, onApproval?)` and
+`hub.runOnce(runtime, contract, request, onFrame?, onApproval?)` accept the
+optional `onApproval` callback, which may return a decision or a Promise of one.
+The NSHM bridge pumps approval requests on the engine thread through
+`Callback::call_async` while frames continue; a missing callback returns
+`CANCELLED` (`approval callback unavailable`) and a callback timeout (session
+`timeoutMs` or a 300-second default) returns `TIMEOUT` (`approval callback timed
+out`), both fail-closed.
+
 `permissionMode` is an `agentic`-only override. On `pure_reasoning` and
-`structured_shot` sessions, `AllowAll`, `resume`, and non-empty `mcpServers` return
-`INVALID_INPUT`, while `DenyAll` and `Default` are accepted.
+`structured_shot` sessions, `AllowAll`, `Interactive`, `resume`, `instructions`,
+`maxTurns`, and non-empty `mcpServers` return `INVALID_INPUT`, while `DenyAll`
+and `Default` are accepted.
 
 ## Session profiles and support levels
 
@@ -150,10 +172,10 @@ and `omp-structured-shot`, and `ProtocolUnsupported` for every other built-in dr
 `ModelSelection` is also separate from core capabilities. `acp`, `claude`, `codex`,
 `dsh`, `omp-structured-shot`, and `pi-rpc` report `supports_model_selection() == true`,
 while `omp-rpc` reports `false`. A `Some` provider override additionally requires
-`supports_model_provider()`, which `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`
+`supports_model_provider()`, which `acp`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`
 report. `ModelSelection` also carries optional `reasoning_effort` and `service_tier`
 overrides (`with_reasoning_effort`, `with_service_tier`): `supports_reasoning_effort()`
-is true for `acp`, `claude`, `codex`, `dsh`, and `omp-structured-shot`, while
+is true for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`, while
 `supports_service_tier()` is true for `codex` only; unsupported overrides return
 `UNSUPPORTED`, and values failing `safe_catalog_name` return `INVALID_INPUT`. Both
 flags are exposed on `ProfileBindingAdaptation` and `ProfileBindingView` as
@@ -250,20 +272,28 @@ session after a refusal still returns a `ReclaimProof`.
 
 ## Session options and the single deadline
 
-Rust `SessionOptions` exposes `profile`, `binding`, `permission_mode`, `cwd`,
+Rust `SessionOptions` exposes `profile`, `binding`, `permission_mode`,
+`approval_handler`, `sandbox_policy`, `instructions`, `max_turns`, `env`, `cwd`,
 `timeout`, `model`, `resume`, and `mcp_servers`, with builders
 `SessionOptions::new(cwd)`, `with_profile`, `with_binding`, `with_permission_mode`,
-`with_cwd`, `with_timeout`, `with_model`, `with_resume`, and `with_mcp_servers`.
+`with_approval_handler`, `with_sandbox_policy`, `with_instructions`,
+`with_max_turns`, `with_env`, `with_cwd`, `with_timeout`, `with_model`,
+`with_resume`, and `with_mcp_servers`.
 Native Shell `ContractView` has `profile`, `binding`, `permissionMode`, `cwd`,
-`timeoutMs`, `model`, `resume`, and `mcpServers`
-(`mcp_servers: Option<Vec<McpServerView>>` in the Rust view struct).
+`timeoutMs`, `model`, `resume`, `mcpServers`, `sandboxPolicy`, `instructions`,
+`maxTurns`, and `env` (`mcp_servers: Option<Vec<McpServerView>>` and
+`env: Option<Vec<EnvVarView>>` in the Rust view struct; `EnvVarView` carries
+`key` and `value`).
 
 - **Working directory.** `open_session` replaces an empty `options.cwd` with `hub.cwd()` and then canonicalizes it. A missing path or non-directory returns `INVALID_INPUT`.
 - **Single turn deadline.** `SessionOptions.timeout` (Native Shell `timeoutMs`) is the only whole-turn deadline. Shared admission and the session timeout wrapper enforce it once for hub calls and direct `Driver::open` calls. Zero or unrepresentable timeouts return `INVALID_INPUT`. Any positive `Duration` is accepted with no fixed upper cap, and Native Shell `timeoutMs` must be positive and representable.
 - **StructuredShot timeout.** `StructuredShotTask` and `TurnRequestView` have no per-task deadline field. A `structured_shot` turn uses the session timeout when set and runs without a deadline when unset. Drivers keep only protocol-step budgets for handshake, cancellation, reclaim, and close.
 - **Validated open.** `Driver::open` is the public validated open entry. Custom `Driver` implementations call `open_bounded(driver, options, raw)` from inside their `open` implementation to run shared admission and apply the session timeout wrapper.
 - **Model override.** `ModelSelection` (built with `ModelSelection::new(model_id)` plus `with_provider`, `with_reasoning_effort`, and `with_service_tier`) is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()`, and a `Some(provider)` requires `supports_model_provider()`; optional `reasoning_effort`/`service_tier` require `supports_reasoning_effort()`/`supports_service_tier()`. An unsafe value fails `safe_catalog_name` and returns `INVALID_INPUT`, and an unsupported model, provider, effort or tier override returns `UNSUPPORTED` before spawn. Provider overrides do not require a catalog or a customizable catalog: pass a real provider ID when known, never pass `"host_managed"`, and omit `provider` for a `host_managed`-only catalog or when using the runtime default provider (or omit `model` for the runtime default).
-- **Failure channel and outcomes.** A turn that exceeds its bound is cancelled and reclaimed, then returns `TIMEOUT`. Failures arrive as `Result::Err(Refused)` in Rust and as a rejected Promise carrying `error.code` and `error.message` in Native Shell. Successful turns return `TurnOutcome { stop, usage }` with `StopReason` values `EndTurn`, `MaxTurns`, or `Cancelled` and optional `Usage { input_tokens, output_tokens }`. Native Shell `TurnOutcomeView` exposes `stop.reason` and optional `usage`.
+- **Sandbox policy.** `SessionOptions.sandbox_policy` (Native Shell `ContractView.sandboxPolicy`, `SandboxPolicyView` values `host_default`, `read_only`, `workspace_write`, `full_access`) defaults to `HostDefault`, which leaves the host configuration untouched. Drivers map an explicit policy honestly onto native sandbox controls or refuse when they cannot enforce it; Codex maps `ReadOnly`, `WorkspaceWrite`, and `FullAccess` to its read-only, workspace-write, and danger-full-access sandboxes.
+- **Agentic instructions and turn bound.** `SessionOptions.instructions` (Native Shell `ContractView.instructions`) and `SessionOptions.max_turns` (Native Shell `ContractView.maxTurns`, a positive integer) are admitted only on `agentic` sessions and return `INVALID_INPUT` on non-agentic profiles. Turn-level `TurnRequestView.instructions` stays reserved for `pure_reasoning` and `structured_shot`.
+- **Environment overlay.** `SessionOptions.env` (Native Shell `ContractView.env`, `EnvVarView { key, value }`) overlays additional environment variables on the inherited caller environment for an agentic session; values are redacted from `Debug` output and never cross back through views or refusals. `McpServerView` and `McpTransport::Http`/`Sse` also accept `headerEnvKeys`/`header_env_keys` naming hub-process environment variables sent as HTTP headers at spawn (`_` becomes `-`), carrying names only.
+- **Failure channel and outcomes.** A turn that exceeds its bound is cancelled and reclaimed, then returns `TIMEOUT`. Failures arrive as `Result::Err(Refused)` in Rust and as a rejected Promise carrying `error.code` and `error.message` in Native Shell. Successful turns return `TurnOutcome { stop, usage }` with `StopReason` values `EndTurn`, `MaxTurns`, or `Cancelled` and optional `Usage { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, context_window_used, context_window_size }`. Native Shell `TurnOutcomeView` exposes `stop.reason` and optional `usage` (`UsageView` with `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`, `costUsd`, `contextWindowUsed`, `contextWindowSize`).
 
 For the Codex catalog recipe, `codex_model_list` calls `modelProvider/list` after
 `initialize` and then paginated `model/list` for default and additional configured
@@ -272,9 +302,9 @@ providers. A `-32601` response falls back once to `config/read`, using
 
 ## Discovery and executable trust
 
-- **Pure-Rust `PATH` scan.** `Discovery::run`, `hub.discover(&env)`, and `hub.discover_default()` scan the merged caller `PATH` (or `ProbeEnv.env["PATH"]` when you supply one) without spawning a shell. Heuristic `PathEnrichment` directories are appended after the caller's `PATH`, while explicit `extra_dirs` are prepended before it. Candidates include `/usr/local/bin` and `/usr/local/sbin` on Linux and macOS, home-managed tool directories, `VOLTA_HOME` or `NVM_DIR` paths, Nix profile directories (`~/.nix-profile/bin`, `~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`, `/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS `/etc/paths` plus sorted `/etc/paths.d/*` entries. `DiscoveryOptions` (`login_shell`, `extra_dirs`) and `AgentsHub::discover_with_options` (NSHM `hub.discover({ loginShell?, extraDirs? })`) carry explicit overrides; `ProbeEnv::current()` captures process identity, `HOME`, `SHELL`, and discovery variables.
-- **Login-shell opt-in.** `Discovery::run_with_login_shell(&manifest, &env, hub.registry())` probes `zsh`, `bash`, and `fish` with `/bin/sh` fallback in an isolated temporary `HOME`. It quotes paths and uses fish `set -gx PATH` syntax. It does not probe PowerShell or `cmd`.
-- **Executable trust.** Before issuing a runtime handle, discovery verifies each candidate's canonical identity, owner and permission trust, and bounded shebang chain. Chains allow at most four files and 4096-byte shebang lines, trim `\r` from CRLF lines, and require an absolute interpreter path. World-writable mode `0o002` files are rejected, while a user-private-group `0o020` file is not treated as world-writable. Trust is revalidated before launch. Failures return `UNTRUSTED_FILE` and appear in the `untrusted` bucket.
+- **Pure-Rust `PATH` scan.** `Discovery::run`, `hub.discover(&env)`, and `hub.discover_default()` scan the merged caller `PATH` (or `ProbeEnv.env["PATH"]` when you supply one) without spawning a shell. Heuristic `PathEnrichment` directories are appended after the caller's `PATH`, while explicit `extra_dirs` are prepended before it. Candidates include `/usr/local/bin` and `/usr/local/sbin` on Linux and macOS, home-managed tool directories, `VOLTA_HOME` or `NVM_DIR` paths, Nix profile directories (`~/.nix-profile/bin`, `~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`, `/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS `/etc/paths` plus sorted `/etc/paths.d/*` entries. On Windows, bare command names are resolved through case-insensitive `PATHEXT` extensions (`.exe` first; default `.COM;.EXE;.BAT;.CMD`), and `.cmd`/`.bat` candidates are invoked through a validated batch path that rejects `cmd.exe` metacharacters and quoting hazards with `INVALID_INPUT` without echoing argv. `DiscoveryOptions` (`login_shell`, `extra_dirs`) and `AgentsHub::discover_with_options` (NSHM `hub.discover({ loginShell?, extraDirs? })`) carry explicit overrides; `ProbeEnv::current()` captures process identity, `HOME`, `SHELL`, and discovery variables.
+- **Login-shell opt-in.** `Discovery::run_with_login_shell(&manifest, &env, hub.registry())` probes `zsh`, `bash`, and `fish` with `/bin/sh` fallback under the real `HOME` of the invoking user. It quotes paths and uses fish `set -gx PATH` syntax. It does not probe PowerShell or `cmd`.
+- **Executable trust.** Before issuing a runtime handle, discovery verifies each candidate's canonical identity, owner and permission trust, and bounded shebang chain. Chains allow at most four files and 4096-byte shebang lines, trim `\r` from CRLF lines, and require an absolute interpreter path. World-writable mode `0o002` files are rejected, while a user-private-group `0o020` file is not treated as world-writable. On Windows, trust validates the candidate's NTFS owner and DACL instead: the owner must be the current user, `SYSTEM`, `Administrators`, or `TrustedInstaller`, and write-capable ACEs may name only those trusted SIDs; one canonical file is verified without following shebang lines. Trust is revalidated before launch. Failures return `UNTRUSTED_FILE` and appear in the `untrusted` bucket.
 - **Sealed launch arguments.** Each driver owns its sealed arguments and composes launch arguments once as `sealed_args ++ binding_extra_args`. Admission rejects a binding extra that names a sealed option in `--flag value` or `--flag=value` form with `INVALID_INPUT`. A driver without passthrough support refuses extras with `UNSUPPORTED`. This protects seals such as `pi-rpc` `--mode rpc --no-session`, DSH `--profile sdk`, and the headless `omp` flags.
 
 ### Production and development boundaries
@@ -289,26 +319,34 @@ only its `schema.json` and `overlay.yml` (`0600`) plus the probe working directo
 
 Development Mock, loopback, and fixture behavior lives in the non-published
 `crates/agents-hub-dev` crate (`publish = false`) and uses only public kernel
-extension points. The workbench's `apps/workbench/scripts/loopback-server.ts` helper
+extension points. Its `supervise` module re-includes the kernel's
+`supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows)
+sources through `#[path]` attributes so development fixtures compile the same
+reclaim implementation rather than a copy. The workbench's
+`apps/workbench/scripts/loopback-server.ts` helper
 binds `127.0.0.1` only and is not linked into any published crate. Debug and release
 builds of a production driver therefore behave the same.
 
 ## Frames, payload fidelity and the opaque boundary
 
-- **Frame stream.** `Session::turn(&self, request, sink)` streams ordered `TurnFrame` values: `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output }`, and `Status { message }`. `FrameSink` requires `Send` and is implemented for `()`, `Vec<TurnFrame>`, `FnMut(TurnFrame) -> Result<(), Refused> + Send`, `Mutex<Vec<TurnFrame>>`, and `Arc<Mutex<Vec<TurnFrame>>>`. Native Shell `session.turn(request, onFrame?)` takes an optional callback and delivers frames in order with a per-turn monotonic `seq`.
-- **Payload fidelity.** Model text, thought text, structured-shot data, tool names, and tool inputs and outputs pass through faithfully. The Native Shell mapper validates opaque metadata and tool-name character sets, but it does not rewrite model text or tool paths. A valid JSON escape, `api_key` text, or a large text payload is not converted into a failed status.
-- **Turn requests.** `TurnRequest` is `#[non_exhaustive]` with `Agentic { prompt }`, `PureReasoning(PureReasoning)`, and `StructuredShot(StructuredShotTask)` variants. Build a StructuredShot request with `StructuredShotTask::new(prompt, output_schema)` and `with_prompt`, `with_output_schema`, or `with_instructions`. Native Shell `TurnRequestView` has optional `profile`, optional `consent`, required `prompt`, optional `outputSchema`, and optional `instructions`. An omitted `profile` means the session's bound profile, and a conflicting profile returns `INVALID_INPUT`. `profile: "pure_reasoning"` requires `consent`, and `structured_shot` requires `outputSchema`. Optional `instructions` applies to `pure_reasoning` and `structured_shot` turns and is rejected with `INVALID_INPUT` on `agentic`: `omp-structured-shot` and `claude` pass it as the sealed `--system-prompt` argument for each ephemeral process, and `codex` starts an ephemeral per-turn thread with `developer_instructions`. Codex maps JSON-RPC `-32602` structured-schema rejections to `INVALID_INPUT`; portable schemas use the strict-object subset (`type: "object"`, `additionalProperties: false`, all properties in `required`, nullable `["<type>", "null"]`, no `oneOf` + `const`). Omitted `instructions` on `pure_reasoning` sends an empty wire string; the eight-step prelude seal is unchanged.
+- **Frame stream.** `Session::turn(&self, request, sink)` streams ordered `TurnFrame` values: `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output, status, is_error, exit_code, diff }`, `Status { message }`, and `Plan { text }`. `status` is an optional `ToolCallStatus` (`Pending`, `Running`, `Completed`, `Failed`); `is_error`, `exit_code`, and `diff` are optional structured details. `FrameSink` requires `Send` and is implemented for `()`, `Vec<TurnFrame>`, `FnMut(TurnFrame) -> Result<(), Refused> + Send`, `Mutex<Vec<TurnFrame>>`, and `Arc<Mutex<Vec<TurnFrame>>>`. Native Shell `session.turn(request, onFrame?, onApproval?)` takes optional frame and approval callbacks and delivers frames in order with a per-turn monotonic `seq`.
+- **Payload fidelity.** Model text, thought text, structured-shot data, tool names, and tool inputs and outputs pass through faithfully. The Native Shell mapper validates opaque metadata and tool-name character sets, but it does not rewrite model text or tool paths. A valid JSON escape, `api_key` text, or a large text payload is not converted into a failed status. Frames are never silently truncated or rewritten: one explicit per-turn memory guard (`MAX_BYTES_PER_TURN = 64 MiB`) returns a clear `PROTOCOL_ERROR` refusal when exceeded, and `Plan` text is bounded only to the 64 KiB metadata byte limit.
+- **Turn requests.** `TurnRequest` is `#[non_exhaustive]` with `Agentic { prompt }`, `Multimodal { content: Vec<ContentBlock> }`, `PureReasoning(PureReasoning)`, and `StructuredShot(StructuredShotTask)` variants; build plain or multimodal agentic requests with `TurnRequest::agentic(prompt)` or `TurnRequest::multimodal(blocks)`. `ContentBlock` is `Text { text }`, `ImageBase64 { media_type, data }`, `ImagePath { path }`, or `FileRef { path, mime_type }`. Build a StructuredShot request with `StructuredShotTask::new(prompt, output_schema)` and `with_prompt`, `with_output_schema`, or `with_instructions`. Native Shell `TurnRequestView` has optional `profile`, optional `consent`, required `prompt`, optional `outputSchema`, optional `instructions`, and optional `attachments` (`ContentBlockView[]`: `{ type: "text", text }`, `{ type: "image_base64", mediaType, data }`, `{ type: "image_path", path }`, `{ type: "file_ref", path, mimeType? }`). An omitted `profile` means the session's bound profile, and a conflicting profile returns `INVALID_INPUT`. `profile: "pure_reasoning"` requires `consent`, and `structured_shot` requires `outputSchema`. Non-empty `attachments` are accepted on `agentic` turns only and map to `TurnRequest::Multimodal`; non-agentic profiles return `INVALID_INPUT`. Optional `instructions` applies to `pure_reasoning` and `structured_shot` turns and is rejected with `INVALID_INPUT` on `agentic`: `omp-structured-shot` and `claude` pass it as the sealed `--system-prompt` argument for each ephemeral process, and `codex` starts an ephemeral per-turn thread with `developer_instructions`. Codex maps JSON-RPC `-32602` structured-schema rejections to `INVALID_INPUT`; portable schemas use the strict-object subset (`type: "object"`, `additionalProperties: false`, all properties in `required`, nullable `["<type>", "null"]`, no `oneOf` + `const`). Omitted `instructions` on `pure_reasoning` sends an empty wire string; the eight-step prelude seal is unchanged.
 - **Opaque boundary.** Native Shell exposes only the `AgentsHub` and `Session` classes plus opaque `RuntimeView { handle, entry }` values. Manifests and views reject fields such as `command`, `shell`, `path`, `exec`, `spawn`, `environ`, `credential`, and `pid`. Runtime tokens are lowercase 32-hex strings with an `rt_` prefix, minted by the kernel registry. An unissued handle returns `UNKNOWN_RUNTIME`.
-- **Refusals.** `Refusal` is a `SCREAMING_SNAKE_CASE` enum exposed as Native Shell `RefusalCode` (including `HANDLE_CLOSED`). `Refused { code, message, source, prompt_dispatched }` pairs a stable code with sanitized caller-facing detail and records whether prompt bytes had already been written or sent (`promptDispatched` on Native Shell `RefusalView`); preflight, admission, seal and spawn refusals are `false`. `Refusal::ALL`, `Refusal::as_str`, `Refusal::parse`, and `AgentsHub.refusalCodes()` expose the full vocabulary.
+- **Refusals.** `Refusal` is a `SCREAMING_SNAKE_CASE` enum exposed as Native Shell `RefusalCode` (including `HANDLE_CLOSED`). `Refused { code, message, source, prompt_dispatched }` pairs a stable code with sanitized caller-facing detail and records whether prompt bytes had already been written or sent (`promptDispatched` on Native Shell `RefusalView`); preflight, admission, seal and spawn refusals are `false`. `Refusal` also carries actionable upstream codes `RATE_LIMITED`, `QUOTA_EXCEEDED`, `MODEL_NOT_FOUND`, and `CONTEXT_OVERFLOW`, classified from a bounded (`MAX_UPSTREAM_RAW_CHARS = 1024`) sanitized upstream error summary without echoing raw text. `Refusal::ALL`, `Refusal::as_str`, `Refusal::parse`, and `AgentsHub.refusalCodes()` expose the full vocabulary.
 - **Tolerant refusal parsing.** `AgentsHub.parseRefusal(error)` (and the module-level `parseRefusal`) reads `{ code, message, promptDispatched }` from a thrown value without throwing. It returns `null` for plain JavaScript `Error` objects, non-objects, missing or non-string `code` or `message` fields, and unknown refusal codes, and defaults `promptDispatched` to `false` when absent.
 
 ## Supervision, cancellation and reclaim
 
-Driver child processes run in supervised process groups. `cancel()` is cooperative,
-and a turn timeout or session close runs a bounded termination ladder with `SIGKILL`
-escalation when needed.
+Driver child processes run in supervised process groups on Unix and in a Win32
+Job Object on Windows. `cancel()` is cooperative, and a turn timeout or session
+close runs a bounded termination ladder with `SIGKILL` escalation when needed;
+on Windows the job is terminated (`TerminateJobObject`) and the reclaim proof
+reports real observations from the job's PID list. On Unix, reclaim is
+process-group scoped: a descendant that calls `setsid()` leaves the supervised
+process group and is not observed or signalled by the group-scoped ladder.
 
-- `session.close().await` returns `ReclaimProof` (Native Shell `ReclaimProofView`). Inspect `reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()` instead of assuming cleanup succeeded. `Cleanup` is `Done`, `Failed`, `Skipped`, or `NotNeeded` (`not_needed` when a lazy driver never spawned a process, which still classifies as `Reclaimed`). `class()` returns `Reclaimed`, `Cancelled`, `Timeout`, `DescendantsAlive`, or `Unverified`. Native Shell `FrameView` adds `"plan"` (`seq`, payload-faithful `text` bounded only to the metadata byte limit), `Session.id()`/`capabilities()` expose the opaque handle and measured narrowed capabilities, and disposed hub or session calls reject with `HANDLE_CLOSED`.
+- `session.close().await` returns `ReclaimProof` (Native Shell `ReclaimProofView`). Inspect `reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()` instead of assuming cleanup succeeded. `Cleanup` is `Done`, `Failed`, `Skipped`, or `NotNeeded` (`not_needed` when a lazy driver never spawned a process, which still classifies as `Reclaimed`). `class()` returns `Reclaimed`, `Cancelled`, `Timeout`, `DescendantsAlive`, or `Unverified`. Native Shell `FrameView` adds `"plan"` (`seq`, payload-faithful `text` bounded only to the metadata byte limit) and structured `tool_call_update` fields (`status`, `isError`, `exitCode`, `diff`), `Session.id()`/`capabilities()` expose the opaque handle and measured narrowed capabilities, and disposed hub or session calls reject with `HANDLE_CLOSED`.
 - A synchronous `Drop` safety net on `ProcessTree` and `TreeGuard` sends `killpg(pgid, SIGKILL)` (or the platform equivalent) when a tree was not reclaimed. It covers early returns, panics, and JavaScript disposal paths, and it never replaces the explicit proof.
 - Every close, cancel, and timeout path evaluates the reclaim proof. If a turn fails and reclaim also fails, both are reported.
 
@@ -330,6 +368,7 @@ does not execute real harness binaries. Dated installed-host results live in
 
 Known limitations and roadmap items:
 
-- Native Shell testing helpers live in the non-published workspace crate `crates/agents-hub-dev` (`publish = false`); no standalone testing crate is published to crates.io.
+- Native Shell testing helpers live in the non-published workspace crate `crates/agents-hub-dev` (`publish = false`); no standalone testing crate is published to crates.io. Its `supervise` module re-includes `crates/agents-hub/src/supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows) through `#[path]` attributes.
 - `flake.nix` pins a fenix Rust `1.97.0` toolchain source with a committed `flake.lock` validated by the off-PR `nix.yml` workflow; `nix develop` remains optional tooling outside PR CI and is not a crate-publish dependency.
-- Windows compile and Win32 Job Object supervision/`Drop` reclaim are verified off-PR, but Windows runtime sessions remain unsupported because executable ACL trust and discovery fail closed (`UNTRUSTED_FILE`). There is no PTY or TUI transport or JavaScript permission callback surface.
+- Windows runtime support is implemented and verified by the off-PR `windows.yml` workflow on `windows-latest`: NTFS DACL/SID executable trust, `PATHEXT`/`.cmd` discovery with validated batch invocation, and Win32 Job Object supervision with PID-list reclaim observation. There is no PTY or TUI transport and no PowerShell or `cmd` login-shell probe.
+- On Unix, process reclaim is process-group scoped: a descendant that calls `setsid()` escapes the supervised process group and is not observed or signalled by the group-scoped reclaim ladder.

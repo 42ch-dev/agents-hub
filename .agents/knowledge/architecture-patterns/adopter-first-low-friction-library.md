@@ -1,7 +1,7 @@
 ---
 module: agents-hub
 date: 2026-12-21
-last_updated: 2026-12-21
+last_updated: 2026-12-27
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -31,11 +31,11 @@ Adopter friction compounds silently. A non-exhaustive request type without build
 - **Make the default path work.** Default features should enable a working driver set, a missing-driver refusal should name the exact Cargo feature that supplies it, and a `default-features = false` path should remain deliberately slim. Conveniences such as current-environment discovery, default working directories and closure/collection frame sinks should remove boilerplate without hiding a required invariant.
 - **Keep internal ceremony out of published contracts.** Test seams, fixture hooks, debug-only branches and mock drivers belong in non-published (`publish = false`) crates or crate-private modules. They may reach the kernel only through public extension points a consumer could also use. Never add an off-by-default Cargo feature to a published crate just to carry test behavior, and never publish fixture or latency binaries.
 - **Decouple measured toolchains.** A pure-Rust library should declare the lowest MSRV its own dependency tree needs, measured with a real toolchain, rather than inheriting a native-shell or platform floor. Each crate manifest owns its own floor, and CI tests each floor separately.
-- **Discover from the caller environment in Rust first.** Scan the caller `PATH` directly and verify file trust relationships rather than spawning login shells by default. Keep a login-shell probe only as an explicit opt-in with proper isolation, and keep the `fish` syntax and other shell dialects working.
+- **Discover from the caller environment in Rust first.** Scan the caller `PATH` directly and verify file trust relationships rather than spawning login shells by default. Keep a login-shell probe only as an explicit opt-in that runs the user shell under the real `HOME` (not an isolated temporary `HOME`), and keep the `fish` syntax and other shell dialects working.
 - **Pass caller data through faithfully.** Model text, reasoning, structured payloads, tool output, tool names and tool inputs are caller data; opaque kernel metadata is the only thing that needs validation or sanitization. Do not filter data by content patterns, collapse tool names to a generic placeholder or strip ordinary path fields from tool inputs.
 - **Never make the library a credential intermediary.** Let hosts authenticate from their own stored configuration or the inherited caller environment; the kernel observes host-owned probe, handshake and turn outcomes and reports a dedicated auth status plus a constant sanitized refusal. Do not read, map, select, inject, accept or log secrets. Disclose that driver children inherit the caller environment, that unrelated secrets are not isolated, and that callers own process-environment hygiene.
 - **Prefer one authority and one channel over duplicated policy.** Keep one overall timeout field, one admission validator shared by every open path, one failure channel (`Err(Refused)`) and one reclaim proof path. Delete unenforced contracts, ignored inputs and competing bounds instead of documenting which duplicate wins.
-- **Keep genuine hard invariants explicit.** Opaque runtime handles, no PTY, a closed permission mode without JavaScript permission callbacks, a sealed pure-reasoning prelude, explicit close-with-proof reclaim plus a `Drop` safety net, trust-chain verification and bounded refusals are real invariants; each one must stay, and every other rule should be asked whether a real failure forced it.
+- **Keep genuine hard invariants explicit.** Opaque runtime handles, no PTY, a closed permission mode whose only approval callback path is the fail-closed `Interactive` handler (`ApprovalHandler` / `onApproval`), a sealed pure-reasoning prelude, explicit close-with-proof reclaim plus a `Drop` safety net, trust-chain verification and bounded refusals are real invariants; each one must stay, and every other rule should be asked whether a real failure forced it.
 - **Test from outside the crate.** When adding a public field, feature, enum variant or rule, compile a small external-style consumer or test that constructs the inputs and exercises the behavior. A public API that only internal tests can use is not constructible.
 
 ## Why This Matters
