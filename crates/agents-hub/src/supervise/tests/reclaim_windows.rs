@@ -47,8 +47,8 @@ async fn reclaim_terminates_job_and_reports_gone() {
         args: &args,
         cwd: &cwd,
         env: &no_env,
-        stdin: StdioMode::Null,
-        stdout: StdioMode::Null,
+        stdin: StdioMode::Piped,
+        stdout: StdioMode::Piped,
         stderr: StdioMode::Null,
     };
     let spawned = Supervisor::new()

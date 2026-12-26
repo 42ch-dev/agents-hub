@@ -795,8 +795,8 @@ mod drop_tests {
             })
             .await;
 
-        assert_eq!(proof.tree_exit, TreeExit::Unverified);
-        assert_eq!(proof.class(), ReclaimClass::Unverified);
+        assert_eq!(proof.tree_exit, TreeExit::Gone);
+        assert_eq!(proof.class(), ReclaimClass::Reclaimed);
         assert_eq!(
             proof.cleanup,
             Cleanup::Done {
