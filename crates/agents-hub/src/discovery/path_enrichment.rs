@@ -159,10 +159,8 @@ fn nix_profile_dirs(home: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> 
         state_home.join("nix/profile/bin"),
     ];
     if let Some(profiles) = env.get("NIX_PROFILES") {
-        for profile in profiles.split(|ch: char| ch.is_whitespace() || ch == ':') {
-            if !profile.is_empty() {
-                dirs.push(PathBuf::from(profile).join("bin"));
-            }
+        for profile in profiles.split_whitespace() {
+            dirs.push(PathBuf::from(profile).join("bin"));
         }
     }
     if let Some(user) = env.get("USER").filter(|user| {

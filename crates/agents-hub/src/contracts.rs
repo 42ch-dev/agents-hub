@@ -606,12 +606,12 @@ pub enum McpTransport {
     },
 }
 
-#[cfg(any(feature = "acp", feature = "claude", test))]
+#[cfg(any(feature = "acp", feature = "claude"))]
 pub(crate) fn mcp_header_name(env_key: &str) -> String {
     env_key.replace('_', "-")
 }
 
-#[cfg(any(feature = "acp", feature = "claude", test))]
+#[cfg(any(feature = "acp", feature = "claude"))]
 pub(crate) fn resolve_mcp_headers(env_keys: &[String]) -> Result<Vec<(String, String)>, Refused> {
     let mut headers = Vec::new();
     for key in env_keys {

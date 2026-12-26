@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(any(
     feature = "omp-rpc",
     feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
+    feature = "pi-rpc"
 ))]
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncReadExt;
@@ -17,8 +16,7 @@ use tokio::process::ChildStderr;
 #[cfg(any(
     feature = "omp-rpc",
     feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
+    feature = "pi-rpc"
 ))]
 use tokio::process::ChildStdout;
 
@@ -77,8 +75,7 @@ pub(crate) async fn drain_stderr_tail(mut stderr: ChildStderr, state: Arc<Mutex<
 #[cfg(any(
     feature = "omp-rpc",
     feature = "omp-structured-shot",
-    feature = "pi-rpc",
-    test
+    feature = "pi-rpc"
 ))]
 pub(crate) async fn read_line_limited(
     reader: &mut tokio::io::BufReader<ChildStdout>,
