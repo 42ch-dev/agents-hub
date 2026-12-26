@@ -108,6 +108,12 @@ pub struct ProfileBindingAdaptation {
     /// Whether the registered driver accepts a per-session service tier override.
     /// Defaults to `false` when no driver is registered.
     pub supports_service_tier: bool,
+    /// Whether the registered driver accepts multimodal content blocks.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_multimodal: bool,
+    /// Whether the registered driver can steer an active turn mid-flight.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_steering: bool,
     /// PureReasoning-scoped support, or all `Unobserved` when no driver is registered.
     pub pure_reasoning_support: PureReasoningSupport,
     /// StructuredShot-scoped support, or all `Unobserved` when no driver is registered.
@@ -158,6 +164,8 @@ impl ProfileBindingAdaptation {
         supports_model_provider: bool,
         supports_reasoning_effort: bool,
         supports_service_tier: bool,
+        supports_multimodal: bool,
+        supports_steering: bool,
         pure_reasoning_support: PureReasoningSupport,
         structured_shot_support: StructuredShotSupport,
         host_auth: HostAuthStatus,
@@ -173,6 +181,8 @@ impl ProfileBindingAdaptation {
             supports_model_provider,
             supports_reasoning_effort,
             supports_service_tier,
+            supports_multimodal,
+            supports_steering,
             pure_reasoning_support,
             structured_shot_support,
             host_auth,
@@ -304,6 +314,12 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
         let supports_service_tier = driver
             .as_ref()
             .is_some_and(|driver| driver.supports_service_tier());
+        let supports_multimodal = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_multimodal());
+        let supports_steering = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_steering());
         let pure_reasoning_support = driver.as_ref().map_or_else(
             || PureReasoningSupport::all(CapabilitySupport::Unobserved),
             |driver| driver.pure_reasoning_support(),
@@ -339,6 +355,8 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
                 supports_model_provider,
                 supports_reasoning_effort,
                 supports_service_tier,
+                supports_multimodal,
+                supports_steering,
                 pure_reasoning_support,
                 structured_shot_support,
                 host_auth,

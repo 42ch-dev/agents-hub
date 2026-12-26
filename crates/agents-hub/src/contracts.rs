@@ -1,6 +1,7 @@
 //! Execution profiles and the asynchronous headless-driver boundary.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -261,6 +262,163 @@ impl PureReasoning {
     }
 }
 
+/// Sandbox policy requested for an agentic session.
+///
+/// Drivers map this honestly onto their native sandbox controls or refuse
+/// when they cannot enforce it; `HostDefault` leaves the host configuration
+/// untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SandboxPolicy {
+    /// Use the host's configured sandbox behavior.
+    #[default]
+    HostDefault,
+    /// Restrict writes to the host's read-only surface.
+    ReadOnly,
+    /// Allow writes confined to the session workspace.
+    WorkspaceWrite,
+    /// Allow unrestricted filesystem and network access.
+    FullAccess,
+}
+
+/// Semantic kind of an interactive approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ApprovalKind {
+    /// A tool invocation request.
+    ToolCall,
+    /// A shell command execution request.
+    CommandExecution,
+    /// A file change or patch application request.
+    FileChange,
+    /// A permissions-profile grant request.
+    Permissions,
+    /// A request for free-form user input.
+    UserInput,
+    /// A protocol-specific approval request not covered above.
+    Other,
+}
+
+/// The decision an [`ApprovalHandler`] returns for an approval request.
+///
+/// A missing handler, a handler error, or [`ApprovalDecision::Cancel`] is
+/// fail-closed: drivers must deny or cancel the request rather than allow it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ApprovalDecision {
+    /// Allow this single request.
+    AllowOnce,
+    /// Allow this and matching future requests.
+    AllowAlways,
+    /// Deny this single request.
+    DenyOnce,
+    /// Deny this and matching future requests.
+    DenyAlways,
+    /// Cancel the request or the active turn.
+    Cancel,
+    /// Supply human-entered input for a [`ApprovalKind::UserInput`] request.
+    UserInput {
+        /// Text entered by the operator.
+        text: String,
+    },
+}
+
+/// One selectable option offered for an approval request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ApprovalOption {
+    /// Protocol option identifier echoed back to the harness when selected.
+    pub id: String,
+    /// Human-readable label presented to the operator.
+    pub label: String,
+    /// Decision semantics of this option; options carry an allow or deny
+    /// decision, while `Cancel` and `UserInput` are handler-only responses.
+    pub decision: ApprovalDecision,
+}
+
+impl ApprovalOption {
+    /// Creates one selectable approval option.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        decision: ApprovalDecision,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            decision,
+        }
+    }
+}
+
+/// One interactive approval request routed to an [`ApprovalHandler`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ApprovalRequest {
+    /// Protocol or harness identifier for this request.
+    pub id: String,
+    /// Semantic kind of action being approved.
+    pub kind: ApprovalKind,
+    /// Human-readable summary of the requested action.
+    pub title: String,
+    /// Optional structured detail describing the action.
+    #[serde(default)]
+    pub detail: Option<serde_json::Value>,
+    /// Selectable options offered by the harness; empty when the protocol
+    /// offers no explicit choices.
+    #[serde(default)]
+    pub options: Vec<ApprovalOption>,
+}
+
+impl ApprovalRequest {
+    /// Creates one interactive approval request with no detail or options.
+    #[must_use]
+    pub fn new(id: impl Into<String>, kind: ApprovalKind, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            title: title.into(),
+            detail: None,
+            options: Vec::new(),
+        }
+    }
+
+    /// Replaces the optional structured detail.
+    #[must_use]
+    pub fn with_detail(mut self, detail: Option<serde_json::Value>) -> Self {
+        self.detail = detail;
+        self
+    }
+
+    /// Replaces the selectable options.
+    #[must_use]
+    pub fn with_options(mut self, options: Vec<ApprovalOption>) -> Self {
+        self.options = options;
+        self
+    }
+}
+
+/// Decides interactive approval requests for sessions opened with
+/// [`PermissionMode::Interactive`].
+///
+/// Handlers are invoked from the driver turn loop. Returning an error or
+/// [`ApprovalDecision::Cancel`] is fail-closed and must never allow the
+/// requested action.
+#[async_trait]
+pub trait ApprovalHandler: Send + Sync {
+    /// Decides one approval request.
+    ///
+    /// # Errors
+    ///
+    /// Returning a refusal fails closed: the driver denies or cancels the
+    /// request instead of allowing it.
+    async fn approve(&self, request: ApprovalRequest) -> Result<ApprovalDecision, Refused>;
+}
+
 /// Static permission mode for a driver session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -280,6 +438,12 @@ pub enum PermissionMode {
     /// `AllowAll`; only `AllowAll` accepts. Drivers without permission routing
     /// preserve their host/SDK default behavior.
     Default,
+    /// Route every permission request to the session's [`ApprovalHandler`].
+    ///
+    /// Fail-closed: a missing handler, a handler error, or a cancel decision
+    /// denies the request. Drivers without `permission_policy` refuse
+    /// `Interactive` before spawn.
+    Interactive,
 }
 
 /// The calling mode a session is admitted for.
@@ -523,6 +687,110 @@ impl StructuredShotTask {
     }
 }
 
+/// One input block for an agentic request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ContentBlock {
+    /// Plain UTF-8 text.
+    Text {
+        /// Text content.
+        text: String,
+    },
+    /// Base64-encoded image bytes.
+    ImageBase64 {
+        /// MIME media type, for example `image/png`.
+        media_type: String,
+        /// Base64-encoded image bytes.
+        data: String,
+    },
+    /// An image referenced by a local file path.
+    ImagePath {
+        /// Path to the image file.
+        path: String,
+    },
+    /// A file reference attached to the request.
+    FileRef {
+        /// Path to the referenced file.
+        path: String,
+        /// Optional MIME type of the referenced file.
+        #[serde(default)]
+        mime_type: Option<String>,
+    },
+}
+
+impl ContentBlock {
+    /// Creates a plain-text block.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+
+    /// Creates a base64-encoded image block.
+    #[must_use]
+    pub fn image_base64(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self::ImageBase64 {
+            media_type: media_type.into(),
+            data: data.into(),
+        }
+    }
+
+    /// Creates an image block referencing a local file path.
+    #[must_use]
+    pub fn image_path(path: impl Into<String>) -> Self {
+        Self::ImagePath { path: path.into() }
+    }
+
+    /// Creates a file-reference block.
+    #[must_use]
+    pub fn file_ref(path: impl Into<String>, mime_type: Option<String>) -> Self {
+        Self::FileRef {
+            path: path.into(),
+            mime_type,
+        }
+    }
+
+    /// Returns the text when this block is plain text.
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this block is plain text.
+    #[must_use]
+    pub fn is_text(&self) -> bool {
+        self.as_text().is_some()
+    }
+
+    /// Joins the text of a sequence of plain-text blocks; returns `None` when
+    /// any block is not plain text.
+    #[must_use]
+    pub fn plain_text(blocks: &[Self]) -> Option<String> {
+        let mut text = String::new();
+        for block in blocks {
+            text.push_str(block.as_text()?);
+        }
+        Some(text)
+    }
+}
+
+impl From<String> for ContentBlock {
+    fn from(text: String) -> Self {
+        Self::Text { text }
+    }
+}
+
+impl From<&str> for ContentBlock {
+    fn from(text: &str) -> Self {
+        Self::Text {
+            text: text.to_owned(),
+        }
+    }
+}
+
 /// A request that starts exactly one turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -533,6 +801,21 @@ pub enum TurnRequest {
     Agentic { prompt: String },
     /// A stateless structured task.
     StructuredShot(StructuredShotTask),
+}
+
+/// Lifecycle status of a tool call reported by a harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolCallStatus {
+    /// The call has been accepted but not started.
+    Pending,
+    /// The call is executing.
+    Running,
+    /// The call completed successfully.
+    Completed,
+    /// The call failed.
+    Failed,
 }
 
 /// One streamed frame emitted during a turn.
@@ -559,9 +842,26 @@ pub enum TurnFrame {
         id: String,
         /// New tool output.
         output: String,
+        /// Optional lifecycle status of the call.
+        #[serde(default)]
+        status: Option<ToolCallStatus>,
+        /// Whether the harness reported the call as failed.
+        #[serde(default)]
+        is_error: Option<bool>,
+        /// Optional process exit code for command tools.
+        #[serde(default)]
+        exit_code: Option<i32>,
+        /// Optional unified diff or file-change output.
+        #[serde(default)]
+        diff: Option<String>,
     },
     /// A human-readable session status update.
     Status { message: String },
+    /// A plan update reported by the model.
+    Plan {
+        /// Plan text as reported by the harness.
+        text: String,
+    },
 }
 
 /// The reason a turn stopped.
@@ -578,16 +878,51 @@ pub enum StopReason {
 }
 
 /// Token usage reported for a completed turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     /// Number of input tokens consumed.
     pub input_tokens: u64,
     /// Number of output tokens produced.
     pub output_tokens: u64,
+    /// Prompt cache read tokens reported by the harness.
+    #[serde(default)]
+    pub cache_read_tokens: Option<u64>,
+    /// Prompt cache write tokens reported by the harness.
+    #[serde(default)]
+    pub cache_write_tokens: Option<u64>,
+    /// Reasoning tokens reported by the harness.
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
+    /// Reported cost in USD.
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    /// Tokens currently occupying the context window.
+    #[serde(default)]
+    pub context_window_used: Option<u64>,
+    /// Total context window size in tokens.
+    #[serde(default)]
+    pub context_window_size: Option<u64>,
+}
+
+impl Usage {
+    /// Creates usage with input and output tokens and no optional details.
+    #[must_use]
+    pub const fn new(input_tokens: u64, output_tokens: u64) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: None,
+            context_window_used: None,
+            context_window_size: None,
+        }
+    }
 }
 
 /// The single final outcome of a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TurnOutcome {
     /// Why the turn stopped.
     pub stop: StopReason,
@@ -974,6 +1309,17 @@ pub struct SessionOptions {
     pub binding: Option<String>,
     /// Static permission mode; agentic profiles only.
     pub permission_mode: PermissionMode,
+    /// Interactive approval handler; used by [`PermissionMode::Interactive`].
+    pub approval_handler: Option<Arc<dyn ApprovalHandler>>,
+    /// Sandbox policy requested for the session.
+    pub sandbox_policy: SandboxPolicy,
+    /// Optional system or developer instructions for an agentic session.
+    pub instructions: Option<String>,
+    /// Optional maximum number of turns for an agentic session.
+    pub max_turns: Option<u32>,
+    /// Additional environment variables overlaid on the inherited caller
+    /// environment. Values are never printed in `Debug`, logs, or refusals.
+    pub env: Vec<(String, String)>,
     /// Working directory owned by the caller.
     pub cwd: PathBuf,
     /// Wall-clock bound for one turn when set.
@@ -1001,6 +1347,11 @@ impl SessionOptions {
             profile: SessionProfile::Agentic,
             binding: None,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
+            sandbox_policy: SandboxPolicy::HostDefault,
+            instructions: None,
+            max_turns: None,
+            env: Vec::new(),
             cwd: cwd.into(),
             timeout: None,
             model: None,
@@ -1027,6 +1378,44 @@ impl SessionOptions {
     #[must_use]
     pub fn with_permission_mode(mut self, permission_mode: PermissionMode) -> Self {
         self.permission_mode = permission_mode;
+        self
+    }
+
+    /// Replaces the interactive approval handler.
+    #[must_use]
+    pub fn with_approval_handler(
+        mut self,
+        approval_handler: Option<Arc<dyn ApprovalHandler>>,
+    ) -> Self {
+        self.approval_handler = approval_handler;
+        self
+    }
+
+    /// Replaces the sandbox policy.
+    #[must_use]
+    pub fn with_sandbox_policy(mut self, sandbox_policy: SandboxPolicy) -> Self {
+        self.sandbox_policy = sandbox_policy;
+        self
+    }
+
+    /// Replaces the optional system or developer instructions.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: Option<String>) -> Self {
+        self.instructions = instructions;
+        self
+    }
+
+    /// Replaces the optional maximum number of turns.
+    #[must_use]
+    pub fn with_max_turns(mut self, max_turns: Option<u32>) -> Self {
+        self.max_turns = max_turns;
+        self
+    }
+
+    /// Replaces the per-session environment overlay.
+    #[must_use]
+    pub fn with_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.env = env;
         self
     }
 
@@ -1068,11 +1457,17 @@ impl SessionOptions {
 
 impl std::fmt::Debug for SessionOptions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_keys: Vec<&str> = self.env.iter().map(|(key, _)| key.as_str()).collect();
         formatter
             .debug_struct("SessionOptions")
             .field("profile", &self.profile)
             .field("binding", &self.binding)
             .field("permission_mode", &self.permission_mode)
+            .field("has_approval_handler", &self.approval_handler.is_some())
+            .field("sandbox_policy", &self.sandbox_policy)
+            .field("has_instructions", &self.instructions.is_some())
+            .field("max_turns", &self.max_turns)
+            .field("env_keys", &env_keys)
             .field("cwd", &self.cwd)
             .field("timeout", &self.timeout)
             .field("model", &self.model)
@@ -1883,6 +2278,14 @@ pub trait Driver: Send + Sync {
     fn supports_service_tier(&self) -> bool {
         false
     }
+    /// Returns whether the driver accepts multimodal content blocks natively.
+    fn supports_multimodal(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver can steer an active turn mid-flight.
+    fn supports_steering(&self) -> bool {
+        false
+    }
     /// Lists the models a runtime reports, without sending a prompt.
     ///
     /// # Errors
@@ -1997,6 +2400,12 @@ pub trait Session: Send + Sync {
     fn id(&self) -> SessionHandle;
     /// Returns declared capabilities intersected with observed capabilities.
     fn capabilities(&self) -> super::Capabilities;
+    /// Returns the native session identifier needed to resume this session.
+    ///
+    /// Returns `None` when the driver does not expose a resumable identifier.
+    fn resume_token(&self) -> Option<String> {
+        None
+    }
     /// Returns models advertised by an open session.
     ///
     /// # Errors
@@ -2021,6 +2430,15 @@ pub trait Session: Send + Sync {
     /// or a deterministic refusal when the switch is rejected.
     async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
         let _ = selection;
+        Err(Refusal::Unsupported.into())
+    }
+    /// Delivers a mid-turn steering prompt to the active turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNSUPPORTED` when the session cannot steer an active turn.
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        let _ = prompt;
         Err(Refusal::Unsupported.into())
     }
     /// Returns PureReasoning-scoped seal and attestation support levels.

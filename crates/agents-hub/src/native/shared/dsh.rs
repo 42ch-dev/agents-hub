@@ -1484,6 +1484,10 @@ fn map_event(event: &Value, sink: &mut dyn FrameSink) -> Result<Option<TurnOutco
                         Some(TurnFrame::ToolCallUpdate {
                             id: id.to_owned(),
                             output,
+                            status: None,
+                            is_error: None,
+                            exit_code: None,
+                            diff: None,
                         })
                     }
                     _ => None,

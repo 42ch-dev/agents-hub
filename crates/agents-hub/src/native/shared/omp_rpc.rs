@@ -156,10 +156,7 @@ fn parse_usage(value: &Value) -> Option<Usage> {
     if input.is_none() && output.is_none() {
         return None;
     }
-    Some(Usage {
-        input_tokens: input.unwrap_or(0),
-        output_tokens: output.unwrap_or(0),
-    })
+    Some(Usage::new(input.unwrap_or(0), output.unwrap_or(0)))
 }
 
 fn add_usage(total: &mut Option<Usage>, delta: Usage) {

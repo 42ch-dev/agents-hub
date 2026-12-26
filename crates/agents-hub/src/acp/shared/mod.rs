@@ -724,6 +724,10 @@ fn map_update(update: &SessionUpdate) -> Option<TurnFrame> {
         SessionUpdate::ToolCallUpdate(update) => Some(TurnFrame::ToolCallUpdate {
             id: update.tool_call_id.0.to_string(),
             output: tool_update_output(update),
+            status: None,
+            is_error: None,
+            exit_code: None,
+            diff: None,
         }),
         SessionUpdate::Plan(plan) => Some(TurnFrame::Status {
             message: plan

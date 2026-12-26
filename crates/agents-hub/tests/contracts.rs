@@ -2,14 +2,17 @@
 
 use std::error::Error;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agents_hub::{
-    Attestation, Capabilities, CatalogSource, Destination, DriverId, FrameSink, McpServer,
-    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProviderInfo,
-    PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionHandle,
-    SessionOptions, SessionProfile, SessionSeal, StructuredShotSupport, StructuredShotTask,
-    Transport, TurnFrame, TurnHandle, readonly_reason, validate_mcp_server,
+    ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
+    Capabilities, CatalogSource, ContentBlock, Destination, Driver, DriverId, FrameSink, McpServer,
+    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
+    ProviderInfo, PureReasoning, ReclaimProof, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
+    StructuredShotSupport, StructuredShotTask, ToolCallStatus, Transport, TurnFrame, TurnHandle,
+    TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -24,7 +27,7 @@ fn destination() -> Destination {
 
 #[test]
 fn every_refusal_round_trips_through_wire_and_json() {
-    assert_eq!(Refusal::ALL.len(), 25);
+    assert_eq!(Refusal::ALL.len(), 29);
     assert_eq!(
         Refusal::parse("PROTOCOL_ERROR"),
         Some(Refusal::ProtocolError)
@@ -487,6 +490,287 @@ fn pure_reasoning_validates_consent_and_accepts_plain_text_prompt() {
             ..Capabilities::default()
         }
     );
+}
+
+#[test]
+fn sandbox_policy_defaults_to_host_default_and_round_trips() {
+    assert_eq!(SandboxPolicy::default(), SandboxPolicy::HostDefault);
+    for (policy, literal) in [
+        (SandboxPolicy::HostDefault, "host_default"),
+        (SandboxPolicy::ReadOnly, "read_only"),
+        (SandboxPolicy::WorkspaceWrite, "workspace_write"),
+        (SandboxPolicy::FullAccess, "full_access"),
+    ] {
+        let encoded = serde_json::to_string(&policy).expect("serialize sandbox policy");
+        assert_eq!(encoded, format!("\"{literal}\""));
+        assert_eq!(
+            serde_json::from_str::<SandboxPolicy>(&encoded).expect("parse sandbox policy"),
+            policy
+        );
+    }
+}
+
+#[test]
+fn new_refusal_variants_keep_prompt_dispatched_false_by_default() {
+    for (code, literal) in [
+        (Refusal::RateLimited, "RATE_LIMITED"),
+        (Refusal::QuotaExceeded, "QUOTA_EXCEEDED"),
+        (Refusal::ModelNotFound, "MODEL_NOT_FOUND"),
+        (Refusal::ContextOverflow, "CONTEXT_OVERFLOW"),
+    ] {
+        assert_eq!(code.as_str(), literal);
+        assert_eq!(Refusal::parse(literal), Some(code));
+        let refused = Refused::from(code);
+        assert_eq!(refused.code, code);
+        assert!(!refused.prompt_dispatched);
+        assert!(!Refused::new(code, "detail").prompt_dispatched);
+    }
+}
+
+#[test]
+fn content_blocks_keep_plain_text_ergonomics_and_round_trip() {
+    assert_eq!(ContentBlock::from("hello").as_text(), Some("hello"));
+    assert_eq!(
+        ContentBlock::plain_text(&[ContentBlock::text("a"), "b".into()]),
+        Some("ab".to_owned())
+    );
+    let image = ContentBlock::image_base64("image/png", "AAAA");
+    assert!(!image.is_text());
+    assert_eq!(
+        ContentBlock::plain_text(&[ContentBlock::text("a"), image.clone()]),
+        None
+    );
+    let encoded = serde_json::to_value(&image).expect("serialize content block");
+    assert_eq!(
+        serde_json::from_value::<ContentBlock>(encoded).expect("parse content block"),
+        image
+    );
+    assert_eq!(
+        ContentBlock::file_ref("notes.txt", None),
+        ContentBlock::FileRef {
+            path: "notes.txt".to_owned(),
+            mime_type: None,
+        }
+    );
+    assert_eq!(
+        ContentBlock::image_path("a.png"),
+        ContentBlock::ImagePath {
+            path: "a.png".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn approval_vocabulary_round_trips_and_handles_user_input() {
+    let request = ApprovalRequest::new("req-1", ApprovalKind::ToolCall, "run tool")
+        .with_detail(Some(json!({"tool": "read"})))
+        .with_options(vec![ApprovalOption::new(
+            "allow",
+            "Allow",
+            ApprovalDecision::AllowOnce,
+        )]);
+    let encoded = serde_json::to_value(&request).expect("serialize approval request");
+    assert_eq!(
+        serde_json::from_value::<ApprovalRequest>(encoded).expect("parse approval request"),
+        request
+    );
+    let input = ApprovalDecision::UserInput {
+        text: "answer".to_owned(),
+    };
+    let encoded = serde_json::to_value(&input).expect("serialize approval decision");
+    assert_eq!(
+        serde_json::from_value::<ApprovalDecision>(encoded).expect("parse approval decision"),
+        input
+    );
+}
+
+#[test]
+fn turn_frame_plan_and_tool_update_optional_fields_round_trip() {
+    let plan = TurnFrame::Plan {
+        text: "1. inspect\n2. fix".to_owned(),
+    };
+    let encoded = serde_json::to_value(&plan).expect("serialize plan");
+    assert_eq!(
+        encoded,
+        json!({"kind": "plan", "text": "1. inspect\n2. fix"})
+    );
+    assert_eq!(
+        serde_json::from_value::<TurnFrame>(encoded).expect("parse plan"),
+        plan
+    );
+
+    let update = TurnFrame::ToolCallUpdate {
+        id: "call-1".to_owned(),
+        output: "failed".to_owned(),
+        status: Some(ToolCallStatus::Failed),
+        is_error: Some(true),
+        exit_code: Some(2),
+        diff: Some("-old\n+new".to_owned()),
+    };
+    let encoded = serde_json::to_value(&update).expect("serialize update");
+    assert_eq!(
+        serde_json::from_value::<TurnFrame>(encoded).expect("parse update"),
+        update
+    );
+    let old = serde_json::from_value::<TurnFrame>(json!({
+        "kind": "tool_call_update",
+        "id": "call-1",
+        "output": "done"
+    }))
+    .expect("parse old update");
+    assert_eq!(
+        old,
+        TurnFrame::ToolCallUpdate {
+            id: "call-1".to_owned(),
+            output: "done".to_owned(),
+            status: None,
+            is_error: None,
+            exit_code: None,
+            diff: None,
+        }
+    );
+}
+
+#[test]
+fn usage_optional_fields_round_trip_and_defaults_are_empty() {
+    let usage = Usage {
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_tokens: Some(40),
+        cache_write_tokens: Some(10),
+        reasoning_tokens: Some(5),
+        cost_usd: Some(0.25),
+        context_window_used: Some(120),
+        context_window_size: Some(200_000),
+    };
+    let encoded = serde_json::to_value(usage).expect("serialize usage");
+    assert_eq!(
+        serde_json::from_value::<Usage>(encoded).expect("parse usage"),
+        usage
+    );
+    let old = serde_json::from_value::<Usage>(json!({"input_tokens": 1, "output_tokens": 2}))
+        .expect("parse old usage");
+    assert_eq!(old, Usage::new(1, 2));
+    assert_eq!(Usage::default(), Usage::new(0, 0));
+}
+
+struct DummyApprovalHandler;
+
+#[async_trait::async_trait]
+impl ApprovalHandler for DummyApprovalHandler {
+    async fn approve(&self, request: ApprovalRequest) -> Result<ApprovalDecision, Refused> {
+        let _ = request;
+        Ok(ApprovalDecision::AllowOnce)
+    }
+}
+
+#[test]
+fn session_options_debug_never_prints_env_values_or_handler_internals() {
+    let handler: Arc<dyn ApprovalHandler> = Arc::new(DummyApprovalHandler);
+    let options = SessionOptions::new("/tmp/fixture")
+        .with_permission_mode(PermissionMode::Interactive)
+        .with_approval_handler(Some(handler))
+        .with_sandbox_policy(SandboxPolicy::ReadOnly)
+        .with_instructions(Some("be strict".to_owned()))
+        .with_max_turns(Some(4))
+        .with_env(vec![
+            ("API_KEY".to_owned(), "env-secret-value".to_owned()),
+            ("DEBUG".to_owned(), "another-secret".to_owned()),
+        ]);
+    assert!(options.approval_handler.is_some());
+    assert_eq!(options.sandbox_policy, SandboxPolicy::ReadOnly);
+    assert_eq!(options.instructions.as_deref(), Some("be strict"));
+    assert_eq!(options.max_turns, Some(4));
+    assert_eq!(options.env.len(), 2);
+    let debug = format!("{options:?}");
+    for secret in ["env-secret-value", "another-secret", "DummyApprovalHandler"] {
+        assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+    }
+    assert!(debug.contains("sandbox_policy: ReadOnly"));
+    assert!(debug.contains("has_approval_handler: true"));
+    assert!(debug.contains("API_KEY"));
+}
+
+struct DefaultContractSession;
+
+#[async_trait::async_trait]
+impl Session for DefaultContractSession {
+    fn id(&self) -> SessionHandle {
+        SessionHandle::mint()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        _request: TurnRequest,
+        _sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+struct DefaultContractDriver;
+
+#[async_trait::async_trait]
+impl Driver for DefaultContractDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Acp
+    }
+
+    fn transport(&self) -> Transport {
+        Transport::Acp { args: Vec::new() }
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+#[tokio::test]
+async fn default_session_and_driver_vocabulary_is_honest() {
+    let session = DefaultContractSession;
+    assert_eq!(session.resume_token(), None);
+    let refused = session
+        .steer("steer".to_owned())
+        .await
+        .expect_err("default steer refuses");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    let driver = DefaultContractDriver;
+    assert!(!driver.supports_multimodal());
+    assert!(!driver.supports_steering());
 }
 
 #[test]

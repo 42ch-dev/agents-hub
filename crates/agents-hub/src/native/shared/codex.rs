@@ -427,7 +427,7 @@ pub struct Connected {
 fn approval_policy(mode: PermissionMode) -> codex_codes::AskForApproval {
     match mode {
         PermissionMode::DenyAll => codex_codes::AskForApproval::Never,
-        PermissionMode::Default | PermissionMode::AllowAll => {
+        PermissionMode::Default | PermissionMode::AllowAll | PermissionMode::Interactive => {
             codex_codes::AskForApproval::OnRequest
         }
     }
@@ -1301,10 +1301,10 @@ async fn stream_turn(
             ServerMessage::Notification(notification) => {
                 if let Notification::ThreadTokenUsageUpdated(update) = &notification {
                     let last = &update.token_usage.last;
-                    usage = Some(Usage {
-                        input_tokens: u64::try_from(last.input_tokens).unwrap_or(0),
-                        output_tokens: u64::try_from(last.output_tokens).unwrap_or(0),
-                    });
+                    usage = Some(Usage::new(
+                        u64::try_from(last.input_tokens).unwrap_or(0),
+                        u64::try_from(last.output_tokens).unwrap_or(0),
+                    ));
                 }
                 if let Notification::Error(error) = &notification
                     && let Some(refusal) = error_notification_refusal(error)
@@ -1378,6 +1378,10 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
                     output: aggregated_output.clone().unwrap_or_default(),
+                    status: None,
+                    is_error: None,
+                    exit_code: None,
+                    diff: None,
                 })
             }
         }
@@ -1432,6 +1436,10 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
                     output,
+                    status: None,
+                    is_error: None,
+                    exit_code: None,
+                    diff: None,
                 })
             }
         }
@@ -1460,6 +1468,10 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
                     output: json_status_str(status),
+                    status: None,
+                    is_error: None,
+                    exit_code: None,
+                    diff: None,
                 })
             }
         }
@@ -1508,6 +1520,10 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
                     output,
+                    status: None,
+                    is_error: None,
+                    exit_code: None,
+                    diff: None,
                 })
             }
         }
@@ -1540,6 +1556,10 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
                     output,
+                    status: None,
+                    is_error: None,
+                    exit_code: None,
+                    diff: None,
                 })
             }
         }
@@ -2270,6 +2290,10 @@ mod tests {
             Some(TurnFrame::ToolCallUpdate {
                 id: "mcp-1".to_owned(),
                 output: "ok".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             })
         );
 
@@ -2299,6 +2323,10 @@ mod tests {
             Some(TurnFrame::ToolCallUpdate {
                 id: "fc-1".to_owned(),
                 output: "completed".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             })
         );
 
@@ -2330,6 +2358,10 @@ mod tests {
             Some(TurnFrame::ToolCallUpdate {
                 id: "dyn-1".to_owned(),
                 output: "dyn-ok".to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             })
         );
 
@@ -2356,6 +2388,10 @@ mod tests {
             Some(TurnFrame::ToolCallUpdate {
                 id: "ws-1".to_owned(),
                 output: r#"[{"title":"Rust"}]"#.to_owned(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
             })
         );
     }

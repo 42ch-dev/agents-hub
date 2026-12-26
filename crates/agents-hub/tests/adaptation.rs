@@ -20,6 +20,8 @@ struct StubDriver {
     model_provider: bool,
     reasoning_effort: bool,
     service_tier: bool,
+    multimodal: bool,
+    steering: bool,
 }
 
 #[async_trait::async_trait]
@@ -69,6 +71,14 @@ impl Driver for StubDriver {
 
     fn supports_service_tier(&self) -> bool {
         self.service_tier
+    }
+
+    fn supports_multimodal(&self) -> bool {
+        self.multimodal
+    }
+
+    fn supports_steering(&self) -> bool {
+        self.steering
     }
 
     async fn probe(
@@ -124,6 +134,8 @@ fn adaptation_classify_precedence_covers_five_rows() {
             model_provider: true,
             reasoning_effort: true,
             service_tier: false,
+            multimodal: false,
+            steering: false,
         })],
         std::env::temp_dir(),
     );
@@ -180,6 +192,8 @@ fn adaptation_classify_precedence_covers_five_rows() {
                     supports_model_provider,
                     supports_reasoning_effort,
                     supports_service_tier,
+                    false,
+                    false,
                     pure_reasoning_support,
                     structured_shot_support,
                     HostAuthStatus::Unobserved
@@ -407,6 +421,8 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             model_provider: false,
             reasoning_effort: false,
             service_tier: false,
+            multimodal: false,
+            steering: false,
         })],
         std::env::temp_dir(),
     );
@@ -432,6 +448,8 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             false,
             false,
             false,
+            false,
+            false,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
             HostAuthStatus::Unobserved
@@ -450,6 +468,8 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             false,
             false,
             false,
+            false,
+            false,
             PureReasoningSupport::all(CapabilitySupport::Supported),
             StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             HostAuthStatus::Unobserved
@@ -464,6 +484,8 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             AdaptationReason::DriverNotRegistered,
             None,
             unobserved,
+            false,
+            false,
             false,
             false,
             false,
@@ -506,6 +528,8 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
             model_provider: false,
             reasoning_effort: false,
             service_tier: false,
+            multimodal: false,
+            steering: false,
         })],
         std::env::temp_dir(),
     );
@@ -526,6 +550,8 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
             model_provider: false,
             reasoning_effort: false,
             service_tier: false,
+            multimodal: false,
+            steering: false,
         })],
         std::env::temp_dir(),
     );
@@ -548,4 +574,41 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
         unsupported.catalog_source,
         Some(CatalogSource::OpencodeModels)
     );
+}
+
+#[test]
+fn classify_surfaces_driver_multimodal_and_steering_support() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    let opencode = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "opencode")
+        .expect("opencode manifest entry")
+        .clone();
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(StubDriver {
+            transport: Transport::Acp {
+                args: vec!["--stub".to_owned()],
+            },
+            supported_profiles: vec![SessionProfile::Agentic],
+            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
+            structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Supported),
+            catalogs: Vec::new(),
+            model_selection: false,
+            model_provider: false,
+            reasoning_effort: false,
+            service_tier: false,
+            multimodal: true,
+            steering: true,
+        })],
+        std::env::temp_dir(),
+    );
+    let adaptation = classify(
+        &opencode,
+        &Discovered::Verified(RuntimeHandle::mint()),
+        &hub,
+    );
+    assert_eq!(adaptation.profile_bindings.len(), 1);
+    assert!(adaptation.profile_bindings[0].supports_multimodal);
+    assert!(adaptation.profile_bindings[0].supports_steering);
 }

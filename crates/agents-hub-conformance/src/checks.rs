@@ -809,7 +809,7 @@ fn frame_matches(fixture: FixtureKind, index: usize, frame: &TurnFrame, expected
             }
         },
         ("status", TurnFrame::Status { message }) => message == "running",
-        ("tool_call_update", TurnFrame::ToolCallUpdate { id, output }) => {
+        ("tool_call_update", TurnFrame::ToolCallUpdate { id, output, .. }) => {
             *id == format!("call-{}", index.saturating_sub(1)) && output == "done"
         }
         _ => false,

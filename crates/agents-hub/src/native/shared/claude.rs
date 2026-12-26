@@ -672,7 +672,7 @@ fn permission_response(
 ) -> ControlResponse {
     match mode {
         PermissionMode::AllowAll => request.allow(request_id),
-        PermissionMode::DenyAll | PermissionMode::Default => {
+        PermissionMode::DenyAll | PermissionMode::Default | PermissionMode::Interactive => {
             request.deny("denied by session permission policy", request_id)
         }
     }
@@ -739,10 +739,10 @@ fn process_output(
                 return Err(host_auth_unavailable());
             }
             if let Some(reported) = &message.message.usage {
-                state.usage = Some(Usage {
-                    input_tokens: u64::from(reported.input_tokens),
-                    output_tokens: u64::from(reported.output_tokens),
-                });
+                state.usage = Some(Usage::new(
+                    u64::from(reported.input_tokens),
+                    u64::from(reported.output_tokens),
+                ));
             }
             for block in &message.message.content {
                 match block {
@@ -790,6 +790,10 @@ fn process_output(
                     sink.push(TurnFrame::ToolCallUpdate {
                         id: result.tool_use_id.clone(),
                         output,
+                        status: None,
+                        is_error: None,
+                        exit_code: None,
+                        diff: None,
                     })?;
                 }
             }
@@ -817,10 +821,10 @@ fn process_output(
         }
         ClaudeOutput::Result(result) => {
             if let Some(reported) = &result.usage {
-                state.usage = Some(Usage {
-                    input_tokens: u64::from(reported.input_tokens),
-                    output_tokens: u64::from(reported.output_tokens),
-                });
+                state.usage = Some(Usage::new(
+                    u64::from(reported.input_tokens),
+                    u64::from(reported.output_tokens),
+                ));
             }
             if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
                 if state.is_structured_shot {
@@ -1638,6 +1642,7 @@ mod tests {
                 usage: Some(Usage {
                     input_tokens: 11,
                     output_tokens: 7,
+                    ..
                 }),
             })
         ));

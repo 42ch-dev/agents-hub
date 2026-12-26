@@ -2848,10 +2848,7 @@ impl Session for RunOnceTestSession {
         }
         Ok(TurnOutcome {
             stop: StopReason::EndTurn,
-            usage: Some(agents_hub::Usage {
-                input_tokens: 12,
-                output_tokens: 34,
-            }),
+            usage: Some(agents_hub::Usage::new(12, 34)),
         })
     }
 

@@ -86,6 +86,30 @@ pub enum Refusal {
     /// An internal kernel error occurred.
     #[error("internal error")]
     Internal,
+    /// The upstream provider rate-limited the request.
+    ///
+    /// `prompt_dispatched` is `false` when returned before prompt bytes are
+    /// written or sent, and `true` once they have been.
+    #[error("rate limited")]
+    RateLimited,
+    /// The upstream provider quota is exhausted.
+    ///
+    /// `prompt_dispatched` is `false` when returned before prompt bytes are
+    /// written or sent, and `true` once they have been.
+    #[error("quota exceeded")]
+    QuotaExceeded,
+    /// The requested model is unavailable at the destination.
+    ///
+    /// `prompt_dispatched` is `false` when returned before prompt bytes are
+    /// written or sent, and `true` once they have been.
+    #[error("model not found")]
+    ModelNotFound,
+    /// The request exceeded the model context window.
+    ///
+    /// `prompt_dispatched` is `false` when returned before prompt bytes are
+    /// written or sent, and `true` once they have been.
+    #[error("context overflow")]
+    ContextOverflow,
 }
 
 impl Refusal {
@@ -116,6 +140,10 @@ impl Refusal {
         Self::InvalidInput,
         Self::HandleClosed,
         Self::Internal,
+        Self::RateLimited,
+        Self::QuotaExceeded,
+        Self::ModelNotFound,
+        Self::ContextOverflow,
     ];
 
     /// Returns the stable wire literal for this code.
@@ -147,6 +175,10 @@ impl Refusal {
             Self::InvalidInput => "INVALID_INPUT",
             Self::HandleClosed => "HANDLE_CLOSED",
             Self::Internal => "INTERNAL",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::QuotaExceeded => "QUOTA_EXCEEDED",
+            Self::ModelNotFound => "MODEL_NOT_FOUND",
+            Self::ContextOverflow => "CONTEXT_OVERFLOW",
         }
     }
 

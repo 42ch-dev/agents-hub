@@ -912,6 +912,10 @@ impl Session for BoundedSession {
         self.inner.capabilities()
     }
 
+    fn resume_token(&self) -> Option<String> {
+        self.inner.resume_token()
+    }
+
     async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
         let models = self.inner.advertised_models().await?;
         Ok(models
@@ -928,6 +932,10 @@ impl Session for BoundedSession {
     async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
         crate::contracts::validate_model_switch(&selection)?;
         self.inner.set_model(selection).await
+    }
+
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        self.inner.steer(prompt).await
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
