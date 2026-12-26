@@ -1,5 +1,12 @@
 //! Environment-name validation for caller-named MCP stdio servers.
 
+#[cfg(any(
+    feature = "acp",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 use std::ffi::OsString;
 
 /// Base host names reserved by the existing MCP stdio contract.
@@ -50,6 +57,13 @@ pub(crate) fn validate_overlay(env: &[(String, String)]) -> Result<(), crate::Re
 }
 
 /// Converts a validated session overlay into spawn-spec environment entries.
+#[cfg(any(
+    feature = "acp",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 pub(crate) fn spawn_overlay(env: &[(String, String)]) -> Vec<(String, OsString)> {
     env.iter()
         .map(|(key, value)| (key.clone(), OsString::from(value)))

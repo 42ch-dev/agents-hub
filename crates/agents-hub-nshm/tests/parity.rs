@@ -843,7 +843,23 @@ const REFUSAL_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::Refusal, InvalidInput, "INVALID_INPUT"),
     string_member!(agents_hub::Refusal, HandleClosed, "HANDLE_CLOSED"),
     string_member!(agents_hub::Refusal, Internal, "INTERNAL"),
+    string_member!(agents_hub::Refusal, RateLimited, "RATE_LIMITED"),
+    string_member!(agents_hub::Refusal, QuotaExceeded, "QUOTA_EXCEEDED"),
+    string_member!(agents_hub::Refusal, ModelNotFound, "MODEL_NOT_FOUND"),
+    string_member!(agents_hub::Refusal, ContextOverflow, "CONTEXT_OVERFLOW"),
 ];
+
+/// Kernel refusal codes not yet projected into the frozen NSHM 0.4.0 surface.
+const NSHM_DEFERRED_REFUSAL_CODES: &[&str] = &[
+    "RATE_LIMITED",
+    "QUOTA_EXCEEDED",
+    "MODEL_NOT_FOUND",
+    "CONTEXT_OVERFLOW",
+];
+
+/// Published NSHM 0.4.0 union members whose kernel variants were removed.
+const LEGACY_NSHM_UNION_MEMBERS: &[(&str, &str)] =
+    &[("AbortObservation", "observed"), ("Cleanup", "skipped")];
 
 const PERMISSION_MODE_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::PermissionMode, DenyAll, "denyAll"),
@@ -2122,6 +2138,58 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Session::attest",
         "Rust-only prelude attestation collection",
     ),
+    (
+        "AgentsHub::discover_classified",
+        "Rust discovery classification helper; NSHM discovery reports adaptation rows",
+    ),
+    (
+        "DiscoveryClassification",
+        "Rust discovery classification type; NSHM discovery reports adaptation rows",
+    ),
+    (
+        "ApprovalDecision",
+        "Rust HITL approval contract; NSHM exposes no approval callbacks",
+    ),
+    (
+        "ApprovalHandler",
+        "Rust HITL approval handler; NSHM exposes no approval callbacks",
+    ),
+    (
+        "ApprovalKind",
+        "Rust HITL approval kind; NSHM exposes no approval callbacks",
+    ),
+    (
+        "ApprovalOption",
+        "Rust HITL approval option; NSHM exposes no approval callbacks",
+    ),
+    (
+        "ApprovalRequest",
+        "Rust HITL approval request; NSHM exposes no approval callbacks",
+    ),
+    (
+        "ContentBlock",
+        "Rust multimodal content block; NSHM turn requests stay plain text",
+    ),
+    (
+        "SandboxPolicy",
+        "Rust sandbox policy contract; NSHM exposes no sandbox policy field",
+    ),
+    (
+        "ToolCallStatus",
+        "Rust tool-call status enum; NSHM FrameView keeps the lossless payload surface",
+    ),
+    (
+        "Session::prompt_dispatched",
+        "Rust session dispatch-state accessor; NSHM reports promptDispatched on refusals",
+    ),
+    (
+        "Session::resume_token",
+        "Rust session resume-token accessor; NSHM session contract has no resume token field",
+    ),
+    (
+        "Session::steer",
+        "Rust mid-turn steering method; NSHM session exposes no steer method",
+    ),
 ];
 
 const NSHM_ONLY: &[(&str, &str)] = &[
@@ -2262,6 +2330,10 @@ fn diff_string_union(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
         .collect();
     for member in &expected {
         if !actual.contains(member) {
+            if pair.nshm == "RefusalCode" && NSHM_DEFERRED_REFUSAL_CODES.contains(&member.as_str())
+            {
+                continue;
+            }
             gaps.push(Gap::NshmFieldMismatch(
                 pair.rust.to_owned(),
                 pair.nshm.to_owned(),
@@ -2271,6 +2343,12 @@ fn diff_string_union(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
     }
     for member in actual {
         if !expected.contains(member) {
+            if LEGACY_NSHM_UNION_MEMBERS
+                .iter()
+                .any(|(union, legacy)| *union == pair.nshm && *legacy == member)
+            {
+                continue;
+            }
             gaps.push(Gap::NshmFieldMismatch(
                 pair.rust.to_owned(),
                 pair.nshm.to_owned(),
@@ -3042,6 +3120,7 @@ fn refusal_and_adaptation_literals_match_core() {
     let refusal_literals: Vec<String> = agents_hub::Refusal::ALL
         .iter()
         .map(|refusal| refusal.as_str().to_owned())
+        .filter(|literal| !NSHM_DEFERRED_REFUSAL_CODES.contains(&literal.as_str()))
         .collect();
     match nshm.unions.get("RefusalCode") {
         Some(UnionDecl::Strings(members)) => assert_eq!(

@@ -606,10 +606,12 @@ pub enum McpTransport {
     },
 }
 
+#[cfg(any(feature = "acp", feature = "claude", test))]
 pub(crate) fn mcp_header_name(env_key: &str) -> String {
     env_key.replace('_', "-")
 }
 
+#[cfg(any(feature = "acp", feature = "claude", test))]
 pub(crate) fn resolve_mcp_headers(env_keys: &[String]) -> Result<Vec<(String, String)>, Refused> {
     let mut headers = Vec::new();
     for key in env_keys {
@@ -823,10 +825,12 @@ impl From<&str> for ContentBlock {
     }
 }
 
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Encodes bytes as canonical padded base64 for native image blocks that carry
 /// encoded data.
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
 pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -851,6 +855,7 @@ pub(crate) fn encode_base64(bytes: &[u8]) -> String {
 }
 
 /// Detects the image media type supported by native multimodal image blocks.
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
 pub(crate) fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -867,6 +872,7 @@ pub(crate) fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
 
 /// Reads a local image path into `(media_type, base64_data)` for drivers whose
 /// native image blocks accept only encoded data.
+#[cfg(any(feature = "acp", feature = "claude", feature = "dsh", test))]
 pub(crate) fn load_image_block(path: &str) -> Result<(String, String), Refused> {
     let bytes = std::fs::read(path)
         .map_err(|_| Refused::new(Refusal::InvalidInput, "image path could not be read"))?;

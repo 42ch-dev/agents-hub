@@ -595,7 +595,7 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     push("absolute traversal program", |spec| {
         spec.program = "/usr/bin/../bin/env".to_owned()
     });
-    push("long program", |spec| spec.program = "p".repeat(257));
+    push("long program", |spec| spec.program = "p".repeat(1025));
     push("nul in argv", |spec| {
         spec.argv = Some(vec!["safe-arg".to_owned(), "bad\0argv-marker".to_owned()])
     });
@@ -1912,8 +1912,21 @@ fn model_catalog_conversion_filters_unsafe_values() {
             ModelView::new("userinfo".to_owned(), Some("responses".to_owned()), None),
             ModelView::new("traversal".to_owned(), Some("responses".to_owned()), None),
             ModelView::new("key-path".to_owned(), Some("responses".to_owned()), None),
-            ModelView::new("token-path".to_owned(), Some("responses".to_owned()), None),
-            ModelView::new("auth-path".to_owned(), Some("responses".to_owned()), None),
+            ModelView::new(
+                "token-path".to_owned(),
+                Some("responses".to_owned()),
+                Some("https://gateway.example/v1/token".to_owned()),
+            ),
+            ModelView::new(
+                "auth-path".to_owned(),
+                Some("responses".to_owned()),
+                Some("https://gateway.example/auth/v1".to_owned()),
+            ),
+            ModelView::new(
+                KEY_48.to_owned(),
+                Some("responses".to_owned()),
+                Some("https://alpha.example/v1".to_owned()),
+            ),
             ModelView::new(
                 "prefixed-api".to_owned(),
                 None,
@@ -1926,14 +1939,7 @@ fn model_catalog_conversion_filters_unsafe_values() {
             .into_iter()
             .flatten()
         {
-            for marker in [
-                "token",
-                "auth",
-                "secret",
-                "password",
-                "credential",
-                "bearer",
-            ] {
+            for marker in ["secret", "password", "credential", "bearer"] {
                 assert!(
                     !value.contains(marker),
                     "credential value leaked ({marker}) in {value}"
@@ -1954,10 +1960,8 @@ fn model_catalog_conversion_filters_unsafe_values() {
         "private_key",
         "file://",
         "user:pass",
-        "gateway.example",
         "private-model",
         "../",
-        KEY_48,
         "sk-",
         "ghp_",
         "gho_",

@@ -780,7 +780,7 @@ async fn stream_pipeline(
 
 fn expected_stream_kinds(fixture: FixtureKind, frames: usize) -> Vec<&'static str> {
     let cycle: &[&str] = match fixture {
-        FixtureKind::Acp => &["text", "thought", "tool_call", "status"],
+        FixtureKind::Acp => &["text", "thought", "tool_call", "plan"],
         FixtureKind::PiRpc => &["text", "thought"],
         FixtureKind::Codex | FixtureKind::Claude | FixtureKind::Dsh | FixtureKind::OmpRpc => {
             &["text", "thought", "tool_call", "tool_call_update"]
@@ -808,7 +808,7 @@ fn frame_matches(fixture: FixtureKind, index: usize, frame: &TurnFrame, expected
                     && *input == json!({"command": "fixture-command"})
             }
         },
-        ("status", TurnFrame::Status { message }) => message == "running",
+        ("plan", TurnFrame::Plan { text }) => text == "running",
         ("tool_call_update", TurnFrame::ToolCallUpdate { id, output, .. }) => {
             *id == format!("call-{}", index.saturating_sub(1)) && output == "done"
         }

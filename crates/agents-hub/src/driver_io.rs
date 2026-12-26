@@ -5,8 +5,22 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-use tokio::process::{ChildStderr, ChildStdout};
+#[cfg(any(
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncReadExt;
+use tokio::process::ChildStderr;
+#[cfg(any(
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
+use tokio::process::ChildStdout;
 
 const DEFAULT_STDERR_TAIL_BYTES: usize = 4096;
 
@@ -60,6 +74,12 @@ pub(crate) async fn drain_stderr_tail(mut stderr: ChildStderr, state: Arc<Mutex<
 }
 
 /// Reads one LF-terminated JSONL line bounded to `max_bytes` bytes.
+#[cfg(any(
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
 pub(crate) async fn read_line_limited(
     reader: &mut tokio::io::BufReader<ChildStdout>,
     max_bytes: usize,

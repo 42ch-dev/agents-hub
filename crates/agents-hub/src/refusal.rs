@@ -275,11 +275,38 @@ impl fmt::Display for Refused {
 }
 
 /// Maximum characters kept from an upstream error summary.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 const MAX_UPSTREAM_DETAIL_CHARS: usize = 160;
 /// Maximum characters inspected before tokenizing an upstream error summary.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 const MAX_UPSTREAM_RAW_CHARS: usize = 1024;
 
 /// Classifies a bounded upstream error summary into an actionable refusal code.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 pub(crate) fn classify_upstream_refusal(raw: &str) -> Option<Refusal> {
     let bounded: String = raw.chars().take(MAX_UPSTREAM_RAW_CHARS).collect();
     let lower = bounded.to_ascii_lowercase();
@@ -336,6 +363,15 @@ pub(crate) fn classify_upstream_refusal(raw: &str) -> Option<Refusal> {
     None
 }
 
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 fn is_format_char(ch: char) -> bool {
     matches!(
         ch,
@@ -346,6 +382,15 @@ fn is_format_char(ch: char) -> bool {
     )
 }
 
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 fn upstream_key_is_sensitive(key: &str) -> bool {
     let compact: String = key
         .chars()
@@ -387,6 +432,15 @@ fn upstream_key_is_sensitive(key: &str) -> bool {
         || compact.ends_with("apikey")
 }
 
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 fn upstream_token_is_sensitive(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     if let Some((_scheme, rest)) = token.split_once("://") {
@@ -497,6 +551,15 @@ fn upstream_token_is_sensitive(token: &str) -> bool {
 
 /// Returns a bounded, secret-free upstream error summary, or `None` when no
 /// safe detail remains.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
     let mut cleaned = String::with_capacity(raw.len().min(MAX_UPSTREAM_RAW_CHARS));
     for ch in raw.chars().take(MAX_UPSTREAM_RAW_CHARS) {
@@ -538,12 +601,30 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
 
 /// Builds a refusal for an actionable upstream failure with a bounded,
 /// secret-free summary; unclassified failures keep only the static prefix.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 pub(crate) fn upstream_refusal(fallback: Refusal, prefix: &str, raw: &str) -> Refused {
     let code = classify_upstream_refusal(raw).unwrap_or(fallback);
     upstream_refusal_for(code, fallback, prefix, raw)
 }
 
 /// Builds a refusal for an explicitly classified upstream failure.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 pub(crate) fn upstream_refusal_for(
     code: Refusal,
     fallback: Refusal,

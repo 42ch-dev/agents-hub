@@ -2013,8 +2013,7 @@ async fn reasoning_effort_accepts_off_none_low_at_open_and_set_model() {
         let commands = fs::read_to_string(dir.join("fixture-commands.log")).expect("commands log");
         let last_level = commands
             .lines()
-            .filter(|line| line.contains("\"set_thinking_level\""))
-            .last()
+            .rfind(|line| line.contains("\"set_thinking_level\""))
             .expect("set_thinking_level command");
         assert!(
             last_level.contains(&format!("\"level\":\"{effort}\"")),
