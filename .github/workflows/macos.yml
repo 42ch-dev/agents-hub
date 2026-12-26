@@ -37,3 +37,7 @@ jobs:
         with:
           tool: nextest@0.9.152
       - run: cargo nextest run --locked --profile ci -p agents-hub -p agents-hub-fixtures -p agents-hub-nshm -p agents-hub-conformance -p agents-hub-dev
+      # nextest cannot execute doctests; run the workspace doctests explicitly
+      # with the same driver feature groups as the Linux lane.
+      - name: Doctests
+        run: cargo test --locked --doc --workspace --features agents-hub/all-drivers,agents-hub-nshm/all-drivers

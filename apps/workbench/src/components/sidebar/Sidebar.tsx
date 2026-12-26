@@ -11,6 +11,7 @@ import {
   attentionRows,
   canonicalBucketRows,
   canonicalRuntimeRows,
+  discoveryFailureReasonCopy,
   filterRowsByProfile,
   runtimeProfileGroups,
 } from "../../helpers/capabilities";
@@ -180,6 +181,13 @@ function AttentionEntryRow(props: {
           ? t("discovery.needsAttention.cause.untrusted_file")
           : t("discovery.needsAttention.cause.discovery_probe_failed")}
       </Text>
+      <If when={props.row().failureReason}>
+        {(failureReason) => (
+          <Text testID={`attention-reason-${props.row().entry}`} style={styles.muted}>
+            {discoveryFailureReasonCopy(failureReason())}
+          </Text>
+        )}
+      </If>
       <Text testID={`attention-remediation-${props.row().entry}`} style={styles.muted}>
         {reason() === "untrusted_file"
           ? t("discovery.needsAttention.remediation.untrusted_file")

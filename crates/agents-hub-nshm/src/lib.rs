@@ -336,6 +336,8 @@ impl AgentsHub {
 
     /// Registers a custom ACP agent and returns its opaque runtime view.
     ///
+    /// A bare `program` is resolved by pure-Rust `PATH` discovery before trust checks.
+    ///
     /// # Errors
     /// Returns a stable refusal when the specification is invalid, unresolved, or untrusted.
     pub async fn register_acp_agent(

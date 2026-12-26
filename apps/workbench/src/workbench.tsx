@@ -43,7 +43,6 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
 }
 
 export {
-  ADAPTATION_LEGEND_GROUPS,
   adaptationControls,
   adaptationCopy,
   adaptationFor,
@@ -57,6 +56,8 @@ export {
   capabilityTableRows,
   capabilityTasks,
   defaultBindingIdForProfile,
+  discoveryFailureForEntry,
+  discoveryFailureReasonCopy,
   filterRowsByProfile,
   hostAuthLabel,
   inspectorProfile,
@@ -73,6 +74,7 @@ export {
 } from "./helpers/capabilities";
 export type { UserTaskRow } from "./helpers/capabilities";
 export {
+  attachmentSummary,
   catalogDestinations,
   catalogProviderCount,
   catalogReadonlyCopy,
@@ -80,7 +82,9 @@ export {
   destinationInfoText,
   entryProfiles,
   filteredCatalogProviders,
+  isBase64Data,
   loopbackDefaults,
+  validateAttachment,
   validateDestination,
   zeroCostBlock,
 } from "./helpers/format";

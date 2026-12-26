@@ -19,7 +19,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   kernel), `crates/agents-hub-nshm` (publishable NSHM native module over
   `nsh-core`), `crates/agents-hub-dev` (non-published `publish = false` development
   crate owning Workbench Mock, scripted-latency, loopback and fixture-process
-  behavior), `crates/agents-hub-fixtures` (internal fixture binaries and
+  behavior; its `supervise` module re-includes `crates/agents-hub/src/supervise/
+  {reclaim,request,spawn,tree}.rs` and `win32_job.rs` on Windows through `#[path]`
+  attributes), `crates/agents-hub-fixtures` (internal fixture binaries and
   fixture-driven driver tests), `crates/agents-hub-conformance` (internal black-box
   conformance suite), and `crates/agents-hub-loopback` (internal loopback test
   harness). Consumer fixtures and prototypes live under `fixtures/` and
@@ -29,34 +31,53 @@ fixture test plans and raw measurement logs live with the code or local evidence
   cfg, each crate root enables `doc(cfg)` under that cfg only, and each crate
   ships a `NOTICE` carrying the cleaned release notice text.
 - **Core contracts.** `PermissionMode` is closed to `DenyAll` (default),
-  `AllowAll` and `Default`; NSHM literals are `denyAll`, `allowAll` and `default`,
-  with no JavaScript permission callback. `Default` is accepted by every driver:
-  ACP fails closed by selecting a reject option, or cancelling when no reject option
-  is offered; Codex sets `AskForApproval::Never` for `DenyAll` and
-  `AskForApproval::OnRequest` for `Default` and `AllowAll`, and sets
-  `ApprovalsReviewer::User` on thread start, resume and structured-shot turn start,
-  with only `AllowAll` accepting approval requests while `Default` declines or
-  denies them; Claude routes tool permission requests and denies them under
-  `DenyAll` and `Default` with the session permission policy reason (only `AllowAll`
-  allows); drivers without permission routing preserve host/SDK default behavior.
+  `AllowAll`, `Default` and `Interactive`; NSHM literals are `denyAll`, `allowAll`,
+  `default` and `interactive`. Static modes use no JavaScript permission callback;
+  `Interactive` routes each request to `SessionOptions.approval_handler:
+  Option<Arc<dyn ApprovalHandler>>` (NSHM `onApproval`) and is fail-closed: a
+  missing handler, handler error, timeout or `Cancel` denies or cancels.
+  `ApprovalRequest { id, kind, title, detail, options }` carries `ApprovalKind`
+  (`ToolCall`, `CommandExecution`, `FileChange`, `Permissions`, `UserInput`,
+  `Other`), `ApprovalOption { id, label, decision }` and `ApprovalDecision`
+  (`AllowOnce`, `AllowAlways`, `DenyOnce`, `DenyAlways`, `Cancel`,
+  `UserInput { text }`). `Default` is accepted by every driver: ACP fails closed by
+  selecting a reject option, or cancelling when no reject option is offered; Codex
+  sets `AskForApproval::Never` for `DenyAll` (pinning a read-only sandbox when no
+  explicit `SandboxPolicy` is given) and `AskForApproval::OnRequest` for `Default`,
+  `AllowAll` and `Interactive`, and sets `ApprovalsReviewer::User` on thread start,
+  resume and structured-shot turn start, with only `AllowAll` accepting approval
+  requests, `Interactive` asking the approval handler, and `Default` declining or
+  denying them; Claude routes tool permission requests, denies them under `DenyAll`
+  and `Default` with the session permission policy reason (only `AllowAll` allows),
+  and asks the approval handler under `Interactive`; drivers without permission
+  routing preserve host/SDK default behavior.
   `SessionProfile` is closed to `Agentic`, `PureReasoning` and `StructuredShot`, with
   `SessionProfile::ALL` in that order and stable snake_case literals `agentic`,
   `pure_reasoning` and `structured_shot`. `ModelSelection` carries `model_id` and
   optional `provider`, `reasoning_effort` and `service_tier` overrides (builders
   `with_provider`, `with_reasoning_effort`, `with_service_tier`; omitted values use
   runtime defaults; provider selection is not gated by catalog `customizable`).
-  `SessionOptions` carries `profile`, `binding`, `permission_mode`, `cwd`, `timeout`,
-  `model`, `resume` and `mcp_servers`; `SessionOptions::new(cwd)` defaults to
-  Agentic/DenyAll with no explicit binding, timeout, model, resume token or MCP
-  servers and complete `with_*()` builders (including `with_binding`).
+  `SessionOptions` carries `profile`, `binding`, `permission_mode`,
+  `approval_handler`, `sandbox_policy`, `instructions`, `max_turns`, `env`, `cwd`,
+  `timeout`, `model`, `resume` and `mcp_servers`; `SessionOptions::new(cwd)` defaults
+  to Agentic/DenyAll with `SandboxPolicy::HostDefault`, no explicit binding,
+  approval handler, instructions, max turns, env overlay, timeout, model, resume
+  token or MCP servers, and complete `with_*()` builders (including `with_binding`,
+  `with_approval_handler`, `with_sandbox_policy`, `with_instructions`,
+  `with_max_turns`, `with_env`).
   `SessionOptions.timeout` is the sole overall turn deadline.
   `StructuredShotTask { prompt, output_schema, instructions }` is carried by
   `TurnRequest::StructuredShot`; `instructions: Option<String>` is built with
   `with_instructions(Option<String>)`, and no per-task deadline field exists.
+  `TurnRequest::Multimodal { content: Vec<ContentBlock> }` (builder
+  `TurnRequest::multimodal`) carries `ContentBlock::{Text, ImageBase64, ImagePath,
+  FileRef}` blocks; `TurnRequest::agentic(prompt)` builds a plain agentic request.
   The `Session` trait exposes `id()` (`ses_…`), `capabilities()` (measured narrowed
-  capabilities), `advertised_models()` / `current_model()` (default `Ok(Vec::new())`
-  / `Ok(None)`), `set_model(selection)` (default `Err(UNSUPPORTED)`), and
-  `Refused.prompt_dispatched` (`bool`, `with_prompt_dispatched`). `Cleanup` has
+  capabilities), `resume_token()` (default `None`), `steer(prompt)` (default
+  `Err(UNSUPPORTED)`), `advertised_models()` / `current_model()` (default
+  `Ok(Vec::new())` / `Ok(None)`), `set_model(selection)` (default
+  `Err(UNSUPPORTED)`), and `Refused.prompt_dispatched` (`bool`,
+  `with_prompt_dispatched`). `Cleanup` has
   `Done`, `Failed`, `Skipped` and `NotNeeded`; a lazy driver that never spawned a
   process reports `NotNeeded` and still classifies as `Reclaimed`.
   `StructuredShotSupport { output_schema }` is the only StructuredShot-scoped
@@ -94,12 +115,16 @@ fixture test plans and raw measurement logs live with the code or local evidence
   or `NVM_DIR` paths, Nix profile directories (`~/.nix-profile/bin`,
   `~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`,
   `/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS
-  `/etc/paths` plus sorted `/etc/paths.d/*` entries. `DiscoveryOptions` (`login_shell`,
+  `/etc/paths` plus sorted `/etc/paths.d/*` entries. On Windows, bare command names
+  resolve through case-insensitive `PATHEXT` extensions (`.exe` first; default
+  `.COM;.EXE;.BAT;.CMD`), and `.cmd`/`.bat` candidates are invoked through a
+  validated batch path that rejects `cmd.exe` metacharacters and quoting hazards
+  with `INVALID_INPUT` without echoing argv. `DiscoveryOptions` (`login_shell`,
   `extra_dirs`; `::new()`, `with_login_shell`, `with_extra_dirs`) drives
   `AgentsHub::discover_with_options`; `Discovery::run_with_login_shell` is the
   explicit direct-manifest login-shell entry point. A
-  login-shell probe exists only as an explicit opt-in, runs isolated with a
-  temporary `HOME`, and quotes the `fish` `set -gx PATH` list correctly.
+  login-shell probe exists only as an explicit opt-in, runs the user shell under
+  the real `HOME`, and quotes the `fish` `set -gx PATH` list correctly.
   `ProbeEnv::current()` and `AgentsHub::discover_default()` supply the caller
   environment. When an opt-in probe batch exceeds `ProbeEnv.deadline`, `run_batch`
   captures the `ReclaimProof` from process reclaim and records its cleanup/proof
@@ -137,7 +162,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `TreeGuard` observes the SDK-owned leader with `waitid` (`WNOWAIT`) and
   suppresses the group signal only when the leader is confirmed reaped (`ECHILD`),
   preserving pgid-reuse safety; other observation errors keep the safety net, and
-  non-Unix platforms use the platform kill. Every driver composes `sealed_args ++ binding_extra_args` through one
+  Windows terminates the Win32 Job Object (`TerminateJobObject`) and polls the job's
+  PID list for real reclaim observations. Unix reclaim is process-group scoped: a
+  descendant that calls `setsid()` leaves the supervised process group and is not
+  observed or signalled by the group-scoped ladder. Every driver composes `sealed_args ++ binding_extra_args` through one
   shared helper; sealed flags are driver-owned, binding extras are opaque data
   never parsed as URL or mode policy, and `INVALID_INPUT` rejects any binding arg
   naming a sealed option in `--flag value` or `--flag=value` form. Native SDK
@@ -152,11 +180,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `[Agentic, StructuredShot]` for Claude and Codex; `[PureReasoning]` for omp RPC;
   and `[StructuredShot]` for omp StructuredShot. `supports_model_selection()` is
   `true` for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot` and `pi-rpc`,
-  and `false` for `omp-rpc`. `supports_model_provider()` is `true` for `codex`,
-  `dsh`, `omp-structured-shot` and `pi-rpc`; a driver that cannot carry a provider
+  and `false` for `omp-rpc`. `supports_model_provider()` is `true` for `acp`,
+  `codex`, `dsh`, `omp-structured-shot` and `pi-rpc`; a driver that cannot carry a provider
   override refuses `provider: Some(_)` with `UNSUPPORTED` instead of ignoring it.
-  `supports_reasoning_effort()` is `true` for `acp`, `claude`, `codex`, `dsh` and
-  `omp-structured-shot`, and `supports_service_tier()` is `true` for `codex` only;
+  `supports_reasoning_effort()` is `true` for `acp`, `claude`, `codex`, `dsh`,
+  `omp-structured-shot` and `pi-rpc`, and `supports_service_tier()` is `true` for `codex` only;
   both flags project onto `ProfileBindingAdaptation` and `ProfileBindingView` as
   `supports_reasoning_effort`/`supportsReasoningEffort` and
   `supports_service_tier`/`supportsServiceTier`, and unsupported overrides return
@@ -165,7 +193,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   rejections to `INVALID_INPUT`. StructuredShot `instructions` are supported by
   `omp-structured-shot` and `claude` through the sealed `--system-prompt` argument
   per ephemeral process and by `codex` through an ephemeral per-turn thread with
-  `developer_instructions`. `AcpDriver` accepts no catalog source and exposes no
+  `developer_instructions`. `Session::resume_token()` is implemented by `acp`,
+  `claude`, `codex`, `dsh` and `pi-rpc`; `Session::steer(prompt)` is implemented by
+  `codex`, `dsh` and `pi-rpc` (trait default `UNSUPPORTED`). `AcpDriver` accepts no catalog source and exposes no
   `list_models` (`listModels: no`); ACP open-session model listing is the
   session-advertised path.
   Each `ProfileBindingAdaptation` carries `supports_model_selection`,
@@ -236,9 +266,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   every `AGENTS_HUB_LOOPBACK_*` read are absent from published code. Every
   production driver launches over the ambient host `HOME` inherited from the caller,
   so the host authenticates from its own stored configuration or caller variables.
-  Isolation that remains belongs to explicit test/loopback fixtures and the opt-in
-  login-shell probe only. Mock, scripted-latency, loopback and fixture-process
-  behavior lives in `crates/agents-hub-dev`; that crate reaches the kernel through
+  Isolation that remains belongs to explicit test/loopback fixtures only. Mock,
+  scripted-latency, loopback and fixture-process behavior lives in
+  `crates/agents-hub-dev`, whose `supervise` module re-includes the kernel's
+  `supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows)
+  sources through `#[path]` attributes; that crate reaches the kernel through
   the public `Driver` trait, `AgentsHub::with_drivers`/`register_driver`, manifest
   `Entry`, `VerifiedRuntime::verify` and NSHM's Rust-only extra-driver/extra-runtime
   constructor.
@@ -298,30 +330,37 @@ fixture test plans and raw measurement logs live with the code or local evidence
   equal `support().to_capabilities()`, and handshake-derived probes narrow only
   unconfirmed `Supported` levels. `PureReasoningSupport { zero_tool_seal,
   destination_attestation }` remains separate.
-- **NSHM surface.** `agents-hub-nshm` targets Native Shell 0.10 over `nsh-core`
+- **NSHM surface.** `agents-hub-nshm` targets Native Shell 0.11 over `nsh-core`
   0.11.0 and exposes only `AgentsHub` and `Session` plus opaque DTOs.
   `SessionProfileView` is `agentic | pure_reasoning | structured_shot`;
   `StructuredShotSupportView` has only `outputSchema`. Closed enums are generated
   as TypeScript string-literal unions (`PropEnum`): `SessionProfileView`,
   `AdaptationStatus`, `AdaptationReason`, `DriverId`, `CatalogSource`, `CatalogTier`,
   `CatalogReason`, `ProviderKind`, `HostAuthStatus`, `CapabilitySupport`,
-  `PermissionMode`, `StopReason`, `ReclaimReason`, `LeaderExit`, `TreeExit`,
-  `AbortObservation`, `Cleanup` (including `"not_needed"`), `ReclaimClass` and
-  `RefusalCode` (including `"HANDLE_CLOSED"`). `McpServerView` is a tagged
+  `PermissionMode` (including `"interactive"`), `SandboxPolicyView`,
+  `DiscoveryFailureReason`, `ToolCallStatusView`, `ApprovalKindView`, `StopReason`,
+  `ReclaimReason`, `LeaderExit`, `TreeExit`, `AbortObservation`, `Cleanup`
+  (including `"not_needed"`), `ReclaimClass` and `RefusalCode` (including
+  `"HANDLE_CLOSED"`, `"RATE_LIMITED"`, `"QUOTA_EXCEEDED"`, `"MODEL_NOT_FOUND"` and
+  `"CONTEXT_OVERFLOW"`). `ApprovalDecisionView` and `ContentBlockView` are tagged
+  discriminated unions on `kind` and `type`. `McpServerView` is a tagged
   discriminated union on `transport` (`stdio` with `name`/`program`/`args`/`envKeys`,
-  `http` and `sse` with `name`/`url`), not an interface.
+  `http` and `sse` with `name`/`url` plus optional `headerEnvKeys`), not an interface.
   `ProfileBindingView` exposes `binding`, `profile`, `status`, `reason`, `driver`,
   `capabilities`, `supportsModelSelection`, `supportsModelProvider`,
   `supportsReasoningEffort`, `supportsServiceTier`, `support`,
   `pureReasoningSupport`, `structuredShotSupport` and `hostAuth`; `ProbeView`
   exposes `hostAuth` as well. `ContractView` adds optional `binding` for explicit
-  multi-binding selection, and `ModelSelectionView` carries `modelId`, `provider?`,
+  multi-binding selection, optional `sandboxPolicy` (`SandboxPolicyView`:
+  `host_default` | `read_only` | `workspace_write` | `full_access`), optional
+  `instructions` and `maxTurns` (agentic), and optional `env` (`EnvVarView { key,
+  value }`), and `ModelSelectionView` carries `modelId`, `provider?`,
   `reasoningEffort?` and `serviceTier?`. `hub.discover(options?)` accepts optional
   `DiscoveryOptionsView { loginShell?, extraDirs? }`; `hub.inspectProfileBinding`
   and `hub.probeForBinding` select a named binding; `hub.inspectProfile(runtime,
   profile)` and `hub.probeFor` delegate directly to Rust and keep first-runnable
-  binding behavior; `hub.runOnce(runtime, contract, request, onFrame?)` returns
-  `RunOnceResultView { outcome, proof }` and always closes the session.
+  binding behavior; `hub.runOnce(runtime, contract, request, onFrame?, onApproval?)`
+  returns `RunOnceResultView { outcome, proof }` and always closes the session.
   `hub.supportedProfiles` is not a method: `DiscoveryView.adaptations` carries
   `supportedProfiles`, `profileBindings`, `catalogAvailable`, `catalogSource`,
   `catalogTier` (one of `catalog`, `default_only`, `session_advertised`, `unavailable`)
@@ -332,19 +371,23 @@ fixture test plans and raw measurement logs live with the code or local evidence
   exposes `kind` (`"real" | "host_managed"`) and `ModelView` exposes rich metadata
   fields alongside `modelId`. `Session.advertisedModels()` returns `ModelView[]`,
   `Session.currentModel()` returns `ModelView | null`, and `Session.setModel(selection)`
-  switches the open session in place (ACP/PiRPC; other drivers return `UNSUPPORTED`);
-  all fail with `HANDLE_CLOSED` after disposal (async methods reject; synchronous
-  methods throw). `Session.id()` returns the opaque
-  `ses_…` handle and `Session.capabilities()` returns the measured narrowed
-  `CapabilityView`. `FrameView` is a tagged union with `"text"`, `"thought"`,
-  `"tool_call"`, `"tool_call_update"`, `"status"` and `"plan"` (the last carries
-  `seq` and payload-faithful `text` bounded only to the metadata byte limit).
+  switches the open session in place (ACP/PiRPC/Codex; other drivers return
+  `UNSUPPORTED`); all fail with `HANDLE_CLOSED` after disposal (async methods reject;
+  synchronous methods throw). `Session.id()` returns the opaque
+  `ses_…` handle, `Session.capabilities()` returns the measured narrowed
+  `CapabilityView`, `Session.resumeToken()` returns the native resume token or
+  `null`, and `Session.steer(prompt)` delivers a mid-turn steering prompt. `FrameView`
+  is a tagged union with `"text"`, `"thought"`, `"tool_call"`, `"tool_call_update"`
+  (carrying `seq`, `id`, `output`, and optional `status`, `isError`, `exitCode`,
+  `diff`), `"status"` and `"plan"` (the last carries `seq` and payload-faithful
+  `text` bounded only to the metadata byte limit).
   `RefusalView` and refusal-shaped errors carry `promptDispatched: boolean`;
   `AgentsHub.parseRefusal` preserves it and defaults plain `{ code, message }`
   objects to `false`. `AcpAgentSpecView.argv` is optional
   and defaults to an empty list.
-  `PermissionMode` is `denyAll | allowAll | default`. `TurnRequestView` accepts
-  `profile?`, `consent?`, `prompt`, `outputSchema?` and `instructions?` with no
+  `PermissionMode` is `denyAll | allowAll | default | interactive`.
+  `TurnRequestView` accepts `profile?`, `consent?`, `prompt`, `outputSchema?`,
+  `instructions?` and `attachments?` (`ContentBlockView[]` on `agentic`) with no
   deadline field; `structured_shot` rejects `consent` only; an omitted `profile`
   means the session's bound profile. `instructions` applies to `pure_reasoning`
   and `structured_shot`: on `pure_reasoning` omitted or `null` sends an empty wire
@@ -357,18 +400,30 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `type: "object"`, `additionalProperties: false`, all properties in `required`,
   nullable fields as `["<type>", "null"]`, and no `oneOf` + `const` discriminator
   idioms; there are no per-keyword schema dialect capability flags.
-  `session.turn(request, onFrame?)` has an optional frame callback;
-  `TurnOutcomeView.usage` is exposed; failed turns reject rather than projecting
-  `stop: "refused"`. `AgentsHub.parseRefusal` returns `null` for a plain `Error`, a
+  `session.turn(request, onFrame?, onApproval?)` has optional frame and approval
+  callbacks; `TurnOutcomeView.usage` (`UsageView` with `inputTokens`, `outputTokens`,
+  and optional `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`, `costUsd`,
+  `contextWindowUsed`, `contextWindowSize`) is exposed; failed turns reject rather
+  than projecting `stop: "refused"`. `AgentsHub.parseRefusal` returns `null` for a plain `Error`, a
   `TypeError`, `null` or an object without string `code` and `message`.
   `AgentsHub.ack` and `acked` do not exist. `registerAcpAgent` takes `id`,
   `program`, optional `argv` (defaults to an empty list) and optional `clientInfo`
   with no `env_keys` field. There is deliberately no duplicate `exactDestination`
   boolean: a Tier-1 exact destination requires
   `pureReasoningSupport.destinationAttestation === "supported"`,
-  `provider.kind === "real"`, and non-empty `api`/`baseUrl`. Frames stay
-  FIFO with per-turn sequence numbers and bounded delivery (a per-turn frame and
-  byte budget). Opaque metadata (tool-call ids, status) is validated and
+  `provider.kind === "real"`, and non-empty `api`/`baseUrl`.
+  `ApprovalRequestView`, `ApprovalOptionView`, `ApprovalDecisionView` and
+  `ApprovalKindView` project interactive approvals; `onApproval` may return a
+  decision or a Promise of one, is pumped on the engine thread through
+  `Callback::call_async` concurrently with frame delivery, and is fail-closed (a
+  missing active callback returns `CANCELLED` `approval callback unavailable`; a
+  timeout uses session `timeoutMs` or a 300-second default and returns `TIMEOUT`
+  `approval callback timed out`). `DiscoveryView` adds `probeFailedReasons` and
+  `untrustedReasons` (`DiscoveryFailureView { entry, reason }` with
+  `DiscoveryFailureReason` categories). Frames stay FIFO with per-turn sequence
+  numbers; one explicit per-turn memory guard (`MAX_BYTES_PER_TURN = 64 MiB`)
+  returns `PROTOCOL_ERROR` instead of silently truncating frames (the old
+  8192-frame and 256 KiB truncation traps are removed). Opaque metadata (tool-call ids, status) is validated and
   sanitized; model `Text`/`Thought`/`StructuredShot` payloads, tool names and tool
   input (`path`, `cwd`, `command` included) pass through faithfully. Async hub
   operations offload only engine-thread-free `Send` values through
@@ -449,16 +504,22 @@ fixture test plans and raw measurement logs live with the code or local evidence
   whitespace, control characters, userinfo or fragment. Every failure is
   `INVALID_INPUT` before any spawn and names the server, never the value. Hub
   admission and direct driver opens share one validator before any spawn:
-  resume/MCP on non-agentic profiles return `INVALID_INPUT`, resume/MCP return
+  resume/MCP/`instructions`/`max_turns`/`AllowAll`/`Interactive` on non-agentic
+  profiles return `INVALID_INPUT`, resume/MCP return
   `UNSUPPORTED` unless the driver's `support().resume` / `support().mcp_injection`
-  is `Supported`; `PermissionMode::AllowAll` on an agentic session requires
-  `permission_policy`, and `PermissionMode::Default` is accepted for every profile;
-  ACP fails closed by rejecting or cancelling; Codex sets `AskForApproval::Never`
-  under `DenyAll` and `AskForApproval::OnRequest` under `Default`/`AllowAll` with
-  `ApprovalsReviewer::User`, accepting only `AllowAll`; Claude routes tool
-  permission requests and denies them under `DenyAll`/`Default`; drivers without
-  permission routing preserve host/SDK default behavior; requested servers live
-  only in `SessionOptions.mcp_servers`; there is no second session contract.
+  is `Supported`; `PermissionMode::AllowAll` and `PermissionMode::Interactive` on
+  an agentic session require `permission_policy`, and `PermissionMode::Default` is
+  accepted for every profile; `Interactive` routes each request to
+  `ApprovalHandler` and is fail-closed on a missing handler, error, timeout or
+  `Cancel`; ACP fails closed by rejecting or cancelling; Codex sets
+  `AskForApproval::Never` under `DenyAll` (pinning a read-only sandbox when no
+  explicit `SandboxPolicy` is given) and `AskForApproval::OnRequest` under
+  `Default`/`AllowAll`/`Interactive` with `ApprovalsReviewer::User`, accepting only
+  `AllowAll`, asking the handler under `Interactive`, and declining or denying
+  under `Default`; Claude routes tool permission requests, denies them under
+  `DenyAll`/`Default`, and asks the approval handler under `Interactive`; drivers
+  without permission routing preserve host/SDK default behavior; requested servers
+  live only in `SessionOptions.mcp_servers`; there is no second session contract.
   Refusal messages and source chains never retain raw peer or SDK error values
   that could echo tokens or MCP config. MCP specs and NSHM views carry key names
   only: values are read from the hub process environment at spawn for those keys,
@@ -545,8 +606,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
 - **Zero kernel credential handling and caller-environment inheritance.** No
   production spawn calls `env_clear()` or filters names through an allowlist; a
   variable set only in the parent environment reaches every production driver
-  child unchanged, and the test/loopback fixtures plus the opt-in login-shell probe
-  keep explicit isolation. No provider key env-name mapping, alias, fallback or
+  child unchanged, and the test/loopback fixtures keep explicit isolation. No provider key env-name mapping, alias, fallback or
   secret logging exists. Authentication is proven only by host-owned probe,
   handshake or turn outcomes; a classified authentication failure returns
   `HOST_AUTH_UNAVAILABLE` with a constant message naming host login or the caller
@@ -567,25 +627,39 @@ fixture test plans and raw measurement logs live with the code or local evidence
   cause. `Drop` on `ProcessTree`/`TreeGuard` kills an unreclaimed tree as a safety
   net and never replaces or reports a proof; on Unix `TreeGuard` checks leader
   reap state with `waitid` (`WNOWAIT`), suppressing the group signal only on
-  confirmed `ECHILD` and preserving the safety net on other observation errors,
-  while non-Unix platforms use the platform kill.
+  confirmed `ECHILD` and preserving the safety net on other observation errors;
+  Windows supervision uses a Win32 Job Object with kill-on-close, and reclaim
+  terminates the job (`TerminateJobObject`) and polls its PID list for real
+  observations. On Unix, reclaim is process-group scoped: a descendant that calls
+  `setsid()` leaves the supervised process group and is not observed or signalled
+  by the group-scoped ladder.
 - **Discovery safety.** Manifest parsing rejects duplicate ids, commands and
   aliases, empty or duplicate bindings, empty or duplicate profiles, and unknown
   catalog bindings. Executable trust checks canonicalize paths, reject unsafe
   ownership or world-writable `0o002` permissions (a group-writable `0o020` Linux
   user-private-group file is accepted), trim `\r` in CRLF shebang lines, and walk
   bounded four-file shebang chains consistently for discovery and custom
-  registration; a trust-verified absolute program path is accepted. Discovery
+  registration; a trust-verified absolute program path is accepted. On Windows,
+  trust validates the file's NTFS owner and DACL (owner must be the current user,
+  `SYSTEM`, `Administrators` or `TrustedInstaller`; write-capable ACEs may name
+  only those trusted SIDs) and verifies one canonical file without following
+  shebangs; discovery resolves bare commands through case-insensitive `PATHEXT`
+  extensions (`.exe` first) and invokes `.cmd`/`.bat` programs through a validated
+  batch path that rejects `cmd.exe` metacharacters and quoting hazards with
+  `INVALID_INPUT` without echoing argv. Discovery
   scans `PATH` in pure Rust by default and spawns no login shell unless the caller
   explicitly opts in.
 - **NSHM frame and callback separation.** Frames are delivered FIFO in emission
   order with monotonically increasing per-turn `seq`; success or error resolves
   only after pending frames drain. There is no acknowledgement API (`ack`/`acked`
-  removed). `onFrame` is an optional engine-thread callback on `session.turn`;
-  callback and answer values remain engine-thread-only and non-`Send`, and async
-  hub operations offload only `Send` values through
-  `nsh_core::element::background`. Payload content passes through faithfully while
-  opaque metadata is validated and sanitized.
+  removed). `onFrame` and `onApproval` are optional engine-thread callbacks on
+  `session.turn`/`hub.runOnce`; callback and answer values remain engine-thread-only
+  and non-`Send`, approval requests are pumped concurrently with frames through
+  `Callback::call_async`, and async hub operations offload only `Send` values
+  through `nsh_core::element::background`. Payload content passes through
+  faithfully while opaque metadata is validated and sanitized; one explicit
+  per-turn frame memory guard (`MAX_BYTES_PER_TURN = 64 MiB`) returns
+  `PROTOCOL_ERROR` instead of silently truncating frames.
 - **Driver identity and launch composition.** The core `AgentsHub` facade matches
   a manifest transport to a registered driver (`same_transport`) by variant plus
   `sdk` for `NativeSdk` or `protocol` for `Rpc` and `Headless`; launch `args` are
@@ -748,8 +822,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   or transport failures map to stable `Refusal` codes; raw SDK messages and stderr
   stay local and never enter NSHM DTOs. A failed turn is always `Err(Refused)`;
   `StopReason` has only `EndTurn`, `MaxTurns` and `Cancelled`, and NSHM never
-  projects `stop: "refused"`. `HOST_AUTH_UNAVAILABLE` is a stable refusal code
-  with a sanitized constant per-host message. Refusal code spellings are stable
+  projects `stop: "refused"`.   `HOST_AUTH_UNAVAILABLE` is a stable refusal code
+  with a sanitized constant per-host message; `RATE_LIMITED`, `QUOTA_EXCEEDED`,
+  `MODEL_NOT_FOUND` and `CONTEXT_OVERFLOW` are classified from a bounded
+  sanitized upstream error summary. Refusal code spellings are stable
   programmatic contracts.
 
 ## Public surface
@@ -788,7 +864,15 @@ fixture test plans and raw measurement logs live with the code or local evidence
   NSHM `discover(options?)`, `probeForBinding`, `inspectProfileBinding`,
   `Session.setModel` / `id()` / `capabilities()`, `promptDispatched`, `FrameView`
   `"plan"`, `McpServerView` tagged union, `PropEnum` unions, `HANDLE_CLOSED`, and
-  `PermissionMode::Default` enforced by every driver.
+  `PermissionMode::Default` enforced by every driver. The v0.5.0 surface adds
+  `PermissionMode::Interactive` with `ApprovalHandler`/`onApproval`,
+  `ApprovalRequestView`/`ApprovalOptionView`/`ApprovalDecisionView`/
+  `ApprovalKindView`, `ContentBlock`/`TurnRequestView.attachments`,
+  `Session::resume_token`/`Session.resumeToken()`, `Session::steer`/`Session.steer()`,
+  `SandboxPolicy`/`SandboxPolicyView`, `ContractView.instructions`/`maxTurns`/`env`,
+  rich `Usage`/`UsageView` fields, structured `FrameView` `tool_call_update`,
+  `RATE_LIMITED`/`QUOTA_EXCEEDED`/`MODEL_NOT_FOUND`/`CONTEXT_OVERFLOW`, and
+  `DiscoveryView.probeFailedReasons`/`untrustedReasons`.
 - **Release changelog and CI hygiene.** `cliff.toml` and
   `tooling/release/render-changelog.mjs` emit PR-linked (`/pull/`) changelogs with
   normalized spacing, filtered internal/test-exception noise, and preserved SDK
@@ -817,13 +901,16 @@ fixture test plans and raw measurement logs live with the code or local evidence
   - `.agents/adr/implemented/architecture/2026-12-21-host-auth-model-selection-and-caret-ranges.md`
   - `.agents/adr/implemented/architecture/2026-12-21-release-010-root-cause-kernel.md`
   - `.agents/adr/implemented/architecture/2026-12-24-layered-model-discovery-and-host-managed-providers.md`
+  - `.agents/adr/implemented/architecture/2026-12-27-v050-orchestration-kernel.md`
 
 ## Change obligations
 
 - Any change to `SessionProfile`, `StructuredShotTask`, `StructuredShotSupport`,
-  `TurnRequest`, `ProbeReport`, `ProfileBindingAdaptation`, `HostAuthStatus`,
-  `ModelSelection`, `Session::set_model`, `Refused.prompt_dispatched`,
-  `Cleanup::NotNeeded`, `DiscoveryOptions` or NSHM DTOs/generated hub methods
+  `TurnRequest`, `ContentBlock`, `ApprovalHandler`/`ApprovalRequest`/`ApprovalDecision`,
+  `PermissionMode`, `SandboxPolicy`, `ProbeReport`, `ProfileBindingAdaptation`,
+  `HostAuthStatus`, `ModelSelection`, `Session::set_model`, `Session::resume_token`,
+  `Session::steer`, `Refused.prompt_dispatched`, `Cleanup::NotNeeded`,
+  `DiscoveryOptions` or NSHM DTOs/generated hub methods
   updates this page, declarations, parity/boundary tests, public docs and
   docs-drift guards in the same change.
 - Adding or changing a driver updates feature wiring, capability and support

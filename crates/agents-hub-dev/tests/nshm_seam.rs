@@ -320,6 +320,92 @@ async fn latency_driver_reports_measured_frames_through_the_dev_session() {
 }
 
 #[tokio::test]
+async fn concurrent_dev_sessions_keep_latency_measurements_isolated() {
+    let helper = PathBuf::from(env!("CARGO_BIN_EXE_nshm-latency-fixture"));
+    let hub = Instance::new(
+        DevAgentsHub::open_with_latency_fixture(None, Some(helper))
+            .await
+            .expect("open latency dev hub"),
+    );
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover");
+    let latency = runtime(&discovery, "fixture-latency-process");
+    let first = Instance::new(
+        DevAgentsHub::open_session(hub.clone(), latency.clone(), agentic_contract())
+            .await
+            .expect("open first latency session"),
+    );
+    let second = Instance::new(
+        DevAgentsHub::open_session(hub.clone(), latency, agentic_contract())
+            .await
+            .expect("open second latency session"),
+    );
+    assert_ne!(
+        DevSession::id(first.clone()).expect("first session id"),
+        DevSession::id(second.clone()).expect("second session id")
+    );
+    DevSession::begin_latency_turn(first.clone()).expect("begin first latency");
+    DevSession::begin_latency_turn(second.clone()).expect("begin second latency");
+    let first_turn = DevSession::turn(
+        first.clone(),
+        TurnRequestView::new(r#"{"frames":3}"#.to_owned())
+            .with_profile(Some(SessionProfileView::Agentic))
+            .with_consent(None)
+            .with_output_schema(None),
+        None,
+    );
+    let second_turn = DevSession::turn(
+        second.clone(),
+        TurnRequestView::new(r#"{"frames":5}"#.to_owned())
+            .with_profile(Some(SessionProfileView::Agentic))
+            .with_consent(None)
+            .with_output_schema(None),
+        None,
+    );
+    let (first_outcome, second_outcome) = tokio::join!(first_turn, second_turn);
+    assert_eq!(
+        first_outcome.expect("first latency turn").stop.reason,
+        StopReason::EndTurn
+    );
+    assert_eq!(
+        second_outcome.expect("second latency turn").stop.reason,
+        StopReason::EndTurn
+    );
+    for seq in 1..=3 {
+        DevSession::ack_latency_frame(first.clone(), seq);
+    }
+    for seq in 1..=5 {
+        DevSession::ack_latency_frame(second.clone(), seq);
+    }
+    let second_report = DevSession::take_latency_report(second.clone()).expect("second report");
+    let first_report = DevSession::take_latency_report(first.clone()).expect("first report");
+    assert_eq!(
+        first_report
+            .frames
+            .iter()
+            .map(|frame| frame.seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert_eq!(
+        second_report
+            .frames
+            .iter()
+            .map(|frame| frame.seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    DevSession::close(first)
+        .await
+        .expect("close first latency session");
+    DevSession::close(second)
+        .await
+        .expect("close second latency session");
+    DevAgentsHub::close(hub).await.expect("close latency hub");
+}
+
+#[tokio::test]
 async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_once() {
     let _guard = TEST_LOCK.lock().await;
     HubFake.install();

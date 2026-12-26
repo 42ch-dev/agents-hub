@@ -1,6 +1,8 @@
 import type {
   AdaptationView,
   AgentsHub,
+  ApprovalDecisionView,
+  ApprovalRequestView,
   CapabilitySupportView,
   CapabilityView,
   CatalogReason,
@@ -237,7 +239,13 @@ export const RECLAIM_PROOF: ReclaimProofView = {
 };
 
 export type FakeSession = {
-  turn?: (request: unknown, onFrame?: (frame: FrameView) => void) => Promise<unknown>;
+  turn?: (
+    request: unknown,
+    onFrame?: (frame: FrameView) => void,
+    onApproval?: (request: ApprovalRequestView) => Promise<ApprovalDecisionView>,
+  ) => Promise<unknown>;
+  resumeToken?: () => string | null;
+  steer?: (prompt: string) => Promise<void>;
   advertisedModels?: () => Promise<ModelView[]>;
   currentModel?: () => Promise<ModelView | null>;
   setModel?: (selection: { modelId: string; provider?: string | null }) => Promise<void>;

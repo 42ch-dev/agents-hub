@@ -1,107 +1,51 @@
 import { AgentsHub } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
 import type {
-  AdaptationView,
-  CapabilitySupportView,
-  CapabilityView,
-  ContractView,
-  DestinationView,
-  DiscoveryView,
-  FrameView,
-  ModelCatalogView,
-  ModelView,
-  PermissionMode,
-  ProbeView,
-  ProfileBindingView,
-  PureReasoningSupportView,
-  ReclaimProofView,
-  RefusalView,
-  RuntimeView,
-  Session,
-  StructuredShotSupportView,
-  TurnOutcomeView,
-  TurnRequestView,
+  AdaptationView, ApprovalDecisionView, ApprovalRequestView, CapabilitySupportView, CapabilityView,
+  ContentBlockView, ContractView, DestinationView, DiscoveryView, FrameView, ModelCatalogView,
+  ModelView, PermissionMode, ProbeView, ProfileBindingView, PureReasoningSupportView, ReclaimProofView,
+  RefusalCode, RefusalView, RuntimeView, SandboxPolicyView, Session, StructuredShotSupportView,
+  TurnOutcomeView, TurnRequestView,
 } from "agents-hub";
 import { appInfo, host, signal } from "nsh";
 import type { Signal } from "nsh";
 import { t } from "nsh/i18n";
 import {
-  adaptationControls,
-  adaptationFor,
-  bindingForProfile,
-  bindingsForProfile,
-  canonicalBucketRows,
-  defaultBindingIdForProfile,
-  probeMode,
-  resolveInspectorProfile,
-  resolveSpelling,
-  selectionAdaptation,
-  selectionAdaptationFor,
+  adaptationControls, adaptationFor, bindingForProfile, bindingsForProfile, canonicalBucketRows,
+  defaultBindingIdForProfile, probeMode, resolveInspectorProfile, resolveSpelling,
+  selectionAdaptation, selectionAdaptationFor,
 } from "../helpers/capabilities";
 import {
-  MAX_FRAMES,
-  allowedRuntimes,
-  entryProfiles,
-  fixtureConsent,
-  isFixtureEntry,
-  loopbackDefaults,
-  realDefaults,
-  validateDestination,
-  zeroCostBlock,
+  MAX_FRAMES, allowedRuntimes, entryProfiles, fixtureConsent, isFixtureEntry, loopbackDefaults,
+  realDefaults, validateAttachment, validateDestination, zeroCostBlock,
 } from "../helpers/format";
 import type {
-  ExecutionMode,
-  PolicyChoice,
-  Profile,
-  ProfileFilter,
-  Selection,
-  SessionInfo,
+  ExecutionMode, PolicyChoice, Profile, ProfileFilter, Selection, SessionInfo,
 } from "../helpers/format";
 
 export interface WorkbenchStore {
-  mode: Signal<ExecutionMode>;
-  discovery: Signal<DiscoveryView | null>;
-  discovering: Signal<boolean>;
-  discoveryError: Signal<RefusalView | null>;
-  selection: Signal<Selection | null>;
-  capabilities: Signal<CapabilityView | null>;
-  inspectorBinding: Signal<ProfileBindingView | null>;
-  consoleCapabilities: Signal<CapabilityView | null>;
-  capabilitySupport: Signal<CapabilitySupportView | null>;
-  pureReasoningSupport: Signal<PureReasoningSupportView | null>;
-  structuredShotSupport: Signal<StructuredShotSupportView | null>;
-  supportedProfiles: Signal<Profile[] | null>;
-  capabilityError: Signal<RefusalView | null>;
-  probing: Signal<boolean>;
-  probe: Signal<ProbeView | null>;
-  probeRefusal: Signal<RefusalView | null>;
-  profile: Signal<Profile>;
-  profileFilter: Signal<ProfileFilter>;
-  selectedBinding: Signal<string | null>;
-  policyChoice: Signal<PolicyChoice>;
-  consent: Signal<DestinationView>;
-  override: Signal<DestinationView | null>;
-  catalog: Signal<ModelCatalogView | null>;
-  catalogRefusal: Signal<RefusalView | null>;
-  catalogLoading: Signal<boolean>;
-  customize: Signal<boolean>;
-  sessionOpen: Signal<boolean>;
-  sessionInfo: Signal<SessionInfo | null>;
-  sessionAdvertisedModels: Signal<ModelView[]>;
-  sessionCurrentModel: Signal<ModelView | null>;
-  opening: Signal<boolean>;
-  closing: Signal<boolean>;
-  sending: Signal<boolean>;
-  cancelling: Signal<boolean>;
-  openRefusal: Signal<RefusalView | null>;
-  turnRefusal: Signal<RefusalView | null>;
-  closeRefusal: Signal<RefusalView | null>;
-  outcome: Signal<TurnOutcomeView | null>;
-  reclaim: Signal<ReclaimProofView | null>;
-  frames: Signal<FrameView[]>;
-  prompt: Signal<string>;
-  outputSchema: Signal<string>;
-  instructions: Signal<string>;
+  mode: Signal<ExecutionMode>; discovery: Signal<DiscoveryView | null>; discovering: Signal<boolean>;
+  discoveryError: Signal<RefusalView | null>; selection: Signal<Selection | null>; capabilities: Signal<CapabilityView | null>;
+  inspectorBinding: Signal<ProfileBindingView | null>; consoleCapabilities: Signal<CapabilityView | null>;
+  capabilitySupport: Signal<CapabilitySupportView | null>; pureReasoningSupport: Signal<PureReasoningSupportView | null>;
+  structuredShotSupport: Signal<StructuredShotSupportView | null>; supportedProfiles: Signal<Profile[] | null>;
+  capabilityError: Signal<RefusalView | null>; probing: Signal<boolean>; probe: Signal<ProbeView | null>;
+  probeRefusal: Signal<RefusalView | null>; profile: Signal<Profile>; profileFilter: Signal<ProfileFilter>;
+  selectedBinding: Signal<string | null>; policyChoice: Signal<PolicyChoice>; consent: Signal<DestinationView>;
+  override: Signal<DestinationView | null>; catalog: Signal<ModelCatalogView | null>;
+  catalogRefusal: Signal<RefusalView | null>; catalogLoading: Signal<boolean>; customize: Signal<boolean>;
+  sessionOpen: Signal<boolean>; sessionInfo: Signal<SessionInfo | null>; sessionAdvertisedModels: Signal<ModelView[]>;
+  sessionCurrentModel: Signal<ModelView | null>; opening: Signal<boolean>; closing: Signal<boolean>;
+  sending: Signal<boolean>; cancelling: Signal<boolean>; openRefusal: Signal<RefusalView | null>;
+  turnRefusal: Signal<RefusalView | null>; closeRefusal: Signal<RefusalView | null>;
+  outcome: Signal<TurnOutcomeView | null>; reclaim: Signal<ReclaimProofView | null>; frames: Signal<FrameView[]>;
+  prompt: Signal<string>; outputSchema: Signal<string>; instructions: Signal<string>;
+  pendingApproval: Signal<ApprovalRequestView | null>; approvalInput: Signal<string>;
+  attachments: Signal<ContentBlockView[]>; attachmentKind: Signal<ContentBlockView["type"]>;
+  attachmentText: Signal<string>; attachmentMediaType: Signal<string>; attachmentData: Signal<string>;
+  attachmentPath: Signal<string>; attachmentMimeType: Signal<string>; resumeToken: Signal<string | null>;
+  resumePrefill: Signal<string | null>; sandboxPolicy: Signal<SandboxPolicyView | null>;
+  maxTurns: Signal<string>; steerText: Signal<string>;
   effectiveConsent: () => DestinationView;
   inputsEditable: () => boolean;
   destinationFieldEditable: (field: keyof DestinationView) => boolean;
@@ -125,6 +69,12 @@ export interface WorkbenchStore {
   runProbe: () => Promise<void>;
   openSession: () => Promise<void>;
   sendPrompt: () => Promise<void>;
+  resolveApproval: (decision: ApprovalDecisionView) => void;
+  addAttachment: (block?: ContentBlockView) => boolean;
+  removeAttachment: (index: number) => void;
+  applyResume: () => void;
+  clearResume: () => void;
+  steer: (text?: string) => Promise<void>;
   cancelTurn: () => Promise<void>;
   closeSession: () => Promise<void>;
   start: () => Promise<void>;
@@ -134,343 +84,215 @@ export interface WorkbenchStore {
 const PROFILE_PREFERENCE: Profile[] = ["agentic", "pure_reasoning", "structured_shot"];
 const LOOPBACK_PROFILE_PREFERENCE: Profile[] = ["pure_reasoning", "agentic", "structured_shot"];
 
-function providerOverridePermitted(
-  binding: ProfileBindingView | null | undefined,
-  catalog: ModelCatalogView | null | undefined,
-): boolean {
-  if (!binding || binding.supportsModelProvider !== true) return false;
-  if (catalog && !catalog.providers.some((row) => row.kind === "real")) return false;
-  return true;
+function providerOverridePermitted(binding: ProfileBindingView | null | undefined, catalog: ModelCatalogView | null | undefined): boolean {
+  return binding?.supportsModelProvider === true && !(catalog && !catalog.providers.some((row) => row.kind === "real"));
 }
 
 export function effectiveProviderOverride(
-  binding: ProfileBindingView | null | undefined,
-  catalog: ModelCatalogView | null | undefined,
-  provider: string,
+  binding: ProfileBindingView | null | undefined, catalog: ModelCatalogView | null | undefined, provider: string,
 ): string | null {
   if (!providerOverridePermitted(binding, catalog)) return null;
   const trimmed = provider.trim();
-  if (trimmed === "" || trimmed === "host_managed") return null;
-  return trimmed;
+  return trimmed === "" || trimmed === "host_managed" ? null : trimmed;
+}
+
+function refusal(code: RefusalCode, message: string): RefusalView {
+  return { code, message, promptDispatched: false };
 }
 
 async function openWorkbenchHub(): Promise<AgentsHub> {
-  if (appInfo().development || host.params.devBackend === true) {
-    return DevAgentsHub.open();
-  }
-  return AgentsHub.open();
+  return appInfo().development || host.params.devBackend === true ? DevAgentsHub.open() : AgentsHub.open();
 }
 
 function toRefusal(error: unknown): RefusalView {
-  const refusal = AgentsHub.parseRefusal(error);
-  if (refusal) return refusal;
-  if (error instanceof Error) {
-    return { code: "INTERNAL", message: error.message, promptDispatched: false };
-  }
-  return { code: "INTERNAL", message: String(error), promptDispatched: false };
+  const parsed = AgentsHub.parseRefusal(error);
+  if (parsed) return parsed;
+  return refusal("INTERNAL", error instanceof Error ? error.message : String(error));
+}
+
+function modeConsent(entry: string, nextMode: ExecutionMode): DestinationView {
+  if (nextMode !== "loopback") return realDefaults();
+  return entry === "fixture-scripted" ? fixtureConsent() : loopbackDefaults();
 }
 
 export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore {
-  const mode = signal<ExecutionMode>("real");
-  const discovery = signal<DiscoveryView | null>(null);
-  const discovering = signal(false);
-  const discoveryError = signal<RefusalView | null>(null);
-  const selection = signal<Selection | null>(null);
-  const capabilities = signal<CapabilityView | null>(null);
-  const inspectorBinding = signal<ProfileBindingView | null>(null);
-  const consoleCapabilities = signal<CapabilityView | null>(null);
-  const capabilitySupport = signal<CapabilitySupportView | null>(null);
-  const pureReasoningSupport = signal<PureReasoningSupportView | null>(null);
-  const structuredShotSupport = signal<StructuredShotSupportView | null>(null);
-  const supportedProfiles = signal<Profile[] | null>(null);
-  const capabilityError = signal<RefusalView | null>(null);
-  const probing = signal(false);
-  const probe = signal<ProbeView | null>(null);
-  const probeRefusal = signal<RefusalView | null>(null);
-  const profile = signal<Profile>("agentic");
-  const profileFilter = signal<ProfileFilter>("all");
-  const selectedBinding = signal<string | null>(null);
-  const policyChoice = signal<PolicyChoice>("denyAll");
-  const consent = signal<DestinationView>(realDefaults());
-  const override = signal<DestinationView | null>(null);
-  const catalog = signal<ModelCatalogView | null>(null);
-  const catalogRefusal = signal<RefusalView | null>(null);
-  const catalogLoading = signal(false);
-  const customize = signal(false);
-  const sessionOpen = signal(false);
-  const sessionInfo = signal<SessionInfo | null>(null);
-  const sessionAdvertisedModels = signal<ModelView[]>([]);
-  const sessionCurrentModel = signal<ModelView | null>(null);
-  const opening = signal(false);
-  const closing = signal(false);
-  const sending = signal(false);
-  const cancelling = signal(false);
-  const openRefusal = signal<RefusalView | null>(null);
-  const turnRefusal = signal<RefusalView | null>(null);
-  const closeRefusal = signal<RefusalView | null>(null);
-  const outcome = signal<TurnOutcomeView | null>(null);
-  const reclaim = signal<ReclaimProofView | null>(null);
-  const frames = signal<FrameView[]>([]);
-  const prompt = signal('{"ok":true}');
-  const outputSchema = signal('{"type":"object"}');
-  const instructions = signal("");
+  const mode = signal<ExecutionMode>("real"), discovery = signal<DiscoveryView | null>(null);
+  const discovering = signal(false), discoveryError = signal<RefusalView | null>(null);
+  const selection = signal<Selection | null>(null), capabilities = signal<CapabilityView | null>(null);
+  const inspectorBinding = signal<ProfileBindingView | null>(null), consoleCapabilities = signal<CapabilityView | null>(null);
+  const capabilitySupport = signal<CapabilitySupportView | null>(null), pureReasoningSupport = signal<PureReasoningSupportView | null>(null);
+  const structuredShotSupport = signal<StructuredShotSupportView | null>(null), supportedProfiles = signal<Profile[] | null>(null);
+  const capabilityError = signal<RefusalView | null>(null), probing = signal(false);
+  const probe = signal<ProbeView | null>(null), probeRefusal = signal<RefusalView | null>(null);
+  const profile = signal<Profile>("agentic"), profileFilter = signal<ProfileFilter>("all");
+  const selectedBinding = signal<string | null>(null), policyChoice = signal<PolicyChoice>("denyAll");
+  const consent = signal<DestinationView>(realDefaults()), override = signal<DestinationView | null>(null);
+  const catalog = signal<ModelCatalogView | null>(null), catalogRefusal = signal<RefusalView | null>(null);
+  const catalogLoading = signal(false), customize = signal(false), sessionOpen = signal(false);
+  const sessionInfo = signal<SessionInfo | null>(null), sessionAdvertisedModels = signal<ModelView[]>([]);
+  const sessionCurrentModel = signal<ModelView | null>(null), opening = signal(false), closing = signal(false);
+  const sending = signal(false), cancelling = signal(false);
+  const openRefusal = signal<RefusalView | null>(null), turnRefusal = signal<RefusalView | null>(null), closeRefusal = signal<RefusalView | null>(null);
+  const outcome = signal<TurnOutcomeView | null>(null), reclaim = signal<ReclaimProofView | null>(null);
+  const frames = signal<FrameView[]>([]), prompt = signal('{"ok":true}');
+  const outputSchema = signal('{"type":"object"}'), instructions = signal("");
+  const pendingApproval = signal<ApprovalRequestView | null>(null), approvalInput = signal("");
+  const attachments = signal<ContentBlockView[]>([]), attachmentKind = signal<ContentBlockView["type"]>("text");
+  const attachmentText = signal(""), attachmentMediaType = signal("image/png"), attachmentData = signal("");
+  const attachmentPath = signal(""), attachmentMimeType = signal("");
+  const resumeToken = signal<string | null>(null), resumePrefill = signal<string | null>(null);
+  const sandboxPolicy = signal<SandboxPolicyView | null>(null), maxTurns = signal(""), steerText = signal("");
 
-  const setSelection = selection.set;
-  const setCapabilities = capabilities.set;
-  const setInspectorBinding = inspectorBinding.set;
-  const setConsoleCapabilities = consoleCapabilities.set;
-  const setCapabilitySupport = capabilitySupport.set;
-  const setPureReasoningSupport = pureReasoningSupport.set;
-  const setStructuredShotSupport = structuredShotSupport.set;
-  const setSupportedProfiles = supportedProfiles.set;
-  const setCapabilityError = capabilityError.set;
-  const setProbe = probe.set;
-  const setProbeRefusal = probeRefusal.set;
-  const setProbing = probing.set;
-  const setDiscovery = discovery.set;
-  const setDiscovering = discovering.set;
-  const setDiscoveryError = discoveryError.set;
-  const setOpening = opening.set;
-  const setOpenRefusal = openRefusal.set;
-  const setTurnRefusal = turnRefusal.set;
-  const setCloseRefusal = closeRefusal.set;
-  const setOutcome = outcome.set;
-  const setReclaim = reclaim.set;
-  const setFrames = frames.set;
-  const setOutputSchema = outputSchema.set;
-  const setInstructions = instructions.set;
-  const setSessionOpen = sessionOpen.set;
-  const setSessionInfo = sessionInfo.set;
-  const setSessionAdvertisedModels = sessionAdvertisedModels.set;
-  const setSessionCurrentModel = sessionCurrentModel.set;
-  const setConsent = consent.set;
-  const setOverride = override.set;
-  const setCatalog = catalog.set;
-  const setCatalogRefusal = catalogRefusal.set;
-  const setCatalogLoading = catalogLoading.set;
-  const setCustomize = customize.set;
-  const setSending = sending.set;
-  const setCancelling = cancelling.set;
-  const setClosing = closing.set;
+  let hub: AgentsHub | null = null, hubOpening: Promise<AgentsHub> | null = null, session: Session | null = null;
+  let disposed = false, catalogToken = 0, probeToken = 0, discoverToken = 0;
+  let openToken = 0, turnToken = 0, closeToken = 0, sessionModelsToken = 0;
+  let approvalSettler: ((decision: ApprovalDecisionView) => void) | null = null;
 
-  let hub: AgentsHub | null = null;
-  let hubOpening: Promise<AgentsHub> | null = null;
-  let session: Session | null = null;
-  let disposed = false;
-  let catalogToken = 0;
-  let probeToken = 0;
-  let discoverToken = 0;
-  let openToken = 0;
-  let turnToken = 0;
-  let closeToken = 0;
-  let sessionModelsToken = 0;
+  const busyTransition = () => sessionOpen() || opening() || closing();
+  const alive = () => !disposed && !sessionOpen() && !opening() && !closing();
 
-  function effectiveConsent(): DestinationView {
-    return override() ?? consent();
+  function settlePendingApproval(decision: ApprovalDecisionView = { kind: "cancel" }) {
+    const settle = approvalSettler;
+    approvalSettler = null;
+    pendingApproval.set(null);
+    approvalInput.set("");
+    settle?.(decision);
   }
 
-  function inputsEditable(): boolean {
-    return catalog()?.customizable === true && customize();
+  function readResumeToken(activeSession: Session) {
+    if (disposed || session !== activeSession) return;
+    try {
+      const token = activeSession.resumeToken?.() ?? null;
+      resumeToken.set(token && token.trim() !== "" ? token : null);
+    } catch {
+      // Resume tokens are optional per driver.
+    }
   }
 
-  function destinationFieldEditable(field: keyof DestinationView): boolean {
-    const runtime = selectedRuntime();
-    if (!runtime || sessionOpen() || opening() || closing()) return false;
-    if (field === "api" || field === "baseUrl") return inputsEditable();
-    if (field !== "modelId" && field !== "provider") return false;
-    if (mode() !== "real") return false;
-    const currentProfile = profile();
-    if (currentProfile === "pure_reasoning") return inputsEditable();
-    const binding = bindingForProfile(
-      selectionAdaptationFor(discovery(), selected()),
-      currentProfile,
-      availableBindings().length > 1 ? selectedBinding() : null,
-    );
-    if (binding?.supportsModelSelection !== true) return false;
-    if (field === "modelId") return true;
-    return providerOverridePermitted(binding, catalog());
-  }
-
-  function hasEditableDestination(): boolean {
-    return (
-      destinationFieldEditable("provider") ||
-      destinationFieldEditable("modelId") ||
-      destinationFieldEditable("api") ||
-      destinationFieldEditable("baseUrl")
-    );
-  }
-
-  function clearSessionModels() {
-    sessionModelsToken += 1;
-    setSessionAdvertisedModels([]);
-    setSessionCurrentModel(null);
-  }
-
-  async function loadSessionModels(activeSession: Session) {
-    const token = sessionModelsToken;
-    const stillCurrent = () =>
-      !disposed && token === sessionModelsToken && session === activeSession && sessionOpen();
-    await Promise.all([
-      (async () => {
-        try {
-          const models = await activeSession.advertisedModels?.();
-          if (stillCurrent() && models) setSessionAdvertisedModels(models);
-        } catch {
-          // Session-advertised models are optional; refusals are ignored.
-        }
-      })(),
-      (async () => {
-        try {
-          const current = await activeSession.currentModel?.();
-          if (stillCurrent()) setSessionCurrentModel(current ?? null);
-        } catch {
-          // Current model is optional; refusals are ignored.
-        }
-      })(),
-    ]);
-  }
-
-  function customizeError(): string | null {
-    if (override() === null) return null;
-    return validateDestination(effectiveConsent(), mode(), selected()?.entry ?? null);
-  }
+  const effectiveConsent = (): DestinationView => override() ?? consent();
+  const inputsEditable = (): boolean => catalog()?.customizable === true && customize();
 
   function selected(): Selection | null {
     return selection();
   }
 
   function selectedRuntime(): RuntimeView | null {
-    const current = discovery();
     const handle = selection()?.handle;
-    if (!current || !handle) return null;
-    return current.runtimes.find((runtime) => runtime.handle === handle) ?? null;
+    return discovery() && handle ? (discovery()!.runtimes.find((row) => row.handle === handle) ?? null) : null;
   }
 
   function availableBindings(): ProfileBindingView[] {
     const runtime = selectedRuntime();
-    if (!runtime) return [];
-    return bindingsForProfile(adaptationFor(discovery(), runtime.entry), profile());
+    return runtime ? bindingsForProfile(adaptationFor(discovery(), runtime.entry), profile()) : [];
+  }
+
+  function destinationFieldEditable(field: keyof DestinationView): boolean {
+    if (!selectedRuntime() || busyTransition()) return false;
+    if (field === "api" || field === "baseUrl") return inputsEditable();
+    if ((field !== "modelId" && field !== "provider") || mode() !== "real") return false;
+    if (profile() === "pure_reasoning") return inputsEditable();
+    const binding = bindingForProfile(
+      selectionAdaptationFor(discovery(), selected()), profile(),
+      availableBindings().length > 1 ? selectedBinding() : null,
+    );
+    if (binding?.supportsModelSelection !== true) return false;
+    return field === "modelId" || providerOverridePermitted(binding, catalog());
   }
 
   function syncSelectedBinding(adaptation: AdaptationView | null, nextProfile: Profile) {
     const candidates = bindingsForProfile(adaptation, nextProfile);
-    selectedBinding.set(
-      candidates.length > 1 ? defaultBindingIdForProfile(adaptation, nextProfile) : null,
-    );
+    selectedBinding.set(candidates.length > 1 ? defaultBindingIdForProfile(adaptation, nextProfile) : null);
+  }
+
+  function clearSessionModels() {
+    sessionModelsToken += 1;
+    sessionAdvertisedModels.set([]);
+    sessionCurrentModel.set(null);
+  }
+
+  async function loadSessionModels(activeSession: Session) {
+    const token = sessionModelsToken;
+    const current = () => !disposed && token === sessionModelsToken && session === activeSession && sessionOpen();
+    await Promise.all([
+      Promise.resolve(activeSession.advertisedModels?.()).then((models) => {
+        if (current() && models) sessionAdvertisedModels.set(models);
+      }).catch(() => undefined),
+      Promise.resolve(activeSession.currentModel?.()).then((model) => {
+        if (current()) sessionCurrentModel.set(model ?? null);
+      }).catch(() => undefined),
+    ]);
   }
 
   function resetTarget(nextMode: ExecutionMode) {
-    catalogToken += 1;
-    probeToken += 1;
+    catalogToken += 1; probeToken += 1;
     clearSessionModels();
-    setProbing(false);
-    setProbe(null);
-    setProbeRefusal(null);
-    setCatalog(null);
-    setCatalogRefusal(null);
-    setCatalogLoading(false);
-    setCustomize(false);
-    setOverride(null);
-    setCapabilities(null);
-    setConsoleCapabilities(null);
-    setCapabilitySupport(null);
-    setPureReasoningSupport(null);
-    setStructuredShotSupport(null);
-    setSupportedProfiles(null);
-    setCapabilityError(null);
-    setConsent(nextMode === "loopback" ? loopbackDefaults() : realDefaults());
-    setFrames([]);
-    setOutputSchema('{"type":"object"}');
-    setInstructions("");
-    setOutcome(null);
-    setReclaim(null);
-    setOpenRefusal(null);
-    setTurnRefusal(null);
-    setCloseRefusal(null);
+    probing.set(false); probe.set(null); probeRefusal.set(null);
+    catalog.set(null); catalogRefusal.set(null); catalogLoading.set(false);
+    customize.set(false); override.set(null);
+    capabilities.set(null); consoleCapabilities.set(null); capabilitySupport.set(null);
+    pureReasoningSupport.set(null); structuredShotSupport.set(null); supportedProfiles.set(null); capabilityError.set(null);
+    consent.set(nextMode === "loopback" ? loopbackDefaults() : realDefaults());
+    frames.set([]); outputSchema.set('{"type":"object"}'); instructions.set("");
+    settlePendingApproval();
+    attachments.set([]); resumeToken.set(null); resumePrefill.set(null);
+    sandboxPolicy.set(null); maxTurns.set(""); steerText.set("");
+    outcome.set(null); reclaim.set(null);
+    openRefusal.set(null); turnRefusal.set(null); closeRefusal.set(null);
   }
 
   function selectInspection(spelling: string) {
-    if (sessionOpen() || opening() || closing()) return;
-    const current = discovery();
-    const entry = resolveSpelling(current, spelling);
+    if (busyTransition()) return;
+    const current = discovery(), entry = resolveSpelling(current, spelling);
     resetTarget(mode());
-    setSelection({ entry, spelling, handle: null });
+    selection.set({ entry, spelling, handle: null });
     if (mode() === "loopback") {
       const controls = adaptationControls(selectionAdaptation(current, spelling)?.status ?? null);
-      if (controls.session && entry === "fixture-scripted") setConsent(fixtureConsent());
-      else if (!controls.session) setConsent(realDefaults());
+      if (controls.session && entry === "fixture-scripted") consent.set(fixtureConsent());
+      else if (!controls.session) consent.set(realDefaults());
     }
     policyChoice.set("denyAll");
     selectedBinding.set(null);
   }
 
-  function inspectBindingRow(
-    runtime: RuntimeView,
-    targetProfile: Profile,
-  ): ProfileBindingView {
-    const activeHub = hub;
-    if (!activeHub) throw new Error("hub unavailable");
-    const adaptation = adaptationFor(discovery(), runtime.entry);
-    const binding = bindingForProfile(adaptation, targetProfile, selectedBinding());
-    if (binding) {
-      return activeHub.inspectProfileBinding(runtime, binding.binding, targetProfile);
-    }
-    return activeHub.inspectProfile(runtime, targetProfile);
+  function inspectBindingRow(runtime: RuntimeView, targetProfile: Profile): ProfileBindingView {
+    if (!hub) throw new Error("hub unavailable");
+    const binding = bindingForProfile(adaptationFor(discovery(), runtime.entry), targetProfile, selectedBinding());
+    return binding ? hub.inspectProfileBinding(runtime, binding.binding, targetProfile) : hub.inspectProfile(runtime, targetProfile);
   }
 
   function loadInspectorCapabilities(runtime: RuntimeView, filter: ProfileFilter) {
     if (!hub) return;
-    const adaptation = adaptationFor(discovery(), runtime.entry);
-    const hostProfiles = adaptation?.supportedProfiles ?? [];
-    setSupportedProfiles(hostProfiles.length > 0 ? hostProfiles : null);
-    const targetProfile = resolveInspectorProfile(filter, hostProfiles, adaptation);
+    const adaptation = adaptationFor(discovery(), runtime.entry), hostProfiles = adaptation?.supportedProfiles ?? [];
+    supportedProfiles.set(hostProfiles.length > 0 ? hostProfiles : null);
     try {
-      const inspection = inspectBindingRow(runtime, targetProfile);
-      setInspectorBinding(inspection);
-      setCapabilities(inspection.capabilities);
-      setCapabilitySupport(inspection.support);
-      setPureReasoningSupport(inspection.pureReasoningSupport);
-      setStructuredShotSupport(inspection.structuredShotSupport);
-      setCapabilityError(null);
+      const inspection = inspectBindingRow(runtime, resolveInspectorProfile(filter, hostProfiles, adaptation));
+      inspectorBinding.set(inspection); capabilities.set(inspection.capabilities);
+      capabilitySupport.set(inspection.support); pureReasoningSupport.set(inspection.pureReasoningSupport);
+      structuredShotSupport.set(inspection.structuredShotSupport); capabilityError.set(null);
     } catch (error) {
-      setInspectorBinding(null);
-      setCapabilities(null);
-      setCapabilitySupport(null);
-      setPureReasoningSupport(null);
-      setStructuredShotSupport(null);
-      setCapabilityError(toRefusal(error));
+      inspectorBinding.set(null); capabilities.set(null); capabilitySupport.set(null);
+      pureReasoningSupport.set(null); structuredShotSupport.set(null); capabilityError.set(toRefusal(error));
     }
   }
 
   function loadConsoleCapabilities(runtime: RuntimeView | null, nextProfile: Profile) {
-    if (!hub || !runtime) {
-      setConsoleCapabilities(null);
-      if (policyChoice() === "allowAll") policyChoice.set("denyAll");
-      return;
+    let next: CapabilityView | null = null;
+    if (hub && runtime) {
+      try { next = inspectBindingRow(runtime, nextProfile).capabilities; } catch { next = null; }
     }
-    try {
-      const next = inspectBindingRow(runtime, nextProfile).capabilities;
-      setConsoleCapabilities(next);
-      if (!next.permissionPolicy && policyChoice() === "allowAll") {
-        policyChoice.set("denyAll");
-      }
-    } catch {
-      setConsoleCapabilities(null);
-      if (policyChoice() === "allowAll") policyChoice.set("denyAll");
-    }
+    consoleCapabilities.set(next);
+    if (!next?.permissionPolicy && policyChoice() === "allowAll") policyChoice.set("denyAll");
   }
 
   function setProfileFilter(next: ProfileFilter) {
     profileFilter.set(next);
     const runtime = selectedRuntime();
-    if (hub && runtime) {
-      loadInspectorCapabilities(runtime, next);
-    }
+    if (hub && runtime) loadInspectorCapabilities(runtime, next);
   }
 
   function setProfile(next: Profile) {
-    if (sessionOpen() || opening() || closing()) return;
-    profile.set(next);
+    if (busyTransition()) return;
+    profile.set(next); resumePrefill.set(null);
     const runtime = selectedRuntime();
     syncSelectedBinding(runtime ? adaptationFor(discovery(), runtime.entry) : null, next);
     loadConsoleCapabilities(runtime, next);
@@ -478,7 +300,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   }
 
   function setBinding(next: string | null) {
-    if (sessionOpen() || opening() || closing()) return;
+    if (busyTransition()) return;
     selectedBinding.set(next);
     const runtime = selectedRuntime();
     if (!runtime) return;
@@ -487,194 +309,118 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   }
 
   function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
-    if (sessionOpen() || opening() || closing()) return;
+    if (busyTransition()) return;
     resetTarget(nextMode);
-    if (runtime) {
-      const profiles = entryProfiles(discovery(), runtime.entry);
-      const mustLockPureReasoning =
-        nextMode === "loopback" &&
-        !isFixtureEntry(runtime.entry) &&
-        profiles.includes("pure_reasoning");
-      if (mustLockPureReasoning) {
-        if (profile() !== "pure_reasoning") profile.set("pure_reasoning");
-      } else if (profiles.length > 0 && !profiles.includes(profile())) {
-        const preference =
-          nextMode === "loopback" && !isFixtureEntry(runtime.entry)
-            ? LOOPBACK_PROFILE_PREFERENCE
-            : PROFILE_PREFERENCE;
-        const nextProfile = preference.find((candidate) => profiles.includes(candidate));
-        if (nextProfile) profile.set(nextProfile);
-      }
-    }
     if (!runtime) {
-      setSelection(null);
-      selectedBinding.set(null);
-      policyChoice.set("denyAll");
+      selection.set(null); selectedBinding.set(null); policyChoice.set("denyAll");
       return;
     }
-    setSelection({ entry: runtime.entry, spelling: runtime.entry, handle: runtime.handle });
+    const profiles = entryProfiles(discovery(), runtime.entry), fixture = isFixtureEntry(runtime.entry);
+    if (nextMode === "loopback" && !fixture && profiles.includes("pure_reasoning")) {
+      profile.set("pure_reasoning");
+    } else if (profiles.length > 0 && !profiles.includes(profile())) {
+      const preference = nextMode === "loopback" && !fixture ? LOOPBACK_PROFILE_PREFERENCE : PROFILE_PREFERENCE;
+      const nextProfile = preference.find((candidate) => profiles.includes(candidate));
+      if (nextProfile) profile.set(nextProfile);
+    }
+    selection.set({ entry: runtime.entry, spelling: runtime.entry, handle: runtime.handle });
     syncSelectedBinding(adaptationFor(discovery(), runtime.entry), profile());
     if (nextMode === "loopback") {
-      if (runtime.entry === "fixture-scripted") {
-        setConsent(fixtureConsent());
-      } else if (entryProfiles(discovery(), runtime.entry).includes("pure_reasoning")) {
-        setConsent(loopbackDefaults());
-      }
+      if (runtime.entry === "fixture-scripted") consent.set(fixtureConsent());
+      else if (profiles.includes("pure_reasoning")) consent.set(loopbackDefaults());
     }
     if (hub) {
       loadInspectorCapabilities(runtime, profileFilter());
       loadConsoleCapabilities(runtime, profile());
-    } else if (policyChoice() === "allowAll") {
-      policyChoice.set("denyAll");
-    }
-    if (hub) void loadCatalog(runtime, nextMode);
+      void loadCatalog(runtime, nextMode);
+    } else if (policyChoice() === "allowAll") policyChoice.set("denyAll");
   }
 
   async function loadCatalog(runtime: RuntimeView, nextMode: ExecutionMode, refresh = false) {
-    if (!hub) return;
-    if (sessionOpen() || opening() || closing()) return;
+    if (!hub || busyTransition()) return;
     const adaptation = adaptationFor(discovery(), runtime.entry);
     if (adaptation?.catalogAvailable === false && adaptation.catalogTier !== "default_only") {
       catalogToken += 1;
-      setCatalogLoading(false);
-      setCatalog(null);
-      setCatalogRefusal(null);
-      setCustomize(false);
-      if (refresh) setOverride(null);
-      if (nextMode === "loopback" && runtime.entry === "fixture-scripted") {
-        setConsent(fixtureConsent());
-      } else if (nextMode === "loopback") {
-        setConsent(loopbackDefaults());
-      } else {
-        setConsent(realDefaults());
-      }
+      catalogLoading.set(false); catalog.set(null); catalogRefusal.set(null); customize.set(false);
+      if (refresh) override.set(null);
+      consent.set(modeConsent(runtime.entry, nextMode));
       return;
     }
     const token = ++catalogToken;
-    setCatalogLoading(true);
-    setCatalogRefusal(null);
-    setCatalog(null);
-    if (refresh) {
-      setCustomize(false);
-      setOverride(null);
-    }
-    const stillCurrent = () =>
-      !disposed &&
-      token === catalogToken &&
-      !sessionOpen() &&
-      !opening() &&
-      !closing() &&
-      selectedRuntime()?.handle === runtime.handle &&
-      selectedRuntime()?.entry === runtime.entry;
+    catalogLoading.set(true); catalogRefusal.set(null); catalog.set(null);
+    if (refresh) { customize.set(false); override.set(null); }
+    const stillCurrent = () => !disposed && token === catalogToken && alive() && selectedRuntime()?.handle === runtime.handle && selectedRuntime()?.entry === runtime.entry;
     try {
       const result = await hub.listModels(runtime);
       if (!stillCurrent()) return;
-      setCatalog(result);
-      setCustomize(false);
-      if (refresh) setOverride(null);
-      if (nextMode === "loopback") {
-        setConsent(runtime.entry === "fixture-scripted" ? fixtureConsent() : loopbackDefaults());
-      }
+      catalog.set(result); customize.set(false);
+      if (refresh) override.set(null);
+      if (nextMode === "loopback") consent.set(modeConsent(runtime.entry, nextMode));
     } catch (error) {
       if (!stillCurrent()) return;
-      setCatalog(null);
-      setCatalogRefusal(toRefusal(error));
-      setCustomize(false);
-      if (refresh) setOverride(null);
-      if (nextMode === "loopback" && runtime.entry === "fixture-scripted") {
-        setConsent(fixtureConsent());
-      } else if (nextMode === "loopback") {
-        setConsent(loopbackDefaults());
-      } else {
-        setConsent(realDefaults());
-      }
+      catalog.set(null); catalogRefusal.set(toRefusal(error)); customize.set(false);
+      if (refresh) override.set(null);
+      consent.set(modeConsent(runtime.entry, nextMode));
     } finally {
-      if (!disposed && token === catalogToken) setCatalogLoading(false);
+      if (!disposed && token === catalogToken) catalogLoading.set(false);
     }
   }
 
   async function refreshCatalog() {
     const runtime = selectedRuntime();
-    if (!hub || !runtime || catalogLoading() || sessionOpen() || opening() || closing()) return;
+    if (!hub || !runtime || catalogLoading() || busyTransition()) return;
     await loadCatalog(runtime, mode(), true);
   }
 
   function selectCatalogDestination(destination: DestinationView) {
-    if (sessionOpen() || opening() || closing()) return;
-    setConsent(destination);
-    setOverride(null);
-    setCustomize(false);
+    if (busyTransition()) return;
+    consent.set(destination); override.set(null); customize.set(false);
   }
 
   async function selectAdvertisedModel(model: ModelView) {
     if (disposed || closing()) return;
-    const effective = effectiveConsent();
-    const modelProvider = model.provider?.trim() ?? "";
-    setOverride(
-      modelProvider !== ""
-        ? { ...effective, modelId: model.modelId, provider: modelProvider }
-        : { ...effective, modelId: model.modelId },
-    );
+    const effective = effectiveConsent(), modelProvider = model.provider?.trim() ?? "";
+    override.set(modelProvider !== "" ? { ...effective, modelId: model.modelId, provider: modelProvider } : { ...effective, modelId: model.modelId });
     if (sending() || !session || !sessionOpen()) return;
     const info = sessionInfo();
     const adaptation = info ? adaptationFor(discovery(), info.entry) : null;
-    const driver = bindingForProfile(
-      adaptation,
-      info?.profile ?? profile(),
-      info?.binding,
-    )?.driver;
-    let selection: Parameters<Session["setModel"]>[0] | null = null;
-    if (driver === "acp") {
-      selection = { modelId: model.modelId };
-    } else if (driver === "pi_rpc") {
-      const provider = modelProvider !== "" ? modelProvider : effective.provider.trim();
-      if (provider !== "" && provider !== "host_managed") {
-        selection = { provider, modelId: model.modelId };
-      }
-    }
-    if (!selection) return;
+    const driver = bindingForProfile(adaptation, info?.profile ?? profile(), info?.binding)?.driver;
+    const provider = modelProvider !== "" ? modelProvider : effective.provider.trim();
+    const modelSelection: Parameters<Session["setModel"]>[0] | null =
+      driver === "acp" ? { modelId: model.modelId } :
+      driver === "pi_rpc" && provider !== "" && provider !== "host_managed" ? { provider, modelId: model.modelId } : null;
+    if (!modelSelection) return;
     const activeSession = session;
     try {
-      await activeSession.setModel(selection);
+      await activeSession.setModel(modelSelection);
       if (!disposed && session === activeSession && sessionOpen()) {
-        setSessionCurrentModel(model);
-        setTurnRefusal(null);
+        sessionCurrentModel.set(model); turnRefusal.set(null);
       }
     } catch (error) {
-      if (!disposed && session === activeSession) setTurnRefusal(toRefusal(error));
+      if (!disposed && session === activeSession) turnRefusal.set(toRefusal(error));
     }
   }
 
   function toggleCustomize() {
-    if (catalog()?.customizable !== true || sessionOpen() || opening() || closing()) return;
+    if (catalog()?.customizable !== true || busyTransition()) return;
     const nextCustomize = !customize();
     if (!nextCustomize && override() !== null) {
-      const effective = effectiveConsent();
-      const base = consent();
-      setOverride(
-        effective.modelId !== base.modelId || effective.provider !== base.provider
-          ? { ...base, modelId: effective.modelId, provider: effective.provider }
-          : null,
-      );
+      const effective = effectiveConsent(), base = consent();
+      override.set(effective.modelId !== base.modelId || effective.provider !== base.provider
+        ? { ...base, modelId: effective.modelId, provider: effective.provider } : null);
     }
-    setCustomize(nextCustomize);
+    customize.set(nextCustomize);
   }
 
   function editDestination(field: keyof DestinationView, value: string) {
-    if (!destinationFieldEditable(field)) return;
-    setOverride({ ...effectiveConsent(), [field]: value });
+    if (destinationFieldEditable(field)) override.set({ ...effectiveConsent(), [field]: value });
   }
 
   function chooseMode(next: ExecutionMode) {
-    if (sessionOpen() || opening() || closing()) return;
+    if (busyTransition()) return;
     mode.set(next);
-    const list = allowedRuntimes(next, discovery());
-    const current = selectedRuntime();
-    const nextRuntime =
-      current && list.some((runtime) => runtime.handle === current.handle)
-        ? current
-        : (list[0] ?? null);
-    selectRuntime(nextRuntime, next);
+    const list = allowedRuntimes(next, discovery()), current = selectedRuntime();
+    selectRuntime(current && list.some((runtime) => runtime.handle === current.handle) ? current : (list[0] ?? null), next);
   }
 
   async function discover() {
@@ -682,10 +428,8 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const token = ++discoverToken;
     if (!hub) {
       if (hubOpening) {
-        try {
-          await hubOpening;
-        } catch (error) {
-          if (!disposed && token === discoverToken) setDiscoveryError(toRefusal(error));
+        try { await hubOpening; } catch (error) {
+          if (!disposed && token === discoverToken) discoveryError.set(toRefusal(error));
           return;
         }
         if (disposed || token !== discoverToken) return;
@@ -695,379 +439,283 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         try {
           const opened = await pending;
           hubOpening = null;
-          if (disposed) {
-            await opened.close().catch(() => undefined);
-            return;
-          }
+          if (disposed) { await opened.close().catch(() => undefined); return; }
           if (!hub) hub = opened;
           else if (opened !== hub) await opened.close().catch(() => undefined);
         } catch (error) {
           hubOpening = null;
-          if (!disposed && token === discoverToken) setDiscoveryError(toRefusal(error));
+          if (!disposed && token === discoverToken) discoveryError.set(toRefusal(error));
           return;
         }
         if (token !== discoverToken) return;
       }
       if (!hub) return;
     }
-    setDiscovering(true);
-    setDiscoveryError(null);
+    const activeHub = hub;
+    discovering.set(true); discoveryError.set(null);
     try {
-      const activeHub = hub;
-      if (!activeHub) return;
       const result = await activeHub.discover();
       if (disposed || token !== discoverToken) return;
-      setDiscovery(result);
+      discovery.set(result);
       if (sessionOpen() || opening()) return;
-      const list = allowedRuntimes(mode(), result);
-      const currentSelection = selection();
+      const list = allowedRuntimes(mode(), result), currentSelection = selection();
       if (currentSelection && !currentSelection.handle) {
-        const spelling = currentSelection.spelling;
-        const mapped = resolveSpelling(result, spelling);
-        const stillInBucket = (
-          ["notInstalled", "untrusted", "probeFailed"] as const
-        ).some((bucket) =>
-          canonicalBucketRows(result, bucket).some((row) => row.entry === mapped),
-        );
-        if (stillInBucket) {
-          selectInspection(spelling);
-          return;
-        }
-        const promoted = list.find((runtime) => runtime.entry === mapped) ?? list[0] ?? null;
-        selectRuntime(promoted, mode());
+        const mapped = resolveSpelling(result, currentSelection.spelling);
+        const stillInBucket = (["notInstalled", "untrusted", "probeFailed"] as const).some((bucket) =>
+          canonicalBucketRows(result, bucket).some((row) => row.entry === mapped));
+        if (stillInBucket) { selectInspection(currentSelection.spelling); return; }
+        selectRuntime(list.find((runtime) => runtime.entry === mapped) ?? list[0] ?? null, mode());
         return;
       }
       const currentHandle = currentSelection?.handle ?? null;
-      const nextRuntime =
-        list.find((runtime) => runtime.handle === currentHandle) ?? list[0] ?? null;
-      selectRuntime(nextRuntime, mode());
+      selectRuntime(list.find((runtime) => runtime.handle === currentHandle) ?? list[0] ?? null, mode());
     } catch (error) {
-      if (!disposed && token === discoverToken) setDiscoveryError(toRefusal(error));
+      if (!disposed && token === discoverToken) discoveryError.set(toRefusal(error));
     } finally {
-      if (!disposed && token === discoverToken) setDiscovering(false);
+      if (!disposed && token === discoverToken) discovering.set(false);
     }
   }
 
   async function runProbe() {
     if (probing() || discovering()) return;
-    const active = selection();
-    const runtime = selectedRuntime();
-    const activeAdaptation = active ? selectionAdaptation(discovery(), active.spelling) : null;
-    const modeForInspection =
-      active && !runtime
-        ? probeMode(activeAdaptation?.status ?? null, false, activeAdaptation?.reason ?? null)
-        : "disabled";
+    const active = selection(), runtime = selectedRuntime();
     if (!runtime) {
-      if (modeForInspection === "retry") await discover();
+      if (active && probeMode(selectionAdaptation(discovery(), active.spelling)?.status ?? null, false,
+        selectionAdaptation(discovery(), active.spelling)?.reason ?? null) === "retry") await discover();
       return;
     }
-    if (!hub || probing()) return;
-    const token = ++probeToken;
-    setProbing(true);
-    setProbe(null);
-    setProbeRefusal(null);
+    if (!hub) return;
+    const token = ++probeToken, runtimeHandle = runtime.handle;
+    probing.set(true); probe.set(null); probeRefusal.set(null);
     try {
       const adaptation = adaptationFor(discovery(), runtime.entry);
-      const hostProfiles = supportedProfiles() ?? adaptation?.supportedProfiles ?? [];
-      const targetProfile = resolveInspectorProfile(profileFilter(), hostProfiles, adaptation);
+      const targetProfile = resolveInspectorProfile(profileFilter(), supportedProfiles() ?? adaptation?.supportedProfiles ?? [], adaptation);
       const result = await hub.probeFor(runtime, targetProfile);
-      if (!disposed && token === probeToken && selectedRuntime()?.handle === runtime.handle) {
-        setProbe(result);
-      }
+      if (!disposed && token === probeToken && selectedRuntime()?.handle === runtimeHandle) probe.set(result);
     } catch (error) {
-      if (!disposed && token === probeToken && selectedRuntime()?.handle === runtime.handle) {
-        setProbeRefusal(toRefusal(error));
-      }
+      if (!disposed && token === probeToken && selectedRuntime()?.handle === runtimeHandle) probeRefusal.set(toRefusal(error));
     } finally {
-      if (!disposed && token === probeToken && selectedRuntime()?.handle === runtime.handle) {
-        setProbing(false);
-      }
+      if (!disposed && token === probeToken && selectedRuntime()?.handle === runtimeHandle) probing.set(false);
     }
   }
 
   async function openSession() {
     const runtime = selectedRuntime();
-    if (!hub || !runtime || sessionOpen() || opening() || closing()) return;
-    if (!adaptationControls(adaptationFor(discovery(), runtime.entry)?.status ?? null).session) {
-      return;
-    }
+    if (!hub || !runtime || busyTransition()) return;
+    if (!adaptationControls(adaptationFor(discovery(), runtime.entry)?.status ?? null).session) return;
     const invalid = validateDestination(effectiveConsent(), mode(), runtime.entry);
-    if (invalid) {
-      setOpenRefusal({ code: "INVALID_INPUT", message: invalid, promptDispatched: false });
-      return;
-    }
-    const blocked = zeroCostBlock(
-      mode(),
-      runtime.entry,
-      profile(),
-      effectiveConsent(),
-      entryProfiles(discovery(), runtime.entry),
-    );
-    if (blocked) {
-      setOpenRefusal({ code: "UNSUPPORTED", message: blocked, promptDispatched: false });
-      return;
+    if (invalid) { openRefusal.set(refusal("INVALID_INPUT", invalid)); return; }
+    const blocked = zeroCostBlock(mode(), runtime.entry, profile(), effectiveConsent(), entryProfiles(discovery(), runtime.entry));
+    if (blocked) { openRefusal.set(refusal("UNSUPPORTED", blocked)); return; }
+    const maxTurnsRaw = maxTurns().trim();
+    let parsedMaxTurns: number | null = null;
+    if (profile() === "agentic" && maxTurnsRaw !== "") {
+      const value = Number(maxTurnsRaw);
+      if (!Number.isInteger(value) || value <= 0) { openRefusal.set(refusal("INVALID_INPUT", t("console.invalidMaxTurns"))); return; }
+      parsedMaxTurns = value;
     }
     const token = ++openToken;
-    setOpening(true);
-    setOpenRefusal(null);
-    setTurnRefusal(null);
-    setCloseRefusal(null);
-    setOutcome(null);
-    setReclaim(null);
-    setFrames([]);
+    settlePendingApproval();
+    resumeToken.set(null); opening.set(true); openRefusal.set(null); turnRefusal.set(null);
+    closeRefusal.set(null); outcome.set(null); reclaim.set(null); frames.set([]);
     sessionModelsToken += 1;
-    const requestedProfile = profile();
-    const adaptation = adaptationFor(discovery(), runtime.entry);
+    const requestedProfile = profile(), adaptation = adaptationFor(discovery(), runtime.entry);
     const bindingCandidates = bindingsForProfile(adaptation, requestedProfile);
-    const effectiveBindingId =
-      bindingCandidates.length > 1
-        ? (selectedBinding() ?? defaultBindingIdForProfile(adaptation, requestedProfile))
-        : null;
+    const effectiveBindingId = bindingCandidates.length > 1 ? (selectedBinding() ?? defaultBindingIdForProfile(adaptation, requestedProfile)) : null;
     const requestedPolicy = requestedProfile === "agentic" ? policyChoice() : "none";
-    const requestedMode: PermissionMode | null =
-      requestedProfile !== "agentic" || requestedPolicy === "none" ? null : requestedPolicy;
+    const requestedMode: PermissionMode | null = requestedPolicy === "none" ? null : requestedPolicy;
     const contract: ContractView = { profile: requestedProfile, timeoutMs: 30_000 };
-    if (effectiveBindingId) {
-      contract.binding = effectiveBindingId;
-    }
-    if (requestedProfile === "agentic" && requestedMode !== null) {
-      contract.permissionMode = requestedMode;
-    }
+    if (effectiveBindingId) contract.binding = effectiveBindingId;
+    if (requestedMode !== null) contract.permissionMode = requestedMode;
     if ((requestedProfile === "structured_shot" || requestedProfile === "agentic") && mode() === "real") {
-      const binding = bindingForProfile(adaptation, requestedProfile, effectiveBindingId);
-      const effective = effectiveConsent();
-      const modelId = effective.modelId.trim();
-      const provider = effectiveProviderOverride(binding, catalog(), effective.provider);
-      if (binding?.supportsModelSelection && modelId !== "") {
-        contract.model = provider !== null ? { provider, modelId } : { modelId };
-      }
+      const binding = bindingForProfile(adaptation, requestedProfile, effectiveBindingId), effective = effectiveConsent();
+      const modelId = effective.modelId.trim(), provider = effectiveProviderOverride(binding, catalog(), effective.provider);
+      if (binding?.supportsModelSelection && modelId !== "") contract.model = provider !== null ? { provider, modelId } : { modelId };
+    }
+    const resumeValue = resumePrefill()?.trim() ?? "";
+    if (resumeValue) contract.resume = resumeValue;
+    if (requestedProfile === "agentic") {
+      const sandbox = sandboxPolicy(), agentInstructions = instructions().trim();
+      if (sandbox !== null) contract.sandboxPolicy = sandbox;
+      if (agentInstructions) contract.instructions = agentInstructions;
+      if (parsedMaxTurns !== null) contract.maxTurns = parsedMaxTurns;
     }
     try {
       const opened = await hub.openSession(runtime, contract);
-      if (disposed || token !== openToken) {
-        await opened.close().catch(() => undefined);
-        return;
-      }
+      if (disposed || token !== openToken) { await opened.close().catch(() => undefined); return; }
       session = opened;
-      setSessionInfo({
-        entry: runtime.entry,
-        handle: runtime.handle,
-        profile: requestedProfile,
-        binding: effectiveBindingId,
-        mode: requestedMode,
-      });
-      setSessionOpen(true);
+      sessionInfo.set({ entry: runtime.entry, handle: runtime.handle, profile: requestedProfile, binding: effectiveBindingId, mode: requestedMode });
+      sessionOpen.set(true); resumePrefill.set(null);
+      readResumeToken(opened);
       void loadSessionModels(opened);
     } catch (error) {
-      if (!disposed && token === openToken) setOpenRefusal(toRefusal(error));
+      if (!disposed && token === openToken) openRefusal.set(toRefusal(error));
     } finally {
-      if (!disposed && token === openToken) setOpening(false);
+      if (!disposed && token === openToken) opening.set(false);
     }
   }
 
   async function sendPrompt() {
     if (!hub || !session || sending() || closing() || opening()) return;
-    const info = sessionInfo();
-    const requestedProfile = info?.profile ?? profile();
+    const info = sessionInfo(), requestedProfile = info?.profile ?? profile();
     const targetEntry = info?.entry ?? selected()?.entry ?? null;
     const invalid = validateDestination(effectiveConsent(), mode(), targetEntry);
-    if (invalid) {
-      setTurnRefusal({ code: "INVALID_INPUT", message: invalid, promptDispatched: false });
-      return;
-    }
-    const blocked = zeroCostBlock(
-      mode(),
-      targetEntry,
-      requestedProfile,
-      effectiveConsent(),
-      entryProfiles(discovery(), targetEntry),
-    );
-    if (blocked) {
-      setTurnRefusal({ code: "UNSUPPORTED", message: blocked, promptDispatched: false });
-      return;
+    if (invalid) { turnRefusal.set(refusal("INVALID_INPUT", invalid)); return; }
+    const blocked = zeroCostBlock(mode(), targetEntry, requestedProfile, effectiveConsent(), entryProfiles(discovery(), targetEntry));
+    if (blocked) { turnRefusal.set(refusal("UNSUPPORTED", blocked)); return; }
+    const attachmentBlocks = attachments();
+    if (attachmentBlocks.length > 0) {
+      const attachmentError = requestedProfile !== "agentic" ? t("console.attachmentsAgenticOnly") : attachmentBlocks.map(validateAttachment).find((message) => message !== null);
+      if (attachmentError) { turnRefusal.set(refusal("INVALID_INPUT", attachmentError)); return; }
     }
     const request: TurnRequestView = { profile: requestedProfile, prompt: prompt() };
     const instructionsText = instructions().trim();
     if (requestedProfile === "pure_reasoning") {
-      request.consent = effectiveConsent();
-      request.outputSchema = { type: "object" };
+      request.consent = effectiveConsent(); request.outputSchema = { type: "object" };
       if (instructionsText) request.instructions = instructionsText;
     } else if (requestedProfile === "structured_shot") {
       let parsed: unknown = null;
-      try {
-        parsed = JSON.parse(outputSchema());
-      } catch {
-        parsed = null;
-      }
+      try { parsed = JSON.parse(outputSchema()); } catch { parsed = null; }
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        setTurnRefusal({
-          code: "INVALID_INPUT",
-          message: t("console.invalidOutputSchema"),
-          promptDispatched: false,
-        });
-        return;
+        turnRefusal.set(refusal("INVALID_INPUT", t("console.invalidOutputSchema"))); return;
       }
       request.outputSchema = parsed;
       if (instructionsText) request.instructions = instructionsText;
     }
+    if (requestedProfile === "agentic" && attachmentBlocks.length > 0) request.attachments = attachmentBlocks;
     const token = ++turnToken;
-    setSending(true);
-    setCancelling(false);
-    setTurnRefusal(null);
-    setOutcome(null);
-    setFrames([]);
+    settlePendingApproval();
+    sending.set(true); cancelling.set(false); turnRefusal.set(null); outcome.set(null); frames.set([]);
     const activeSession = session;
+    const onApproval = (approvalRequest: ApprovalRequestView): Promise<ApprovalDecisionView> => {
+      if (disposed || token !== turnToken || session !== activeSession) return Promise.resolve({ kind: "cancel" });
+      settlePendingApproval();
+      pendingApproval.set(approvalRequest);
+      return new Promise<ApprovalDecisionView>((resolve) => { approvalSettler = resolve; });
+    };
     try {
       const result = await activeSession.turn(request, (frame) => {
         if (disposed || token !== turnToken) return;
-        frames.update((previous) => {
-          const next = previous.length >= MAX_FRAMES ? previous.slice(1) : previous.slice();
-          next.push(frame);
-          return next;
-        });
-      });
-      if (!disposed && token === turnToken && session === activeSession) setOutcome(result);
+        frames.update((previous) => [...previous.slice(-(MAX_FRAMES - 1)), frame]);
+      }, onApproval);
+      if (!disposed && token === turnToken && session === activeSession) outcome.set(result);
     } catch (error) {
-      if (!disposed && token === turnToken && session === activeSession) {
-        setTurnRefusal(toRefusal(error));
-      }
+      if (!disposed && token === turnToken && session === activeSession) turnRefusal.set(toRefusal(error));
     } finally {
-      if (!disposed && token === turnToken && session === activeSession) setSending(false);
+      if (!disposed && token === turnToken && session === activeSession) {
+        settlePendingApproval(); readResumeToken(activeSession); sending.set(false);
+      }
+    }
+  }
+
+  function addAttachment(block?: ContentBlockView): boolean {
+    let candidate = block;
+    if (!candidate) {
+      switch (attachmentKind()) {
+        case "text": candidate = { type: "text", text: attachmentText() }; break;
+        case "image_base64": candidate = { type: "image_base64", mediaType: attachmentMediaType().trim(), data: attachmentData().trim() }; break;
+        case "image_path": candidate = { type: "image_path", path: attachmentPath().trim() }; break;
+        case "file_ref": {
+          const mimeType = attachmentMimeType().trim();
+          candidate = { type: "file_ref", path: attachmentPath().trim(), ...(mimeType ? { mimeType } : {}) };
+          break;
+        }
+      }
+    }
+    const invalid = validateAttachment(candidate);
+    if (invalid) { turnRefusal.set(refusal("INVALID_INPUT", invalid)); return false; }
+    attachments.set([...attachments(), candidate]);
+    if (!block) {
+      attachmentText.set(""); attachmentData.set(""); attachmentPath.set(""); attachmentMimeType.set("");
+    }
+    turnRefusal.set(null);
+    return true;
+  }
+
+  function removeAttachment(index: number) {
+    if (index >= 0 && index < attachments().length) attachments.set(attachments().filter((_, position) => position !== index));
+  }
+
+  function applyResume() {
+    const token = resumeToken()?.trim() ?? "";
+    if (token) resumePrefill.set(token);
+  }
+
+  async function steer(text?: string): Promise<void> {
+    const content = (text ?? steerText()).trim(), activeSession = session;
+    if (!content) { turnRefusal.set(refusal("INVALID_INPUT", t("console.steerBlank"))); return; }
+    if (!activeSession || !sending() || !sessionOpen() || disposed) {
+      turnRefusal.set(refusal("INVALID_INPUT", t("console.steerInactive"))); return;
+    }
+    try {
+      await activeSession.steer(content);
+      if (!disposed && session === activeSession) { steerText.set(""); turnRefusal.set(null); }
+    } catch (error) {
+      if (!disposed && session === activeSession) turnRefusal.set(toRefusal(error));
     }
   }
 
   async function cancelTurn() {
     if (!session || !sending() || cancelling() || closing()) return;
-    const activeSession = session;
-    const token = turnToken;
-    setCancelling(true);
+    settlePendingApproval();
+    const activeSession = session, token = turnToken;
+    cancelling.set(true);
     try {
       await activeSession.cancel();
     } catch (error) {
-      if (!disposed && token === turnToken && session === activeSession) {
-        setTurnRefusal(toRefusal(error));
-      }
+      if (!disposed && token === turnToken && session === activeSession) turnRefusal.set(toRefusal(error));
     } finally {
-      if (!disposed && token === turnToken && session === activeSession) setCancelling(false);
+      if (!disposed && token === turnToken && session === activeSession) cancelling.set(false);
     }
   }
 
   async function closeSession() {
     if (!session || closing()) return;
-    const activeSession = session;
-    const token = ++closeToken;
-    setClosing(true);
-    setCloseRefusal(null);
-    setReclaim(null);
+    settlePendingApproval();
+    const activeSession = session, token = ++closeToken;
+    closing.set(true); closeRefusal.set(null); reclaim.set(null);
     try {
       const proof = await activeSession.close();
       if (disposed || token !== closeToken) return;
-      turnToken += 1;
-      setSending(false);
-      setCancelling(false);
+      turnToken += 1; sending.set(false); cancelling.set(false);
       if (session === activeSession) session = null;
-      setReclaim(proof);
-      setSessionOpen(false);
-      setSessionInfo(null);
+      reclaim.set(proof); sessionOpen.set(false); sessionInfo.set(null);
     } catch (error) {
-      if (!disposed && token === closeToken) setCloseRefusal(toRefusal(error));
+      if (!disposed && token === closeToken) closeRefusal.set(toRefusal(error));
     } finally {
-      if (!disposed && token === closeToken) setClosing(false);
+      if (!disposed && token === closeToken) closing.set(false);
     }
-  }
-
-  async function start() {
-    await discover();
   }
 
   function dispose() {
     disposed = true;
+    settlePendingApproval();
     hubOpening = null;
-    discoverToken += 1;
-    catalogToken += 1;
-    probeToken += 1;
-    openToken += 1;
-    turnToken += 1;
-    closeToken += 1;
-    sessionModelsToken += 1;
-    const activeSession = session;
-    const activeHub = hub;
-    session = null;
-    hub = null;
+    discoverToken += 1; catalogToken += 1; probeToken += 1; openToken += 1;
+    turnToken += 1; closeToken += 1; sessionModelsToken += 1;
+    const activeSession = session, activeHub = hub;
+    session = null; hub = null;
     if (activeSession) void activeSession.close().catch(() => undefined);
     if (activeHub) void activeHub.close().catch(() => undefined);
   }
 
   return {
-    mode,
-    discovery,
-    discovering,
-    discoveryError,
-    selection,
-    capabilities,
-    inspectorBinding,
-    consoleCapabilities,
-    capabilitySupport,
-    pureReasoningSupport,
-    structuredShotSupport,
-    supportedProfiles,
-    capabilityError,
-    probing,
-    probe,
-    probeRefusal,
-    profile,
-    profileFilter,
-    selectedBinding,
-    policyChoice,
-    consent,
-    override,
-    catalog,
-    catalogRefusal,
-    catalogLoading,
-    customize,
-    sessionOpen,
-    sessionInfo,
-    sessionAdvertisedModels,
-    sessionCurrentModel,
-    opening,
-    closing,
-    sending,
-    cancelling,
-    openRefusal,
-    turnRefusal,
-    closeRefusal,
-    outcome,
-    reclaim,
-    frames,
-    prompt,
-    outputSchema,
-    instructions,
-    effectiveConsent,
-    inputsEditable,
-    destinationFieldEditable,
-    hasEditableDestination,
-    customizeError,
-    selected,
-    selectedRuntime,
-    availableBindings,
-    selectRuntime,
-    selectInspection,
-    setProfileFilter,
-    setProfile,
-    setBinding,
-    toggleCustomize,
-    editDestination,
-    chooseMode,
-    discover,
-    refreshCatalog,
-    selectCatalogDestination,
-    selectAdvertisedModel,
-    runProbe,
-    openSession,
-    sendPrompt,
-    cancelTurn,
-    closeSession,
-    start,
-    dispose,
+    mode, discovery, discovering, discoveryError, selection, capabilities, inspectorBinding, consoleCapabilities,
+    capabilitySupport, pureReasoningSupport, structuredShotSupport, supportedProfiles, capabilityError,
+    probing, probe, probeRefusal, profile, profileFilter, selectedBinding, policyChoice, consent, override,
+    catalog, catalogRefusal, catalogLoading, customize, sessionOpen, sessionInfo, sessionAdvertisedModels,
+    sessionCurrentModel, opening, closing, sending, cancelling, openRefusal, turnRefusal, closeRefusal,
+    outcome, reclaim, frames, prompt, outputSchema, instructions, pendingApproval, approvalInput,
+    attachments, attachmentKind, attachmentText, attachmentMediaType, attachmentData, attachmentPath,
+    attachmentMimeType, resumeToken, resumePrefill, sandboxPolicy, maxTurns, steerText,
+    effectiveConsent, inputsEditable, destinationFieldEditable,
+    hasEditableDestination: () => (["provider", "modelId", "api", "baseUrl"] as const).some(destinationFieldEditable),
+    customizeError: () => override() === null ? null : validateDestination(effectiveConsent(), mode(), selected()?.entry ?? null),
+    selected, selectedRuntime, availableBindings, selectRuntime, selectInspection, setProfileFilter,
+    setProfile, setBinding, toggleCustomize, editDestination, chooseMode, discover, refreshCatalog,
+    selectCatalogDestination, selectAdvertisedModel, runProbe, openSession, sendPrompt,
+    resolveApproval: settlePendingApproval, addAttachment, removeAttachment, applyResume,
+    clearResume: () => resumePrefill.set(null), steer, cancelTurn, closeSession,
+    start: async () => { await discover(); }, dispose,
   };
 }

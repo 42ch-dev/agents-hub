@@ -5,13 +5,13 @@
 mod common;
 
 use common::{
-    ApprovalReply, ScriptedApprovalHandler, assert_error_chain_redacted, current_uid,
+    ApprovalReply, Recorder, ScriptedApprovalHandler, assert_error_chain_redacted, current_uid,
     group_members, lock_env,
 };
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
@@ -19,10 +19,10 @@ use agents_hub::manifest::Manifest;
 use agents_hub::{
     AcpDriver, AgentsHub, ApprovalDecision, ApprovalKind, Capabilities, CapabilitySupport,
     CatalogBinding, CatalogSource, ClaudeDriver, CodexDriver, ContentBlock, Driver, DriverId,
-    DshDriver, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection,
-    OmpRpcDriver, PermissionMode, PiRpcDriver, ProfileBinding, ProviderInfo, PureReasoningSupport,
-    Refusal, Refused, RuntimeRegistry, SandboxPolicy, Session, SessionOptions, SessionProfile,
-    StopReason, StructuredShotTask, Transport, TurnFrame, TurnRequest, classify, readonly_reason,
+    DshDriver, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection, OmpRpcDriver,
+    PermissionMode, PiRpcDriver, ProfileBinding, ProviderInfo, PureReasoningSupport, Refusal,
+    Refused, RuntimeRegistry, SandboxPolicy, Session, SessionOptions, SessionProfile, StopReason,
+    StructuredShotTask, Transport, TurnFrame, TurnRequest, classify, readonly_reason,
 };
 use agents_hub_dev::CodexCatalogDriver;
 use tempfile::TempDir;
@@ -348,16 +348,6 @@ fn read_env_capture(path: &Path) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
-#[derive(Default, Clone)]
-struct Recorder(std::sync::Arc<Mutex<Vec<TurnFrame>>>);
-
-impl FrameSink for Recorder {
-    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
-        self.0.lock().unwrap().push(frame);
-        Ok(())
-    }
-}
-
 async fn wait_turn_started(fixture: &Fixture) {
     let path = fixture.home.join("turn-started");
     for _ in 0..500 {
@@ -374,9 +364,7 @@ async fn wait_turn_started(fixture: &Fixture) {
 async fn wait_for_text(recorder: &Recorder, expected: &str) {
     for _ in 0..500 {
         if recorder
-            .0
-            .lock()
-            .unwrap()
+            .frames()
             .iter()
             .any(|frame| matches!(frame, TurnFrame::Text { delta } if delta == expected))
         {
@@ -1864,7 +1852,7 @@ async fn echo_streams_text_thoughts_tools_and_usage() {
         .expect("echo turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_eq!(outcome.usage, Some(agents_hub::Usage::new(2, 4)));
-    let frames = recorder.0.lock().unwrap();
+    let frames = recorder.frames();
     assert_eq!(
         frames
             .iter()
@@ -1910,7 +1898,7 @@ async fn permission_mode_controls_approval_answer() {
             )
             .await
             .expect("permission turn");
-        let frames = recorder.0.lock().unwrap();
+        let frames = recorder.frames();
         assert!(frames.iter().any(
             |frame| matches!(frame, TurnFrame::ToolCall { name, .. } if name == "commandExecution")
         ));
@@ -1967,14 +1955,13 @@ async fn interactive_permission_policy_routes_codex_approvals_to_handler() {
             )
             .await
             .expect("permission turn");
-        let frames = recorder.0.lock().unwrap();
+        let frames = recorder.frames();
         assert!(
             frames.iter().any(
                 |frame| matches!(frame, TurnFrame::ToolCallUpdate { output, .. } if output == expected)
             ),
             "{label}: {frames:?}"
         );
-        drop(frames);
         let requests = handler.requests();
         assert_eq!(requests.len(), 1, "{label}");
         assert_eq!(requests[0].kind, ApprovalKind::CommandExecution, "{label}");
@@ -2005,14 +1992,13 @@ async fn interactive_permission_policy_routes_codex_approvals_to_handler() {
         )
         .await
         .expect("permission turn");
-    let frames = recorder.0.lock().unwrap();
+    let frames = recorder.frames();
     assert!(
         frames
             .iter()
             .any(|frame| matches!(frame, TurnFrame::ToolCallUpdate { output, .. } if output == "declined")),
         "missing handler must fail closed: {frames:?}"
     );
-    drop(frames);
     session.close().await.expect("close");
 }
 
@@ -2436,10 +2422,9 @@ async fn cancel_aligns_stream_for_next_resident_turn() {
         .await
         .expect("second turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    let frames = second.0.lock().unwrap();
+    let frames = second.frames();
     assert_eq!(frames.len(), 1, "second turn frames: {frames:?}");
     assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "second-turn"));
-    drop(frames);
     session.close().await.expect("close");
 }
 
@@ -2500,10 +2485,9 @@ async fn double_cancel_during_drain_does_not_cancel_next_turn() {
         .expect("second turn timeout")
         .expect("second turn");
         assert_eq!(outcome.stop, StopReason::EndTurn, "plan {plan}");
-        let frames = recorder.0.lock().unwrap();
+        let frames = recorder.frames();
         assert_eq!(frames.len(), 1, "plan {plan} frames: {frames:?}");
         assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "second-turn"));
-        drop(frames);
         session.close().await.expect("close");
     }
 }
@@ -3258,9 +3242,8 @@ async fn queued_second_turn_waits_for_active_codex_turn_without_interrupting_it(
         .expect("join second turn")
         .expect("second turn");
     assert_eq!(second_outcome.stop, StopReason::EndTurn);
-    let frames = first_recorder.0.lock().unwrap();
+    let frames = first_recorder.frames();
     assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "slow-turn"));
-    drop(frames);
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert!(
         !requests.contains("turn/interrupt"),
@@ -3360,7 +3343,7 @@ async fn pure_reasoning_is_refused_before_prompt() {
         .await
         .expect_err("unsupported");
     assert_eq!(error.code, Refusal::Unsupported);
-    assert!(recorder.0.lock().unwrap().is_empty());
+    assert!(recorder.frames().is_empty());
     session.close().await.expect("close");
 }
 
@@ -4505,7 +4488,7 @@ async fn codex_rich_frames_and_usage_map_from_notifications() {
         .await
         .expect("rich turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    let frames = recorder.0.lock().expect("frames lock").clone();
+    let frames = recorder.frames();
     assert!(frames.iter().any(|frame| matches!(
         frame,
         TurnFrame::Plan { text } if text == "Plan\n[inProgress] step one"

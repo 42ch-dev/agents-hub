@@ -7,10 +7,13 @@ import enLocaleUrl from "./locales/en.yml?url";
 import zhLocaleUrl from "./locales/zh-CN.yml?url";
 import type {
   AdaptationView,
+  ApprovalDecisionView,
+  ApprovalRequestView,
   CapabilitySupportView,
   CapabilityView,
   CatalogReason,
   CatalogTier,
+  ContentBlockView,
   DiscoveryView,
   FrameView,
   ModelCatalogView,
@@ -40,6 +43,8 @@ import {
   defaultBindingIdForProfile,
   destinationDisplay,
   destinationInfoText,
+  discoveryFailureForEntry,
+  discoveryFailureReasonCopy,
   entryProfiles,
   filteredCatalogProviders,
   filterRowsByProfile,
@@ -57,7 +62,12 @@ import {
   zeroCostBlock,
 } from "./src/workbench";
 import type { UserTaskRow } from "./src/workbench";
-import { filteredCatalogProviderEntries, frameDetail } from "./src/helpers/format";
+import {
+  filteredCatalogProviderEntries,
+  frameDetail,
+  isBase64Data,
+  validateAttachment,
+} from "./src/helpers/format";
 import {
   EMPTY_CATALOG,
   FIXTURE_RUNTIME,
@@ -6220,4 +6230,658 @@ test("track4 Console renders promptDispatched true for post-send turn refusals",
   await app.waitFor("id:turn-refusal-prompt-dispatched", { timeout: 15_000 });
   expect(app.accessibility("id:turn-refusal-prompt-dispatched")?.name).toContain("true");
   expect(app.shows("id:turn-refusal")).toBe(true);
+});
+
+const V050_CODEX_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000b01",
+  entry: "codex",
+};
+
+async function setupV050Store(
+  session: FakeSession,
+  options: {
+    profile?: "agentic" | "pure_reasoning" | "structured_shot";
+    runtime?: RuntimeView;
+  } = {},
+) {
+  const runtime = options.runtime ?? V050_CODEX_RUNTIME;
+  const contracts: Record<string, unknown>[] = [];
+  const store = createStore(async () =>
+    fakeHub(readyDiscovery(runtime), {
+      openSession: async (_runtime, contract) => {
+        const snapshot: Record<string, unknown> =
+          contract !== null && typeof contract === "object" ? { ...contract } : {};
+        contracts.push(snapshot);
+        return session;
+      },
+    }),
+  );
+  await store.discover();
+  await settle();
+  store.setProfile(options.profile ?? "agentic");
+  return { store, contracts };
+}
+
+test("v0.5.0 G1 store passes onApproval and resolves option and user_input decisions once", async () => {
+  const gates: Array<Deferred<unknown>> = [];
+  let onApproval: ((req: ApprovalRequestView) => Promise<ApprovalDecisionView>) | undefined;
+  const session: FakeSession = {
+    turn: (_request, _onFrame, approvalHandler) => {
+      onApproval = approvalHandler;
+      const gate = deferred<unknown>();
+      gates.push(gate);
+      return gate.promise;
+    },
+    close: async () => RECLAIM_PROOF,
+  };
+  const { store, contracts } = await setupV050Store(session);
+  store.policyChoice.set("interactive");
+  await store.openSession();
+  expect(store.policyChoice()).toBe("interactive");
+  expect(contracts[0].permissionMode).toBe("interactive");
+
+  const firstTurn = store.sendPrompt();
+  await settle();
+  expect(store.sending()).toBe(true);
+  const invokeApproval = (request: ApprovalRequestView) => {
+    const current = onApproval;
+    if (!current) throw new Error("onApproval was not passed to Session.turn");
+    return current(request);
+  };
+  expect(onApproval).toBeDefined();
+
+  const optionRequest: ApprovalRequestView = {
+    id: "req-opt",
+    kind: "tool_call",
+    title: "Allow edit?",
+    detail: { file: "a.ts" },
+    options: [
+      { id: "ok", label: "Allow", decision: { kind: "allow_once" } },
+      { id: "no", label: "Deny", decision: { kind: "deny_once" } },
+    ],
+  };
+  const optionPromise = invokeApproval(optionRequest);
+  await settle();
+  expect(store.pendingApproval()?.id).toBe("req-opt");
+  store.resolveApproval({ kind: "allow_once" });
+  expect(await optionPromise).toEqual({ kind: "allow_once" });
+  expect(store.pendingApproval()).toBe(null);
+  store.resolveApproval({ kind: "deny_once" });
+  gates[0].resolve({ stop: { reason: "end_turn" }, usage: null });
+  await firstTurn;
+
+  const secondTurn = store.sendPrompt();
+  await settle();
+  const inputRequest: ApprovalRequestView = {
+    id: "req-input",
+    kind: "user_input",
+    title: "Choose region",
+    options: [],
+  };
+  const inputPromise = invokeApproval(inputRequest);
+  await settle();
+  expect(store.pendingApproval()?.kind).toBe("user_input");
+  store.approvalInput.set("eu-central-1");
+  store.resolveApproval({ kind: "user_input", text: store.approvalInput() });
+  expect(await inputPromise).toEqual({ kind: "user_input", text: "eu-central-1" });
+  expect(store.pendingApproval()).toBe(null);
+  expect(store.approvalInput()).toBe("");
+  gates[1].resolve({ stop: { reason: "end_turn" }, usage: null });
+  await secondTurn;
+  store.dispose();
+});
+
+test("v0.5.0 G1 clears pending approval without dangling promise on refusal, cancel, close and dispose", async () => {
+  const gates: Array<Deferred<unknown>> = [];
+  let onApproval: ((req: ApprovalRequestView) => Promise<ApprovalDecisionView>) | undefined;
+  const request: ApprovalRequestView = {
+    id: "req-pending",
+    kind: "permissions",
+    title: "Grant access",
+    options: [{ id: "yes", label: "Yes", decision: { kind: "allow_once" } }],
+  };
+  const session: FakeSession = {
+    turn: (_req, _onFrame, approvalHandler) => {
+      onApproval = approvalHandler;
+      const gate = deferred<unknown>();
+      gates.push(gate);
+      return gate.promise;
+    },
+    cancel: async () => undefined,
+    close: async () => RECLAIM_PROOF,
+  };
+  const { store } = await setupV050Store(session);
+  await store.openSession();
+
+  const turn1 = store.sendPrompt();
+  await settle();
+  const invokeApproval = () => {
+    const current = onApproval;
+    if (!current) throw new Error("onApproval was not passed to Session.turn");
+    return current(request);
+  };
+  const approval1 = invokeApproval();
+  await settle();
+  expect(store.pendingApproval()).not.toBe(null);
+  gates[0].reject({ code: "TIMEOUT", message: "turn timed out", promptDispatched: true });
+  await turn1;
+  expect(store.pendingApproval()).toBe(null);
+  expect(store.sending()).toBe(false);
+  expect(store.turnRefusal()?.code).toBe("TIMEOUT");
+  expect(await approval1).toEqual({ kind: "cancel" });
+
+  const turn2 = store.sendPrompt();
+  await settle();
+  const approval2 = invokeApproval();
+  await settle();
+  expect(store.pendingApproval()).not.toBe(null);
+  await store.cancelTurn();
+  expect(store.pendingApproval()).toBe(null);
+  expect(await approval2).toEqual({ kind: "cancel" });
+  gates[1].resolve({ stop: { reason: "cancelled" } });
+  await turn2;
+
+  const turn3 = store.sendPrompt();
+  await settle();
+  const approval3 = invokeApproval();
+  await settle();
+  expect(store.pendingApproval()).not.toBe(null);
+  await store.closeSession();
+  expect(store.pendingApproval()).toBe(null);
+  expect(store.sessionOpen()).toBe(false);
+  expect(store.sending()).toBe(false);
+  expect(await approval3).toEqual({ kind: "cancel" });
+  gates[2].resolve({ stop: { reason: "end_turn" } });
+  await turn3;
+  await settle();
+  expect(store.outcome()).toBe(null);
+  store.dispose();
+
+  const fresh = await setupV050Store(session);
+  await fresh.store.openSession();
+  const turn4 = fresh.store.sendPrompt();
+  await settle();
+  const disposeHandler = onApproval;
+  if (!disposeHandler) throw new Error("onApproval was not passed to Session.turn");
+  const approval4 = disposeHandler(request);
+  await settle();
+  expect(fresh.store.pendingApproval()).not.toBe(null);
+  fresh.store.dispose();
+  expect(await approval4).toEqual({ kind: "cancel" });
+  gates[3].resolve({ stop: { reason: "end_turn" } });
+  await turn4;
+});
+
+test("v0.5.0 G1 UI renders interactive selector, option buttons, user_input and close cleanup", async () => {
+  const app = await launchHarness("v050-hitl");
+  await app.waitFor("id:policy-interactive", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:policy-interactive"), { timeout: 15_000 });
+  await app.press("id:policy-interactive");
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  expect(app.accessibility("id:session-open-badge")?.name).toContain("interactive");
+
+  await app.press("id:send-button");
+  await app.waitFor("id:approval-prompt", { timeout: 15_000 });
+  expect(app.accessibility("id:approval-title")?.name).toBe("Run shell command");
+  for (const id of ["allow_once", "allow_always", "deny_once", "deny_always", "cancel"]) {
+    expect(app.shows(`id:approval-option-${id}`)).toBe(true);
+  }
+  expect(app.shows("id:approval-user-input")).toBe(false);
+  await app.press("id:approval-option-deny_once");
+  await app.waitFor("id:approval-prompt", { state: "gone", timeout: 15_000 });
+  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
+  expect(app.texts()).toContain("decision:deny_once");
+
+  await app.press("id:send-button");
+  await app.waitFor("id:approval-prompt", { timeout: 15_000 });
+  await app.waitFor("id:approval-user-input", { timeout: 15_000 });
+  await app.type("id:approval-user-input", "eu-central");
+  await app.waitUntil(() => app.value("id:approval-user-input") === "eu-central", { timeout: 5_000 });
+  await app.press("id:approval-user-input-submit");
+  await app.waitFor("id:approval-prompt", { state: "gone", timeout: 15_000 });
+  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
+  expect(app.texts()).toContain("input:eu-central");
+
+  await app.press("id:send-button");
+  await app.waitFor("id:approval-prompt", { timeout: 15_000 });
+  await app.press("id:close-session");
+  await app.waitFor("id:approval-prompt", { state: "gone", timeout: 15_000 });
+  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 20_000 });
+});
+
+test("v0.5.0 G2 store validates, adds, removes and forwards attachments only for agentic turns", async () => {
+  const requests: Record<string, unknown>[] = [];
+  const session: FakeSession = {
+    turn: async (request) => {
+      requests.push(
+        request !== null && typeof request === "object" ? { ...request } : {},
+      );
+      return { stop: { reason: "end_turn" }, usage: null };
+    },
+    close: async () => RECLAIM_PROOF,
+  };
+  expect(isBase64Data("aGVsbG8=")).toBe(true);
+  expect(isBase64Data("not base64")).toBe(false);
+  expect(validateAttachment({ type: "text", text: "ok" })).toBe(null);
+  expect(validateAttachment({ type: "image_base64", mediaType: "image/png", data: "!!" })).not.toBe(null);
+
+  const { store } = await setupV050Store(session);
+  await store.openSession();
+  expect(store.addAttachment({ type: "text", text: "context" })).toBe(true);
+  expect(
+    store.addAttachment({ type: "image_base64", mediaType: "image/png", data: "aGVsbG8=" }),
+  ).toBe(true);
+  expect(store.addAttachment({ type: "image_path", path: "/tmp/pic.png" })).toBe(true);
+  expect(store.addAttachment({ type: "file_ref", path: "src/main.ts" })).toBe(true);
+  expect(store.attachments().length).toBe(4);
+
+  const invalidBlocks: ContentBlockView[] = [
+    { type: "text", text: "   " },
+    { type: "image_base64", mediaType: "image/png", data: "" },
+    { type: "image_base64", mediaType: "image/png", data: "%%%not-base64%%%" },
+    { type: "image_base64", mediaType: "  ", data: "aGVsbG8=" },
+    { type: "image_path", path: " " },
+    { type: "file_ref", path: "" },
+  ];
+  for (const block of invalidBlocks) {
+    expect(store.addAttachment(block)).toBe(false);
+  }
+  expect(store.attachments().length).toBe(4);
+  expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(store.turnRefusal()?.promptDispatched).toBe(false);
+
+  store.attachmentKind.set("file_ref");
+  store.attachmentPath.set("  docs/guide.md  ");
+  store.attachmentMimeType.set("text/markdown");
+  expect(store.addAttachment()).toBe(true);
+  expect(store.attachments()[4]).toEqual({
+    type: "file_ref",
+    path: "docs/guide.md",
+    mimeType: "text/markdown",
+  });
+
+  store.removeAttachment(0);
+  expect(store.attachments().length).toBe(4);
+  expect(store.attachments()[0].type).toBe("image_base64");
+
+  await store.sendPrompt();
+  expect(requests.length).toBe(1);
+  expect(requests[0].attachments).toEqual(store.attachments());
+
+  store.attachments.set([{ type: "text", text: "" }]);
+  await store.sendPrompt();
+  expect(requests.length).toBe(1);
+  expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+
+  store.attachments.set([]);
+  await store.sendPrompt();
+  expect(requests.length).toBe(2);
+  expect("attachments" in requests[1]).toBe(false);
+  await store.closeSession();
+  store.dispose();
+
+  const nonAgenticRequests: Record<string, unknown>[] = [];
+  const nonAgenticSession: FakeSession = {
+    turn: async (request) => {
+      nonAgenticRequests.push(request !== null && typeof request === "object" ? { ...request } : {});
+      return { stop: { reason: "end_turn" }, usage: null };
+    },
+    close: async () => RECLAIM_PROOF,
+  };
+  const nonAgentic = await setupV050Store(nonAgenticSession, {
+    profile: "structured_shot",
+  });
+  await nonAgentic.store.openSession();
+  nonAgentic.store.attachments.set([{ type: "text", text: "not allowed" }]);
+  await nonAgentic.store.sendPrompt();
+  expect(nonAgenticRequests.length).toBe(0);
+  expect(nonAgentic.store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(nonAgentic.store.turnRefusal()?.promptDispatched).toBe(false);
+  nonAgentic.store.attachments.set([]);
+  await nonAgentic.store.sendPrompt();
+  expect(nonAgenticRequests.length).toBe(1);
+  expect("attachments" in nonAgenticRequests[0]).toBe(false);
+  nonAgentic.store.dispose();
+});
+
+test("v0.5.0 G2 UI composes attachment rows with validation, removal and forwarding", async () => {
+  const app = await launchHarness("v050-attachments");
+  await app.waitFor("id:attachment-add", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:open-session"), { timeout: 15_000 });
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+
+  await app.press("id:attachment-add");
+  await app.waitFor("id:turn-refusal", { timeout: 5_000 });
+  expect(app.accessibility("id:turn-refusal-code")?.name).toBe("INVALID_INPUT");
+
+  await app.type("id:attachment-text", "context note");
+  await app.press("id:attachment-add");
+  await app.waitFor("id:attachment-row-0", { timeout: 5_000 });
+  await app.waitUntil(() => !app.shows("id:turn-refusal"), { timeout: 5_000 });
+
+  await app.press("id:attachment-kind-image_base64");
+  await app.waitFor("id:attachment-data", { timeout: 5_000 });
+  await app.type("id:attachment-data", "bad-base64!");
+  await app.press("id:attachment-add");
+  await app.waitFor("id:turn-refusal", { timeout: 5_000 });
+  expect(app.shows("id:attachment-row-1")).toBe(false);
+  await app.clear("id:attachment-data");
+  await app.type("id:attachment-data", "aGVsbG8=");
+  await app.press("id:attachment-add");
+  await app.waitFor("id:attachment-row-1", { timeout: 5_000 });
+
+  await app.press("id:attachment-kind-file_ref");
+  await app.waitFor("id:attachment-path", { timeout: 5_000 });
+  await app.type("id:attachment-path", "README.md");
+  await app.press("id:attachment-add");
+  await app.waitFor("id:attachment-row-2", { timeout: 5_000 });
+
+  await app.press("id:send-button");
+  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
+  expect(app.texts()).toContain("attachments:3");
+
+  await app.press("id:attachment-remove-0");
+  await app.waitUntil(() => !app.shows("id:attachment-row-2"), { timeout: 5_000 });
+  expect(app.accessibility("id:attachment-summary-0")?.name).toContain("image/png");
+});
+
+test("v0.5.0 G3 store resume prefill lifecycle, agentic contract forwarding and steer safety", async () => {
+  let currentToken: string | null = "tok-first";
+  const steered: string[] = [];
+  const gate = deferred<unknown>();
+  const session: FakeSession = {
+    turn: () => gate.promise,
+    resumeToken: () => currentToken,
+    steer: async (text) => {
+      if (text === "reject") throw new Error("kernel steer rejected");
+      steered.push(text);
+    },
+    close: async () => RECLAIM_PROOF,
+  };
+  const { store, contracts } = await setupV050Store(session);
+
+  store.resumePrefill.set("tok-clear-profile");
+  store.setProfile("structured_shot");
+  expect(store.resumePrefill()).toBe(null);
+  store.setProfile("agentic");
+  store.resumePrefill.set("tok-clear-mode");
+  store.chooseMode("real");
+  expect(store.resumePrefill()).toBe(null);
+  store.resumePrefill.set("tok-clear-host");
+  store.selectRuntime({ handle: "rt_00000000000000000000000000000b02", entry: "codex" }, "real");
+  expect(store.resumePrefill()).toBe(null);
+  store.selectRuntime(V050_CODEX_RUNTIME, "real");
+
+  await store.openSession();
+  expect(contracts[0]).toMatchObject({ profile: "agentic", permissionMode: "denyAll" });
+  expect("sandboxPolicy" in contracts[0]).toBe(false);
+  expect("maxTurns" in contracts[0]).toBe(false);
+  expect("instructions" in contracts[0]).toBe(false);
+  expect("resume" in contracts[0]).toBe(false);
+  expect(store.resumeToken()).toBe("tok-first");
+  store.applyResume();
+  expect(store.resumePrefill()).toBe("tok-first");
+  store.clearResume();
+  expect(store.resumePrefill()).toBe(null);
+  store.applyResume();
+  await store.closeSession();
+  expect(store.resumePrefill()).toBe("tok-first");
+
+  store.sandboxPolicy.set("workspace_write");
+  store.instructions.set("Stay concise");
+  store.maxTurns.set("3");
+  await store.openSession();
+  const forwarded = contracts[contracts.length - 1];
+  expect(forwarded.resume).toBe("tok-first");
+  expect(forwarded.sandboxPolicy).toBe("workspace_write");
+  expect(forwarded.instructions).toBe("Stay concise");
+  expect(forwarded.maxTurns).toBe(3);
+  expect(store.resumePrefill()).toBe(null);
+  currentToken = "tok-after-turn";
+  await store.closeSession();
+
+  store.maxTurns.set("0");
+  const contractCount = contracts.length;
+  await store.openSession();
+  expect(store.openRefusal()?.code).toBe("INVALID_INPUT");
+  expect(contracts.length).toBe(contractCount);
+  store.maxTurns.set("2.5");
+  await store.openSession();
+  expect(store.openRefusal()?.code).toBe("INVALID_INPUT");
+  expect(contracts.length).toBe(contractCount);
+  store.maxTurns.set("");
+  store.sandboxPolicy.set(null);
+  store.instructions.set("");
+  await store.openSession();
+  const bare = contracts[contracts.length - 1];
+  expect("resume" in bare).toBe(false);
+  expect("sandboxPolicy" in bare).toBe(false);
+  expect("instructions" in bare).toBe(false);
+  expect("maxTurns" in bare).toBe(false);
+
+  const turnRun = store.sendPrompt();
+  await settle();
+  expect(store.sending()).toBe(true);
+  await store.steer("focus tests");
+  expect(steered).toEqual(["focus tests"]);
+  expect(store.steerText()).toBe("");
+  expect(store.turnRefusal()).toBe(null);
+  store.steerText.set("   ");
+  await store.steer();
+  expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(steered).toEqual(["focus tests"]);
+  expect(store.sending()).toBe(true);
+  await store.steer("reject");
+  expect(store.turnRefusal()?.message).toContain("kernel steer rejected");
+  expect(store.sending()).toBe(true);
+  gate.resolve({ stop: { reason: "end_turn" }, usage: null });
+  await turnRun;
+  expect(store.sending()).toBe(false);
+  expect(store.outcome()?.stop.reason).toBe("end_turn");
+  expect(store.resumeToken()).toBe("tok-after-turn");
+  await store.closeSession();
+  store.dispose();
+
+  const idle = await setupV050Store(session);
+  await idle.store.steer("while closed");
+  expect(idle.store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(steered).toEqual(["focus tests"]);
+  idle.store.dispose();
+});
+
+test("v0.5.0 G3/G4 UI shows resume controls, Plan frame, structured tool update and rich usage", async () => {
+  const app = await launchHarness("v050-frames-usage");
+  await app.waitFor("id:open-session", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:open-session"), { timeout: 15_000 });
+  expect(app.shows("id:sandbox-policy")).toBe(true);
+  expect(app.shows("id:instructions")).toBe(true);
+  expect(app.shows("id:max-turns")).toBe(true);
+  await app.press("id:sandbox-policy-workspace_write");
+  await app.clear("id:instructions");
+  await app.type("id:instructions", "Be brief");
+  await app.clear("id:max-turns");
+  await app.type("id:max-turns", "4");
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.waitFor("id:resume-token", { timeout: 15_000 });
+  expect(app.accessibility("id:resume-token")?.name).toBe("resume-token-v050");
+  await app.press("id:resume-copy");
+  await app.press("id:resume-button");
+  await app.waitFor("id:resume-prefill", { timeout: 5_000 });
+  await app.press("id:resume-clear");
+  await app.waitFor("id:resume-prefill", { state: "gone", timeout: 5_000 });
+
+  await app.press("id:send-button");
+  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
+  expect(app.accessibility("id:frame-plan")?.name).toContain("Inspect");
+  expect(app.texts()).toContain("Plan");
+  expect(app.texts()).toContain("#1");
+  expect(app.accessibility("id:frame-detail")?.name).toContain("call-1 build failed");
+  expect(app.accessibility("id:tool-update-status")?.name).toContain("failed");
+  expect(app.accessibility("id:tool-update-is-error")?.name).toContain("true");
+  expect(app.accessibility("id:tool-update-exit-code")?.name).toContain("7");
+  const diffText = app.accessibility("id:tool-update-diff")?.name ?? "";
+  expect(diffText).toContain("-old line");
+  expect(diffText).toContain("+new line");
+
+  expect(app.accessibility("id:usage-cache-read")?.name).toContain("30");
+  expect(app.accessibility("id:usage-cache-write")?.name).toContain("12");
+  expect(app.accessibility("id:usage-reasoning")?.name).toContain("18");
+  expect(app.accessibility("id:usage-cost")?.name).toContain("0.025");
+  expect(app.accessibility("id:usage-context-used")?.name).toContain("210");
+  expect(app.accessibility("id:usage-context-size")?.name).toContain("8192");
+
+  await app.press("id:resume-button");
+  await app.waitFor("id:resume-prefill", { timeout: 5_000 });
+});
+
+test("v0.5.0 G3 UI steer input drives Session.steer and refuses blank input without ending turn", async () => {
+  const app = await launchHarness("v050-steer");
+  await app.waitFor("id:open-session", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:open-session"), { timeout: 15_000 });
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+
+  await app.press("id:steer-send");
+  await app.waitFor("id:turn-refusal", { timeout: 5_000 });
+  expect(app.accessibility("id:turn-refusal-code")?.name).toBe("INVALID_INPUT");
+
+  await app.press("id:send-button");
+  await app.waitUntil(() => app.enabled("id:cancel-button"), { timeout: 10_000 });
+  await app.clear("id:steer-input");
+  await app.type("id:steer-input", "keep going");
+  await app.press("id:steer-send");
+  await app.waitUntil(() => app.texts().some((text) => text.includes("steered:keep going")), {
+    timeout: 10_000,
+  });
+  expect(app.shows("id:turn-outcome")).toBe(false);
+  expect(app.shows("id:turn-refusal")).toBe(false);
+  expect(app.value("id:steer-input")).toBe("");
+
+  await app.press("id:steer-send");
+  await app.waitFor("id:turn-refusal", { timeout: 5_000 });
+  expect(app.shows("id:turn-outcome")).toBe(false);
+  await app.press("id:cancel-button");
+  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
+  expect(app.accessibility("id:outcome-reason")?.name).toContain("cancelled");
+});
+
+test("v0.5.0 G4 maps sanitized discovery failure reasons including spellings", () => {
+  setLocale("en");
+  const discovery: DiscoveryView = {
+    runtimes: [],
+    notInstalled: [],
+    probeFailed: ["hermes-cli"],
+    probeFailedReasons: [{ entry: "hermes", reason: "probe_spawn_failed" }],
+    untrusted: ["grok"],
+    untrustedReasons: [{ entry: "grok", reason: "untrusted_executable" }],
+    adaptations: [
+      makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
+      makeAdaptation("grok", { status: "probe_failed", reason: "untrusted_file" }),
+    ],
+    spellings: [
+      { spelling: "hermes", entry: "hermes" },
+      { spelling: "hermes-cli", entry: "hermes" },
+      { spelling: "grok", entry: "grok" },
+    ],
+  };
+  const probeRows = canonicalBucketRows(discovery, "probeFailed");
+  expect(probeRows[0].entry).toBe("hermes");
+  expect(probeRows[0].failureReason).toBe("probe_spawn_failed");
+  expect(canonicalBucketRows(discovery, "untrusted")[0].failureReason).toBe(
+    "untrusted_executable",
+  );
+  expect(discoveryFailureForEntry(discovery, "hermes-cli")?.reason).toBe("probe_spawn_failed");
+  expect(discoveryFailureForEntry(discovery, "omp")).toBe(null);
+  for (const reason of [
+    "untrusted_executable",
+    "probe_batches_failed",
+    "probe_timeout",
+    "probe_exited",
+    "probe_output_limit",
+    "probe_spawn_failed",
+    "probe_failed",
+  ] as const) {
+    expect(discoveryFailureReasonCopy(reason).length).toBeGreaterThan(0);
+  }
+});
+
+test("v0.5.0 G4 UI surfaces sanitized discovery reasons in sidebar and Inspector copy", async () => {
+  const app = await launchHarness("v050-discovery-reasons");
+  await app.waitFor("id:attention-reason-hermes", { timeout: 30_000 });
+  await app.waitFor("id:attention-reason-grok", { timeout: 15_000 });
+  expect(app.accessibility("id:attention-reason-hermes")?.name).toContain("Startup probe timed out");
+  expect(app.accessibility("id:attention-reason-grok")?.name).toContain(
+    "Executable failed host trust checks",
+  );
+
+  await app.press("id:bucket-row-attention-hermes");
+  await app.waitFor("id:inspector-discovery-failure-reason", { timeout: 15_000 });
+  const inspectorReason = app.accessibility("id:inspector-discovery-failure-reason")?.name ?? "";
+  expect(inspectorReason).toContain("hermes");
+  expect(inspectorReason).toContain("Startup probe timed out");
+
+  await app.press("id:language-zh-CN");
+  await app.waitUntil(
+    () => (app.accessibility("id:attention-reason-hermes")?.name ?? "").includes("启动探测超时"),
+    { timeout: 10_000 },
+  );
+  expect(app.accessibility("id:inspector-discovery-failure-reason")?.name).toContain("启动探测超时");
+  expect(app.accessibility("id:inspector-discovery-failure-reason")?.name).toContain("hermes");
+  await app.press("id:language-en");
+  await app.waitUntil(
+    () =>
+      (app.accessibility("id:attention-reason-hermes")?.name ?? "").includes(
+        "Startup probe timed out",
+      ),
+    { timeout: 10_000 },
+  );
+});
+
+test("theme toggle switches color scheme and resolved background tokens without hex assertions", async () => {
+  const app = await launch();
+  const cardBackground = () => app.viewStyle("id:console-card")?.backgroundColor ?? null;
+  try {
+    await app.waitFor("id:theme-light", { timeout: 15_000 });
+    const lightSelected = app.accessibility("id:theme-light")?.selected === true;
+    if (!lightSelected) {
+      await app.press("id:theme-light");
+      await app.waitUntil(() => app.accessibility("id:theme-light")?.selected === true, {
+        timeout: 5_000,
+      });
+    }
+    const lightBackground = cardBackground();
+    expect(lightBackground).toBeTruthy();
+    expect(app.accessibility("id:theme-light")?.selected).toBe(true);
+    expect(app.accessibility("id:theme-dark")?.selected).toBe(false);
+
+    await app.press("id:theme-dark");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:theme-dark")?.selected === true &&
+        cardBackground() !== null &&
+        cardBackground() !== lightBackground,
+      { timeout: 5_000 },
+    );
+    const darkBackground = cardBackground();
+    expect(app.accessibility("id:theme-dark")?.selected).toBe(true);
+    expect(app.accessibility("id:theme-light")?.selected).toBe(false);
+    expect(darkBackground).not.toBe(lightBackground);
+
+    await app.press("id:theme-light");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:theme-light")?.selected === true &&
+        cardBackground() === lightBackground,
+      { timeout: 5_000 },
+    );
+    expect(app.accessibility("id:theme-light")?.selected).toBe(true);
+    expect(app.accessibility("id:theme-dark")?.selected).toBe(false);
+    expect(cardBackground()).toBe(lightBackground);
+    expect(cardBackground()).not.toBe(darkBackground);
+  } finally {
+    if (app.accessibility("id:theme-dark")?.selected) await app.press("id:theme-light");
+  }
 });

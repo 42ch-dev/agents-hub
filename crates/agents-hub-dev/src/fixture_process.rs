@@ -204,7 +204,7 @@ impl Session for LatencySession {
             .await
             .map_err(|_| Refusal::ProtocolError)?;
         let mut lines = tokio::io::BufReader::new(stdio.stdout).lines();
-        let measurement = crate::latency::current_measurement();
+        let measurement = crate::latency::measurement_for_session(self.id.as_str());
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_done.lock().await = None;
 
