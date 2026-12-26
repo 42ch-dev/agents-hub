@@ -367,7 +367,7 @@ impl DevAgentsHub {
             return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
-        AgentsHub::run_once(hub, runtime, contract, request, on_frame).await
+        AgentsHub::run_once(hub, runtime, contract, request, on_frame, None).await
     }
 
     /// Releases this development hub boundary.
@@ -410,7 +410,7 @@ impl DevSession {
             return Err(handle_closed());
         }
         let (session, latency) = this.with(|value| (value.session.clone(), value.latency.clone()));
-        let result = Session::turn(session, request, on_frame).await;
+        let result = Session::turn(session, request, on_frame, None).await;
         latency.finish();
         result
     }

@@ -3,17 +3,18 @@
 use agents_hub::{
     AbortObservation as CoreAbortObservation, AcpAgentSpec, Adaptation,
     AdaptationReason as CoreAdaptationReason, AdaptationStatus as CoreAdaptationStatus,
-    Capabilities, CapabilitySupportSet, CatalogReason as CoreCatalogReason,
-    CatalogSource as CoreCatalogSource, CatalogTier as CoreCatalogTier, Cleanup as CoreCleanup,
-    ClientInfo, ContentBlock, DriverId as CoreDriverId, LeaderExit as CoreLeaderExit, McpServer,
-    McpTransport, ModelCatalog, ModelInfo, ProfileBindingAdaptation, ProviderInfo,
-    ProviderKind as CoreProviderKind, PureReasoningSupport, ReclaimClass as CoreReclaimClass,
-    ReclaimProof, ReclaimReason as CoreReclaimReason, Refusal, SandboxPolicy as CoreSandboxPolicy,
+    ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalRequest, Capabilities,
+    CapabilitySupportSet, CatalogReason as CoreCatalogReason, CatalogSource as CoreCatalogSource,
+    CatalogTier as CoreCatalogTier, Cleanup as CoreCleanup, ClientInfo, ContentBlock,
+    DriverId as CoreDriverId, LeaderExit as CoreLeaderExit, McpServer, McpTransport, ModelCatalog,
+    ModelInfo, ProfileBindingAdaptation, ProviderInfo, ProviderKind as CoreProviderKind,
+    PureReasoningSupport, ReclaimClass as CoreReclaimClass, ReclaimProof,
+    ReclaimReason as CoreReclaimReason, Refusal, SandboxPolicy as CoreSandboxPolicy,
     SessionProfile, StopReason as CoreStopReason, StructuredShotSupport, TreeExit as CoreTreeExit,
     TurnOutcome,
 };
 use nsh_core::element::{
-    JsError, JsHost, JsIn, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes,
+    CallbackRet, JsError, JsHost, JsIn, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes,
 };
 use serde_json::Value;
 
@@ -977,6 +978,12 @@ pub enum PermissionMode {
     /// host/SDK default behavior.
     #[prop(rename = "default")]
     Default,
+    /// Route every permission request to the per-turn approval callback.
+    ///
+    /// A missing callback, a callback error, a rejected promise or a timeout
+    /// fails closed and never allows the requested action.
+    #[prop(rename = "interactive")]
+    Interactive,
 }
 
 impl From<PermissionMode> for agents_hub::PermissionMode {
@@ -985,6 +992,7 @@ impl From<PermissionMode> for agents_hub::PermissionMode {
             PermissionMode::DenyAll => Self::DenyAll,
             PermissionMode::AllowAll => Self::AllowAll,
             PermissionMode::Default => Self::Default,
+            PermissionMode::Interactive => Self::Interactive,
         }
     }
 }
@@ -995,8 +1003,172 @@ impl From<agents_hub::PermissionMode> for PermissionMode {
             agents_hub::PermissionMode::DenyAll => Self::DenyAll,
             agents_hub::PermissionMode::AllowAll => Self::AllowAll,
             agents_hub::PermissionMode::Default => Self::Default,
+            agents_hub::PermissionMode::Interactive => Self::Interactive,
             _ => unreachable!("permission mode projection must be updated"),
         }
+    }
+}
+
+/// Semantic kind of an interactive approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum ApprovalKindView {
+    /// A tool invocation request.
+    #[prop(rename = "tool_call")]
+    ToolCall,
+    /// An external execution request.
+    #[prop(rename = "command_execution")]
+    CommandExecution,
+    /// A file change or patch application request.
+    #[prop(rename = "file_change")]
+    FileChange,
+    /// A permissions-profile grant request.
+    #[prop(rename = "permissions")]
+    Permissions,
+    /// A request for free-form user input.
+    #[prop(rename = "user_input")]
+    UserInput,
+    /// A protocol-specific approval request not covered above.
+    #[prop(rename = "other")]
+    Other,
+}
+
+impl From<ApprovalKind> for ApprovalKindView {
+    fn from(kind: ApprovalKind) -> Self {
+        match kind {
+            ApprovalKind::ToolCall => Self::ToolCall,
+            ApprovalKind::CommandExecution => Self::CommandExecution,
+            ApprovalKind::FileChange => Self::FileChange,
+            ApprovalKind::Permissions => Self::Permissions,
+            ApprovalKind::UserInput => Self::UserInput,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Decision returned by an approval callback.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(tag = "kind", exact)]
+#[non_exhaustive]
+pub enum ApprovalDecisionView {
+    /// Allow this single request.
+    #[prop(rename = "allow_once")]
+    AllowOnce,
+    /// Allow this and matching future requests.
+    #[prop(rename = "allow_always")]
+    AllowAlways,
+    /// Deny this single request.
+    #[prop(rename = "deny_once")]
+    DenyOnce,
+    /// Deny this and matching future requests.
+    #[prop(rename = "deny_always")]
+    DenyAlways,
+    /// Cancel the request or the active turn.
+    #[prop(rename = "cancel")]
+    Cancel,
+    /// Supply human-entered input for a user-input request.
+    #[prop(rename = "user_input")]
+    UserInput {
+        /// Text entered by the operator.
+        text: String,
+    },
+}
+
+impl From<ApprovalDecisionView> for ApprovalDecision {
+    fn from(decision: ApprovalDecisionView) -> Self {
+        match decision {
+            ApprovalDecisionView::AllowOnce => Self::AllowOnce,
+            ApprovalDecisionView::AllowAlways => Self::AllowAlways,
+            ApprovalDecisionView::DenyOnce => Self::DenyOnce,
+            ApprovalDecisionView::DenyAlways => Self::DenyAlways,
+            ApprovalDecisionView::Cancel => Self::Cancel,
+            ApprovalDecisionView::UserInput { text } => Self::UserInput { text },
+        }
+    }
+}
+
+impl From<ApprovalDecision> for ApprovalDecisionView {
+    fn from(decision: ApprovalDecision) -> Self {
+        match decision {
+            ApprovalDecision::AllowOnce => Self::AllowOnce,
+            ApprovalDecision::AllowAlways => Self::AllowAlways,
+            ApprovalDecision::DenyOnce => Self::DenyOnce,
+            ApprovalDecision::DenyAlways => Self::DenyAlways,
+            ApprovalDecision::Cancel => Self::Cancel,
+            ApprovalDecision::UserInput { text } => Self::UserInput { text },
+            _ => Self::DenyOnce,
+        }
+    }
+}
+
+/// One selectable option offered for an approval request.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct ApprovalOptionView {
+    /// Protocol option identifier echoed back to the harness when selected.
+    pub id: String,
+    /// Human-readable label presented to the operator.
+    pub label: String,
+    /// Decision semantics of this option.
+    pub decision: ApprovalDecisionView,
+}
+
+impl From<ApprovalOption> for ApprovalOptionView {
+    fn from(option: ApprovalOption) -> Self {
+        Self {
+            id: option.id,
+            label: option.label,
+            decision: option.decision.into(),
+        }
+    }
+}
+
+/// One interactive approval request routed to the approval callback.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct ApprovalRequestView {
+    /// Protocol or harness identifier for this request.
+    pub id: String,
+    /// Semantic kind of action being approved.
+    pub kind: ApprovalKindView,
+    /// Human-readable summary of the requested action.
+    pub title: String,
+    /// Optional structured detail describing the requested action.
+    pub detail: Option<Value>,
+    /// Selectable options offered by the harness; empty when none are offered.
+    pub options: Vec<ApprovalOptionView>,
+}
+
+impl From<ApprovalRequest> for ApprovalRequestView {
+    fn from(request: ApprovalRequest) -> Self {
+        Self {
+            id: request.id,
+            kind: request.kind.into(),
+            title: request.title,
+            detail: request.detail,
+            options: request
+                .options
+                .into_iter()
+                .map(ApprovalOptionView::from)
+                .collect(),
+        }
+    }
+}
+
+/// Result of an approval callback: a decision or a promise settling to one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalAnswer(pub ApprovalDecisionView);
+
+impl CallbackRet for ApprovalAnswer {
+    fn ts_type(types: &mut TsTypes) -> String {
+        let decision = <ApprovalDecisionView as JsValue>::ts_type(types);
+        format!("{decision} | Promise<{decision}>")
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        <ApprovalDecisionView as JsValue>::from_js(value).map(Self)
     }
 }
 

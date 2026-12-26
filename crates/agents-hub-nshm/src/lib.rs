@@ -54,21 +54,23 @@ mod views;
 use events::EventMapper;
 pub use events::{FrameView, StatusMessage, ToolCallStatusView};
 pub use session::Session;
+use session::{ApprovalBridge, DEFAULT_APPROVAL_TIMEOUT, close_session, stream_turn};
 #[cfg(test)]
 use session::{FrameBudget, JsFrameSink};
-use session::{close_session, stream_turn};
 use views::handle_closed;
 pub use views::{
     AbortObservation, AcpAgentSpecView, AdaptationReason, AdaptationStatus, AdaptationView,
-    CapabilitySupport, CapabilitySupportView, CapabilityView, CatalogReason, CatalogSource,
-    CatalogTier, Cleanup, ClientInfoView, ContentBlockView, ContractView, DestinationView,
-    DiscoveryFailureReason, DiscoveryFailureView, DiscoveryOptionsView, DiscoveryView, DriverId,
-    EnvVarView, HostAuthStatus, LeaderExit, McpServerView, ModelCatalogView, ModelSelectionView,
-    ModelView, OpenOptions, PermissionMode, ProbeView, ProfileBindingView, ProviderKind,
-    ProviderView, PureReasoningSupportView, ReclaimClass, ReclaimProofView, ReclaimReason,
-    RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView, SandboxPolicyView,
-    SessionProfileView, SpellingView, StopReason, StopView, StructuredShotSupportView, TreeExit,
-    TurnOutcomeView, TurnRequestView, UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
+    ApprovalAnswer, ApprovalDecisionView, ApprovalKindView, ApprovalOptionView,
+    ApprovalRequestView, CapabilitySupport, CapabilitySupportView, CapabilityView, CatalogReason,
+    CatalogSource, CatalogTier, Cleanup, ClientInfoView, ContentBlockView, ContractView,
+    DestinationView, DiscoveryFailureReason, DiscoveryFailureView, DiscoveryOptionsView,
+    DiscoveryView, DriverId, EnvVarView, HostAuthStatus, LeaderExit, McpServerView,
+    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
+    ProfileBindingView, ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass,
+    ReclaimProofView, ReclaimReason, RefusalCode, RefusalProbe, RefusalView, RunOnceResultView,
+    RuntimeView, SandboxPolicyView, SessionProfileView, SpellingView, StopReason, StopView,
+    StructuredShotSupportView, TreeExit, TurnOutcomeView, TurnRequestView, UsageView,
+    parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -505,8 +507,8 @@ impl AgentsHub {
             return Err(handle_closed());
         }
         let profile_name = contract.profile;
-        let session = open_core_session(&this, runtime, contract).await?;
-        Ok(Session::new(session, profile_name))
+        let opened = open_core_session(&this, runtime, contract).await?;
+        Ok(Session::new(opened.session, profile_name, opened.approval))
     }
 
     /// Opens a session, runs one turn streaming sanitized frames, and always closes the session.
@@ -524,13 +526,15 @@ impl AgentsHub {
         contract: ContractView,
         request: TurnRequestView,
         #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
+        #[args(request)] on_approval: Option<Callback<ApprovalRequestView, ApprovalAnswer>>,
     ) -> Result<RunOnceResultView, JsError> {
         if this.is_disposed() {
             return Err(handle_closed());
         }
         let profile_name = contract.profile;
-        let session: Arc<dyn agents_hub::Session> =
-            Arc::from(open_core_session(&this, runtime, contract).await?);
+        let opened = open_core_session(&this, runtime, contract).await?;
+        let approval = opened.approval;
+        let session: Arc<dyn agents_hub::Session> = Arc::from(opened.session);
         let request = match Session::prepare_turn(&session, profile_name, request).await {
             Ok(request) => request,
             Err(error) => {
@@ -542,7 +546,14 @@ impl AgentsHub {
                 };
             }
         };
-        let turn_result = stream_turn(Arc::clone(&session), request, on_frame.as_ref()).await;
+        let turn_result = stream_turn(
+            Arc::clone(&session),
+            request,
+            on_frame.as_ref(),
+            on_approval.as_ref(),
+            approval.as_deref(),
+        )
+        .await;
         let close_result = close_session(session).await;
         match (turn_result, close_result) {
             (Ok(outcome), Ok(proof)) => Ok(RunOnceResultView {
@@ -600,11 +611,16 @@ fn probe_view(
     })
 }
 
+struct OpenedSession {
+    session: Box<dyn agents_hub::Session>,
+    approval: Option<Arc<ApprovalBridge>>,
+}
+
 async fn open_core_session(
     this: &Instance<AgentsHub>,
     runtime: RuntimeView,
     contract: ContractView,
-) -> Result<Box<dyn agents_hub::Session>, JsError> {
+) -> Result<OpenedSession, JsError> {
     let (hub, hub_cwd) = this.with(|value| (value.hub.clone(), value.hub.cwd().to_path_buf()));
     let cwd_input = contract
         .cwd
@@ -623,6 +639,15 @@ async fn open_core_session(
     let permission_mode = contract
         .permission_mode
         .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
+    let interactive = contract.permission_mode == Some(PermissionMode::Interactive);
+    let approval = interactive.then(|| {
+        Arc::new(ApprovalBridge::new(
+            timeout.unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
+        ))
+    });
+    let approval_handler: Option<Arc<dyn agents_hub::ApprovalHandler>> = approval
+        .as_ref()
+        .map(|bridge| Arc::clone(bridge) as Arc<dyn agents_hub::ApprovalHandler>);
     let resume = contract.resume;
     let mcp_servers: Vec<agents_hub::McpServer> = contract
         .mcp_servers
@@ -639,7 +664,7 @@ async fn open_core_session(
         .env
         .map(|env| env.into_iter().map(Into::into).collect())
         .unwrap_or_default();
-    nsh_core::element::background(async move {
+    let session = nsh_core::element::background(async move {
         hub.open_session(
             &runtime,
             SessionOptions::new(cwd)
@@ -653,13 +678,15 @@ async fn open_core_session(
                 .with_timeout(timeout)
                 .with_model(model)
                 .with_resume(resume)
-                .with_mcp_servers(mcp_servers),
+                .with_mcp_servers(mcp_servers)
+                .with_approval_handler(approval_handler),
         )
         .await
     })
     .await
     .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-    .map_err(refusal_to_js_error)
+    .map_err(refusal_to_js_error)?;
+    Ok(OpenedSession { session, approval })
 }
 
 fn merge_close_error(close_error: Refused, context: &JsError, label: &str) -> JsError {
@@ -792,6 +819,7 @@ mod tests {
         Instance::new(Session::new(
             Box::new(StubSession { state }),
             SessionProfileView::Agentic,
+            None,
         ))
     }
 
@@ -1893,6 +1921,7 @@ mod tests {
                 attachments: Vec::new(),
             },
             None,
+            None,
         )
         .await
         .expect_err("double failure must refuse");
@@ -1932,6 +1961,7 @@ mod tests {
                 attachments: Vec::new(),
             },
             None,
+            None,
         )
         .await
         .expect_err("prepare and close failure must refuse");
@@ -1963,6 +1993,7 @@ mod tests {
             runtime,
             agentic_contract(),
             TurnRequestView::new("hello".to_owned()),
+            None,
             None,
         )
         .await
@@ -2016,6 +2047,7 @@ mod tests {
                 attachments: Vec::new(),
             },
             None,
+            None,
         )
         .await
         .expect_err("preflight refusal");
@@ -2028,6 +2060,7 @@ mod tests {
             runtime.clone(),
             agentic_contract(),
             TurnRequestView::new("hello".to_owned()),
+            None,
             None,
         )
         .await
@@ -2054,6 +2087,7 @@ mod tests {
             Instance::new(session),
             TurnRequestView::new("hello".to_owned()),
             None,
+            None,
         )
         .await
         .expect_err("session turn post-send refusal");
@@ -2077,6 +2111,7 @@ mod tests {
             runtime,
             agentic_contract(),
             TurnRequestView::new("hello".to_owned()),
+            None,
             None,
         )
         .await

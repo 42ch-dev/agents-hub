@@ -43,6 +43,48 @@ export interface AdaptationView {
   catalogReason?: CatalogReason | null;
 }
 
+/** Decision returned by an approval callback. */
+export type ApprovalDecisionView =
+  /** Allow this single request. */
+  | { kind: "allow_once" }
+  /** Allow this and matching future requests. */
+  | { kind: "allow_always" }
+  /** Deny this single request. */
+  | { kind: "deny_once" }
+  /** Deny this and matching future requests. */
+  | { kind: "deny_always" }
+  /** Cancel the request or the active turn. */
+  | { kind: "cancel" }
+  /** Supply human-entered input for a user-input request. */
+  | { kind: "user_input"; text: string };
+
+/** Semantic kind of an interactive approval request. */
+export type ApprovalKindView = "tool_call" | "command_execution" | "file_change" | "permissions" | "user_input" | "other";
+
+/** One selectable option offered for an approval request. */
+export interface ApprovalOptionView {
+  /** Protocol option identifier echoed back to the harness when selected. */
+  id: string;
+  /** Human-readable label presented to the operator. */
+  label: string;
+  /** Decision semantics of this option. */
+  decision: ApprovalDecisionView;
+}
+
+/** One interactive approval request routed to the approval callback. */
+export interface ApprovalRequestView {
+  /** Protocol or harness identifier for this request. */
+  id: string;
+  /** Semantic kind of action being approved. */
+  kind: ApprovalKindView;
+  /** Human-readable summary of the requested action. */
+  title: string;
+  /** Optional structured detail describing the requested action. */
+  detail?: unknown | null;
+  /** Selectable options offered by the harness; empty when none are offered. */
+  options: (ApprovalOptionView)[];
+}
+
 /** What a driver can prove about one capability on this host. */
 export type CapabilitySupport = "supported" | "not_implemented" | "protocol_unsupported" | "unobserved";
 
@@ -310,7 +352,7 @@ export interface OpenOptions {
 }
 
 /** Closed permission mode for an agentic session. */
-export type PermissionMode = "denyAll" | "allowAll" | "default";
+export type PermissionMode = "denyAll" | "allowAll" | "default" | "interactive";
 
 /** Negotiated handshake facts without host runtime details. */
 export interface ProbeView {
@@ -564,7 +606,7 @@ export declare class AgentsHub {
   /** Opens an opaque session after checking the exact contract. */
   openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>;
   /** Opens a session, runs one turn streaming sanitized frames, and always closes the session. Returns the turn error when the turn fails and the session closes, the close error when closing fails (retaining a failed turn error as context), or `{ outcome, proof }`. A close error after a successful turn is marked as prompt-dispatched. */
-  runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<RunOnceResultView>;
+  runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<RunOnceResultView>;
   /** Releases this hub boundary. */
   close(): Promise<void>;
   /** Frees the Rust value now (else when the object is collected); the object throws after. */
@@ -577,7 +619,7 @@ export declare class Session {
   /** Made by the class's members only. */
   private constructor();
   /** Streams one turn, posting sanitized frames before resolving the outcome. */
-  turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>;
+  turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<TurnOutcomeView>;
   /** Returns the opaque session identifier without host details. */
   id(): string;
   /** Returns the native resume token when the driver exposes one. */

@@ -686,6 +686,27 @@ macro_rules! tagged_variant {
     };
 }
 
+macro_rules! unit_tagged_variant {
+    ($ty:ty, $variant:ident, $kind:literal, $fields:expr) => {
+        TaggedVariant {
+            rust: stringify!($variant),
+            derived: {
+                fn probe(_value: &$ty) {
+                    type Ty = $ty;
+                    let _ = Ty::$variant;
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    stringify!($variant)
+                }
+                derived
+            },
+            kind: $kind,
+            fields: $fields,
+        }
+    };
+}
+
 macro_rules! payload_field {
     ($ty:ty, $variant:ident, $field:ident, $nshm:literal) => {
         FieldPair {
@@ -867,6 +888,20 @@ const PERMISSION_MODE_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::PermissionMode, DenyAll, "denyAll"),
     string_member!(agents_hub::PermissionMode, AllowAll, "allowAll"),
     string_member!(agents_hub::PermissionMode, Default, "default"),
+    string_member!(agents_hub::PermissionMode, Interactive, "interactive"),
+];
+
+const APPROVAL_KIND_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::ApprovalKind, ToolCall, "tool_call"),
+    string_member!(
+        agents_hub::ApprovalKind,
+        CommandExecution,
+        "command_execution"
+    ),
+    string_member!(agents_hub::ApprovalKind, FileChange, "file_change"),
+    string_member!(agents_hub::ApprovalKind, Permissions, "permissions"),
+    string_member!(agents_hub::ApprovalKind, UserInput, "user_input"),
+    string_member!(agents_hub::ApprovalKind, Other, "other"),
 ];
 
 const SANDBOX_POLICY_MEMBERS: &[FieldPair] = &[
@@ -1763,6 +1798,66 @@ const PAIRS: &[Pair] = &[
         ],
     ),
     Pair::string_union("PermissionMode", "PermissionMode", PERMISSION_MODE_MEMBERS),
+    Pair::string_union("ApprovalKind", "ApprovalKindView", APPROVAL_KIND_MEMBERS),
+    Pair::tagged_union(
+        "ApprovalDecision",
+        "ApprovalDecisionView",
+        &[
+            unit_tagged_variant!(agents_hub::ApprovalDecision, AllowOnce, "allow_once", &[]),
+            unit_tagged_variant!(
+                agents_hub::ApprovalDecision,
+                AllowAlways,
+                "allow_always",
+                &[]
+            ),
+            unit_tagged_variant!(agents_hub::ApprovalDecision, DenyOnce, "deny_once", &[]),
+            unit_tagged_variant!(agents_hub::ApprovalDecision, DenyAlways, "deny_always", &[]),
+            unit_tagged_variant!(agents_hub::ApprovalDecision, Cancel, "cancel", &[]),
+            tagged_variant!(
+                agents_hub::ApprovalDecision,
+                UserInput,
+                "user_input",
+                &[payload_field!(
+                    agents_hub::ApprovalDecision,
+                    UserInput,
+                    text,
+                    "text: string"
+                )]
+            ),
+        ],
+    ),
+    Pair::dto(
+        "ApprovalOption",
+        "ApprovalOptionView",
+        &[
+            field!(agents_hub::ApprovalOption, id, "id: string"),
+            field!(agents_hub::ApprovalOption, label, "label: string"),
+            field!(
+                agents_hub::ApprovalOption,
+                decision,
+                "decision: ApprovalDecisionView"
+            ),
+        ],
+    ),
+    Pair::dto(
+        "ApprovalRequest",
+        "ApprovalRequestView",
+        &[
+            field!(agents_hub::ApprovalRequest, id, "id: string"),
+            field!(agents_hub::ApprovalRequest, kind, "kind: ApprovalKindView"),
+            field!(agents_hub::ApprovalRequest, title, "title: string"),
+            field!(
+                agents_hub::ApprovalRequest,
+                detail,
+                "detail?: unknown | null"
+            ),
+            field!(
+                agents_hub::ApprovalRequest,
+                options,
+                "options: (ApprovalOptionView)[]"
+            ),
+        ],
+    ),
     Pair::string_union("SandboxPolicy", "SandboxPolicyView", SANDBOX_POLICY_MEMBERS),
     Pair::tagged_union(
         "ContentBlock",
@@ -2064,7 +2159,7 @@ const PAIRS: &[Pair] = &[
     Pair::method(
         "AgentsHub::run_once",
         "AgentsHub::runOnce",
-        "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<RunOnceResultView>",
+        "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<RunOnceResultView>",
     ),
     Pair::method(
         "AgentsHub::register_acp_agent",
@@ -2083,7 +2178,7 @@ const PAIRS: &[Pair] = &[
     Pair::method(
         "Session::turn",
         "Session::turn",
-        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
+        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<TurnOutcomeView>",
     ),
     Pair::method("Session::id", "Session::id", "id(): string"),
     Pair::method(
@@ -2334,24 +2429,8 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust discovery classification type; NSHM discovery reports adaptation rows",
     ),
     (
-        "ApprovalDecision",
-        "Rust HITL approval contract; NSHM exposes no approval callbacks",
-    ),
-    (
         "ApprovalHandler",
-        "Rust HITL approval handler; NSHM exposes no approval callbacks",
-    ),
-    (
-        "ApprovalKind",
-        "Rust HITL approval kind; NSHM exposes no approval callbacks",
-    ),
-    (
-        "ApprovalOption",
-        "Rust HITL approval option; NSHM exposes no approval callbacks",
-    ),
-    (
-        "ApprovalRequest",
-        "Rust HITL approval request; NSHM exposes no approval callbacks",
+        "Rust HITL approval handler trait; NSHM bridges it to per-turn onApproval callbacks",
     ),
     (
         "Session::prompt_dispatched",
@@ -2796,6 +2875,18 @@ fn rust_names_exist() {
     let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_model_provider;
     let _ = agents_hub_nshm::PermissionMode::DenyAll;
     let _ = agents_hub_nshm::PermissionMode::AllowAll;
+    let _ = agents_hub_nshm::PermissionMode::Interactive;
+    let _: fn(agents_hub::ApprovalKind) -> agents_hub_nshm::ApprovalKindView =
+        agents_hub_nshm::ApprovalKindView::from;
+    let _: fn(agents_hub::ApprovalOption) -> agents_hub_nshm::ApprovalOptionView =
+        agents_hub_nshm::ApprovalOptionView::from;
+    let _: fn(agents_hub::ApprovalRequest) -> agents_hub_nshm::ApprovalRequestView =
+        agents_hub_nshm::ApprovalRequestView::from;
+    let _: fn(agents_hub_nshm::ApprovalDecisionView) -> agents_hub::ApprovalDecision =
+        agents_hub::ApprovalDecision::from;
+    let _: fn(agents_hub::ApprovalDecision) -> agents_hub_nshm::ApprovalDecisionView =
+        agents_hub_nshm::ApprovalDecisionView::from;
+    let _ = std::any::type_name::<agents_hub_nshm::ApprovalAnswer>();
     let _: fn(agents_hub_nshm::PermissionMode) -> agents_hub::PermissionMode =
         agents_hub::PermissionMode::from;
     let _: fn(agents_hub::PermissionMode) -> agents_hub_nshm::PermissionMode =

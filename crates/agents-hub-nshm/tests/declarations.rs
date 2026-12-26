@@ -76,10 +76,10 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "probeForBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
-        "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<RunOnceResultView>",
+        "runOnce(runtime: RuntimeView, contract: ContractView, request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<RunOnceResultView>",
         "registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>",
         "close(): Promise<void>",
-        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
+        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<TurnOutcomeView>",
         "id(): string",
         "resumeToken(): string | null",
         "steer(prompt: string): Promise<void>",
@@ -105,7 +105,9 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "missing capability field:\n{dts}"
     );
     assert!(
-        dts.contains("export type PermissionMode = \"denyAll\" | \"allowAll\" | \"default\";"),
+        dts.contains(
+            "export type PermissionMode = \"denyAll\" | \"allowAll\" | \"default\" | \"interactive\";"
+        ),
         "missing PermissionMode union declaration:\n{dts}"
     );
     assert!(
@@ -147,6 +149,14 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "| { type: \"image_path\"; path: string }",
         "| { type: \"file_ref\"; path: string; mimeType?: string | null };",
         "export type DiscoveryFailureReason = \"world_writable\" | \"foreign_owner\" | \"bad_shebang\" | \"not_executable\" | \"not_regular_file\" | \"unsupported_platform\" | \"untrusted_executable\" | \"probe_batches_failed\" | \"probe_timeout\" | \"probe_exited\" | \"probe_output_limit\" | \"probe_spawn_failed\" | \"probe_failed\";",
+        "export type ApprovalKindView = \"tool_call\" | \"command_execution\" | \"file_change\" | \"permissions\" | \"user_input\" | \"other\";",
+        "export type ApprovalDecisionView =",
+        "| { kind: \"allow_once\" }",
+        "| { kind: \"allow_always\" }",
+        "| { kind: \"deny_once\" }",
+        "| { kind: \"deny_always\" }",
+        "| { kind: \"cancel\" }",
+        "| { kind: \"user_input\"; text: string };",
     ] {
         assert!(
             dts.contains(declaration),
@@ -196,7 +206,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 25] = [
+    let expectations: [(&str, &[&str]); 27] = [
         (
             "DiscoveryView",
             &[
@@ -430,6 +440,24 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         (
             "RunOnceResultView",
             &["outcome: TurnOutcomeView;", "proof: ReclaimProofView;"],
+        ),
+        (
+            "ApprovalRequestView",
+            &[
+                "id: string;",
+                "kind: ApprovalKindView;",
+                "title: string;",
+                "detail?: unknown | null;",
+                "options: (ApprovalOptionView)[];",
+            ],
+        ),
+        (
+            "ApprovalOptionView",
+            &[
+                "id: string;",
+                "label: string;",
+                "decision: ApprovalDecisionView;",
+            ],
         ),
     ];
     for (interface, expected) in expectations {

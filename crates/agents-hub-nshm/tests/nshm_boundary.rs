@@ -165,10 +165,9 @@ fn contract_view_carries_static_permission_mode_without_callbacks() {
     assert_send_sync::<agents_hub_nshm::ContractView>();
     assert_send_sync::<agents_hub_nshm::PermissionMode>();
     let declarations = declarations().declarations;
-    assert!(
-        declarations
-            .contains("export type PermissionMode = \"denyAll\" | \"allowAll\" | \"default\";")
-    );
+    assert!(declarations.contains(
+        "export type PermissionMode = \"denyAll\" | \"allowAll\" | \"default\" | \"interactive\";"
+    ));
     assert!(declarations.contains("permissionMode?: PermissionMode | null;"));
     for removed in [
         "PolicyCallback",
@@ -208,12 +207,32 @@ fn contract_view_carries_static_permission_mode_without_callbacks() {
         serde_json::json!("denyAll")
     );
     assert_eq!(
+        to_json(&agents_hub_nshm::PermissionMode::Interactive),
+        serde_json::json!("interactive")
+    );
+    let interactive: agents_hub_nshm::ContractView = nsh_core::element::from_json(
+        &serde_json::json!({"profile": "agentic", "permissionMode": "interactive"}),
+    )
+    .expect("interactive mode");
+    assert_eq!(
+        interactive.permission_mode,
+        Some(agents_hub_nshm::PermissionMode::Interactive)
+    );
+    assert_eq!(
+        agents_hub::PermissionMode::from(agents_hub_nshm::PermissionMode::Interactive),
+        agents_hub::PermissionMode::Interactive
+    );
+    assert_eq!(
         agents_hub::PermissionMode::from(agents_hub_nshm::PermissionMode::AllowAll),
         agents_hub::PermissionMode::AllowAll
     );
     assert_eq!(
         agents_hub_nshm::PermissionMode::from(agents_hub::PermissionMode::DenyAll),
         agents_hub_nshm::PermissionMode::DenyAll
+    );
+    assert_eq!(
+        agents_hub_nshm::PermissionMode::from(agents_hub::PermissionMode::Interactive),
+        agents_hub_nshm::PermissionMode::Interactive
     );
 }
 
@@ -1373,7 +1392,7 @@ async fn disposed_hub_methods_throw_parseable_handle_closed() {
         Err(error) => error,
     };
     assert_eq!(error.code(), Some("HANDLE_CLOSED"));
-    let error = AgentsHub::run_once(hub.clone(), runtime, contract, request, None)
+    let error = AgentsHub::run_once(hub.clone(), runtime, contract, request, None, None)
         .await
         .expect_err("disposed run once");
     assert_eq!(error.code(), Some("HANDLE_CLOSED"));
@@ -1540,11 +1559,92 @@ fn acp_agent_spec_view_argv_is_optional_and_defaults_empty() {
     assert_eq!(built.argv, Some(vec!["--flag".to_owned()]));
 }
 
+struct ApprovalControl {
+    requests: std::cell::RefCell<Vec<serde_json::Value>>,
+    post_threads: std::cell::RefCell<Vec<std::thread::ThreadId>>,
+    pending: std::cell::RefCell<Vec<nsh_core::element::JsCall>>,
+    events: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl ApprovalControl {
+    fn new() -> (std::rc::Rc<Self>, tokio::sync::mpsc::UnboundedReceiver<()>) {
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        (
+            std::rc::Rc::new(Self {
+                requests: std::cell::RefCell::new(Vec::new()),
+                post_threads: std::cell::RefCell::new(Vec::new()),
+                pending: std::cell::RefCell::new(Vec::new()),
+                events,
+            }),
+            receiver,
+        )
+    }
+}
+
+struct ApprovalCallback {
+    host: JsonTestHost,
+    mode: String,
+    control: std::rc::Rc<ApprovalControl>,
+}
+
+impl ApprovalCallback {
+    fn handle(&self, mut call: nsh_core::element::JsCall) {
+        if let Ok(args) = call.args(&self.host) {
+            for arg in args {
+                self.control
+                    .requests
+                    .borrow_mut()
+                    .push(self.host.get(arg.into_raw()));
+            }
+        }
+        self.control
+            .post_threads
+            .borrow_mut()
+            .push(std::thread::current().id());
+        match self.mode.as_str() {
+            "allow_once" => self.respond(call, serde_json::json!({"kind": "allow_once"})),
+            "deny_once" => self.respond(call, serde_json::json!({"kind": "deny_once"})),
+            "cancel" => self.respond(call, serde_json::json!({"kind": "cancel"})),
+            "user_input" => self.respond(
+                call,
+                serde_json::json!({"kind": "user_input", "text": "operator text"}),
+            ),
+            "error" => call.reply(Err(nsh_core::element::Exception::from(
+                "approval callback threw".to_owned(),
+            ))),
+            "rejected" => call.reply(Err(nsh_core::element::Exception::from(
+                "approval promise rejected".to_owned(),
+            ))),
+            "invalid" => self.respond(call, serde_json::json!({"kind": "unknown"})),
+            "deferred" | "hang" => {
+                self.control.pending.borrow_mut().push(call);
+                let _ = self.control.events.send(());
+            }
+            other => panic!("unknown approval mode: {other}"),
+        }
+    }
+
+    fn respond(&self, call: nsh_core::element::JsCall, decision: serde_json::Value) {
+        let raw = self.host.put(decision);
+        call.reply(Ok(nsh_core::element::JsIn::new(&self.host, raw)));
+    }
+}
+
+impl nsh_core::element::CallbackHandle for ApprovalCallback {
+    fn call_now(&self, call: nsh_core::element::JsCall) {
+        self.handle(call);
+    }
+    fn post(&self, call: nsh_core::element::JsCall) {
+        self.handle(call);
+    }
+}
+
 #[derive(Clone)]
 struct JsonTestHost {
     values: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
     frames: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
     post_threads: std::rc::Rc<std::cell::RefCell<Vec<std::thread::ThreadId>>>,
+    approval: Option<std::rc::Rc<ApprovalControl>>,
 }
 
 impl JsonTestHost {
@@ -1553,6 +1653,16 @@ impl JsonTestHost {
             values: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             frames: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             post_threads: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            approval: None,
+        }
+    }
+
+    fn with_approval(approval: std::rc::Rc<ApprovalControl>) -> Self {
+        Self {
+            values: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            frames: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            post_threads: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            approval: Some(approval),
         }
     }
 
@@ -1605,46 +1715,69 @@ impl nsh_core::element::CallbackHandle for RecordingCallback {
 }
 
 impl nsh_core::element::JsHost for JsonTestHost {
-    fn kind(&self, _v: nsh_core::element::JsRaw) -> nsh_core::element::JsKind {
-        unimplemented!()
+    fn kind(&self, v: nsh_core::element::JsRaw) -> nsh_core::element::JsKind {
+        use nsh_core::element::JsKind;
+        match self.get(v) {
+            serde_json::Value::Null => JsKind::Null,
+            serde_json::Value::Bool(_) => JsKind::Bool,
+            serde_json::Value::Number(_) => JsKind::Number,
+            serde_json::Value::String(_) => JsKind::String,
+            serde_json::Value::Array(_) => JsKind::Array,
+            serde_json::Value::Object(_) => JsKind::Object,
+        }
     }
-    fn bool(&self, _v: nsh_core::element::JsRaw) -> Option<bool> {
-        unimplemented!()
+    fn bool(&self, v: nsh_core::element::JsRaw) -> Option<bool> {
+        self.get(v).as_bool()
     }
-    fn number(&self, _v: nsh_core::element::JsRaw) -> Option<f64> {
-        unimplemented!()
+    fn number(&self, v: nsh_core::element::JsRaw) -> Option<f64> {
+        self.get(v).as_f64()
     }
-    fn string(&self, _v: nsh_core::element::JsRaw) -> Option<String> {
-        unimplemented!()
+    fn string(&self, v: nsh_core::element::JsRaw) -> Option<String> {
+        self.get(v).as_str().map(str::to_owned)
     }
     fn bytes(&self, _v: nsh_core::element::JsRaw) -> Option<Vec<u8>> {
         unimplemented!()
     }
     fn len(
         &self,
-        _v: nsh_core::element::JsRaw,
+        v: nsh_core::element::JsRaw,
     ) -> Result<Option<usize>, nsh_core::element::PropError> {
-        unimplemented!()
+        Ok(self.get(v).as_array().map(Vec::len))
     }
     fn index(
         &self,
-        _v: nsh_core::element::JsRaw,
-        _i: usize,
+        v: nsh_core::element::JsRaw,
+        i: usize,
     ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
-        unimplemented!()
+        let value = self
+            .get(v)
+            .as_array()
+            .and_then(|items| items.get(i))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        Ok(self.put(value))
     }
     fn field(
         &self,
-        _v: nsh_core::element::JsRaw,
-        _key: &str,
+        v: nsh_core::element::JsRaw,
+        key: &str,
     ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
-        unimplemented!()
+        let value = self
+            .get(v)
+            .get(key)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        Ok(self.put(value))
     }
     fn keys(
         &self,
-        _v: nsh_core::element::JsRaw,
+        v: nsh_core::element::JsRaw,
     ) -> Result<Vec<String>, nsh_core::element::PropError> {
-        unimplemented!()
+        Ok(self
+            .get(v)
+            .as_object()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default())
     }
     fn date(&self, _v: nsh_core::element::JsRaw) -> Option<f64> {
         unimplemented!()
@@ -1655,8 +1788,8 @@ impl nsh_core::element::JsHost for JsonTestHost {
     ) -> Result<nsh_core::JsonValue, nsh_core::element::PropError> {
         Ok(self.get(v))
     }
-    fn describe(&self, _v: nsh_core::element::JsRaw) -> String {
-        unimplemented!()
+    fn describe(&self, v: nsh_core::element::JsRaw) -> String {
+        self.get(v).to_string()
     }
     fn style(
         &self,
@@ -1678,8 +1811,20 @@ impl nsh_core::element::JsHost for JsonTestHost {
     }
     fn callback(
         &self,
-        _v: nsh_core::element::JsRaw,
+        v: nsh_core::element::JsRaw,
     ) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
+        if let Some(mode) = self
+            .get(v)
+            .get("__approval")
+            .and_then(serde_json::Value::as_str)
+        {
+            let control = self.approval.clone().expect("approval control");
+            return Some(std::rc::Rc::new(ApprovalCallback {
+                host: self.clone(),
+                mode: mode.to_owned(),
+                control,
+            }));
+        }
         Some(std::rc::Rc::new(RecordingCallback {
             host: self.clone(),
             frames: self.frames.clone(),
@@ -2571,6 +2716,7 @@ mod acp_frame_boundary {
             ContractView::new(SessionProfileView::Agentic),
             TurnRequestView::new("hello".to_owned()),
             Some(callback),
+            None,
         )
         .await
         .expect("run once");
@@ -2665,6 +2811,7 @@ mod acp_frame_boundary {
             session.clone(),
             TurnRequestView::new("hello".to_owned()),
             Some(callback),
+            None,
         )
         .await
         .expect("turn");
@@ -2730,6 +2877,7 @@ mod acp_frame_boundary {
             session.clone(),
             TurnRequestView::new("hello".to_owned()),
             Some(callback),
+            None,
         )
         .await
         .expect("turn");
@@ -2781,6 +2929,7 @@ mod acp_frame_boundary {
             session.clone(),
             TurnRequestView::new("hello".to_owned()),
             Some(callback),
+            None,
         )
         .await
         .expect("turn");
@@ -2833,6 +2982,7 @@ mod acp_frame_boundary {
             session.clone(),
             TurnRequestView::new("hello".to_owned()),
             None,
+            None,
         )
         .await
         .expect_err("disposed turn");
@@ -2881,6 +3031,7 @@ mod acp_frame_boundary {
             session.clone(),
             TurnRequestView::new("hello".to_owned()),
             Some(callback),
+            None,
         )
         .await
         .expect("turn");
@@ -2931,6 +3082,7 @@ mod acp_frame_boundary {
             session.clone(),
             TurnRequestView::new("hello".to_owned()),
             Some(callback),
+            None,
         )
         .await
         .expect("long turn");
@@ -3154,7 +3306,7 @@ mod acp_frame_boundary {
                 mime_type: None,
             },
         ]);
-        Session::turn(session.clone(), request, None)
+        Session::turn(session.clone(), request, None, None)
             .await
             .expect("multimodal turn");
         let captured = capture
@@ -3180,6 +3332,7 @@ mod acp_frame_boundary {
                     path: String::new(),
                 },
             ]),
+            None,
             None,
         )
         .await
@@ -3527,6 +3680,7 @@ mod offload_boundary {
                         ContractView::new(SessionProfileView::Agentic),
                         TurnRequestView::new("hello".to_owned()),
                         Some(callback),
+                        None,
                     )
                     .await
                 });
@@ -3611,6 +3765,7 @@ mod offload_boundary {
                         turn_session,
                         TurnRequestView::new("hello".to_owned()),
                         Some(callback),
+                        None,
                     )
                     .await
                 });
@@ -3648,6 +3803,737 @@ mod offload_boundary {
         let proof = Session::close(session).await.expect("close session");
         assert_eq!(proof.survivors, 0);
         assert_eq!(proof.class, agents_hub_nshm::ReclaimClass::Reclaimed);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+}
+
+#[test]
+fn approval_views_round_trip_wire_literals() {
+    use agents_hub::{ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalRequest};
+    use agents_hub_nshm::{
+        ApprovalDecisionView, ApprovalKindView, ApprovalOptionView, ApprovalRequestView,
+    };
+
+    for (core, view, literal) in [
+        (
+            ApprovalKind::ToolCall,
+            ApprovalKindView::ToolCall,
+            "tool_call",
+        ),
+        (
+            ApprovalKind::CommandExecution,
+            ApprovalKindView::CommandExecution,
+            "command_execution",
+        ),
+        (
+            ApprovalKind::FileChange,
+            ApprovalKindView::FileChange,
+            "file_change",
+        ),
+        (
+            ApprovalKind::Permissions,
+            ApprovalKindView::Permissions,
+            "permissions",
+        ),
+        (
+            ApprovalKind::UserInput,
+            ApprovalKindView::UserInput,
+            "user_input",
+        ),
+        (ApprovalKind::Other, ApprovalKindView::Other, "other"),
+    ] {
+        assert_eq!(ApprovalKindView::from(core), view);
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    for (decision, view, literal) in [
+        (
+            ApprovalDecision::AllowOnce,
+            ApprovalDecisionView::AllowOnce,
+            serde_json::json!({"kind": "allow_once"}),
+        ),
+        (
+            ApprovalDecision::AllowAlways,
+            ApprovalDecisionView::AllowAlways,
+            serde_json::json!({"kind": "allow_always"}),
+        ),
+        (
+            ApprovalDecision::DenyOnce,
+            ApprovalDecisionView::DenyOnce,
+            serde_json::json!({"kind": "deny_once"}),
+        ),
+        (
+            ApprovalDecision::DenyAlways,
+            ApprovalDecisionView::DenyAlways,
+            serde_json::json!({"kind": "deny_always"}),
+        ),
+        (
+            ApprovalDecision::Cancel,
+            ApprovalDecisionView::Cancel,
+            serde_json::json!({"kind": "cancel"}),
+        ),
+        (
+            ApprovalDecision::UserInput {
+                text: "operator text".to_owned(),
+            },
+            ApprovalDecisionView::UserInput {
+                text: "operator text".to_owned(),
+            },
+            serde_json::json!({"kind": "user_input", "text": "operator text"}),
+        ),
+    ] {
+        assert_eq!(to_json(&view), literal);
+        let parsed: ApprovalDecisionView =
+            nsh_core::element::from_json(&literal).expect("decision from wire");
+        assert_eq!(parsed, view);
+        assert_eq!(ApprovalDecision::from(parsed.clone()), decision);
+        assert_eq!(ApprovalDecisionView::from(decision), view);
+    }
+
+    let request = ApprovalRequest::new("req-1", ApprovalKind::FileChange, "Apply patch")
+        .with_detail(Some(serde_json::json!({"file": "notes.txt"})))
+        .with_options(vec![ApprovalOption::new(
+            "allow-once",
+            "Allow once",
+            ApprovalDecision::AllowOnce,
+        )]);
+    let view = ApprovalRequestView::from(request);
+    assert_eq!(
+        to_json(&view),
+        serde_json::json!({
+            "id": "req-1",
+            "kind": "file_change",
+            "title": "Apply patch",
+            "detail": {"file": "notes.txt"},
+            "options": [{
+                "id": "allow-once",
+                "label": "Allow once",
+                "decision": {"kind": "allow_once"},
+            }],
+        })
+    );
+    let option = ApprovalOptionView::from(ApprovalOption::new(
+        "deny-once",
+        "Deny once",
+        ApprovalDecision::DenyOnce,
+    ));
+    assert_eq!(
+        to_json(&option),
+        serde_json::json!({
+            "id": "deny-once",
+            "label": "Deny once",
+            "decision": {"kind": "deny_once"},
+        })
+    );
+}
+
+#[cfg(all(feature = "acp", unix))]
+mod approval_boundary_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use agents_hub::{
+        ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest,
+        Attestation, Capabilities, Driver, DriverId, FrameSink, ProfileBinding, ReclaimProof,
+        Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session as DriverSession, SessionHandle,
+        SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+        VerifiedRuntime,
+    };
+    use agents_hub_nshm::{
+        AgentsHub, ApprovalAnswer, ApprovalRequestView, ContractView, ExtraRuntime, FrameView,
+        PermissionMode, Session, SessionProfileView, TurnRequestView,
+    };
+    use async_trait::async_trait;
+    use nsh_core::element::{Arg, Callback, Instance, JsIn};
+    use serde_json::json;
+
+    use super::{ApprovalControl, JsonTestHost};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RecordedApproval {
+        Decision(ApprovalDecision),
+        Error(Refusal),
+    }
+
+    #[derive(Default)]
+    struct ApprovalCapture {
+        permission_mode: Mutex<Option<agents_hub::PermissionMode>>,
+        has_handler: Mutex<bool>,
+        decision: Mutex<Option<RecordedApproval>>,
+    }
+
+    struct ApprovalDriver {
+        frames: Vec<TurnFrame>,
+        fail_on_approval_error: bool,
+        capture: Arc<ApprovalCapture>,
+    }
+
+    #[async_trait]
+    impl Driver for ApprovalDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Rpc {
+                protocol: "agents-hub-approval-boundary".to_owned(),
+                args: Vec::new(),
+            }
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<agents_hub::ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            options: SessionOptions,
+        ) -> Result<Box<dyn DriverSession>, Refused> {
+            *self.capture.permission_mode.lock().expect("mode") = Some(options.permission_mode);
+            *self.capture.has_handler.lock().expect("handler") = options.approval_handler.is_some();
+            Ok(Box::new(ApprovalSession {
+                handler: options.approval_handler,
+                frames: self.frames.clone(),
+                fail_on_approval_error: self.fail_on_approval_error,
+                capture: Arc::clone(&self.capture),
+            }))
+        }
+    }
+
+    struct ApprovalSession {
+        handler: Option<Arc<dyn ApprovalHandler>>,
+        frames: Vec<TurnFrame>,
+        fail_on_approval_error: bool,
+        capture: Arc<ApprovalCapture>,
+    }
+
+    #[async_trait]
+    impl DriverSession for ApprovalSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            for frame in &self.frames {
+                sink.push(frame.clone())?;
+            }
+            let request = ApprovalRequest::new("req-1", ApprovalKind::ToolCall, "Run tool")
+                .with_detail(Some(json!({"tool": "demo"})))
+                .with_options(vec![
+                    ApprovalOption::new("allow-once", "Allow once", ApprovalDecision::AllowOnce),
+                    ApprovalOption::new("deny-once", "Deny once", ApprovalDecision::DenyOnce),
+                ]);
+            let outcome = match &self.handler {
+                Some(handler) => handler.approve(request).await,
+                None => Err(Refusal::Cancelled.into()),
+            };
+            let recorded = match &outcome {
+                Ok(decision) => RecordedApproval::Decision(decision.clone()),
+                Err(error) => RecordedApproval::Error(error.code),
+            };
+            *self.capture.decision.lock().expect("decision") = Some(recorded);
+            match outcome {
+                Ok(_) => {
+                    sink.push(TurnFrame::Text {
+                        delta: "after approval".to_owned(),
+                    })?;
+                    Ok(TurnOutcome {
+                        stop: StopReason::EndTurn,
+                        usage: None,
+                    })
+                }
+                Err(error) if self.fail_on_approval_error => {
+                    Err(Refused::new(error.code, "approval failed").with_prompt_dispatched(true))
+                }
+                Err(_) => Ok(TurnOutcome {
+                    stop: StopReason::EndTurn,
+                    usage: None,
+                }),
+            }
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Ok(ReclaimProof::new(
+                None,
+                agents_hub::ReclaimReason::Shutdown,
+                agents_hub::LeaderExit::Gone,
+                agents_hub::TreeExit::Gone,
+                agents_hub::AbortObservation::NotRequested,
+                agents_hub::Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            ))
+        }
+    }
+
+    async fn approval_hub(
+        frames: Vec<TurnFrame>,
+        fail_on_approval_error: bool,
+    ) -> (
+        Instance<AgentsHub>,
+        agents_hub_nshm::RuntimeView,
+        tempfile::TempDir,
+        Arc<ApprovalCapture>,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let script = directory.path().join("approval-runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("script mode");
+        let transport = Transport::Rpc {
+            protocol: "agents-hub-approval-boundary".to_owned(),
+            args: Vec::new(),
+        };
+        let bindings = vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            transport,
+        )];
+        let entry = agents_hub::manifest::Entry::new(
+            "approval-boundary".to_owned(),
+            None,
+            None,
+            Vec::new(),
+            bindings.clone(),
+            None,
+        );
+        let runtime =
+            VerifiedRuntime::verify("approval-boundary".to_owned(), bindings, None, &script)
+                .expect("verified runtime");
+        let capture = Arc::new(ApprovalCapture::default());
+        let hub = AgentsHub::with_extra_runtimes(
+            vec![Arc::new(ApprovalDriver {
+                frames,
+                fail_on_approval_error,
+                capture: Arc::clone(&capture),
+            }) as Arc<dyn Driver>],
+            directory.path(),
+            vec![ExtraRuntime::new(entry, runtime)],
+        );
+        let instance = Instance::new(hub);
+        let discovery = AgentsHub::discover(instance.clone(), None)
+            .await
+            .expect("discover approval runtime");
+        let runtime = discovery
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.entry == "approval-boundary")
+            .cloned()
+            .expect("approval runtime view");
+        (instance, runtime, directory, capture)
+    }
+
+    fn interactive_contract() -> ContractView {
+        ContractView::new(SessionProfileView::Agentic)
+            .with_permission_mode(Some(PermissionMode::Interactive))
+    }
+
+    fn frame_callback(host: &JsonTestHost) -> Callback<FrameView, ()> {
+        let raw = host.put(serde_json::Value::Null);
+        <Callback<FrameView, ()> as Arg>::from_js(JsIn::new(host, raw)).expect("frame callback")
+    }
+
+    fn approval_callback(
+        host: &JsonTestHost,
+        mode: &str,
+    ) -> Callback<ApprovalRequestView, ApprovalAnswer> {
+        let raw = host.put(json!({"__approval": mode}));
+        <Callback<ApprovalRequestView, ApprovalAnswer> as Arg>::from_js(JsIn::new(host, raw))
+            .expect("approval callback")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_turn_bridges_sync_approval_decisions() {
+        for (mode, expected) in [
+            ("allow_once", ApprovalDecision::AllowOnce),
+            ("deny_once", ApprovalDecision::DenyOnce),
+            ("cancel", ApprovalDecision::Cancel),
+            (
+                "user_input",
+                ApprovalDecision::UserInput {
+                    text: "operator text".to_owned(),
+                },
+            ),
+        ] {
+            let (instance, runtime, _directory, capture) = approval_hub(
+                vec![TurnFrame::Text {
+                    delta: "before approval".to_owned(),
+                }],
+                false,
+            )
+            .await;
+            let session = Instance::new(
+                AgentsHub::open_session(instance.clone(), runtime, interactive_contract())
+                    .await
+                    .expect("open session"),
+            );
+            let (control, _events) = ApprovalControl::new();
+            let host = JsonTestHost::with_approval(control.clone());
+            let frames = frame_callback(&host);
+            let callback = approval_callback(&host, mode);
+            let outcome = Session::turn(
+                session.clone(),
+                TurnRequestView::new("hello".to_owned()),
+                Some(frames),
+                Some(callback),
+            )
+            .await
+            .expect("turn");
+            assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+            assert_eq!(
+                *capture.permission_mode.lock().expect("mode"),
+                Some(agents_hub::PermissionMode::Interactive)
+            );
+            assert!(*capture.has_handler.lock().expect("handler"));
+            assert_eq!(
+                capture.decision.lock().expect("decision").as_ref(),
+                Some(&RecordedApproval::Decision(expected))
+            );
+            let requests = control.requests.borrow().clone();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0],
+                json!({
+                    "id": "req-1",
+                    "kind": "tool_call",
+                    "title": "Run tool",
+                    "detail": {"tool": "demo"},
+                    "options": [
+                        {
+                            "id": "allow-once",
+                            "label": "Allow once",
+                            "decision": {"kind": "allow_once"},
+                        },
+                        {
+                            "id": "deny-once",
+                            "label": "Deny once",
+                            "decision": {"kind": "deny_once"},
+                        },
+                    ],
+                })
+            );
+            assert_eq!(
+                host.frames(),
+                vec![
+                    json!({"seq": 1.0, "kind": "text", "delta": "before approval"}),
+                    json!({"seq": 2.0, "kind": "text", "delta": "after approval"}),
+                ]
+            );
+            Session::close(session).await.expect("close session");
+            AgentsHub::close(instance).await.expect("close hub");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_errors_and_rejections_are_fail_closed() {
+        for mode in ["error", "rejected", "invalid"] {
+            let (instance, runtime, _directory, capture) = approval_hub(Vec::new(), false).await;
+            let session = Instance::new(
+                AgentsHub::open_session(instance.clone(), runtime, interactive_contract())
+                    .await
+                    .expect("open session"),
+            );
+            let (control, _events) = ApprovalControl::new();
+            let host = JsonTestHost::with_approval(control);
+            let callback = approval_callback(&host, mode);
+            let outcome = Session::turn(
+                session.clone(),
+                TurnRequestView::new("hello".to_owned()),
+                None,
+                Some(callback),
+            )
+            .await
+            .expect("turn");
+            assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+            assert!(
+                matches!(
+                    capture.decision.lock().expect("decision").as_ref(),
+                    Some(RecordedApproval::Error(Refusal::Cancelled))
+                ),
+                "{mode} must fail closed"
+            );
+            Session::close(session).await.expect("close session");
+            AgentsHub::close(instance).await.expect("close hub");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_approval_callback_is_fail_closed() {
+        let (instance, runtime, _directory, capture) = approval_hub(Vec::new(), false).await;
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, interactive_contract())
+                .await
+                .expect("open session"),
+        );
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        assert!(matches!(
+            capture.decision.lock().expect("decision").as_ref(),
+            Some(RecordedApproval::Error(Refusal::Cancelled))
+        ));
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_timeout_is_fail_closed() {
+        let (instance, runtime, _directory, capture) = approval_hub(Vec::new(), false).await;
+        let contract = interactive_contract().with_timeout_ms(Some(60));
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, contract)
+                .await
+                .expect("open session"),
+        );
+        let (control, _events) = ApprovalControl::new();
+        let host = JsonTestHost::with_approval(control);
+        let callback = approval_callback(&host, "hang");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            Session::turn(
+                session.clone(),
+                TurnRequestView::new("hello".to_owned()),
+                None,
+                Some(callback),
+            ),
+        )
+        .await
+        .expect("timeout must not hang the turn")
+        .expect("turn");
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        assert!(matches!(
+            capture.decision.lock().expect("decision").as_ref(),
+            Some(RecordedApproval::Error(Refusal::Timeout))
+        ));
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn promise_resolved_approval_keeps_frames_pumping() {
+        let (instance, runtime, _directory, capture) = approval_hub(
+            vec![
+                TurnFrame::Text {
+                    delta: "before approval".to_owned(),
+                },
+                TurnFrame::Thought {
+                    delta: "still pumping".to_owned(),
+                },
+            ],
+            false,
+        )
+        .await;
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, interactive_contract())
+                .await
+                .expect("open session"),
+        );
+        let (control, mut events) = ApprovalControl::new();
+        let host = JsonTestHost::with_approval(control.clone());
+        let frames = frame_callback(&host);
+        let callback = approval_callback(&host, "deferred");
+        let engine_thread = std::thread::current().id();
+        let turn_session = session.clone();
+        let turn_host = host.clone();
+        let turn_control = control.clone();
+        let outcome = tokio::task::LocalSet::new()
+            .run_until(async move {
+                let turn = tokio::task::spawn_local(async move {
+                    Session::turn(
+                        turn_session,
+                        TurnRequestView::new("hello".to_owned()),
+                        Some(frames),
+                        Some(callback),
+                    )
+                    .await
+                });
+                tokio::time::timeout(Duration::from_secs(2), events.recv())
+                    .await
+                    .expect("approval request posted")
+                    .expect("approval event");
+                assert!(!turn.is_finished(), "turn must await the approval promise");
+                assert_eq!(
+                    turn_host.frames(),
+                    vec![
+                        json!({"seq": 1.0, "kind": "text", "delta": "before approval"}),
+                        json!({"seq": 2.0, "kind": "thought", "delta": "still pumping"}),
+                    ]
+                );
+                assert!(
+                    turn_control
+                        .post_threads
+                        .borrow()
+                        .iter()
+                        .all(|thread| *thread == engine_thread),
+                    "approval callbacks must post on the engine thread"
+                );
+                let call = turn_control
+                    .pending
+                    .borrow_mut()
+                    .pop()
+                    .expect("pending approval call");
+                let raw = turn_host.put(json!({"kind": "allow_always"}));
+                call.reply(Ok(JsIn::new(&turn_host, raw)));
+                tokio::time::timeout(Duration::from_secs(2), turn)
+                    .await
+                    .expect("turn completion")
+                    .expect("turn task")
+                    .expect("turn outcome")
+            })
+            .await;
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        assert_eq!(
+            capture.decision.lock().expect("decision").as_ref(),
+            Some(&RecordedApproval::Decision(ApprovalDecision::AllowAlways))
+        );
+        assert_eq!(host.frames().len(), 3);
+        assert_eq!(host.frames()[2]["delta"], "after approval");
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_failure_preserves_prompt_dispatched() {
+        let (instance, runtime, _directory, capture) = approval_hub(Vec::new(), true).await;
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, interactive_contract())
+                .await
+                .expect("open session"),
+        );
+        let (control, _events) = ApprovalControl::new();
+        let host = JsonTestHost::with_approval(control);
+        let callback = approval_callback(&host, "error");
+        let error = Session::turn(
+            session.clone(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+            Some(callback),
+        )
+        .await
+        .expect_err("approval failure must refuse the turn");
+        assert_eq!(error.code(), Some("CANCELLED"));
+        let nsh_core::element::JsError::Fields(fields) = &error else {
+            panic!("approval refusal must attach fields");
+        };
+        assert_eq!(
+            fields
+                .field("promptDispatched")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert!(matches!(
+            capture.decision.lock().expect("decision").as_ref(),
+            Some(RecordedApproval::Error(Refusal::Cancelled))
+        ));
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_once_bridges_approval_and_closes_session() {
+        let (instance, runtime, _directory, capture) = approval_hub(
+            vec![TurnFrame::Text {
+                delta: "before approval".to_owned(),
+            }],
+            false,
+        )
+        .await;
+        let (control, _events) = ApprovalControl::new();
+        let host = JsonTestHost::with_approval(control);
+        let frames = frame_callback(&host);
+        let callback = approval_callback(&host, "allow_once");
+        let result = AgentsHub::run_once(
+            instance.clone(),
+            runtime,
+            interactive_contract(),
+            TurnRequestView::new("hello".to_owned()),
+            Some(frames),
+            Some(callback),
+        )
+        .await
+        .expect("run once");
+        assert_eq!(
+            result.outcome.stop.reason,
+            agents_hub_nshm::StopReason::EndTurn
+        );
+        assert_eq!(result.proof.survivors, 0);
+        assert_eq!(
+            capture.decision.lock().expect("decision").as_ref(),
+            Some(&RecordedApproval::Decision(ApprovalDecision::AllowOnce))
+        );
+        assert_eq!(host.frames().len(), 2);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_once_without_on_approval_fails_closed() {
+        let (instance, runtime, _directory, capture) = approval_hub(Vec::new(), false).await;
+        let result = AgentsHub::run_once(
+            instance.clone(),
+            runtime,
+            interactive_contract(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .expect("run once");
+        assert_eq!(
+            result.outcome.stop.reason,
+            agents_hub_nshm::StopReason::EndTurn
+        );
+        assert!(matches!(
+            capture.decision.lock().expect("decision").as_ref(),
+            Some(RecordedApproval::Error(Refusal::Cancelled))
+        ));
         AgentsHub::close(instance).await.expect("close hub");
     }
 }
