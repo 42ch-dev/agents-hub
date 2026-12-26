@@ -441,7 +441,45 @@ fn upstream_key_is_sensitive(key: &str) -> bool {
     feature = "pi-rpc",
     test
 ))]
+fn trim_token_boundary_punctuation(token: &str) -> &str {
+    token.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '"' | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | ':'
+                | '.'
+                | '!'
+                | '?'
+                | '\u{2018}'
+                | '\u{2019}'
+                | '\u{201c}'
+                | '\u{201d}'
+        )
+    })
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    test
+))]
 fn upstream_token_is_sensitive(token: &str) -> bool {
+    let token = trim_token_boundary_punctuation(token);
     let lower = token.to_ascii_lowercase();
     if let Some((_scheme, rest)) = token.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -704,6 +742,32 @@ mod tests {
             assert!(!refusal.message.contains(forbidden), "leaked {forbidden}");
         }
         assert!(!refusal.prompt_dispatched);
+    }
+
+    #[test]
+    fn upstream_summary_redacts_quoted_and_bracketed_secrets() {
+        let raw = concat!(
+            "429 Too Many Requests: \"xoxb",
+            "-demo-token\" (AKIADEMOEXAMPLEKEY) [ghp_demo-token], ",
+            "\"eyJhbGciOiJIUzI1NiJ9.demo.sig\" ",
+            "\"sk-demo-token\" (retry later)"
+        );
+        let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
+        assert_eq!(refusal.code, Refusal::RateLimited);
+        assert_eq!(
+            refusal.message,
+            "upstream failed: 429 Too Many Requests: [redacted] [redacted] [redacted] [redacted] [redacted] (retry later)"
+        );
+        for secret in [
+            concat!("xoxb", "-demo-token"),
+            "AKIADEMOEXAMPLEKEY",
+            "ghp_demo-token",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "sk-demo-token",
+        ] {
+            assert!(!refusal.message.contains(secret), "leaked {secret}");
+        }
+        assert!(refusal.message.ends_with("(retry later)"));
     }
 
     #[test]
