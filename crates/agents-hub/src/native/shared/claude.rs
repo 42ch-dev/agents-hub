@@ -29,8 +29,9 @@ use crate::{
 };
 use async_trait::async_trait;
 use claude_codes::io::{
-    AssistantErrorKind, ContentDelta, ControlRequestPayload, ControlResponse, ResultSubtype,
-    StreamEvent, ToolPermissionRequest,
+    AssistantErrorKind, ClaudeInput, ContentDelta, ControlRequestPayload, ControlResponse,
+    ImageBlock, ImageSource, ImageSourceType, MediaType, ResultSubtype, StreamEvent, TextBlock,
+    ToolPermissionRequest,
 };
 use claude_codes::{
     AsyncClient, ClaudeCliBuilder, ClaudeOutput, CliFlag, ContentBlock, EffortLevel,
@@ -484,6 +485,10 @@ impl Driver for ClaudeDriver {
     }
 
     fn supports_session_env(&self) -> bool {
+        true
+    }
+
+    fn supports_multimodal(&self) -> bool {
         true
     }
 
@@ -1179,7 +1184,7 @@ impl ClaudeSession {
 
     async fn run_turn(
         &self,
-        prompt: &str,
+        prompt: ClaudePrompt,
         is_structured_shot: bool,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
@@ -1189,22 +1194,45 @@ impl ClaudeSession {
         };
         let closed = {
             self.prompt_dispatched.store(true, Ordering::Release);
-            let query = client.query_stream(prompt);
-            tokio::pin!(query);
-            tokio::select! {
-                biased;
-                () = async {
-                    loop {
-                        self.close_notify.notified().await;
-                        if self.closed.load(Ordering::Acquire) {
-                            break;
+            let close_wait = async {
+                loop {
+                    self.close_notify.notified().await;
+                    if self.closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            };
+            match prompt {
+                ClaudePrompt::Text(prompt) => {
+                    let query = client.query_stream(&prompt);
+                    tokio::pin!(query);
+                    tokio::select! {
+                        biased;
+                        () = close_wait => true,
+                        result = &mut query => {
+                            result
+                                .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
+                            false
                         }
                     }
-                } => true,
-                result = &mut query => {
-                    result
-                        .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
-                    false
+                }
+                ClaudePrompt::Blocks(blocks) => {
+                    let send = async {
+                        let input = claude_input(blocks)?;
+                        client
+                            .send(&input)
+                            .await
+                            .map_err(|error| sdk_error(error).with_prompt_dispatched(true))
+                    };
+                    tokio::pin!(send);
+                    tokio::select! {
+                        biased;
+                        () = close_wait => true,
+                        result = &mut send => {
+                            result?;
+                            false
+                        }
+                    }
                 }
             }
         };
@@ -1270,6 +1298,61 @@ impl ClaudeSession {
     }
 }
 
+enum ClaudePrompt {
+    Text(String),
+    Blocks(Vec<ContentBlock>),
+}
+
+fn claude_content_blocks(content: Vec<crate::ContentBlock>) -> Result<Vec<ContentBlock>, Refused> {
+    content
+        .into_iter()
+        .map(|block| match block {
+            crate::ContentBlock::Text { text } => Ok(ContentBlock::Text(TextBlock {
+                text,
+                citations: Vec::new(),
+            })),
+            crate::ContentBlock::ImageBase64 { media_type, data } => {
+                claude_image_block(data, &media_type)
+            }
+            crate::ContentBlock::ImagePath { path } => {
+                let (media_type, data) = crate::contracts::load_image_block(&path)?;
+                claude_image_block(data, &media_type)
+            }
+            crate::ContentBlock::FileRef { .. } => Err(Refused::new(
+                Refusal::Unsupported,
+                "claude input does not accept file references",
+            )),
+        })
+        .collect()
+}
+
+fn claude_image_block(data: String, media_type: &str) -> Result<ContentBlock, Refused> {
+    let parsed = MediaType::from(media_type);
+    if matches!(parsed, MediaType::Unknown(_)) {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "claude image media type is not supported",
+        ));
+    }
+    Ok(ContentBlock::Image(ImageBlock {
+        source: ImageSource {
+            source_type: ImageSourceType::Base64,
+            media_type: parsed,
+            data,
+        },
+    }))
+}
+
+fn claude_input(blocks: Vec<ContentBlock>) -> Result<ClaudeInput, Refused> {
+    let content = serde_json::to_value(&blocks)
+        .map_err(|_| Refused::new(Refusal::InvalidInput, "claude content blocks are invalid"))?;
+    serde_json::from_value(serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": content},
+    }))
+    .map_err(|_| Refused::new(Refusal::InvalidInput, "claude content blocks are invalid"))
+}
+
 #[async_trait]
 impl Session for ClaudeSession {
     fn id(&self) -> SessionHandle {
@@ -1312,7 +1395,14 @@ impl Session for ClaudeSession {
         }
         self.prompt_dispatched.store(false, Ordering::Release);
         let (prompt, schema_json, instructions) = match (self.profile, request) {
-            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (prompt, None, None),
+            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => {
+                (ClaudePrompt::Text(prompt), None, None)
+            }
+            (SessionProfile::Agentic, TurnRequest::Multimodal { content }) => (
+                ClaudePrompt::Blocks(claude_content_blocks(content)?),
+                None,
+                None,
+            ),
             (SessionProfile::StructuredShot, TurnRequest::StructuredShot(task)) => {
                 let schema_json =
                     serde_json::to_string(&task.output_schema).map_err(|_| Refused {
@@ -1321,7 +1411,11 @@ impl Session for ClaudeSession {
                         source: None,
                         prompt_dispatched: false,
                     })?;
-                (task.prompt, Some(schema_json), task.instructions)
+                (
+                    ClaudePrompt::Text(task.prompt),
+                    Some(schema_json),
+                    task.instructions,
+                )
             }
             _ => return Err(Refusal::Unsupported.into()),
         };
@@ -1365,7 +1459,7 @@ impl Session for ClaudeSession {
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
-        let result = self.run_turn(&prompt, is_structured_shot, sink).await;
+        let result = self.run_turn(prompt, is_structured_shot, sink).await;
         let was_cancelled = self.cancel_requested.load(Ordering::Acquire);
         match result {
             Ok(outcome) => {

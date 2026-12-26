@@ -5,6 +5,7 @@
 //! environment, bounded handshake, `agent_settled` turn completion, `abort`
 //! cancellation, and stdin-EOF shutdown followed by process-tree reclaim.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
@@ -21,18 +22,18 @@ use crate::supervise::{
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ModelSelection, ProbeReport,
-    ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, Usage, VerifiedRuntime,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource,
+    ContentBlock, Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo,
+    ModelSelection, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::acp_agent::validate_resume;
@@ -417,6 +418,7 @@ fn new_session(
         next_id: AtomicU64::new(0),
         stdin: AsyncMutex::new(Some(stdin)),
         process: AsyncMutex::new(Some(process)),
+        pending_steer: AsyncMutex::new(HashMap::new()),
         close_shared: Arc::new(CloseShared::new()),
     }
 }
@@ -554,6 +556,10 @@ impl Driver for PiRpcDriver {
     }
 
     fn supports_session_env(&self) -> bool {
+        true
+    }
+
+    fn supports_steering(&self) -> bool {
         true
     }
 
@@ -1004,6 +1010,7 @@ async fn send_prompt(
     stdin: &AsyncMutex<Option<ChildStdin>>,
     process: &mut Process,
     pending_abort: &AsyncMutex<Vec<String>>,
+    pending_steer: &AsyncMutex<HashMap<String, oneshot::Sender<Result<(), Refused>>>>,
     id: &str,
     message: &str,
     sink: &mut dyn FrameSink,
@@ -1075,6 +1082,18 @@ async fn send_prompt(
                         pending.remove(position);
                         if frame.get("success").and_then(Value::as_bool) != Some(true) {
                             return Err(protocol_error("pi RPC abort was not successful"));
+                        }
+                    }
+                    Some("steer") => {
+                        let steer_id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let result = if frame.get("success").and_then(Value::as_bool) == Some(true)
+                        {
+                            Ok(())
+                        } else {
+                            Err(pi_error(&frame, "pi RPC steer was rejected"))
+                        };
+                        if let Some(waiter) = pending_steer.lock().await.remove(steer_id) {
+                            let _ = waiter.send(result);
                         }
                     }
                     _ => return Err(protocol_error("pi RPC returned an unexpected response")),
@@ -1350,6 +1369,7 @@ pub struct PiRpcSession {
     next_id: AtomicU64,
     stdin: AsyncMutex<Option<ChildStdin>>,
     process: AsyncMutex<Option<Process>>,
+    pending_steer: AsyncMutex<HashMap<String, oneshot::Sender<Result<(), Refused>>>>,
     close_shared: Arc<CloseShared>,
 }
 
@@ -1585,6 +1605,22 @@ impl PiRpcSession {
         Ok(())
     }
 
+    async fn fail_pending_steers(&self) {
+        let waiters: Vec<_> = self
+            .pending_steer
+            .lock()
+            .await
+            .drain()
+            .map(|(_, waiter)| waiter)
+            .collect();
+        for waiter in waiters {
+            let _ = waiter.send(Err(Refused::new(
+                Refusal::InvalidInput,
+                "pi RPC turn ended before steer settled",
+            )));
+        }
+    }
+
     async fn run_turn(
         &self,
         prompt: String,
@@ -1600,6 +1636,7 @@ impl PiRpcSession {
                 &self.stdin,
                 process,
                 &self.pending_abort,
+                &self.pending_steer,
                 &id,
                 &prompt,
                 sink,
@@ -1740,16 +1777,24 @@ impl Session for PiRpcSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refused::from(Refusal::HandleClosed));
         }
-        let prompt = match request {
-            TurnRequest::Agentic { prompt } => prompt,
+        let content = match request {
+            TurnRequest::Agentic { prompt } => vec![ContentBlock::Text { text: prompt }],
+            TurnRequest::Multimodal { content } => content,
             TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
+        let prompt = ContentBlock::plain_text(&content).ok_or_else(|| {
+            Refused::new(
+                Refusal::Unsupported,
+                "pi RPC accepts plain-text prompts only",
+            )
+        })?;
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
         let result = self.run_turn(prompt, sink).await;
+        self.fail_pending_steers().await;
         let error = match result {
             Ok(outcome) => {
                 let cancel_result = if self.cancel_requested.load(Ordering::Acquire)
@@ -1776,6 +1821,42 @@ impl Session for PiRpcSession {
             return Err(reclaim.with_prompt_dispatched(error.prompt_dispatched));
         }
         Err(error)
+    }
+
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        if !self.active.load(Ordering::Acquire) {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "no active turn to steer",
+            ));
+        }
+        let id = self.next_id("steer");
+        let (sender, receiver) = oneshot::channel();
+        self.pending_steer.lock().await.insert(id.clone(), sender);
+        let mut fields = Map::new();
+        fields.insert("id".to_owned(), Value::String(id.clone()));
+        fields.insert("type".to_owned(), Value::String("steer".to_owned()));
+        fields.insert("message".to_owned(), Value::String(prompt));
+        if let Err(error) =
+            write_command(&self.stdin, &Value::Object(fields), self.timeouts.command).await
+        {
+            self.pending_steer.lock().await.remove(&id);
+            return Err(error);
+        }
+        match tokio::time::timeout(self.timeouts.command, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(Refused::new(
+                Refusal::InvalidInput,
+                "pi RPC turn ended before steer settled",
+            )),
+            Err(_) => {
+                self.pending_steer.lock().await.remove(&id);
+                Err(Refused::from(Refusal::Timeout))
+            }
+        }
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
@@ -2197,6 +2278,7 @@ done
             next_id: AtomicU64::new(0),
             stdin: AsyncMutex::new(None),
             process: AsyncMutex::new(None),
+            pending_steer: AsyncMutex::new(HashMap::new()),
             close_shared: Arc::new(CloseShared::new()),
         }
     }

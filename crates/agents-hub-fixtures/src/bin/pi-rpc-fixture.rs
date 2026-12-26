@@ -576,6 +576,19 @@ fn main() {
                             &json!({"type": "agent_settled", "aborted": false}),
                         );
                     }
+                    "steer-active" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        let _ = fs::write(cwd.join("fixture-prompt-received"), "1");
+                    }
                     _ => {
                         send_line(
                             &mut out,
@@ -618,6 +631,40 @@ fn main() {
                             &json!({"type": "agent_settled", "aborted": false}),
                         );
                     }
+                }
+            }
+            "steer" => {
+                let message = object.get("message").and_then(Value::as_str).unwrap_or("");
+                append_line(
+                    &cwd.join("fixture-steers.log"),
+                    &json!({"message": message}).to_string(),
+                );
+                send_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "steer",
+                        "success": true,
+                        "data": {"disposition": "queued"}
+                    }),
+                );
+                if scenario == "steer-active" {
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "type": "message_update",
+                            "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "steered"}
+                        }),
+                    );
+                    send_line(
+                        &mut out,
+                        &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                    );
+                    send_line(
+                        &mut out,
+                        &json!({"type": "agent_settled", "aborted": false}),
+                    );
                 }
             }
             "abort" => {

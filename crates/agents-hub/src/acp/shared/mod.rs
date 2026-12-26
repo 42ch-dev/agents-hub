@@ -26,10 +26,10 @@ use crate::{
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, EnvVariable, Implementation,
+    AgentCapabilities, CancelNotification, ContentBlock, EnvVariable, ImageContent, Implementation,
     InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer, McpServerHttp, McpServerSse,
-    McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptCapabilities, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, ResourceLink,
     ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions,
     SessionConfigValueId, SessionId, SessionNotification, SessionUpdate,
@@ -600,6 +600,50 @@ fn refine_process_exit_refusal(
     }
 }
 
+fn acp_content_blocks(
+    content: Vec<crate::ContentBlock>,
+    prompt: &PromptCapabilities,
+) -> Result<Vec<ContentBlock>, Refused> {
+    content
+        .into_iter()
+        .map(|block| match block {
+            crate::ContentBlock::Text { text } => Ok(ContentBlock::Text(TextContent::new(text))),
+            crate::ContentBlock::ImageBase64 { media_type, data } => {
+                if !prompt.image {
+                    return Err(refused(
+                        Refusal::Unsupported,
+                        "ACP agent does not advertise image prompts",
+                    ));
+                }
+                Ok(ContentBlock::Image(ImageContent::new(data, media_type)))
+            }
+            crate::ContentBlock::ImagePath { path } => {
+                if !prompt.image {
+                    return Err(refused(
+                        Refusal::Unsupported,
+                        "ACP agent does not advertise image prompts",
+                    ));
+                }
+                let (media_type, data) = crate::contracts::load_image_block(&path)?;
+                Ok(ContentBlock::Image(ImageContent::new(data, media_type)))
+            }
+            crate::ContentBlock::FileRef { path, mime_type } => {
+                let name = Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                let link = ResourceLink::new(name, format!("file://{path}"));
+                let link = match mime_type {
+                    Some(mime_type) => link.mime_type(Some(mime_type)),
+                    None => link,
+                };
+                Ok(ContentBlock::ResourceLink(link))
+            }
+        })
+        .collect()
+}
+
 fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
     // v1 requires stdio MCP transport and advertises resume via either
     // `sessionCapabilities.resume` or legacy `loadSession`.
@@ -1047,8 +1091,17 @@ impl AcpDriver {
             replay: Mutex::new(Vec::new()),
         });
         let trace = HandshakeTrace::new(deadlines.started);
-        let (ready_tx, mut ready_rx) =
-            oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
+        let (ready_tx, mut ready_rx) = oneshot::channel::<
+            Result<
+                (
+                    ConnectionTo<Agent>,
+                    SessionId,
+                    Capabilities,
+                    PromptCapabilities,
+                ),
+                Refused,
+            >,
+        >();
 
         let mode = options.permission_mode;
         let approval_handler = options.approval_handler;
@@ -1136,6 +1189,7 @@ impl AcpDriver {
                     };
                     let support = support_from_agent(&init.agent_capabilities);
                     let negotiated = support.to_capabilities();
+                    let prompt_capabilities = init.agent_capabilities.prompt_capabilities.clone();
                     let supports_resume = init
                         .agent_capabilities
                         .session_capabilities
@@ -1297,7 +1351,12 @@ impl AcpDriver {
                     task_trace.mark_stage(HandshakeStage::SessionNew);
                     *init_shared.session.lock().expect("session slot lock") =
                         Some(session_id.clone());
-                    let _ = ready_tx.send(Ok((connection.clone(), session_id, negotiated)));
+                    let _ = ready_tx.send(Ok((
+                        connection.clone(),
+                        session_id,
+                        negotiated,
+                        prompt_capabilities,
+                    )));
 
                     connection.incoming_closed().await;
                     Ok(())
@@ -1307,9 +1366,10 @@ impl AcpDriver {
         });
         let handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
         match handshake {
-            Ok((connection, session_id, negotiated)) => Ok(AcpSession {
+            Ok((connection, session_id, negotiated, prompt_capabilities)) => Ok(AcpSession {
                 id: SessionHandle::mint(),
                 negotiated,
+                prompt_capabilities,
                 connection,
                 session_id,
                 shared,
@@ -1378,6 +1438,10 @@ impl Driver for AcpDriver {
     }
 
     fn supports_session_env(&self) -> bool {
+        true
+    }
+
+    fn supports_multimodal(&self) -> bool {
         true
     }
 
@@ -1541,6 +1605,7 @@ impl Driver for AcpDriver {
 pub struct AcpSession {
     id: SessionHandle,
     negotiated: Capabilities,
+    prompt_capabilities: PromptCapabilities,
     connection: ConnectionTo<Agent>,
     session_id: SessionId,
     shared: Arc<SessionShared>,
@@ -1851,11 +1916,15 @@ impl Session for AcpSession {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Refusal::HandleClosed.into());
         }
-        let prompt = match request {
-            TurnRequest::PureReasoning(pure) => crate::acp::pure::prepare_pure(pure).await?,
-            TurnRequest::Agentic { prompt } => prompt,
+        let content = match request {
+            TurnRequest::PureReasoning(pure) => vec![crate::ContentBlock::Text {
+                text: crate::acp::pure::prepare_pure(pure).await?,
+            }],
+            TurnRequest::Agentic { prompt } => vec![crate::ContentBlock::Text { text: prompt }],
+            TurnRequest::Multimodal { content } => content,
             TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
         };
+        let blocks = acp_content_blocks(content, &self.prompt_capabilities)?;
         let turn_id = self.shared.next_turn.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
         {
@@ -1888,10 +1957,7 @@ impl Session for AcpSession {
         tokio::spawn(async move {
             prompt_dispatched.store(true, Ordering::Release);
             let result = connection
-                .send_request(PromptRequest::new(
-                    session_id,
-                    vec![ContentBlock::Text(TextContent::new(prompt))],
-                ))
+                .send_request(PromptRequest::new(session_id, blocks))
                 .block_task()
                 .await
                 .map_err(|error| map_acp_error(error).with_prompt_dispatched(true))
@@ -2385,6 +2451,7 @@ mod tests {
         let session = AcpSession {
             id: SessionHandle::mint(),
             negotiated: Capabilities::default(),
+            prompt_capabilities: PromptCapabilities::default(),
             connection,
             session_id,
             shared,

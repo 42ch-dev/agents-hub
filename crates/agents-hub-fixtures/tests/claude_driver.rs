@@ -20,10 +20,10 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     ApprovalDecision, ApprovalKind, Capabilities, CapabilitySupport, CapabilitySupportSet,
-    Destination, Driver, DriverId, HostAuthStatus, McpServer, McpTransport, PermissionMode,
-    ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, RuntimeHandle, RuntimeRegistry,
-    SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
-    TurnRequest, Usage, VerifiedRuntime,
+    ContentBlock, Destination, Driver, DriverId, HostAuthStatus, McpServer, McpTransport,
+    PermissionMode, ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, RuntimeHandle,
+    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde_json::{Value, json};
@@ -1847,5 +1847,65 @@ async fn stream_event_deltas_emit_without_duplicating_assistant_blocks() {
             },
         ]
     );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn multimodal_turn_wires_claude_image_blocks_and_refuses_file_refs() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let png = dir.join("shot.png");
+    fs::write(&png, b"\x89PNG\r\n\x1a\nfixture").expect("write png");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+                ContentBlock::image_path(png.to_string_lossy().into_owned()),
+            ]),
+            &mut recorder,
+        )
+        .await
+        .expect("multimodal turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let lines = prompt_lines(&dir);
+    assert_eq!(lines.len(), 1);
+    let value: Value = serde_json::from_str(&lines[0]).expect("prompt json");
+    let content = value
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .expect("content array");
+    assert_eq!(content.len(), 3);
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "look");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["source"]["type"], "base64");
+    assert_eq!(content[1]["source"]["media_type"], "image/png");
+    assert_eq!(content[1]["source"]["data"], "AAAA");
+    assert_eq!(content[2]["type"], "image");
+    assert_eq!(content[2]["source"]["media_type"], "image/png");
+    assert_eq!(content[2]["source"]["data"], "iVBORw0KGgpmaXh0dXJl");
+
+    let refused = session
+        .turn(
+            TurnRequest::multimodal([ContentBlock::file_ref("notes.txt", None)]),
+            &mut recorder,
+        )
+        .await
+        .expect_err("file references are refused before send");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(!refused.prompt_dispatched);
+    assert_eq!(prompt_lines(&dir).len(), 1);
+
+    let refused = session
+        .steer("redirect".to_owned())
+        .await
+        .expect_err("claude steering is unsupported");
+    assert_eq!(refused.code, Refusal::Unsupported);
+
     assert_clean_proof(&session.close().await.expect("close"));
 }

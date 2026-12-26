@@ -14,8 +14,8 @@ use crate::supervise::{
 #[cfg(feature = "codex")]
 use crate::{
     ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalRequest, Attestation, Capabilities,
-    CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver, DriverId, FrameSink,
-    HostAuthStatus, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection,
+    CapabilitySupport, CapabilitySupportSet, CatalogSource, ContentBlock, Driver, DriverId,
+    FrameSink, HostAuthStatus, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection,
     PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, SandboxPolicy, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame,
@@ -29,12 +29,12 @@ use codex_codes::{
     GetAccountParams, GetAccountResponse, InitializeParams, ModelListParams, ModelListResponse,
     ModelProviderListParams, ModelProviderListResponse, ModelProviderSummary, Notification,
     ServerMessage, ServerRequest, ThreadResumeParams, ThreadStartParams, TurnInterruptParams,
-    TurnStartParams, TurnStatus, UserInput,
+    TurnStartParams, TurnStatus, TurnSteerParams, UserInput, UserInputImageReference,
 };
 #[cfg(feature = "codex")]
 use serde_json::json;
 #[cfg(feature = "codex")]
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 
 #[cfg(feature = "codex")]
 use crate::native::agentic::respond_request;
@@ -47,6 +47,7 @@ const MAX_CATALOG_PROVIDERS: usize = 16;
 const MAX_MODEL_LIST_PAGES: usize = 16;
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
+const STEER_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "Codex host authentication is unavailable; run codex login or configure credentials in Codex's own host configuration or the caller environment";
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
@@ -269,6 +270,14 @@ impl Driver for CodexDriver {
         true
     }
 
+    fn supports_multimodal(&self) -> bool {
+        true
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
     fn supports_model_provider(&self) -> bool {
         true
     }
@@ -441,6 +450,8 @@ impl Driver for CodexDriver {
             close_notify: Arc::new(Notify::new()),
             cancel_notify: Arc::new(Notify::new()),
             close_proof: AsyncMutex::new(None),
+            pending_steer: AsyncMutex::new(Vec::new()),
+            steer_notify: Arc::new(Notify::new()),
         }) as Box<dyn Session>)
     }
 }
@@ -986,12 +997,83 @@ pub struct CodexSession {
     close_notify: Arc<Notify>,
     cancel_notify: Arc<Notify>,
     close_proof: AsyncMutex<Option<ReclaimProof>>,
+    pending_steer: AsyncMutex<Vec<SteerRequest>>,
+    steer_notify: Arc<Notify>,
+}
+
+struct SteerRequest {
+    prompt: String,
+    reply: oneshot::Sender<Result<(), Refused>>,
+}
+
+#[derive(Clone, Copy)]
+struct SteerContext<'a> {
+    thread_id: &'a str,
+    turn_id: &'a str,
+    pending: &'a AsyncMutex<Vec<SteerRequest>>,
+    notify: &'a Notify,
+}
+
+fn codex_input(content: Vec<ContentBlock>) -> Result<Vec<UserInput>, Refused> {
+    content
+        .into_iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } => Ok(UserInput::Text {
+                text,
+                text_elements: None,
+            }),
+            ContentBlock::ImageBase64 { media_type, data } => Ok(UserInput::Image {
+                detail: None,
+                image: UserInputImageReference::Inline {
+                    url: format!("data:{media_type};base64,{data}"),
+                },
+            }),
+            ContentBlock::ImagePath { path } => Ok(UserInput::LocalImage { detail: None, path }),
+            ContentBlock::FileRef { .. } => Err(Refused::new(
+                Refusal::Unsupported,
+                "codex input does not accept file references",
+            )),
+        })
+        .collect()
+}
+
+async fn deliver_steers(client: &mut AsyncClient, steer: SteerContext<'_>) {
+    let pending: Vec<SteerRequest> = steer.pending.lock().await.drain(..).collect();
+    for request in pending {
+        if request.reply.is_closed() {
+            continue;
+        }
+        let result = client
+            .turn_steer(&TurnSteerParams {
+                client_user_message_id: None,
+                expected_turn_id: steer.turn_id.to_owned(),
+                input: vec![UserInput::Text {
+                    text: request.prompt,
+                    text_elements: None,
+                }],
+                thread_id: steer.thread_id.to_owned(),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|error| sdk_error(error).with_prompt_dispatched(true));
+        let _ = request.reply.send(result);
+    }
 }
 
 impl CodexSession {
     /// Returns the final reclaim proof after [`Session::close`].
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
         self.close_proof.lock().await.clone()
+    }
+
+    async fn fail_pending_steers(&self) {
+        let pending: Vec<SteerRequest> = self.pending_steer.lock().await.drain(..).collect();
+        for request in pending {
+            let _ = request.reply.send(Err(Refused::new(
+                Refusal::InvalidInput,
+                "codex turn ended before steer was delivered",
+            )));
+        }
     }
 
     /// Requests client release and takes it if no turn holds the lock.
@@ -1068,8 +1150,18 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let (prompt, schema, instructions) = match (self.profile, request) {
-            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (prompt, None, None),
+        let (input, schema, instructions) = match (self.profile, request) {
+            (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => (
+                vec![UserInput::Text {
+                    text: prompt,
+                    text_elements: None,
+                }],
+                None,
+                None,
+            ),
+            (SessionProfile::Agentic, TurnRequest::Multimodal { content }) => {
+                (codex_input(content)?, None, None)
+            }
             (
                 SessionProfile::StructuredShot,
                 TurnRequest::StructuredShot(StructuredShotTask {
@@ -1077,12 +1169,20 @@ impl Session for CodexSession {
                     output_schema,
                     instructions,
                 }),
-            ) => (prompt, Some(output_schema), instructions),
+            ) => (
+                vec![UserInput::Text {
+                    text: prompt,
+                    text_elements: None,
+                }],
+                Some(output_schema),
+                instructions,
+            ),
             (_, TurnRequest::PureReasoning(_)) => {
                 return Err(crate::native::pure::unsupported_turn());
             }
             _ => return Err(Refusal::Unsupported.into()),
         };
+        self.fail_pending_steers().await;
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
         self.interrupt_expired.store(false, Ordering::Release);
@@ -1142,10 +1242,7 @@ impl Session for CodexSession {
                 };
                 let params = TurnStartParams {
                     thread_id: thread_id.clone(),
-                    input: vec![UserInput::Text {
-                        text: prompt,
-                        text_elements: None,
-                    }],
+                    input,
                     output_schema: schema,
                     approval_policy: Some(approval_policy(self.mode)),
                     approvals_reviewer: Some(codex_codes::ApprovalsReviewer::User),
@@ -1247,7 +1344,18 @@ impl Session for CodexSession {
                 Close,
             }
             let phase = tokio::select! {
-                result = stream_turn(client, self.mode, sink, self.approval_handler.as_ref()) => Phase::Done(result),
+                result = stream_turn(
+                    client,
+                    self.mode,
+                    sink,
+                    self.approval_handler.as_ref(),
+                    Some(SteerContext {
+                        thread_id: &turn_thread_id,
+                        turn_id: &turn_id,
+                        pending: &self.pending_steer,
+                        notify: &self.steer_notify,
+                    }),
+                ) => Phase::Done(result),
                 () = self.close_notify.notified() => Phase::Close,
                 () = async {
                     loop {
@@ -1274,9 +1382,15 @@ impl Session for CodexSession {
                                 })
                                 .await
                                 .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
-                            stream_turn(client, self.mode, sink, self.approval_handler.as_ref())
-                                .await
-                                .map_err(|error| error.with_prompt_dispatched(true))
+                            stream_turn(
+                                client,
+                                self.mode,
+                                sink,
+                                self.approval_handler.as_ref(),
+                                None,
+                            )
+                            .await
+                            .map_err(|error| error.with_prompt_dispatched(true))
                         };
                         tokio::select! {
                             result = tokio::time::timeout(CANCEL_DRAIN_BUDGET, interrupt) => {
@@ -1295,6 +1409,7 @@ impl Session for CodexSession {
             }
         };
         *self.active_turn.lock().await = None;
+        self.fail_pending_steers().await;
         if self.cancel_requested.load(Ordering::Acquire) {
             let cancel_result = if self.interrupt_expired.load(Ordering::Acquire) {
                 Err(Refused::from(Refusal::Timeout)
@@ -1313,6 +1428,34 @@ impl Session for CodexSession {
         drop(client_guard);
         self.release_client_if_requested();
         result
+    }
+
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        let active = self.active_turn.lock().await;
+        if active.is_none() {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "no active turn to steer",
+            ));
+        }
+        drop(active);
+        let (sender, receiver) = oneshot::channel();
+        self.pending_steer.lock().await.push(SteerRequest {
+            prompt,
+            reply: sender,
+        });
+        self.steer_notify.notify_one();
+        match tokio::time::timeout(STEER_WAIT_BUDGET, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(Refused::new(
+                Refusal::InvalidInput,
+                "codex turn ended before steer was delivered",
+            )),
+            Err(_) => Err(Refusal::Timeout.into()),
+        }
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
@@ -1382,10 +1525,30 @@ async fn stream_turn(
     mode: PermissionMode,
     sink: &mut dyn FrameSink,
     approval_handler: Option<&Arc<dyn ApprovalHandler>>,
+    steer: Option<SteerContext<'_>>,
 ) -> Result<TurnOutcome, Refused> {
     let mut usage = None;
     loop {
-        let Some(message) = client.next_message().await.map_err(sdk_error)? else {
+        let message = match steer {
+            Some(steer) => {
+                let mut steered = false;
+                let result = tokio::select! {
+                    biased;
+                    () = steer.notify.notified() => {
+                        steered = true;
+                        None
+                    }
+                    message = client.next_message() => Some(message),
+                };
+                if steered {
+                    deliver_steers(client, steer).await;
+                    continue;
+                }
+                result.expect("message branch yields a result")
+            }
+            None => client.next_message().await,
+        };
+        let Some(message) = message.map_err(sdk_error)? else {
             return Err(Refusal::ProtocolError.into());
         };
         match message {
@@ -2781,6 +2944,8 @@ mod tests {
             cancel_notify: Arc::new(Notify::new()),
             close_proof: AsyncMutex::new(proof),
             client_release_requested: AtomicBool::new(false),
+            pending_steer: AsyncMutex::new(Vec::new()),
+            steer_notify: Arc::new(Notify::new()),
         }
     }
 

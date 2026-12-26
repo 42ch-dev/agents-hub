@@ -20,10 +20,10 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     AcpAgentSpec, AcpSession, AgentsHub, ApprovalDecision, ApprovalKind, Capabilities,
-    CapabilitySupport, CatalogSource, ClientInfo, Driver, DriverId, FrameSink, HostAuthStatus,
-    McpServer, McpTransport, ModelSelection, PermissionMode, ProfileBinding, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions, SessionProfile,
-    StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify,
+    CapabilitySupport, CatalogSource, ClientInfo, ContentBlock, Driver, DriverId, FrameSink,
+    HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode, ProfileBinding,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify,
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
@@ -91,6 +91,7 @@ struct Harness {
     cwd: PathBuf,
     pid_file: PathBuf,
     requests_file: PathBuf,
+    prompts_file: PathBuf,
     registry: RuntimeRegistry,
     runtime: RuntimeHandle,
     driver: AcpDriver,
@@ -109,11 +110,13 @@ impl Harness {
         write_rc(&home);
         let pid_file = root.path().join("fixture-pids.txt");
         let requests_file = root.path().join("fixture-requests.jsonl");
+        let prompts_file = root.path().join("fixture-prompts.jsonl");
         // SAFETY: every test holds FIXTURE_LOCK while the fixture variables are read.
         unsafe {
             std::env::set_var("FIXTURE_PLAN", plan);
             std::env::set_var("FIXTURE_PID_FILE", &pid_file);
             std::env::set_var("FIXTURE_REQUESTS_FILE", &requests_file);
+            std::env::set_var("FIXTURE_PROMPTS_FILE", &prompts_file);
         }
         let manifest = Manifest::parse(
             r#"{"version":2,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
@@ -143,10 +146,20 @@ impl Harness {
             cwd,
             pid_file,
             requests_file,
+            prompts_file,
             registry,
             runtime,
             driver: AcpDriver::new(),
         }
+    }
+
+    fn read_prompts(&self) -> Vec<serde_json::Value> {
+        fs::read_to_string(&self.prompts_file)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).expect("fixture prompt JSON"))
+            .collect()
     }
 
     fn read_requests(&self) -> Vec<serde_json::Value> {
@@ -3379,5 +3392,95 @@ async fn prompt_dispatched_tracks_prompt_send_boundary() {
         .expect_err("sink failure after prompt dispatch");
     assert_eq!(error.code, Refusal::Internal);
     assert!(error.prompt_dispatched);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn multimodal_prompt_wires_acp_native_blocks_when_image_is_advertised() {
+    let harness = Harness::new("caps image").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open session");
+    let image = harness.cwd.join("shot.png");
+    fs::write(&image, b"\x89PNG\r\n\x1a\nfixture").expect("write png");
+    let notes = harness.cwd.join("notes.txt");
+    let mut collector = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+                ContentBlock::image_path(image.to_string_lossy().into_owned()),
+                ContentBlock::file_ref(
+                    notes.to_string_lossy().into_owned(),
+                    Some("text/plain".to_owned()),
+                ),
+            ]),
+            &mut collector,
+        )
+        .await
+        .expect("multimodal ACP turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let prompts = harness.read_prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["method"], "session/prompt");
+    let blocks = prompts[0]["params"]["prompt"]
+        .as_array()
+        .expect("prompt blocks");
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(
+        blocks[0],
+        serde_json::json!({"type": "text", "text": "look"})
+    );
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["data"], "AAAA");
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert_eq!(blocks[2]["type"], "image");
+    assert_eq!(blocks[2]["data"], "iVBORw0KGgpmaXh0dXJl");
+    assert_eq!(blocks[2]["mimeType"], "image/png");
+    assert_eq!(blocks[3]["type"], "resource_link");
+    assert_eq!(blocks[3]["name"], "notes.txt");
+    assert_eq!(blocks[3]["mimeType"], "text/plain");
+    assert_eq!(blocks[3]["uri"], format!("file://{}", notes.display()));
+    let refused = session
+        .steer("redirect".to_owned())
+        .await
+        .expect_err("ACP steering is unsupported");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn multimodal_image_is_refused_pre_send_without_acp_image_capability() {
+    let harness = Harness::new("echo 1 1").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open session");
+    let mut collector = Collector::default();
+    let refused = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+            ]),
+            &mut collector,
+        )
+        .await
+        .expect_err("unadvertised image must refuse");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(!refused.prompt_dispatched);
+    assert!(harness.read_prompts().is_empty());
     session.close().await.expect("close");
 }

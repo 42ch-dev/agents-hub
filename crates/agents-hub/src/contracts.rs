@@ -791,6 +791,58 @@ impl From<&str> for ContentBlock {
     }
 }
 
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes bytes as canonical padded base64 for native image blocks that carry
+/// encoded data.
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = chunk.get(1).map_or(0, |byte| u32::from(*byte));
+        let third = chunk.get(2).map_or(0, |byte| u32::from(*byte));
+        let triple = (first << 16) | (second << 8) | third;
+        out.push(BASE64_TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Detects the image media type supported by native multimodal image blocks.
+pub(crate) fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Reads a local image path into `(media_type, base64_data)` for drivers whose
+/// native image blocks accept only encoded data.
+pub(crate) fn load_image_block(path: &str) -> Result<(String, String), Refused> {
+    let bytes = std::fs::read(path)
+        .map_err(|_| Refused::new(Refusal::InvalidInput, "image path could not be read"))?;
+    let media_type = detect_image_media_type(&bytes)
+        .ok_or_else(|| Refused::new(Refusal::Unsupported, "image type is not supported"))?;
+    Ok((media_type.to_owned(), encode_base64(&bytes)))
+}
+
 /// A request that starts exactly one turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -799,8 +851,47 @@ pub enum TurnRequest {
     PureReasoning(PureReasoning),
     /// An agentic prompt using the session's permission mode.
     Agentic { prompt: String },
+    /// An agentic prompt carrying ordered content blocks using the session's
+    /// permission mode.
+    Multimodal { content: Vec<ContentBlock> },
     /// A stateless structured task.
     StructuredShot(StructuredShotTask),
+}
+
+impl TurnRequest {
+    /// Builds a plain-text agentic request.
+    #[must_use]
+    pub fn agentic(prompt: impl Into<String>) -> Self {
+        Self::Agentic {
+            prompt: prompt.into(),
+        }
+    }
+
+    /// Builds an agentic request from ordered content blocks.
+    #[must_use]
+    pub fn multimodal(blocks: impl IntoIterator<Item = ContentBlock>) -> Self {
+        Self::Multimodal {
+            content: blocks.into_iter().collect(),
+        }
+    }
+
+    /// Returns the content blocks of an agentic request; plain-text agentic
+    /// requests normalize to a single text block.
+    #[must_use]
+    pub fn into_content_blocks(self) -> Option<Vec<ContentBlock>> {
+        match self {
+            Self::Agentic { prompt } => Some(vec![ContentBlock::Text { text: prompt }]),
+            Self::Multimodal { content } => Some(content),
+            Self::PureReasoning(_) | Self::StructuredShot(_) => None,
+        }
+    }
+
+    /// Returns the joined text when every block of an agentic request is text.
+    #[must_use]
+    pub fn plain_prompt(self) -> Option<String> {
+        self.into_content_blocks()
+            .and_then(|blocks| ContentBlock::plain_text(&blocks))
+    }
 }
 
 /// Lifecycle status of a tool call reported by a harness.

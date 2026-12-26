@@ -768,6 +768,22 @@ fn feature_hub(
 }
 
 #[tokio::test]
+async fn bounded_session_steer_forwards_default_unsupported() {
+    let (hub, handle, opened) = unmanaged_hub();
+    let session = hub
+        .open_session(&handle, SessionOptions::new(hub.cwd()))
+        .await
+        .expect("open session");
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    let refused = session
+        .steer("redirect".to_owned())
+        .await
+        .expect_err("default session steer is unsupported");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn allow_all_requires_permission_policy() {
     let (hub, handle, opened) = unmanaged_hub();
     let refused = hub

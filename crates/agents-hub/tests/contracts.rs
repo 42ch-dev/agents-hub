@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agents_hub::{
-    ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
-    Capabilities, CatalogSource, ContentBlock, Destination, Driver, DriverId, FrameSink, McpServer,
-    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
-    ProviderInfo, PureReasoning, ReclaimProof, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
-    StructuredShotSupport, StructuredShotTask, ToolCallStatus, Transport, TurnFrame, TurnHandle,
-    TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
+    AgentsHub, ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest,
+    Attestation, Capabilities, CatalogSource, ContentBlock, Destination, Driver, DriverId,
+    FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
+    ProbeReport, ProviderInfo, PureReasoning, ReclaimProof, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
+    SessionSeal, StructuredShotSupport, StructuredShotTask, ToolCallStatus, Transport, TurnFrame,
+    TurnHandle, TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -1480,4 +1480,100 @@ fn mcp_server_validation_rejects_bad_urls() {
             );
         }
     }
+}
+
+#[test]
+fn driver_multimodal_and_steering_capability_matrix() {
+    let hub = AgentsHub::new();
+    let cases = [
+        (Transport::Acp { args: Vec::new() }, true, false),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            true,
+            false,
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            true,
+            true,
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            true,
+            true,
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            false,
+            false,
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            false,
+            true,
+        ),
+        (
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+            false,
+            false,
+        ),
+    ];
+    for (transport, multimodal, steering) in cases {
+        let driver = hub
+            .driver(&transport)
+            .expect("built-in driver is registered");
+        assert_eq!(driver.supports_multimodal(), multimodal, "{transport:?}");
+        assert_eq!(driver.supports_steering(), steering, "{transport:?}");
+    }
+}
+
+#[test]
+fn turn_request_multimodal_preserves_plain_text_ergonomics() {
+    assert_eq!(
+        TurnRequest::agentic("hello"),
+        TurnRequest::Agentic {
+            prompt: "hello".to_owned()
+        }
+    );
+    assert_eq!(
+        TurnRequest::agentic("hello").plain_prompt().as_deref(),
+        Some("hello")
+    );
+    let blocks = vec![
+        ContentBlock::text("look"),
+        ContentBlock::image_base64("image/png", "AAAA"),
+        ContentBlock::image_path("shot.png"),
+        ContentBlock::file_ref("notes.txt", Some("text/plain".to_owned())),
+    ];
+    let request = TurnRequest::multimodal(blocks.clone());
+    assert_eq!(request.clone().into_content_blocks(), Some(blocks));
+    assert_eq!(request.plain_prompt(), None);
+    let text = vec![ContentBlock::text("a"), ContentBlock::text("b")];
+    assert_eq!(
+        TurnRequest::multimodal(text).plain_prompt().as_deref(),
+        Some("ab")
+    );
+    assert_eq!(
+        TurnRequest::StructuredShot(StructuredShotTask::new("task", json!({"type": "object"})))
+            .into_content_blocks(),
+        None
+    );
 }

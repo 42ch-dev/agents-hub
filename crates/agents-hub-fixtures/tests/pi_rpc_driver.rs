@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Recorder, assert_error_chain_redacted, current_uid, lock_env};
+use common::{Recorder, assert_error_chain_redacted, current_uid, lock_env, wait_for_file};
 
 use std::collections::HashMap;
 use std::fs;
@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
-    DriverId, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
-    ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
-    TurnRequest, Usage,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, ContentBlock,
+    Destination, Driver, DriverId, HostAuthStatus, McpServer, McpTransport, ModelSelection,
+    PermissionMode, ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnRequest, Usage,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
 use agents_hub_dev::supervise::{Cleanup, ReclaimClass, TreeExit};
@@ -1895,4 +1895,79 @@ async fn stderr_auth_failure_classifies_without_echoing_raw_stderr() {
         .expect_err("auth stderr refuses catalog");
     assert_eq!(error.code, Refusal::HostAuthUnavailable);
     assert_error_chain_redacted(&error, &["sentinel-pi-key", "API_KEY", "/private/pi"]);
+}
+
+#[tokio::test]
+async fn multimodal_request_is_refused_pre_send_on_pi_rpc() {
+    let _env = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let mut recorder = Recorder::default();
+    let refused = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+            ]),
+            &mut recorder,
+        )
+        .await
+        .expect_err("pi RPC refuses multimodal blocks");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(!refused.prompt_dispatched);
+    assert!(prompt_messages(&dir).is_empty());
+
+    let outcome = session
+        .turn(
+            TurnRequest::multimodal([ContentBlock::text("plain")]),
+            &mut recorder,
+        )
+        .await
+        .expect("text-only blocks still send");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(prompt_messages(&dir), vec!["plain".to_owned()]);
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn steer_delivers_mid_turn_and_refuses_without_active_turn_on_pi_rpc() {
+    let _env = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "steer-active").await;
+    let refused = session
+        .steer("too early".to_owned())
+        .await
+        .expect_err("steer without an active turn is invalid");
+    assert_eq!(refused.code, Refusal::InvalidInput);
+    let session = Arc::new(session);
+    let turn_session = Arc::clone(&session);
+    let turn = tokio::spawn(async move {
+        let mut recorder = Recorder::default();
+        let outcome = turn_session
+            .turn(TurnRequest::agentic("first"), &mut recorder)
+            .await;
+        (outcome, recorder.frames())
+    });
+    wait_for_file(&dir.join("fixture-prompt-received")).await;
+    session
+        .steer("redirect".to_owned())
+        .await
+        .expect("steer delivered");
+    let (outcome, frames) = turn.await.expect("join turn");
+    assert_eq!(
+        outcome.expect("steered turn completes").stop,
+        StopReason::EndTurn
+    );
+    assert!(frames.contains(&TurnFrame::Text {
+        delta: "steered".to_owned()
+    }));
+    let steers = fs::read_to_string(dir.join("fixture-steers.log")).expect("steers log");
+    let record: Value =
+        serde_json::from_str(steers.lines().next().expect("steer line")).expect("steer json");
+    assert_eq!(record["message"], "redirect");
+    assert_clean_proof(&session.close().await.expect("close"));
 }

@@ -29,7 +29,7 @@ use deepseek_harness_sdk::{
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
@@ -1226,6 +1226,14 @@ impl Driver for DshDriver {
         true
     }
 
+    fn supports_multimodal(&self) -> bool {
+        true
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         matches!(source, CatalogSource::DshDumpConfig)
     }
@@ -1449,6 +1457,8 @@ impl DshDriver {
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
+            pending_steer: AsyncMutex::new(Vec::new()),
+            steer_notify: Notify::new(),
         })
     }
 }
@@ -1570,18 +1580,88 @@ fn is_inbox_receipt(event: &Value, message_id: &str) -> bool {
         })
 }
 
+struct SteerRequest {
+    prompt: String,
+    reply: oneshot::Sender<Result<(), Refused>>,
+}
+
+enum TurnStep {
+    Steer,
+    Event(Result<Option<deepseek_harness_sdk::Notification>, Refused>),
+}
+
+fn dsh_content_blocks(content: Vec<crate::ContentBlock>) -> Result<Vec<ContentBlock>, Refused> {
+    content
+        .into_iter()
+        .map(|block| match block {
+            crate::ContentBlock::Text { text } => Ok(ContentBlock::Text { text }),
+            crate::ContentBlock::ImageBase64 { media_type, data } => {
+                Ok(inline_image_block(data, media_type))
+            }
+            crate::ContentBlock::ImagePath { path } => {
+                let (media_type, data) = crate::contracts::load_image_block(&path)?;
+                Ok(inline_image_block(data, media_type))
+            }
+            crate::ContentBlock::FileRef { .. } => Err(Refused::new(
+                Refusal::Unsupported,
+                "DSH prompt input does not accept local file references",
+            )),
+        })
+        .collect()
+}
+
+fn inline_image_block(data: String, mime_type: String) -> ContentBlock {
+    ContentBlock::Unknown(json!({
+        "type": "image",
+        "data": data,
+        "mimeType": mime_type,
+    }))
+}
+
+async fn deliver_steers(
+    client: &mut Client,
+    session_id: &str,
+    pending_steer: &AsyncMutex<Vec<SteerRequest>>,
+) {
+    let pending: Vec<SteerRequest> = pending_steer.lock().await.drain(..).collect();
+    for request in pending {
+        if request.reply.is_closed() {
+            continue;
+        }
+        let params = SessionPromptParams {
+            session_id: session_id.to_owned(),
+            content_blocks: vec![ContentBlock::Text {
+                text: request.prompt,
+            }],
+        };
+        let result = async {
+            let params =
+                serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?;
+            let value = client.request("session/prompt", params, true).await?;
+            let receipt: SessionPromptResult = serde_json::from_value(value)
+                .map_err(|_| protocol_error("session prompt receipt is invalid"))?;
+            if receipt.message_id.is_empty() {
+                return Err(protocol_error("session prompt message id is empty"));
+            }
+            Ok(())
+        }
+        .await;
+        let _ = request.reply.send(result);
+    }
+}
+
 async fn run_turn(
     client: &mut Client,
-    prompt: &str,
+    content_blocks: Vec<ContentBlock>,
     sink: &mut dyn FrameSink,
     dispatched: &AtomicBool,
+    pending_steer: &AsyncMutex<Vec<SteerRequest>>,
+    steer_notify: &Notify,
 ) -> Result<TurnOutcome, Refused> {
     let session_id = client.session_id.clone();
     let params = SessionPromptParams {
         session_id: session_id.clone(),
-        content_blocks: vec![ContentBlock::Text {
-            text: prompt.to_owned(),
-        }],
+        content_blocks,
     };
     let params = serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?;
     dispatched.store(true, Ordering::Release);
@@ -1597,12 +1677,26 @@ async fn run_turn(
         }
         let mut receipt_seen = false;
         loop {
-            let Some(notification) = client.next_event().await? else {
-                return Err(client
-                    .classify_error(protocol_error(
-                        "DSH transport closed before turn completion",
-                    ))
-                    .await);
+            let step = tokio::select! {
+                biased;
+                () = steer_notify.notified() => TurnStep::Steer,
+                event = client.next_event() => TurnStep::Event(event),
+            };
+            let notification = match step {
+                TurnStep::Steer => {
+                    deliver_steers(client, &session_id, pending_steer).await;
+                    continue;
+                }
+                TurnStep::Event(event) => match event? {
+                    Some(notification) => notification,
+                    None => {
+                        return Err(client
+                            .classify_error(protocol_error(
+                                "DSH transport closed before turn completion",
+                            ))
+                            .await);
+                    }
+                },
             };
             match notification.method.as_str() {
                 "session.event" => {
@@ -1664,6 +1758,8 @@ pub struct DshSession {
     active_turn: AtomicBool,
     cancel_requested: AtomicBool,
     cancel_complete: AsyncMutex<Option<Result<(), Refused>>>,
+    pending_steer: AsyncMutex<Vec<SteerRequest>>,
+    steer_notify: Notify,
 }
 
 impl DshSession {
@@ -1672,10 +1768,20 @@ impl DshSession {
         self.close_proof.lock().await.clone()
     }
 
+    async fn fail_pending_steers(&self) {
+        let pending: Vec<SteerRequest> = self.pending_steer.lock().await.drain(..).collect();
+        for request in pending {
+            let _ = request.reply.send(Err(Refused::new(
+                Refusal::InvalidInput,
+                "DSH turn ended before steer was delivered",
+            )));
+        }
+    }
+
     async fn run_turn_locked(
         &self,
         client: &mut Client,
-        prompt: &str,
+        content_blocks: Vec<ContentBlock>,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let mut cancelled = self.closed_rx.clone();
@@ -1695,7 +1801,15 @@ impl DshSession {
                     client.resume_session().await?;
                     self.resume_pending.store(false, Ordering::Release);
                 }
-                run_turn(client, prompt, sink, &self.prompt_dispatched).await
+                run_turn(
+                    client,
+                    content_blocks,
+                    sink,
+                    &self.prompt_dispatched,
+                    &self.pending_steer,
+                    &self.steer_notify,
+                )
+                .await
             } => result,
         }
     }
@@ -1738,18 +1852,24 @@ impl Session for DshSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let prompt = match request {
-            TurnRequest::Agentic { prompt } => prompt,
+        let content = match request {
+            TurnRequest::Agentic { prompt } => vec![crate::ContentBlock::Text { text: prompt }],
+            TurnRequest::Multimodal { content } => content,
             TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
+        let content_blocks = dsh_content_blocks(content)?;
+        self.fail_pending_steers().await;
         let mut client = self.client.lock().await;
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
-        let result = self.run_turn_locked(&mut client, &prompt, sink).await;
+        let result = self
+            .run_turn_locked(&mut client, content_blocks, sink)
+            .await;
         drop(client);
+        self.fail_pending_steers().await;
         let cancelled_requested = self.cancel_requested.load(Ordering::Acquire);
         let closed_requested = self.closed.load(Ordering::Acquire);
         let prompt_dispatched = self.prompt_dispatched.load(Ordering::Acquire);
@@ -1799,6 +1919,32 @@ impl Session for DshSession {
         self.active_turn.store(false, Ordering::Release);
         self.cancel_requested.store(false, Ordering::Release);
         turn_result
+    }
+
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        if !self.active_turn.load(Ordering::Acquire) {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "no active turn to steer",
+            ));
+        }
+        let (sender, receiver) = oneshot::channel();
+        self.pending_steer.lock().await.push(SteerRequest {
+            prompt,
+            reply: sender,
+        });
+        self.steer_notify.notify_one();
+        match tokio::time::timeout(CANCEL_WAIT_BUDGET, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(Refused::new(
+                Refusal::InvalidInput,
+                "DSH turn ended before steer was delivered",
+            )),
+            Err(_) => Err(Refusal::Timeout.into()),
+        }
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
@@ -2540,6 +2686,8 @@ EOF
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
+            pending_steer: AsyncMutex::new(Vec::new()),
+            steer_notify: Notify::new(),
         };
 
         for _ in 0..2 {

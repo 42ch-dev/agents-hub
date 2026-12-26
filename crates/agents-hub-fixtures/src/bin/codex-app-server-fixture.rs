@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use codex_codes::protocol::methods;
 use codex_codes::{
@@ -22,7 +22,7 @@ use codex_codes::{
     ThreadTokenUsage, ThreadTokenUsageUpdatedNotification, TokenUsageBreakdown,
     ToolRequestUserInputParams, ToolRequestUserInputQuestion, ToolRequestUserInputResponse, Turn,
     TurnCompletedNotification, TurnInterruptParams, TurnInterruptResponse, TurnStartParams,
-    TurnStartResponse, TurnStartedNotification, TurnStatus,
+    TurnStartResponse, TurnStartedNotification, TurnStatus, TurnSteerParams, TurnSteerResponse,
 };
 
 const SENTINEL_EMAIL: &str = "sentinel-email-value";
@@ -99,6 +99,7 @@ async fn run() {
     let mut turn_count = 0_u64;
     let mut active: Option<(String, String, mpsc::UnboundedSender<serde_json::Value>)> = None;
     let children = Arc::new(tokio::sync::Mutex::new(Vec::<Child>::new()));
+    let steer_notify = Arc::new(Notify::new());
     while let Some(line) = input_rx.recv().await {
         let message: JsonRpcMessage = serde_json::from_str(&line).expect("fixture JSON-RPC");
         let request = match message {
@@ -719,6 +720,7 @@ async fn run() {
                 let plan_file = plan_file.clone();
                 let witness_file = requests_file.clone();
                 let children = children.clone();
+                let steer_notify = Arc::clone(&steer_notify);
                 tokio::spawn(async move {
                     run_plan(
                         &plan,
@@ -731,9 +733,32 @@ async fn run() {
                         turn_index,
                         &mut reply_rx,
                         &children,
+                        steer_notify,
                     )
                     .await;
                 });
+            }
+            methods::TURN_STEER => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                if let (Some(path), Some(params)) = (&requests_file, &request.params) {
+                    fs::write(
+                        format!("{path}.turn-steer"),
+                        serde_json::to_vec(params).expect("turn/steer params json"),
+                    )
+                    .expect("write turn/steer witness");
+                }
+                let params: TurnSteerParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("turn/steer params");
+                respond(
+                    &writer,
+                    &request.id,
+                    &TurnSteerResponse {
+                        turn_id: params.expected_turn_id,
+                    },
+                )
+                .await;
+                steer_notify.notify_one();
             }
             methods::TURN_INTERRUPT => {
                 let _params: TurnInterruptParams =
@@ -845,10 +870,37 @@ async fn run_plan(
     turn_index: u64,
     replies: &mut mpsc::UnboundedReceiver<serde_json::Value>,
     children: &Arc<tokio::sync::Mutex<Vec<Child>>>,
+    steer_notify: Arc<Notify>,
 ) {
     let mut parts = plan.split_whitespace();
     let name = parts.next().unwrap_or("echo");
     match name {
+        "steer" => {
+            notify(
+                writer,
+                methods::AGENT_MESSAGE_DELTA,
+                &AgentMessageDeltaNotification {
+                    delta: "ready".to_owned(),
+                    item_id: "item-ready".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            steer_notify.notified().await;
+            notify(
+                writer,
+                methods::AGENT_MESSAGE_DELTA,
+                &AgentMessageDeltaNotification {
+                    delta: "steered".to_owned(),
+                    item_id: "item-steered".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
         "cancel-then-echo" => {
             if turn_index == 0 {
                 let _ = replies.recv().await;

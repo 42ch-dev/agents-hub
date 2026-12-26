@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, HostAuthStatus,
-    McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal, RuntimeHandle,
-    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnFrame, TurnRequest,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, ContentBlock, Driver, DriverId,
+    HostAuthStatus, McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal,
+    RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{DshDriver, DshTimeouts};
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, ReclaimReason, TreeExit};
@@ -2159,5 +2159,97 @@ async fn prompt_dispatched_tracks_prompt_send_boundary() {
         .expect_err("bad prompt receipt refuses");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert!(error.prompt_dispatched);
+    let _ = session.close().await;
+}
+
+#[tokio::test]
+async fn multimodal_turn_wires_dsh_inline_images_and_refuses_file_refs() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let png = dir.join("shot.png");
+    fs::write(&png, b"\x89PNG\r\n\x1a\nfixture").expect("write png");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+                ContentBlock::image_path(png.to_string_lossy().into_owned()),
+            ]),
+            &mut recorder,
+        )
+        .await
+        .expect("multimodal DSH turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let lines = prompt_lines(&dir);
+    assert_eq!(lines.len(), 1);
+    let value: Value = serde_json::from_str(&lines[0]).expect("prompt json");
+    let blocks = value
+        .pointer("/params/contentBlocks")
+        .and_then(Value::as_array)
+        .expect("contentBlocks array");
+    assert_eq!(
+        blocks,
+        &vec![
+            json!({"type": "text", "text": "look"}),
+            json!({"type": "image", "data": "AAAA", "mimeType": "image/png"}),
+            json!({"type": "image", "data": "iVBORw0KGgpmaXh0dXJl", "mimeType": "image/png"}),
+        ]
+    );
+
+    let refused = session
+        .turn(
+            TurnRequest::multimodal([ContentBlock::file_ref("notes.txt", None)]),
+            &mut recorder,
+        )
+        .await
+        .expect_err("file references are refused before send");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(!refused.prompt_dispatched);
+    assert_eq!(prompt_lines(&dir).len(), 1);
+    let _ = session.close().await;
+}
+
+#[tokio::test]
+async fn steer_splices_inbox_mid_turn_on_dsh() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "steer-active").await;
+    let session = Arc::new(session);
+    let turn_session = Arc::clone(&session);
+    let turn = tokio::spawn(async move {
+        let mut recorder = Recorder::default();
+        let outcome = turn_session
+            .turn(TurnRequest::agentic("first"), &mut recorder)
+            .await;
+        (outcome, recorder.frames())
+    });
+    wait_for_file(&dir.join("fixture-prompt-received")).await;
+    session
+        .steer("redirect".to_owned())
+        .await
+        .expect("steer delivered");
+    let (outcome, frames) = turn.await.expect("join turn");
+    assert_eq!(
+        outcome.expect("steered turn completes").stop,
+        StopReason::EndTurn
+    );
+    assert!(frames.contains(&TurnFrame::Text {
+        delta: "steered".to_owned()
+    }));
+    let prompts = prompt_lines(&dir);
+    assert_eq!(prompts.len(), 2);
+    let steer: Value = serde_json::from_str(&prompts[1]).expect("steer prompt json");
+    assert_eq!(
+        steer
+            .pointer("/params/contentBlocks/0/text")
+            .and_then(Value::as_str),
+        Some("redirect")
+    );
     let _ = session.close().await;
 }

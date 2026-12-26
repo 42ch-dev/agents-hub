@@ -11,12 +11,13 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
     InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
-    ResumeSessionResponse, SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
-    SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason, TextContent, ToolCallUpdate, ToolCallUpdateFields,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
+    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, SessionId,
+    SessionNotification, SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, TextContent,
+    ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::{Agent, Client, Result, Stdio};
 
@@ -53,6 +54,7 @@ struct Advertised {
     thought_config: bool,
     reject_thought: bool,
     system_prompt: bool,
+    image: bool,
 }
 
 fn session_config_options(
@@ -117,6 +119,7 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
                 advertised.thought_config = tokens.contains(&"thought-config");
                 advertised.reject_thought = tokens.contains(&"reject-thought-config");
                 advertised.system_prompt = tokens.contains(&"system-prompt");
+                advertised.image = tokens.contains(&"image");
                 Plan::Echo {
                     frames: 1,
                     bytes: 8,
@@ -238,6 +241,7 @@ struct State {
     plan: Plan,
     pending: Mutex<Option<agent_client_protocol::v1::Responder<PromptResponse>>>,
     pid_file: Option<PathBuf>,
+    prompts_file: Option<PathBuf>,
 }
 
 fn first_initialize_id() -> String {
@@ -290,6 +294,7 @@ fn handle_prompt(
     cx: ConnectionTo<Client>,
     state: Arc<State>,
 ) -> Result<()> {
+    record_request(&state.prompts_file, "session/prompt", &prompt);
     let session_id = prompt.session_id.clone();
     match state.plan {
         Plan::Echo { frames, bytes } => {
@@ -518,6 +523,7 @@ async fn run() -> Result<()> {
         plan,
         pending: Mutex::new(None),
         pid_file,
+        prompts_file: std::env::var_os("FIXTURE_PROMPTS_FILE").map(PathBuf::from),
     });
     let prompt_state = state.clone();
     let cancel_state = state.clone();
@@ -567,6 +573,7 @@ async fn run() -> Result<()> {
                 let capabilities = AgentCapabilities::new()
                     .load_session(advertised.load_session)
                     .session_capabilities(session_caps)
+                    .prompt_capabilities(PromptCapabilities::new().image(advertised.image))
                     .mcp_capabilities(
                         McpCapabilities::new()
                             .http(advertised.http)

@@ -18,11 +18,11 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     AcpDriver, AgentsHub, ApprovalDecision, ApprovalKind, Capabilities, CapabilitySupport,
-    CatalogBinding, CatalogSource, ClaudeDriver, CodexDriver, Driver, DriverId, DshDriver,
-    FrameSink, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection, OmpRpcDriver,
-    PermissionMode, PiRpcDriver, ProfileBinding, ProviderInfo, PureReasoningSupport, Refusal,
-    Refused, RuntimeRegistry, SandboxPolicy, Session, SessionOptions, SessionProfile, StopReason,
-    StructuredShotTask, Transport, TurnFrame, TurnRequest, classify, readonly_reason,
+    CatalogBinding, CatalogSource, ClaudeDriver, CodexDriver, ContentBlock, Driver, DriverId,
+    DshDriver, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection,
+    OmpRpcDriver, PermissionMode, PiRpcDriver, ProfileBinding, ProviderInfo, PureReasoningSupport,
+    Refusal, Refused, RuntimeRegistry, SandboxPolicy, Session, SessionOptions, SessionProfile,
+    StopReason, StructuredShotTask, Transport, TurnFrame, TurnRequest, classify, readonly_reason,
 };
 use agents_hub_dev::CodexCatalogDriver;
 use tempfile::TempDir;
@@ -4380,4 +4380,100 @@ async fn claude_driver_supports_model_selection_and_passes_model_flag() {
         .expect("--model flag passed to claude fixture");
     assert_eq!(args.get(idx + 1).copied(), Some("claude-sonnet-4-20250514"));
     session.close().await.expect("close claude session");
+}
+
+#[tokio::test]
+async fn multimodal_turn_wires_codex_user_inputs_and_refuses_file_refs() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo");
+    let _env = FixtureEnv::set(&fixture, "echo");
+    let session = open_hub_session(
+        &fixture,
+        SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
+    )
+    .await;
+    let image = fixture.home.join("shot.png");
+    fs::write(&image, b"\x89PNG\r\n\x1a\nfixture").expect("write image");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::multimodal([
+                ContentBlock::text("look"),
+                ContentBlock::image_base64("image/png", "AAAA"),
+                ContentBlock::image_path(image.to_string_lossy().into_owned()),
+            ]),
+            &mut recorder,
+        )
+        .await
+        .expect("multimodal codex turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let params: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.home.join("requests.turn-start")).expect("turn/start witness"),
+    )
+    .expect("turn/start params json");
+    assert_eq!(
+        params["input"],
+        serde_json::json!([
+            {"type": "text", "text": "look"},
+            {"type": "image", "url": "data:image/png;base64,AAAA"},
+            {"type": "localImage", "path": image.to_string_lossy()},
+        ])
+    );
+    let refused = session
+        .turn(
+            TurnRequest::multimodal([ContentBlock::file_ref("notes.txt", None)]),
+            &mut recorder,
+        )
+        .await
+        .expect_err("file references are refused before send");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(!refused.prompt_dispatched);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
+    assert_eq!(requests.matches("turn/start").count(), 1);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn steer_delivers_mid_turn_and_refuses_without_active_turn_on_codex() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("steer");
+    let _env = FixtureEnv::set(&fixture, "steer");
+    let session = open_hub_session(
+        &fixture,
+        SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
+    )
+    .await;
+    let refused = session
+        .steer("too early".to_owned())
+        .await
+        .expect_err("steer without an active turn is invalid");
+    assert_eq!(refused.code, Refusal::InvalidInput);
+    let session = Arc::new(session);
+    let recorder = Recorder::default();
+    let mut turn_recorder = recorder.clone();
+    let turn_session = Arc::clone(&session);
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(TurnRequest::agentic("first"), &mut turn_recorder)
+            .await
+    });
+    wait_for_text(&recorder, "ready").await;
+    session
+        .steer("redirect".to_owned())
+        .await
+        .expect("steer delivered");
+    let outcome = turn.await.expect("join turn").expect("steered turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    wait_for_text(&recorder, "steered").await;
+    let steer: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.home.join("requests.turn-steer")).expect("turn/steer witness"),
+    )
+    .expect("turn/steer params json");
+    assert_eq!(
+        steer["input"],
+        serde_json::json!([{"type": "text", "text": "redirect"}])
+    );
+    assert!(!steer["expectedTurnId"].as_str().unwrap_or("").is_empty());
+    assert!(!steer["threadId"].as_str().unwrap_or("").is_empty());
+    session.close().await.expect("close");
 }
