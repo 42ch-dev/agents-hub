@@ -148,7 +148,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "| { type: \"image_base64\"; mediaType: string; data: string }",
         "| { type: \"image_path\"; path: string }",
         "| { type: \"file_ref\"; path: string; mimeType?: string | null };",
-        "export type DiscoveryFailureReason = \"world_writable\" | \"foreign_owner\" | \"bad_shebang\" | \"not_executable\" | \"not_regular_file\" | \"unsupported_platform\" | \"untrusted_executable\" | \"probe_batches_failed\" | \"probe_timeout\" | \"probe_exited\" | \"probe_output_limit\" | \"probe_spawn_failed\" | \"probe_failed\";",
+        "export type DiscoveryFailureReason = \"untrusted_executable\" | \"probe_batches_failed\" | \"probe_timeout\" | \"probe_exited\" | \"probe_output_limit\" | \"probe_spawn_failed\" | \"probe_failed\";",
         "export type ApprovalKindView = \"tool_call\" | \"command_execution\" | \"file_change\" | \"permissions\" | \"user_input\" | \"other\";",
         "export type ApprovalDecisionView =",
         "| { kind: \"allow_once\" }",

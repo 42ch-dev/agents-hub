@@ -680,15 +680,6 @@ fn turn_request_view_accepts_multimodal_attachments_and_validates_shape() {
 fn discovery_failure_reasons_serialize_as_stable_categories() {
     use agents_hub_nshm::{DiscoveryFailureReason, DiscoveryFailureView};
     for (reason, wire) in [
-        (DiscoveryFailureReason::WorldWritable, "world_writable"),
-        (DiscoveryFailureReason::ForeignOwner, "foreign_owner"),
-        (DiscoveryFailureReason::BadShebang, "bad_shebang"),
-        (DiscoveryFailureReason::NotExecutable, "not_executable"),
-        (DiscoveryFailureReason::NotRegularFile, "not_regular_file"),
-        (
-            DiscoveryFailureReason::UnsupportedPlatform,
-            "unsupported_platform",
-        ),
         (
             DiscoveryFailureReason::UntrustedExecutable,
             "untrusted_executable",
@@ -1559,6 +1550,7 @@ fn acp_agent_spec_view_argv_is_optional_and_defaults_empty() {
     assert_eq!(built.argv, Some(vec!["--flag".to_owned()]));
 }
 
+#[cfg(all(feature = "acp", unix))]
 struct ApprovalControl {
     requests: std::cell::RefCell<Vec<serde_json::Value>>,
     post_threads: std::cell::RefCell<Vec<std::thread::ThreadId>>,
@@ -1566,6 +1558,7 @@ struct ApprovalControl {
     events: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
+#[cfg(all(feature = "acp", unix))]
 impl ApprovalControl {
     fn new() -> (std::rc::Rc<Self>, tokio::sync::mpsc::UnboundedReceiver<()>) {
         let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -1581,12 +1574,14 @@ impl ApprovalControl {
     }
 }
 
+#[cfg(all(feature = "acp", unix))]
 struct ApprovalCallback {
     host: JsonTestHost,
     mode: String,
     control: std::rc::Rc<ApprovalControl>,
 }
 
+#[cfg(all(feature = "acp", unix))]
 impl ApprovalCallback {
     fn handle(&self, mut call: nsh_core::element::JsCall) {
         if let Ok(args) = call.args(&self.host) {
@@ -1630,6 +1625,7 @@ impl ApprovalCallback {
     }
 }
 
+#[cfg(all(feature = "acp", unix))]
 impl nsh_core::element::CallbackHandle for ApprovalCallback {
     fn call_now(&self, call: nsh_core::element::JsCall) {
         self.handle(call);
@@ -1644,6 +1640,7 @@ struct JsonTestHost {
     values: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
     frames: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
     post_threads: std::rc::Rc<std::cell::RefCell<Vec<std::thread::ThreadId>>>,
+    #[cfg(all(feature = "acp", unix))]
     approval: Option<std::rc::Rc<ApprovalControl>>,
 }
 
@@ -1653,10 +1650,12 @@ impl JsonTestHost {
             values: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             frames: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             post_threads: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            #[cfg(all(feature = "acp", unix))]
             approval: None,
         }
     }
 
+    #[cfg(all(feature = "acp", unix))]
     fn with_approval(approval: std::rc::Rc<ApprovalControl>) -> Self {
         Self {
             values: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -1813,6 +1812,8 @@ impl nsh_core::element::JsHost for JsonTestHost {
         &self,
         v: nsh_core::element::JsRaw,
     ) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
+        let _ = v;
+        #[cfg(all(feature = "acp", unix))]
         if let Some(mode) = self
             .get(v)
             .get("__approval")

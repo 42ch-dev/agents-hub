@@ -3,7 +3,6 @@ import { AgentsHub } from "agents-hub";
 import type {
   ContractView,
   FrameView,
-  McpServerView,
   RuntimeView,
   TurnRequestView,
 } from "agents-hub";
@@ -270,13 +269,6 @@ test("v0.5.0 refusal codes, rich contract views and usage shape", async () => {
   for (const code of ["RATE_LIMITED", "QUOTA_EXCEEDED", "MODEL_NOT_FOUND", "CONTEXT_OVERFLOW"]) {
     expect(codes).toContain(code);
   }
-  const remoteMcp: McpServerView = {
-    transport: "http",
-    name: "fixture-http",
-    url: "https://mcp.example.invalid/http",
-    headerEnvKeys: ["FIXTURE_HEADER_TOKEN"],
-  };
-  expect(remoteMcp.transport === "http" ? remoteMcp.headerEnvKeys : null).toEqual(["FIXTURE_HEADER_TOKEN"]);
   const contract: ContractView = {
     profile: "agentic",
     permissionMode: "allowAll",

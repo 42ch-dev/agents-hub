@@ -570,25 +570,7 @@ impl From<AcpAgentSpecView> for AcpAgentSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
 #[non_exhaustive]
 pub enum DiscoveryFailureReason {
-    /// The executable is writable by any user.
-    #[prop(rename = "world_writable")]
-    WorldWritable,
-    /// The executable is owned by a foreign user.
-    #[prop(rename = "foreign_owner")]
-    ForeignOwner,
-    /// A shebang line is empty, too long, non-UTF-8, relative or too deep.
-    #[prop(rename = "bad_shebang")]
-    BadShebang,
-    /// The executable has no execute permission bit.
-    #[prop(rename = "not_executable")]
-    NotExecutable,
-    /// The candidate is not a regular file.
-    #[prop(rename = "not_regular_file")]
-    NotRegularFile,
-    /// The platform has no executable trust rules.
-    #[prop(rename = "unsupported_platform")]
-    UnsupportedPlatform,
-    /// The candidate failed executable trust checks for another reason.
+    /// The candidate failed executable trust checks.
     #[prop(rename = "untrusted_executable")]
     UntrustedExecutable,
     /// Every discovery probe batch failed.
@@ -623,23 +605,9 @@ pub struct DiscoveryFailureView {
 }
 
 /// Maps a kernel untrusted-file detail string to a stable category without echoing it.
-pub(crate) fn untrusted_failure_reason(detail: &str) -> DiscoveryFailureReason {
-    let detail = detail.to_ascii_lowercase();
-    if detail.contains("world writable") {
-        DiscoveryFailureReason::WorldWritable
-    } else if detail.contains("foreign owner") {
-        DiscoveryFailureReason::ForeignOwner
-    } else if detail.contains("shebang") {
-        DiscoveryFailureReason::BadShebang
-    } else if detail.contains("not executable") {
-        DiscoveryFailureReason::NotExecutable
-    } else if detail.contains("not a regular file") {
-        DiscoveryFailureReason::NotRegularFile
-    } else if detail.contains("unsupported executable trust") {
-        DiscoveryFailureReason::UnsupportedPlatform
-    } else {
-        DiscoveryFailureReason::UntrustedExecutable
-    }
+/// The kernel only reports a generic untrusted detail, so every untrusted file maps to one category.
+pub(crate) fn untrusted_failure_reason(_detail: &str) -> DiscoveryFailureReason {
+    DiscoveryFailureReason::UntrustedExecutable
 }
 
 /// Maps a kernel probe-failure detail string to a stable category without echoing it.
@@ -1159,6 +1127,7 @@ impl From<ApprovalRequest> for ApprovalRequestView {
 
 /// Result of an approval callback: a decision or a promise settling to one.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ApprovalAnswer(pub ApprovalDecisionView);
 
 impl CallbackRet for ApprovalAnswer {
@@ -2513,29 +2482,16 @@ mod tests {
 
     #[test]
     fn discovery_failure_reasons_map_details_to_stable_categories() {
-        for (detail, expected) in [
-            (
-                "/private/bin/tool is world writable",
-                DiscoveryFailureReason::WorldWritable,
-            ),
-            ("foreign owner", DiscoveryFailureReason::ForeignOwner),
-            ("empty shebang", DiscoveryFailureReason::BadShebang),
-            (
-                "shebang interpreter chain exceeds four files",
-                DiscoveryFailureReason::BadShebang,
-            ),
-            ("not executable", DiscoveryFailureReason::NotExecutable),
-            ("not a regular file", DiscoveryFailureReason::NotRegularFile),
-            (
-                "unsupported executable trust on non-Unix platforms",
-                DiscoveryFailureReason::UnsupportedPlatform,
-            ),
-            (
-                "/private/bin/tool is not a trusted executable",
-                DiscoveryFailureReason::UntrustedExecutable,
-            ),
+        for detail in [
+            "/private/bin/tool is not a trusted executable",
+            "world writable",
+            "empty shebang",
         ] {
-            assert_eq!(untrusted_failure_reason(detail), expected, "{detail}");
+            assert_eq!(
+                untrusted_failure_reason(detail),
+                DiscoveryFailureReason::UntrustedExecutable,
+                "{detail}"
+            );
         }
         for (detail, expected) in [
             (

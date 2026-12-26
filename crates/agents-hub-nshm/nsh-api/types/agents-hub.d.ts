@@ -188,7 +188,7 @@ export interface DestinationView {
 }
 
 /** Stable sanitized category for a discovery failure reason. */
-export type DiscoveryFailureReason = "world_writable" | "foreign_owner" | "bad_shebang" | "not_executable" | "not_regular_file" | "unsupported_platform" | "untrusted_executable" | "probe_batches_failed" | "probe_timeout" | "probe_exited" | "probe_output_limit" | "probe_spawn_failed" | "probe_failed";
+export type DiscoveryFailureReason = "untrusted_executable" | "probe_batches_failed" | "probe_timeout" | "probe_exited" | "probe_output_limit" | "probe_spawn_failed" | "probe_failed";
 
 /** One sanitized discovery failure reason category keyed by manifest entry id. */
 export interface DiscoveryFailureView {

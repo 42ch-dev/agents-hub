@@ -297,3 +297,7 @@ refusal:
   HANDLE_CLOSED: "运行时句柄已关闭。"
   HOST_AUTH_UNAVAILABLE: "主机运行时认证不可用；请在主机自身配置中登录或配置凭据。"
   INTERNAL: "发生内部错误。"
+  RATE_LIMITED: "上游提供方对请求进行了限流。"
+  QUOTA_EXCEEDED: "上游提供方配额已用尽。"
+  MODEL_NOT_FOUND: "未找到所请求的模型。"
+  CONTEXT_OVERFLOW: "请求超出模型上下文窗口。"
