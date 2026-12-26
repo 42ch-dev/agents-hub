@@ -1,9 +1,12 @@
 //! Cross-platform detached command construction.
 
-use std::ffi::{OsStr, OsString};
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(any(windows, test))]
 use crate::refusal::{Refusal, Refused};
 
 /// How a child's standard streams are wired.
@@ -88,6 +91,7 @@ pub fn detached_command(program: &Path) -> Command {
     Command::new(program)
 }
 
+#[cfg(any(windows, test))]
 fn is_batch_program(program: &Path) -> bool {
     program
         .extension()
@@ -100,12 +104,17 @@ fn is_batch_program(program: &Path) -> bool {
 /// Rejects `.cmd`/`.bat` programs whose argv contains `cmd.exe` metacharacters or quoting hazards.
 ///
 /// The refusal never echoes the offending argument so diagnostics stay secret-free.
-pub(crate) fn validate_batch_argv(program: &Path, args: &[OsString]) -> Result<(), Refused> {
+#[cfg(any(windows, test))]
+pub(crate) fn validate_batch_argv<I, S>(program: &Path, args: I) -> Result<(), Refused>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     if !is_batch_program(program) {
         return Ok(());
     }
-    let unsafe_argument = args.iter().any(|argument| {
-        argument.to_string_lossy().chars().any(|ch| {
+    let unsafe_argument = args.into_iter().any(|argument| {
+        argument.as_ref().to_string_lossy().chars().any(|ch| {
             matches!(
                 ch,
                 '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\r' | '\n'
@@ -133,12 +142,12 @@ mod tests {
     fn batch_programs_accept_simple_arguments() {
         for program in ["tool.cmd", "tool.bat", "TOOL.CMD"] {
             assert!(
-                validate_batch_argv(Path::new(program), &args(&["--mode", "acp", "a=b", "/c"]))
+                validate_batch_argv(Path::new(program), args(&["--mode", "acp", "a=b", "/c"]))
                     .is_ok(),
                 "{program}"
             );
             assert!(
-                validate_batch_argv(Path::new(program), &[]).is_ok(),
+                validate_batch_argv(Path::new(program), args(&[])).is_ok(),
                 "{program}"
             );
         }
@@ -149,7 +158,7 @@ mod tests {
         for hazard in [
             "a&b", "a|b", "a<b", "a>b", "a^b", "%PATH%", "!x!", "a\"b", "line\r", "line\n",
         ] {
-            let error = validate_batch_argv(Path::new("tool.cmd"), &args(&["--mode", hazard]))
+            let error = validate_batch_argv(Path::new("tool.cmd"), args(&["--mode", hazard]))
                 .expect_err(hazard);
             assert_eq!(error.code, Refusal::InvalidInput, "{hazard}");
             assert!(!error.message.contains(hazard), "{hazard}");

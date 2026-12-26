@@ -332,7 +332,9 @@ mod windows_acl {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
@@ -349,6 +351,9 @@ mod windows_acl {
     const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
     const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
     const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 11;
+    // Well-known NT SERVICE\TrustedInstaller service SID (S-1-5-80-...).
+    const TRUSTED_INSTALLER_SID: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
     // Access mask bits that let a trustee modify, replace or delete the file.
     const WRITE_ACCESS_MASK: u32 = 0x0000_0002 // FILE_WRITE_DATA
         | 0x0000_0004 // FILE_APPEND_DATA
@@ -470,6 +475,30 @@ mod windows_acl {
         OwnedSid::copy_from(buffer.as_mut_ptr().cast::<c_void>())
     }
 
+    fn service_sid(text: &str) -> Result<OwnedSid, String> {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sid: PSID = ptr::null_mut();
+        // SAFETY: wide is NUL-terminated and sid receives a LocalAlloc'd SID on success.
+        if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) } == 0 || sid.is_null() {
+            return Err("cannot resolve service sid".to_owned());
+        }
+        struct LocalSid(PSID);
+
+        impl Drop for LocalSid {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: ConvertStringSidToSidW allocates the SID with LocalAlloc.
+                    unsafe {
+                        LocalFree(self.0);
+                    }
+                }
+            }
+        }
+
+        let sid = LocalSid(sid);
+        OwnedSid::copy_from(sid.0)
+    }
+
     fn ace_sid_and_mask(ace: *const c_void) -> Result<Option<(PSID, u32)>, String> {
         // SAFETY: GetAce returned a pointer to a complete ACE inside the ACL.
         let header = unsafe { &*ace.cast::<ACE_HEADER>() };
@@ -570,7 +599,8 @@ mod windows_acl {
         let current = current_user_sid()?;
         let system = well_known_sid(WinLocalSystemSid)?;
         let admins = well_known_sid(WinBuiltinAdministratorsSid)?;
-        let trusted_owners = [&current, &system, &admins];
+        let trusted_installer = service_sid(TRUSTED_INSTALLER_SID)?;
+        let trusted_owners = [&current, &system, &admins, &trusted_installer];
         // SAFETY: every SID is a valid owned copy alive for this comparison.
         if !trusted_owners
             .iter()
@@ -591,7 +621,7 @@ mod windows_acl {
         {
             return Err("cannot read file dacl".to_owned());
         }
-        let trusted_sids = [&owner, &current, &system, &admins];
+        let trusted_sids = [&owner, &current, &system, &admins, &trusted_installer];
         for index in 0..info.AceCount {
             let mut ace: *mut c_void = ptr::null_mut();
             // SAFETY: index is below AceCount and ace receives an ACL entry pointer.
@@ -613,6 +643,32 @@ mod windows_acl {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+
+        #[test]
+        fn trusted_installer_service_sid_round_trips() {
+            let sid = service_sid(TRUSTED_INSTALLER_SID).expect("trusted installer sid");
+            let mut text = ptr::null_mut();
+            // SAFETY: sid is a valid SID and text receives a LocalAlloc'd string on success.
+            if unsafe { ConvertSidToStringSidW(sid.as_ptr(), &mut text) } == 0 || text.is_null() {
+                panic!("cannot format trusted installer sid");
+            }
+            // SAFETY: text is a NUL-terminated wide string allocated by the OS.
+            let len = unsafe { (0..).take_while(|&index| *text.add(index) != 0).count() };
+            // SAFETY: text holds len initialized u16 values before it is freed.
+            let formatted =
+                unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(text, len)) };
+            // SAFETY: text was allocated by ConvertSidToStringSidW with LocalAlloc.
+            unsafe {
+                LocalFree(text.cast());
+            }
+            assert_eq!(formatted, TRUSTED_INSTALLER_SID);
+        }
     }
 }
 
