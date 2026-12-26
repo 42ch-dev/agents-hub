@@ -1596,8 +1596,11 @@ async fn advertised_load_session_grants_resume_and_mcp_capabilities() {
 #[tokio::test]
 async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
     let harness = Harness::new("caps load-session http sse").await;
-    let _env = HostEnv::set(&[("MCP_EXTRA_VALUE", "wire-value")]);
-    let _absent = HostEnv::remove(&["MCP_ABSENT_VALUE"]);
+    let _env = HostEnv::set(&[
+        ("MCP_EXTRA_VALUE", "wire-value"),
+        ("MCP_HEADER_VALUE", "header-secret"),
+    ]);
+    let _absent = HostEnv::remove(&["MCP_ABSENT_VALUE", "MCP_ABSENT_HEADER"]);
     let options = harness
         .options(PermissionMode::DenyAll)
         .with_mcp_servers(vec![
@@ -1613,15 +1616,24 @@ async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
                 "remote-http".to_owned(),
                 McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: vec![
+                        "MCP_HEADER_VALUE".to_owned(),
+                        "MCP_ABSENT_HEADER".to_owned(),
+                    ],
                 },
             ),
             McpServer::new(
                 "remote-sse".to_owned(),
                 McpTransport::Sse {
                     url: "https://fixture.invalid/sse".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             ),
         ]);
+    assert!(
+        !format!("{options:?}").contains("header-secret"),
+        "header env value leaked into SessionOptions debug"
+    );
     let session = harness
         .driver
         .open(&harness.runtime, &harness.registry, options)
@@ -1653,10 +1665,42 @@ async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
     assert_eq!(servers[1]["name"], "remote-http");
     assert_eq!(servers[1]["type"], "http");
     assert_eq!(servers[1]["url"], "https://fixture.invalid/mcp");
+    assert_eq!(
+        servers[1]["headers"],
+        serde_json::json!([{"name": "MCP-HEADER-VALUE", "value": "header-secret"}])
+    );
     assert_eq!(servers[2]["name"], "remote-sse");
     assert_eq!(servers[2]["type"], "sse");
     assert_eq!(servers[2]["url"], "https://fixture.invalid/sse");
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn invalid_mcp_header_env_value_is_refused_without_echo() {
+    let harness = Harness::new("caps load-session http").await;
+    let _env = HostEnv::set(&[("MCP_BAD_HEADER", "bad\nsentinel-header-value")]);
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_mcp_servers(vec![McpServer::new(
+                    "remote-http".to_owned(),
+                    McpTransport::Http {
+                        url: "https://fixture.invalid/mcp".to_owned(),
+                        header_env_keys: vec!["MCP_BAD_HEADER".to_owned()],
+                    },
+                )]),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("control characters in header env value must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!error.message.contains("sentinel-header-value"));
+    assert!(!error.message.contains("MCP_BAD_HEADER"));
+    assert!(harness.read_requests().is_empty());
 }
 
 #[tokio::test]
@@ -1678,6 +1722,7 @@ async fn resume_sends_session_load_with_token_cwd_and_mcp_servers() {
                 "remote-http".to_owned(),
                 McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             ),
         ]);
@@ -1762,6 +1807,7 @@ async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
         "remote-sse".to_owned(),
         McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
+            header_env_keys: Vec::new(),
         },
     );
     let error = harness
@@ -1785,6 +1831,7 @@ async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
             "http",
             McpTransport::Http {
                 url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: Vec::new(),
             },
         ),
         ("sse", sse.transport.clone()),
@@ -1941,7 +1988,7 @@ async fn multi_binding_dsh_fallback_and_explicit_acp_binding_launch_acp_args() {
 async fn model_selection_sets_advertised_config_option_and_refuses_when_absent() {
     let harness = Harness::new("caps model-config").await;
     assert!(harness.driver.supports_model_selection());
-    assert!(!harness.driver.supports_model_provider());
+    assert!(harness.driver.supports_model_provider());
 
     let session = harness
         .driver
@@ -2119,15 +2166,18 @@ async fn session_set_model_switches_config_option_and_rejects_invalid_paths() {
         "fixture-model-a"
     );
 
+    session
+        .set_model(ModelSelection::new("fixture-model-b").with_provider(Some("openai".to_owned())))
+        .await
+        .expect("catalog provider metadata is accepted");
     assert_eq!(
         session
-            .set_model(
-                ModelSelection::new("fixture-model-b").with_provider(Some("openai".to_owned()))
-            )
+            .current_model()
             .await
-            .expect_err("provider override must refuse")
-            .code,
-        Refusal::Unsupported
+            .expect("current model")
+            .expect("updated current model")
+            .model_id,
+        "fixture-model-b"
     );
     assert_eq!(
         session
@@ -2751,6 +2801,7 @@ async fn session_resume_uses_advertised_resume_and_sanitizes_rejection() {
                     "remote-http".to_owned(),
                     McpTransport::Http {
                         url: "https://fixture.invalid/mcp".to_owned(),
+                        header_env_keys: Vec::new(),
                     },
                 )]),
         )
@@ -2858,6 +2909,7 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
                 "Bad".to_owned(),
                 McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),
@@ -2898,6 +2950,7 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
                 "remote-http".to_owned(),
                 McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         )
@@ -2970,6 +3023,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                 "Bad".to_owned(),
                 McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),
@@ -2990,6 +3044,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                 "remote".to_owned(),
                 McpTransport::Http {
                     url: "https://user:secret@fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),

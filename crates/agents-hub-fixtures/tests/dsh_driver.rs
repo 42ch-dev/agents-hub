@@ -1948,6 +1948,7 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
                 "Bad".to_owned(),
                 McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),
@@ -1993,6 +1994,7 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
                 "remote".to_owned(),
                 McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             ),
         ),

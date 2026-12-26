@@ -528,7 +528,9 @@ impl From<SessionProfile> for String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ModelSelection {
-    /// Provider identifier; the runtime default applies when absent.
+    /// Provider identifier; the runtime default applies when absent. Pi-RPC
+    /// requires an explicit provider, while ACP accepts it as catalog-selection
+    /// metadata and routes by the exact `model_id` value.
     pub provider: Option<String>,
     /// Exact model identifier.
     pub model_id: String,
@@ -589,10 +591,40 @@ pub enum McpTransport {
         args: Vec<String>,
         env_keys: Vec<String>,
     },
-    /// A remote MCP endpoint.
-    Http { url: String },
+    /// A remote MCP endpoint. `header_env_keys` names hub-process environment
+    /// variables whose values are sent as HTTP headers at spawn; each variable
+    /// name becomes the header name with `_` replaced by `-`. The transport
+    /// carries only variable names, never plaintext values.
+    Http {
+        url: String,
+        header_env_keys: Vec<String>,
+    },
     /// A remote MCP endpoint over SSE.
-    Sse { url: String },
+    Sse {
+        url: String,
+        header_env_keys: Vec<String>,
+    },
+}
+
+pub(crate) fn mcp_header_name(env_key: &str) -> String {
+    env_key.replace('_', "-")
+}
+
+pub(crate) fn resolve_mcp_headers(env_keys: &[String]) -> Result<Vec<(String, String)>, Refused> {
+    let mut headers = Vec::new();
+    for key in env_keys {
+        let Ok(value) = std::env::var(key) else {
+            continue;
+        };
+        if value.is_empty() || !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "MCP header environment value is invalid",
+            ));
+        }
+        headers.push((mcp_header_name(key), value));
+    }
+    Ok(headers)
 }
 
 /// One MCP server requested for an agentic session.
@@ -2584,6 +2616,10 @@ pub trait Session: Send + Sync {
         Ok(None)
     }
     /// Switches the model of an open session in place.
+    ///
+    /// ACP switches by exact `model_id` and treats `provider` as optional
+    /// catalog-selection metadata; Pi-RPC requires `provider` alongside
+    /// `model_id`. Other drivers return `UNSUPPORTED`.
     ///
     /// # Errors
     ///

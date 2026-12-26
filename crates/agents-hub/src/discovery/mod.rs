@@ -48,6 +48,58 @@ impl DiscoveryReport {
             candidates,
         }
     }
+
+    /// Merges alias verdicts per manifest entry and groups them into buckets.
+    #[must_use]
+    pub fn classify(&self, manifest: &Manifest) -> DiscoveryClassification {
+        let verdicts = crate::adaptation::collapse_verdicts(manifest, &self.candidates);
+        let mut entries = Vec::with_capacity(manifest.entries.len());
+        let mut verified = Vec::new();
+        let mut seen_handles = BTreeSet::new();
+        let mut not_installed = Vec::new();
+        let mut probe_failed = Vec::new();
+        let mut untrusted = Vec::new();
+        for entry in &manifest.entries {
+            let discovered = verdicts
+                .get(&entry.id)
+                .cloned()
+                .unwrap_or(Discovered::NotInstalled);
+            match &discovered {
+                Discovered::Verified(handle) => {
+                    if seen_handles.insert(handle.as_str().to_owned()) {
+                        verified.push((entry.id.clone(), handle.clone()));
+                    }
+                }
+                Discovered::NotInstalled => not_installed.push(entry.id.clone()),
+                Discovered::ProbeFailed(_) => probe_failed.push(entry.id.clone()),
+                Discovered::UntrustedFile(_) => untrusted.push(entry.id.clone()),
+            }
+            entries.push((entry.id.clone(), discovered));
+        }
+        DiscoveryClassification {
+            entries,
+            verified,
+            not_installed,
+            probe_failed,
+            untrusted,
+        }
+    }
+}
+
+/// Merged, deduplicated discovery verdicts in manifest entry order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DiscoveryClassification {
+    /// One merged verdict per manifest entry id.
+    pub entries: Vec<(String, Discovered)>,
+    /// Verified `(entry id, handle)` pairs, deduplicated by handle.
+    pub verified: Vec<(String, RuntimeHandle)>,
+    /// Canonical manifest entry ids not installed.
+    pub not_installed: Vec<String>,
+    /// Canonical manifest entry ids whose probe failed.
+    pub probe_failed: Vec<String>,
+    /// Canonical manifest entry ids whose executable failed trust checks.
+    pub untrusted: Vec<String>,
 }
 
 /// Options that control how one discovery run resolves runtimes.

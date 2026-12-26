@@ -373,12 +373,14 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
         converted[1].transport,
         agents_hub::McpTransport::Http {
             url: "https://fixture.invalid/mcp".into(),
+            header_env_keys: Vec::new(),
         }
     );
     assert_eq!(
         converted[2].transport,
         agents_hub::McpTransport::Sse {
             url: "https://fixture.invalid/sse".into(),
+            header_env_keys: Vec::new(),
         }
     );
     for (label, server, expected) in [

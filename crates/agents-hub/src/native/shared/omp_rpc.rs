@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc};
@@ -1110,41 +1110,11 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
-async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, ()> {
-    let mut line = Vec::new();
-    loop {
-        let buffer = reader.fill_buf().await.map_err(|_| ())?;
-        if buffer.is_empty() {
-            if line.is_empty() {
-                return Ok(None);
-            }
-            return Err(());
-        }
-        if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-            line.extend_from_slice(&buffer[..position]);
-            reader.consume(position + 1);
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if line.len() > MAX_LINE_BYTES {
-                return Err(());
-            }
-            return Ok(Some(line));
-        }
-        let available = buffer.len();
-        if line.len() + available > MAX_LINE_BYTES {
-            return Err(());
-        }
-        line.extend_from_slice(buffer);
-        reader.consume(available);
-    }
-}
-
 async fn read_frames(stdout: ChildStdout, sender: mpsc::Sender<FrameEvent>) {
     let mut reader = BufReader::new(stdout);
     let mut assembler = FrameAssembler::default();
     loop {
-        match read_line_limited(&mut reader).await {
+        match crate::driver_io::read_line_limited(&mut reader, MAX_LINE_BYTES).await {
             Ok(None) => {
                 let _ = sender.send(FrameEvent::Closed).await;
                 break;
@@ -1824,21 +1794,12 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
 }
 
 fn create_run_dir() -> Result<PathBuf, Refused> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    for _ in 0..100 {
-        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        let run_dir = base.join(format!("omp-run-{}-{nonce}", std::process::id()));
-        match crate::catalog::create_private_dir(&run_dir) {
-            Ok(()) => return Ok(run_dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
-        }
-    }
-    Err(refused(
-        Refusal::SpawnFailed,
-        "omp RPC private run directory cannot be created",
-    ))
+    crate::driver_io::create_private_temp_dir("omp-run").map_err(|_| {
+        refused(
+            Refusal::SpawnFailed,
+            "omp RPC private run directory cannot be created",
+        )
+    })
 }
 
 /// A live supervised `omp --mode rpc` session.

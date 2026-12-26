@@ -6,6 +6,7 @@ use crate::refusal::{Refusal, Refused};
 use crate::supervise::env::reserved_env_key;
 
 const MAX_RESUME_BYTES: usize = 512;
+const MAX_PROGRAM_BYTES: usize = 1024;
 const MAX_MCP_SERVERS: usize = 16;
 const MAX_MCP_ARGS: usize = 64;
 const MAX_MCP_ARG_BYTES: usize = 4096;
@@ -140,7 +141,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 
 pub(crate) fn valid_program(program: &str) -> bool {
     if program.is_empty()
-        || program.len() > 256
+        || program.len() > MAX_PROGRAM_BYTES
         || program == "."
         || program == ".."
         || program.contains('\0')
@@ -207,7 +208,7 @@ pub(crate) fn validate_acp_agent_spec(
     if !valid_program(&spec.program) {
         return Err(invalid_input(
             &spec.id,
-            "program must be a bare name or a trusted absolute file of at most 256 bytes",
+            "program must be a bare name or a trusted absolute file of at most 1024 bytes",
         ));
     }
     if !trusted_absolute_program(&spec.program) {
@@ -314,10 +315,54 @@ fn validate_mcp_transport(server: &McpServer) -> Result<(), Refused> {
             args,
             env_keys,
         } => validate_mcp_stdio(&server.name, command, args, env_keys),
-        McpTransport::Http { url } | McpTransport::Sse { url } => {
-            validate_mcp_url(&server.name, url)
+        McpTransport::Http {
+            url,
+            header_env_keys,
+        }
+        | McpTransport::Sse {
+            url,
+            header_env_keys,
+        } => {
+            validate_mcp_url(&server.name, url)?;
+            validate_header_env_keys(&server.name, header_env_keys)
         }
     }
+}
+
+fn validate_header_env_keys(name: &str, keys: &[String]) -> Result<(), Refused> {
+    if keys.len() > MAX_MCP_ENV_KEYS {
+        return Err(invalid_input(
+            name,
+            "header_env_keys must contain at most 32 entries",
+        ));
+    }
+    for (index, key) in keys.iter().enumerate() {
+        if !valid_env_key(key) {
+            return Err(invalid_input(
+                name,
+                "header_env_keys entries must match [A-Z_][A-Z0-9_]* and be at most 128 bytes",
+            ));
+        }
+        if key.starts_with('_') || key.ends_with('_') {
+            return Err(invalid_input(
+                name,
+                "header_env_keys entries must not start or end with an underscore",
+            ));
+        }
+        if keys[..index].contains(key) {
+            return Err(invalid_input(
+                name,
+                "header_env_keys must not contain duplicate names",
+            ));
+        }
+        if reserved_env_key(key) {
+            return Err(invalid_input(
+                name,
+                "header_env_keys must not name loader, fixture, or base host variables",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_mcp_stdio(
@@ -329,7 +374,7 @@ fn validate_mcp_stdio(
     if !valid_program(program) {
         return Err(invalid_input(
             name,
-            "program must be a bare name or a trusted absolute file of at most 256 bytes",
+            "program must be a bare name or a trusted absolute file of at most 1024 bytes",
         ));
     }
     if !trusted_absolute_program(program) {

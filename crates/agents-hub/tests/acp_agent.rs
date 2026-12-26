@@ -195,7 +195,7 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
     push("backslash bare program", |spec| {
         spec.program = "bin\\tool".to_owned()
     });
-    push("long program", |spec| spec.program = "p".repeat(257));
+    push("long program", |spec| spec.program = "p".repeat(1025));
     push("nul in argv", |spec| {
         spec.argv = vec!["bad\0argv-marker".to_owned()]
     });

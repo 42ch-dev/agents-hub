@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
-use crate::discovery::{Discovered, Discovery, DiscoveryOptions, DiscoveryReport, ProbeEnv};
+use crate::discovery::{
+    Discovered, Discovery, DiscoveryClassification, DiscoveryOptions, DiscoveryReport, ProbeEnv,
+};
 use crate::handles::{
     HostAuthStates, RuntimeHandle, RuntimeRegistry, VerifiedBinding, VerifiedCatalogBinding,
     VerifiedRuntime,
@@ -175,6 +177,19 @@ impl AgentsHub {
         let manifest = self.manifest()?;
         let env = ProbeEnv::current();
         Ok(Discovery::run_with_options(&manifest, &env, &self.registry, &options).await)
+    }
+
+    /// Runs discovery and returns merged, deduplicated classification buckets.
+    ///
+    /// # Errors
+    /// Returns `INTERNAL` when the built-in manifest is invalid.
+    pub async fn discover_classified(
+        &self,
+        env: &ProbeEnv,
+    ) -> Result<DiscoveryClassification, Refused> {
+        let manifest = self.manifest()?;
+        let report = Discovery::run(&manifest, env, &self.registry).await;
+        Ok(report.classify(&manifest))
     }
 
     /// Registers a custom ACP agent subprocess after validation and trust checks.

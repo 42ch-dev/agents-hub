@@ -902,7 +902,10 @@ async fn between_turns_cancel_is_invalid_input() {
 #[tokio::test]
 async fn resume_and_mcp_config_map_to_cli_argv() {
     let _lock = lock_env();
-    let _host_env = HostEnv::set(&[("MCP_FIXTURE_VALUE", "sentinel-mcp-value")]);
+    let _host_env = HostEnv::set(&[
+        ("MCP_FIXTURE_VALUE", "sentinel-mcp-value"),
+        ("MCP_HEADER_VALUE", "sentinel-header-value"),
+    ]);
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -929,12 +932,14 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
                         "remote-http".to_owned(),
                         McpTransport::Http {
                             url: "https://http.example.test/mcp".to_owned(),
+                            header_env_keys: vec!["MCP_HEADER_VALUE".to_owned()],
                         },
                     ),
                     McpServer::new(
                         "remote-sse".to_owned(),
                         McpTransport::Sse {
                             url: "https://sse.example.test/mcp".to_owned(),
+                            header_env_keys: vec!["MCP_ABSENT_HEADER".to_owned()],
                         },
                     ),
                 ]),
@@ -957,6 +962,14 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
     assert!(
         !args_text.contains("sentinel-mcp-value"),
         "resolved MCP env value leaked into argv"
+    );
+    assert!(
+        !args_text.contains("sentinel-header-value"),
+        "resolved MCP header value leaked into argv"
+    );
+    assert!(
+        !args_text.contains("MCP_HEADER_VALUE"),
+        "MCP header env key leaked into argv"
     );
     assert!(
         !args_text.contains("MCP_FIXTURE_VALUE"),
@@ -1005,7 +1018,8 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
                 },
                 "remote-http": {
                     "type": "http",
-                    "url": "https://http.example.test/mcp"
+                    "url": "https://http.example.test/mcp",
+                    "headers": {"MCP-HEADER-VALUE": "sentinel-header-value"}
                 },
                 "remote-sse": {
                     "type": "sse",
@@ -1127,6 +1141,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                 "Bad".to_owned(),
                 McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),
@@ -1158,6 +1173,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                 "remote".to_owned(),
                 McpTransport::Http {
                     url: "https://user:secret@example.test/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),

@@ -1269,7 +1269,7 @@ fn assert_invalid(server: &McpServer, label: &str, forbidden: &[&str]) {
 #[test]
 fn mcp_server_validation_accepts_valid_transports_and_limits() {
     let max_name = "a".repeat(64);
-    let max_program = "p".repeat(256);
+    let max_program = "p".repeat(1024);
     let args: Vec<String> = (0..64).map(|_| "arg".to_owned()).collect();
     let env_keys: Vec<String> = (0..32).map(|index| format!("VAR_{index}")).collect();
     let stdio = McpServer::new(
@@ -1291,6 +1291,7 @@ fn mcp_server_validation_accepts_valid_transports_and_limits() {
             "http-server".to_owned(),
             McpTransport::Http {
                 url: url.to_owned(),
+                header_env_keys: Vec::new(),
             },
         ))
         .expect("valid http url");
@@ -1298,9 +1299,42 @@ fn mcp_server_validation_accepts_valid_transports_and_limits() {
             "sse-server".to_owned(),
             McpTransport::Sse {
                 url: url.to_owned(),
+                header_env_keys: Vec::new(),
             },
         ))
         .expect("valid sse url");
+    }
+    for transport in [
+        McpTransport::Http {
+            url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: vec!["MCP_AUTH_TOKEN".to_owned()],
+        },
+        McpTransport::Sse {
+            url: "https://fixture.invalid/sse".to_owned(),
+            header_env_keys: vec!["MCP_AUTH_TOKEN".to_owned()],
+        },
+    ] {
+        validate_mcp_server(&McpServer::new("header-server".to_owned(), transport))
+            .expect("valid header env key");
+    }
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        validate_mcp_server(&mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]))
+            .expect("proxy and CA env keys are allowed");
+        validate_mcp_server(&McpServer::new(
+            "proxy-header".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec![key.to_owned()],
+            },
+        ))
+        .expect("proxy env key may be named as a header source");
     }
     let max_arg = "a".repeat(4096);
     validate_mcp_server(&mcp_stdio(
@@ -1325,6 +1359,7 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
             name.to_owned(),
             McpTransport::Http {
                 url: "https://fixture.invalid/mcp".into(),
+                header_env_keys: Vec::new(),
             },
         );
         assert_invalid(&server, label, &[name]);
@@ -1349,7 +1384,7 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
             "traversal absolute program",
             "/usr/bin/../bin/env".to_owned(),
         ),
-        ("long program", "p".repeat(257)),
+        ("long program", "p".repeat(1025)),
         ("nul program", "bad\0program-marker".to_owned()),
     ] {
         let server = mcp_stdio(&program, Vec::new(), Vec::new());
@@ -1387,7 +1422,6 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         "PATH",
         "HOME",
         "XDG_CONFIG_HOME",
-        "HTTPS_PROXY",
         "CODEX_HOME",
         "FIXTURE_PLAN",
         "LD_PRELOAD",
@@ -1407,7 +1441,87 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
     ] {
         validate_mcp_server(&mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]))
             .expect("credential-shaped env key forwards by name only");
+        validate_mcp_server(&McpServer::new(
+            "credential-header".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec![key.to_owned()],
+            },
+        ))
+        .expect("credential-shaped header env key forwards by name only");
     }
+    let too_many_headers = McpServer::new(
+        "fixture".to_owned(),
+        McpTransport::Http {
+            url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: (0..33).map(|index| format!("HEADER_{index}")).collect(),
+        },
+    );
+    assert_invalid(
+        &too_many_headers,
+        "too many header env keys",
+        &["HEADER_32"],
+    );
+    for key in [
+        "custom".to_owned(),
+        "1TOKEN".to_owned(),
+        "CUSTOM-KEY".to_owned(),
+        "_LEADING".to_owned(),
+        "TRAILING_".to_owned(),
+        String::new(),
+        "A".repeat(129),
+    ] {
+        let server = McpServer::new(
+            "fixture".to_owned(),
+            McpTransport::Sse {
+                url: "https://fixture.invalid/sse".to_owned(),
+                header_env_keys: vec![key.clone()],
+            },
+        );
+        assert_invalid(&server, "invalid header env key", &[key.as_str()]);
+    }
+    let duplicate_headers = McpServer::new(
+        "fixture".to_owned(),
+        McpTransport::Http {
+            url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: vec!["CUSTOM_MODE".into(), "CUSTOM_MODE".into()],
+        },
+    );
+    assert_invalid(
+        &duplicate_headers,
+        "duplicate header env key",
+        &["CUSTOM_MODE"],
+    );
+    for key in [
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "CODEX_HOME",
+        "FIXTURE_PLAN",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
+        let server = McpServer::new(
+            "fixture".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec![key.to_owned()],
+            },
+        );
+        assert_invalid(&server, key, &[key]);
+    }
+    let header_debug = format!(
+        "{:?}",
+        McpServer::new(
+            "fixture".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec!["MCP_AUTH_TOKEN".to_owned()],
+            },
+        )
+    );
+    assert!(header_debug.contains("MCP_AUTH_TOKEN"));
+    assert!(!header_debug.contains("Bearer"));
     for server in [too_many, long_arg, nul_arg, too_many_keys, duplicate] {
         let error = validate_mcp_server(&server).expect_err("invalid stdio");
         assert!(
@@ -1467,8 +1581,14 @@ fn mcp_server_validation_rejects_bad_urls() {
     ];
     for (label, url) in invalid {
         for transport in [
-            McpTransport::Http { url: url.clone() },
-            McpTransport::Sse { url: url.clone() },
+            McpTransport::Http {
+                url: url.clone(),
+                header_env_keys: Vec::new(),
+            },
+            McpTransport::Sse {
+                url: url.clone(),
+                header_env_keys: Vec::new(),
+            },
         ] {
             let server = McpServer::new("fixture".to_owned(), transport);
             assert_invalid(&server, label, &[url.as_str()]);

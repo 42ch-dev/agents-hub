@@ -1668,6 +1668,7 @@ fn mcp_http(name: &str) -> McpServer {
         name.to_owned(),
         McpTransport::Http {
             url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: Vec::new(),
         },
     )
 }
@@ -1688,6 +1689,7 @@ fn mcp_sse(name: &str) -> McpServer {
         name.to_owned(),
         McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
+            header_env_keys: Vec::new(),
         },
     )
 }
@@ -1730,6 +1732,7 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
         "bad-url".to_owned(),
         McpTransport::Http {
             url: "ftp://fixture.invalid/mcp".to_owned(),
+            header_env_keys: Vec::new(),
         },
     );
     let bad_env_key = McpServer::new(

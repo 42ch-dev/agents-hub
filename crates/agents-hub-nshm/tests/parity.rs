@@ -2988,7 +2988,7 @@ fn rust_projection_sources_are_anchored() {
             let _: &Vec<String> = args;
             let _: &Vec<String> = env_keys;
         }
-        agents_hub::McpTransport::Http { url } | agents_hub::McpTransport::Sse { url } => {
+        agents_hub::McpTransport::Http { url, .. } | agents_hub::McpTransport::Sse { url, .. } => {
             let _: &String = url;
         }
         _ => {}

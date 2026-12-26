@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::supervise::{
@@ -28,11 +28,13 @@ use deepseek_harness_sdk::{
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::discovery_impl::AbortOnDrop;
+use crate::driver_io::{StderrTail, drain_stderr_tail};
 use crate::refusal::host_auth_unavailable;
 
 const SEALED_ARGS: &[&str] = &["--profile", "sdk"];
@@ -40,7 +42,6 @@ const SEALED_OPTIONS: &[&str] = &["--profile"];
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
 const DUMP_CONFIG_BUDGET: Duration = Duration::from_secs(10);
 const DUMP_CONFIG_MAX_STDOUT_BYTES: usize = 1024 * 1024;
-const STDERR_TAIL_MAX_BYTES: usize = 4096;
 const STDERR_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 const STDERR_CLASSIFY_BUDGET: Duration = Duration::from_millis(100);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
@@ -203,21 +204,8 @@ impl Default for Timeouts {
 }
 
 fn create_run_dir() -> Result<PathBuf, Refused> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    for _ in 0..100 {
-        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("dsh-attempt-{}-{nonce}", std::process::id()));
-        match crate::catalog::create_private_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
-        }
-    }
-    Err(refused(
-        Refusal::InvalidInput,
-        "cannot create DSH attempt directory",
-    ))
+    crate::driver_io::create_private_temp_dir("dsh-attempt")
+        .map_err(|_| refused(Refusal::InvalidInput, "cannot create DSH attempt directory"))
 }
 
 /// Driver for the supervised DeepSeek Harness SDK protocol.
@@ -288,68 +276,8 @@ enum Incoming {
     Failed(Refused),
 }
 
-#[derive(Default)]
-struct StderrTail {
-    bytes: Vec<u8>,
-}
-
-impl StderrTail {
-    fn push(&mut self, chunk: &[u8]) {
-        if chunk.len() >= STDERR_TAIL_MAX_BYTES {
-            self.bytes.clear();
-            self.bytes
-                .extend_from_slice(&chunk[chunk.len() - STDERR_TAIL_MAX_BYTES..]);
-            return;
-        }
-        let overflow = self
-            .bytes
-            .len()
-            .saturating_add(chunk.len())
-            .saturating_sub(STDERR_TAIL_MAX_BYTES);
-        if overflow > 0 {
-            self.bytes.drain(..overflow);
-        }
-        self.bytes.extend_from_slice(chunk);
-    }
-
-    fn is_auth_failure(&self) -> bool {
-        is_auth_failure(&String::from_utf8_lossy(&self.bytes))
-    }
-}
-
-async fn drain_stderr(mut stderr: ChildStderr, state: Arc<std::sync::Mutex<StderrTail>>) {
-    let mut buffer = [0_u8; STDERR_TAIL_MAX_BYTES];
-    loop {
-        match stderr.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let mut state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.push(&buffer[..read]);
-            }
-        }
-    }
-}
-
-struct AbortOnDrop(Option<JoinHandle<()>>);
-
-impl AbortOnDrop {
-    fn new(handle: JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-
-    fn into_inner(mut self) -> Option<JoinHandle<()>> {
-        self.0.take()
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
+fn stderr_is_auth_failure(tail: &StderrTail) -> bool {
+    is_auth_failure(&String::from_utf8_lossy(&tail.snapshot()))
 }
 
 async fn stop_stderr_task(task: Option<JoinHandle<()>>) {
@@ -657,8 +585,10 @@ async fn dump_dsh_default_model_with_budget(
         })?;
     let (mut tree, stdio) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-    let stderr_task =
-        AbortOnDrop::new(tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail))));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr_tail(
+        stderr,
+        Arc::clone(&stderr_tail),
+    )));
     let stdin = stdio.stdin;
     let stdout = stdio.stdout;
     drop(stdin);
@@ -698,11 +628,13 @@ async fn dump_dsh_default_model_with_budget(
         )
     })?;
     if !status.success() {
-        if stderr_tail
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_auth_failure()
-        {
+        let auth_failure = {
+            let tail = stderr_tail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stderr_is_auth_failure(&tail)
+        };
+        if auth_failure {
             return Err(host_auth_unavailable(DriverId::Dsh));
         }
         return Err(refused(
@@ -846,12 +778,14 @@ impl Client {
         {
             self.stderr_task = Some(task);
         }
-        if self
-            .stderr_tail
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_auth_failure()
-        {
+        let auth_failure = {
+            let tail = self
+                .stderr_tail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stderr_is_auth_failure(&tail)
+        };
+        if auth_failure {
             host_auth_unavailable(DriverId::Dsh).with_prompt_dispatched(error.prompt_dispatched)
         } else {
             error
@@ -1147,7 +1081,7 @@ async fn spawn_connected(
         })?;
     let (tree, pipes) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-    let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail)));
+    let stderr_task = tokio::spawn(drain_stderr_tail(stderr, Arc::clone(&stderr_tail)));
     Ok(Connected {
         client: Client::new(
             pipes.stdout,
@@ -2636,7 +2570,7 @@ EOF
             .kill_on_drop(true)
             .spawn()
             .expect("client pipes");
-        let stderr_task = tokio::spawn(drain_stderr(
+        let stderr_task = tokio::spawn(drain_stderr_tail(
             client_child.stderr.take().expect("client stderr"),
             Arc::new(std::sync::Mutex::new(StderrTail::default())),
         ));

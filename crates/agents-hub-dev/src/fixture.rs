@@ -775,6 +775,7 @@ mod tests {
                 name.to_owned(),
                 agents_hub::McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )
         };

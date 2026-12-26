@@ -818,8 +818,20 @@ impl From<McpServerView> for McpServer {
                     env_keys,
                 },
             ),
-            McpServerView::Http { name, url } => Self::new(name, McpTransport::Http { url }),
-            McpServerView::Sse { name, url } => Self::new(name, McpTransport::Sse { url }),
+            McpServerView::Http { name, url } => Self::new(
+                name,
+                McpTransport::Http {
+                    url,
+                    header_env_keys: Vec::new(),
+                },
+            ),
+            McpServerView::Sse { name, url } => Self::new(
+                name,
+                McpTransport::Sse {
+                    url,
+                    header_env_keys: Vec::new(),
+                },
+            ),
         }
     }
 }

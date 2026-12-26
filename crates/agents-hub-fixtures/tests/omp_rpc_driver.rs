@@ -1133,7 +1133,16 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
                         None
                     ),
                     ModelInfo::new("key-path".to_owned(), Some("responses".to_owned()), None),
-                    ModelInfo::new("token-path".to_owned(), Some("responses".to_owned()), None),
+                    ModelInfo::new(
+                        "token-path".to_owned(),
+                        Some("responses".to_owned()),
+                        Some("https://gateway.example/v1/token".to_owned())
+                    ),
+                    ModelInfo::new(
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV".to_owned(),
+                        Some("responses".to_owned()),
+                        Some("https://alpha.example/v1".to_owned())
+                    ),
                     ModelInfo::new(
                         "prefixed-api".to_owned(),
                         None,
@@ -1162,7 +1171,6 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
         "user:pass",
         "private-model",
         "../",
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
         "sk-proj-",
         "eyJ",
     ] {

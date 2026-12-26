@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
@@ -128,16 +128,30 @@ fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
                     env: (!env.is_empty()).then_some(env),
                 })
             }
-            McpTransport::Http { url } => {
+            McpTransport::Http {
+                url,
+                header_env_keys,
+            } => {
+                let headers: std::collections::HashMap<String, String> =
+                    crate::contracts::resolve_mcp_headers(header_env_keys)?
+                        .into_iter()
+                        .collect();
                 claude_codes::io::McpServerConfig::Http(claude_codes::io::McpHttpServerConfig {
                     url: url.clone(),
-                    headers: None,
+                    headers: (!headers.is_empty()).then_some(headers),
                 })
             }
-            McpTransport::Sse { url } => {
+            McpTransport::Sse {
+                url,
+                header_env_keys,
+            } => {
+                let headers: std::collections::HashMap<String, String> =
+                    crate::contracts::resolve_mcp_headers(header_env_keys)?
+                        .into_iter()
+                        .collect();
                 claude_codes::io::McpServerConfig::Sse(claude_codes::io::McpSseServerConfig {
                     url: url.clone(),
-                    headers: None,
+                    headers: (!headers.is_empty()).then_some(headers),
                 })
             }
         };
@@ -198,27 +212,14 @@ fn write_private_mcp_config_in(
     current_dir: Option<&Path>,
     contents: &str,
 ) -> Result<McpConfigGuard, Refused> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let base = resolve_config_base(temp_dir, current_dir)?;
-    let mut dir = None;
-    for _ in 0..100 {
-        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        let candidate = base.join(format!("claude-mcp-{}-{nonce}", std::process::id()));
-        match crate::catalog::create_private_dir(&candidate) {
-            Ok(()) => {
-                dir = Some(candidate);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
-        }
-    }
-    let dir = dir.ok_or_else(|| Refused {
-        code: Refusal::Internal,
-        message: "claude MCP config directory cannot be created".to_owned(),
-        source: None,
-        prompt_dispatched: false,
-    })?;
+    let dir =
+        crate::driver_io::create_private_temp_dir_in(&base, "claude-mcp").map_err(|_| Refused {
+            code: Refusal::Internal,
+            message: "claude MCP config directory cannot be created".to_owned(),
+            source: None,
+            prompt_dispatched: false,
+        })?;
     let file = dir.join("mcp.json");
     let cli_path = match file.to_str() {
         Some(path) => path.to_owned(),

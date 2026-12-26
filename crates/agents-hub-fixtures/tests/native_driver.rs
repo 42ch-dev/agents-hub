@@ -645,6 +645,10 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
             vec![
                 fixture_model("fixture-visible", Some("fixture-visible")),
                 fixture_model("openai/gpt-5", Some("openai/gpt-5")),
+                fixture_model(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
+                    Some("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV")
+                ),
             ]
         )]
     );
@@ -657,7 +661,6 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
         "user:pass",
         "gateway.example",
         "private-model",
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
         "sk-proj-",
         "eyJ",
     ] {
@@ -3847,12 +3850,14 @@ async fn codex_http_and_sse_mcp_are_refused_before_spawn() {
             "http",
             McpTransport::Http {
                 url: "http://127.0.0.1:9/mcp".to_owned(),
+                header_env_keys: Vec::new(),
             },
         ),
         (
             "sse",
             McpTransport::Sse {
                 url: "https://127.0.0.1:9/sse".to_owned(),
+                header_env_keys: Vec::new(),
             },
         ),
     ] {
@@ -3897,6 +3902,7 @@ async fn codex_direct_open_validates_resume_and_mcp_before_spawn() {
                 "Bad".to_owned(),
                 McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
                 },
             )]),
         ),

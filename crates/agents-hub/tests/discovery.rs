@@ -605,6 +605,60 @@ async fn discovery_finds_tools_under_env_override_directories() {
     }
 }
 
+#[tokio::test]
+async fn discovery_report_classify_and_hub_discover_classified_bucket_entries() {
+    let fixture = Fixture::new();
+    fixture.executable("ke-present", "exit 0");
+    let manifest = fixture.manifest(&["ke-present", "ke-missing"]);
+    let mut env = fixture.env("/bin/zsh");
+    env.env = HashMap::from([(
+        "PATH".to_owned(),
+        fixture.bin.to_string_lossy().into_owned(),
+    )]);
+    let report = Discovery::run(&manifest, &env, &RuntimeRegistry::new()).await;
+    let classified = report.classify(&manifest);
+    assert_eq!(
+        classified
+            .entries
+            .iter()
+            .map(|(entry, _)| entry.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ke-present", "ke-missing"]
+    );
+    assert_eq!(classified.verified.len(), 1);
+    assert_eq!(classified.verified[0].0, "ke-present");
+    assert_eq!(classified.not_installed, vec!["ke-missing".to_owned()]);
+    assert!(classified.probe_failed.is_empty());
+    assert!(classified.untrusted.is_empty());
+
+    let fixture = Fixture::new();
+    fixture.executable("codex", "exit 0");
+    let mut env = fixture.env("/bin/zsh");
+    env.env = HashMap::from([(
+        "PATH".to_owned(),
+        fixture.bin.to_string_lossy().into_owned(),
+    )]);
+    let cwd = tempfile::tempdir().expect("cwd");
+    let hub = agents_hub::AgentsHub::with_drivers(Vec::new(), cwd.path());
+    let classified = hub
+        .discover_classified(&env)
+        .await
+        .expect("classified discovery");
+    assert_eq!(
+        classified.entries.len(),
+        Discovery::builtin_manifest()
+            .expect("builtin manifest")
+            .entries
+            .len()
+    );
+    assert!(
+        classified
+            .entries
+            .iter()
+            .any(|(entry, verdict)| entry == "codex" && matches!(verdict, Discovered::Verified(_)))
+    );
+}
+
 #[test]
 fn builtin_manifest_has_no_null_transports() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");

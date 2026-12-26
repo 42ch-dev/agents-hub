@@ -1948,6 +1948,7 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
         "factory-http".to_owned(),
         McpTransport::Http {
             url: "https://fixture.invalid/mcp".to_owned(),
+            header_env_keys: Vec::new(),
         },
     );
     let temp = tempfile::tempdir().map_err(|_| Refusal::Internal)?;
@@ -2002,6 +2003,7 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
         "bad name".to_owned(),
         McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
+            header_env_keys: Vec::new(),
         },
     );
     let options = SessionOptions::new(temp.path()).with_mcp_servers(vec![bad]);

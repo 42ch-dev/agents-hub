@@ -26,15 +26,15 @@ use crate::{
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, EnvVariable, ImageContent, Implementation,
-    InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer, McpServerHttp, McpServerSse,
-    McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptCapabilities, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, ResourceLink,
-    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions,
-    SessionConfigValueId, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, StopReason as AcpStopReason, SystemPrompt, TextContent,
-    ToolCallContent, ToolCallUpdate, ToolKind,
+    AgentCapabilities, CancelNotification, ContentBlock, EnvVariable, HttpHeader, ImageContent,
+    Implementation, InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer,
+    McpServerHttp, McpServerSse, McpServerStdio, NewSessionRequest, PermissionOptionKind,
+    PromptCapabilities, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, ResourceLink, ResumeSessionRequest, SelectedPermissionOutcome,
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, StopReason as AcpStopReason, SystemPrompt,
+    TextContent, ToolCallContent, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
@@ -695,23 +695,37 @@ fn map_mcp_servers(
                         .env(env),
                 )
             }
-            crate::McpTransport::Http { url } => {
+            crate::McpTransport::Http {
+                url,
+                header_env_keys,
+            } => {
                 if !capabilities.mcp_capabilities.http {
                     return Err(refused(
                         Refusal::Unsupported,
                         "ACP peer does not advertise HTTP MCP transport",
                     ));
                 }
-                AcpMcpServer::Http(McpServerHttp::new(server.name, url))
+                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys)?
+                    .into_iter()
+                    .map(|(name, value)| HttpHeader::new(name, value))
+                    .collect();
+                AcpMcpServer::Http(McpServerHttp::new(server.name, url).headers(headers))
             }
-            crate::McpTransport::Sse { url } => {
+            crate::McpTransport::Sse {
+                url,
+                header_env_keys,
+            } => {
                 if !capabilities.mcp_capabilities.sse {
                     return Err(refused(
                         Refusal::Unsupported,
                         "ACP peer does not advertise SSE MCP transport",
                     ));
                 }
-                AcpMcpServer::Sse(McpServerSse::new(server.name, url))
+                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys)?
+                    .into_iter()
+                    .map(|(name, value)| HttpHeader::new(name, value))
+                    .collect();
+                AcpMcpServer::Sse(McpServerSse::new(server.name, url).headers(headers))
             }
         };
         mapped.push(transport);
@@ -1429,6 +1443,10 @@ impl Driver for AcpDriver {
         true
     }
 
+    fn supports_model_provider(&self) -> bool {
+        true
+    }
+
     fn supports_reasoning_effort(&self) -> bool {
         true
     }
@@ -1679,13 +1697,10 @@ impl AcpSession {
         };
     }
 
+    /// ACP routes model selection by the exact advertised `model_id` value.
+    /// A catalog `provider` is accepted as selection metadata (validated as a
+    /// safe catalog name) and is not sent on the wire.
     async fn switch_model(&self, selection: ModelSelection) -> Result<(), Refused> {
-        if selection.provider.is_some() {
-            return Err(refused(
-                Refusal::Unsupported,
-                "ACP set_model does not accept a provider override",
-            ));
-        }
         if selection.service_tier.is_some() {
             return Err(refused(
                 Refusal::Unsupported,

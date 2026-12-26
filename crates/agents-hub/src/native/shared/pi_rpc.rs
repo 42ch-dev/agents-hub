@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::catalog::cli::parse_available_models;
 use crate::catalog::{CatalogCwd, safe_catalog_model_id, safe_catalog_name};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::driver_io::{StderrTail, drain_stderr_tail, read_line_limited};
 use crate::refusal::host_auth_unavailable;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
@@ -30,8 +31,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -58,69 +59,29 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     poll: Duration::from_millis(10),
 };
 const MAX_LINE_BYTES: usize = 1024 * 1024;
-const STDERR_TAIL_MAX_BYTES: usize = 4096;
 const STDERR_CLASSIFY_BUDGET: Duration = Duration::from_millis(100);
 
-#[derive(Default)]
-struct StderrTail {
-    bytes: Vec<u8>,
-}
-
-impl StderrTail {
-    fn push(&mut self, chunk: &[u8]) {
-        if chunk.len() >= STDERR_TAIL_MAX_BYTES {
-            self.bytes.clear();
-            self.bytes
-                .extend_from_slice(&chunk[chunk.len() - STDERR_TAIL_MAX_BYTES..]);
-            return;
-        }
-        let overflow = self
-            .bytes
-            .len()
-            .saturating_add(chunk.len())
-            .saturating_sub(STDERR_TAIL_MAX_BYTES);
-        if overflow > 0 {
-            self.bytes.drain(..overflow);
-        }
-        self.bytes.extend_from_slice(chunk);
-    }
-
-    fn is_auth_failure(&self) -> bool {
-        let text = String::from_utf8_lossy(&self.bytes);
-        let bounded = text
-            .char_indices()
-            .nth(4096)
-            .map_or(text.as_ref(), |(index, _)| &text[..index]);
-        let lower = bounded.to_ascii_lowercase();
-        [
-            "unauthorized",
-            "not logged in",
-            "login required",
-            "invalid api key",
-            "no api key",
-            "missing api key",
-            "authentication required",
-            "authentication failed",
-            "/login",
-        ]
-        .iter()
-        .any(|marker| lower.contains(marker))
-    }
-}
-
-async fn drain_stderr(mut stderr: ChildStderr, state: Arc<StdMutex<StderrTail>>) {
-    let mut buffer = [0_u8; STDERR_TAIL_MAX_BYTES];
-    loop {
-        match stderr.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let mut state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.push(&buffer[..read]);
-            }
-        }
-    }
+fn stderr_is_auth_failure(tail: &StderrTail) -> bool {
+    let bytes = tail.snapshot();
+    let text = String::from_utf8_lossy(&bytes);
+    let bounded = text
+        .char_indices()
+        .nth(4096)
+        .map_or(text.as_ref(), |(index, _)| &text[..index]);
+    let lower = bounded.to_ascii_lowercase();
+    [
+        "unauthorized",
+        "not logged in",
+        "login required",
+        "invalid api key",
+        "no api key",
+        "missing api key",
+        "authentication required",
+        "authentication failed",
+        "/login",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
@@ -757,12 +718,14 @@ impl Process {
         {
             self.stderr_task = None;
         }
-        if self
-            .stderr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_auth_failure()
-        {
+        let auth_failure = {
+            let tail = self
+                .stderr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stderr_is_auth_failure(&tail)
+        };
+        if auth_failure {
             return host_auth_unavailable(DriverId::PiRpc)
                 .with_prompt_dispatched(error.prompt_dispatched);
         }
@@ -779,40 +742,10 @@ impl Drop for Process {
     }
 }
 
-async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, ()> {
-    let mut line = Vec::new();
-    loop {
-        let buffer = reader.fill_buf().await.map_err(|_| ())?;
-        if buffer.is_empty() {
-            if line.is_empty() {
-                return Ok(None);
-            }
-            return Err(());
-        }
-        if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-            line.extend_from_slice(&buffer[..position]);
-            reader.consume(position + 1);
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if line.len() > MAX_LINE_BYTES {
-                return Err(());
-            }
-            return Ok(Some(line));
-        }
-        let available = buffer.len();
-        if line.len() + available > MAX_LINE_BYTES {
-            return Err(());
-        }
-        line.extend_from_slice(buffer);
-        reader.consume(available);
-    }
-}
-
 async fn read_frames(stdout: ChildStdout, sender: mpsc::Sender<FrameEvent>) {
     let mut reader = BufReader::new(stdout);
     loop {
-        match read_line_limited(&mut reader).await {
+        match read_line_limited(&mut reader, MAX_LINE_BYTES).await {
             Ok(None) => {
                 let _ = sender.send(FrameEvent::Closed).await;
                 break;
@@ -880,7 +813,7 @@ async fn spawn_process(
     };
     let (tree, stdio) = spawned.into_parts();
     let stderr_state = Arc::new(StdMutex::new(StderrTail::default()));
-    let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
+    let stderr_task = tokio::spawn(drain_stderr_tail(stderr, Arc::clone(&stderr_state)));
     let (sender, frames) = mpsc::channel(64);
     let reader = tokio::spawn(read_frames(stdio.stdout, sender));
     Ok((
