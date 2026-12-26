@@ -93,7 +93,10 @@ pub fn detached_command(program: &Path) -> Command {
 
 #[cfg(any(windows, test))]
 fn is_batch_program(program: &Path) -> bool {
-    program
+    let lossy = program.to_string_lossy();
+    // Windows resolution strips trailing dots/spaces, so `tool.cmd.` still launches tool.cmd.
+    let trimmed = lossy.trim_end_matches(['.', ' ']);
+    Path::new(trimmed)
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|extension| {
@@ -163,6 +166,21 @@ mod tests {
             assert_eq!(error.code, Refusal::InvalidInput, "{hazard}");
             assert!(!error.message.contains(hazard), "{hazard}");
             assert!(!error.message.contains("PATH"), "{hazard}");
+        }
+    }
+
+    #[test]
+    fn batch_programs_ignore_trailing_dots_and_spaces() {
+        for program in [
+            "claude.cmd.",
+            "claude.cmd ",
+            "claude.BAT.",
+            "dir/claude.cmd. ",
+        ] {
+            assert!(is_batch_program(Path::new(program)), "{program}");
+        }
+        for program in ["claude.exe.", "tool", "tool "] {
+            assert!(!is_batch_program(Path::new(program)), "{program}");
         }
     }
 
