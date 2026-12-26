@@ -477,7 +477,7 @@ async fn read_catalog(
         ExtraArgPolicy::Append,
     )?;
     let cwd = CatalogCwd::new()?;
-    let (stdin, process) = spawn_process(&verified, &launch_args, cwd.path()).await?;
+    let (stdin, process) = spawn_process(&verified, &launch_args, cwd.path(), &[]).await?;
     let session = new_session(stdin, process, timeouts, false);
     let result = async {
         let destination = session.handshake(None).await?;
@@ -553,6 +553,10 @@ impl Driver for PiRpcDriver {
         true
     }
 
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         matches!(source, CatalogSource::PiRpcAvailableModels)
     }
@@ -587,7 +591,7 @@ impl Driver for PiRpcDriver {
             ExtraArgPolicy::Append,
         )?;
         let cwd = std::env::temp_dir();
-        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
+        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd, &[]).await?;
         let session = new_session(stdin, process, self.timeouts, false);
         let handshake = session.handshake(None).await;
         let elapsed = started.elapsed();
@@ -686,7 +690,8 @@ impl Driver for PiRpcDriver {
                 "pi RPC working directory is not a directory",
             ));
         }
-        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
+        let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
+        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd, &env_overlay).await?;
         let session = new_session(stdin, process, self.timeouts, persistent);
         if let Err(error) = session.handshake(options.model.as_ref()).await {
             let _ = session.stdin.lock().await.take();
@@ -842,6 +847,7 @@ async fn spawn_process(
     verified: &VerifiedRuntime,
     launch_args: &[String],
     cwd: &Path,
+    env: &[(String, OsString)],
 ) -> Result<(ChildStdin, Process), Refused> {
     let args: Vec<OsString> = launch_args.iter().map(OsString::from).collect();
     let (spawned, stderr) = match Supervisor::new()
@@ -849,7 +855,7 @@ async fn spawn_process(
             program: verified.canonical.as_path(),
             args: &args,
             cwd,
-            env: &[],
+            env,
             stdin: StdioMode::Piped,
             stdout: StdioMode::Piped,
             stderr: StdioMode::Piped,
@@ -2287,7 +2293,7 @@ done
             "rpc".to_owned(),
             "--no-session".to_owned(),
         ];
-        let (stdin, process) = spawn_process(&verified, &args, dir.path())
+        let (stdin, process) = spawn_process(&verified, &args, dir.path(), &[])
             .await
             .expect("spawn fixture");
         let session = test_session();
@@ -2352,7 +2358,7 @@ done
             "rpc".to_owned(),
             "--no-session".to_owned(),
         ];
-        let (stdin, process) = spawn_process(&verified, &args, dir.path())
+        let (stdin, process) = spawn_process(&verified, &args, dir.path(), &[])
             .await
             .expect("spawn fixture");
         let session = test_session();

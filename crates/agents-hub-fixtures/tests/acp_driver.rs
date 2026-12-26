@@ -4,7 +4,10 @@
 
 mod common;
 
-use common::{assert_error_chain_redacted, current_uid, fixture_lock, set_mode, write_rc};
+use common::{
+    ApprovalReply, ScriptedApprovalHandler, assert_error_chain_redacted, current_uid, fixture_lock,
+    set_mode, write_rc,
+};
 
 use std::collections::HashSet;
 use std::fs;
@@ -16,11 +19,11 @@ use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    AcpAgentSpec, AcpSession, AgentsHub, Capabilities, CapabilitySupport, CatalogSource,
-    ClientInfo, Driver, DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport,
-    ModelSelection, PermissionMode, ProfileBinding, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest, VerifiedRuntime, classify,
+    AcpAgentSpec, AcpSession, AgentsHub, ApprovalDecision, ApprovalKind, Capabilities,
+    CapabilitySupport, CatalogSource, ClientInfo, Driver, DriverId, FrameSink, HostAuthStatus,
+    McpServer, McpTransport, ModelSelection, PermissionMode, ProfileBinding, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify,
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
@@ -817,6 +820,189 @@ async fn permission_mode_decides_turn_by_option_kind() {
         .expect("denied turn");
     assert_eq!(outcome.stop, StopReason::Cancelled);
     let proof = denying.close().await.expect("close denying session");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+}
+
+#[tokio::test]
+async fn interactive_permission_policy_routes_request_permission_to_handler() {
+    for (label, reply, expected_stop) in [
+        (
+            "allow once",
+            ApprovalReply::Decision(ApprovalDecision::AllowOnce),
+            StopReason::EndTurn,
+        ),
+        (
+            "deny once",
+            ApprovalReply::Decision(ApprovalDecision::DenyOnce),
+            StopReason::Cancelled,
+        ),
+        (
+            "cancel",
+            ApprovalReply::Decision(ApprovalDecision::Cancel),
+            StopReason::Cancelled,
+        ),
+        ("handler error", ApprovalReply::Error, StopReason::Cancelled),
+    ] {
+        let harness = Harness::new("permission").await;
+        let handler = Arc::new(ScriptedApprovalHandler::new(vec![reply]));
+        let session = harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                harness
+                    .options(PermissionMode::Interactive)
+                    .with_approval_handler(Some(handler.clone())),
+            )
+            .await
+            .expect("open interactive acp session");
+        let mut collector = Collector::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "needs permission".to_owned(),
+                },
+                &mut collector,
+            )
+            .await
+            .expect("permission turn");
+        assert_eq!(outcome.stop, expected_stop, "{label}");
+        let requests = handler.requests();
+        assert_eq!(requests.len(), 1, "{label}");
+        assert_eq!(requests[0].kind, ApprovalKind::ToolCall, "{label}");
+        assert_eq!(requests[0].title, "Run the fixture tool", "{label}");
+        assert!(requests[0].options.iter().any(|option| {
+            option.id == "allow-once" && option.decision == ApprovalDecision::AllowOnce
+        }));
+        assert!(requests[0].options.iter().any(|option| {
+            option.id == "deny-once" && option.decision == ApprovalDecision::DenyOnce
+        }));
+        let proof = session.close().await.expect("close");
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    }
+
+    let harness = Harness::new("permission").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::Interactive),
+        )
+        .await
+        .expect("open interactive acp session without handler");
+    let mut collector = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "needs permission".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect("permission turn");
+    assert_eq!(
+        outcome.stop,
+        StopReason::Cancelled,
+        "missing handler must fail closed"
+    );
+    let proof = session.close().await.expect("close");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+}
+
+#[tokio::test]
+async fn instructions_are_sent_when_acp_agent_advertises_system_prompt() {
+    let harness = Harness::new("caps system-prompt").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_instructions(Some("acp system rules".to_owned())),
+        )
+        .await
+        .expect("open acp session with instructions");
+    let requests = harness.read_requests();
+    let new_session = requests
+        .iter()
+        .find(|entry| entry["method"] == "session/new")
+        .expect("session/new request");
+    assert_eq!(new_session["params"]["systemPrompt"]["mode"], "append");
+    assert_eq!(
+        new_session["params"]["systemPrompt"]["content"][0]["text"],
+        "acp system rules"
+    );
+    let proof = session.close().await.expect("close");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    drop(harness);
+
+    let harness = Harness::new("caps").await;
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_instructions(Some("acp system rules".to_owned())),
+        )
+        .await
+        .err()
+        .expect("unadvertised systemPrompt must be refused");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(
+        !harness
+            .read_requests()
+            .iter()
+            .any(|entry| entry["method"] == "session/new"),
+        "refusal must happen before session/new"
+    );
+}
+
+#[tokio::test]
+async fn session_env_reaches_acp_peer_and_merges_over_inherited_env() {
+    let harness = Harness::new("echo 1 8").await;
+    let env_file = harness._root.path().join("fixture-env.json");
+    let _env = HostEnv::set(&[(
+        "FIXTURE_ENV_FILE",
+        env_file.to_str().expect("env file path"),
+    )]);
+    let options = harness.options(PermissionMode::DenyAll).with_env(vec![(
+        "FIXTURE_SESSION_KEY".to_owned(),
+        "acp-env-value".to_owned(),
+    )]);
+    assert!(!format!("{options:?}").contains("acp-env-value"));
+    let session = harness
+        .driver
+        .open(&harness.runtime, &harness.registry, options)
+        .await
+        .expect("open acp session with env");
+    let mut collector = Collector::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect("turn");
+    let env: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&env_file).expect("fixture env"))
+            .expect("env json");
+    let env = env.as_object().expect("env object");
+    assert_eq!(
+        env.get("FIXTURE_SESSION_KEY")
+            .and_then(|value| value.as_str()),
+        Some("acp-env-value")
+    );
+    assert!(
+        env.get("HOME").is_some(),
+        "inherited env must remain present"
+    );
+    let proof = session.close().await.expect("close");
     assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
 }
 

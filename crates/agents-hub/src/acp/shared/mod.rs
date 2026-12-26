@@ -17,21 +17,24 @@ use crate::supervise::{
     SpawnSpec, StdioMode, Supervisor, TreeStdio, ensure_reclaimed,
 };
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, HostAuthStatus, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
+    HostAuthStatus, ModelInfo, ModelSelection, PermissionMode, ProbeReport, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, EnvVariable, Implementation,
     InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer, McpServerHttp, McpServerSse,
-    McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionRequest,
-    ResumeSessionRequest, SessionConfigId, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason as AcpStopReason,
-    TextContent, ToolCallContent, ToolCallUpdate,
+    McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions,
+    SessionConfigValueId, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, StopReason as AcpStopReason, SystemPrompt, TextContent,
+    ToolCallContent, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
@@ -839,6 +842,7 @@ async fn finish_turn(
     let _ = tx.send(TurnEvent::Done(result)).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_acp(
     supervisor: &Supervisor,
     runtime: &RuntimeHandle,
@@ -847,6 +851,7 @@ async fn spawn_acp(
     profile: SessionProfile,
     binding_id: Option<&str>,
     transport: &Transport,
+    env: &[(String, OsString)],
 ) -> Result<(ProcessTree, TreeStdio, RuntimeHandle, Option<ClientInfo>), Refused> {
     registry.revalidate(runtime)?;
     let verified = registry.resolve(runtime)?;
@@ -867,7 +872,7 @@ async fn spawn_acp(
         program: &program,
         args: &os_args,
         cwd,
-        env: &[],
+        env,
         stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: StdioMode::Null,
@@ -875,6 +880,108 @@ async fn spawn_acp(
     let spawned = supervisor.spawn(spec).await?;
     let (tree, stdio) = spawned.into_parts();
     Ok((tree, stdio, runtime.clone(), client_info))
+}
+
+fn approval_kind_from_tool_kind(kind: Option<&ToolKind>) -> ApprovalKind {
+    match kind {
+        Some(ToolKind::Execute) => ApprovalKind::CommandExecution,
+        Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => ApprovalKind::FileChange,
+        _ => ApprovalKind::ToolCall,
+    }
+}
+
+fn acp_approval_request(request: &RequestPermissionRequest) -> ApprovalRequest {
+    let fields = &request.tool_call.fields;
+    let title = fields
+        .title
+        .clone()
+        .or_else(|| fields.name.clone())
+        .unwrap_or_else(|| "ACP permission request".to_owned());
+    let options = request
+        .options
+        .iter()
+        .map(|option| {
+            let decision = match option.kind {
+                PermissionOptionKind::AllowOnce => ApprovalDecision::AllowOnce,
+                PermissionOptionKind::AllowAlways => ApprovalDecision::AllowAlways,
+                PermissionOptionKind::RejectOnce => ApprovalDecision::DenyOnce,
+                PermissionOptionKind::RejectAlways => ApprovalDecision::DenyAlways,
+                _ => ApprovalDecision::DenyOnce,
+            };
+            ApprovalOption::new(
+                option.option_id.0.as_ref().to_owned(),
+                option.name.clone(),
+                decision,
+            )
+        })
+        .collect();
+    ApprovalRequest::new(
+        request.tool_call.tool_call_id.0.as_ref().to_owned(),
+        approval_kind_from_tool_kind(fields.kind.as_ref()),
+        title,
+    )
+    .with_detail(fields.raw_input.clone())
+    .with_options(options)
+}
+
+fn acp_select(
+    request: &RequestPermissionRequest,
+    kind: PermissionOptionKind,
+) -> Option<RequestPermissionResponse> {
+    request
+        .options
+        .iter()
+        .find(|option| option.kind == kind)
+        .map(|option| {
+            RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+                SelectedPermissionOutcome::new(option.option_id.clone()),
+            ))
+        })
+}
+
+fn acp_cancelled() -> RequestPermissionResponse {
+    RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
+}
+
+fn acp_denied(request: &RequestPermissionRequest) -> RequestPermissionResponse {
+    acp_select(request, PermissionOptionKind::RejectOnce)
+        .or_else(|| acp_select(request, PermissionOptionKind::RejectAlways))
+        .unwrap_or_else(acp_cancelled)
+}
+
+fn acp_response_for_decision(
+    request: &RequestPermissionRequest,
+    decision: ApprovalDecision,
+) -> RequestPermissionResponse {
+    match decision {
+        ApprovalDecision::AllowOnce => acp_select(request, PermissionOptionKind::AllowOnce)
+            .or_else(|| acp_select(request, PermissionOptionKind::AllowAlways))
+            .unwrap_or_else(|| acp_denied(request)),
+        ApprovalDecision::AllowAlways => acp_select(request, PermissionOptionKind::AllowAlways)
+            .or_else(|| acp_select(request, PermissionOptionKind::AllowOnce))
+            .unwrap_or_else(|| acp_denied(request)),
+        ApprovalDecision::DenyOnce => acp_select(request, PermissionOptionKind::RejectOnce)
+            .or_else(|| acp_select(request, PermissionOptionKind::RejectAlways))
+            .unwrap_or_else(acp_cancelled),
+        ApprovalDecision::DenyAlways => acp_select(request, PermissionOptionKind::RejectAlways)
+            .or_else(|| acp_select(request, PermissionOptionKind::RejectOnce))
+            .unwrap_or_else(acp_cancelled),
+        ApprovalDecision::Cancel => acp_cancelled(),
+        ApprovalDecision::UserInput { .. } => acp_denied(request),
+    }
+}
+
+async fn interactive_permission_response(
+    request: &RequestPermissionRequest,
+    handler: Option<&dyn ApprovalHandler>,
+) -> RequestPermissionResponse {
+    let Some(handler) = handler else {
+        return acp_denied(request);
+    };
+    match handler.approve(acp_approval_request(request)).await {
+        Ok(decision) => acp_response_for_decision(request, decision),
+        Err(_) => acp_denied(request),
+    }
 }
 
 fn initialize_request(client_info: Option<&ClientInfo>) -> InitializeRequest {
@@ -914,6 +1021,7 @@ impl AcpDriver {
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
         let deadlines = Deadlines::new();
+        let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
             &self.supervisor,
             runtime,
@@ -922,6 +1030,7 @@ impl AcpDriver {
             options.profile,
             options.binding.as_deref(),
             &self.transport(),
+            &env_overlay,
         )
         .await?;
 
@@ -942,6 +1051,8 @@ impl AcpDriver {
             oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
 
         let mode = options.permission_mode;
+        let approval_handler = options.approval_handler;
+        let instructions = options.instructions;
         let cwd = options.cwd.clone();
         let resume = options.resume;
         let model = options.model;
@@ -961,7 +1072,12 @@ impl AcpDriver {
             )
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _cx| {
-                    responder.respond(permission_response(&request, mode))
+                    let response = if mode == PermissionMode::Interactive {
+                        interactive_permission_response(&request, approval_handler.as_deref()).await
+                    } else {
+                        permission_response(&request, mode)
+                    };
+                    responder.respond(response)
                 },
                 on_receive_request!(),
             );
@@ -998,6 +1114,26 @@ impl AcpDriver {
                         }
                     };
                     task_trace.mark_stage(HandshakeStage::Initialize);
+                    let system_prompt = match instructions.as_deref() {
+                        Some(text) => {
+                            if init
+                                .agent_capabilities
+                                .session_capabilities
+                                .system_prompt
+                                .is_none()
+                            {
+                                let _ = ready_tx.send(Err(refused(
+                                    Refusal::Unsupported,
+                                    "ACP agent does not advertise systemPrompt",
+                                )));
+                                return Ok(());
+                            }
+                            Some(SystemPrompt::new(vec![ContentBlock::Text(
+                                TextContent::new(text.to_owned()),
+                            )]))
+                        }
+                        None => None,
+                    };
                     let support = support_from_agent(&init.agent_capabilities);
                     let negotiated = support.to_capabilities();
                     let supports_resume = init
@@ -1025,7 +1161,8 @@ impl AcpDriver {
                     let (session_id, mut config_options) = if let Some(token) = resume {
                         if supports_resume {
                             let request = ResumeSessionRequest::new(token.clone(), cwd)
-                                .mcp_servers(mcp_servers);
+                                .mcp_servers(mcp_servers)
+                                .system_prompt(system_prompt.clone());
                             match tokio::time::timeout(
                                 deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
                                 connection.send_request(request).block_task(),
@@ -1050,7 +1187,8 @@ impl AcpDriver {
                                 Some(SessionId::new(token.clone()));
                             init_shared.replaying.store(true, Ordering::SeqCst);
                             let request = LoadSessionRequest::new(token.clone(), cwd)
-                                .mcp_servers(mcp_servers);
+                                .mcp_servers(mcp_servers)
+                                .system_prompt(system_prompt.clone());
                             let load_result = tokio::time::timeout(
                                 deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
                                 connection.send_request(request).block_task(),
@@ -1073,7 +1211,9 @@ impl AcpDriver {
                             }
                         }
                     } else {
-                        let request = NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+                        let request = NewSessionRequest::new(cwd)
+                            .mcp_servers(mcp_servers)
+                            .system_prompt(system_prompt.clone());
                         match tokio::time::timeout(
                             deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
                             connection.send_request(request).block_task(),
@@ -1233,6 +1373,14 @@ impl Driver for AcpDriver {
         true
     }
 
+    fn supports_instructions(&self) -> bool {
+        true
+    }
+
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
     fn advertises_session_models(&self) -> bool {
         true
     }
@@ -1263,6 +1411,7 @@ impl Driver for AcpDriver {
             profile,
             binding_id,
             &self.transport(),
+            &[],
         )
         .await?;
 

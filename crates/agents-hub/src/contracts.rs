@@ -1489,6 +1489,9 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
 ) -> Result<(), Refused> {
     if options.profile != SessionProfile::Agentic
         && (options.permission_mode == PermissionMode::AllowAll
+            || options.permission_mode == PermissionMode::Interactive
+            || options.instructions.is_some()
+            || options.max_turns.is_some()
             || options.resume.is_some()
             || !options.mcp_servers.is_empty())
     {
@@ -1506,6 +1509,17 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
         validate_resume(resume)?;
     }
     validate_mcp_servers(&options.mcp_servers)?;
+    if !options.env.is_empty() {
+        crate::supervise::env::validate_overlay(&options.env)?;
+    }
+    if let Some(max_turns) = options.max_turns
+        && max_turns == 0
+    {
+        return Err(Refused::new(
+            Refusal::InvalidInput,
+            "max_turns must be positive",
+        ));
+    }
     if !driver.supported_profiles().contains(&options.profile) {
         return Err(Refusal::Unsupported.into());
     }
@@ -1514,6 +1528,38 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
         && !driver.declared().permission_policy
     {
         return Err(Refusal::Unsupported.into());
+    }
+    if options.permission_mode == PermissionMode::Interactive
+        && !driver.declared().permission_policy
+    {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not implement interactive permission policy",
+        ));
+    }
+    if options.sandbox_policy != SandboxPolicy::HostDefault && !driver.supports_sandbox_policy() {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not enforce the requested sandbox policy",
+        ));
+    }
+    if options.instructions.is_some() && !driver.supports_instructions() {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not accept session instructions",
+        ));
+    }
+    if options.max_turns.is_some() && !driver.supports_max_turns() {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not enforce max_turns",
+        ));
+    }
+    if !options.env.is_empty() && !driver.supports_session_env() {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not apply session environment overlays",
+        ));
     }
     if let Some(model) = &options.model {
         if !driver.supports_model_selection() {
@@ -2284,6 +2330,22 @@ pub trait Driver: Send + Sync {
     }
     /// Returns whether the driver can steer an active turn mid-flight.
     fn supports_steering(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver enforces a non-default [`SandboxPolicy`].
+    fn supports_sandbox_policy(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver accepts [`SessionOptions::instructions`] natively.
+    fn supports_instructions(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver enforces [`SessionOptions::max_turns`] natively.
+    fn supports_max_turns(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver applies [`SessionOptions::env`] to spawned processes.
+    fn supports_session_env(&self) -> bool {
         false
     }
     /// Lists the models a runtime reports, without sending a prompt.

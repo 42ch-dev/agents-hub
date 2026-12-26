@@ -4,7 +4,10 @@
 
 mod common;
 
-use common::{assert_error_chain_redacted, current_uid, group_members, lock_env};
+use common::{
+    ApprovalReply, ScriptedApprovalHandler, assert_error_chain_redacted, current_uid,
+    group_members, lock_env,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,12 +17,12 @@ use std::time::Duration;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    AcpDriver, AgentsHub, Capabilities, CapabilitySupport, CatalogBinding, CatalogSource,
-    ClaudeDriver, CodexDriver, Driver, DriverId, DshDriver, FrameSink, HostAuthStatus, McpServer,
-    McpTransport, ModelInfo, ModelSelection, OmpRpcDriver, PermissionMode, PiRpcDriver,
-    ProfileBinding, ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, StopReason, StructuredShotTask, Transport, TurnFrame,
-    TurnRequest, classify, readonly_reason,
+    AcpDriver, AgentsHub, ApprovalDecision, ApprovalKind, Capabilities, CapabilitySupport,
+    CatalogBinding, CatalogSource, ClaudeDriver, CodexDriver, Driver, DriverId, DshDriver,
+    FrameSink, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection, OmpRpcDriver,
+    PermissionMode, PiRpcDriver, ProfileBinding, ProviderInfo, PureReasoningSupport, Refusal,
+    Refused, RuntimeRegistry, SandboxPolicy, Session, SessionOptions, SessionProfile, StopReason,
+    StructuredShotTask, Transport, TurnFrame, TurnRequest, classify, readonly_reason,
 };
 use agents_hub_dev::CodexCatalogDriver;
 use tempfile::TempDir;
@@ -1913,6 +1916,391 @@ async fn permission_mode_controls_approval_answer() {
         ));
         session.close().await.expect("close");
     }
+}
+
+#[tokio::test]
+async fn interactive_permission_policy_routes_codex_approvals_to_handler() {
+    let _lock = lock_env();
+    for (label, reply, expected) in [
+        (
+            "allow once",
+            ApprovalReply::Decision(ApprovalDecision::AllowOnce),
+            "approved",
+        ),
+        (
+            "deny once",
+            ApprovalReply::Decision(ApprovalDecision::DenyOnce),
+            "declined",
+        ),
+        (
+            "cancel",
+            ApprovalReply::Decision(ApprovalDecision::Cancel),
+            "declined",
+        ),
+        ("handler error", ApprovalReply::Error, "declined"),
+    ] {
+        let fixture = Fixture::new("permission");
+        let _env = FixtureEnv::set(&fixture, "permission");
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.verified_runtime(&registry);
+        let handler = Arc::new(ScriptedApprovalHandler::new(vec![reply]));
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(PermissionMode::Interactive)
+                    .with_approval_handler(Some(handler.clone())),
+            )
+            .await
+            .expect("open interactive codex session");
+        let mut recorder = Recorder::default();
+        session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "run".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect("permission turn");
+        let frames = recorder.0.lock().unwrap();
+        assert!(
+            frames.iter().any(
+                |frame| matches!(frame, TurnFrame::ToolCallUpdate { output, .. } if output == expected)
+            ),
+            "{label}: {frames:?}"
+        );
+        drop(frames);
+        let requests = handler.requests();
+        assert_eq!(requests.len(), 1, "{label}");
+        assert_eq!(requests[0].kind, ApprovalKind::CommandExecution, "{label}");
+        assert_eq!(requests[0].title, "fixture-command", "{label}");
+        session.close().await.expect("close");
+    }
+
+    let fixture = Fixture::new("permission");
+    let _env = FixtureEnv::set(&fixture, "permission");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::Interactive),
+        )
+        .await
+        .expect("open interactive codex session without handler");
+    let mut recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "run".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("permission turn");
+    let frames = recorder.0.lock().unwrap();
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame, TurnFrame::ToolCallUpdate { output, .. } if output == "declined")),
+        "missing handler must fail closed: {frames:?}"
+    );
+    drop(frames);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn interactive_codex_routes_all_approval_kinds_and_user_input() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("approval-kinds");
+    let _env = FixtureEnv::set(&fixture, "approval-kinds");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let handler = Arc::new(ScriptedApprovalHandler::new(vec![
+        ApprovalReply::Decision(ApprovalDecision::AllowOnce),
+        ApprovalReply::Decision(ApprovalDecision::AllowAlways),
+        ApprovalReply::Decision(ApprovalDecision::DenyOnce),
+    ]));
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::Interactive)
+                .with_approval_handler(Some(handler.clone())),
+        )
+        .await
+        .expect("open interactive codex session");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "approvals".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("approval-kinds turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let witness =
+        fs::read_to_string(fixture.home.join("requests.approvals")).expect("approval witness");
+    let lines: Vec<serde_json::Value> = witness
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("approval witness json"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["kind"], "file-change");
+    assert_eq!(lines[0]["response"]["decision"], "accept");
+    assert_eq!(lines[1]["kind"], "apply-patch");
+    assert_eq!(lines[1]["response"]["decision"], "approved_for_session");
+    assert_eq!(lines[2]["kind"], "exec-command");
+    assert!(lines[2]["decision"]["denied"].is_object());
+    let requests = handler.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            ApprovalKind::FileChange,
+            ApprovalKind::FileChange,
+            ApprovalKind::CommandExecution
+        ]
+    );
+    assert_eq!(requests[0].title, "write file");
+    assert_eq!(requests[1].title, "patch files");
+    assert_eq!(requests[2].title, "echo hi");
+    session.close().await.expect("close");
+
+    let fixture = Fixture::new("user-input");
+    let _env = FixtureEnv::set(&fixture, "user-input");
+    let runtime = fixture.verified_runtime(&registry);
+    let handler = Arc::new(ScriptedApprovalHandler::new(vec![ApprovalReply::Decision(
+        ApprovalDecision::UserInput {
+            text: "hello".to_owned(),
+        },
+    )]));
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::Interactive)
+                .with_approval_handler(Some(handler.clone())),
+        )
+        .await
+        .expect("open interactive codex session for user input");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "ask".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("user-input turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let witness: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(fixture.home.join("requests.user-input-response"))
+            .expect("user input witness"),
+    )
+    .expect("user input witness json");
+    assert_eq!(
+        witness["answers"]["q1"]["answers"][0].as_str(),
+        Some("hello")
+    );
+    let requests = handler.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind, ApprovalKind::UserInput);
+    assert_eq!(requests[0].title, "What value?");
+    session.close().await.expect("close");
+
+    let fixture = Fixture::new("user-input");
+    let _env = FixtureEnv::set(&fixture, "user-input");
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::Interactive),
+        )
+        .await
+        .expect("open interactive codex session without user-input handler");
+    let mut recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "ask".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("user-input turn");
+    let witness: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(fixture.home.join("requests.user-input-response"))
+            .expect("user input witness"),
+    )
+    .expect("user input witness json");
+    assert_eq!(
+        witness["answers"].as_object().map(|answers| answers.len()),
+        Some(0),
+        "missing handler must fail closed with no answers"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn sandbox_policy_maps_each_variant_on_codex() {
+    let _lock = lock_env();
+    let registry = RuntimeRegistry::new();
+    for (policy, expected_thread, expected_turn) in [
+        (SandboxPolicy::HostDefault, None, None),
+        (SandboxPolicy::ReadOnly, Some("read-only"), Some("readOnly")),
+        (
+            SandboxPolicy::WorkspaceWrite,
+            Some("workspace-write"),
+            Some("workspaceWrite"),
+        ),
+        (
+            SandboxPolicy::FullAccess,
+            Some("danger-full-access"),
+            Some("dangerFullAccess"),
+        ),
+    ] {
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, "echo 1 1");
+        let runtime = fixture.verified_runtime(&registry);
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(PermissionMode::Default)
+                    .with_sandbox_policy(policy),
+            )
+            .await
+            .expect("open codex session with sandbox policy");
+        let mut recorder = Recorder::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "sandbox".to_owned(),
+                },
+                &mut recorder,
+            )
+            .await
+            .expect("sandbox turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        let start = params_witness(&fixture.home.join("requests.thread-start"));
+        let turn = params_witness(&fixture.home.join("requests.turn-start"));
+        match expected_thread {
+            Some(expected) => assert_eq!(start["sandbox"], expected, "{policy:?}"),
+            None => assert!(start.get("sandbox").is_none(), "{policy:?}"),
+        }
+        match expected_turn {
+            Some(expected) => {
+                assert_eq!(turn["sandboxPolicy"]["type"], expected, "{policy:?}")
+            }
+            None => assert!(turn.get("sandboxPolicy").is_none(), "{policy:?}"),
+        }
+        session.close().await.expect("close");
+    }
+
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::Default)
+                .with_sandbox_policy(SandboxPolicy::WorkspaceWrite)
+                .with_resume(Some("thread-resume-sandbox".to_owned())),
+        )
+        .await
+        .expect("resume codex session with sandbox policy");
+    let resume = params_witness(&fixture.home.join("requests.thread-resume"));
+    assert_eq!(resume["sandbox"], "workspace-write");
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn instructions_and_env_reach_codex_natively() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let capture = fixture.home.join("session-env.txt");
+    let wrapper = env_capture_wrapper(&fixture, &capture, "codex-session-env-capture");
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(
+        agents_hub::VerifiedRuntime::verify(
+            "codex".to_owned(),
+            codex_bindings(),
+            codex_catalog(),
+            &wrapper,
+        )
+        .expect("verified wrapper"),
+    );
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let options = SessionOptions::new(fixture.home.clone())
+        .with_permission_mode(PermissionMode::DenyAll)
+        .with_instructions(Some("codex session rules".to_owned()))
+        .with_env(vec![(
+            "FIXTURE_SESSION_KEY".to_owned(),
+            "codex-env-value".to_owned(),
+        )]);
+    assert!(!format!("{options:?}").contains("codex-env-value"));
+    let session = CodexDriver
+        .open(&runtime, &registry, options)
+        .await
+        .expect("open codex session with instructions and env");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let start = params_witness(&fixture.home.join("requests.thread-start"));
+    assert_eq!(start["developerInstructions"], "codex session rules");
+    session.close().await.expect("close");
+    let env = read_env_capture(&capture);
+    assert_eq!(
+        env.get("FIXTURE_SESSION_KEY").map(String::as_str),
+        Some("codex-env-value")
+    );
+    assert!(
+        env.contains_key("HOME"),
+        "inherited env must remain present"
+    );
+
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_resume(Some("thread-resume-instructions".to_owned()))
+                .with_instructions(Some("resumed rules".to_owned())),
+        )
+        .await
+        .expect("resume codex session with instructions");
+    let resume = params_witness(&fixture.home.join("requests.thread-resume"));
+    assert_eq!(resume["developerInstructions"], "resumed rules");
+    session.close().await.expect("close");
 }
 
 #[tokio::test]

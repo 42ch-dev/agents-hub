@@ -20,11 +20,12 @@ use crate::supervise::{
     ReclaimRequest, Supervisor, TreeExit, TreeGuard, ensure_reclaimed,
 };
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, HostAuthStatus, McpServer, McpTransport, PermissionMode, ProbeReport,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, Usage,
+    ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest, Attestation,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
+    HostAuthStatus, McpServer, McpTransport, PermissionMode, ProbeReport, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome,
+    TurnRequest, Usage,
 };
 use async_trait::async_trait;
 use claude_codes::io::{
@@ -59,6 +60,7 @@ const SEALED_OPTIONS: &[&str] = &[
     "--include-partial-messages",
     "--json-schema",
     "--system-prompt",
+    "--max-turns",
 ];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
@@ -299,6 +301,8 @@ struct LaunchConfig<'a> {
     mcp_config_guard: Option<McpConfigGuard>,
     json_schema: Option<&'a str>,
     system_prompt: Option<&'a str>,
+    max_turns: Option<u32>,
+    env: &'a [(String, String)],
     enable_permission_routing: bool,
     enable_partial_messages: bool,
 }
@@ -339,6 +343,17 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
     }
     if let Some(system_prompt) = config.system_prompt {
         command.args(CliFlag::SystemPrompt(system_prompt.to_owned()).to_args());
+    }
+    if let Some(max_turns) = config.max_turns {
+        command.arg("--max-turns").arg(max_turns.to_string());
+    }
+    if !config.env.is_empty() {
+        command.envs(
+            config
+                .env
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
     }
     // The SDK stores piped stderr without draining it.
     command.stderr(Stdio::null());
@@ -460,6 +475,18 @@ impl Driver for ClaudeDriver {
         true
     }
 
+    fn supports_instructions(&self) -> bool {
+        true
+    }
+
+    fn supports_max_turns(&self) -> bool {
+        true
+    }
+
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
@@ -503,6 +530,8 @@ impl Driver for ClaudeDriver {
             mcp_config_guard: None,
             json_schema: None,
             system_prompt: None,
+            max_turns: None,
+            env: &[],
             enable_permission_routing: false,
             enable_partial_messages: false,
         })
@@ -609,7 +638,9 @@ impl Driver for ClaudeDriver {
                     mcp_config_path,
                     mcp_config_guard,
                     json_schema: None,
-                    system_prompt: None,
+                    system_prompt: options.instructions.as_deref(),
+                    max_turns: options.max_turns,
+                    env: &options.env,
                     enable_permission_routing: true,
                     enable_partial_messages: true,
                 })
@@ -629,6 +660,7 @@ impl Driver for ClaudeDriver {
             mcp_config_guard: AsyncMutex::new(mcp_config_guard),
             profile: options.profile,
             permission_mode: options.permission_mode,
+            approval_handler: options.approval_handler,
             executable: verified.canonical.clone(),
             cwd,
             model,
@@ -893,6 +925,55 @@ struct TurnConfig {
     is_structured_shot: bool,
 }
 
+fn claude_approval_request(request: &ToolPermissionRequest, request_id: &str) -> ApprovalRequest {
+    let kind = match request.tool_name.as_str() {
+        "Bash" => ApprovalKind::CommandExecution,
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => ApprovalKind::FileChange,
+        _ => ApprovalKind::ToolCall,
+    };
+    let title = format!("Claude tool permission: {}", request.tool_name);
+    ApprovalRequest::new(request_id.to_owned(), kind, title)
+        .with_detail(Some(serde_json::json!({
+            "toolName": request.tool_name,
+            "input": request.input,
+            "toolUseId": request.tool_use_id,
+        })))
+        .with_options(vec![
+            ApprovalOption::new("allow-once", "Allow once", ApprovalDecision::AllowOnce),
+            ApprovalOption::new(
+                "allow-always",
+                "Allow always",
+                ApprovalDecision::AllowAlways,
+            ),
+            ApprovalOption::new("deny-once", "Deny once", ApprovalDecision::DenyOnce),
+            ApprovalOption::new("deny-always", "Deny always", ApprovalDecision::DenyAlways),
+        ])
+}
+
+async fn interactive_permission_response(
+    request: &ToolPermissionRequest,
+    request_id: &str,
+    handler: Option<&dyn ApprovalHandler>,
+) -> ControlResponse {
+    let Some(handler) = handler else {
+        return request.deny("denied by session permission policy", request_id);
+    };
+    match handler
+        .approve(claude_approval_request(request, request_id))
+        .await
+    {
+        Ok(ApprovalDecision::AllowOnce) => request.allow(request_id),
+        Ok(ApprovalDecision::AllowAlways) => request
+            .allow_and_remember_suggestion(request_id)
+            .unwrap_or_else(|| request.allow(request_id)),
+        Ok(ApprovalDecision::Cancel) => {
+            request.deny_and_stop("cancelled by approval handler", request_id)
+        }
+        Ok(_) => request.deny("denied by approval handler", request_id),
+        Err(_) => request.deny("denied by session permission policy", request_id),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drain_stream(
     client: &mut AsyncClient,
@@ -903,6 +984,7 @@ async fn drain_stream(
     closed: &AtomicBool,
     close_notify: &Notify,
     session_id: &StdMutex<Option<String>>,
+    approval_handler: Option<&dyn ApprovalHandler>,
 ) -> StreamPhase {
     let mut state = TurnState {
         is_structured_shot: config.is_structured_shot,
@@ -942,6 +1024,24 @@ async fn drain_stream(
                     && let Ok(mut slot) = session_id.lock()
                 {
                     *slot = Some(id.to_owned());
+                }
+                if let ClaudeOutput::ControlRequest(req) = &output
+                    && let ControlRequestPayload::CanUseTool(perm_req) = &req.request
+                    && config.permission_mode == PermissionMode::Interactive
+                {
+                    if perm_req.non_blocking == Some(true) {
+                        continue;
+                    }
+                    let response = interactive_permission_response(
+                        perm_req,
+                        &req.request_id,
+                        approval_handler,
+                    )
+                    .await;
+                    if let Err(error) = client.send_control_response(response).await {
+                        return StreamPhase::Done(Err(sdk_error(error)));
+                    }
+                    continue;
                 }
                 match process_output(output, config.permission_mode, sink, &mut state) {
                     Ok(ProcessAction::Done(outcome)) => return StreamPhase::Done(Ok(outcome)),
@@ -1052,6 +1152,7 @@ pub struct ClaudeSession {
     mcp_config_guard: AsyncMutex<Option<McpConfigGuard>>,
     profile: SessionProfile,
     permission_mode: PermissionMode,
+    approval_handler: Option<Arc<dyn ApprovalHandler>>,
     executable: PathBuf,
     cwd: PathBuf,
     model: Option<String>,
@@ -1122,6 +1223,7 @@ impl ClaudeSession {
             &self.closed,
             &self.close_notify,
             &self.session_id,
+            self.approval_handler.as_deref(),
         )
         .await;
         match phase {
@@ -1235,6 +1337,8 @@ impl Session for ClaudeSession {
                 mcp_config_guard: None,
                 json_schema: Some(schema_json),
                 system_prompt: instructions.as_deref(),
+                max_turns: None,
+                env: &[],
                 enable_permission_routing: true,
                 enable_partial_messages: true,
             })
@@ -1463,6 +1567,8 @@ mod tests {
             mcp_config_guard: Some(guard),
             json_schema: None,
             system_prompt: None,
+            max_turns: None,
+            env: &[],
             enable_permission_routing: true,
             enable_partial_messages: true,
         })
@@ -1629,6 +1735,7 @@ mod tests {
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
@@ -1724,6 +1831,8 @@ exec sleep 15
             mcp_config_guard: None,
             json_schema: None,
             system_prompt: None,
+            max_turns: None,
+            env: &[],
             enable_permission_routing: true,
             enable_partial_messages: true,
         })
@@ -1735,6 +1844,7 @@ exec sleep 15
             mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
             profile: SessionProfile::Agentic,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: verified.canonical.clone(),
             cwd: root.path().to_path_buf(),
             model: None,
@@ -1773,6 +1883,7 @@ exec sleep 15
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::Agentic,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
@@ -1889,6 +2000,7 @@ exec sleep 15
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: verified.canonical.clone(),
             cwd: root.path().to_path_buf(),
             model: None,
@@ -1949,6 +2061,7 @@ exec sleep 15
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,
@@ -1985,6 +2098,7 @@ exec sleep 15
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
             executable: PathBuf::from("/bin/true"),
             cwd: PathBuf::from("/"),
             model: None,

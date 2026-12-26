@@ -20,8 +20,8 @@ use agents_hub::manifest::Manifest;
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, HostAuthStatus,
     McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal, RuntimeHandle,
-    RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest,
+    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{DshDriver, DshTimeouts};
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, ReclaimReason, TreeExit};
@@ -902,6 +902,91 @@ async fn authenticated_proxy_values_are_inherited_for_dsh_spawn() {
         );
     }
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn session_env_overlay_reaches_dsh_child_and_inherits() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    let options = SessionOptions::new(dir.clone()).with_env(vec![(
+        "FIXTURE_SESSION_KEY".to_owned(),
+        "dsh-env-value".to_owned(),
+    )]);
+    assert!(!format!("{options:?}").contains("dsh-env-value"));
+    let session = DshDriver::default()
+        .open(&runtime, &registry, options)
+        .await
+        .expect("open DSH session with env");
+    let mut recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".into(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("turn");
+    let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
+    let env: Value = serde_json::from_str(&env_text).expect("env json");
+    let env_object = env.as_object().expect("env object");
+    assert_eq!(
+        env_object
+            .get("FIXTURE_SESSION_KEY")
+            .and_then(Value::as_str),
+        Some("dsh-env-value")
+    );
+    assert!(env_object.get("HOME").is_some());
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn unsupported_governance_options_refuse_before_spawn_on_dsh() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    for (label, options) in [
+        (
+            "interactive",
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::Interactive),
+        ),
+        (
+            "instructions",
+            SessionOptions::new(dir.clone()).with_instructions(Some("rules".to_owned())),
+        ),
+        (
+            "max_turns",
+            SessionOptions::new(dir.clone()).with_max_turns(Some(2)),
+        ),
+        (
+            "read-only sandbox",
+            SessionOptions::new(dir.clone()).with_sandbox_policy(SandboxPolicy::ReadOnly),
+        ),
+        (
+            "workspace-write sandbox",
+            SessionOptions::new(dir.clone()).with_sandbox_policy(SandboxPolicy::WorkspaceWrite),
+        ),
+        (
+            "full-access sandbox",
+            SessionOptions::new(dir.clone()).with_sandbox_policy(SandboxPolicy::FullAccess),
+        ),
+    ] {
+        let error = DshDriver::default()
+            .open(&runtime, &registry, options)
+            .await
+            .err()
+            .expect("DSH must refuse unsupported governance option");
+        assert_eq!(error.code, Refusal::Unsupported, "{label}");
+    }
+    assert!(
+        !dir.join("fixture-pids").exists(),
+        "refusals must happen before spawn"
+    );
 }
 
 #[tokio::test]

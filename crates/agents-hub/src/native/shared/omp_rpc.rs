@@ -348,6 +348,7 @@ impl OmpRpcDriver {
             process: AsyncMutex::new(None),
             close_proof: AsyncMutex::new(None),
             extra_args: binding.transport.args().to_vec(),
+            env: crate::supervise::env::spawn_overlay(&options.env),
         }))
     }
 
@@ -794,6 +795,10 @@ impl Driver for OmpRpcDriver {
 
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         matches!(source, CatalogSource::OmpRpcAvailableModels)
+    }
+
+    fn supports_session_env(&self) -> bool {
+        true
     }
 
     async fn probe(
@@ -1854,6 +1859,7 @@ pub struct OmpRpcSession {
     process: AsyncMutex<Option<Process>>,
     close_proof: AsyncMutex<Option<ReclaimProof>>,
     extra_args: Vec<String>,
+    env: Vec<(String, OsString)>,
 }
 
 impl OmpRpcSession {
@@ -1866,7 +1872,9 @@ impl OmpRpcSession {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
         let run_dir = create_run_dir()?;
-        let result = Self::create_process_in(&verified, &run_dir, consent, &self.extra_args).await;
+        let result =
+            Self::create_process_in(&verified, &run_dir, consent, &self.extra_args, &self.env)
+                .await;
         match result {
             Ok(mut process) => {
                 process.run_dir = Some(run_dir);
@@ -1884,6 +1892,7 @@ impl OmpRpcSession {
         cwd: &Path,
         consent: &Destination,
         extra_args: &[String],
+        env: &[(String, OsString)],
     ) -> Result<Process, Refused> {
         let env_file = cwd.join(".env");
         let overlay_file = cwd.join("overlay.yml");
@@ -1924,7 +1933,7 @@ impl OmpRpcSession {
             program: verified.canonical.as_path(),
             args: &args,
             cwd,
-            env: &[],
+            env,
             stdin: StdioMode::Piped,
             stdout: StdioMode::Piped,
             stderr: StdioMode::Piped,
@@ -2273,6 +2282,7 @@ mod tests {
             process: Mutex::new(None),
             close_proof: Mutex::new(Some(proof)),
             extra_args: Vec::new(),
+            env: Vec::new(),
         }
     }
 
@@ -2332,7 +2342,7 @@ mod tests {
             base_url: "https://fixture.invalid".to_owned(),
         };
         let mut process =
-            super::OmpRpcSession::create_process_in(&verified, root.path(), &consent, &[])
+            super::OmpRpcSession::create_process_in(&verified, root.path(), &consent, &[], &[])
                 .await
                 .expect("spawn prompt fixture");
         let cancel_requested = AtomicBool::new(false);
@@ -2711,9 +2721,10 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "http://127.0.0.1:43117/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
-            .await
-            .expect("spawn");
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[], &[])
+                .await
+                .expect("spawn");
         assert!(
             !run_dir.join("fixture-scenario").exists(),
             "non-fixture spawn copied caller fixture scenario"
@@ -2926,9 +2937,10 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "https://api.stepfun.com/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
-            .await
-            .expect("spawn");
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[], &[])
+                .await
+                .expect("spawn");
         assert_eq!(
             std::fs::read_to_string(run_dir.join(".env")).expect(".env"),
             "NULL_PROMPT=true\n"

@@ -15,8 +15,8 @@ use agent_client_protocol::v1::schema::{
     PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
     ResumeSessionResponse, SessionCapabilities, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigSelectOption, SessionId, SessionNotification, SessionResumeCapabilities,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
-    TextContent, ToolCallUpdate, ToolCallUpdateFields,
+    SessionSystemPromptCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, TextContent, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::{Agent, Client, Result, Stdio};
 
@@ -52,6 +52,7 @@ struct Advertised {
     model_config: bool,
     thought_config: bool,
     reject_thought: bool,
+    system_prompt: bool,
 }
 
 fn session_config_options(
@@ -115,6 +116,7 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
                 advertised.model_config = tokens.contains(&"model-config");
                 advertised.thought_config = tokens.contains(&"thought-config");
                 advertised.reject_thought = tokens.contains(&"reject-thought-config");
+                advertised.system_prompt = tokens.contains(&"system-prompt");
                 Plan::Echo {
                     frames: 1,
                     bytes: 8,
@@ -407,6 +409,20 @@ async fn run() -> Result<()> {
             std::process::exit(2);
         }
     };
+    if let Some(path) = std::env::var_os("FIXTURE_ENV_FILE") {
+        let env: serde_json::Map<String, serde_json::Value> = std::env::vars_os()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    serde_json::Value::String(value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let _ = fs::write(
+            PathBuf::from(path),
+            serde_json::Value::Object(env).to_string(),
+        );
+    }
     if ignore_term {
         ignore_sigterm();
     }
@@ -543,6 +559,10 @@ async fn run() -> Result<()> {
                 let mut session_caps = SessionCapabilities::new();
                 if advertised.resume_session {
                     session_caps = session_caps.resume(SessionResumeCapabilities::new());
+                }
+                if advertised.system_prompt {
+                    session_caps =
+                        session_caps.system_prompt(SessionSystemPromptCapabilities::new());
                 }
                 let capabilities = AgentCapabilities::new()
                     .load_session(advertised.load_session)

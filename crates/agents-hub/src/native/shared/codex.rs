@@ -13,10 +13,11 @@ use crate::supervise::{
 };
 #[cfg(feature = "codex")]
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelCatalog, ModelInfo,
-    ModelSelection, PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, SandboxPolicy, Session, SessionHandle, SessionOptions,
+    ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalRequest, Attestation, Capabilities,
+    CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver, DriverId, FrameSink,
+    HostAuthStatus, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection,
+    PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, SandboxPolicy, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame,
     TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
@@ -27,8 +28,8 @@ use codex_codes::{
     AppServerBuilder, AsyncClient, ClientInfo, ConfigReadParams, ConfigReadResponse,
     GetAccountParams, GetAccountResponse, InitializeParams, ModelListParams, ModelListResponse,
     ModelProviderListParams, ModelProviderListResponse, ModelProviderSummary, Notification,
-    ServerMessage, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
-    TurnStatus, UserInput,
+    ServerMessage, ServerRequest, ThreadResumeParams, ThreadStartParams, TurnInterruptParams,
+    TurnStartParams, TurnStatus, UserInput,
 };
 #[cfg(feature = "codex")]
 use serde_json::json;
@@ -256,6 +257,18 @@ impl Driver for CodexDriver {
         true
     }
 
+    fn supports_sandbox_policy(&self) -> bool {
+        true
+    }
+
+    fn supports_instructions(&self) -> bool {
+        true
+    }
+
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
     fn supports_model_provider(&self) -> bool {
         true
     }
@@ -291,6 +304,7 @@ impl Driver for CodexDriver {
             &std::env::temp_dir(),
             Some(profile),
             binding_id,
+            &[],
         )
         .await?;
         let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
@@ -397,6 +411,8 @@ impl Driver for CodexDriver {
             options.profile,
             options.binding.as_deref(),
             options.sandbox_policy,
+            options.instructions.as_deref(),
+            &options.env,
         )
         .await?;
         Ok(Box::new(CodexSession {
@@ -405,6 +421,7 @@ impl Driver for CodexDriver {
             thread_id: connected.thread_id,
             tree: AsyncMutex::new(Some(connected.tree)),
             mode: connected.mode,
+            approval_handler: options.approval_handler,
             profile: options.profile,
             sandbox_policy: options.sandbox_policy,
             cwd: options.cwd.clone(),
@@ -437,8 +454,11 @@ pub struct Connected {
 
 fn thread_sandbox(mode: PermissionMode, policy: SandboxPolicy) -> Option<codex_codes::SandboxMode> {
     // DenyAll without an explicit policy must not inherit a host write sandbox.
-    match (mode, policy) {
-        (PermissionMode::DenyAll, SandboxPolicy::HostDefault) => {
+    match policy {
+        SandboxPolicy::ReadOnly => Some(codex_codes::SandboxMode::Read_only),
+        SandboxPolicy::WorkspaceWrite => Some(codex_codes::SandboxMode::Workspace_write),
+        SandboxPolicy::FullAccess => Some(codex_codes::SandboxMode::Danger_full_access),
+        SandboxPolicy::HostDefault if mode == PermissionMode::DenyAll => {
             Some(codex_codes::SandboxMode::Read_only)
         }
         _ => None,
@@ -446,8 +466,18 @@ fn thread_sandbox(mode: PermissionMode, policy: SandboxPolicy) -> Option<codex_c
 }
 
 fn turn_sandbox(mode: PermissionMode, policy: SandboxPolicy) -> Option<codex_codes::SandboxPolicy> {
-    match (mode, policy) {
-        (PermissionMode::DenyAll, SandboxPolicy::HostDefault) => {
+    match policy {
+        SandboxPolicy::ReadOnly => Some(codex_codes::SandboxPolicy::ReadOnly {
+            network_access: None,
+        }),
+        SandboxPolicy::WorkspaceWrite => Some(codex_codes::SandboxPolicy::WorkspaceWrite {
+            exclude_slash_tmp: None,
+            exclude_tmpdir_env_var: None,
+            network_access: None,
+            writable_roots: None,
+        }),
+        SandboxPolicy::FullAccess => Some(codex_codes::SandboxPolicy::DangerFullAccess),
+        SandboxPolicy::HostDefault if mode == PermissionMode::DenyAll => {
             Some(codex_codes::SandboxPolicy::ReadOnly {
                 network_access: None,
             })
@@ -485,6 +515,7 @@ async fn spawn_app_client(
     cwd: &Path,
     profile: Option<SessionProfile>,
     binding_id: Option<&str>,
+    env: &[(String, String)],
 ) -> Result<(AsyncClient, TreeGuard), Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
@@ -516,7 +547,13 @@ async fn spawn_app_client(
         .command(verified.canonical.clone())
         .working_directory(cwd)
         .extra_args(composed[SEALED_ARGS.len()..].iter().cloned());
-    let command = builder.build_command().map_err(sdk_error)?;
+    let mut command = builder.build_command().map_err(sdk_error)?;
+    if !env.is_empty() {
+        command.envs(
+            env.iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
+    }
     let spawned = Supervisor::new().spawn_command(command).await?;
 
     let (child, tree) = spawned.hand_over();
@@ -545,9 +582,11 @@ pub(crate) async fn spawn_connected(
     profile: SessionProfile,
     binding_id: Option<&str>,
     sandbox_policy: SandboxPolicy,
+    instructions: Option<&str>,
+    env: &[(String, String)],
 ) -> Result<Connected, Refused> {
     let (mut client, tree) =
-        spawn_app_client(runtime, registry, cwd, Some(profile), binding_id).await?;
+        spawn_app_client(runtime, registry, cwd, Some(profile), binding_id, env).await?;
 
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
         tokio::time::timeout(
@@ -585,6 +624,7 @@ pub(crate) async fn spawn_connected(
                     service_tier: effective_model
                         .and_then(|selection| selection.service_tier.clone()),
                     sandbox: thread_sandbox(mode, sandbox_policy),
+                    developer_instructions: instructions.map(str::to_owned),
                     config: mcp_config,
                     ..Default::default()
                 }),
@@ -613,6 +653,7 @@ pub(crate) async fn spawn_connected(
                     service_tier: effective_model
                         .and_then(|selection| selection.service_tier.clone()),
                     sandbox: thread_sandbox(mode, sandbox_policy),
+                    developer_instructions: instructions.map(str::to_owned),
                     config: mcp_config,
                     ..Default::default()
                 }),
@@ -711,7 +752,8 @@ async fn list_codex_models(
     registry: &RuntimeRegistry,
 ) -> Result<ModelCatalog, Refused> {
     let cwd = CatalogCwd::new()?;
-    let (mut client, tree) = spawn_app_client(runtime, registry, cwd.path(), None, None).await?;
+    let (mut client, tree) =
+        spawn_app_client(runtime, registry, cwd.path(), None, None, &[]).await?;
     let deadline = Instant::now() + DEFAULT_CATALOG_BUDGET;
     let result = tokio::time::timeout(DEFAULT_CATALOG_BUDGET, async {
         tokio::time::timeout(
@@ -924,6 +966,7 @@ pub struct CodexSession {
     thread_id: String,
     tree: AsyncMutex<Option<TreeGuard>>,
     mode: PermissionMode,
+    approval_handler: Option<Arc<dyn ApprovalHandler>>,
     profile: SessionProfile,
     sandbox_policy: SandboxPolicy,
     cwd: PathBuf,
@@ -1204,7 +1247,7 @@ impl Session for CodexSession {
                 Close,
             }
             let phase = tokio::select! {
-                result = stream_turn(client, self.mode, sink) => Phase::Done(result),
+                result = stream_turn(client, self.mode, sink, self.approval_handler.as_ref()) => Phase::Done(result),
                 () = self.close_notify.notified() => Phase::Close,
                 () = async {
                     loop {
@@ -1231,7 +1274,7 @@ impl Session for CodexSession {
                                 })
                                 .await
                                 .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
-                            stream_turn(client, self.mode, sink)
+                            stream_turn(client, self.mode, sink, self.approval_handler.as_ref())
                                 .await
                                 .map_err(|error| error.with_prompt_dispatched(true))
                         };
@@ -1338,6 +1381,7 @@ async fn stream_turn(
     client: &mut AsyncClient,
     mode: PermissionMode,
     sink: &mut dyn FrameSink,
+    approval_handler: Option<&Arc<dyn ApprovalHandler>>,
 ) -> Result<TurnOutcome, Refused> {
     let mut usage = None;
     loop {
@@ -1346,7 +1390,11 @@ async fn stream_turn(
         };
         match message {
             ServerMessage::Request { id, request } => {
-                respond_request(client, id, request, mode).await?
+                if mode == PermissionMode::Interactive {
+                    respond_interactive_request(client, id, request, approval_handler).await?;
+                } else {
+                    respond_request(client, id, request, mode).await?;
+                }
             }
             ServerMessage::Notification(notification) => {
                 if let Notification::ThreadTokenUsageUpdated(update) = &notification {
@@ -1383,6 +1431,235 @@ async fn stream_turn(
                 }
             }
         }
+    }
+}
+
+async fn codex_approval_decision(
+    handler: Option<&Arc<dyn ApprovalHandler>>,
+    request: ApprovalRequest,
+) -> ApprovalDecision {
+    let Some(handler) = handler else {
+        return ApprovalDecision::DenyOnce;
+    };
+    match handler.approve(request).await {
+        Ok(decision) => decision,
+        Err(_) => ApprovalDecision::DenyOnce,
+    }
+}
+
+fn approval_request_id(candidates: &[&str], fallback: &str) -> String {
+    candidates
+        .iter()
+        .find(|value| !value.is_empty())
+        .map_or_else(|| fallback.to_owned(), |value| (*value).to_owned())
+}
+
+fn is_allow(decision: &ApprovalDecision) -> bool {
+    matches!(
+        decision,
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowAlways
+    )
+}
+
+async fn respond_interactive_request(
+    client: &mut AsyncClient,
+    id: codex_codes::RequestId,
+    request: ServerRequest,
+    handler: Option<&Arc<dyn ApprovalHandler>>,
+) -> Result<(), Refused> {
+    match request {
+        ServerRequest::CmdExecApproval(params) => {
+            let request = ApprovalRequest::new(
+                approval_request_id(
+                    &[
+                        &params.approval_id.clone().unwrap_or_default(),
+                        &params.item_id,
+                    ],
+                    "codex-command-approval",
+                ),
+                ApprovalKind::CommandExecution,
+                params
+                    .command
+                    .clone()
+                    .unwrap_or_else(|| "Run command".to_owned()),
+            )
+            .with_detail(Some(json!({
+                "command": params.command,
+                "cwd": params.cwd,
+                "reason": params.reason,
+            })));
+            let decision = codex_approval_decision(handler, request).await;
+            let response = match decision {
+                ApprovalDecision::AllowOnce => {
+                    codex_codes::CommandExecutionRequestApprovalResponse::accept()
+                }
+                ApprovalDecision::AllowAlways => {
+                    codex_codes::CommandExecutionRequestApprovalResponse::accept_for_session()
+                }
+                ApprovalDecision::Cancel => {
+                    codex_codes::CommandExecutionRequestApprovalResponse::cancel()
+                }
+                _ => codex_codes::CommandExecutionRequestApprovalResponse::decline(),
+            };
+            client.respond(id, &response).await.map_err(sdk_error)
+        }
+        ServerRequest::FileChangeApproval(params) => {
+            let request = ApprovalRequest::new(
+                approval_request_id(&[&params.item_id], "codex-file-change-approval"),
+                ApprovalKind::FileChange,
+                params
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "Apply file change".to_owned()),
+            )
+            .with_detail(Some(json!({
+                "grantRoot": params.grant_root,
+                "reason": params.reason,
+            })));
+            let decision = codex_approval_decision(handler, request).await;
+            let response = match decision {
+                ApprovalDecision::AllowOnce => {
+                    codex_codes::FileChangeRequestApprovalResponse::accept()
+                }
+                ApprovalDecision::AllowAlways => {
+                    codex_codes::FileChangeRequestApprovalResponse::accept_for_session()
+                }
+                ApprovalDecision::Cancel => {
+                    codex_codes::FileChangeRequestApprovalResponse::cancel()
+                }
+                _ => codex_codes::FileChangeRequestApprovalResponse::decline(),
+            };
+            client.respond(id, &response).await.map_err(sdk_error)
+        }
+        ServerRequest::ApplyPatchApproval(params) => {
+            let request = ApprovalRequest::new(
+                approval_request_id(&[&params.call_id], "codex-apply-patch-approval"),
+                ApprovalKind::FileChange,
+                params
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "Apply patch".to_owned()),
+            )
+            .with_detail(Some(json!({
+                "reason": params.reason,
+                "grantRoot": params.grant_root,
+            })));
+            let decision = codex_approval_decision(handler, request).await;
+            let response = match decision {
+                ApprovalDecision::AllowOnce => codex_codes::ApplyPatchApprovalResponse::approved(),
+                ApprovalDecision::AllowAlways => {
+                    codex_codes::ApplyPatchApprovalResponse::approved_for_session()
+                }
+                ApprovalDecision::Cancel => codex_codes::ApplyPatchApprovalResponse::abort(),
+                _ => codex_codes::ApplyPatchApprovalResponse::denied("denied by approval handler"),
+            };
+            client.respond(id, &response).await.map_err(sdk_error)
+        }
+        ServerRequest::ExecCommandApproval(params) => {
+            let title = if params.command.is_empty() {
+                "Run command".to_owned()
+            } else {
+                params.command.join(" ")
+            };
+            let request = ApprovalRequest::new(
+                approval_request_id(&[&params.call_id], "codex-exec-command-approval"),
+                ApprovalKind::CommandExecution,
+                title,
+            )
+            .with_detail(Some(json!({
+                "command": params.command,
+                "cwd": params.cwd,
+                "reason": params.reason,
+            })));
+            let decision = codex_approval_decision(handler, request).await;
+            let response = match decision {
+                ApprovalDecision::AllowOnce => codex_codes::ExecCommandApprovalResponse::approved(),
+                ApprovalDecision::AllowAlways => {
+                    codex_codes::ExecCommandApprovalResponse::approved_for_session()
+                }
+                ApprovalDecision::Cancel => codex_codes::ExecCommandApprovalResponse::abort(),
+                _ => codex_codes::ExecCommandApprovalResponse::denied("denied by approval handler"),
+            };
+            client.respond(id, &response).await.map_err(sdk_error)
+        }
+        ServerRequest::PermissionsRequestApproval(params) => {
+            let request = ApprovalRequest::new(
+                approval_request_id(&[&params.item_id], "codex-permissions-approval"),
+                ApprovalKind::Permissions,
+                params
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "Grant permissions".to_owned()),
+            )
+            .with_detail(Some(json!({
+                "reason": params.reason,
+                "itemId": params.item_id,
+            })));
+            let decision = codex_approval_decision(handler, request).await;
+            if is_allow(&decision) {
+                client
+                    .respond(
+                        id,
+                        &codex_codes::PermissionsRequestApprovalResponse {
+                            permissions: codex_codes::GrantedPermissionProfile::default(),
+                            scope: None,
+                            strict_auto_review: None,
+                        },
+                    )
+                    .await
+                    .map_err(sdk_error)
+            } else {
+                client
+                    .respond_error(id, -32000, "permission request denied")
+                    .await
+                    .map_err(sdk_error)
+            }
+        }
+        ServerRequest::ToolRequestUserInput(params) => {
+            let title = params
+                .questions
+                .first()
+                .map(|question| question.question.clone())
+                .filter(|question| !question.is_empty())
+                .unwrap_or_else(|| "User input requested".to_owned());
+            let request = ApprovalRequest::new(
+                approval_request_id(&[&params.item_id], "codex-user-input"),
+                ApprovalKind::UserInput,
+                title,
+            )
+            .with_detail(Some(json!({ "questions": params.questions })));
+            let decision = codex_approval_decision(handler, request).await;
+            let mut answers = std::collections::BTreeMap::new();
+            if let ApprovalDecision::UserInput { text } = decision {
+                if params.questions.is_empty() {
+                    answers.insert(
+                        "answer".to_owned(),
+                        codex_codes::ToolRequestUserInputAnswer {
+                            answers: vec![text],
+                        },
+                    );
+                } else {
+                    for question in &params.questions {
+                        let key = if question.id.is_empty() {
+                            "answer".to_owned()
+                        } else {
+                            question.id.clone()
+                        };
+                        answers.insert(
+                            key,
+                            codex_codes::ToolRequestUserInputAnswer {
+                                answers: vec![text.clone()],
+                            },
+                        );
+                    }
+                }
+            }
+            client
+                .respond(id, &codex_codes::ToolRequestUserInputResponse { answers })
+                .await
+                .map_err(sdk_error)
+        }
+        other => respond_request(client, id, other, PermissionMode::Interactive).await,
     }
 }
 
@@ -2483,6 +2760,7 @@ mod tests {
             thread_id: "thread-fixture".to_owned(),
             tree: AsyncMutex::new(tree),
             mode: PermissionMode::DenyAll,
+            approval_handler: None,
             profile: SessionProfile::Agentic,
             sandbox_policy: SandboxPolicy::HostDefault,
             cwd: PathBuf::new(),

@@ -1113,6 +1113,7 @@ fn initialize_params(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_connected(
     verified: &VerifiedRuntime,
     cwd: &Path,
@@ -1121,6 +1122,7 @@ async fn spawn_connected(
     resolved: (&str, &str),
     reasoning_effort: Option<&str>,
     launch_args: &[String],
+    env: &[(String, OsString)],
 ) -> Result<Connected, Refused> {
     let (resolved_provider, resolved_model) = resolved;
     let args: Vec<OsString> = launch_args.iter().map(OsString::from).collect();
@@ -1128,7 +1130,7 @@ async fn spawn_connected(
         program: verified.canonical.as_path(),
         args: &args,
         cwd,
-        env: &[],
+        env,
         stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: StdioMode::Piped,
@@ -1220,6 +1222,10 @@ impl Driver for DshDriver {
         true
     }
 
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         matches!(source, CatalogSource::DshDumpConfig)
     }
@@ -1284,6 +1290,7 @@ impl Driver for DshDriver {
             (&resolved_provider, &resolved_model),
             None,
             &launch_args,
+            &[],
         )
         .await?;
         let Connected { mut client, tree } = connected;
@@ -1386,6 +1393,7 @@ impl DshDriver {
             .model
             .as_ref()
             .and_then(|selection| selection.reasoning_effort.as_deref());
+        let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
         let connected = spawn_connected(
             &verified,
             &cwd,
@@ -1394,6 +1402,7 @@ impl DshDriver {
             (&resolved_provider, &resolved_model),
             reasoning_effort,
             &launch_args,
+            &env_overlay,
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
