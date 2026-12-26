@@ -1,6 +1,11 @@
 #![cfg(unix)]
 // Tests serialize fixture processes with a process-wide lock held across awaits.
 #![allow(clippy::await_holding_lock)]
+
+mod common;
+
+use common::{current_uid, fixture_lock, set_mode, write_rc};
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,36 +32,6 @@ use tempfile::TempDir;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::ChildStdout;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-
-static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
-
-fn fixture_lock() -> MutexGuard<'static, ()> {
-    FIXTURE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-}
-
-fn current_uid() -> u32 {
-    ProbeEnv::current().uid
-}
-
-fn set_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("permissions");
-}
-
-fn write_rc(home: &Path) {
-    let posix = "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n";
-    for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
-        fs::write(home.join(name), posix).expect("rc file");
-    }
-    fs::create_dir_all(home.join(".config/fish")).expect("fish config dir");
-    fs::write(
-        home.join(".config/fish/config.fish"),
-        "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
-    )
-    .expect("fish config");
-}
 
 struct Harness {
     _root: TempDir,

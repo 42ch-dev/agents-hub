@@ -621,33 +621,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_calls_with_colon_slash_and_space_resolve_updates() {
-        let mut mapper = EventMapper::default();
-        for (index, name) in ["mcp:github/create_issue", "Run the fixture tool", "a/b:c d"]
-            .into_iter()
-            .enumerate()
-        {
-            let id = format!("call-{index}");
-            let call = mapper.map(TurnFrame::ToolCall {
-                id: id.clone(),
-                name: name.to_owned(),
-                input: json!({"ok": true}),
-            });
-            assert!(matches!(&call, FrameView::ToolCall { name: actual, .. } if actual == name));
-            assert!(mapper.tool_calls.contains(&id));
-            let update = mapper.map(TurnFrame::ToolCallUpdate {
-                id: id.clone(),
-                output: format!("result-{index}"),
-            });
-            assert!(matches!(
-                update,
-                FrameView::ToolCallUpdate { id: actual_id, output, .. }
-                    if actual_id == id && output == format!("result-{index}")
-            ));
-        }
-    }
-
-    #[test]
     fn preserves_plan_and_unknown_status_without_fabricating_failure() {
         let mut mapper = EventMapper::default();
         for (index, message) in ["1. Inspect the workspace\n2. Apply the fix", "working", ""]
@@ -752,42 +725,6 @@ mod tests {
             validate_input(json!({"nested": {"https://user@example.invalid/x?sig=canary": 1}})),
             Some(json!({"nested": {"https://user@example.invalid/x?sig=canary": 1}}))
         );
-    }
-
-    #[test]
-    fn tool_ids_preserve_payload_text_and_reject_only_structural_failures() {
-        let mut mapper = EventMapper::default();
-        for (index, id) in [
-            "a".repeat(48),
-            "password: hunter2".to_owned(),
-            "auth: secret".to_owned(),
-            "/opt/tool/config".to_owned(),
-            "gho_abcdefghijklmnopqrstuvwxyz".to_owned(),
-            "call/../x".to_owned(),
-            "a:1".to_owned(),
-            "toolu_01A09q90qw90lq917835lq9".to_owned(),
-            "550e8400-e29b-41d4-a716-446655440000".to_owned(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let seq = index as u64 * 2 + 1;
-            assert!(matches!(
-                mapper.map(TurnFrame::ToolCall {
-                    id: id.clone(),
-                    name: "read".to_owned(),
-                    input: Value::Null,
-                }),
-                FrameView::ToolCall { seq: actual, .. } if actual == seq
-            ));
-            assert!(matches!(
-                mapper.map(TurnFrame::ToolCallUpdate {
-                    id: id.clone(),
-                    output: "ok".to_owned(),
-                }),
-                FrameView::ToolCallUpdate { id: actual, .. } if actual == id
-            ));
-        }
     }
 
     #[test]

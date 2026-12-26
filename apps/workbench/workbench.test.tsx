@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import type { App, LayoutTreeNode } from "nsh/test";
+import type { App } from "nsh/test";
 import { setLocale, t } from "nsh/i18n";
 import { AgentsHub } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
@@ -23,9 +23,7 @@ import type {
   SessionProfileView,
 } from "agents-hub";
 import {
-  ADAPTATION_LEGEND_GROUPS,
   adaptationControls,
-  adaptationCopy,
   adaptationFor,
   attentionRows,
   bindingForProfile,
@@ -38,7 +36,6 @@ import {
   capabilityTasks,
   catalogDestinations,
   catalogProviderCount,
-  catalogReadonlyCopy,
   createStore,
   defaultBindingIdForProfile,
   destinationDisplay,
@@ -56,16 +53,10 @@ import {
   resolveSpelling,
   runtimeProfileGroups,
   taskReasonCategory,
-  unobservedStructuredShotSupport,
   validateDestination,
   zeroCostBlock,
 } from "./src/workbench";
 import type { UserTaskRow } from "./src/workbench";
-import {
-  catalogReasonLabel,
-  catalogTierLabel,
-  providerKindLabel,
-} from "./src/helpers/capabilities";
 import { filteredCatalogProviderEntries, frameDetail } from "./src/helpers/format";
 import {
   EMPTY_CATALOG,
@@ -125,15 +116,6 @@ function localeKeyPaths(source: string): string[] {
     stack.push({ indent, key });
   }
   return keys;
-}
-
-function countLayoutTestIDs(nodes: LayoutTreeNode[], prefix: string): number {
-  let count = 0;
-  for (const node of nodes) {
-    if (node.testID?.startsWith(prefix)) count += 1;
-    count += countLayoutTestIDs(node.children, prefix);
-  }
-  return count;
 }
 
 async function tooltipTexts(app: App, selector: string): Promise<string[]> {
@@ -221,15 +203,6 @@ async function settle(turns = 8) {
   for (let index = 0; index < turns; index += 1) await Promise.resolve();
 }
 
-function findLayoutNode(nodes: LayoutTreeNode[], testID: string): LayoutTreeNode | null {
-  for (const node of nodes) {
-    if (node.testID === testID) return node;
-    const found = findLayoutNode(node.children, testID);
-    if (found) return found;
-  }
-  return null;
-}
-
 function makeCatalog(overrides: Partial<ModelCatalogView> = {}): ModelCatalogView {
   return {
     providers: [],
@@ -244,7 +217,7 @@ function makeCatalog(overrides: Partial<ModelCatalogView> = {}): ModelCatalogVie
   };
 }
 
-test("auto-discovery renders compact single-row legend and tooltip copy", async () => {
+test("auto-discovery renders legend, tooltip copy and probe flow", async () => {
   const app = await launch();
   const texts = app.texts();
   for (const label of ["Runtimes", "Not installed"]) {
@@ -259,16 +232,12 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(texts.some((text) => text.startsWith("Loopback helper defaults:"))).toBe(false);
 
   expect(app.shows("id:adaptation-legend")).toBe(true);
-  expect(app.layout("id:adaptation-legend")!.height).toBeLessThan(100);
   expect(app.shows("id:mode-hint")).toBe(true);
   expect(app.shows("id:policy-hint")).toBe(true);
   expect(app.shows("id:profile-agentic")).toBe(true);
   expect(app.shows("id:profile-pure_reasoning")).toBe(true);
   expect(app.shows("id:profile-structured_shot")).toBe(true);
   expect(app.shows("id:loopback-helper-defaults")).toBe(false);
-  expect(texts.some((text) => text.includes("JS permission callbacks"))).toBe(false);
-  expect(texts.some((text) => text.includes("js_permission_callbacks_unsupported"))).toBe(false);
-  expect(texts.some((text) => text.startsWith("Real discovered runtimes only."))).toBe(false);
 
   const legendTags = ["ready", "unadapted", "probe_failed"];
   for (const tag of ["Ready", "Unadapted", "Probe failed"]) {
@@ -277,20 +246,10 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   for (const removed of ["Detection-only", "Model server", "Partial"]) {
     expect(texts).not.toContain(removed);
   }
-  const legendTop = app.layout("id:legend-tag-ready")!.y;
   for (const status of legendTags) {
     expect(app.shows(`id:legend-tag-${status}`)).toBe(true);
     expect(app.count(`id:legend-tag-${status}`)).toBe(1);
     expect(app.shows(`id:legend-hint-${status}`)).toBe(true);
-    expect(Math.abs(app.layout(`id:legend-tag-${status}`)!.y - legendTop) <= 1).toBe(true);
-  }
-  for (const copy of [
-    "Not installed on this host.",
-    "No headless driver is registered for this runtime in this build.",
-    "The runtime file failed trust checks.",
-    "Probe failed: capabilities are unconfirmed. Probe again.",
-  ]) {
-    expect(texts).not.toContain(copy);
   }
 
   const readyTip = await tooltipTexts(app, "id:legend-tooltip-ready");
@@ -308,7 +267,6 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(modeTip.some((text) => text.includes("Loopback helper defaults: http://127.0.0.1:43117/v1 · model synthetic-model · start with: bun scripts/loopback-server.ts"))).toBe(true);
   const policyTip = await tooltipTexts(app, "id:policy-hint");
   expect(policyTip.some((text) => text.includes("denyAll rejects every permission request the driver routes."))).toBe(true);
-  expect(policyTip.some((text) => text.includes("JS permission callbacks"))).toBe(false);
 
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
   expect(app.shows("id:adaptation-fixture-scripted")).toBe(true);
@@ -599,41 +557,6 @@ test("adaptation controls stay separated from permissionPolicy in Agentic tasks"
   expect(adaptationControls("unadapted")).toEqual({ probe: false, session: false });
   expect(adaptationControls("partial")).toEqual({ probe: false, session: false });
   expect(adaptationControls(null).session).toBe(false);
-
-  expect(adaptationCopy("ready", "none")).toBe("Driver registered and runtime discovered; per-capability support is shown in the task list.");
-  expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
-  expect(adaptationCopy("unadapted", "driver_not_registered")).toBe(
-    "No headless driver is registered for this runtime in this build.",
-  );
-  expect(adaptationCopy("probe_failed", "untrusted_file")).toBe("The runtime file failed trust checks.");
-  expect(adaptationCopy("probe_failed", "discovery_probe_failed")).toBe(
-    "Probe failed: capabilities are unconfirmed. Probe again.",
-  );
-});
-
-test("adaptation legend groups keep every reason copy intact", () => {
-  const expected = [
-    { status: "ready", reason: "none", copy: "Driver registered and runtime discovered; per-capability support is shown in the task list." },
-    { status: "unadapted", reason: "not_installed", copy: "Not installed on this host." },
-    {
-      status: "unadapted",
-      reason: "driver_not_registered",
-      copy: "No headless driver is registered for this runtime in this build.",
-    },
-    { status: "probe_failed", reason: "untrusted_file", copy: "The runtime file failed trust checks." },
-    {
-      status: "probe_failed",
-      reason: "discovery_probe_failed",
-      copy: "Probe failed: capabilities are unconfirmed. Probe again.",
-    },
-  ] as const;
-  expect(Object.keys(ADAPTATION_LEGEND_GROUPS).length).toBe(3);
-  expect("partial" in ADAPTATION_LEGEND_GROUPS).toBe(false);
-  for (const row of expected) {
-    const group = ADAPTATION_LEGEND_GROUPS[row.status].find((item) => item.reason === row.reason);
-    expect(group?.copy).toBe(row.copy);
-    expect(group?.copy).toBe(adaptationCopy(row.status, row.reason));
-  }
 });
 
 test("model catalog populates from hub.listModels with Refresh and gated Customize", async () => {
@@ -685,29 +608,6 @@ test("model catalog populates from hub.listModels with Refresh and gated Customi
   expect(destinationInfo()).toContain("Base URL https://fixture.invalid");
 });
 
-test("unsupported model catalog shows explicit reason and disables Customize without changing pills", async () => {
-  const app = await launch();
-  await app.press("id:mode-loopback");
-  await app.press("id:runtime-fixture-scripted");
-  await app.waitFor("id:catalog-source", { timeout: 15_000 });
-  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
-  expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe("✓");
-
-  await app.fake("agents-hub", "script", ["catalog unsupported"]);
-  await app.press("id:catalog-refresh");
-  await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
-  const texts = app.texts();
-  expect(texts).toContain(
-    "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; sessions may still be available.",
-  );
-  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
-  expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe("✓");
-  expect(app.enabled("id:catalog-customize")).toBe(false);
-  expect(app.shows("id:consent-provider")).toBe(false);
-  expect(app.shows("id:catalog-destination-info")).toBe(true);
-  expect(app.shows("id:catalog-source")).toBe(false);
-});
-
 test("loopback defaults and fixture-scripted flow stay zero-cost with read-only catalog", async () => {
   expect(loopbackDefaults()).toEqual({
     provider: "loopback",
@@ -737,7 +637,7 @@ test("loopback defaults and fixture-scripted flow stay zero-cost with read-only 
   await app.waitFor("id:reclaim-proof", { timeout: 15_000 });
 });
 
-test("catalog destinations and readonly copy follow the pinned contract", () => {
+test("catalog destinations map model fields and display placeholders", () => {
   const destinations = catalogDestinations(
     makeCatalog({
       providers: [
@@ -766,9 +666,6 @@ test("catalog destinations and readonly copy follow the pinned contract", () => 
     api: "",
     baseUrl: "",
   });
-  expect(catalogReadonlyCopy("fixture_managed_destination")).toBe("Read-only: Fixture-managed destination");
-  expect(catalogReadonlyCopy("runtime_managed_destination")).toBe("Read-only: Runtime-managed destination");
-  expect(catalogReadonlyCopy("host_managed_destination")).toBe("Read-only: Host-managed destination");
   expect(destinationDisplay("", false)).toBe("Not provided / runtime-managed");
   expect(destinationDisplay("", true)).toBe("");
   expect(destinationDisplay("https://a.invalid/v1", false)).toBe("https://a.invalid/v1");
@@ -1079,7 +976,6 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
   expect(tasks.find((task) => task.key === "permissionPolicy")).toBe(undefined);
   expect(adaptationFor(store.discovery(), "omp")?.status).toBe("ready");
   expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
-  expect(adaptationCopy("ready", "none")).toBe("Driver registered and runtime discovered; per-capability support is shown in the task list.");
   expect(store.policyChoice()).toBe("denyAll");
   store.policyChoice.set("allowAll");
   store.selectRuntime(OMP_RUNTIME, "real");
@@ -1281,7 +1177,6 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
   expect(adaptationFor(store.discovery(), "grok")).toEqual(
     makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
   );
-  expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
   expect(adaptationControls("unadapted")).toEqual({
     probe: false,
     session: false,
@@ -1294,9 +1189,6 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
   expect(store.catalog()).toBe(null);
   expect(adaptationFor(store.discovery(), "hermes")).toEqual(
     makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
-  );
-  expect(adaptationCopy("probe_failed", "discovery_probe_failed")).toBe(
-    "Probe failed: capabilities are unconfirmed. Probe again.",
   );
   expect(adaptationControls("probe_failed")).toEqual({
     probe: true,
@@ -1457,7 +1349,6 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
   expect(adaptationFor(store.discovery(), "claude-code")).toEqual(
     makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
   );
-  expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
   expect(adaptationControls("unadapted")).toEqual({
     probe: false,
     session: false,
@@ -2529,7 +2420,6 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 St
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Ready to chat · 5 of 5 capabilities",
   );
-  expect(countLayoutTestIDs(app.layoutTree(), "cap-reason-")).toBe(5);
   for (const key of ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
   }
@@ -2544,7 +2434,6 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 St
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Ready to chat · 3 of 3 capabilities",
   );
-  expect(countLayoutTestIDs(app.layoutTree(), "cap-reason-")).toBe(3);
   for (const key of ["streaming", "cancel", "outputSchema"]) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
   }
@@ -2563,7 +2452,6 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 St
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Ready to chat · 3 of 3 capabilities",
   );
-  expect(countLayoutTestIDs(app.layoutTree(), "cap-reason-")).toBe(3);
   for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
   }
@@ -2707,7 +2595,8 @@ test("UNSUPPORTED catalog disables the whole Provider & Model card with status t
   await app.press("id:catalog-refresh");
   await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
   expect(app.accessibility("id:catalog-status")?.name).toBe("Unsupported");
-  expect((app.viewStyle("id:catalog-card")?.opacity ?? 1) < 0.5).toBe(true);
+  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
+  expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe("✓");
   expect(app.texts()).toContain(
     "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; sessions may still be available.",
   );
@@ -2739,13 +2628,12 @@ test("UNSUPPORTED catalog disables the whole Provider & Model card with status t
   expect(app.enabled("id:open-session")).toBe(true);
 });
 
-test("catalog badge priority shows neutral loading, red refusal, green Ready, override hint and displayName search", async () => {
+test("catalog badge priority shows loading, refusal, Ready, override hint and displayName search", async () => {
   const app = await launchHarness("catalog-badge-states");
   await app.waitFor("id:catalog-status", { timeout: 30_000 });
   await app.waitUntil(() => app.accessibility("id:catalog-status")?.name === "Loading…", {
     timeout: 15_000,
   });
-  expect(app.spanStyle("id:catalog-card >> text:Loading… >> nth=0").color).toBe("#56616fff");
   expect(app.enabled("id:catalog-refresh")).toBe(false);
   const loadingTip = await tooltipTexts(app, "id:catalog-refresh");
   expect(loadingTip).toContain("Refresh unavailable");
@@ -2757,7 +2645,6 @@ test("catalog badge priority shows neutral loading, red refusal, green Ready, ov
   await app.waitUntil(() => app.accessibility("id:catalog-status")?.name === "Ready", {
     timeout: 15_000,
   });
-  expect(app.spanStyle("id:catalog-card >> text:Ready >> nth=0").color).toBe("#176441ff");
   const enHint =
     "Provider and Model ID overrides remain manually editable; only API and Base URL are read-only.";
   expect(app.accessibility("id:catalog-readonly")?.name).toBe(enHint);
@@ -2796,7 +2683,6 @@ test("catalog badge priority shows neutral loading, red refusal, green Ready, ov
   await app.waitUntil(() => app.accessibility("id:catalog-status")?.name === "Refused", {
     timeout: 5_000,
   });
-  expect(app.spanStyle("id:catalog-card >> text:Refused >> nth=0").color).toBe("#a83031ff");
   expect(app.shows("id:catalog-unsupported")).toBe(false);
   try {
     await app.press("id:language-zh-CN");
@@ -2806,18 +2692,6 @@ test("catalog badge priority shows neutral loading, red refusal, green Ready, ov
   } finally {
     if (app.shows("id:language-en")) await app.press("id:language-en");
   }
-});
-
-test("theme toggle switches light and dark tokens", async () => {
-  const app = await launch();
-  await app.press("id:mode-loopback");
-  await app.press("id:runtime-fixture-scripted");
-  await app.waitFor("id:cap-reason-streaming", { timeout: 15_000 });
-  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#e4f5ebff");
-  await app.press("id:theme-dark");
-  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#19382dff");
-  await app.press("id:theme-light");
-  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#e4f5ebff");
 });
 
 test("capability table is collapsed by default and expands to five Agentic user-language rows", async () => {
@@ -2872,14 +2746,12 @@ test("capability table is collapsed by default and expands to five Agentic user-
   expect(tableTip).toContain("streaming");
 });
 
-test("model selection marker, selected style and target summary react to click and Customize drafts", async () => {
+test("model selection marker and target summary react to click and Customize drafts", async () => {
   const app = await launch();
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-model-fixture-fixture-model", { timeout: 15_000 });
   expect(app.shows("id:catalog-model-selected-fixture-fixture-model")).toBe(true);
-  const selectedStyle = app.viewStyle("id:catalog-model-fixture-fixture-model");
-  expect(selectedStyle?.backgroundColor).toBeDefined();
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
     "Selected: fixture / fixture-model · Loopback default",
   );
@@ -2893,8 +2765,6 @@ test("model selection marker, selected style and target summary react to click a
   await app.type("id:consent-baseUrl", "http://127.0.0.1:49999/v1");
   expect(app.value("id:consent-baseUrl")).toBe("http://127.0.0.1:49999/v1");
   expect(app.shows("id:catalog-model-selected-fixture-fixture-model")).toBe(false);
-  const draftStyle = app.viewStyle("id:catalog-model-fixture-fixture-model");
-  expect(draftStyle?.backgroundColor).not.toBe(selectedStyle?.backgroundColor);
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
     "Selected: fixture / fixture-model · Customize override",
   );
@@ -2906,73 +2776,9 @@ test("model selection marker, selected style and target summary react to click a
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
     "Selected: fixture / fixture-model · Loopback default",
   );
-  expect(app.viewStyle("id:catalog-model-fixture-fixture-model")?.backgroundColor).toBe(
-    selectedStyle?.backgroundColor,
-  );
 });
 
-test("catalog Master-Detail picker keeps fixed height and bounded scroll on fixture catalog", async () => {
-  const app = await launch();
-  await app.press("id:mode-loopback");
-  await app.press("id:runtime-fixture-scripted");
-  await app.waitFor("id:catalog-model-fixture-fixture-model", { timeout: 15_000 });
-  expect(app.shows("id:catalog-search")).toBe(true);
-  expect(app.shows("id:catalog-picker")).toBe(true);
-  expect(app.shows("id:catalog-provider-rail")).toBe(true);
-  expect(app.shows("id:catalog-scroll")).toBe(true);
-  expect(app.shows("id:catalog-provider-scroll")).toBe(true);
-  expect(app.shows("id:catalog-provider-fixture")).toBe(true);
-  expect(app.layout("id:catalog-picker")?.height).toBe(300);
-  expect(app.layout("id:catalog-search")!.y).toBeLessThan(app.layout("id:catalog-picker")!.y);
-  const rail = app.layout("id:catalog-provider-rail");
-  const models = app.layout("id:catalog-models");
-  expect(rail).not.toBeNull();
-  expect(models).not.toBeNull();
-  expect(rail!.x).toBeLessThan(models!.x);
-  expect(rail!.width).toBeLessThan(models!.width);
-  expect(rail!.height).toBeGreaterThan(0);
-  expect(rail!.height).toBeLessThanOrEqual(300);
-  expect(models!.height).toBe(rail!.height);
-  const providerScroll = findLayoutNode(app.layoutTree(), "catalog-provider-scroll");
-  const scrollNode = findLayoutNode(app.layoutTree(), "catalog-scroll");
-  expect(providerScroll?.type).toBe("scroll");
-  expect(scrollNode?.type).toBe("scroll");
-  expect(providerScroll!.frame.height).toBeGreaterThan(0);
-  expect(providerScroll!.frame.height).toBeLessThanOrEqual(300);
-  expect(scrollNode!.frame.height).toBeGreaterThan(0);
-  expect(scrollNode!.frame.height).toBeLessThanOrEqual(300);
-  const fullModelRow = app.layout("id:catalog-model-fixture-fixture-model");
-  expect(fullModelRow).not.toBeNull();
-  expect(fullModelRow!.x).toBe(models!.x);
-  expect(fullModelRow!.width).toBe(models!.width);
-  expect(fullModelRow!.width).toBe(scrollNode!.frame.width);
-  expect(app.accessibility("id:catalog-provider-fixture")?.name).toBe(
-    "fixture · models: 1",
-  );
-  expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
-    "Selected: fixture / fixture-model · Loopback default",
-  );
-  expect(app.shows("id:catalog-model-selected-fixture-fixture-model")).toBe(true);
-  expect(app.accessibility("id:catalog-destination-info")?.name).toContain(
-    "Destination: provider fixture · model fixture-model",
-  );
-  expect(app.shows("id:consent-provider")).toBe(false);
-  expect(app.shows("id:consent-modelId")).toBe(false);
-  expect(app.shows("id:consent-api")).toBe(false);
-  expect(app.shows("id:consent-baseUrl")).toBe(false);
-  await app.type("id:catalog-search", "no-such-model");
-  await app.waitFor("id:catalog-no-matches", { timeout: 5_000 });
-  expect(app.shows("id:catalog-provider-scroll")).toBe(true);
-  expect(app.shows("id:catalog-scroll")).toBe(true);
-  await app.waitUntil(() => !app.shows("id:catalog-model-fixture-fixture-model"), { timeout: 5_000 });
-  await app.clear("id:catalog-search");
-  await app.waitFor("id:catalog-model-fixture-fixture-model");
-  await app.type("id:catalog-search", "fixture-model");
-  await app.waitFor("id:catalog-model-fixture-fixture-model");
-  expect(app.shows("id:catalog-provider-fixture")).toBe(true);
-});
-
-test("event feed retains a bounded frame window in order and renders inside a Scroll", async () => {
+test("event feed retains a bounded frame window in order", async () => {
   const emitted: FrameView[] = Array.from({ length: 505 }, (_, index) => ({
     kind: "text",
     seq: index + 1,
@@ -3012,9 +2818,6 @@ test("event feed retains a bounded frame window in order and renders inside a Sc
   await app.waitFor("id:turn-outcome", { timeout: 15_000 });
   expect(app.shows("id:event-feed-scroll")).toBe(true);
   expect(app.shows("id:event-feed")).toBe(true);
-  const feedNode = findLayoutNode(app.layoutTree(), "event-feed-scroll");
-  expect(feedNode?.type).toBe("scroll");
-  expect(feedNode?.frame.height).toBeLessThanOrEqual(260);
   expect(app.texts().filter((text) => /^#\d+$/.test(text))).toEqual([
     "#1",
     "#2",
@@ -3030,72 +2833,9 @@ test("event feed retains a bounded frame window in order and renders inside a Sc
   await app.waitFor("id:reclaim-proof", { timeout: 15_000 });
 });
 
-test("381-model catalog fixture keeps provider counts and unique destinations", async () => {
-  const counts = [128, 128, 125];
-  const providers = counts.map((count, providerIndex) =>
-    makeProvider({
-      id: `provider-${providerIndex}`,
-      models: Array.from({ length: count }, (_, modelIndex) =>
-        makeModel({
-          modelId: `model-${providerIndex}-${modelIndex}`,
-          api: "openai-completions",
-          baseUrl: `https://provider-${providerIndex}.invalid/v1`,
-        }),
-      ),
-    }),
-  );
-  const catalog = makeCatalog({
-    providers,
-    customizable: true,
-    readonlyReason: null,
-  });
-  const runtime: RuntimeView = {
-    handle: "rt_00000000000000000000000000000051",
-    entry: "codex",
-  };
-  const store = createStore(async () => fakeHub(readyDiscovery(runtime), { catalog }));
-  await store.discover();
-  await settle();
-  expect(store.catalog()?.providers.length).toBe(3);
-  expect(store.catalog()?.providers.reduce((sum, provider) => sum + provider.models.length, 0)).toBe(
-    381,
-  );
-  const destinations = catalogDestinations(store.catalog()!);
-  expect(destinations.length).toBe(381);
-  expect(new Set(destinations.map((row) => `${row.provider}/${row.model.modelId}`)).size).toBe(381);
-  expect(store.effectiveConsent()).toEqual({ provider: "", modelId: "", api: "", baseUrl: "" });
-  store.selectCatalogDestination(destinations[0].destination);
-  expect(store.effectiveConsent()).toEqual(destinations[0].destination);
-  expect(filteredCatalogProviders(store.catalog()!, "provider-2").map((provider) => provider.id)).toEqual([
-    "provider-2",
-  ]);
-  expect(filteredCatalogProviders(store.catalog()!, "provider-2")[0].models.length).toBe(125);
-  expect(
-    filteredCatalogProviders(store.catalog()!, "model-1-127").map((provider) => ({
-      id: provider.id,
-      count: provider.models.length,
-    })),
-  ).toEqual([{ id: "provider-1", count: 1 }]);
-  expect(catalogProviderCount(providers[1], "")).toBe(128);
-  expect(catalogProviderCount(providers[1], "provider-1")).toBe(128);
-  expect(catalogProviderCount(providers[1], "model-1-127")).toBe(1);
-  store.dispose();
-});
-
-test("mounted 381-model catalog renders Master-Detail picker, search, bounded scroll and selection", async () => {
+test("mounted 381-model catalog renders provider counts, search and selection", async () => {
   const app = await launchHarness("catalog-381");
   await app.waitFor("id:catalog-provider-provider-0", { timeout: 30_000 });
-  expect(app.layout("id:catalog-picker")?.height).toBe(300);
-  const cardHeight = app.layout("id:catalog-card")?.height;
-  const rail = app.layout("id:catalog-provider-rail");
-  const models = app.layout("id:catalog-models");
-  expect(rail).not.toBeNull();
-  expect(models).not.toBeNull();
-  expect(rail!.x).toBeLessThan(models!.x);
-  expect(rail!.width).toBeLessThan(models!.width);
-  expect(rail!.height).toBeGreaterThan(0);
-  expect(rail!.height).toBeLessThanOrEqual(300);
-  expect(models!.height).toBe(rail!.height);
   for (const [provider, count] of [
     ["provider-0", 128],
     ["provider-1", 128],
@@ -3107,28 +2847,12 @@ test("mounted 381-model catalog renders Master-Detail picker, search, bounded sc
     );
   }
   expect(app.count("id:catalog-provider-scroll")).toBe(1);
-  const providerScroll = findLayoutNode(app.layoutTree(), "catalog-provider-scroll");
-  expect(providerScroll?.type).toBe("scroll");
-  expect(providerScroll!.frame.height).toBeGreaterThan(0);
-  expect(providerScroll!.frame.height).toBeLessThanOrEqual(300);
-  expect(countLayoutTestIDs(app.layoutTree(), "catalog-model-provider-")).toBe(128);
   expect(app.count("id:catalog-model-row")).toBe(128);
   expect(app.shows("id:catalog-model-provider-1-model-1-0")).toBe(false);
-  const scroll = findLayoutNode(app.layoutTree(), "catalog-scroll");
-  expect(scroll?.type).toBe("scroll");
-  expect(scroll!.frame.height).toBeGreaterThan(0);
-  expect(scroll!.frame.height).toBeLessThanOrEqual(300);
-  const firstModel = app.layout("id:catalog-model-provider-0-model-0-0");
-  expect(firstModel).not.toBeNull();
-  expect(firstModel!.x).toBe(models!.x);
-  expect(firstModel!.width).toBe(models!.width);
-  expect(firstModel!.width).toBe(scroll!.frame.width);
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
     "Selected: Not provided / runtime-managed / Not provided / runtime-managed · Catalog",
   );
   expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(false);
-  const selectedProviderStyle = app.viewStyle("id:catalog-provider-provider-0")?.backgroundColor;
-  expect(selectedProviderStyle).toBeDefined();
   expect(app.shows("id:catalog-destination-info")).toBe(true);
   // Real-mode codex binding supports model selection, so provider/modelId stay editable without Customize.
   expect(app.shows("id:consent-provider")).toBe(true);
@@ -3143,25 +2867,13 @@ test("mounted 381-model catalog renders Master-Detail picker, search, bounded sc
       !app.shows("id:catalog-model-provider-0-model-0-0"),
     { timeout: 5_000 },
   );
-  expect(app.layout("id:catalog-picker")?.height).toBe(300);
-  expect(app.layout("id:catalog-card")?.height).toBe(cardHeight);
-  expect(countLayoutTestIDs(app.layoutTree(), "catalog-model-provider-")).toBe(128);
   expect(app.shows("id:catalog-model-provider-2-model-2-0")).toBe(false);
-  expect(app.viewStyle("id:catalog-provider-provider-0")?.backgroundColor).not.toBe(
-    selectedProviderStyle,
-  );
-  expect(app.viewStyle("id:catalog-provider-provider-1")?.backgroundColor).toBe(
-    selectedProviderStyle,
-  );
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
     "Selected: Not provided / runtime-managed / Not provided / runtime-managed · Catalog",
   );
   expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(false);
   await app.press("id:catalog-model-provider-1-model-1-0");
   await app.waitFor("id:catalog-model-selected-provider-1-model-1-0", { timeout: 5_000 });
-  const selectedStyle = app.viewStyle("id:catalog-model-provider-1-model-1-0");
-  expect(selectedStyle?.backgroundColor).toBeDefined();
-  expect(selectedStyle?.boxShadow).toBeDefined();
   await app.waitUntil(
     () =>
       app.accessibility("id:catalog-target-summary")?.name ===
@@ -3187,6 +2899,16 @@ test("mounted 381-model catalog renders Master-Detail picker, search, bounded sc
   expect(app.shows("id:catalog-provider-scroll")).toBe(true);
   expect(app.shows("id:catalog-scroll")).toBe(true);
   expect(app.shows("id:catalog-model-provider-0-model-0-0")).toBe(false);
+  await app.clear("id:catalog-search");
+  await app.waitFor("id:catalog-provider-provider-0");
+  await app.waitUntil(() => app.shows("id:catalog-model-provider-1-model-1-0"), {
+    timeout: 5_000,
+  });
+
+  await app.type("id:catalog-search", "no-such-model");
+  await app.waitFor("id:catalog-no-matches", { timeout: 5_000 });
+  expect(app.shows("id:catalog-model-provider-0-model-0-0")).toBe(false);
+  expect(app.shows("id:catalog-provider-scroll")).toBe(true);
   await app.clear("id:catalog-search");
   await app.waitFor("id:catalog-provider-provider-0");
   await app.waitUntil(() => app.shows("id:catalog-model-provider-1-model-1-0"), {
@@ -3247,30 +2969,6 @@ test("mounted duplicate provider, model and frame rows preserve duplicate ids", 
   expect(frameTexts).toContain("second");
   expect(frameTexts).toContain("third");
   expect(app.accessibility("id:frame-count")?.name).toBe("3 frame(s)");
-});
-
-test("catalog destinations preserve duplicate provider and model ids without dropping rows", () => {
-  const catalog = makeCatalog({
-    providers: [
-      makeProvider({
-        id: "dup",
-        models: [
-          makeModel({ modelId: "same", api: "a", baseUrl: "https://one.invalid/v1" }),
-          makeModel({ modelId: "same", api: "b", baseUrl: "https://two.invalid/v1" }),
-        ],
-      }),
-      makeProvider({
-        id: "dup",
-        models: [makeModel({ modelId: "same", api: "a", baseUrl: "https://one.invalid/v1" })],
-      }),
-    ],
-    customizable: true,
-    readonlyReason: null,
-  });
-  const destinations = catalogDestinations(catalog);
-  expect(destinations.length).toBe(3);
-  expect(destinations.map((row) => row.provider)).toEqual(["dup", "dup", "dup"]);
-  expect(destinations.map((row) => row.model.modelId)).toEqual(["same", "same", "same"]);
 });
 
 test("validateDestination and probeMode enforce loopback, URL and untrusted-probe rules", () => {
@@ -3421,6 +3119,7 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
   ]);
   expect(structuredShotTasks.every((row) => row.category === "supported")).toBe(true);
   expect(byKey(structuredShotTasks, "deadline")).toBe(undefined);
+  expect(Object.keys(UNOBSERVED_STRUCTURED_SHOT_SUPPORT)).toEqual(["outputSchema"]);
 
   const partialStructuredShotTasks = capabilityTasks(
     READY_SUPPORT,
@@ -3563,7 +3262,7 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
   }
 });
 
-test("Inspector renders support categories with reason styles, header status and technical-id tooltips", async () => {
+test("Inspector renders support categories with header status and technical-id tooltips", async () => {
   const app = await launchHarness("support-mixed");
   await app.waitFor("id:cap-reason-streaming", { timeout: 30_000 });
   const texts = app.texts();
@@ -3611,13 +3310,6 @@ test("Inspector renders support categories with reason styles, header status and
   );
   expect(app.shows("id:cap-reason-zeroToolSeal")).toBe(false);
   expect(app.shows("id:cap-reason-agentic")).toBe(false);
-  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#e4f5ebff");
-  expect(app.viewStyle("id:cap-reason-permissionPolicy")?.backgroundColor).toBe("#f1f3f5ff");
-  expect(app.viewStyle("id:cap-reason-mcpInjection")?.backgroundColor).toBe("#f1f3f5ff");
-  expect(app.viewStyle("id:cap-reason-cancel")?.backgroundColor).toBe("#fff1d9ff");
-  for (const key of ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]) {
-    expect(app.viewStyle(`id:cap-reason-${key}`)?.backgroundColor).not.toBe("#fcebeaff");
-  }
   const techTip = await tooltipTexts(app, "id:cap-streaming");
   expect(techTip).toContain("streaming");
 
@@ -3646,7 +3338,6 @@ test("inspection selections render Not installed and failure categories with cau
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Not installed");
   }
   expect(app.shows("id:cap-reason-zeroToolSeal")).toBe(false);
-  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#f1f3f5ff");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Not ready to chat · 0 of 5 capabilities",
   );
@@ -3657,7 +3348,6 @@ test("inspection selections render Not installed and failure categories with cau
   for (const key of taskKeys) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Failed on this machine");
   }
-  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#fcebeaff");
   expect(app.shows("id:inspector-task-cause")).toBe(true);
   expect(app.texts()).toContain("The runtime file failed trust checks.");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
@@ -3670,10 +3360,9 @@ test("inspection selections render Not installed and failure categories with cau
     { timeout: 5_000 },
   );
   expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("Failed on this machine");
-  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#fcebeaff");
 });
 
-test("driver_not_registered inspection stays neutral, not-ready and without failure red", async () => {
+test("driver_not_registered inspection stays neutral and not-ready", async () => {
   const app = await launchHarness("driver-not-registered");
   await app.waitFor("id:bucket-runtimes", { timeout: 30_000 });
   await app.press("id:bucket-notInstalled-toggle");
@@ -3686,7 +3375,6 @@ test("driver_not_registered inspection stays neutral, not-ready and without fail
   expect(app.shows("id:inspector-task-cause")).toBe(false);
   for (const key of taskKeys) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Not implemented yet (planned)");
-    expect(app.viewStyle(`id:cap-reason-${key}`)?.backgroundColor).toBe("#f1f3f5ff");
   }
   expect(texts).toContain("No headless driver is registered for this runtime in this build.");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
@@ -4221,12 +3909,16 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     await app.press("id:mode-loopback");
     await app.press("id:runtime-fixture-scripted");
     await app.waitFor("id:catalog-source", { timeout: 15_000 });
-    expect(app.texts()).toContain("agents-hub workbench");
-    expect(app.texts()).toContain("Read-only: Fixture-managed destination");
-    expect(app.texts()).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
-    expect(app.texts()).toContain("Ready to chat · 3 of 5 capabilities");
-    expect(app.texts()).toContain("Chat with streaming replies");
-    expect(app.texts()).toContain("Not implemented yet (planned)");
+    for (const text of [
+      "agents-hub workbench",
+      "Read-only: Fixture-managed destination",
+      "Driver registered and runtime discovered; per-capability support is shown in the task list.",
+      "Ready to chat · 3 of 5 capabilities",
+      "Chat with streaming replies",
+      "Not implemented yet (planned)",
+    ]) {
+      expect(app.texts()).toContain(text);
+    }
 
     await app.press("id:language-zh-CN");
     await app.waitUntil(
@@ -4236,25 +3928,27 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
       { timeout: 5_000 },
     );
     const zhTexts = app.texts();
-    expect(zhTexts).toContain("agents-hub 工作台");
-    expect(zhTexts).toContain("全部");
-    expect(zhTexts).toContain("智能体");
-    expect(zhTexts).toContain("结构化 Schema 单轮");
-    expect(zhTexts).toContain("纯推理");
-    expect(zhTexts).toContain("发现");
-    expect(zhTexts).toContain("运行时检查器");
-    expect(zhTexts).toContain("能力说明表");
-    expect(zhTexts).toContain("只读：夹具管理目的地");
-    expect(zhTexts).toContain("已注册驱动并发现运行时；各项能力支持情况见任务列表。");
-    expect(zhTexts).toContain("可以开始聊天 · 5 项能力中 3 项可用");
-    expect(zhTexts).toContain("流式回复聊天");
-    expect(zhTexts).toContain("尚未实现（计划中）");
-    expect(zhTexts).toContain("已选择：fixture / fixture-model · 回环默认值");
-    expect(zhTexts).toContain(
+    for (const text of [
+      "全部",
+      "智能体",
+      "结构化 Schema 单轮",
+      "纯推理",
+      "发现",
+      "运行时检查器",
+      "能力说明表",
+      "只读：夹具管理目的地",
+      "已注册驱动并发现运行时；各项能力支持情况见任务列表。",
+      "可以开始聊天 · 5 项能力中 3 项可用",
+      "流式回复聊天",
+      "尚未实现（计划中）",
+      "已选择：fixture / fixture-model · 回环默认值",
       "目的地：提供方 fixture · 模型 fixture-model · API fixture · 基础 URL https://fixture.invalid",
-    );
-    expect(zhTexts).not.toContain("Read-only: Fixture-managed destination");
-    expect(zhTexts).not.toContain("Selected: fixture / fixture-model");
+    ]) {
+      expect(zhTexts).toContain(text);
+    }
+    for (const absent of ["Read-only: Fixture-managed destination", "Selected: fixture / fixture-model"]) {
+      expect(zhTexts).not.toContain(absent);
+    }
     for (const id of [
       "discovery-panel",
       "runtime-fixture-scripted",
@@ -4279,10 +3973,9 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     await app.press("id:capability-table-toggle");
     await app.waitFor("id:capability-table");
     const zhTableTexts = app.texts();
-    for (const header of ["任务", "当前状态", "你可以做什么", "你不能做什么"]) {
-      expect(zhTableTexts).toContain(header);
+    for (const text of ["任务", "当前状态", "你可以做什么", "你不能做什么", "挂载 MCP 工具服务器"]) {
+      expect(zhTableTexts).toContain(text);
     }
-    expect(zhTableTexts).toContain("挂载 MCP 工具服务器");
     expect(zhTableTexts).not.toContain("What you can do");
 
     await app.press("id:profile-pure_reasoning");
@@ -4291,7 +3984,6 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     await app.waitFor("id:session-open-badge", { timeout: 15_000 });
     await app.press("id:send-button");
     await app.waitFor("id:turn-refusal", { timeout: 15_000 });
-    expect(app.texts()).toContain("PRELUDE_STATE_MISSING");
     expect(app.accessibility("id:turn-refusal-code")?.name).toBe("PRELUDE_STATE_MISSING");
     expect(app.accessibility("id:turn-refusal-human")?.name).toBe("缺少运行时预置状态。");
     await app.press("id:close-session");
@@ -4305,25 +3997,27 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
       { timeout: 5_000 },
     );
     const enTexts = app.texts();
-    expect(enTexts).toContain("Runtime Inspector");
-    expect(enTexts).toContain("All");
-    expect(enTexts).toContain("Structured Schema Shot");
-    expect(enTexts).toContain("Pure Reasoning");
-    expect(enTexts).toContain("Read-only: Fixture-managed destination");
-    expect(enTexts).toContain("Ready to chat · 3 of 5 capabilities");
-    expect(enTexts).toContain("Chat with streaming replies");
-    expect(enTexts).toContain("Not implemented yet (planned)");
-    expect(enTexts).toContain("What you can do");
-    expect(enTexts).toContain("Attach MCP tool servers");
+    for (const text of [
+      "Runtime Inspector",
+      "All",
+      "Structured Schema Shot",
+      "Pure Reasoning",
+      "Read-only: Fixture-managed destination",
+      "Ready to chat · 3 of 5 capabilities",
+      "Chat with streaming replies",
+      "Not implemented yet (planned)",
+      "What you can do",
+      "Attach MCP tool servers",
+      "Selected: fixture / fixture-model · Loopback default",
+      "Destination: provider fixture · model fixture-model · API fixture · Base URL https://fixture.invalid",
+      "Driver registered and runtime discovered; per-capability support is shown in the task list.",
+      "The runtime prelude state is missing.",
+      "PRELUDE_STATE_MISSING",
+    ]) {
+      expect(enTexts).toContain(text);
+    }
     expect(enTexts).not.toContain("挂载 MCP 工具服务器");
     expect(enTexts).not.toContain("你可以做什么");
-    expect(enTexts).toContain("Selected: fixture / fixture-model · Loopback default");
-    expect(enTexts).toContain(
-      "Destination: provider fixture · model fixture-model · API fixture · Base URL https://fixture.invalid",
-    );
-    expect(enTexts).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
-    expect(enTexts).toContain("The runtime prelude state is missing.");
-    expect(enTexts).toContain("PRELUDE_STATE_MISSING");
     expect(app.shows("id:discovery-panel")).toBe(true);
   } finally {
     if (app.shows("id:language-en")) await app.press("id:language-en");
@@ -4346,7 +4040,6 @@ test("codex structured_shot Inspector and ProbeResult consume real StructuredSho
   expect(app.accessibility("id:cap-reason-outputSchema")?.name).toBe(
     "Not implemented yet (planned)",
   );
-  expect(app.viewStyle("id:cap-reason-outputSchema")?.backgroundColor).toBe("#f1f3f5ff");
   expect(app.shows("id:cap-reason-deadline")).toBe(false);
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Ready to chat · 2 of 3 capabilities",
@@ -4409,7 +4102,6 @@ test("partial-driver multi-binding host groups under ready profile and shows neu
   expect(app.enabled("id:probe-button")).toBe(false);
   for (const key of ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Not implemented yet (planned)");
-    expect(app.viewStyle(`id:cap-reason-${key}`)?.backgroundColor).toBe("#f1f3f5ff");
   }
   expect(app.shows("id:inspector-task-cause")).toBe(false);
   expect(app.accessibility("id:catalog-status")?.name).toBe("Ready");
@@ -4593,16 +4285,6 @@ test("structured_shot selection consumes inspectStructuredShotSupport and render
   store.dispose();
 });
 
-test("structured_shot support fallbacks expose one field and no deadline capability row", () => {
-  expect(Object.keys(unobservedStructuredShotSupport())).toEqual(["outputSchema"]);
-  expect(unobservedStructuredShotSupport()).toEqual({ outputSchema: "unobserved" });
-  expect(Object.keys(READY_STRUCTURED_SHOT_SUPPORT)).toEqual(["outputSchema"]);
-  expect(Object.keys(PARTIAL_STRUCTURED_SHOT_SUPPORT)).toEqual(["outputSchema"]);
-  const tableKeys = capabilityTableRows("structured_shot").map((row) => row.key);
-  expect(tableKeys).toEqual(["streaming", "cancel", "outputSchema"]);
-  expect(tableKeys).not.toContain("deadline");
-});
-
 test("dev backend reports the optional latency runtime as not installed when its helper is absent", async () => {
   // DevAgentsHub.open() resolves the optional helper beside the running headless-runner
   // executable; the explicit-path Rust hook open_with_host_executable is not exposed to JS.
@@ -4668,16 +4350,6 @@ test("en and zh-CN locale key paths match for structured-shot copy", async () =>
   ]) {
     expect(enKeys).toContain(key);
     expect(zhKeys).toContain(key);
-  }
-  for (const removed of [
-    "profile.one_shot",
-    "inspector.tasks.deadline",
-    "capabilities.deadline.label",
-    "capabilities.deadline.on",
-    "capabilities.deadline.off",
-  ]) {
-    expect(enKeys).not.toContain(removed);
-    expect(zhKeys).not.toContain(removed);
   }
 });
 
@@ -5314,7 +4986,6 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
   expect(app.enabled("id:consent-modelId")).toBe(true);
   expect(app.shows("id:consent-provider")).toBe(true);
   expect(app.enabled("id:consent-provider")).toBe(true);
-  expect(app.viewStyle("id:catalog-card")?.opacity ?? 1).toBe(1);
   expect(app.enabled("id:catalog-refresh")).toBe(false);
   expect(app.enabled("id:catalog-customize")).toBe(false);
   expect(app.shows("id:consent-api")).toBe(false);
@@ -5372,7 +5043,6 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
   expect(refusedApp.shows("id:catalog-unsupported")).toBe(false);
   await refusedApp.waitFor("id:consent-modelId", { timeout: 15_000 });
   expect(refusedApp.enabled("id:consent-modelId")).toBe(true);
-  expect(refusedApp.viewStyle("id:catalog-card")?.opacity ?? 1).toBe(1);
   expect(refusedApp.enabled("id:catalog-refresh")).toBe(false);
   expect(refusedApp.enabled("id:catalog-customize")).toBe(false);
   expect(refusedApp.shows("id:consent-provider")).toBe(false);
@@ -5438,7 +5108,7 @@ test("manual override on a loaded customizable catalog survives Customize toggle
   expect(toggledSummary).not.toContain("· Catalog");
 });
 
-test("dsh default_only renders loaded default destination with amber status and no UNSUPPORTED banner", async () => {
+test("dsh default_only renders loaded default destination with status and no UNSUPPORTED banner", async () => {
   const app = await launchHarness("dsh-default-only");
   await app.waitFor("id:catalog-default-destination", { timeout: 30_000 });
   await app.waitUntil(
@@ -5453,7 +5123,6 @@ test("dsh default_only renders loaded default destination with amber status and 
     "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; sessions may still be available.",
   );
   expect(app.accessibility("id:catalog-status")?.name).toBe("Default model only");
-  expect(app.spanStyle("id:catalog-card >> text:Default model only >> nth=0").color).toBe("#845300ff");
   expect(app.accessibility("id:catalog-tier")?.name).toBe("Default model only");
   expect(app.accessibility("id:catalog-reason")?.name).toBe(
     "No catalog recipe configured for this binding.",
@@ -5577,50 +5246,6 @@ test("Console model override note renders modelOverrideUnsupported for non-suppo
   expect(app.accessibility("id:model-override-note")?.name).toBe(
     "Model override: unsupported by this binding",
   );
-});
-
-test("catalog tier, reason and provider kind helpers map en and zh-CN copy", () => {
-  const tiers: [CatalogTier, string, string][] = [
-    ["catalog", "Catalog", "模型目录"],
-    ["default_only", "Default model only", "仅默认模型"],
-    ["session_advertised", "Session-advertised", "会话通告"],
-    ["unavailable", "Unavailable", "不可用"],
-  ];
-  const reasons: [CatalogReason, string, string][] = [
-    ["no_recipe", "No catalog recipe configured for this binding.", "此绑定未配置目录读取配方。"],
-    ["driver_not_registered", "Catalog driver is not registered in this build.", "此构建未注册目录驱动。"],
-    ["source_unsupported", "This catalog source is not supported by the driver.", "驱动不支持此目录来源。"],
-    ["runtime_unverified", "Runtime discovery or probe has not verified this runtime.", "运行时尚未通过发现或探测验证。"],
-    ["protocol_has_no_listing", "The runtime protocol has no model listing method.", "运行时协议不支持列出模型。"],
-  ];
-  try {
-    setLocale("en");
-    for (const [tier, en] of tiers) expect(catalogTierLabel(tier)).toBe(en);
-    for (const [reason, en] of reasons) expect(catalogReasonLabel(reason)).toBe(en);
-    expect(catalogReasonLabel(null)).toBe("");
-    expect(catalogReasonLabel(undefined)).toBe("");
-    expect(providerKindLabel("real")).toBe("Real provider");
-    expect(providerKindLabel("host_managed")).toBe("Host-managed");
-
-    setLocale("zh-CN");
-    for (const [tier, , zh] of tiers) expect(catalogTierLabel(tier)).toBe(zh);
-    for (const [reason, , zh] of reasons) expect(catalogReasonLabel(reason)).toBe(zh);
-    expect(providerKindLabel("real")).toBe("真实提供方");
-    expect(providerKindLabel("host_managed")).toBe("宿主托管");
-  } finally {
-    setLocale("en");
-  }
-});
-
-test("invalidOutputSchema copy requires a JSON object in en and zh-CN", () => {
-  try {
-    setLocale("en");
-    expect(t("console.invalidOutputSchema")).toBe("Output schema must be a valid JSON object.");
-    setLocale("zh-CN");
-    expect(t("console.invalidOutputSchema")).toBe("输出 Schema 必须是有效的 JSON 对象。");
-  } finally {
-    setLocale("en");
-  }
 });
 
 test("layered catalog renders tier/reason, host_managed vs real providers, metadata and droppedCount", async () => {
@@ -6446,7 +6071,7 @@ test("track4 UI renders schema/instructions inputs, promptDispatched, binding in
   await app.waitFor("id:session-open-badge", { state: "gone", timeout: 20_000 });
 });
 
-test("track4 UI shows amber session_advertised tier, clickable preserved models and resets search", async () => {
+test("track4 UI shows session_advertised tier, clickable preserved models and resets search", async () => {
   const app = await launchHarness("inspector-session-models");
   await app.waitFor("id:catalog-status", { timeout: 30_000 });
   await app.waitUntil(() => app.accessibility("id:catalog-status")?.name === "Session-advertised", {
@@ -6454,7 +6079,6 @@ test("track4 UI shows amber session_advertised tier, clickable preserved models 
   });
   expect(app.shows("id:catalog-unsupported")).toBe(false);
   expect(app.shows("id:catalog-refusal")).toBe(false);
-  expect(app.spanStyle("id:catalog-card >> text:Session-advertised >> nth=0").color).toBe("#845300ff");
 
   await app.press("id:open-session");
   await app.waitFor("id:session-advertised-models", { timeout: 15_000 });

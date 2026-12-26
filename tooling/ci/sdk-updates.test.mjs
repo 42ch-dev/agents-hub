@@ -23,6 +23,28 @@ import {
   TARGET_SDKS,
 } from './sdk-updates.mjs';
 
+function tempRepo(t, manifests, lockText) {
+  const dir = mkdtempSync(join(tmpdir(), 'agents-hub-sdk-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [relPath, body] of Object.entries(manifests)) {
+    mkdirSync(dirname(join(dir, relPath)), { recursive: true });
+    writeFileSync(join(dir, relPath), body);
+  }
+  if (lockText) writeFileSync(join(dir, 'Cargo.lock'), lockText);
+  return dir;
+}
+
+const mockCratesFetch = (latestMap) => async (url) => {
+  const name = url.split('/').pop();
+  return {
+    ok: true,
+    status: 200,
+    async json() {
+      return { crate: { max_stable_version: latestMap[name], updated_at: '2026-12-18T00:00:00Z' } };
+    },
+  };
+};
+
 test('isStableSemver accepts only canonical X.Y.Z', () => {
   assert.equal(isStableSemver('1001.0.0'), true);
   assert.equal(isStableSemver('01001.2.3'), false);
@@ -142,7 +164,7 @@ test('readManifestVersions parses inline tables, strings, and ignores comments',
   ]);
 });
 
-test('caret-minor helpers and Cargo.lock parsing work for codex-codes', async () => {
+test('caret-minor helpers and Cargo.lock parsing work for codex-codes', async (t) => {
   assert.equal(isMinorSemver('0.9007'), true);
   assert.equal(isMinorSemver('0.9007.0'), false);
   assert.equal(matchesCaretMinor('0.9007', '0.9007.5'), true);
@@ -162,57 +184,40 @@ test('caret-minor helpers and Cargo.lock parsing work for codex-codes', async ()
   ].join('\n');
   assert.deepEqual(readLockfileVersions(lockSample, 'codex-codes'), ['0.9007.1']);
 
-  const dir = mkdtempSync(join(tmpdir(), 'agents-hub-codex-test-'));
-  try {
-    mkdirSync(join(dir, 'crates/agents-hub'), { recursive: true });
-    mkdirSync(join(dir, 'crates/agents-hub-fixtures'), { recursive: true });
-    writeFileSync(
-      join(dir, 'crates/agents-hub/Cargo.toml'),
-      '[dependencies]\ncodex-codes = { version = "0.9007", default-features = false, features = ["async-client"], optional = true }\n',
-    );
-    writeFileSync(
-      join(dir, 'crates/agents-hub-fixtures/Cargo.toml'),
-      '[dependencies]\ncodex-codes = { version = "0.9007", default-features = false, features = ["async-client"] }\n',
-    );
-    writeFileSync(join(dir, 'Cargo.lock'), lockSample);
+  const dir = tempRepo(
+    t,
+    {
+      'crates/agents-hub/Cargo.toml':
+        '[dependencies]\ncodex-codes = { version = "0.9007", default-features = false, features = ["async-client"], optional = true }\n',
+      'crates/agents-hub-fixtures/Cargo.toml':
+        '[dependencies]\ncodex-codes = { version = "0.9007", default-features = false, features = ["async-client"] }\n',
+    },
+    lockSample,
+  );
+  const mockFetch = mockCratesFetch({ 'codex-codes': '0.9007.5' });
 
-    const mockFetch = async () => ({
-      ok: true,
-      status: 200,
-      async json() {
-        return { crate: { max_stable_version: '0.9007.5', updated_at: '2026-12-18T00:00:00Z' } };
-      },
-    });
+  const [res] = await checkSdkUpdates({ root: dir, crate: 'codex-codes', fetchImpl: mockFetch });
+  assert.equal(res.current, '0.9007.1');
+  assert.equal(res.latest, '0.9007.5');
+  assert.equal(res.updateAvailable, true);
 
-    const [res] = await checkSdkUpdates({ root: dir, crate: 'codex-codes', fetchImpl: mockFetch });
-    assert.equal(res.current, '0.9007.1');
-    assert.equal(res.latest, '0.9007.5');
-    assert.equal(res.updateAvailable, true);
+  // In-range patch update leaves X.Y manifest untouched (Cargo.lock only).
+  const patchApply = applySdkUpdate({ root: dir, crate: 'codex-codes', version: '0.9007.5' });
+  assert.equal(patchApply.touched.length, 0);
+  assert.match(readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'), /"0\.9007"/);
 
-    // In-range patch update leaves X.Y manifest untouched (Cargo.lock only).
-    const patchApply = applySdkUpdate({ root: dir, crate: 'codex-codes', version: '0.9007.5' });
-    assert.equal(patchApply.touched.length, 0);
-    assert.match(readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'), /"0\.9007"/);
-
-    // Out-of-range minor update bumps both manifests preserving X.Y caret style.
-    const minorApply = applySdkUpdate({ root: dir, crate: 'codex-codes', version: '0.9008.0' });
-    assert.equal(minorApply.touched.length, 2);
-    assert.match(readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'), /"0\.9008"/);
-    assert.match(readFileSync(join(dir, 'crates/agents-hub-fixtures/Cargo.toml'), 'utf8'), /"0\.9008"/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  // Out-of-range minor update bumps both manifests preserving X.Y caret style.
+  const minorApply = applySdkUpdate({ root: dir, crate: 'codex-codes', version: '0.9008.0' });
+  assert.equal(minorApply.touched.length, 2);
+  assert.match(readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'), /"0\.9008"/);
+  assert.match(readFileSync(join(dir, 'crates/agents-hub-fixtures/Cargo.toml'), 'utf8'), /"0\.9008"/);
 });
 
-test('checkSdkUpdates compares caret SDKs against Cargo.lock, keeps in-range lower bounds, bumps out-of-range, and migrates/rejects legacy =', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agents-hub-sdk-test-'));
-  try {
-    mkdirSync(join(dir, 'crates/agents-hub'), { recursive: true });
-    mkdirSync(join(dir, 'crates/agents-hub-fixtures'), { recursive: true });
-
-    writeFileSync(
-      join(dir, 'crates/agents-hub/Cargo.toml'),
-      [
+test('checkSdkUpdates compares caret SDKs against Cargo.lock, keeps in-range lower bounds, bumps out-of-range, and migrates/rejects legacy =', async (t) => {
+  const dir = tempRepo(
+    t,
+    {
+      'crates/agents-hub/Cargo.toml': [
         '[dependencies]',
         'claude-codes = { version = "1001.2.3", default-features = false }',
         'codex-codes = { version = "0.9007", default-features = false }',
@@ -220,119 +225,100 @@ test('checkSdkUpdates compares caret SDKs against Cargo.lock, keeps in-range low
         'agent-client-protocol = { version = "1003.4.5", default-features = false }',
         '',
       ].join('\n'),
-    );
-    writeFileSync(
-      join(dir, 'crates/agents-hub-fixtures/Cargo.toml'),
-      [
+      'crates/agents-hub-fixtures/Cargo.toml': [
         '[dependencies]',
         'codex-codes = { version = "0.9007", default-features = false }',
         'agent-client-protocol = { version = "1003.4.5", features = ["stdio"] }',
         '',
       ].join('\n'),
-    );
-    writeFileSync(
-      join(dir, 'Cargo.lock'),
-      [
-        '[[package]]',
-        'name = "claude-codes"',
-        'version = "1001.2.3"',
-        '',
-        '[[package]]',
-        'name = "codex-codes"',
-        'version = "0.9007.1"',
-        '',
-        '[[package]]',
-        'name = "deepseek-harness-sdk"',
-        'version = "0.9004.5"',
-        '',
-        '[[package]]',
-        'name = "agent-client-protocol"',
-        'version = "1003.4.7"',
-        '',
-      ].join('\n'),
-    );
+    },
+    [
+      '[[package]]',
+      'name = "claude-codes"',
+      'version = "1001.2.3"',
+      '',
+      '[[package]]',
+      'name = "codex-codes"',
+      'version = "0.9007.1"',
+      '',
+      '[[package]]',
+      'name = "deepseek-harness-sdk"',
+      'version = "0.9004.5"',
+      '',
+      '[[package]]',
+      'name = "agent-client-protocol"',
+      'version = "1003.4.7"',
+      '',
+    ].join('\n'),
+  );
+  const mockFetch = mockCratesFetch({
+    'claude-codes': '1001.2.4',
+    'codex-codes': '0.9007.5',
+    'deepseek-harness-sdk': '0.9005.0',
+    'agent-client-protocol': '1003.4.7',
+  });
 
-    const mockFetch = async (url) => {
-      const latestMap = {
-        'claude-codes': '1001.2.4',
-        'codex-codes': '0.9007.5',
-        'deepseek-harness-sdk': '0.9005.0',
-        'agent-client-protocol': '1003.4.7',
-      };
-      const name = url.split('/').pop();
-      return {
-        ok: true,
-        status: 200,
-        async json() {
-          return { crate: { max_stable_version: latestMap[name], updated_at: '2026-12-18T00:00:00Z' } };
-        },
-      };
-    };
+  const results = await checkSdkUpdates({ root: dir, fetchImpl: mockFetch });
+  assert.equal(results.length, 4);
+  assert.equal(results.find((r) => r.crate === 'claude-codes').updateAvailable, true);
+  assert.equal(results.find((r) => r.crate === 'deepseek-harness-sdk').updateAvailable, true);
+  const acp = results.find((r) => r.crate === 'agent-client-protocol');
+  assert.equal(acp.current, '1003.4.7');
+  assert.equal(acp.updateAvailable, false);
 
-    const results = await checkSdkUpdates({ root: dir, fetchImpl: mockFetch });
-    assert.equal(results.length, 4);
-    assert.equal(results.find((r) => r.crate === 'claude-codes').updateAvailable, true);
-    assert.equal(results.find((r) => r.crate === 'deepseek-harness-sdk').updateAvailable, true);
-    const acp = results.find((r) => r.crate === 'agent-client-protocol');
-    assert.equal(acp.current, '1003.4.7');
-    assert.equal(acp.updateAvailable, false);
+  // In-range caret update leaves manifest lower bound untouched (Cargo.lock only).
+  const inRange = applySdkUpdate({ root: dir, crate: 'claude-codes', version: '1001.2.4' });
+  assert.equal(inRange.touched.length, 0);
+  assert.match(
+    readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
+    /claude-codes = \{ version = "1001\.2\.3"/,
+  );
 
-    // In-range caret update leaves manifest lower bound untouched (Cargo.lock only).
-    const inRange = applySdkUpdate({ root: dir, crate: 'claude-codes', version: '1001.2.4' });
-    assert.equal(inRange.touched.length, 0);
-    assert.match(
-      readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
-      /claude-codes = \{ version = "1001\.2\.3"/,
-    );
+  // Out-of-range 0.y.z minor bump updates manifest to plain caret without `=`.
+  const dshBump = applySdkUpdate({ root: dir, crate: 'deepseek-harness-sdk', version: '0.9005.0' });
+  assert.equal(dshBump.touched.length, 1);
+  assert.match(
+    readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
+    /deepseek-harness-sdk = \{ version = "0\.9005\.0"/,
+  );
 
-    // Out-of-range 0.y.z minor bump updates manifest to plain caret without `=`.
-    const dshBump = applySdkUpdate({ root: dir, crate: 'deepseek-harness-sdk', version: '0.9005.0' });
-    assert.equal(dshBump.touched.length, 1);
-    assert.match(
-      readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
-      /deepseek-harness-sdk = \{ version = "0\.9005\.0"/,
-    );
+  // Out-of-range x.y.z major bump updates both manifests to plain caret without `=`.
+  const acpBump = applySdkUpdate({ root: dir, crate: 'agent-client-protocol', version: '1004.0.0' });
+  assert.equal(acpBump.touched.length, 2);
+  assert.match(
+    readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
+    /agent-client-protocol = \{ version = "1004\.0\.0"/,
+  );
+  assert.match(
+    readFileSync(join(dir, 'crates/agents-hub-fixtures/Cargo.toml'), 'utf8'),
+    /agent-client-protocol = \{ version = "1004\.0\.0"/,
+  );
 
-    // Out-of-range x.y.z major bump updates both manifests to plain caret without `=`.
-    const acpBump = applySdkUpdate({ root: dir, crate: 'agent-client-protocol', version: '1004.0.0' });
-    assert.equal(acpBump.touched.length, 2);
-    assert.match(
-      readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
-      /agent-client-protocol = \{ version = "1004\.0\.0"/,
-    );
-    assert.match(
-      readFileSync(join(dir, 'crates/agents-hub-fixtures/Cargo.toml'), 'utf8'),
-      /agent-client-protocol = \{ version = "1004\.0\.0"/,
-    );
+  // Drift across manifests is rejected.
+  writeFileSync(
+    join(dir, 'crates/agents-hub-fixtures/Cargo.toml'),
+    '[dependencies]\nagent-client-protocol = { version = "1003.4.5" }\n',
+  );
+  await assert.rejects(
+    () => checkSdkUpdates({ root: dir, crate: 'agent-client-protocol', fetchImpl: mockFetch }),
+    /Inconsistent versions/,
+  );
 
-    // Drift across manifests is rejected.
-    writeFileSync(
-      join(dir, 'crates/agents-hub-fixtures/Cargo.toml'),
-      '[dependencies]\nagent-client-protocol = { version = "1003.4.5" }\n',
-    );
-    await assert.rejects(
-      () => checkSdkUpdates({ root: dir, crate: 'agent-client-protocol', fetchImpl: mockFetch }),
-      /Inconsistent versions/,
-    );
-
-    // Legacy `=` pin is rejected by checkSdkUpdates and migrated to plain caret by applySdkUpdate.
-    writeFileSync(
-      join(dir, 'crates/agents-hub/Cargo.toml'),
-      '[dependencies]\nclaude-codes = { version = "=1001.2.3", default-features = false }\n',
-    );
-    await assert.rejects(
-      () => checkSdkUpdates({ root: dir, crate: 'claude-codes', fetchImpl: mockFetch }),
-      /not a caret X\.Y\.Z requirement/,
-    );
-    const migrated = applySdkUpdate({ root: dir, crate: 'claude-codes', version: '1001.2.3' });
-    assert.equal(migrated.touched.length, 1);
-    assert.match(
-      readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
-      /claude-codes = \{ version = "1001\.2\.3"/,
-    );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  // Legacy `=` pin is rejected by checkSdkUpdates and migrated to plain caret by applySdkUpdate.
+  writeFileSync(
+    join(dir, 'crates/agents-hub/Cargo.toml'),
+    '[dependencies]\nclaude-codes = { version = "=1001.2.3", default-features = false }\n',
+  );
+  await assert.rejects(
+    () => checkSdkUpdates({ root: dir, crate: 'claude-codes', fetchImpl: mockFetch }),
+    /not a caret X\.Y\.Z requirement/,
+  );
+  const migrated = applySdkUpdate({ root: dir, crate: 'claude-codes', version: '1001.2.3' });
+  assert.equal(migrated.touched.length, 1);
+  assert.match(
+    readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
+    /claude-codes = \{ version = "1001\.2\.3"/,
+  );
 });
 
 test('TARGET_SDKS match current repository manifests and Cargo.lock consistently', () => {

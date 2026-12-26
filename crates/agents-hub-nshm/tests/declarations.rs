@@ -29,6 +29,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         set.exports_of(ExportKind::Class).collect::<Vec<_>>(),
         ["AgentsHub", "Session"]
     );
+    assert_eq!(set.exports.len(), 2);
+    assert_eq!(agents_hub_nshm::AgentsHub::capability_names().len(), 5);
     let dts = set.declarations;
     assert!(
         !dts.contains("detected:"),
@@ -164,10 +166,15 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "PolicyCallback",
         "PermissionRequestView",
         "PermissionDecisionView",
+        "OneShotSupportView",
+        "oneShotSupport",
+        "oneShotSupportFor",
+        "\"one_shot\"",
+        "deadlineMs",
     ] {
         assert!(
             !dts.contains(removed),
-            "removed permission callback type {removed} remains:\n{dts}"
+            "removed declaration {removed} remains:\n{dts}"
         );
     }
     assert!(
@@ -178,7 +185,18 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 22] = [
+    let expectations: [(&str, &[&str]); 23] = [
+        (
+            "DiscoveryView",
+            &[
+                "runtimes: (RuntimeView)[];",
+                "notInstalled: (string)[];",
+                "probeFailed: (string)[];",
+                "untrusted: (string)[];",
+                "adaptations: (AdaptationView)[];",
+                "spellings: (SpellingView)[];",
+            ],
+        ),
         ("SpellingView", &["spelling: string;", "entry: string;"]),
         (
             "CapabilityView",
@@ -462,4 +480,9 @@ fn refusal_codes_match_the_kernel_contract() {
         .collect();
     let exposed: Vec<&str> = codes.iter().map(|code| code.as_str()).collect();
     assert_eq!(exposed, kernel);
+    assert_eq!(codes.len(), 25);
+    for (code, refusal) in codes.iter().zip(Refusal::ALL) {
+        assert_eq!(code.as_str(), refusal.as_str());
+        assert_eq!(Refusal::parse(code.as_str()), Some(*refusal));
+    }
 }

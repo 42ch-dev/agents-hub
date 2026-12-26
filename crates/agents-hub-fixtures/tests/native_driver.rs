@@ -1,10 +1,14 @@
 #![cfg(unix)]
 // Tests serialize environment mutations with a process-wide lock held across awaits.
 #![allow(clippy::await_holding_lock)]
+
+mod common;
+
+use common::{assert_error_chain_redacted, current_uid, group_members, lock_env};
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
@@ -19,8 +23,6 @@ use agents_hub::{
 };
 use agents_hub_dev::CodexCatalogDriver;
 use tempfile::TempDir;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn codex_bindings() -> Vec<ProfileBinding> {
     vec![ProfileBinding::new(
@@ -38,31 +40,6 @@ fn codex_catalog() -> Option<CatalogBinding> {
         "agentic".to_owned(),
         CatalogSource::CodexModelList,
     ))
-}
-
-fn lock_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    for _ in 0..16 {
-        let Some(error) = current else {
-            return;
-        };
-        for text in [format!("{error}"), format!("{error:?}")] {
-            for token in forbidden {
-                assert!(
-                    !text.contains(token),
-                    "error chain leaked {token:?}: {text}"
-                );
-            }
-        }
-        current = error.source();
-    }
-    panic!("error chain exceeded depth bound");
 }
 
 struct Fixture {
@@ -204,10 +181,6 @@ async fn open_hub_session(fixture: &Fixture, options: SessionOptions) -> Box<dyn
     hub.open_session(&handle, options)
         .await
         .expect("open hub session")
-}
-
-fn current_uid() -> u32 {
-    ProbeEnv::current().uid
 }
 
 struct FixtureEnv;
@@ -380,23 +353,6 @@ impl FrameSink for Recorder {
         self.0.lock().unwrap().push(frame);
         Ok(())
     }
-}
-
-fn group_members(pgid: u32) -> Vec<u32> {
-    let output = Command::new("/bin/ps")
-        .args(["-axo", "pgid=,stat=,pid="])
-        .output()
-        .expect("ps");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let group: u32 = fields.next()?.parse().ok()?;
-            let stat = fields.next()?;
-            let pid: u32 = fields.next()?.parse().ok()?;
-            (group == pgid && !stat.starts_with('Z')).then_some(pid)
-        })
-        .collect()
 }
 
 async fn wait_turn_started(fixture: &Fixture) {

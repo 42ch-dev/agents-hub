@@ -2386,53 +2386,49 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     }
 
     #[test]
-    fn append_stderr_diagnostic_auth_stderr_preserves_terminal_refusals() {
+    fn append_stderr_diagnostic_auth_stderr_classifies_only_protocol_and_probe() {
         let auth = auth_stderr();
-        for code in [
-            Refusal::HostAuthUnavailable,
-            Refusal::Cancelled,
-            Refusal::DescendantsAlive,
-            Refusal::ReclaimUnverified,
-        ] {
-            let original = refused(code, "primary refusal");
-            let mapped = append_stderr_diagnostic(original, &auth);
-            assert_eq!(mapped.code, code, "{code:?} must not be reclassified");
-            assert_eq!(
-                mapped.message, "primary refusal",
-                "{code:?} must stay unchanged"
-            );
-            assert!(mapped.source.is_none(), "{code:?} gained a source");
-        }
-    }
-
-    #[test]
-    fn append_stderr_diagnostic_auth_stderr_preserves_timeout_and_invalid_input() {
-        let auth = auth_stderr();
-        for code in [Refusal::Timeout, Refusal::InvalidInput] {
+        let cases = [
+            (Refusal::HostAuthUnavailable, false),
+            (Refusal::Cancelled, false),
+            (Refusal::DescendantsAlive, false),
+            (Refusal::ReclaimUnverified, false),
+            (Refusal::Timeout, false),
+            (Refusal::InvalidInput, false),
+            (Refusal::ProtocolError, true),
+            (Refusal::ProbeFailed, true),
+        ];
+        for (code, reclassified) in cases {
             let mapped = append_stderr_diagnostic(refused(code, "primary refusal"), &auth);
-            assert_eq!(mapped.code, code, "{code:?} must not be reclassified");
             assert!(mapped.source.is_none(), "{code:?} gained a source");
-        }
-    }
-
-    #[test]
-    fn append_stderr_diagnostic_auth_stderr_reclassifies_only_protocol_and_probe() {
-        let auth = auth_stderr();
-        for code in [Refusal::ProtocolError, Refusal::ProbeFailed] {
-            let mapped = append_stderr_diagnostic(refused(code, "primary refusal"), &auth);
-            assert_eq!(mapped.code, Refusal::HostAuthUnavailable, "{code:?}");
-            assert!(mapped.source.is_none(), "{code:?} retained a source");
-            for forbidden in [
-                "sentinel-structured-shot-key",
-                "/private/path",
-                "API_KEY",
-                "Unauthorized",
-                "stderr:",
-            ] {
-                assert!(
-                    !mapped.message.contains(forbidden),
-                    "{code:?} leaked {forbidden}"
-                );
+            if reclassified {
+                assert_eq!(mapped.code, Refusal::HostAuthUnavailable, "{code:?}");
+                for forbidden in [
+                    "sentinel-structured-shot-key",
+                    "/private/path",
+                    "API_KEY",
+                    "Unauthorized",
+                    "stderr:",
+                ] {
+                    assert!(
+                        !mapped.message.contains(forbidden),
+                        "{code:?} leaked {forbidden}"
+                    );
+                }
+            } else {
+                assert_eq!(mapped.code, code, "{code:?} must not be reclassified");
+                if matches!(code, Refusal::Timeout | Refusal::InvalidInput) {
+                    assert!(
+                        mapped.message.starts_with("primary refusal"),
+                        "{code:?} lost the primary message: {}",
+                        mapped.message
+                    );
+                } else {
+                    assert_eq!(
+                        mapped.message, "primary refusal",
+                        "{code:?} must stay unchanged"
+                    );
+                }
             }
         }
     }
@@ -2544,32 +2540,40 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     }
 
     #[tokio::test]
-    async fn line_bound_accepts_exact_and_refuses_over() {
-        let (result, frames, _) =
-            run_transcript_fixture(&line_bound_transcript(MAX_LINE_BYTES)).await;
-        let outcome = result.expect("exact line bound must succeed");
-        assert_eq!(outcome.stop, StopReason::EndTurn);
-        assert_eq!(frames.len(), 1, "exact line bound emitted {frames:?}");
-        let TurnFrame::Text { delta } = &frames[0] else {
-            panic!("exact line bound did not emit Text: {frames:?}");
-        };
-        let emitted: Value = serde_json::from_str(delta).expect("line-bound yield JSON");
-        assert_eq!(emitted, serde_json::json!({"answer": 42}));
-
-        let (result, frames, _) =
-            run_transcript_fixture(&line_bound_transcript(MAX_LINE_BYTES + 1)).await;
-        assert_protocol_failure(&result, &frames, "over-limit line");
-    }
-
-    #[tokio::test]
-    async fn transcript_bound_accepts_exact_and_refuses_over() {
-        let (result, frames, _) = run_transcript_fixture(&padded_noop_transcript(false)).await;
-        let outcome = result.expect("exact transcript bound must succeed");
-        assert_eq!(outcome.stop, StopReason::EndTurn);
-        assert_eq!(frames.len(), 1, "exact transcript bound emitted {frames:?}");
-
-        let (result, frames, _) = run_transcript_fixture(&padded_noop_transcript(true)).await;
-        assert_protocol_failure(&result, &frames, "over-limit transcript");
+    async fn transcript_bounds_accept_exact_and_refuse_over() {
+        for (case, transcript, expect_success) in [
+            (
+                "exact line bound",
+                line_bound_transcript(MAX_LINE_BYTES),
+                true,
+            ),
+            (
+                "over-limit line",
+                line_bound_transcript(MAX_LINE_BYTES + 1),
+                false,
+            ),
+            (
+                "exact transcript bound",
+                padded_noop_transcript(false),
+                true,
+            ),
+            ("over-limit transcript", padded_noop_transcript(true), false),
+        ] {
+            let (result, frames, _) = run_transcript_fixture(&transcript).await;
+            if expect_success {
+                let outcome =
+                    result.unwrap_or_else(|error| panic!("{case} must succeed: {error:?}"));
+                assert_eq!(outcome.stop, StopReason::EndTurn, "{case}");
+                assert_eq!(frames.len(), 1, "{case}: {frames:?}");
+                let TurnFrame::Text { delta } = &frames[0] else {
+                    panic!("{case}: expected Text frame, got {frames:?}");
+                };
+                let emitted: Value = serde_json::from_str(delta).expect("yield JSON");
+                assert_eq!(emitted, serde_json::json!({"answer": 42}), "{case}");
+            } else {
+                assert_protocol_failure(&result, &frames, case);
+            }
+        }
     }
 
     #[tokio::test]

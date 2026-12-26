@@ -798,6 +798,18 @@ fn structured_shot_and_wire_contracts_keep_their_shapes() {
         .args(),
         ["--fixture"]
     );
+    for transport in [
+        Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: vec!["--fixture".into()],
+        },
+        Transport::Headless {
+            protocol: "omp-headless".to_owned(),
+            args: vec!["--fixture".into()],
+        },
+    ] {
+        assert_eq!(transport.args(), ["--fixture"]);
+    }
     let structured_shot = StructuredShotSupport::all(agents_hub::CapabilitySupport::Supported);
     assert!(structured_shot.is_supported());
     assert_eq!(

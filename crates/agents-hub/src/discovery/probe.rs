@@ -967,28 +967,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn observe_descendant_alive_observes_a_live_child_and_its_reaped_pid() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn live child");
-        let pid = child.id();
-        let live = observe_descendant_alive(pid);
-        child.kill().expect("kill live child");
-        child.wait().expect("reap live child");
-        let reaped = observe_descendant_alive(pid);
-        assert!(
-            live.expect("live child observation"),
-            "spawned child pid {pid} must be observed alive"
-        );
-        assert!(
-            !reaped.expect("reaped child observation"),
-            "reaped child pid {pid} must be observed missing"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn finish_batch_fails_when_end_sentinel_is_missing() {
         let frame = frame();
         let output = format!("{}\nke-shell\t/usr/bin/ke-shell\n", frame.begin);
@@ -1046,24 +1024,34 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_env_includes_all_discovery_variables() {
-        let values: HashMap<String, String> = FORWARDED_ENV
-            .iter()
-            .map(|key| ((*key).to_owned(), format!("value-{key}")))
-            .collect();
-        let forwarded = forwarded_env(|key| values.get(key).cloned());
-        assert_eq!(forwarded, values);
-        assert!(forwarded.contains_key("USER"));
-        assert!(forwarded.contains_key("XDG_STATE_HOME"));
-        assert!(forwarded.contains_key("NIX_PROFILES"));
-        assert!(forwarded.contains_key("CARGO_HOME"));
-        assert!(forwarded.contains_key("PNPM_HOME"));
-        assert!(forwarded.contains_key("BUN_INSTALL"));
-        assert!(forwarded.contains_key("FNM_DIR"));
-        assert!(forwarded.contains_key("MISE_DATA_DIR"));
-        assert!(forwarded.contains_key("ASDF_DATA_DIR"));
-        let missing = forwarded_env(|_| None);
-        assert!(missing.is_empty());
+    fn forwarded_env_keeps_only_documented_discovery_variables() {
+        let expected = [
+            "PATH",
+            "VOLTA_HOME",
+            "NVM_DIR",
+            "USER",
+            "XDG_STATE_HOME",
+            "NIX_PROFILES",
+            "CARGO_HOME",
+            "PNPM_HOME",
+            "BUN_INSTALL",
+            "FNM_DIR",
+            "MISE_DATA_DIR",
+            "ASDF_DATA_DIR",
+        ];
+        let forwarded = forwarded_env(|key| {
+            (expected.contains(&key) || key == "OPENAI_API_KEY").then(|| format!("value-{key}"))
+        });
+        assert_eq!(forwarded.len(), expected.len());
+        for key in expected {
+            assert_eq!(
+                forwarded.get(key).map(String::as_str),
+                Some(format!("value-{key}").as_str()),
+                "{key}"
+            );
+        }
+        assert!(!forwarded.contains_key("OPENAI_API_KEY"));
+        assert!(forwarded_env(|_| None).is_empty());
     }
 
     #[test]

@@ -1,5 +1,9 @@
 #![cfg(unix)]
 
+mod common;
+
+use common::current_uid;
+
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -18,10 +22,6 @@ use agents_hub::{
 use agents_hub_dev::OmpRpcCatalogDriver;
 use agents_hub_dev::supervise::{Cleanup, TreeExit};
 use tempfile::TempDir;
-
-fn current_uid() -> u32 {
-    ProbeEnv::current().uid
-}
 
 fn write_wrapper(path: &Path) {
     let acp = env!("CARGO_BIN_EXE_acp-peer-fixture");
