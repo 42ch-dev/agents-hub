@@ -1,6 +1,7 @@
 import type {
   ContentBlockView, DestinationView, DiscoveryView, FrameView, ModelCatalogView, ModelView,
-  PermissionMode, ProviderView, RefusalCode, RuntimeView,
+  PermissionMode, ProviderView, RecoveryClass, RefusalCode, RefusalView, RuntimeView,
+  TrustFailureReason,
 } from "agents-hub";
 import { t } from "nsh/i18n";
 
@@ -175,38 +176,22 @@ export function attachmentSummary(block: ContentBlockView): string {
   }
 }
 
+export type WorkbenchRefusal = RefusalView & {
+  trustReason?: TrustFailureReason | null;
+  recoveryClass?: RecoveryClass;
+  retryable?: boolean;
+};
+
 export function refusalCopy(code: RefusalCode): string {
-  switch (code) {
-    case "NOT_INSTALLED": return t("refusal.NOT_INSTALLED");
-    case "PROBE_FAILED": return t("refusal.PROBE_FAILED");
-    case "UNTRUSTED_FILE": return t("refusal.UNTRUSTED_FILE");
-    case "UNKNOWN_RUNTIME": return t("refusal.UNKNOWN_RUNTIME");
-    case "UNSUPPORTED": return t("refusal.UNSUPPORTED");
-    case "CAPABILITY_UNPROVEN": return t("refusal.CAPABILITY_UNPROVEN");
-    case "CONSENT_MISSING": return t("refusal.CONSENT_MISSING");
-    case "PRELUDE_STATE_MISSING": return t("refusal.PRELUDE_STATE_MISSING");
-    case "SEAL_SYSTEM_PROMPT_NOT_EMPTY": return t("refusal.SEAL_SYSTEM_PROMPT_NOT_EMPTY");
-    case "SEAL_TOOLS_NOT_EMPTY": return t("refusal.SEAL_TOOLS_NOT_EMPTY");
-    case "SEAL_HISTORY_NOT_EMPTY": return t("refusal.SEAL_HISTORY_NOT_EMPTY");
-    case "PRELUDE_MODEL_UNREADABLE": return t("refusal.PRELUDE_MODEL_UNREADABLE");
-    case "PRELUDE_MODEL_LIST_NOT_PINNED": return t("refusal.PRELUDE_MODEL_LIST_NOT_PINNED");
-    case "DESTINATION_CHANGED": return t("refusal.DESTINATION_CHANGED");
-    case "UPSTREAM_CHANGED": return t("refusal.UPSTREAM_CHANGED");
-    case "SPAWN_FAILED": return t("refusal.SPAWN_FAILED");
-    case "PROTOCOL_ERROR": return t("refusal.PROTOCOL_ERROR");
-    case "TIMEOUT": return t("refusal.TIMEOUT");
-    case "CANCELLED": return t("refusal.CANCELLED");
-    case "DESCENDANTS_ALIVE": return t("refusal.DESCENDANTS_ALIVE");
-    case "RECLAIM_UNVERIFIED": return t("refusal.RECLAIM_UNVERIFIED");
-    case "INVALID_INPUT": return t("refusal.INVALID_INPUT");
-    case "HANDLE_CLOSED": return t("refusal.HANDLE_CLOSED");
-    case "HOST_AUTH_UNAVAILABLE": return t("refusal.HOST_AUTH_UNAVAILABLE");
-    case "INTERNAL": return t("refusal.INTERNAL");
-    case "RATE_LIMITED": return t("refusal.RATE_LIMITED");
-    case "QUOTA_EXCEEDED": return t("refusal.QUOTA_EXCEEDED");
-    case "MODEL_NOT_FOUND": return t("refusal.MODEL_NOT_FOUND");
-    case "CONTEXT_OVERFLOW": return t("refusal.CONTEXT_OVERFLOW");
-  }
+  return t(`refusal.${code}`);
+}
+
+export function trustFailureReasonCopy(reason: TrustFailureReason): string {
+  return t(`refusal.trustReason.${reason}`);
+}
+
+export function recoveryClassCopy(recoveryClass: RecoveryClass): string {
+  return t(`refusal.recoveryClass.${recoveryClass}`);
 }
 
 export function executionModeCopy(mode: ExecutionMode): string {

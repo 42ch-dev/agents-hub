@@ -600,8 +600,17 @@ function createScenarioHub(): AgentsHub {
           close: async () => RECLAIM_PROOF,
         }),
       });
-    case "v050-frames-usage":
-      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
+    case "v050-frames-usage": {
+      const discovery = readyDiscovery(CODEX_RUNTIME);
+      discovery.adaptations = [
+        makeAdaptation("codex", {
+          profileBindings: [
+            makeBinding("codex", "agentic", { supportsMaxTurns: true }),
+            makeBinding("codex", "structured_shot"),
+          ],
+        }),
+      ];
+      return fakeHub(discovery, {
         openSession: async () => ({
           turn: async (_request, onFrame) => {
             onFrame?.({ kind: "plan", seq: 1, text: "Inspect\nPatch" });
@@ -633,6 +642,97 @@ function createScenarioHub(): AgentsHub {
           close: async () => RECLAIM_PROOF,
         }),
       });
+    }
+    case "capability-flags-gating": {
+      const allFlags = (enabled: boolean) => ({
+        supportsMultimodal: enabled,
+        supportsSteering: enabled,
+        supportsSandboxPolicy: enabled,
+        supportsInstructions: enabled,
+        supportsMaxTurns: enabled,
+        supportsSessionEnv: enabled,
+        supportsSetModel: enabled,
+        supportsInteractiveApproval: enabled,
+      });
+      const flaglessRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000301", entry: "flagless" };
+      const flaggedRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000302", entry: "flagged" };
+      return fakeHub(
+        {
+          runtimes: [flaglessRuntime, flaggedRuntime],
+          notInstalled: [],
+          probeFailed: [],
+          probeFailedReasons: [],
+          untrusted: [],
+          untrustedReasons: [],
+          adaptations: [
+            makeAdaptation("flagless", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: false,
+              catalogSource: null,
+              profileBindings: [
+                makeBinding("flagless", "agentic", {
+                  driver: "codex",
+                  supportsModelSelection: false,
+                  supportsModelProvider: false,
+                  ...allFlags(false),
+                }),
+              ],
+            }),
+            makeAdaptation("flagged", {
+              supportedProfiles: ["agentic"],
+              catalogAvailable: false,
+              catalogSource: null,
+              profileBindings: [
+                makeBinding("flagged", "agentic", {
+                  driver: "codex",
+                  ...allFlags(true),
+                }),
+              ],
+            }),
+          ],
+          spellings: [
+            { spelling: "flagless", entry: "flagless" },
+            { spelling: "flagged", entry: "flagged" },
+          ],
+        },
+        {
+          catalog: EMPTY_CATALOG,
+          openSession: async () => ({
+            turn: async () => ({ stop: { reason: "end_turn" } }),
+            close: async () => RECLAIM_PROOF,
+          }),
+        },
+      );
+    }
+    case "trust-refusal": {
+      const untrustedRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000303", entry: "trust-fail" };
+      const limitedRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000304", entry: "rate-limit" };
+      const base = readyDiscovery(CODEX_RUNTIME);
+      return fakeHub(
+        {
+          ...base,
+          runtimes: [untrustedRuntime, limitedRuntime],
+          adaptations: [makeAdaptation("trust-fail"), makeAdaptation("rate-limit")],
+          spellings: [
+            { spelling: "trust-fail", entry: "trust-fail" },
+            { spelling: "rate-limit", entry: "rate-limit" },
+          ],
+        },
+        {
+          openSession: async (runtime) => {
+            if (runtime.entry === "trust-fail") {
+              throw {
+                code: "UNTRUSTED_FILE",
+                message: "executable is world-writable",
+                promptDispatched: false,
+                trustReason: "world_writable",
+              };
+            }
+            throw { code: "RATE_LIMITED", message: "retry later", promptDispatched: false };
+          },
+        },
+      );
+    }
     case "v050-steer": {
       let steerSeq = 10;
       let activeFrame: ((frame: FrameView) => void) | undefined;

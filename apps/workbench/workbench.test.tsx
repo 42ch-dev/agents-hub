@@ -68,6 +68,7 @@ import {
   isBase64Data,
   validateAttachment,
 } from "./src/helpers/format";
+import type { WorkbenchRefusal } from "./src/helpers/format";
 import {
   EMPTY_CATALOG,
   FIXTURE_RUNTIME,
@@ -5821,7 +5822,7 @@ test("track4 advertised click fills override on closed click, ACP setModel succe
   store.dispose();
 });
 
-test("track4 pi_rpc advertised click forwards trimmed provider or only fills override", async () => {
+test("track4 pi_rpc advertised click forwards explicit provider and modelId-only fallback by flags", async () => {
   const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c7", entry: "pi" };
   const m1 = makeModel({ modelId: "pi-model-1" });
   const m2 = makeModel({ modelId: "pi-model-2" });
@@ -5877,21 +5878,25 @@ test("track4 pi_rpc advertised click forwards trimmed provider or only fills ove
   setProvider("");
   await store.selectAdvertisedModel(m2);
   expect(store.override()?.modelId).toBe(m2.modelId);
-  expect(setModelCalls).toEqual([]);
-  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
+  expect(setModelCalls).toEqual([{ modelId: m2.modelId }]);
 
   setProvider("   ");
   await store.selectAdvertisedModel(m2);
   expect(store.override()?.modelId).toBe(m2.modelId);
-  expect(setModelCalls).toEqual([]);
+  expect(setModelCalls).toEqual([{ modelId: m2.modelId }, { modelId: m2.modelId }]);
 
   setProvider("host_managed");
   await store.selectAdvertisedModel(m2);
-  expect(setModelCalls).toEqual([]);
+  expect(setModelCalls).toEqual([
+    { modelId: m2.modelId },
+    { modelId: m2.modelId },
+    { modelId: m2.modelId },
+  ]);
 
   setProvider("  openai  ");
   await store.selectAdvertisedModel(m2);
-  expect(setModelCalls).toEqual([{ provider: "openai", modelId: m2.modelId }]);
+  expect(setModelCalls).toHaveLength(4);
+  expect(setModelCalls[3]).toEqual({ provider: "openai", modelId: m2.modelId });
   expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
   expect(store.turnRefusal()).toBe(null);
 
@@ -6884,4 +6889,224 @@ test("theme toggle switches color scheme and resolved background tokens without 
   } finally {
     if (app.accessibility("id:theme-dark")?.selected) await app.press("id:theme-light");
   }
+});
+
+test("AC-1 codex and non-hardcoded drivers switch models by supportsSetModel and supportsModelProvider", async () => {
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000d1", entry: "codex" };
+  const m1 = makeModel({ modelId: "codex-m1" });
+  const m2 = makeModel({ modelId: "codex-m2", provider: "openai" });
+  const m3 = makeModel({ modelId: "codex-m3" });
+  const calls: { modelId: string; provider?: string | null }[] = [];
+  const discovery: DiscoveryView = {
+    ...readyDiscovery(runtime),
+    adaptations: [
+      makeAdaptation("codex", {
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        profileBindings: [
+          makeBinding("codex", "agentic", {
+            driver: "dsh",
+            supportsSetModel: true,
+            supportsModelProvider: true,
+          }),
+        ],
+      }),
+    ],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async () => ({
+        turn: async () => ({ stop: { reason: "end_turn" } }),
+        advertisedModels: async () => [m1, m2, m3],
+        currentModel: async () => m1,
+        setModel: async (selection) => {
+          calls.push(selection);
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    }),
+  );
+  await store.discover();
+  await settle(16);
+  await store.openSession();
+  await settle(16);
+
+  await store.selectAdvertisedModel(m2);
+  expect(calls).toEqual([{ provider: "openai", modelId: "codex-m2" }]);
+  expect(store.sessionCurrentModel()?.modelId).toBe("codex-m2");
+
+  await store.selectAdvertisedModel(m3);
+  expect(calls).toEqual([
+    { provider: "openai", modelId: "codex-m2" },
+    { provider: "openai", modelId: "codex-m3" },
+  ]);
+
+  store.consent.set({ ...store.consent(), provider: "host_managed" });
+  store.override.set(null);
+  await store.selectAdvertisedModel(m3);
+  expect(calls).toEqual([
+    { provider: "openai", modelId: "codex-m2" },
+    { provider: "openai", modelId: "codex-m3" },
+    { modelId: "codex-m3" },
+  ]);
+  store.dispose();
+
+  const gated = createStore(async () =>
+    fakeHub(
+      {
+        ...discovery,
+        adaptations: [
+          makeAdaptation("codex", {
+            catalogAvailable: false,
+            catalogSource: null,
+            catalogTier: "session_advertised",
+            profileBindings: [
+              makeBinding("codex", "agentic", {
+                driver: "codex",
+                supportsSetModel: false,
+                supportsModelSelection: true,
+              }),
+            ],
+          }),
+        ],
+      },
+      {
+        openSession: async () => ({
+          turn: async () => ({ stop: { reason: "end_turn" } }),
+          advertisedModels: async () => [m1, m2],
+          currentModel: async () => m1,
+          setModel: async (selection) => {
+            calls.push(selection);
+          },
+          close: async () => RECLAIM_PROOF,
+        }),
+      },
+    ),
+  );
+  await gated.discover();
+  await settle(16);
+  await gated.openSession();
+  await settle(16);
+  await gated.selectAdvertisedModel(m2);
+  expect(calls).toHaveLength(3);
+  expect(gated.effectiveConsent().modelId).toBe("codex-m2");
+  expect(gated.sessionCurrentModel()?.modelId).toBe("codex-m1");
+  gated.dispose();
+});
+
+test("AC-1 approvalTimeoutMs validates and forwards ContractView.approvalTimeoutMs and resets on target change", async () => {
+  const session: FakeSession = { close: async () => RECLAIM_PROOF };
+  const { store, contracts } = await setupV050Store(session);
+  await store.openSession();
+  expect("approvalTimeoutMs" in contracts[0]).toBe(false);
+  await store.closeSession();
+
+  store.approvalTimeoutMs.set(" 2500 ");
+  await store.openSession();
+  expect(contracts[1].approvalTimeoutMs).toBe(2500);
+  await store.closeSession();
+
+  for (const invalid of ["0", "-1", "1.5", "abc"]) {
+    store.approvalTimeoutMs.set(invalid);
+    await store.openSession();
+    expect(store.sessionOpen()).toBe(false);
+    expect(store.openRefusal()?.code).toBe("INVALID_INPUT");
+    expect(store.openRefusal()?.message).toBe("Approval timeout must be a positive integer in milliseconds.");
+  }
+  expect(contracts.length).toBe(2);
+  store.selectRuntime({ handle: "rt_000000000000000000000000000000d2", entry: "fixture-scripted" }, "loopback");
+  expect(store.approvalTimeoutMs()).toBe("");
+  expect(RECLAIM_PROOF.cleanup).toBe("done");
+  store.dispose();
+});
+
+test("AC-1 refusal trustReason and recovery helpers surface structured metadata", async () => {
+  setLocale("en");
+  expect(AgentsHub.refusalTrustReason({ code: "UNTRUSTED_FILE", trustReason: "foreign_owner" })).toBe("foreign_owner");
+  expect(AgentsHub.refusalTrustReason({ code: "TIMEOUT", trustReason: "foreign_owner" })).toBe(null);
+  expect(AgentsHub.refusalRetryable({ code: "RATE_LIMITED" })).toBe(true);
+
+  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000d3", entry: "codex" };
+  const store = createStore(async () =>
+    fakeHub(readyDiscovery(runtime), {
+      openSession: async () => {
+        throw { code: "UNTRUSTED_FILE", message: "foreign owner", promptDispatched: false, trustReason: "foreign_owner" };
+      },
+    }),
+  );
+  await store.discover();
+  await settle(16);
+  await store.openSession();
+  const refusal = store.openRefusal() as WorkbenchRefusal | null;
+  expect(refusal?.code).toBe("UNTRUSTED_FILE");
+  expect(refusal?.trustReason).toBe("foreign_owner");
+  expect(refusal?.recoveryClass).toBe("external_action");
+  store.dispose();
+});
+
+test("AC-1 eight capability flags drive Console disable state and Inspector flag badges", async () => {
+  const app = await launchHarness("capability-flags-gating");
+  await app.waitFor("id:open-session", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:open-session"), { timeout: 15_000 });
+  expect(app.accessibility("id:selected-runtime")?.name).toContain("flagless");
+
+  const gatedIds = [
+    "policy-interactive", "sandbox-policy-host_default", "sandbox-policy-clear",
+    "instructions", "max-turns", "approval-timeout-ms", "attachment-kind-text",
+    "attachment-kind-image_base64", "attachment-add", "steer-input", "steer-send",
+  ];
+  const flagTestIds = [
+    "multimodal", "steering", "sandbox-policy", "instructions",
+    "max-turns", "session-env", "set-model", "interactive-approval",
+  ];
+  for (const id of gatedIds) expect(app.enabled(`id:${id}`)).toBe(false);
+  for (const flag of flagTestIds) {
+    expect(app.shows(`id:inspector-flag-${flag}`)).toBe(true);
+    expect(app.accessibility(`id:inspector-flag-${flag}`)?.name).toBe("Unsupported");
+  }
+  expect(app.shows("id:multimodal-unsupported-note")).toBe(true);
+  expect(app.shows("id:steering-unsupported-note")).toBe(true);
+
+  await app.press("id:runtime-flagged");
+  await app.waitUntil(() => app.accessibility("id:selected-runtime")?.name?.includes("flagged") ?? false, { timeout: 5_000 });
+  for (const id of gatedIds) expect(app.enabled(`id:${id}`)).toBe(true);
+  for (const flag of flagTestIds) {
+    expect(app.shows(`id:inspector-flag-${flag}`)).toBe(true);
+    expect(app.accessibility(`id:inspector-flag-${flag}`)?.name).toBe("Supported");
+  }
+  expect(app.shows("id:multimodal-unsupported-note")).toBe(false);
+  expect(app.shows("id:steering-unsupported-note")).toBe(false);
+
+  await app.type("id:approval-timeout-ms", "4500");
+  expect(app.value("id:approval-timeout-ms")).toBe("4500");
+});
+
+test("AC-1 RefusalCard renders TrustFailureReason and recovery class in en and zh-CN", async () => {
+  const app = await launchHarness("trust-refusal");
+  await app.waitFor("id:open-session", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:open-session"), { timeout: 15_000 });
+
+  await app.press("id:open-session");
+  await app.waitFor("id:open-refusal-trust-reason", { timeout: 15_000 });
+  expect(app.accessibility("id:open-refusal-code")?.name).toBe("UNTRUSTED_FILE");
+  expect(app.accessibility("id:open-refusal-trust-reason")?.name).toBe(
+    "Trust failure reason: File is world-writable.",
+  );
+  expect(app.accessibility("id:open-refusal-recovery")?.name).toContain("Recovery:");
+
+  await app.press("id:language-zh-CN");
+  await app.waitUntil(
+    () => app.accessibility("id:open-refusal-trust-reason")?.name?.includes("文件对所有用户可写") ?? false,
+    { timeout: 5_000 },
+  );
+  expect(app.accessibility("id:open-refusal-recovery")?.name).toContain("恢复方式");
+  await app.press("id:language-en");
+
+  await app.press("id:runtime-rate-limit");
+  await app.waitUntil(() => !app.shows("id:open-refusal"), { timeout: 5_000 });
+  await app.press("id:open-session");
+  await app.waitFor("id:open-refusal-recovery", { timeout: 15_000 });
+  expect(app.accessibility("id:open-refusal-code")?.name).toBe("RATE_LIMITED");
+  expect(app.shows("id:open-refusal-trust-reason")).toBe(false);
 });

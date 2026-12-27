@@ -192,11 +192,25 @@ are cleared only by `resetTarget` (host, runtime, or mode switch, including disc
 Refresh). The Inspector renders them as summary text, and Provider & Models lists
 them interactively under `id:session-advertised-models` with clickable rows named
 `id:session-advertised-model-<modelId>`: clicking always fills the `modelId` override.
-Unless `sending()` is true, an open `acp` session also calls
-`session.setModel({ modelId })`, and an open `pi_rpc` (`pi-rpc`) session calls
-`session.setModel({ provider, modelId })` when `effectiveConsent().provider` trimmed is
-non-blank and not `"host_managed"` (otherwise override fill only, no `setModel`). A
-successful `setModel` updates the observed current model and clears `turnRefusal`.
+Unless `sending()` is true, an open session whose active binding has
+`supportsSetModel === true` also calls `session.setModel(...)`: `{ provider, modelId }`
+when `supportsModelProvider` is true and the effective provider (model `provider`
+first, then `effectiveConsent().provider`, trimmed) is non-blank and not
+`"host_managed"`, otherwise `{ modelId }`. This is driven by the projected capability
+flags rather than driver names, so `codex` sessions with `supportsSetModel === true`
+switch models too. For `supportsSetModel !== true` bindings on an open session the
+advertised model buttons are disabled and only pre-session clicks fill the override.
+A successful `setModel` updates the observed current model and clears `turnRefusal`.
+The eight Track 2 flags (`supportsMultimodal`, `supportsSteering`,
+`supportsSandboxPolicy`, `supportsInstructions`, `supportsMaxTurns`,
+`supportsSessionEnv`, `supportsSetModel`, `supportsInteractiveApproval`) also render
+as Supported/Unsupported rows in `id:inspector-binding-support-flags` under
+`id:inspector-flag-multimodal`, `id:inspector-flag-steering`,
+`id:inspector-flag-sandbox-policy`, `id:inspector-flag-instructions`,
+`id:inspector-flag-max-turns`, `id:inspector-flag-session-env`,
+`id:inspector-flag-set-model`, and `id:inspector-flag-interactive-approval`, and
+`store.consoleBinding()` resolves the active Console binding from discovery for
+Console and ModeCard gating.
 
 Deadline enforcement belongs to the session `timeoutMs` setting and is not a
 capability row. Each row shows a localized category tag and keeps technical capability
@@ -334,7 +348,10 @@ accepted by every driver, never widens permissions, and falls back to the driver
 family's default behavior (for example, ACP prefers `reject_once`, while drivers
 without permission routing keep the host or SDK default). `interactive` routes
 permission requests to the Workbench approval prompt through the session's
-`onApproval` callback. Read the
+`onApproval` callback; `id:policy-interactive` is disabled unless the active
+Console binding has `supportsInteractiveApproval === true`, and
+`loadConsoleCapabilities` resets a stale `interactive` choice to `denyAll` when the
+inspected binding lacks `supportsInteractiveApproval`. Read the
 [permission mode rules](../../docs/concepts-and-security.md#permission-modes) for
 driver behavior.
 
@@ -362,8 +379,13 @@ remains clickable while `sending()` is true so a stuck turn can be closed. The f
 inside `id:event-feed-scroll` preserves frame order and retains up to `MAX_FRAMES = 500`
 frames; `plan` frames render a `Plan` kind label and their multiline plan text via
 `frameDetail`. The console displays the `TurnOutcomeView` stop reason, the full
-`ReclaimProofView` on close, and localized `RefusalView` cards that each show the
-refusal's `promptDispatched` boolean under `<testID>-prompt-dispatched`. The
+`ReclaimProofView` on close (fixture `RECLAIM_PROOF.cleanup` is `"done"`), and
+localized `RefusalView` cards that each show the refusal's `promptDispatched`
+boolean under `<testID>-prompt-dispatched`. Kernel refusals enriched by `toRefusal`
+via `AgentsHub.refusalTrustReason` / `refusalRecoveryClass` / `refusalRetryable` also
+render localized `TrustFailureReason` copy under `<testID>-trust-reason` (only for
+`UNTRUSTED_FILE` refusals carrying a recognized `trustReason`) and localized
+`RecoveryClass` guidance under `<testID>-recovery`. The
 open-session badge shows the opened profile and effective permission mode, and
 multi-binding sessions also show `id:session-open-binding` from
 `SessionInfo.binding`. When a turn outcome includes `usage`, `id:outcome-usage` shows
@@ -401,7 +423,9 @@ When `TurnOutcomeView.usage` reports them, `id:outcome-usage-details` also rende
   attachment composer `id:attachment-kind` (`text`, `image_base64`, `image_path`,
   `file_ref` buttons), the matching draft inputs (`id:attachment-text`,
   `id:attachment-media-type` + `id:attachment-data`, `id:attachment-path`, and
-  optional `id:attachment-mime-type`), and `id:attachment-add`. Added blocks render
+  optional `id:attachment-mime-type`), and `id:attachment-add`. The kind buttons and
+  `id:attachment-add` are disabled when `supportsMultimodal !== true` (with
+  `id:multimodal-unsupported-note` shown). Added blocks render
   as removable rows with `id:attachment-remove-<index>` under `id:attachment-list`.
   `validateAttachment` (from `src/helpers/format.ts`, barrel-exported by
   `src/workbench.tsx`) is called by `addAttachment` and `sendPrompt` to reject blank
@@ -423,8 +447,24 @@ When `TurnOutcomeView.usage` reports them, `id:outcome-usage-details` also rende
   `id:sandbox-policy-clear` to omit), `id:instructions` (`ContractView.instructions`
   for agentic sessions), and numeric `id:max-turns` (`ContractView.maxTurns`, positive
   integer validated before open, omitted by default along with `sandboxPolicy`).
+  The agentic controls follow the active binding's capability flags: the
+  `sandbox-policy-*` buttons disable when `supportsSandboxPolicy !== true`, and
+  `id:instructions` and `id:max-turns` disable (and become read-only) when
+  `supportsInstructions` or `supportsMaxTurns` is not `true` (`id:instructions-input`
+  for `pure_reasoning`/`structured_shot` likewise disables on
+  `supportsInstructions !== true`). Non-empty agentic attachments are refused with
+  `INVALID_INPUT` (`console.multimodalUnsupported`) when the session binding's
+  `supportsMultimodal !== true`.
+- **Approval timeout**: under the agentic controls, numeric `id:approval-timeout-ms`
+  (`store.approvalTimeoutMs`, omitted when blank, reset on target change) is validated
+  as a positive integer before `openSession` and passed as
+  `ContractView.approvalTimeoutMs` (`INVALID_INPUT` refusal with
+  `console.invalidApprovalTimeout` otherwise). The input is disabled/read-only while
+  session transitions are active or when `supportsInteractiveApproval !== true`.
 - **Mid-turn steering**: `id:steer-input` and `id:steer-send` call
-  `store.steer(text)` -> `Session.steer(text)`. Blank text or steering while no turn
+  `store.steer(text)` -> `Session.steer(text)` and are disabled when the active
+  binding's `supportsSteering !== true` (with `id:steering-unsupported-note` shown).
+  Blank text or steering while no turn
   is actively sending sets an `INVALID_INPUT` `turnRefusal` without calling the
   session; a driver refusal also surfaces in `turnRefusal`. Turn state (`sending()`,
   streamed frames, and outcome) is left intact.
