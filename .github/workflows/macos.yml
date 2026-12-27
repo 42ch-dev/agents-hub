@@ -37,6 +37,7 @@ jobs:
           # Prepend toolchain dirs that a minimal launchd PATH may omit.
           for dir in "$HOME/.cargo/bin" "/opt/homebrew/bin"; do
             if [ -d "$dir" ]; then
+              export PATH="$dir:$PATH"
               printf '%s\n' "$dir" >> "$GITHUB_PATH"
             fi
           done
