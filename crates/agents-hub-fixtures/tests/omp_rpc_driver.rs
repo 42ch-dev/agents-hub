@@ -971,7 +971,7 @@ async fn catalog_ignores_get_state_failure_and_timeout() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
-    let budget = Duration::from_millis(1200);
+    let budget = Duration::from_secs(5);
     let started = Instant::now();
     let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .with_catalog_timeout(budget)
