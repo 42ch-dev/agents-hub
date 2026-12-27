@@ -113,9 +113,9 @@ try {
 
 - **Zero kernel credential handling.** The kernel never reads, maps, injects, or logs provider API keys or credential environment values. Harnesses authenticate from their own stored login or from inherited environment variables. Recognized authentication failures return a sanitized `HOST_AUTH_UNAVAILABLE` refusal that never copies child output into `Refused.message`.
 - **Caller environment inheritance.** Production driver children inherit the caller process environment unchanged, with no `env_clear()` and no allowlist scrubbing. In Native Shell apps, this inheritance is not filtered by the `nsh.json` JavaScript `process.env` allowlist. You control which environment variables the caller process holds before launch.
-- **Closed permission modes.** `DenyAll` is the default and rejects every permission request the driver routes. `Default` fails closed on ACP by selecting a reject option or cancelling when none is offered. `Interactive` routes each request to the session's `ApprovalHandler` (Rust) or `onApproval` callback (Native Shell) and is fail-closed: a missing handler, handler error, timeout or `Cancel` denies or cancels. Codex sets `AskForApproval::Never` for `DenyAll` and `AskForApproval::OnRequest` for `Default`, `AllowAll`, and `Interactive`, with `ApprovalsReviewer::User` on thread start, resume and structured-shot turns so host auto-review cannot widen the client policy; under `DenyAll` without an explicit `SandboxPolicy` it also pins a read-only sandbox. Only `AllowAll` accepts Codex approval requests, `Interactive` asks the approval handler, and `Default` declines or denies them. Claude routes tool permission requests and denies them under `DenyAll` and `Default`; only `AllowAll` allows them. `acp`, `claude`, and `codex` declare `permission_policy` and route permission decisions; drivers without permission routing (`dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults and refuse `AllowAll` and `Interactive`.
+- **Closed permission modes.** `DenyAll` is the default and rejects routed permission requests; `Default` fails closed; `AllowAll` and `Interactive` require declared `permission_policy`. `Interactive` routes each request to `ApprovalHandler` (Rust) or `onApproval` (Native Shell) and is fail-closed on a missing handler, error, timeout, or `Cancel`. Per-driver mapping (Codex sandbox pinning, Claude routing, drivers without permission routing) is defined once in the [permission mode rules](docs/concepts-and-security.md#permission-modes).
 
-Read the full [credentials and process environment policy](docs/concepts-and-security.md#credentials-and-process-environment) and [permission mode rules](docs/concepts-and-security.md#permission-modes).
+Read the full [credentials and process environment policy](docs/concepts-and-security.md#credentials-and-process-environment).
 
 ## What it does
 
@@ -152,21 +152,21 @@ Both crates share the same kernel. Apache-2.0 licensed, Rust edition 2024. `agen
 | `default` | `all-drivers` | `[]` (none) |
 | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc` | yes | forwarded to `agents-hub` |
 | `all-drivers` | yes (all seven drivers) | yes (all seven drivers) |
-| `omp-structured-shot` tier label | **Experimental** | **Experimental** |
 
 Opening a session for a runtime whose driver feature is disabled returns `UNSUPPORTED`, and the refusal names the Cargo feature that supplies the driver. Published crates ship no test-only Cargo features or mock artifacts.
 
 ## Supported harnesses
 
-The built-in manifest (`crates/agents-hub/harnesses.json`, schema version 2) declares 26 hosts and 29 execution-profile bindings: 23 `acp`, 3 `native_sdk` (`claude`, `codex`, and `dsh`), 2 `rpc` (`omp-rpc` and `pi-rpc`), and 1 `headless` (`omp-structured-shot`, **Experimental**). `dsh` declares ordered multi-binding routing with a primary `native_sdk` binding and an `acp` fallback (`--profile acp`).
+The built-in manifest (`crates/agents-hub/harnesses.json`, schema version 2) declares 26 hosts and 29 execution-profile bindings: 23 `acp`, 3 `native_sdk` (`claude`, `codex`, and `dsh`), 2 `rpc` (`omp-rpc` and `pi-rpc`), and 1 `headless` (`omp-structured-shot`). `dsh` declares ordered multi-binding routing with a primary `native_sdk` binding and an `acp` fallback (`--profile acp`).
 
-See [Supported harnesses](docs/supported-harnesses.md) for the manifest table and capability matrix. Verification tiers use three labels:
+See [Supported harnesses](docs/supported-harnesses.md) for the manifest table, capability matrix, and [verification tiers](docs/supported-harnesses.md#verification-tiers). Evidence is tiered separately from code-level capability support:
 
-- **Supported**: the binding driver is implemented for the profile and covered by deterministic fixture tests. Live-binary evidence, when available, is recorded in the release verification log.
-- **Experimental**: implemented and usable, but not yet committed to stability. `omp-structured-shot` is **Experimental** even where its `output_schema` code-level support is `CapabilitySupport::Supported`.
-- **Detection-only**: discovery can find and trust-verify the executable, but no session wire behavior is asserted. `pig` is Detection-only and is not a built-in harness.
+- **Live-verified this round (single host, single version):** `omp 19.8.14` across `acp`, `omp-rpc`, and `omp-structured-shot` on one host. `omp-structured-shot` multi-turn, retry, cancellation, timeout, and clean-reclaim soak pass, so no Experimental label remains; `omp-rpc` cancel (`26–41 ms`) exceeded the `20 ms` host threshold, and `acp` still returns `-32603` on an empty private `HOME`.
+- **Historical verification pending recheck:** `codex`, `dsh`, `opencode`, `kimi`, `pi`.
+- **Fixture-only:** `claude`.
+- **Unverified community ACP claims:** 17 community ACP hosts (risk notes such as `qwen --experimental-skills` are listed in the [tier section](docs/supported-harnesses.md#unverified-community-acp-claims-17-hosts)).
 
-CI does not execute real harness binaries. Dated live verification results belong in the release verification log.
+CI does not execute real harness binaries; deterministic fixture tests cover every built-in driver.
 
 ## OS, shells, and CI
 
@@ -180,10 +180,7 @@ CI does not execute real harness binaries. Dated live verification results belon
 
 ## Known limitations
 
-- Windows runtime support is verified by the off-PR `windows.yml` workflow on `windows-latest` (NTFS DACL/SID executable trust, `PATHEXT`/`.cmd` discovery with validated batch invocation, and Win32 Job Object supervision with PID-list reclaim observation). There is no PTY or TUI transport and no PowerShell or `cmd` login-shell probe.
-- On Unix, process reclaim is process-group scoped: a descendant that calls `setsid()` escapes the supervised process group and is not observed or signalled by the group-scoped reclaim ladder.
-- Native Shell testing helpers live only in the non-published workspace crate `crates/agents-hub-dev` (`publish = false`); no standalone testing crate is published to crates.io. Its `supervise` module re-includes `crates/agents-hub/src/supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows) through `#[path]` attributes.
-- `flake.nix` pins a fenix Rust `1.97.0` toolchain source and commits a `flake.lock`; its devShell provides pinned Rust/Node and basic build tooling (not the 26 harness CLIs), and the dedicated off-PR `nix.yml` workflow validates locked metadata, flake checks, and the dev shell on Ubuntu Linux. `nix develop` remains optional tooling outside PR CI.
+See [Known limitations and roadmap](docs/hosts-and-platforms.md#known-limitations-and-roadmap) for the authoritative list: off-PR `windows.yml` verification, Unix process-group reclaim scope, the non-published `crates/agents-hub-dev` testing crate, and optional Nix tooling. There is no PTY or TUI transport, and no PowerShell or `cmd` login-shell probe.
 
 ## Documentation
 

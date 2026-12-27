@@ -4,6 +4,8 @@ Status: implemented — the kernel, NSHM boundary and Workbench now route intera
 
 Date: 2026-12-27
 
+Supersedes: the closed-permission-mode, no-JS-permission-callback and roadmap static-sandbox portions of `2026-12-18-closed-permission-mode-and-symmetric-sessions.md`; the one-way resume/resume-token and fixed MCP transport portions of `2026-12-19-resume-and-mcp-injection.md`; the closed-`PermissionMode` / no-JS-permission-callback hard-invariant portion of `2026-12-21-release-010-root-cause-kernel.md`; the credential-shaped catalog-segment filtering portion of `2026-12-17-runtime-catalog-and-honest-adaptation.md`; and the catalog sanitizer credential/path/length rules of `2026-12-24-layered-model-discovery-and-host-managed-providers.md`. Their surviving decisions remain implemented and their historical bodies remain unchanged.
+
 ## Problem
 
 1. **Static permission modes could not ask a human.** `PermissionMode` was closed to `DenyAll`, `AllowAll` and `Default`. A host that needed per-request approval had only blanket `AllowAll` or fail-closed `Default`. The earlier arbitrary JavaScript permission callback path had been removed because engine-thread-only callback values cannot safely cross a worker boundary, leaving no approval surface at all.

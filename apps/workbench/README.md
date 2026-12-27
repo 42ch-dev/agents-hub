@@ -74,9 +74,10 @@ At runtime, the store opens sessions through the published `agents-hub-nshm`
 `AgentsHub.open(...)` boundary by default. It selects `DevAgentsHub.open(...)` only
 when `appInfo().development` is `true` or `host.params.devBackend` is `true`.
 
-`omp-structured-shot` drives the headless `omp` StructuredShot profile. It is an
-**Experimental** driver and reports `outputSchema` as `Supported` and model selection
-as supported, backed by deterministic fixture tests. Codex `listModels` reads real
+`omp-structured-shot` drives the headless `omp` StructuredShot profile. It reports
+`outputSchema` as `Supported` and model selection as supported, backed by
+deterministic fixture tests and single-host `omp 19.8.14` live evidence (no
+Experimental label remains). Codex `listModels` reads real
 provider IDs through `modelProvider/list` and paginated `model/list`, with a `-32601`
 fallback to `config/read`. The workbench forwards the selected catalog provider and
 model without inventing a synthetic `codex` provider.

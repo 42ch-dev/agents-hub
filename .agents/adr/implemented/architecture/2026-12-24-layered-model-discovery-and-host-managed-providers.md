@@ -4,6 +4,8 @@ Status: implemented — a catalog now names the harness it belongs to and says w
 
 Date: 2026-12-24
 
+Superseded by: the pragmatic catalog-sanitizer relaxation portion of `2026-12-27-v050-orchestration-kernel.md` (gateway path segments, percent-encoded model IDs, and model-ID/description length handling). This record's layered discovery, provider-kind, catalog-tier/reason and single-sanitizer-boundary rules remain in force.
+
 Supersedes: the closed four-recipe `CatalogSource`, the driver-only catalog routing and the "ACP, Claude, PiRpc and DSH return `UNSUPPORTED`" statements of `2026-12-17-runtime-catalog-and-honest-adaptation.md`, and the `{ binding, source }`-only catalog binding with the "catalog routing by host binding only" rule of `2026-12-20-multi-profile-host-bindings.md`. Their transport-identity, profile-binding, adaptation-status and single `ModelCatalog::sanitized` boundary rules remain in force.
 
 ## Problem

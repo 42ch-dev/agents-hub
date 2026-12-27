@@ -4,6 +4,8 @@ Status: implemented — zero kernel credential handling over caller-environment 
 
 Date: 2026-12-21
 
+Superseded by: the fail-closed `Interactive` approval-handler/`onApproval` bridge portion of `2026-12-27-v050-orchestration-kernel.md`, which narrows the earlier "closed `PermissionMode` with no JS permission callback" hard invariant. This record's zero-credential, caller-environment, timeout, explicit-wire, sealed-args, public-API and development-crate decisions remain implemented.
+
 Supersedes: the provider-scoped key forwarding recorded in `2026-12-21-host-auth-model-selection-and-caret-ranges.md`; the per-turn deadline and isolated-`HOME` structured-shot mechanism portions of `2026-12-20-structured-shot-kernel.md`; and the custom ACP `env_keys` portion of `2026-12-18-custom-acp-agent-registration.md`. Their surviving decisions remain implemented.
 
 ## Problem

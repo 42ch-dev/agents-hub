@@ -23,8 +23,8 @@ Each crate declares its own `rust-version`, and CI checks each manifest separate
 `agents-hub` enables `all-drivers` by default. Pass `default-features = false` for a
 kernel-only build and enable individual driver features as needed. `agents-hub-nshm`
 uses an empty default feature set and forwards `all-drivers` or individual driver
-features to `agents-hub`. `omp-structured-shot` carries an **Experimental** tier label,
-which does not change its code-level support levels.
+features to `agents-hub`. No built-in driver carries an Experimental tier label;
+`omp-structured-shot` reports its code-level support levels normally.
 
 ## Rust and Native Shell hosts
 
@@ -108,9 +108,11 @@ Dated installed-host and workspace verification records are kept in
 tests, MSRVs, rustdoc, Native Shell consumers, and docs on every Ubuntu Linux run; the
 dedicated off-PR workflows cover macOS, Windows, and Nix. Driver behavior
 in the support matrix is backed by deterministic fixture tests, not by assuming every
-built-in host binary is installed. For two-tier host-auth classification and
-installed-host auth limits, see [Host-owned authentication and sanitized
-refusal](concepts-and-security.md#host-owned-authentication-and-sanitized-refusal).
+built-in host binary is installed; live evidence tiers, including the single-host,
+single-version `omp 19.8.14` round, are recorded in [supported
+harnesses](supported-harnesses.md#verification-tiers). For two-tier host-auth
+classification and installed-host auth limits, see [Host-owned authentication and
+sanitized refusal](concepts-and-security.md#host-owned-authentication-and-sanitized-refusal).
 
 ## Desktop workbench
 

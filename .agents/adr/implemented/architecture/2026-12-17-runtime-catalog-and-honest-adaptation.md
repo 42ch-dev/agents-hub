@@ -4,6 +4,8 @@ Status: implemented — transport identity, a runtime `ModelCatalog` contract an
 
 Date: 2026-12-17
 
+Superseded by: the catalog credential-shaped-segment filtering (pseudo-sandbox) portion of `2026-12-27-v050-orchestration-kernel.md`. This record's transport-identity, `ModelCatalog` contract, adaptation-status and single-sanitizer-boundary rules remain in force where not already superseded by later records.
+
 ## Problem
 
 The NSHM backend selected a driver by comparing the full `Transport` value, including launch `args`. Every ACP manifest entry carries non-empty args while `AcpDriver` declares `args: []`, and `dsh` declares `args: ["--profile", "sdk"]` while the manifest entry carries `args: []`, so `Backend::driver` refused those entries with `UNSUPPORTED`. The native `PiRpcDriver` also existed without a manifest feature or registration path in `agents-hub-nshm`.

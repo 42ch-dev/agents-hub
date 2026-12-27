@@ -113,9 +113,9 @@ try {
 
 - **内核不处理凭据。** 内核从不读取、映射、注入或记录 provider API key 和凭据环境变量值。harness 使用自身的已存储登录信息或继承的环境变量完成认证。识别出的认证失败返回经过脱敏的 `HOST_AUTH_UNAVAILABLE` 拒绝，`Refused.message` 不复制子进程输出。
 - **继承调用方进程环境。** 生产驱动子进程原样继承调用方进程环境，不调用 `env_clear()`，也不按白名单清洗变量。在 Native Shell 应用中，这种继承不受 `nsh.json` 中 JavaScript `process.env` 白名单过滤。调用方需要在启动前控制进程持有的环境变量。
-- **封闭的权限模式。** 默认的 `DenyAll` 拒绝驱动转发的每个权限请求。ACP 在 `Default` 下选择拒绝选项（没有拒绝选项时取消请求），默认拒绝（fail-closed）。`Interactive` 将每个权限请求路由到会话的 `ApprovalHandler`（Rust）或 `onApproval` 回调（Native Shell），并保持 fail-closed：缺少处理器、处理器报错、超时或返回 `Cancel` 都会拒绝或取消请求。Codex 在 `DenyAll` 下设置 `AskForApproval::Never`，在 `Default`、`AllowAll` 和 `Interactive` 下设置 `AskForApproval::OnRequest`，并在 thread start、resume 与 structured-shot turn 上设置 `ApprovalsReviewer::User`，避免宿主 auto-review 放宽客户端策略；未显式指定 `SandboxPolicy` 的 `DenyAll` 还会固定只读沙箱。只有 `AllowAll` 会批准 Codex 审批请求，`Interactive` 询问审批处理器，`Default` 会拒绝审批。Claude 路由工具权限请求，并在 `DenyAll` 和 `Default` 下拒绝；只有 `AllowAll` 允许。`acp`、`claude` 和 `codex` 声明了 `permission_policy` 并路由权限决策；不路由权限策略的驱动（`dsh`、`omp-rpc`、`omp-structured-shot` 和 `pi-rpc`）保留宿主或 SDK 默认行为，并拒绝 `AllowAll` 和 `Interactive`。
+- **封闭的权限模式。** 默认的 `DenyAll` 拒绝转发的权限请求；`Default` 保持 fail-closed；`AllowAll` 与 `Interactive` 要求声明 `permission_policy`。`Interactive` 将每个请求路由到 `ApprovalHandler`（Rust）或 `onApproval`（Native Shell），缺少处理器、报错、超时或返回 `Cancel` 时均 fail-closed。各驱动的具体映射（Codex 只读沙箱固定、Claude 权限路由、无权限路由驱动）统一见[权限模式说明](docs/concepts-and-security.md#permission-modes)。
 
-完整规则见[凭据与进程环境策略](docs/concepts-and-security.md#credentials-and-process-environment)和[权限模式说明](docs/concepts-and-security.md#permission-modes)。
+完整规则见[凭据与进程环境策略](docs/concepts-and-security.md#credentials-and-process-environment)。
 
 ## 功能概览
 
@@ -152,21 +152,21 @@ try {
 | `default` | `all-drivers` | `[]`（无） |
 | `acp`、`claude`、`codex`、`dsh`、`omp-rpc`、`omp-structured-shot`、`pi-rpc` | 支持 | 转发给 `agents-hub` |
 | `all-drivers` | 支持（全部 7 个驱动） | 支持（全部 7 个驱动） |
-| `omp-structured-shot` 层级标签 | **Experimental** | **Experimental** |
 
 如果运行时对应的驱动 feature 未启用，打开会话会返回 `UNSUPPORTED`，拒绝消息会指出提供该驱动的 Cargo feature。已发布的 crate 不包含测试专用 Cargo feature 或 mock 产物。
 
 ## 支持的 harness
 
-内置清单（`crates/agents-hub/harnesses.json`，schema 版本 2）声明了 26 个宿主和 29 个执行 profile 绑定：23 个 `acp`、3 个 `native_sdk`（`claude`、`codex` 和 `dsh`）、2 个 `rpc`（`omp-rpc` 和 `pi-rpc`），以及 1 个 `headless`（`omp-structured-shot`，**Experimental**）。`dsh` 声明了有序多绑定路由，优先使用 `native_sdk` 绑定，并以 `acp`（`--profile acp`）作为回退。
+内置清单（`crates/agents-hub/harnesses.json`，schema 版本 2）声明了 26 个宿主和 29 个执行 profile 绑定：23 个 `acp`、3 个 `native_sdk`（`claude`、`codex` 和 `dsh`）、2 个 `rpc`（`omp-rpc` 和 `pi-rpc`），以及 1 个 `headless`（`omp-structured-shot`）。`dsh` 声明了有序多绑定路由，优先使用 `native_sdk` 绑定，并以 `acp`（`--profile acp`）作为回退。
 
-完整清单表和能力矩阵见[支持的 harness](docs/supported-harnesses.md)。验证层级只使用三个标签：
+完整清单表、能力矩阵与[验证分层](docs/supported-harnesses.md#verification-tiers)见[支持的 harness](docs/supported-harnesses.md)。验证证据与代码级能力支持分开标注：
 
-- **Supported**：绑定驱动已实现该 profile，并由确定性 fixture 测试覆盖。如有真实二进制验证证据，会记录在发布验证日志中。
-- **Experimental**：已实现且可用，但尚未承诺稳定性。即使 `omp-structured-shot` 的 `output_schema` 代码级能力为 `CapabilitySupport::Supported`，其层级标签仍为 **Experimental**。
-- **Detection-only**：发现流程可以定位并校验可执行文件信任，但不断言会话协议行为。`pig` 属于 Detection-only，不是内置 harness。
+- **本次实机验证（单宿主、单版本）：** `omp 19.8.14` 在本机覆盖 `acp`、`omp-rpc` 与 `omp-structured-shot`。`omp-structured-shot` 的多回合、retry、取消、超时与干净回收 soak 通过，因此不再保留 Experimental 标签；`omp-rpc` 取消耗时（`26–41 ms`）高于 `20 ms` 宿主阈值，`acp` 在空私有 `HOME` 下仍返回 `-32603`。
+- **历史实测待复核：** `codex`、`dsh`、`opencode`、`kimi`、`pi`。
+- **仅 fixture 验证：** `claude`。
+- **未实机验证的社区 ACP 声明：** 17 个社区 ACP 宿主（`qwen --experimental-skills` 等风险提示见[分层说明](docs/supported-harnesses.md#unverified-community-acp-claims-17-hosts)）。
 
-CI 不执行真实 harness 二进制。带日期的实机验证结果记录在发布验证日志中。
+CI 不执行真实 harness 二进制；确定性 fixture 测试覆盖每个内置驱动。
 
 ## 操作系统、shell 与 CI
 
@@ -180,10 +180,7 @@ CI 不执行真实 harness 二进制。带日期的实机验证结果记录在�
 
 ## 已知限制
 
-- Windows 运行时支持由非 PR 的 `windows.yml` 工作流在 `windows-latest` 上验证（NTFS DACL/SID 可执行文件信任、带安全批处理调用的 `PATHEXT`/`.cmd` 发现、带 PID 列表回收观测的 Win32 Job Object 监督）。不提供 PTY 或 TUI 传输，也不提供 PowerShell 或 `cmd` 登录 shell 探测。
-- 在 Unix 上，进程回收以进程组为范围：调用 `setsid()` 的后代会脱离受监督进程组，不会被按进程组的回收阶梯观测或发信号。
-- Native Shell 测试辅助代码仅存在于未发布的工作区 crate `crates/agents-hub-dev`（`publish = false`）中，不向 crates.io 发布独立的测试 crate。其 `supervise` 模块通过 `#[path]` 属性复用 `crates/agents-hub/src/supervise/{reclaim,request,spawn,tree}.rs`（Windows 上还包括 `win32_job.rs`）。
-- `flake.nix` 固定了 fenix Rust `1.97.0` 工具链源并提交了 `flake.lock`；其 devShell 提供固定的 Rust/Node 与基础构建工具（不预装 26 个 harness CLI），独立的非 PR `nix.yml` 工作流在 Ubuntu Linux 上校验锁定元数据、flake 检查和开发 shell。`nix develop` 仍是 PR CI 之外的可选工具。
+权威列表见[已知限制与路线图](docs/hosts-and-platforms.md#known-limitations-and-roadmap)：非 PR `windows.yml` 验证、Unix 进程组回收边界、未发布的 `crates/agents-hub-dev` 测试 crate 以及可选 Nix 工具。不提供 PTY 或 TUI 传输，也不提供 PowerShell 或 `cmd` 登录 shell 探测。
 
 ## 文档
 

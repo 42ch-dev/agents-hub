@@ -8,6 +8,7 @@ severity: high
 applies_when:
   - bridging a native module's JS callbacks to async driver threads
   - reviewing whether a callback or future may cross a thread boundary
+  - implementing engine-thread approval pumping for interactive sessions
 tags:
   - nshm
   - callbacks
@@ -20,29 +21,33 @@ tags:
 
 ## Context
 
-A native module runtime may bind callbacks and promises to the engine thread that owns the JavaScript VM. In the `nsh-core` line pinned by `crates/agents-hub-nshm/Cargo.toml`, callback handles and `Answer` slots are `Rc<RefCell<...>>` values created and polled on the engine thread, and the public API does not expose a way for an external native module to enqueue an arbitrary non-`Send` callback onto that executor. Driver sessions, however, run on Tokio worker threads and require `Send + Sync` boundaries.
+A native module runtime binds callbacks and promises to the engine thread that owns the JavaScript VM. In the `nsh-core` line pinned by `crates/agents-hub-nshm/Cargo.toml`, callback handles and `Answer` slots are `Rc<RefCell<...>>` values created and polled on the engine thread. Driver sessions run on Tokio worker threads and require `Send + Sync` boundaries.
+
+Current v0.5 contracts keep callbacks engine-thread-only but do expose two narrow, fail-closed callbacks: `onFrame` and `onApproval` on `session.turn(request, onFrame?, onApproval?)` and `hub.runOnce(runtime, contract, request, onFrame?, onApproval?)`. `PermissionMode::Interactive` routes permission requests through the NSHM `ApprovalBridge` (`ApprovalHandler` on the worker side), which sends `Send` approval views to the engine thread; the engine thread invokes the JS callback with `Callback::call_async` while frames continue. The arbitrary JavaScript permission callback path and the Rust `PermissionPolicy` closure remain removed.
 
 ## Guidance
 
-- Classify callback and answer values as engine-thread-only. Do not capture them in worker threads, do not send `Rc` across threads, and do not introduce unsafe thread-local or scheduler tricks to simulate a bridge.
-- When a requested feature needs an engine-thread callback on a worker-owned driver session, refuse deterministically before starting external work. Name the runtime limitation in the refusal message and return a stable refusal code such as `UNSUPPORTED`.
-- Keep any scripted fixture that exercises callback behavior entirely on the engine thread, and label it as scripted evidence rather than proof of real-driver callback support.
-- Permission decisions need no arbitrary engine-thread callback: expose a closed `PermissionMode` enum (`DenyAll`, the default when the caller omits a mode; `AllowAll`; `Default`, accepted for every profile and driver; and `Interactive`, which requires `permission_policy`) rather than silently widening to `AllowAll`. Static modes never route to JavaScript: for `Default`, ACP fails closed by selecting reject or cancelling; Codex sets `approval_policy: Never` under `DenyAll` (pinning a read-only sandbox when no explicit `SandboxPolicy` is given) and `approval_policy: OnRequest` with `ApprovalsReviewer::User` under `Default`, `AllowAll`, and `Interactive`, accepting only `AllowAll` while `Default` declines or denies and `Interactive` asks the approval handler; drivers without permission routing preserve host/SDK default behavior. `Interactive` is the one approval callback path: `SessionOptions.approval_handler` (Rust `ApprovalHandler`) and NSHM `onApproval` are pumped on the engine thread through `Callback::call_async` concurrently with frames, and any missing handler, error, timeout, or `Cancel` fails closed.
-- Add tests that assert deterministic refusal before spawning, zero callback invocations, honest permission-mode admission behavior, and zero non-`Send` values crossing the boundary. Revisit a callback path only when an upstream public API provides an engine-enqueue path with a guaranteed engine-thread poll and VM-shutdown cancellation.
+- Classify callback and answer values as engine-thread-only. Never move `Rc`, `Callback`, or engine-owned values into worker tasks or send them across channels.
+- Marshal worker-initiated events as `Send` DTOs over a bounded/unbounded channel to an engine-thread pump, which invokes `Callback::call_async` and returns a `Send` decision DTO on a oneshot reply channel. Offload async hub work only through `nsh_core::element::background` with `Send` values.
+- Keep `Interactive` as the single approval path: one fail-closed `ApprovalHandler` / `onApproval` callback rather than a general permission hook. Pump approval requests concurrently with frame delivery so a human decision does not stall frames.
+- Fail closed everywhere: a missing active callback or send failure returns `CANCELLED` (`approval callback unavailable`), a timeout returns `TIMEOUT` (`approval callback timed out`), and a callback error returns a sanitized `approval callback failed: ...` denial/cancellation. The approval timeout defaults to the session `timeoutMs` or 300 seconds and can be set independently with `approvalTimeoutMs`. A `Cancel` decision or callback exception never allows the request.
+- Clear the active bridge entry on turn end, refusal, cancel, close, or disposal so a late callback cannot settle a later turn. Settle each approval at most once.
+- Keep scripted fixtures that exercise callbacks on the engine thread and label them as scripted evidence, not proof of real-driver callback support.
+- Add tests that assert fail-closed outcomes (missing callback, timeout, callback throw, cancel), zero non-`Send` values crossing the boundary, and unchanged frame ordering while an approval is pending.
 
 ## Dated note (2026-12-18; revised 2026-12-22; revised 2026-12-27)
 
-The arbitrary permission callback path was removed: `PolicyCallback`, `PermissionRequestView`, `PermissionDecisionView`, `callback.rs` and the Rust `PermissionPolicy` closure escape hatch no longer exist. Static permission decisions cross NSHM only as the closed `PermissionMode` enum (`denyAll` | `allowAll` | `default` | `interactive`). For `default`, ACP fails closed by selecting reject or cancelling; Codex sets `approval_policy: Never` under `DenyAll` (pinning a read-only sandbox when no explicit `SandboxPolicy` is given) and `OnRequest` with `ApprovalsReviewer::User` under `Default`, `AllowAll`, and `Interactive`, accepting only `AllowAll` while `Default` declines or denies and `Interactive` asks the approval handler; drivers without permission routing preserve host/SDK default behavior. The boundary rule still applies to every callback: engine-thread-only callback and answer values must never cross a worker boundary, no unsafe thread-local bridge is allowed, and a callback that cannot be delivered on the engine thread must fail closed before spawning external work. The `onFrame` frame delivery channel remains an `nsh-core` callback posted from the turn loop. (Revised 2026-12-27: the v0.5.0 `Interactive` mode adds one narrow approval callback path — Rust `ApprovalHandler` and NSHM `onApproval` — pumped on the engine thread through `Callback::call_async` concurrently with frames; a missing active callback returns `CANCELLED` (`approval callback unavailable`), a timeout (session `timeoutMs` or a 300-second default) returns `TIMEOUT` (`approval callback timed out`), and every unavailable or error path fails closed.)
+The arbitrary permission callback path was removed (`PolicyCallback`, `PermissionRequestView`, `PermissionDecisionView`, `callback.rs`, and the Rust `PermissionPolicy` closure no longer exist), while the closed `PermissionMode` is now `DenyAll` (default) | `AllowAll` | `Default` | `Interactive`. `Interactive` requires `permission_policy` (`acp`, `claude`, `codex`) on `agentic` sessions and routes every request through `SessionOptions.approval_handler` (Rust) or `onApproval` (Native Shell). The NSHM `ApprovalBridge` holds only engine-thread-free channels; it sends an `ApprovalRequestView` plus oneshot reply to the engine thread, which calls `Callback::call_async` and replies with a `Send` `ApprovalDecision`. `Default` still fails closed on ACP, Codex uses `AskForApproval::Never` under `DenyAll` (pinning a read-only sandbox when no explicit `SandboxPolicy` is given) and `OnRequest` with `ApprovalsReviewer::User` under `Default`, `AllowAll`, and `Interactive`, and drivers without permission routing preserve host/SDK defaults.
 
 ## Why This Matters
 
-Sending a non-`Send` callback across threads is unsound unless the runtime explicitly schedules delivery on its owning thread. A best-effort bridge can run a callback on the wrong thread, leak VM references after shutdown, or silently substitute a permissive policy for a requested one. Failing closed with an honest capability value keeps the capability surface accurate and preserves process-safety guarantees.
+Sending a non-`Send` callback across threads is unsound unless the runtime explicitly schedules delivery on its owning thread. A best-effort bridge can run a callback on the wrong thread, leak VM references after shutdown, or silently substitute a permissive policy for a requested one. Keeping the pump on the engine thread with `Send` DTOs and fail-closed defaults preserves process safety, keeps frames responsive, and makes the approval surface narrow and testable.
 
 ## When to Apply
 
-- Designing or changing streaming frame sinks, cancellation hooks, or any native-module event delivered to JavaScript.
+- Designing or changing streaming frame sinks, approval callbacks, cancellation hooks, or any native-module event delivered to JavaScript.
 - Reviewing a proposed worker-thread bridge that captures JS closures, promises, or callback objects.
-- Adding a capability flag or contract that would depend on callback execution.
+- Adding a capability or contract that depends on callback execution or human approval timing.
 
 ## Examples
 
@@ -50,7 +55,7 @@ Sending a non-`Send` callback across threads is unsound unless the runtime expli
 
 ```rust
 // Unsound: moving an engine-owned callback to a Tokio worker.
-let policy = move |request| {
+let on_approval = move |request| {
     worker.spawn(async move { callback.call_now(request) });
 };
 ```
@@ -58,11 +63,27 @@ let policy = move |request| {
 ### After
 
 ```rust
-// Fail closed before spawning; static permission modes need no engine-thread callback.
-if callback_requested {
-    return Err(Refused::unsupported(
-        "JS permission callbacks require the nsh-core engine thread; unsupported on worker-owned sessions",
-    ));
+// Worker side: only Send approval views cross the channel.
+async fn approve_via_bridge(
+    active: &Mutex<Option<UnboundedSender<ApprovalJob>>>,
+    request: ApprovalRequestView,
+    timeout: Duration,
+) -> Result<ApprovalDecision, Refused> {
+    let Some(sender) = active.lock().unwrap().clone() else {
+        return Err(Refused::new(Refusal::Cancelled, "approval callback unavailable"));
+    };
+    let (reply, receiver) = oneshot::channel();
+    sender
+        .send(ApprovalJob { request, reply })
+        .map_err(|_| Refused::new(Refusal::Cancelled, "approval callback unavailable"))?;
+    match tokio::time::timeout(timeout, receiver).await {
+        Ok(Ok(decision)) => decision,
+        Ok(Err(_)) => Err(Refused::new(Refusal::Cancelled, "approval callback unavailable")),
+        Err(_) => Err(Refused::new(Refusal::Timeout, "approval callback timed out")),
+    }
 }
-let mode = PermissionMode::DenyAll;
+
+// Engine thread: pump `Callback::call_async(job.request)` where the callback lives,
+// then send the Send `ApprovalDecision` back through `job.reply`. Any error,
+// missing callback, timeout, or `Cancel` fails closed.
 ```

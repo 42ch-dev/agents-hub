@@ -206,8 +206,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `ProfileBindingView.supportsModelSelection`, `supportsModelProvider` and
   `hostAuth` (dedicated `HostAuthStatus`). Unregistered-driver rows report `false`
   for model selection and `Unobserved` for support/auth metadata, and rows retain
-  manifest binding/profile order. `omp-structured-shot` is **Experimental** and
-  uses `Transport::Headless { protocol: "omp-headless", args }`, declares streaming
+  manifest binding/profile order. `omp-structured-shot` carries no Experimental
+  label after single-host `omp 19.8.14` live verification and uses
+  `Transport::Headless { protocol: "omp-headless", args }`, declares streaming
   and cancel, and reports `StructuredShotSupport.output_schema = Supported`.
   `acp` uses protocol-step budgets of `30s` for session-new and `45s` for the
   handshake, not whole-turn budgets. `dsh` resolves its default model dynamically
@@ -295,9 +296,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   acknowledgement, cancel, reclaim, close) and have no whole-turn driver budget; no
   hardcoded one-hour literal remains. `TurnRequestView` in NSHM carries no deadline
   field.
-- **omp StructuredShot isolation and wire contract.** `omp-structured-shot` is
-  **Experimental** in every kernel-owned surface (crate READMEs, kernel spec,
-  binding documentation). Each turn creates a private `0700` `TurnGuard` directory
+- **omp StructuredShot isolation and wire contract.** `omp-structured-shot`
+  carries no Experimental tier label after the single-host `omp 19.8.14` live run
+  (crate READMEs, kernel spec, binding documentation). Each turn creates a private `0700` `TurnGuard` directory
   holding only a `0600` `schema.json`, a `0600` `overlay.yml` and a temporary
   working directory; it launches one fresh `omp --mode json` process over the
   ambient host `HOME`, writes the prompt only to stdin and closes stdin. It never
@@ -318,8 +319,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   Exit `0` succeeds only with a valid yield and `agent_end`; exit `2` maps to
   `INVALID_INPUT`; exits `1`, `3` and `4` map to `PROTOCOL_ERROR`. Raw host records,
   stderr, paths, argv, environment, PIDs and session headers never enter frames,
-  DTOs or refusals. Experimental is a documentation label, not a support level; the
-  yield contract is fixture-proven until the separately authorized live run.
+  DTOs or refusals. The yield contract is proven by deterministic fixtures and the
+  single-host, single-version `omp 19.8.14` live run; this is not a multi-host or
+  multi-version guarantee.
 - **DSH turn correlation.** The driver captures the `messageId` returned by
   `session/prompt` and ignores notifications until a `session.event` of type
   `agent/inbox/spliced` carries that id in `data.inserted[].id`. Only after the
@@ -421,7 +423,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   decision or a Promise of one, is pumped on the engine thread through
   `Callback::call_async` concurrently with frame delivery, and is fail-closed (a
   missing active callback returns `CANCELLED` `approval callback unavailable`; a
-  timeout uses session `timeoutMs` or a 300-second default and returns `TIMEOUT`
+  timeout uses `ContractView.approvalTimeoutMs` (default 300 seconds) and returns `TIMEOUT`
   `approval callback timed out`). `DiscoveryView` adds `probeFailedReasons` and
   `untrustedReasons` (`DiscoveryFailureView { entry, reason }` with
   `DiscoveryFailureReason` categories). Frames stay FIFO with per-turn sequence
@@ -445,14 +447,15 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `HOST_AUTH_UNAVAILABLE` records `host_auth` evidence and classifies as
   `vendor_auth_locked`, so a tier-one handshake pass without auth evidence is not
   read as an authenticated host.
-- **Verification boundary.** `omp-structured-shot` is **Experimental**;
-  `StructuredShotSupport.output_schema` remains `Supported` because the driver
-  implements schema-constrained output. The explicit outer-status yield contract
-  is proven by deterministic fixtures and requires the separately authorized live
-  run for installed-host evidence. Fixture evidence makes no live provider,
-  network or credential claim; installed-host verification, including whether the
-  caller environment or a stored login supplied authentication, belongs to that
-  separate live-run evidence.
+- **Verification boundary.** `omp-structured-shot` reports
+  `StructuredShotSupport.output_schema = Supported` and carries no Experimental
+  tier label after the single-host, single-version `omp 19.8.14` live run
+  (multi-turn, retry, malformed/exception yield, cancel, timeout, and 10×10 clean
+  reclaim). The outer-status yield contract is proven by deterministic fixtures
+  plus that live run; the evidence makes no multi-host, multi-version, or
+  real-provider-account claim. `omp` `acp` still returns `-32603` on an empty
+  private `HOME` (upstream limitation), and `omp-rpc` cancellation measured
+  `26–41 ms` against a `20 ms` host threshold.
 
 ## Invariants
 
@@ -562,8 +565,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `INVALID_INPUT`, and portable `outputSchema` values stay in the strict-object
   JSON Schema subset (`type: "object"`, `additionalProperties: false`, all
   properties in `required`, nullable `["<type>", "null"]`, no `oneOf` + `const`).
-  `omp-structured-shot` is Experimental in every kernel-owned surface; Experimental
-  is not a support level.
+  `omp-structured-shot` carries no Experimental tier label; deterministic fixtures
+  and single-host `omp 19.8.14` live evidence cover this contract without a
+  cross-host or cross-version guarantee.
 - **Cross-mode model selection.** `SessionOptions.model` and NSHM
   `ContractView.model` are admitted on both `Agentic` and `StructuredShot`
   sessions, rejected with `INVALID_INPUT` on `PureReasoning`, and gated by
