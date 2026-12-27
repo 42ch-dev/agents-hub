@@ -680,6 +680,36 @@ fn token_ends_with_auth_scheme(token: &str) -> bool {
     feature = "pi-rpc",
     test
 ))]
+fn unclosed_auth_scheme_quote(token: &str) -> Option<char> {
+    if let Some(quote) = opens_unclosed_quote(token) {
+        return Some(quote);
+    }
+    if !token_ends_with_auth_scheme(token) {
+        return None;
+    }
+    let trimmed = trim_token_boundary_punctuation(token);
+    let lower = trimmed.to_ascii_lowercase();
+    let scheme_len = if lower.ends_with("bearer") {
+        "bearer".len()
+    } else if lower.ends_with("basic") {
+        "basic".len()
+    } else {
+        return None;
+    };
+    let quote = trimmed[..trimmed.len() - scheme_len].chars().next_back()?;
+    matches!(quote, '"' | '\'' | '`' | '\u{201c}' | '\u{2018}').then_some(quote)
+}
+
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
 fn opens_unclosed_quote(token: &str) -> Option<char> {
     let mut chars = token.chars();
     let first = chars.next()?;
@@ -846,6 +876,10 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
         if redact_next {
             if let Some(label) = auth_scheme_label(token) {
                 parts.push(label.to_owned());
+                if let Some(quote) = unclosed_auth_scheme_quote(token) {
+                    redact_next = false;
+                    redact_quote = Some(quote);
+                }
                 continue;
             }
             parts.push("[redacted]".to_owned());
@@ -855,7 +889,11 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
         }
         if let Some(label) = auth_scheme_label(token) {
             parts.push(label.to_owned());
-            redact_next = true;
+            if let Some(quote) = unclosed_auth_scheme_quote(token) {
+                redact_quote = Some(quote);
+            } else {
+                redact_next = true;
+            }
             continue;
         }
         let trailing_separator = upstream_key_has_trailing_separator(token);
@@ -868,9 +906,14 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
                 parts.push(separator.to_owned());
             }
             if matches!(tokens.peek().copied(), Some(next) if is_auth_scheme(next))
-                && let Some(label) = tokens.next().and_then(auth_scheme_label)
+                && let Some(next) = tokens.next()
+                && let Some(label) = auth_scheme_label(next)
             {
                 parts.push(label.to_owned());
+                if let Some(quote) = unclosed_auth_scheme_quote(next) {
+                    redact_quote = Some(quote);
+                    continue;
+                }
             }
             redact_next = true;
             continue;
@@ -878,7 +921,11 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
         if upstream_token_is_sensitive(token) {
             parts.push("[redacted]".to_owned());
             if token_ends_with_auth_scheme(token) {
-                redact_next = true;
+                if let Some(quote) = unclosed_auth_scheme_quote(token) {
+                    redact_quote = Some(quote);
+                } else {
+                    redact_next = true;
+                }
             }
         } else {
             if upstream_token_is_bare_sensitive_key(token) {
@@ -1174,6 +1221,36 @@ mod tests {
             sanitize_upstream_detail("failed password: 'alpha bravo' done"),
             Some("failed [redacted] [redacted] [redacted] done".to_owned())
         );
+    }
+
+    #[test]
+    fn upstream_summary_redacts_mixed_quote_auth_scheme_tail() {
+        let cases = [
+            (
+                "429 Too Many Requests: password: \"Bearer alpha bravo\"",
+                "429 Too Many Requests: [redacted] Bearer [redacted] [redacted]",
+            ),
+            (
+                "429 Too Many Requests: header \"Bearer alpha bravo\" (retry later)",
+                "429 Too Many Requests: header Bearer [redacted] [redacted] (retry later)",
+            ),
+            (
+                "429 Too Many Requests: Authorization:\"Bearer alpha bravo\" done",
+                "429 Too Many Requests: [redacted] [redacted] [redacted] done",
+            ),
+        ];
+        for (raw, expected) in cases {
+            let refusal = upstream_refusal(Refusal::ProtocolError, "upstream failed", raw);
+            assert_eq!(refusal.code, Refusal::RateLimited);
+            assert_eq!(refusal.message, format!("upstream failed: {expected}"));
+            for secret in ["alpha", "bravo"] {
+                assert!(
+                    !refusal.message.contains(secret),
+                    "leaked {secret} in {}",
+                    refusal.message
+                );
+            }
+        }
     }
 
     #[test]

@@ -1024,9 +1024,8 @@ pub enum TurnFrame {
         diff: Option<String>,
     },
     /// A human-readable session status update.
-    #[deprecated(
-        note = "no built-in driver emits Status frames; consume Text, Thought, ToolCall, ToolCallUpdate, Plan or the TurnOutcome instead"
-    )]
+    ///
+    /// Deprecated: no built-in driver emits this variant; retained for 0.5.x compatibility.
     Status { message: String },
     /// A plan update reported by the model.
     Plan {

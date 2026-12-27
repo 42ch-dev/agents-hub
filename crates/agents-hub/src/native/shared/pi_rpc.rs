@@ -19,8 +19,8 @@ use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::driver_io::{StderrTail, drain_stderr_tail, read_line_limited};
 use crate::refusal::{host_auth_unavailable, upstream_refusal};
 use crate::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
+    AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
+    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource,
@@ -760,12 +760,33 @@ struct Process {
     reader: JoinHandle<()>,
     stderr: Arc<StdMutex<StderrTail>>,
     stderr_task: Option<JoinHandle<()>>,
+    stdout_eof: Arc<AtomicBool>,
 }
 
 impl Process {
+    fn terminal_state(&mut self) -> bool {
+        if self.stdout_eof.load(Ordering::Acquire) {
+            return true;
+        }
+        matches!(
+            self.tree.as_mut().map(|tree| tree.leader()),
+            Some(LeaderState::Exited(_) | LeaderState::AlreadyReaped)
+        )
+    }
+
     async fn classify(&mut self, error: Refused) -> Refused {
         if error.code != Refusal::ProtocolError {
             return error;
+        }
+        // Unrelated stderr text from a live process must not reclassify a
+        // protocol failure as missing host auth.
+        let deadline = Instant::now() + STDERR_CLASSIFY_BUDGET;
+        while !self.terminal_state() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return error;
+            }
+            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
         if let Some(task) = self.stderr_task.as_mut()
             && tokio::time::timeout(STDERR_CLASSIFY_BUDGET, &mut *task)
@@ -798,11 +819,16 @@ impl Drop for Process {
     }
 }
 
-async fn read_frames(stdout: ChildStdout, sender: mpsc::Sender<FrameEvent>) {
+async fn read_frames(
+    stdout: ChildStdout,
+    sender: mpsc::Sender<FrameEvent>,
+    stdout_eof: Arc<AtomicBool>,
+) {
     let mut reader = BufReader::new(stdout);
     loop {
         match read_line_limited(&mut reader, MAX_LINE_BYTES).await {
             Ok(None) => {
+                stdout_eof.store(true, Ordering::Release);
                 let _ = sender.send(FrameEvent::Closed).await;
                 break;
             }
@@ -871,7 +897,8 @@ async fn spawn_process(
     let stderr_state = Arc::new(StdMutex::new(StderrTail::default()));
     let stderr_task = tokio::spawn(drain_stderr_tail(stderr, Arc::clone(&stderr_state)));
     let (sender, frames) = mpsc::channel(64);
-    let reader = tokio::spawn(read_frames(stdio.stdout, sender));
+    let stdout_eof = Arc::new(AtomicBool::new(false));
+    let reader = tokio::spawn(read_frames(stdio.stdout, sender, Arc::clone(&stdout_eof)));
     Ok((
         stdio.stdin,
         Process {
@@ -880,6 +907,7 @@ async fn spawn_process(
             reader,
             stderr: stderr_state,
             stderr_task: Some(stderr_task),
+            stdout_eof,
         },
     ))
 }
@@ -2337,6 +2365,81 @@ done
         );
         assert!(!error.message.contains("stderr-canary"));
         assert!(!error.message.contains("No API key"));
+        assert_clean_proof(&session.close().await.expect("close refused session"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_auth_markers_do_not_reclassify_live_process_protocol_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct NullSink;
+        impl FrameSink for NullSink {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("pi fixture dir");
+        let program = dir.path().join("pi");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+printf 'debug log: login required for optional telemetry plugin\n' >&2
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"isStreaming":false}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"sentinel-generic-failure"}\n' "$id"
+      sleep 30
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write pi fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("pi fixture mode");
+        let verified = VerifiedRuntime::verify(
+            "pi".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: PiRpcDriver::new().transport(),
+            }],
+            None,
+            &program,
+        )
+        .expect("verify pi fixture");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
+            handshake: Duration::from_secs(5),
+            command: Duration::from_secs(5),
+        });
+        let session = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path()).with_profile(SessionProfile::Agentic),
+            )
+            .await
+            .expect("open pi fixture");
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut NullSink,
+            )
+            .await
+            .expect_err("generic prompt rejection must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError, "{error:?}");
+        assert_eq!(error.message, "pi RPC prompt was rejected");
         assert_clean_proof(&session.close().await.expect("close refused session"));
     }
 
