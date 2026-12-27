@@ -4884,3 +4884,59 @@ async fn codex_reasoning_effort_off_none_low_and_mid_session_set_model() {
     );
     session.close().await.expect("close");
 }
+
+#[tokio::test]
+async fn dropped_turn_after_prompt_dispatch_closes_handle_and_reclaims_tree() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("hang");
+    let _env = FixtureEnv::set(&fixture, "hang");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture.open(&registry, &runtime, None).await;
+    let mut recorder = Recorder::default();
+    {
+        let turn = session.turn(
+            TurnRequest::Agentic {
+                prompt: "drop".to_owned(),
+            },
+            &mut recorder,
+        );
+        tokio::pin!(turn);
+        tokio::select! {
+            result = &mut turn => panic!("turn must stay pending until dropped: {result:?}"),
+            () = wait_turn_started(&fixture) => {}
+        }
+    }
+    assert!(session.prompt_dispatched());
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "again".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("closed handle must refuse another turn");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let error = session
+        .cancel()
+        .await
+        .expect_err("closed handle must refuse cancel");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let proof = session.close().await.expect("close");
+    assert!(
+        matches!(
+            proof.tree_exit,
+            agents_hub_dev::supervise::TreeExit::Gone
+                | agents_hub_dev::supervise::TreeExit::ZombiesOnly
+        ),
+        "tree was not reclaimed: {proof:?}"
+    );
+    assert!(
+        matches!(
+            proof.cleanup,
+            agents_hub_dev::supervise::Cleanup::Done { .. }
+        ),
+        "cleanup failed: {proof:?}"
+    );
+}

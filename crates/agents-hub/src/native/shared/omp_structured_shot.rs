@@ -1023,14 +1023,19 @@ pub struct OmpStructuredShotSession {
 
 struct TurnDropGuard<'a> {
     session: &'a OmpStructuredShotSession,
+    armed: bool,
 }
 
 impl Drop for TurnDropGuard<'_> {
     fn drop(&mut self) {
-        self.session.active.store(false, Ordering::Release);
-        self.session
-            .cancel_requested
-            .store(false, Ordering::Release);
+        if !self.armed {
+            return;
+        }
+        let session = self.session;
+        session.closed.store(true, Ordering::Release);
+        session.active.store(false, Ordering::Release);
+        session.cancel_requested.store(false, Ordering::Release);
+        session.cancel_notify.notify_one();
     }
 }
 
@@ -1277,10 +1282,13 @@ impl Session for OmpStructuredShotSession {
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
         self.active.store(true, Ordering::Release);
-        let _drop_guard = TurnDropGuard { session: self };
+        let mut drop_guard = TurnDropGuard {
+            session: self,
+            armed: true,
+        };
         let result = self.run_turn(task, sink).await;
         self.active.store(false, Ordering::Release);
-        if self.cancel_requested.load(Ordering::Acquire) {
+        let outcome = if self.cancel_requested.load(Ordering::Acquire) {
             match result {
                 Err(error) if error.code == Refusal::Cancelled => Ok(TurnOutcome {
                     stop: StopReason::Cancelled,
@@ -1290,7 +1298,9 @@ impl Session for OmpStructuredShotSession {
             }
         } else {
             result
-        }
+        };
+        drop_guard.armed = false;
+        outcome
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
@@ -2879,7 +2889,7 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn dropping_turn_future_resets_active_state_and_allows_cancel() {
+    async fn dropping_turn_future_closes_session_and_reclaims() {
         let root = tempfile::tempdir().expect("fixture root");
         write_executable(root.path(), NON_READING_SCRIPT);
         let session = test_session(root.path(), None);
@@ -2889,16 +2899,28 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             tokio::pin!(turn);
             tokio::select! {
                 _ = &mut turn => panic!("turn must stay pending until dropped"),
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                () = async {
+                    while !session.prompt_dispatched.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } => {}
             }
         }
+        assert!(session.prompt_dispatched.load(Ordering::Acquire));
+        assert!(session.closed.load(Ordering::Acquire));
         assert!(!session.active.load(Ordering::Acquire));
         assert!(!session.cancel_requested.load(Ordering::Acquire));
         let error = session
             .cancel()
             .await
-            .expect_err("dropped turn must not remain active");
-        assert_eq!(error.code, Refusal::InvalidInput);
+            .expect_err("dropped turn must close the handle");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let error = session
+            .turn(request_with_prompt("again".to_owned(), None), &mut recorder)
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
         let proof = session.close().await.expect("close");
         assert_clean_proof(&proof);
     }

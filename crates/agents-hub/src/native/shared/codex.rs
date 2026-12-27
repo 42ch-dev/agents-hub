@@ -1111,20 +1111,23 @@ impl Drop for TurnDropGuard<'_> {
             return;
         }
         let session = self.session;
+        session.closed.store(true, Ordering::Release);
         session.startup.store(false, Ordering::Release);
         *lock_std(&session.active_turn) = None;
         let dispatched = session.prompt_dispatched.load(Ordering::Acquire);
         *lock_std(&session.cancel_outcome) = Some(Err(Refused::new(
-            Refusal::Cancelled,
+            Refusal::HandleClosed,
             "codex turn was dropped before completion",
         )
         .with_prompt_dispatched(dispatched)));
         session.cancel_done.notify_waiters();
+        session.close_notify.notify_waiters();
+        session.close_notify.notify_one();
         let pending: Vec<SteerRequest> = lock_std(&session.pending_steer).drain(..).collect();
         for request in pending {
             let _ = request.reply.send(Err(Refused::new(
-                Refusal::InvalidInput,
-                "codex turn ended before steer was delivered",
+                Refusal::HandleClosed,
+                "codex turn was dropped before completion",
             )));
         }
         session.release_client_if_requested();
@@ -3420,7 +3423,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn dropping_turn_future_resets_active_state_and_allows_cancel() {
+    async fn dropping_turn_future_closes_session_and_reclaims() {
         let mut session = test_session(None, Some(clean_proof()));
         session.client = AsyncMutex::new(Some(fixture_client().await));
         let mut sink = ();
@@ -3434,17 +3437,85 @@ mod tests {
             tokio::pin!(turn);
             tokio::select! {
                 _ = &mut turn => panic!("turn must stay pending until dropped"),
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                () = async {
+                    while !session.prompt_dispatched.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } => {}
             }
         }
+        assert!(session.prompt_dispatched.load(Ordering::Acquire));
+        assert!(session.closed.load(Ordering::Acquire));
         assert!(!session.startup.load(Ordering::Acquire));
         assert!(lock_std(&session.active_turn).is_none());
         let error = session
             .cancel()
             .await
-            .expect_err("dropped turn must not remain active");
-        assert_eq!(error.code, Refusal::InvalidInput);
+            .expect_err("dropped turn must close the handle");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "again".to_owned(),
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
         let proof = session.close().await.expect("close cached proof");
+        assert!(ensure_reclaimed(proof).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_turn_reclaims_live_tree_and_closes_handle() {
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let spawned = Supervisor::new()
+            .spawn_command(command)
+            .await
+            .expect("spawn sleep tree");
+        let (child, tree) = spawned.hand_over();
+        drop(child);
+        let mut session = test_session(Some(tree), None);
+        session.client = AsyncMutex::new(Some(fixture_client().await));
+        let mut sink = ();
+        {
+            let turn = session.turn(
+                TurnRequest::Agentic {
+                    prompt: "drop".to_owned(),
+                },
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = async {
+                    while !session.prompt_dispatched.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } => {}
+            }
+        }
+        assert!(session.prompt_dispatched.load(Ordering::Acquire));
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "again".to_owned(),
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close reclaims the tree");
         assert!(ensure_reclaimed(proof).is_ok());
     }
 }

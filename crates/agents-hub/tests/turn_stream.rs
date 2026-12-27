@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use agents_hub::{
     AbortObservation, Attestation, Capabilities, Cleanup, FrameSink, LeaderExit, ReclaimProof,
@@ -14,10 +15,12 @@ struct MockSession {
     id: SessionHandle,
     total: usize,
     wait_for_signals: bool,
+    yield_between: bool,
     pushed: AtomicUsize,
     turn_active: AtomicBool,
     turn_dropped: AtomicBool,
     steered: AtomicBool,
+    steer_delivered: AtomicUsize,
     cancel_requested: AtomicBool,
     signal: Notify,
 }
@@ -28,10 +31,28 @@ impl MockSession {
             id: SessionHandle::mint(),
             total,
             wait_for_signals: false,
+            yield_between: true,
             pushed: AtomicUsize::new(0),
             turn_active: AtomicBool::new(false),
             turn_dropped: AtomicBool::new(false),
             steered: AtomicBool::new(false),
+            steer_delivered: AtomicUsize::new(0),
+            cancel_requested: AtomicBool::new(false),
+            signal: Notify::new(),
+        })
+    }
+
+    fn burst(total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            id: SessionHandle::mint(),
+            total,
+            wait_for_signals: false,
+            yield_between: false,
+            pushed: AtomicUsize::new(0),
+            turn_active: AtomicBool::new(false),
+            turn_dropped: AtomicBool::new(false),
+            steered: AtomicBool::new(false),
+            steer_delivered: AtomicUsize::new(0),
             cancel_requested: AtomicBool::new(false),
             signal: Notify::new(),
         })
@@ -42,10 +63,12 @@ impl MockSession {
             id: SessionHandle::mint(),
             total: 0,
             wait_for_signals: true,
+            yield_between: true,
             pushed: AtomicUsize::new(0),
             turn_active: AtomicBool::new(false),
             turn_dropped: AtomicBool::new(false),
             steered: AtomicBool::new(false),
+            steer_delivered: AtomicUsize::new(0),
             cancel_requested: AtomicBool::new(false),
             signal: Notify::new(),
         })
@@ -112,6 +135,7 @@ impl Session for MockSession {
                         delta: "steered".to_owned(),
                     })?;
                     self.pushed.fetch_add(1, Ordering::SeqCst);
+                    self.steer_delivered.fetch_add(1, Ordering::SeqCst);
                 }
                 self.signal.notified().await;
             }
@@ -121,7 +145,9 @@ impl Session for MockSession {
                 delta: format!("frame-{index}"),
             })?;
             self.pushed.fetch_add(1, Ordering::SeqCst);
-            tokio::task::yield_now().await;
+            if self.yield_between {
+                tokio::task::yield_now().await;
+            }
         }
         self.turn_active.store(false, Ordering::SeqCst);
         Ok(TurnOutcome {
@@ -136,16 +162,45 @@ impl Session for MockSession {
         }
         self.cancel_requested.store(true, Ordering::SeqCst);
         self.signal.notify_one();
-        Ok(())
+        // Native drivers wait for the turn future to settle before returning.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !self.turn_active.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Refusal::Timeout.into());
+            }
+            tokio::time::sleep(Duration::from_millis(1).min(remaining)).await;
+        }
     }
 
     async fn steer(&self, _prompt: String) -> Result<(), Refused> {
         if !self.turn_active.load(Ordering::SeqCst) {
             return Err(Refusal::InvalidInput.into());
         }
+        let target = self.steer_delivered.load(Ordering::SeqCst) + 1;
         self.steered.store(true, Ordering::SeqCst);
         self.signal.notify_one();
-        Ok(())
+        // Native drivers wait for the turn loop to deliver the steer.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.steer_delivered.load(Ordering::SeqCst) >= target {
+                return Ok(());
+            }
+            if !self.turn_active.load(Ordering::SeqCst) {
+                return Err(Refused::new(
+                    Refusal::InvalidInput,
+                    "turn ended before steer was delivered",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Refusal::Timeout.into());
+            }
+            tokio::time::sleep(Duration::from_millis(1).min(remaining)).await;
+        }
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
@@ -164,6 +219,16 @@ fn agentic() -> TurnRequest {
     TurnRequest::Agentic {
         prompt: "stream".to_owned(),
     }
+}
+
+async fn wait_for_buffered(stream: &TurnStream<'_>, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stream.buffered_frames() != expected {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("producer did not reach expected buffer level");
 }
 
 #[tokio::test]
@@ -213,6 +278,7 @@ async fn turn_stream_delivers_frames_in_order_and_finishes_with_outcome() {
 async fn turn_stream_applies_bounded_backpressure_and_drops_turn_future() {
     let session = MockSession::streaming(100);
     let mut stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
     let first = stream
         .next_frame()
         .await
@@ -225,23 +291,212 @@ async fn turn_stream_applies_bounded_backpressure_and_drops_turn_future() {
         }
     );
     assert!(stream.buffered_frames() <= stream.capacity());
+    wait_for_buffered(&stream, stream.capacity()).await;
     let pushed = session.pushed.load(Ordering::SeqCst);
     assert!(
-        pushed <= stream.capacity(),
+        pushed <= stream.capacity() + 1,
         "producer ran ahead of the bounded buffer: {pushed}"
     );
-    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(
         session.pushed.load(Ordering::SeqCst),
         pushed,
         "producer must pause while the consumer is not pulling frames"
     );
+    assert!(stream.buffered_frames() <= stream.capacity());
     drop(stream);
     assert!(
         session.turn_dropped.load(Ordering::SeqCst),
         "dropping the stream must drop the in-flight turn future"
     );
     assert!(!session.turn_active.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn turn_stream_bounds_synchronous_frame_burst_to_capacity() {
+    let session = MockSession::burst(256);
+    let mut stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    assert!(stream.buffered_frames() <= stream.capacity());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        stream.buffered_frames(),
+        stream.capacity(),
+        "a synchronous burst must not exceed the bounded buffer"
+    );
+    assert_eq!(
+        session.pushed.load(Ordering::SeqCst),
+        stream.capacity(),
+        "producer must pause before buffering past capacity"
+    );
+    let first = stream
+        .next_frame()
+        .await
+        .expect("frame")
+        .expect("first frame");
+    assert_eq!(
+        first,
+        TurnFrame::Text {
+            delta: "frame-0".to_owned()
+        }
+    );
+    assert!(stream.buffered_frames() <= stream.capacity());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(stream.buffered_frames() <= stream.capacity());
+    assert_eq!(
+        session.pushed.load(Ordering::SeqCst),
+        stream.capacity() + 1,
+        "only one consumed slot may be refilled"
+    );
+    assert_eq!(
+        stream.finish().await.expect("outcome").stop,
+        StopReason::EndTurn
+    );
+    assert_eq!(
+        session.pushed.load(Ordering::SeqCst),
+        256,
+        "every burst frame must be delivered"
+    );
+}
+
+#[tokio::test]
+async fn turn_stream_cancel_settles_sequentially_without_next_frame() {
+    let session = MockSession::waiting();
+    let mut stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    assert_eq!(
+        stream
+            .next_frame()
+            .await
+            .expect("frame")
+            .expect("ready frame"),
+        TurnFrame::Text {
+            delta: "ready".to_owned()
+        }
+    );
+    tokio::time::timeout(Duration::from_secs(2), stream.cancel())
+        .await
+        .expect("cancel must not starve the turn future")
+        .expect("cancel");
+    assert_eq!(stream.next_frame().await.expect("completed stream"), None);
+    assert_eq!(
+        stream.finish().await.expect("cancelled outcome").stop,
+        StopReason::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn turn_stream_steer_settles_sequentially_without_next_frame() {
+    let session = MockSession::waiting();
+    let mut stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    assert_eq!(
+        stream
+            .next_frame()
+            .await
+            .expect("frame")
+            .expect("ready frame"),
+        TurnFrame::Text {
+            delta: "ready".to_owned()
+        }
+    );
+    tokio::time::timeout(Duration::from_secs(2), stream.steer("redirect".to_owned()))
+        .await
+        .expect("steer must not starve the turn future")
+        .expect("steer");
+    assert_eq!(
+        stream
+            .next_frame()
+            .await
+            .expect("frame")
+            .expect("steered frame"),
+        TurnFrame::Text {
+            delta: "steered".to_owned()
+        }
+    );
+    tokio::time::timeout(Duration::from_secs(2), stream.cancel())
+        .await
+        .expect("cancel")
+        .expect("cancel");
+    assert_eq!(
+        stream.finish().await.expect("cancelled outcome").stop,
+        StopReason::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn turn_stream_cancel_before_first_frame_observes_active_turn() {
+    let session = MockSession::waiting();
+    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    tokio::time::timeout(Duration::from_secs(2), stream.cancel())
+        .await
+        .expect("cancel before first frame")
+        .expect("cancel");
+    let mut stream = stream;
+    assert_eq!(
+        stream
+            .next_frame()
+            .await
+            .expect("frame")
+            .expect("ready frame"),
+        TurnFrame::Text {
+            delta: "ready".to_owned()
+        }
+    );
+    assert_eq!(
+        stream.finish().await.expect("cancelled outcome").stop,
+        StopReason::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn turn_stream_external_cancel_with_idle_consumer_settles() {
+    let session = MockSession::waiting();
+    let session_handle = Arc::clone(&session) as Arc<dyn Session>;
+    let mut stream = TurnStream::from_arc(Arc::clone(&session_handle), agentic());
+    assert_eq!(
+        stream
+            .next_frame()
+            .await
+            .expect("frame")
+            .expect("ready frame"),
+        TurnFrame::Text {
+            delta: "ready".to_owned()
+        }
+    );
+    // The consumer is idle: only the independent producer drives the turn.
+    tokio::time::timeout(Duration::from_secs(2), session_handle.cancel())
+        .await
+        .expect("external cancel must settle while the consumer is idle")
+        .expect("cancel");
+    assert_eq!(stream.next_frame().await.expect("completed stream"), None);
+    assert_eq!(
+        stream.finish().await.expect("cancelled outcome").stop,
+        StopReason::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn borrowed_turn_stream_cancel_settles_sequentially() {
+    let session = MockSession::waiting();
+    let mut stream = session.turn_stream(agentic());
+    assert_eq!(
+        stream
+            .next_frame()
+            .await
+            .expect("frame")
+            .expect("ready frame"),
+        TurnFrame::Text {
+            delta: "ready".to_owned()
+        }
+    );
+    tokio::time::timeout(Duration::from_secs(2), stream.cancel())
+        .await
+        .expect("borrowed cancel must settle")
+        .expect("cancel");
+    assert_eq!(
+        stream.finish().await.expect("cancelled outcome").stop,
+        StopReason::Cancelled
+    );
 }
 
 #[tokio::test]

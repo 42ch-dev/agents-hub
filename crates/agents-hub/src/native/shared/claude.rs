@@ -1495,14 +1495,20 @@ impl ClaudeSession {
 
 struct TurnDropGuard<'a> {
     session: &'a ClaudeSession,
+    armed: bool,
 }
 
 impl Drop for TurnDropGuard<'_> {
     fn drop(&mut self) {
-        self.session.active_turn.store(false, Ordering::Release);
-        self.session
-            .cancel_requested
-            .store(false, Ordering::Release);
+        if !self.armed {
+            return;
+        }
+        let session = self.session;
+        session.closed.store(true, Ordering::Release);
+        session.active_turn.store(false, Ordering::Release);
+        session.cancel_requested.store(false, Ordering::Release);
+        session.cancel_notify.notify_one();
+        session.close_notify.notify_waiters();
     }
 }
 
@@ -1667,7 +1673,10 @@ impl Session for ClaudeSession {
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
-        let _drop_guard = TurnDropGuard { session: self };
+        let mut drop_guard = TurnDropGuard {
+            session: self,
+            armed: true,
+        };
         let result = self.run_turn(prompt, is_structured_shot, sink).await;
         let was_cancelled = self.cancel_requested.load(Ordering::Acquire);
         match result {
@@ -1690,6 +1699,7 @@ impl Session for ClaudeSession {
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                drop_guard.armed = false;
                 reclaim_result?;
                 Ok(outcome)
             }
@@ -1711,6 +1721,7 @@ impl Session for ClaudeSession {
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                drop_guard.armed = false;
                 if let Err(reclaim) = result {
                     return Err(reclaim.with_prompt_dispatched(error.prompt_dispatched));
                 }
@@ -2456,7 +2467,7 @@ exec sleep 15
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn dropping_turn_future_resets_active_state_and_allows_cancel() {
+    async fn dropping_turn_future_closes_session_and_reclaims() {
         let (_root, session) = fixture_session(HANDSHAKE_THEN_HANG).await;
         let mut sink = RecordingSink;
         {
@@ -2469,16 +2480,33 @@ exec sleep 15
             tokio::pin!(turn);
             tokio::select! {
                 _ = &mut turn => panic!("turn must stay pending until dropped"),
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                () = async {
+                    while !session.prompt_dispatched.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } => {}
             }
         }
+        assert!(session.prompt_dispatched.load(Ordering::Acquire));
+        assert!(session.closed.load(Ordering::Acquire));
         assert!(!session.active_turn.load(Ordering::Acquire));
         assert!(!session.cancel_requested.load(Ordering::Acquire));
         let error = tokio::time::timeout(Duration::from_secs(1), session.cancel())
             .await
             .expect("cancel must settle after dropped turn")
-            .expect_err("dropped turn must not remain active");
-        assert_eq!(error.code, Refusal::InvalidInput);
+            .expect_err("dropped turn must close the handle");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "again".to_owned(),
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
         let proof = session.close().await.expect("close");
         assert!(ensure_reclaimed(&proof).is_ok());
     }

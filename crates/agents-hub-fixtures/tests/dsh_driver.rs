@@ -2282,3 +2282,49 @@ async fn steer_splices_inbox_mid_turn_on_dsh() {
     );
     let _ = session.close().await;
 }
+
+#[tokio::test]
+async fn dropped_turn_after_prompt_dispatch_closes_handle_and_reclaims_tree() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture
+        .open(&registry, &runtime, "silent-after-receipt")
+        .await;
+    let mut recorder = Recorder::default();
+    let marker = dir.join("fixture-prompt-ack");
+    {
+        let turn = session.turn(
+            TurnRequest::Agentic {
+                prompt: "drop".to_owned(),
+            },
+            &mut recorder,
+        );
+        tokio::pin!(turn);
+        tokio::select! {
+            result = &mut turn => panic!("turn must stay pending until dropped: {result:?}"),
+            () = wait_for_file(&marker) => {}
+        }
+    }
+    assert!(session.prompt_dispatched());
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "again".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("closed handle must refuse another turn");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let error = session
+        .cancel()
+        .await
+        .expect_err("closed handle must refuse cancel");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let pids = fixture_pids(&dir);
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert_no_group_members(pids[0]).await;
+}

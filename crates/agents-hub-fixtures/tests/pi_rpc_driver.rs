@@ -2126,3 +2126,44 @@ async fn reasoning_effort_accepts_off_none_low_at_open_and_set_model() {
         session.close().await.expect("close effort session");
     }
 }
+
+#[tokio::test]
+async fn dropped_turn_after_prompt_dispatch_closes_handle_and_reclaims_tree() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "hang-turn").await;
+    let mut recorder = Recorder::default();
+    let prompt_log = dir.join("fixture-prompts.log");
+    {
+        let turn = session.turn(
+            TurnRequest::Agentic {
+                prompt: "drop".to_owned(),
+            },
+            &mut recorder,
+        );
+        tokio::pin!(turn);
+        tokio::select! {
+            result = &mut turn => panic!("turn must stay pending until dropped: {result:?}"),
+            () = wait_for_file(&prompt_log) => {}
+        }
+    }
+    assert!(session.prompt_dispatched());
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "again".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("closed handle must refuse another turn");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let error = session
+        .cancel()
+        .await
+        .expect_err("closed handle must refuse cancel");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+}
