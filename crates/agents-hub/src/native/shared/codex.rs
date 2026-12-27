@@ -1680,6 +1680,7 @@ async fn stream_turn(
 ) -> Result<TurnOutcome, Refused> {
     let mut usage = None;
     let mut streamed_command_items = HashSet::new();
+    let mut pending_refusal: Option<Refused> = None;
     loop {
         let message = match steer {
             Some(steer) => {
@@ -1706,7 +1707,11 @@ async fn stream_turn(
         match message {
             ServerMessage::Request { id, request } => {
                 if mode == PermissionMode::Interactive {
-                    respond_interactive_request(client, id, request, approval_handler).await?;
+                    if let Some(refusal) =
+                        respond_interactive_request(client, id, request, approval_handler).await?
+                    {
+                        pending_refusal.get_or_insert(refusal);
+                    }
                 } else {
                     respond_request(client, id, request, mode).await?;
                 }
@@ -1725,6 +1730,9 @@ async fn stream_turn(
                     sink.push(frame)?;
                 }
                 if let Notification::TurnCompleted(completed) = notification {
+                    if let Some(refusal) = pending_refusal.take() {
+                        return Err(refusal);
+                    }
                     return Ok(TurnOutcome {
                         stop: match completed.turn.status {
                             TurnStatus::Completed => StopReason::EndTurn,
@@ -1798,22 +1806,27 @@ fn codex_user_input_answers(
         );
         return Ok(answers);
     }
+    let mut keys = Vec::with_capacity(questions.len());
+    for question in questions {
+        let key = key_for(question);
+        if keys.contains(&key) {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "codex user input questions must have unique ids",
+            ));
+        }
+        keys.push(key);
+    }
     let mapping = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(serde_json::Value::Object(mapping)) => mapping,
         _ => {
-            for question in questions {
-                answers.insert(
-                    key_for(question),
-                    codex_codes::ToolRequestUserInputAnswer {
-                        answers: vec![text.to_owned()],
-                    },
-                );
-            }
-            return Ok(answers);
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "codex multi-question user input must be a JSON object keyed by question id",
+            ));
         }
     };
-    for question in questions {
-        let key = key_for(question);
+    for key in keys {
         let Some(value) = mapping.get(&key) else {
             continue;
         };
@@ -1852,7 +1865,7 @@ async fn respond_interactive_request(
     id: codex_codes::RequestId,
     request: ServerRequest,
     handler: Option<&Arc<dyn ApprovalHandler>>,
-) -> Result<(), Refused> {
+) -> Result<Option<Refused>, Refused> {
     match request {
         ServerRequest::CmdExecApproval(params) => {
             let request = ApprovalRequest::new(
@@ -1887,7 +1900,8 @@ async fn respond_interactive_request(
                 }
                 _ => codex_codes::CommandExecutionRequestApprovalResponse::decline(),
             };
-            client.respond(id, &response).await.map_err(sdk_error)
+            client.respond(id, &response).await.map_err(sdk_error)?;
+            Ok(None)
         }
         ServerRequest::FileChangeApproval(params) => {
             let request = ApprovalRequest::new(
@@ -1915,7 +1929,8 @@ async fn respond_interactive_request(
                 }
                 _ => codex_codes::FileChangeRequestApprovalResponse::decline(),
             };
-            client.respond(id, &response).await.map_err(sdk_error)
+            client.respond(id, &response).await.map_err(sdk_error)?;
+            Ok(None)
         }
         ServerRequest::ApplyPatchApproval(params) => {
             let request = ApprovalRequest::new(
@@ -1939,7 +1954,8 @@ async fn respond_interactive_request(
                 ApprovalDecision::Cancel => codex_codes::ApplyPatchApprovalResponse::abort(),
                 _ => codex_codes::ApplyPatchApprovalResponse::denied("denied by approval handler"),
             };
-            client.respond(id, &response).await.map_err(sdk_error)
+            client.respond(id, &response).await.map_err(sdk_error)?;
+            Ok(None)
         }
         ServerRequest::ExecCommandApproval(params) => {
             let title = if params.command.is_empty() {
@@ -1966,7 +1982,8 @@ async fn respond_interactive_request(
                 ApprovalDecision::Cancel => codex_codes::ExecCommandApprovalResponse::abort(),
                 _ => codex_codes::ExecCommandApprovalResponse::denied("denied by approval handler"),
             };
-            client.respond(id, &response).await.map_err(sdk_error)
+            client.respond(id, &response).await.map_err(sdk_error)?;
+            Ok(None)
         }
         ServerRequest::PermissionsRequestApproval(params) => {
             let permissions =
@@ -2006,12 +2023,14 @@ async fn respond_interactive_request(
                         },
                     )
                     .await
-                    .map_err(sdk_error)
+                    .map_err(sdk_error)?;
+                Ok(None)
             } else {
                 client
                     .respond_error(id, -32000, "permission request denied")
                     .await
-                    .map_err(sdk_error)
+                    .map_err(sdk_error)?;
+                Ok(None)
             }
         }
         ServerRequest::ToolRequestUserInput(params) => {
@@ -2030,16 +2049,29 @@ async fn respond_interactive_request(
             let decision = codex_approval_decision(handler, request).await;
             let answers = match decision {
                 ApprovalDecision::UserInput { text } => {
-                    codex_user_input_answers(&params.questions, &text)?
+                    match codex_user_input_answers(&params.questions, &text) {
+                        Ok(answers) => answers,
+                        Err(refusal) => {
+                            client
+                                .respond_error(id, -32602, "invalid user input answer")
+                                .await
+                                .map_err(sdk_error)?;
+                            return Ok(Some(refusal));
+                        }
+                    }
                 }
                 _ => std::collections::BTreeMap::new(),
             };
             client
                 .respond(id, &codex_codes::ToolRequestUserInputResponse { answers })
                 .await
-                .map_err(sdk_error)
+                .map_err(sdk_error)?;
+            Ok(None)
         }
-        other => respond_request(client, id, other, PermissionMode::Interactive).await,
+        other => {
+            respond_request(client, id, other, PermissionMode::Interactive).await?;
+            Ok(None)
+        }
     }
 }
 
@@ -2561,14 +2593,65 @@ mod tests {
     }
 
     #[test]
-    fn codex_user_input_answers_falls_back_to_plain_text_for_multiple_questions() {
+    fn codex_user_input_answers_refuses_non_object_multi_question_input() {
         let questions = multi_question_fixture();
-        for text in ["ambiguous", r#"{"q1":"#] {
-            let answers = codex_user_input_answers(&questions, text).expect("plain text fallback");
-            assert_eq!(answers.len(), 2);
-            assert_eq!(answers["q1"].answers, vec![text.to_owned()]);
-            assert_eq!(answers["q2"].answers, vec![text.to_owned()]);
+        for text in [
+            "ambiguous",
+            r#"{"q1":"#,
+            "42",
+            r#"["a"]"#,
+            "null",
+            "true",
+            r#""hello""#,
+        ] {
+            let error = codex_user_input_answers(&questions, text)
+                .expect_err("multi-question input must be a JSON object");
+            assert_eq!(error.code, Refusal::InvalidInput, "{text}");
+            assert_eq!(
+                error.message,
+                "codex multi-question user input must be a JSON object keyed by question id",
+                "{text}"
+            );
         }
+    }
+
+    #[test]
+    fn codex_user_input_answers_refuses_colliding_question_keys() {
+        let mut questions = multi_question_fixture();
+        questions[0].id.clear();
+        questions[1].id.clear();
+        let error = codex_user_input_answers(&questions, r#"{"answer":"x"}"#)
+            .expect_err("duplicate empty ids must collide");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(
+            error.message,
+            "codex user input questions must have unique ids"
+        );
+
+        questions[0].id = "q1".to_owned();
+        questions[1].id = "q1".to_owned();
+        assert_eq!(
+            codex_user_input_answers(&questions, r#"{"q1":"x"}"#)
+                .expect_err("duplicate ids must collide")
+                .code,
+            Refusal::InvalidInput
+        );
+
+        questions[0].id.clear();
+        questions[1].id = "answer".to_owned();
+        assert_eq!(
+            codex_user_input_answers(&questions, r#"{"answer":"x"}"#)
+                .expect_err("empty id fallback must collide with literal answer id")
+                .code,
+            Refusal::InvalidInput
+        );
+
+        questions[0].id.clear();
+        questions[1].id = "q2".to_owned();
+        let answers = codex_user_input_answers(&questions, r#"{"answer":"x","q2":["y"]}"#)
+            .expect("unique empty id maps to answer");
+        assert_eq!(answers["answer"].answers, vec!["x"]);
+        assert_eq!(answers["q2"].answers, vec!["y"]);
     }
 
     #[test]

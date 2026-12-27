@@ -2249,21 +2249,17 @@ async fn interactive_codex_permissions_approval_exposes_detail_and_grants_profil
 }
 
 #[tokio::test]
-async fn interactive_codex_multi_question_user_input_maps_json_and_plain_text() {
+async fn interactive_codex_multi_question_user_input_maps_json_and_refuses_non_object_input() {
     let _lock = lock_env();
-    for (label, text, expected_q1, expected_q2) in [
+    for (label, text, expected_answers) in [
         (
             "structured mapping",
             r#"{"q1":"alpha","q2":["beta","gamma"]}"#,
-            vec!["alpha"],
-            vec!["beta", "gamma"],
+            Some((vec!["alpha"], vec!["beta", "gamma"])),
         ),
-        (
-            "plain text applies to every question",
-            "ambiguous",
-            vec!["ambiguous"],
-            vec!["ambiguous"],
-        ),
+        ("plain text refused", "ambiguous", None),
+        ("malformed JSON refused", r#"{"q1":"#, None),
+        ("non-object JSON refused", "42", None),
     ] {
         let fixture = Fixture::new("user-input-multi");
         let _env = FixtureEnv::set(&fixture, "user-input-multi");
@@ -2285,28 +2281,99 @@ async fn interactive_codex_multi_question_user_input_maps_json_and_plain_text() 
             .await
             .expect("open interactive codex session");
         let mut recorder = Recorder::default();
-        let outcome = session
+        let result = session
             .turn(TurnRequest::agentic("ask"), &mut recorder)
-            .await
-            .expect("multi-question turn");
-        assert_eq!(outcome.stop, StopReason::EndTurn, "{label}");
+            .await;
         let witness: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(fixture.home.join("requests.user-input-multi-response"))
                 .expect("multi input witness"),
         )
         .expect("multi input json");
-        assert_eq!(
-            witness["answers"]["q1"]["answers"],
-            serde_json::json!(expected_q1),
-            "{label}"
-        );
-        assert_eq!(
-            witness["answers"]["q2"]["answers"],
-            serde_json::json!(expected_q2),
-            "{label}"
-        );
+        match expected_answers {
+            Some((q1, q2)) => {
+                let outcome = result.expect("structured multi-question turn");
+                assert_eq!(outcome.stop, StopReason::EndTurn, "{label}");
+                assert_eq!(
+                    witness["answers"]["q1"]["answers"],
+                    serde_json::json!(q1),
+                    "{label}"
+                );
+                assert_eq!(
+                    witness["answers"]["q2"]["answers"],
+                    serde_json::json!(q2),
+                    "{label}"
+                );
+            }
+            None => {
+                let error = result.expect_err("non-object multi-question input must be refused");
+                assert_eq!(error.code, Refusal::InvalidInput, "{label}");
+                assert_eq!(witness["error"]["code"], -32602, "{label}");
+                assert!(witness.get("result").is_none(), "{label}");
+                assert!(witness.get("answers").is_none(), "{label}");
+            }
+        }
         session.close().await.expect("close");
     }
+}
+
+#[tokio::test]
+async fn interactive_codex_multi_question_refusal_answers_rpc_and_session_stays_clean() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("user-input-multi");
+    let _env = FixtureEnv::set(&fixture, "user-input-multi");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let handler = Arc::new(ScriptedApprovalHandler::new(vec![
+        ApprovalReply::Decision(ApprovalDecision::UserInput {
+            text: "ambiguous".to_owned(),
+        }),
+        ApprovalReply::Decision(ApprovalDecision::UserInput {
+            text: r#"{"q1":"alpha","q2":["beta"]}"#.to_owned(),
+        }),
+    ]));
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::Interactive)
+                .with_approval_handler(Some(handler.clone())),
+        )
+        .await
+        .expect("open interactive codex session");
+    let witness_path = fixture.home.join("requests.user-input-multi-response");
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(TurnRequest::agentic("ask"), &mut recorder)
+        .await
+        .expect_err("plain multi-question input must be refused");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    let refused: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&witness_path).expect("refusal witness"))
+            .expect("refusal witness json");
+    assert_eq!(refused["id"], "user-input-multi-1");
+    assert_eq!(refused["error"]["code"], -32602);
+    assert!(refused.get("result").is_none());
+    assert!(refused.get("answers").is_none());
+
+    let outcome = session
+        .turn(TurnRequest::agentic("ask"), &mut recorder)
+        .await
+        .expect("subsequent turn must stay clean");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let mapped: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&witness_path).expect("mapped witness"))
+            .expect("mapped witness json");
+    assert_eq!(
+        mapped["answers"]["q1"]["answers"],
+        serde_json::json!(["alpha"])
+    );
+    assert_eq!(
+        mapped["answers"]["q2"]["answers"],
+        serde_json::json!(["beta"])
+    );
+    assert_eq!(handler.requests().len(), 2);
+    session.close().await.expect("close");
 }
 
 #[tokio::test]
