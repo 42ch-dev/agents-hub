@@ -84,151 +84,83 @@ after(() => {
   for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
+const assertHasError = (errors, terms, label) =>
+  assert.ok(
+    errors.some((e) => terms.every((term) => e.includes(term))),
+    `${label}: ${JSON.stringify(errors)}`,
+  );
+
 test('isSemver accepts release, pre-release and build forms', () => {
-  assert.ok(isSemver('0.1.0'));
-  assert.ok(isSemver('1.2.3-rc.1'));
-  assert.ok(isSemver('1.2.3+sha.abc'));
-  assert.ok(!isSemver('0.1'));
-  assert.ok(!isSemver('v1.2.3'));
-  assert.ok(!isSemver('1.2.3-'));
-  assert.ok(!isSemver('01.2.3'));
-  assert.ok(!isSemver('1.2.3-01'));
+  for (const ok of ['0.1.0', '1.2.3-rc.1', '1.2.3+sha.abc']) assert.ok(isSemver(ok), ok);
+  for (const bad of ['0.1', 'v1.2.3', '1.2.3-', '01.2.3', '1.2.3-01']) assert.ok(!isSemver(bad), bad);
 });
 
-test('accepts an unset publish and every value that still targets crates.io', () => {
+test('publish gates crates.io targets and rejects publish = false or other registries', () => {
   assert.ok(publishesToCratesIo(undefined), 'an unset publish means the default registry');
   for (const publish of ['true', '"crates-io"', '["crates-io"]', '[ "crates-io" ]']) {
     const root = fixture(cleanFixture);
     crateToml(root, 'agents-hub', { publish });
     assert.deepEqual(checkManifests(root), [], `publish = ${publish} must be accepted`);
   }
-});
-
-test('rejects a publishable crate that lists another registry', () => {
   for (const publish of ['["other-registry"]', '["crates-io", "other-registry"]']) {
     const root = fixture(cleanFixture);
     crateToml(root, 'agents-hub', { publish });
-    assert.ok(
-      checkManifests(root).some(
-        (e) => e.includes('agents-hub') && e.includes('other-registry'),
-      ),
-      `publish = ${publish} must be rejected`,
-    );
+    assertHasError(checkManifests(root), ['agents-hub', 'other-registry'], `publish = ${publish}`);
   }
-});
-
-test('rejects each public crate that still has publish = false', () => {
   for (const name of PUBLISHABLE) {
     const root = fixture(cleanFixture);
     crateToml(root, name, { publish: 'false' });
-    assert.ok(
-      checkManifests(root).some((e) => e.includes(name) && e.includes('publish = false')),
-      `${name} must be publishable`,
-    );
+    assertHasError(checkManifests(root), [name, 'publish = false'], name);
   }
 });
 
-test('rejects a versionless internal path dependency, bare or quoted', () => {
-  for (const depKey of ['agents-hub', '"agents-hub"']) {
+test('rejects versionless internal path dependencies across required tables', () => {
+  const cases = [
+    ['bare dep', 'agents-hub-nshm', { deps: 'agents-hub = { path = "../agents-hub" }\n' }, ['agents-hub-nshm', 'agents-hub', 'version']],
+    ['quoted dep', 'agents-hub-nshm', { deps: '"agents-hub" = { path = "../agents-hub" }\n' }, ['agents-hub-nshm', 'agents-hub', 'version']],
+    ['build-dependencies', 'agents-hub', { extra: '\n[build-dependencies]\ncodegen = { path = "../codegen" }\n' }, ['agents-hub', 'build-dependencies', 'codegen', 'version']],
+    ['target dependencies', 'agents-hub', { extra: `\n[target.'cfg(unix)'.dependencies]\nfoo = { path = "../foo" }\n` }, ['agents-hub', "[target.'cfg(unix)'.dependencies]", 'foo', 'version']],
+    ['target build-dependencies', 'agents-hub', { extra: `\n[target.'cfg(unix)'.build-dependencies]\nfoo = { path = "../foo" }\n` }, ['agents-hub', "[target.'cfg(unix)'.build-dependencies]", 'foo', 'version']],
+  ];
+  for (const [label, crate, opts, terms] of cases) {
     const root = fixture(cleanFixture);
-    crateToml(root, 'agents-hub-nshm', {
-      deps: `${depKey} = { path = "../agents-hub" }\n`,
-    });
-    assert.ok(
-      checkManifests(root).some(
-        (e) => e.includes('agents-hub-nshm') && e.includes('agents-hub') && e.includes('version'),
-      ),
-      `dependency key ${depKey} must be rejected`,
-    );
+    crateToml(root, crate, opts);
+    assertHasError(checkManifests(root), terms, label);
   }
 });
 
-test('rejects a path dependency in [build-dependencies] without version', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub', {
-    extra: '\n[build-dependencies]\ncodegen = { path = "../codegen" }\n',
-  });
-  assert.ok(
-    checkManifests(root).some(
-      (e) =>
-        e.includes('agents-hub') &&
-        e.includes('build-dependencies') &&
-        e.includes('codegen') &&
-        e.includes('version'),
-    ),
-  );
-});
-
-test('checks target-specific dependency and build-dependency tables', () => {
-  for (const table of ['dependencies', 'build-dependencies']) {
-    const root = fixture(cleanFixture);
-    crateToml(root, 'agents-hub', {
-      extra: `\n[target.'cfg(unix)'.${table}]\nfoo = { path = "../foo" }\n`,
+test('resolves workspace-inherited dependencies against root entries (bare, quoted, pinned)', () => {
+  const cases = [
+    ['unpinned bare', 'foo = { path = "crates/foo" }', false],
+    // Quoted keys are legal TOML; parseToml must unquote to match `workspace = true`.
+    ['unpinned quoted', '"foo" = { path = "crates/foo" }', false],
+    ['pinned', 'foo = { path = "crates/foo", version = "0.2.0" }', true],
+  ];
+  for (const [label, entry, ok] of cases) {
+    const root = fixture((r) => {
+      workspace(r, '0.2.0', `\n[workspace.dependencies]\n${entry}\n`);
+      for (const name of PUBLISHABLE) crateToml(r, name);
+      crateToml(r, 'agents-hub', { deps: 'foo = { workspace = true }\n' });
     });
-    assert.ok(
-      checkManifests(root).some(
-        (e) =>
-          e.includes('agents-hub') &&
-          e.includes(`[target.'cfg(unix)'.${table}]`) &&
-          e.includes('foo') &&
-          e.includes('version'),
-      ),
-      `target.${table} must be checked`,
-    );
+    if (ok) assert.deepEqual(checkManifests(root), [], label);
+    else assertHasError(checkManifests(root), ['agents-hub', 'foo', 'version'], label);
   }
 });
 
-test('resolves a workspace-inherited dependency against the root entry', () => {
-  const root = fixture((r) => {
-    workspace(r, '0.2.0', '\n[workspace.dependencies]\nfoo = { path = "crates/foo" }\n');
-    for (const name of PUBLISHABLE) crateToml(r, name);
-    crateToml(r, 'agents-hub', { deps: 'foo = { workspace = true }\n' });
-  });
-  assert.ok(
-    checkManifests(root).some(
-      (e) => e.includes('agents-hub') && e.includes('foo') && e.includes('version'),
-    ),
-  );
-});
-
-test('resolves a quoted key in [workspace.dependencies]', () => {
-  // A quoted key is legal TOML; parseToml must unquote it to match the
-  // member's `workspace = true` reference.
-  const root = fixture((r) => {
-    workspace(r, '0.2.0', '\n[workspace.dependencies]\n"foo" = { path = "crates/foo" }\n');
-    for (const name of PUBLISHABLE) crateToml(r, name);
-    crateToml(r, 'agents-hub', { deps: 'foo = { workspace = true }\n' });
-  });
-  assert.ok(
-    checkManifests(root).some(
-      (e) => e.includes('agents-hub') && e.includes('foo') && e.includes('version'),
-    ),
-  );
-});
-
-test('accepts a workspace-inherited dependency whose root entry pins a version', () => {
-  const root = fixture((r) => {
-    workspace(
-      r,
-      '0.2.0',
-      '\n[workspace.dependencies]\nfoo = { path = "crates/foo", version = "0.2.0" }\n',
-    );
-    for (const name of PUBLISHABLE) crateToml(r, name);
-    crateToml(r, 'agents-hub', { deps: 'foo = { workspace = true }\n' });
-  });
-  assert.deepEqual(checkManifests(root), []);
-});
-
-test('leaves path-only dev-dependencies alone', () => {
-  // cargo drops versionless dev-deps from the packaged manifest instead of
-  // failing, so a version there would flag a legal tree.
+test('leaves path-only dev-dependencies and private crates unchecked', () => {
+  // cargo drops versionless dev-deps from the packaged manifest, so flagging
+  // them would reject a legal tree; private crates never publish at all.
   const root = fixture(cleanFixture);
   crateToml(root, 'agents-hub', {
     extra: `\n[dev-dependencies]\nfoo = { path = "../foo" }\n\n[target.'cfg(unix)'.dev-dependencies]\nfoo = { path = "../foo" }\n`,
   });
+  crateToml(root, 'agents-hub-conformance', {
+    publish: 'false',
+    deps: 'agents-hub = { path = "../agents-hub" }\n',
+    extra: '\n[build-dependencies]\ncodegen = { path = "../codegen" }\n',
+  });
   assert.deepEqual(checkManifests(root), []);
 });
-
 
 test('parseToml strips comments only outside quoted strings', () => {
   const toml = parseToml(
@@ -241,51 +173,28 @@ test('parseToml strips comments only outside quoted strings', () => {
   assert.equal(toml.literal, 'a#b');
 });
 
-test('rejects a fixture feature on agents-hub', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub', { features: 'fixture = []\n' });
-  assert.ok(checkManifests(root).some((e) => e.includes('agents-hub') && e.includes('fixture')));
-});
+test('checks agents-hub tarball surface, nshm bins, workspace SemVer, and clean baseline', () => {
+  assert.deepEqual(checkManifests(fixture(cleanFixture)), []);
 
-test('rejects a [[bin]] target on agents-hub, even with a trailing comment', () => {
-  for (const header of ['[[bin]]', '[[bin]] # fixture']) {
+  for (const [label, mutate, terms] of [
+    ['fixture feature', (r) => crateToml(r, 'agents-hub', { features: 'fixture = []\n' }), ['agents-hub', 'fixture']],
+    ['[[bin]]', (r) => crateToml(r, 'agents-hub', { extra: '\n[[bin]]\nname = "probe"\npath = "src/bin/probe.rs"\n' }), ['agents-hub', '[[bin]]']],
+    ['[[bin]] with comment', (r) => crateToml(r, 'agents-hub', { extra: '\n[[bin]] # fixture\nname = "probe"\npath = "src/bin/probe.rs"\n' }), ['agents-hub', '[[bin]]']],
+    ['non-SemVer workspace', (r) => workspace(r, '0.2'), ['SemVer']],
+  ]) {
     const root = fixture(cleanFixture);
-    crateToml(root, 'agents-hub', {
-      extra: `\n${header}\nname = "probe"\npath = "src/bin/probe.rs"\n`,
-    });
-    assert.ok(
-      checkManifests(root).some((e) => e.includes('agents-hub') && e.includes('[[bin]]')),
-      `${header} must be rejected`,
-    );
+    mutate(root);
+    assertHasError(checkManifests(root), terms, label);
   }
-});
 
-test('ignores a commented-out [[bin]] header on agents-hub', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub', { extra: '\n# [[bin]]\n' });
-  assert.deepEqual(checkManifests(root), []);
-});
-
-test('accepts a [[bin]] target on agents-hub-nshm', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub-nshm', {
-    deps: 'agents-hub = { path = "../agents-hub", version = "0.2.0" }\n',
-    extra: '\n[[bin]]\nname = "nshm-latency-fixture"\npath = "src/bin/nshm-latency-fixture.rs"\n',
-  });
-  assert.deepEqual(checkManifests(root), []);
-});
-
-test('rejects a non-SemVer workspace version', () => {
-  const root = fixture((r) => {
-    workspace(r, '0.2');
-    for (const name of PUBLISHABLE) crateToml(r, name);
-  });
-  assert.ok(checkManifests(root).some((e) => e.includes('SemVer')));
-});
-
-test('accepts a clean publishable workspace', () => {
-  const root = fixture(cleanFixture);
-  assert.deepEqual(checkManifests(root), []);
+  for (const [label, crate, opts] of [
+    ['commented [[bin]]', 'agents-hub', { extra: '\n# [[bin]]\n' }],
+    ['nshm [[bin]]', 'agents-hub-nshm', { deps: 'agents-hub = { path = "../agents-hub", version = "0.2.0" }\n', extra: '\n[[bin]]\nname = "nshm-latency-fixture"\npath = "src/bin/nshm-latency-fixture.rs"\n' }],
+  ]) {
+    const root = fixture(cleanFixture);
+    crateToml(root, crate, opts);
+    assert.deepEqual(checkManifests(root), [], label);
+  }
 });
 
 const apiSource = (root, crate, file, source) => {
@@ -294,27 +203,20 @@ const apiSource = (root, crate, file, source) => {
   writeFileSync(path, source);
 };
 
-test('rejects a public enum without non_exhaustive', () => {
-  const root = fixture(cleanFixture);
-  apiSource(root, 'agents-hub', 'contracts.rs', 'pub enum Evolving { One }\n');
-  assert.match(checkPublicApiEvolution(root)[0], /public enum Evolving must be #\[non_exhaustive\]/);
-});
+test('checkPublicApiEvolution enforces non_exhaustive and masks char/string/comment text', () => {
+  for (const [crate, file, source, expected] of [
+    ['agents-hub', 'contracts.rs', 'pub enum Evolving { One }\n', /public enum Evolving must be #\[non_exhaustive\]/],
+    ['agents-hub-nshm', 'views.rs', 'pub struct Request { pub prompt: String }\n', /public struct Request must be #\[non_exhaustive\]/],
+    ['agents-hub', 'handles.rs', 'pub struct PublicTuple(pub String);\n', /public struct PublicTuple must be #\[non_exhaustive\]/],
+    ['agents-hub', 'contracts.rs', ["const QUOTE: char = '\"';", 'pub enum Evolving { One }', "const END: char = '\"';", ''].join('\n'), /public enum Evolving must be #\[non_exhaustive\]/],
+  ]) {
+    const root = fixture(cleanFixture);
+    apiSource(root, crate, file, source);
+    assert.match(checkPublicApiEvolution(root)[0], expected);
+  }
 
-test('rejects a growable public-field struct without non_exhaustive', () => {
-  const root = fixture(cleanFixture);
-  apiSource(root, 'agents-hub-nshm', 'views.rs', 'pub struct Request { pub prompt: String }\n');
-  assert.match(checkPublicApiEvolution(root)[0], /public struct Request must be #\[non_exhaustive\]/);
-});
-
-test('rejects a public tuple struct field without non_exhaustive', () => {
-  const root = fixture(cleanFixture);
-  apiSource(root, 'agents-hub', 'handles.rs', 'pub struct PublicTuple(pub String);\n');
-  assert.match(checkPublicApiEvolution(root)[0], /public struct PublicTuple must be #\[non_exhaustive\]/);
-});
-
-test('accepts annotated enums and structs, opaque structs and closed data shapes', () => {
-  const root = fixture(cleanFixture);
-  apiSource(root, 'agents-hub', 'capability.rs', `
+  const clean = fixture(cleanFixture);
+  apiSource(clean, 'agents-hub', 'capability.rs', `
     #[non_exhaustive]
     pub enum Evolving { One }
     #[non_exhaustive]
@@ -327,112 +229,43 @@ test('accepts annotated enums and structs, opaque structs and closed data shapes
     // pub enum Commented { One }
     const TEXT: &str = "pub enum Text { One }";
   `);
-  assert.deepEqual(checkPublicApiEvolution(root), []);
+  assert.deepEqual(checkPublicApiEvolution(clean), []);
 });
 
-test('masks Rust char literals before string masking', () => {
-  const root = fixture(cleanFixture);
-  apiSource(root, 'agents-hub', 'contracts.rs', [
-    "const QUOTE: char = '\"';",
-    'pub enum Evolving { One }',
-    "const END: char = '\"';",
-    '',
-  ].join('\n'));
-  assert.match(
-    checkPublicApiEvolution(root)[0],
-    /public enum Evolving must be #\[non_exhaustive\]/,
-  );
-});
-
-test('scans files that declare publicly re-exported items and skips crate-private modules', () => {
-  const root = fixture(cleanFixture);
-  apiSource(root, 'agents-hub', 'lib.rs', 'pub use driver::Driver;\n');
-  apiSource(root, 'agents-hub', 'driver.rs', 'pub struct Driver { pub prompt: String }\n');
-  apiSource(root, 'agents-hub', 'internal.rs', 'pub struct Internal { pub prompt: String }\n');
-  const errors = checkPublicApiEvolution(root);
-  assert.equal(errors.length, 1, errors.join('\n'));
-  assert.match(errors[0], /driver\.rs:1: public struct Driver must be #\[non_exhaustive\]/);
-});
-
-test('selects files behind nested-path pub use segments', () => {
-  const root = fixture(cleanFixture);
-  apiSource(root, 'agents-hub', 'lib.rs', 'pub use driver::Driver;\npub use foo::{bar::Baz};\n');
-  apiSource(root, 'agents-hub', 'driver.rs', 'pub struct Driver { prompt: String }\n');
-  apiSource(root, 'agents-hub', 'foo/bar.rs', 'pub struct Baz { pub prompt: String }\n');
-  const errors = checkPublicApiEvolution(root);
-  assert.equal(errors.length, 1, errors.join('\n'));
-  assert.match(errors[0], /foo\/bar\.rs:1: public struct Baz must be #\[non_exhaustive\]/);
-});
-
-test('selects the referenced module for pub use self re-exports', () => {
-  const root = fixture(cleanFixture);
-  apiSource(root, 'agents-hub', 'lib.rs', 'pub use driver::Driver;\npub use foo::{self};\n');
-  apiSource(root, 'agents-hub', 'driver.rs', 'pub struct Driver { prompt: String }\n');
-  apiSource(root, 'agents-hub', 'foo.rs', 'pub struct Foo { pub prompt: String }\n');
-  const errors = checkPublicApiEvolution(root);
-  assert.equal(errors.length, 1, errors.join('\n'));
-  assert.match(errors[0], /foo\.rs:1: public struct Foo must be #\[non_exhaustive\]/);
-});
-
-test('selects the referenced module tree for glob pub use re-exports', () => {
-  const root = fixture(cleanFixture);
-  apiSource(root, 'agents-hub', 'lib.rs', 'pub use driver::Driver;\npub use foo::*;\n');
-  apiSource(root, 'agents-hub', 'driver.rs', 'pub struct Driver { prompt: String }\n');
-  apiSource(root, 'agents-hub', 'foo/mod.rs', 'pub mod nested;\n');
-  apiSource(root, 'agents-hub', 'foo/nested.rs', 'pub struct Nested { pub prompt: String }\n');
-  const errors = checkPublicApiEvolution(root);
-  assert.equal(errors.length, 1, errors.join('\n'));
-  assert.match(errors[0], /foo\/nested\.rs:1: public struct Nested must be #\[non_exhaustive\]/);
-});
-
-test('leaves a private crate unchecked, including its versionless path dependencies', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub-conformance', {
-    publish: 'false',
-    deps: 'agents-hub = { path = "../agents-hub" }\n',
-    extra: '\n[build-dependencies]\ncodegen = { path = "../codegen" }\n',
-  });
-  assert.deepEqual(checkManifests(root), []);
-});
-
-test('rejects exact = SemVer pins in publishable crate dependencies', () => {
+test('checkPublicApiEvolution follows pub use selectors and skips private modules', () => {
   const cases = [
-    { label: 'direct string =1.2.3', deps: 'foo = "=1.2.3"\n', extra: '' },
-    { label: 'spaced string = 0.2.5', deps: 'foo = "= 0.2.5"\n', extra: '' },
-    {
-      label: 'inline table { version = "=5.9.0" }',
-      deps: 'foo = { version = "=5.9.0", default-features = false }\n',
-      extra: '',
-    },
-    {
-      label: 'compound req with exact clause',
-      deps: 'foo = { version = ">=1.0.0, =1.2.3" }\n',
-      extra: '',
-    },
-    {
-      label: 'build-dependencies exact pin',
-      deps: '',
-      extra: '\n[build-dependencies]\ncodegen = "=0.4.0"\n',
-    },
-    {
-      label: 'target-specific dependencies exact pin',
-      deps: '',
-      extra: `\n[target.'cfg(unix)'.dependencies]\nfoo = { version = "=1.0.0" }\n`,
-    },
+    ['direct re-export', 'pub use driver::Driver;\n', [['driver.rs', 'pub struct Driver { pub prompt: String }\n'], ['internal.rs', 'pub struct Internal { pub prompt: String }\n']], /driver\.rs:1: public struct Driver must be #\[non_exhaustive\]/],
+    ['nested path', 'pub use driver::Driver;\npub use foo::{bar::Baz};\n', [['driver.rs', 'pub struct Driver { prompt: String }\n'], ['foo/bar.rs', 'pub struct Baz { pub prompt: String }\n']], /foo\/bar\.rs:1: public struct Baz must be #\[non_exhaustive\]/],
+    ['self re-export', 'pub use driver::Driver;\npub use foo::{self};\n', [['driver.rs', 'pub struct Driver { prompt: String }\n'], ['foo.rs', 'pub struct Foo { pub prompt: String }\n']], /foo\.rs:1: public struct Foo must be #\[non_exhaustive\]/],
+    ['glob re-export', 'pub use driver::Driver;\npub use foo::*;\n', [['driver.rs', 'pub struct Driver { prompt: String }\n'], ['foo/mod.rs', 'pub mod nested;\n'], ['foo/nested.rs', 'pub struct Nested { pub prompt: String }\n']], /foo\/nested\.rs:1: public struct Nested must be #\[non_exhaustive\]/],
   ];
-  for (const tc of cases) {
+  for (const [label, lib, files, expected] of cases) {
     const root = fixture(cleanFixture);
-    crateToml(root, 'agents-hub', { deps: tc.deps, extra: tc.extra });
-    assert.ok(
-      checkManifests(root).some((e) => e.includes('agents-hub') && e.includes('exact SemVer pin')),
-      `${tc.label} must be rejected`,
-    );
+    apiSource(root, 'agents-hub', 'lib.rs', lib);
+    for (const [file, source] of files) apiSource(root, 'agents-hub', file, source);
+    const errors = checkPublicApiEvolution(root);
+    assert.equal(errors.length, 1, `${label}: ${errors.join('\n')}`);
+    assert.match(errors[0], expected, label);
   }
 });
 
-test('accepts caret, range, and path dependencies without exact = pins', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'agents-hub', {
+test('rejects exact = SemVer pins and accepts caret, range, and path deps', () => {
+  const cases = [
+    ['direct string =1.2.3', 'foo = "=1.2.3"\n', ''],
+    ['spaced string = 0.2.5', 'foo = "= 0.2.5"\n', ''],
+    ['inline table', 'foo = { version = "=5.9.0", default-features = false }\n', ''],
+    ['compound req', 'foo = { version = ">=1.0.0, =1.2.3" }\n', ''],
+    ['build-dependencies', '', '\n[build-dependencies]\ncodegen = "=0.4.0"\n'],
+    ['target-specific', '', `\n[target.'cfg(unix)'.dependencies]\nfoo = { version = "=1.0.0" }\n`],
+  ];
+  for (const [label, deps, extra] of cases) {
+    const root = fixture(cleanFixture);
+    crateToml(root, 'agents-hub', { deps, extra });
+    assertHasError(checkManifests(root), ['agents-hub', 'exact SemVer pin'], label);
+  }
+
+  const ok = fixture(cleanFixture);
+  crateToml(ok, 'agents-hub', {
     deps: [
       'a = "5.9.0"',
       'b = "0.169"',
@@ -442,7 +275,7 @@ test('accepts caret, range, and path dependencies without exact = pins', () => {
       'f = { version = ">=1.0.0, <=2.0.0" }',
     ].join('\n'),
   });
-  assert.deepEqual(checkManifests(root), []);
+  assert.deepEqual(checkManifests(ok), []);
 });
 
 // Copies the checker and baseline helper into a git fixture, with a fake cargo
@@ -465,248 +298,158 @@ const runCheck = (root, bin, ...args) =>
     env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
   });
 
+const PROBE_OK = '[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0';
+
+function withTaggedCli(cargoBody, fn, setup = cleanFixture) {
+  gitRepo((ctx) => {
+    setup(ctx.root);
+    const body = typeof cargoBody === 'function' ? cargoBody(ctx.root) : cargoBody;
+    const bin = cliFixture(ctx.root, body);
+    ctx.git('add', '--all');
+    ctx.git('commit', '--quiet', '-m', 'release 0.1.0');
+    ctx.git('tag', 'v0.1.0');
+    fn({ ...ctx, bin });
+  });
+}
+
 test('main skips the API diff when the fixture dir has no v* tag', () => {
-  const root = fixture(cleanFixture);
-  assert.equal(main(root), 0);
+  assert.equal(main(fixture(cleanFixture)), 0);
 });
 
 test('the API diff blocks off a tag commit only with --blocking', () => {
-  gitRepo(({ root, git, commit }) => {
-    cleanFixture(root);
-    // A fake cargo: the tool probe passes; the diff exits 100, a completed
-    // check with violations.
-    const bin = cliFixture(
-      root,
-      '[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 100\n',
-    );
-
-    git('add', '--all');
-    git('commit', '--quiet', '-m', 'release 0.1.0');
-    git('tag', 'v0.1.0');
+  withTaggedCli(`${PROBE_OK}\nexit 100\n`, ({ root, bin, commit }) => {
     commit('breaking change');
-
-    // Off a tag commit the break is only a warning: the release PR's version
-    // bump makes it releasable.
     assert.equal(runCheck(root, bin).status, 0);
-    // The release workflow checks before tagging, so there it must fail.
     assert.equal(runCheck(root, bin, '--blocking').status, 1);
   });
 });
 
 test('the API diff blocks on a release tag commit without --blocking', () => {
-  gitRepo(({ root, git }) => {
-    cleanFixture(root);
-    // Same fake cargo: the tool probe passes, every diff exits 100.
-    const bin = cliFixture(
-      root,
-      '[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 100\n',
-    );
-
-    git('add', '--all');
-    git('commit', '--quiet', '-m', 'release 0.1.0');
-    git('tag', 'v0.1.0');
+  withTaggedCli(`${PROBE_OK}\nexit 100\n`, ({ root, bin, git }) => {
     git('commit', '--quiet', '--allow-empty', '-m', 'release 0.2.0');
     git('tag', 'v0.2.0');
-
-    // HEAD is exactly v0.2.0: that tag is the release, so a break fails even
-    // without --blocking.
     const run = runCheck(root, bin);
     assert.equal(run.status, 1, run.stderr);
   });
 });
 
 test('--static checks the manifests and never runs the API diff', () => {
-  gitRepo(({ root, git, commit }) => {
-    cleanFixture(root);
-    // A baseline tag exists, so the default run would diff; this fake cargo
-    // records every invocation so the test can prove none happened.
-    const log = join(root, 'cargo-args.log');
-    const bin = cliFixture(root, `echo "$@" >> "${log}"\nexit 100\n`);
+  withTaggedCli(
+    (root) => `echo "$@" >> "${join(root, 'cargo-args.log')}"\nexit 100\n`,
+    ({ root, bin, commit }) => {
+      commit('breaking change');
+      const log = join(root, 'cargo-args.log');
+      const statik = runCheck(root, bin, '--static');
+      assert.equal(statik.status, 0, statik.stderr);
+      assert.equal(existsSync(log), false, 'the API diff must not run under --static');
 
-    git('add', '--all');
-    git('commit', '--quiet', '-m', 'release 0.1.0');
-    git('tag', 'v0.1.0');
-    commit('breaking change');
+      crateToml(root, 'agents-hub', { publish: 'false' });
+      assert.equal(runCheck(root, bin, '--static').status, 1);
 
-    const statik = runCheck(root, bin, '--static');
-    assert.equal(statik.status, 0, statik.stderr);
-    assert.equal(existsSync(log), false, 'the API diff must not run under --static');
-
-    // A static violation still fails: --static drops the diff, not the rules.
-    crateToml(root, 'agents-hub', { publish: 'false' });
-    assert.equal(runCheck(root, bin, '--static').status, 1);
-
-    // --blocking exists to make the diff decide the exit status, so pairing it
-    // with --static is refused instead of quietly weakening the release gate.
-    const both = runCheck(root, bin, '--static', '--blocking');
-    assert.equal(both.status, 1);
-    assert.ok(both.stderr.includes('mutually exclusive'), both.stderr);
-  });
+      const both = runCheck(root, bin, '--static', '--blocking');
+      assert.equal(both.status, 1);
+      assert.ok(both.stderr.includes('mutually exclusive'), both.stderr);
+    },
+  );
 });
 
 test('a tool failure in the API diff fails even when non-blocking', () => {
-  gitRepo(({ root, git, commit }) => {
-    cleanFixture(root);
-    // The tool probe passes, then every diff exits 101 with a diagnostic that
-    // matches none of the old text patterns — no diff ever ran, so
-    // non-blocking must not wave it through as a warning.
-    const bin = cliFixture(
-      root,
-      '[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "error: invalid lint table" >&2\nexit 101\n',
-    );
-
-    git('add', '--all');
-    git('commit', '--quiet', '-m', 'release 0.1.0');
-    git('tag', 'v0.1.0');
-    commit('breaking change');
-
-    assert.equal(runCheck(root, bin).status, 1);
-    assert.equal(runCheck(root, bin, '--blocking').status, 1);
-  });
+  withTaggedCli(
+    `${PROBE_OK}\necho "error: invalid lint table" >&2\nexit 101\n`,
+    ({ root, bin, commit }) => {
+      commit('breaking change');
+      assert.equal(runCheck(root, bin).status, 1);
+      assert.equal(runCheck(root, bin, '--blocking').status, 1);
+    },
+  );
 });
 
-
 test('diffs the crates the baseline tag shipped and skips the names it did not publish', () => {
-  gitRepo(({ root, git, commit }) => {
-    // v0.1.0 shipped agents-hub and kept agents-hub-nshm private: nshm owes no
-    // compatible API until its first upload.
-    workspace(root);
-    crateToml(root, 'agents-hub', { deps: '' });
-    crateToml(root, 'agents-hub-nshm', { publish: 'false', deps: '' });
-    const log = join(root, 'cargo-args.log');
-    const bin = cliFixture(
-      root,
-      `[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "$@" >> "${log}"\nexit 100\n`,
-    );
-    git('add', '--all');
-    git('commit', '--quiet', '-m', 'release 0.1.0');
-    git('tag', 'v0.1.0');
-    // This head makes all six public.
-    cleanFixture(root);
-    commit('publish the runtime closure');
+  withTaggedCli(
+    (root) => `${PROBE_OK}\necho "$@" >> "${join(root, 'cargo-args.log')}"\nexit 100\n`,
+    ({ root, bin, commit }) => {
+      cleanFixture(root);
+      commit('publish the runtime closure');
 
-    const run = runCheck(root, bin);
-    assert.equal(run.status, 0, run.stderr);
-
-    const diffs = readFileSync(log, 'utf8');
-    assert.ok(diffs.includes('-p agents-hub'), 'agents-hub shipped at v0.1.0 and must be diffed');
-    assert.ok(diffs.includes('--all-features'), 'the API diff must cover every feature');
-    assert.ok(!diffs.includes('-p agents-hub-nshm'), 'agents-hub-nshm was not published at v0.1.0');
-    assert.ok(
-      run.stdout.includes('agents-hub-nshm was not published at v0.1.0'),
-      run.stdout,
-    );
-  });
+      const run = runCheck(root, bin);
+      assert.equal(run.status, 0, run.stderr);
+      const diffs = readFileSync(join(root, 'cargo-args.log'), 'utf8');
+      assert.ok(diffs.includes('-p agents-hub'));
+      assert.ok(diffs.includes('--all-features'));
+      assert.ok(!diffs.includes('-p agents-hub-nshm'));
+      assert.ok(run.stdout.includes('agents-hub-nshm was not published at v0.1.0'), run.stdout);
+    },
+    (root) => {
+      workspace(root);
+      crateToml(root, 'agents-hub', { deps: '' });
+      crateToml(root, 'agents-hub-nshm', { publish: 'false', deps: '' });
+    },
+  );
 });
 
 test('checks default features separately when they differ from all features', () => {
-  gitRepo(({ root, git, commit }) => {
-    workspace(root);
-    crateToml(root, 'agents-hub', {
-      deps: '',
-      features: 'default = ["all-drivers"]\nacp = []\nall-drivers = ["acp"]',
-    });
-    crateToml(root, 'agents-hub-nshm', {
-      deps: 'agents-hub = { path = "../agents-hub", version = "0.2.0" }\n',
-      features: 'default = []\nacp = ["agents-hub/acp"]',
-    });
-    const log = join(root, 'cargo-args.log');
-    const bin = cliFixture(
-      root,
-      `[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "$@" >> "${log}"\nexit 0\n`,
-    );
-    git('add', '--all');
-    git('commit', '--quiet', '-m', 'release 0.1.0');
-    git('tag', 'v0.1.0');
-    commit('next');
+  withTaggedCli(
+    (root) => `${PROBE_OK}\necho "$@" >> "${join(root, 'cargo-args.log')}"\nexit 0\n`,
+    ({ root, bin, commit }) => {
+      commit('next');
 
-    const run = runCheck(root, bin);
-    assert.equal(run.status, 0, run.stderr);
-
-    const lines = readFileSync(log, 'utf8').trim().split('\n');
-    assert.ok(
-      lines.includes(
-        '--locked semver-checks check-release --manifest-path Cargo.toml -p agents-hub --baseline-rev v0.1.0 --all-features',
-      ),
-      lines.join('\n'),
-    );
-    assert.equal(
-      lines.some(
-        (line) => line.includes('-p agents-hub ') && line.includes('--default-features'),
-      ),
-      false,
-      'agents-hub default features cover all features; no separate default run',
-    );
-    assert.ok(
-      lines.includes(
-        '--locked semver-checks check-release --manifest-path Cargo.toml -p agents-hub-nshm --baseline-rev v0.1.0 --all-features',
-      ),
-      lines.join('\n'),
-    );
-    assert.ok(
-      lines.includes(
-        '--locked semver-checks check-release --manifest-path Cargo.toml -p agents-hub-nshm --baseline-rev v0.1.0 --default-features',
-      ),
-      lines.join('\n'),
-    );
-  });
+      const run = runCheck(root, bin);
+      assert.equal(run.status, 0, run.stderr);
+      const lines = readFileSync(join(root, 'cargo-args.log'), 'utf8').trim().split('\n');
+      const base = '--locked semver-checks check-release --manifest-path Cargo.toml -p';
+      assert.ok(lines.includes(`${base} agents-hub --baseline-rev v0.1.0 --all-features`), lines.join('\n'));
+      assert.equal(lines.some((l) => l.includes('-p agents-hub ') && l.includes('--default-features')), false);
+      assert.ok(lines.includes(`${base} agents-hub-nshm --baseline-rev v0.1.0 --all-features`), lines.join('\n'));
+      assert.ok(lines.includes(`${base} agents-hub-nshm --baseline-rev v0.1.0 --default-features`), lines.join('\n'));
+    },
+    (root) => {
+      workspace(root);
+      crateToml(root, 'agents-hub', {
+        deps: '',
+        features: 'default = ["all-drivers"]\nacp = []\nall-drivers = ["acp"]',
+      });
+      crateToml(root, 'agents-hub-nshm', {
+        deps: 'agents-hub = { path = "../agents-hub", version = "0.2.0" }\n',
+        features: 'default = []\nacp = ["agents-hub/acp"]',
+      });
+    },
+  );
 });
 
 test('isolates CARGO_TARGET_DIR outside the workspace and clears stale target/semver-checks', () => {
-  gitRepo(({ root, git, commit }) => {
-    cleanFixture(root);
-    const staleRoot = join(root, 'target', 'semver-checks');
-    const log = join(root, 'cargo-env.log');
-    const bin = cliFixture(
-      root,
-      `[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0
+  withTaggedCli(
+    (root) => {
+      const staleRoot = join(root, 'target', 'semver-checks');
+      const log = join(root, 'cargo-env.log');
+      return `${PROBE_OK}
 if [ -e "${staleRoot}" ]; then state=exists; else state=removed; fi
 printf '%s\\t%s\\n' "$CARGO_TARGET_DIR" "$state" >> "${log}"
 exit 0
-`,
-    );
-    git('add', '--all');
-    git('commit', '--quiet', '-m', 'release 0.1.0');
-    git('tag', 'v0.1.0');
-    commit('next');
+`;
+    },
+    ({ root, bin, commit }) => {
+      commit('next');
+      const staleRoot = join(root, 'target', 'semver-checks');
+      mkdirSync(join(staleRoot, 'git-v0_1_0'), { recursive: true });
+      writeFileSync(join(staleRoot, 'git-v0_1_0', 'sentinel'), 'stale');
 
-    mkdirSync(join(staleRoot, 'git-v0_1_0'), { recursive: true });
-    writeFileSync(join(staleRoot, 'git-v0_1_0', 'sentinel'), 'stale');
-
-    const run = runCheck(root, bin);
-    assert.equal(run.status, 0, run.stderr);
-    assert.equal(existsSync(staleRoot), false);
-
-    const lines = readFileSync(log, 'utf8').trim().split('\n');
-    assert.ok(lines.length > 0, 'cargo semver-checks must have been invoked');
-    for (const line of lines) {
-      const [targetDir, staleState] = line.split('\t');
-      assert.ok(targetDir, 'CARGO_TARGET_DIR must be set');
-      assert.notEqual(targetDir, root, 'CARGO_TARGET_DIR must not equal rootDir');
-      assert.equal(
-        targetDir.startsWith(`${root}${sep}`),
-        false,
-        `CARGO_TARGET_DIR (${targetDir}) must live outside rootDir (${root})`,
-      );
-      assert.equal(staleState, 'removed', 'stale target/semver-checks must be removed before running');
-      assert.equal(existsSync(targetDir), false, `temp CARGO_TARGET_DIR (${targetDir}) must be removed`);
-    }
-  });
+      const run = runCheck(root, bin);
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(existsSync(staleRoot), false);
+      const lines = readFileSync(join(root, 'cargo-env.log'), 'utf8').trim().split('\n');
+      assert.ok(lines.length > 0, 'cargo semver-checks must have been invoked');
+      for (const line of lines) {
+        const [targetDir, staleState] = line.split('\t');
+        assert.ok(targetDir && targetDir !== root && !targetDir.startsWith(`${root}${sep}`), targetDir);
+        assert.equal(staleState, 'removed');
+        assert.equal(existsSync(targetDir), false);
+      }
+    },
+  );
 });
 
 test('fails closed when the baseline manifest cannot be read', () => {
-  gitRepo(({ root, git, commit }) => {
-    cleanFixture(root);
-    const bin = cliFixture(
-      root,
-      '[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 0\n',
-    );
-    git('add', '--all');
-    git('commit', '--quiet', '-m', 'release 0.1.0');
-    git('tag', 'v0.1.0');
-    // The tag's tree still lists the manifest, but its blob is gone: `ls-tree`
-    // answers, `git show` does not. A gate that cannot read its baseline must
-    // fail rather than treat the crate as unpublished.
+  withTaggedCli(`${PROBE_OK}\nexit 0\n`, ({ root, bin, commit }) => {
     const rev = spawnSync('git', ['rev-parse', 'v0.1.0:crates/agents-hub-nshm/Cargo.toml'], {
       cwd: root,
       encoding: 'utf8',
@@ -743,89 +486,25 @@ function gitRepo(fn) {
   return root;
 }
 
-test('baselineTag is null without a v* tag or any git history', () => {
-  // A directory that is not a repository at all answers "no baseline" too.
+test('baselineTag selects the newest eligible stable vX.Y.Z tag', () => {
   assert.equal(baselineTag(fixture(cleanFixture)), null);
-  gitRepo(({ root }) => assert.equal(baselineTag(root), null));
-});
-
-test('baselineTag is the previous stable tag on a tag commit and the newest stable tag elsewhere', () => {
-  gitRepo(({ root, git, commit }) => {
-    commit('one');
-    assert.equal(baselineTag(root), null);
-    git('tag', 'v0.1.0');
-    // On the first release's own commit there is no predecessor to diff against.
-    assert.equal(baselineTag(root), null);
-    commit('two');
-    assert.equal(baselineTag(root), 'v0.1.0');
-    git('tag', 'v0.2.0');
-    assert.equal(baselineTag(root), 'v0.1.0');
-    commit('three');
-    assert.equal(baselineTag(root), 'v0.2.0');
-  });
-});
-
-test('baselineTag ignores a non-release tag between two releases', () => {
-  gitRepo(({ root, git, commit }) => {
-    commit('one');
-    git('tag', 'v0.1.0');
-    commit('two');
-    git('tag', 'nightly-1');
-    commit('three');
-    git('tag', 'v0.2.0');
-    // The non-release tag sits on the parent commit but is not a baseline.
-    assert.equal(baselineTag(root), 'v0.1.0');
-  });
-});
-
-test('baselineTag is null when only prerelease tags exist', () => {
-  gitRepo(({ root, git, commit }) => {
-    commit('one');
-    git('tag', 'v0.1.0-rc.1');
-    // A prerelease claims no registry version, so it is never a baseline.
-    assert.equal(baselineTag(root), null);
-    commit('two');
-    git('tag', 'v0.1.0-rc.2');
-    assert.equal(baselineTag(root), null);
-  });
-});
-
-test('baselineTag prefers a stable tag over a newer prerelease', () => {
-  gitRepo(({ root, git, commit }) => {
-    commit('one');
-    git('tag', 'v0.1.0');
-    commit('two');
-    git('tag', 'v0.2.0-rc.1');
-    commit('three');
-    git('tag', 'v0.2.0');
-    // -v:refname puts v0.2.0-rc.1 first, but the rc is not a stable baseline.
-    assert.equal(baselineTag(root), 'v0.1.0');
-    commit('four');
-    assert.equal(baselineTag(root), 'v0.2.0');
-  });
-});
-
-test('baselineTag ignores a short alias tag that version sort ranks first', () => {
-  gitRepo(({ root, git, commit }) => {
-    commit('one');
-    git('tag', 'v1.9.0');
-    commit('two');
-    // `v2` is a moving alias, not a release; only a full vX.Y.Z is a baseline.
-    git('tag', 'v2');
-    assert.equal(baselineTag(root), 'v1.9.0');
-  });
-});
-
-test('baselineTag skips an alias tag on the parent of a release commit', () => {
-  gitRepo(({ root, git, commit }) => {
-    commit('one');
-    git('tag', 'v1.9.0');
-    commit('two');
-    git('tag', 'v2');
-    commit('three');
-    git('tag', 'v2.0.0');
-    // HEAD is the v2.0.0 release; the alias on its parent must not be the
-    // predecessor the API diff compares against.
-    assert.equal(baselineTag(root), 'v1.9.0');
-  });
+  const scenarios = [
+    ['empty repo', [], null],
+    ['first release and progression', [['c1', 'v0.1.0', null], ['c2', null, 'v0.1.0'], ['c3', 'v0.2.0', 'v0.1.0'], ['c4', null, 'v0.2.0']]],
+    ['non-release tag between releases', [['c1', 'v0.1.0'], ['c2', 'nightly-1'], ['c3', 'v0.2.0']], 'v0.1.0'],
+    ['prerelease tags only', [['c1', 'v0.1.0-rc.1'], ['c2', 'v0.1.0-rc.2']], null],
+    ['stable preferred over newer prerelease', [['c1', 'v0.1.0'], ['c2', 'v0.2.0-rc.1'], ['c3', 'v0.2.0', 'v0.1.0'], ['c4', null, 'v0.2.0']]],
+    ['short alias ignored off-tag', [['c1', 'v1.9.0'], ['c2', 'v2']], 'v1.9.0'],
+    ['short alias skipped on release parent', [['c1', 'v1.9.0'], ['c2', 'v2'], ['c3', 'v2.0.0']], 'v1.9.0'],
+  ];
+  for (const [label, steps, finalExpected] of scenarios) {
+    gitRepo(({ root, git, commit }) => {
+      for (const [name, tag, expected] of steps) {
+        commit(name);
+        if (tag) git('tag', tag);
+        if (expected !== undefined) assert.equal(baselineTag(root), expected, `${label} @ ${name}`);
+      }
+      if (finalExpected !== undefined) assert.equal(baselineTag(root), finalExpected, label);
+    });
+  }
 });

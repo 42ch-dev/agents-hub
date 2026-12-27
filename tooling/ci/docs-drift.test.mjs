@@ -82,6 +82,24 @@ function assertFailsOn(result, axis) {
   assert.match(result.stdout, new RegExp(`^FAIL ${axis}: `, 'm'));
 }
 
+function runSubtests(t, cases, run) {
+  return Promise.all(cases.map((entry) => t.test(entry[0], (subtest) => run(subtest, ...entry.slice(1)))));
+}
+
+function workspaceVersion(root) {
+  return readFileSync(join(root, 'Cargo.toml'), 'utf8').match(
+    /\[workspace\.package\][\s\S]*?^version = "([^"]+)"/m,
+  )[1];
+}
+
+function mutateJson(root, relPath, transform) {
+  mutate(root, relPath, (text) => {
+    const value = JSON.parse(text);
+    transform(value);
+    return `${JSON.stringify(value, null, 2)}\n`;
+  });
+}
+
 test('a clean fixture passes', (t) => {
   const root = makeFixture(t);
   const result = runDrift(root);
@@ -128,82 +146,39 @@ test('A1 fails when the harness table drifts from harnesses.json', (t) => {
 
 test('A1 fails when the manifest gains an unlisted harness', (t) => {
   const root = makeFixture(t);
-  mutate(root, 'crates/agents-hub/harnesses.json', (text) => {
-    const manifest = JSON.parse(text);
+  mutateJson(root, 'crates/agents-hub/harnesses.json', (manifest) => {
     manifest.entries.push({
       id: 'new-harness',
       command: 'new-harness',
-      bindings: [
-        {
-          id: 'agentic',
-          profiles: ['agentic'],
-          transport: { acp: { args: ['acp'] } },
-        },
-      ],
+      bindings: [{ id: 'agentic', profiles: ['agentic'], transport: { acp: { args: ['acp'] } } }],
     });
-    return `${JSON.stringify(manifest, null, 2)}\n`;
   });
   assertFailsOn(runDrift(root), 'A1');
 });
 
 test('A1 fails when manifest v2 bindings or catalog references are invalid', async (t) => {
-  const cases = [
-    {
-      name: 'unsupported manifest version',
-      transform: (manifest) => {
-        manifest.version = 1;
-      },
+  await runSubtests(
+    t,
+    [
+      ['unsupported manifest version', (m) => { m.version = 1; }],
+      ['unknown catalog binding', (m) => { m.entries.find((e) => e.id === 'codex').catalog.binding = 'missing'; }],
+      ['empty bindings', (m) => { m.entries.find((e) => e.id === 'claude').bindings = []; }],
+      ['duplicate binding id', (m) => { const o = m.entries.find((e) => e.id === 'omp'); o.bindings[1].id = o.bindings[0].id; }],
+      ['duplicate profile within a single binding', (m) => { m.entries.find((e) => e.id === 'omp').bindings[1].profiles.push('pure_reasoning'); }],
+    ],
+    (subtest, transform) => {
+      const root = makeFixture(subtest);
+      mutateJson(root, 'crates/agents-hub/harnesses.json', transform);
+      assertFailsOn(runDrift(root), 'A1');
     },
-    {
-      name: 'unknown catalog binding',
-      transform: (manifest) => {
-        manifest.entries.find((entry) => entry.id === 'codex').catalog.binding = 'missing';
-      },
-    },
-    {
-      name: 'empty bindings',
-      transform: (manifest) => {
-        manifest.entries.find((entry) => entry.id === 'claude').bindings = [];
-      },
-    },
-    {
-      name: 'duplicate binding id',
-      transform: (manifest) => {
-        const omp = manifest.entries.find((entry) => entry.id === 'omp');
-        omp.bindings[1].id = omp.bindings[0].id;
-      },
-    },
-    {
-      name: 'duplicate profile within a single binding',
-      transform: (manifest) => {
-        const omp = manifest.entries.find((entry) => entry.id === 'omp');
-        omp.bindings[1].profiles.push('pure_reasoning');
-      },
-    },
-  ];
-  await Promise.all(
-    cases.map(async ({ name, transform }) => {
-      await t.test(name, (subtest) => {
-        const root = makeFixture(subtest);
-        mutate(root, 'crates/agents-hub/harnesses.json', (text) => {
-          const manifest = JSON.parse(text);
-          transform(manifest);
-          return `${JSON.stringify(manifest, null, 2)}\n`;
-        });
-        assertFailsOn(runDrift(root), 'A1');
-      });
-    }),
   );
   await t.test('cross-binding duplicate profile passes A1 when docs match', (subtest) => {
     const root = makeFixture(subtest);
-    mutate(root, 'crates/agents-hub/harnesses.json', (text) => {
-      const manifest = JSON.parse(text);
-      const dsh = manifest.entries.find((entry) => entry.id === 'dsh');
-      dsh.bindings = [
+    mutateJson(root, 'crates/agents-hub/harnesses.json', (manifest) => {
+      manifest.entries.find((e) => e.id === 'dsh').bindings = [
         { id: 'agentic', profiles: ['agentic'], transport: { native_sdk: { sdk: 'dsh' } } },
         { id: 'acp', profiles: ['agentic'], transport: { acp: { args: ['--profile', 'acp'] } } },
       ];
-      return `${JSON.stringify(manifest, null, 2)}\n`;
     });
     const result = runDrift(root);
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
@@ -211,31 +186,18 @@ test('A1 fails when manifest v2 bindings or catalog references are invalid', asy
 });
 
 test('A3 fails when MSRV, features or nsh-core drift', async (t) => {
-  const cases = [
-    {
-      name: 'MSRV',
-      file: 'Cargo.toml',
-      transform: (text) => text.replace(/rust-version\s*=\s*"[^"]+"/, 'rust-version = "1098.0"'),
+  await runSubtests(
+    t,
+    [
+      ['MSRV', 'Cargo.toml', (text) => text.replace(/rust-version\s*=\s*"[^"]+"/, 'rust-version = "1098.0"')],
+      ['agents-hub features', 'crates/agents-hub/Cargo.toml', (text) => text.replace('pi-rpc = []\n', '')],
+      ['nsh-core version', 'crates/agents-hub-nshm/Cargo.toml', (text) => text.replace(/nsh-core\s*=\s*"[^"]+"/, 'nsh-core = "1099.0"')],
+    ],
+    (subtest, file, transform) => {
+      const root = makeFixture(subtest);
+      mutate(root, file, transform);
+      assertFailsOn(runDrift(root), 'A3');
     },
-    {
-      name: 'agents-hub features',
-      file: 'crates/agents-hub/Cargo.toml',
-      transform: (text) => text.replace('pi-rpc = []\n', ''),
-    },
-    {
-      name: 'nsh-core version',
-      file: 'crates/agents-hub-nshm/Cargo.toml',
-      transform: (text) => text.replace(/nsh-core\s*=\s*"[^"]+"/, 'nsh-core = "1099.0"'),
-    },
-  ];
-  await Promise.all(
-    cases.map(async ({ name, file, transform }) => {
-      await t.test(name, (subtest) => {
-        const root = makeFixture(subtest);
-        mutate(root, file, transform);
-        assertFailsOn(runDrift(root), 'A3');
-      });
-    }),
   );
 });
 
@@ -310,132 +272,66 @@ test('A3 tracks the NSHM all-drivers default contract', (t) => {
   assertFailsOn(runDrift(root), 'A3');
 });
 
-test('A4 fails when matrix entries drift from the manifest', async (t) => {
-  await t.test('missing entry', (subtest) => {
-    const root = makeFixture(subtest);
-    mutate(root, 'scripts/real-binary-matrix.json', (text) => {
-      const matrix = JSON.parse(text);
-      matrix.runtimes = matrix.runtimes.filter((runtime) => runtime.entry !== 'claude');
-      return `${JSON.stringify(matrix, null, 2)}\n`;
-    });
-    assertFailsOn(runDrift(root), 'A4');
-  });
+test('A4 fails when matrix entries drift from the manifest', (t) =>
+  runSubtests(
+    t,
+    [
+      ['missing entry', (m) => { m.runtimes = m.runtimes.filter((r) => r.entry !== 'claude'); }],
+      ['command mismatch', (m) => { m.runtimes.find((r) => r.entry === 'claude').command = 'claude-old'; }],
+      ['duplicate entry', (m) => { m.runtimes.push({ ...m.runtimes[0] }); }],
+    ],
+    (subtest, transform) => {
+      const root = makeFixture(subtest);
+      mutateJson(root, 'scripts/real-binary-matrix.json', transform);
+      assertFailsOn(runDrift(root), 'A4');
+    },
+  ));
 
-  await t.test('command mismatch', (subtest) => {
-    const root = makeFixture(subtest);
-    mutate(root, 'scripts/real-binary-matrix.json', (text) => {
-      const matrix = JSON.parse(text);
-      const row = matrix.runtimes.find((runtime) => runtime.entry === 'claude');
-      row.command = 'claude-old';
-      return `${JSON.stringify(matrix, null, 2)}\n`;
-    });
-    assertFailsOn(runDrift(root), 'A4');
-  });
+test('A5 fails on broken, forbidden, escaping or crate-relative links', (t) =>
+  runSubtests(
+    t,
+    [
+      ['broken local link', 'README.md', '\n[missing](docs/missing.md)\n', /broken local link/],
+      ['forbidden .agents target', 'README.md', '\n[internal](.agents/specs/thing.md)\n', /forbidden link target/],
+      ['escaping link', 'README.md', '\n[outside](../../../outside.md)\n', /link escapes repository root/],
+      ['relative crate README link', 'crates/agents-hub/README.md', '\n[quickstart](docs/quickstart-rust.md)\n', /relative Markdown link not allowed in crate README/],
+      ['relative NSHM crate README link', 'crates/agents-hub-nshm/README.md', '\n[quickstart](docs/quickstart-nshm.md)\n', /relative Markdown link not allowed in crate README/],
+      ['broken link in example README', 'examples/mind-viewer-pure-reasoning/README.md', '\n[missing](missing.md)\n', /broken local link/],
+      ['forbidden link in example README', 'examples/mind-viewer-pure-reasoning/README.md', '\n[internal](../../.agents/specs/thing.md)\n', /forbidden link target/],
+    ],
+    (subtest, file, suffix, pattern) => {
+      const root = makeFixture(subtest);
+      mutate(root, file, (text) => `${text}${suffix}`);
+      const result = runDrift(root);
+      assertFailsOn(result, 'A5');
+      assert.match(result.stdout, pattern);
+    },
+  ));
 
-  await t.test('duplicate entry', (subtest) => {
-    const root = makeFixture(subtest);
-    mutate(root, 'scripts/real-binary-matrix.json', (text) => {
-      const matrix = JSON.parse(text);
-      matrix.runtimes.push({ ...matrix.runtimes[0] });
-      return `${JSON.stringify(matrix, null, 2)}\n`;
-    });
-    assertFailsOn(runDrift(root), 'A4');
-  });
-});
-
-test('A5 fails on broken, forbidden, escaping or crate-relative links', async (t) => {
-  const cases = [
-    {
-      name: 'broken local link',
-      file: 'README.md',
-      suffix: '\n[missing](docs/missing.md)\n',
-      pattern: /broken local link/,
+test('A5 parses multiline Markdown links with source line numbers', (t) =>
+  runSubtests(
+    t,
+    [
+      ['broken multiline link', 'quickstart-missing.md', /broken local link/],
+      ['forbidden multiline link', '../.agents/specs/thing.md', /forbidden link target/],
+    ],
+    (subtest, replacement, pattern) => {
+      const root = makeFixture(subtest);
+      const before = readFileSync(join(root, 'docs/supported-harnesses.md'), 'utf8');
+      const line = before.slice(0, before.indexOf('[Native Shell')).split('\n').length;
+      mutate(root, 'docs/supported-harnesses.md', (text) =>
+        text.replace('quickstart-nshm.md', replacement),
+      );
+      const result = runDrift(root);
+      assertFailsOn(result, 'A5');
+      assert.match(result.stdout, pattern);
+      assert.match(result.stdout, new RegExp(`docs/supported-harnesses\\.md:${line}: `));
     },
-    {
-      name: 'forbidden .agents target',
-      file: 'README.md',
-      suffix: '\n[internal](.agents/specs/thing.md)\n',
-      pattern: /forbidden link target/,
-    },
-    {
-      name: 'escaping link',
-      file: 'README.md',
-      suffix: '\n[outside](../../../outside.md)\n',
-      pattern: /link escapes repository root/,
-    },
-    {
-      name: 'relative crate README link',
-      file: 'crates/agents-hub/README.md',
-      suffix: '\n[quickstart](docs/quickstart-rust.md)\n',
-      pattern: /relative Markdown link not allowed in crate README/,
-    },
-    {
-      name: 'relative NSHM crate README link',
-      file: 'crates/agents-hub-nshm/README.md',
-      suffix: '\n[quickstart](docs/quickstart-nshm.md)\n',
-      pattern: /relative Markdown link not allowed in crate README/,
-    },
-    {
-      name: 'broken link in example README',
-      file: 'examples/mind-viewer-pure-reasoning/README.md',
-      suffix: '\n[missing](missing.md)\n',
-      pattern: /broken local link/,
-    },
-    {
-      name: 'forbidden link in example README',
-      file: 'examples/mind-viewer-pure-reasoning/README.md',
-      suffix: '\n[internal](../../.agents/specs/thing.md)\n',
-      pattern: /forbidden link target/,
-    },
-  ];
-  await Promise.all(
-    cases.map(async ({ name, file, suffix, pattern }) => {
-      await t.test(name, (subtest) => {
-        const root = makeFixture(subtest);
-        mutate(root, file, (text) => `${text}${suffix}`);
-        const result = runDrift(root);
-        assertFailsOn(result, 'A5');
-        assert.match(result.stdout, pattern);
-      });
-    }),
-  );
-});
-
-test('A5 parses multiline Markdown links with source line numbers', async (t) => {
-  const cases = [
-    {
-      name: 'broken multiline link',
-      replacement: 'quickstart-missing.md',
-      pattern: /broken local link/,
-    },
-    {
-      name: 'forbidden multiline link',
-      replacement: '../.agents/specs/thing.md',
-      pattern: /forbidden link target/,
-    },
-  ];
-  await Promise.all(
-    cases.map(async ({ name, replacement, pattern }) => {
-      await t.test(name, (subtest) => {
-        const root = makeFixture(subtest);
-        const before = readFileSync(join(root, 'docs/supported-harnesses.md'), 'utf8');
-        const line = before.slice(0, before.indexOf('[Native Shell')).split('\n').length;
-        mutate(root, 'docs/supported-harnesses.md', (text) =>
-          text.replace('quickstart-nshm.md', replacement),
-        );
-        const result = runDrift(root);
-        assertFailsOn(result, 'A5');
-        assert.match(result.stdout, pattern);
-        assert.match(result.stdout, new RegExp(`docs/supported-harnesses\\.md:${line}: `));
-      });
-    }),
-  );
-});
+  ));
 
 test('A5 ignores inline code spans, longer fences, and accepts parenthesized URLs', (t) => {
   const root = makeFixture(t);
-  const existing = 'docs/local(1).md';
-  writeFileSync(join(root, existing), '# local\n');
+  writeFileSync(join(root, 'docs/local(1).md'), '# local\n');
   mutate(root, 'README.md', (text) =>
     [
       text,
@@ -456,7 +352,8 @@ test('A5 ignores inline code spans, longer fences, and accepts parenthesized URL
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
-test('A6 rejects the workspace version literal and v-prefixed form in public docs', async (t) => {
+test('A6 rejects the workspace version literal and v-prefixed form in public docs', (t) => {
+  const version = workspaceVersion(REPO_ROOT);
   const files = [
     ['root README', 'README.md'],
     ['crate README', 'crates/agents-hub/README.md'],
@@ -464,65 +361,40 @@ test('A6 rejects the workspace version literal and v-prefixed form in public doc
     ['Workbench README', 'apps/workbench/README.md'],
   ];
   const forms = [
-    ['exact literal', (version) => `\nRelease ${version}.\n`],
-    ['v-prefixed literal', (version) => `\nTag v${version}.\n`],
+    ['exact literal', `\nRelease ${version}.\n`],
+    ['v-prefixed literal', `\nTag v${version}.\n`],
   ];
-  await Promise.all(
-    files.flatMap(([label, file]) =>
-      forms.map(async ([form, suffix]) => {
-        await t.test(`${label} ${form}`, (subtest) => {
-          const root = makeFixture(subtest);
-          const version = readFileSync(join(root, 'Cargo.toml'), 'utf8').match(
-            /\[workspace\.package\][\s\S]*?^version = "([^"]+)"/m,
-          )[1];
-          mutate(root, file, (text) => `${text}${suffix(version)}`);
-          assertFailsOn(runDrift(root), 'A6');
-        });
-      }),
-    ),
+  return runSubtests(
+    t,
+    files.flatMap(([label, file]) => forms.map(([form, suffix]) => [`${label} ${form}`, file, suffix])),
+    (subtest, file, suffix) => {
+      const root = makeFixture(subtest);
+      mutate(root, file, (text) => `${text}${suffix}`);
+      assertFailsOn(runDrift(root), 'A6');
+    },
   );
 });
 
 test('A6 ignores dotted extensions around the workspace version', (t) => {
   const root = makeFixture(t);
-  const version = readFileSync(join(root, 'Cargo.toml'), 'utf8').match(
-    /\[workspace\.package\][\s\S]*?^version = "([^"]+)"/m,
-  )[1];
+  const version = workspaceVersion(root);
   mutate(root, 'README.md', (text) => `${text}\nBuild 1.${version}.\nPatch ${version}.1.\n`);
   const result = runDrift(root);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
-test('A6 fails on internal-path or issue-id references in public docs', async (t) => {
-  const cases = [
-    {
-      name: '.agents reference',
-      file: 'docs/quickstart-rust.md',
-      suffix: '\nInternal notes: .agents/specs/thing.md\n',
+test('A6 fails on internal-path or issue-id references in public docs', (t) =>
+  runSubtests(
+    t,
+    [
+      ['.agents reference', 'docs/quickstart-rust.md', '\nInternal notes: .agents/specs/thing.md\n'],
+      ['.mstar reference', 'docs/hosts-and-platforms.md', '\nPlan: .mstar/plans/example.md\n'],
+      ['issue-shaped id', 'README.md', '\nTracking I-000123.\n'],
+      ['example README issue id', 'examples/mind-viewer-pure-reasoning/README.md', '\nWaiver I-123456.\n'],
+    ],
+    (subtest, file, suffix) => {
+      const root = makeFixture(subtest);
+      mutate(root, file, (text) => `${text}${suffix}`);
+      assertFailsOn(runDrift(root), 'A6');
     },
-    {
-      name: '.mstar reference',
-      file: 'docs/hosts-and-platforms.md',
-      suffix: '\nPlan: .mstar/plans/example.md\n',
-    },
-    {
-      name: 'issue-shaped id',
-      file: 'README.md',
-      suffix: '\nTracking I-000123.\n',
-    },
-    {
-      name: 'example README issue id',
-      file: 'examples/mind-viewer-pure-reasoning/README.md',
-      suffix: '\nWaiver I-123456.\n',
-    },
-  ];
-  await Promise.all(
-    cases.map(async ({ name, file, suffix }) => {
-      await t.test(name, (subtest) => {
-        const root = makeFixture(subtest);
-        mutate(root, file, (text) => `${text}${suffix}`);
-        assertFailsOn(runDrift(root), 'A6');
-      });
-    }),
-  );
-});
+  ));
