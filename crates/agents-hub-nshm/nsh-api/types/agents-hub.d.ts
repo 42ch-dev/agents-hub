@@ -591,7 +591,7 @@ export declare class AgentsHub {
   static parseRefusal(error: unknown): RefusalView | null;
   /** Discovers verified runtime handles without exposing host details. */
   discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>;
-  /** Registers a custom ACP agent and returns its opaque runtime view. */
+  /** Registers a custom ACP agent and returns its opaque runtime view. A bare `program` is resolved by pure-Rust `PATH` discovery before trust checks. */
   registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>;
   /** Returns one unified inspection row for the binding owning `profile`. */
   inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView;

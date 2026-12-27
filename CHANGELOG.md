@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.0] - 2026-12-27
 
+### Breaking
+
+- **`agents-hub` ([#93](https://github.com/42ch-dev/agents-hub/pull/93),
+  [#94](https://github.com/42ch-dev/agents-hub/pull/94))**: removes dead
+  `Cleanup::Skipped` and `AbortObservation::Observed` variants;
+  `McpTransport::Http` / `McpTransport::Sse` add `header_env_keys: Vec<String>`;
+  `#[non_exhaustive]` expansions across `PermissionMode::Interactive`,
+  `TurnRequest::Multimodal`, `TurnFrame::Plan`, `ToolCallUpdate` (`status`,
+  `is_error`, `exit_code`, `diff`), `Usage` (`cache_read_tokens`,
+  `cache_write_tokens`, `reasoning_tokens`, `cost_usd`, `context_window_used`,
+  `context_window_size`; construct via `Usage::new`),
+  `Refusal::{RateLimited, QuotaExceeded, ModelNotFound, ContextOverflow}`,
+  `StopReason::MaxTurns`, and `SessionOptions` (`approval_handler`,
+  `sandbox_policy`, `instructions`, `max_turns`, `env`); Codex under
+  `PermissionMode::DenyAll` now pins `AskForApproval::Never` and a read-only
+  sandbox when `SandboxPolicy::HostDefault` is unset; Windows now enforces NTFS
+  DACL executable trust, `PATHEXT` discovery, `.cmd`/`.bat` metacharacter
+  validation, and Win32 Job Object PID-list reclaim instead of fail-closed
+  `UNTRUSTED_FILE`.
+- **`agents-hub-nshm` ([#95](https://github.com/42ch-dev/agents-hub/pull/95),
+  [#96](https://github.com/42ch-dev/agents-hub/pull/96))**: `nsh-core`
+  dependency floor remains `0.11.0` (single Mach-O compatible with `0.4.0`
+  hosts); `Cleanup` removes `"skipped"` and `AbortObservation` removes
+  `"observed"`; `FrameView` `tool_call_update` adds optional
+  `status`/`isError`/`exitCode`/`diff`, `McpServerView` `http`/`sse` add
+  optional `headerEnvKeys`, `UsageView` adds 6
+  cache/reasoning/cost/context-window fields, `DiscoveryView` adds
+  `probeFailedReasons` and `untrustedReasons`, `RefusalCode` adds
+  `RATE_LIMITED`/`QUOTA_EXCEEDED`/`MODEL_NOT_FOUND`/`CONTEXT_OVERFLOW`,
+  `PermissionMode` adds `"interactive"` (`session.turn` / `hub.runOnce` take
+  optional fail-closed `onApproval`), `ContractView` adds
+  `sandboxPolicy`/`instructions`/`maxTurns`/`env`, `TurnRequestView` adds
+  `attachments`, `Session` adds `resumeToken()` and `steer(prompt)`; silent
+  8192-frame / 256 KiB tool-input truncation traps replaced by an explicit
+  64 MiB per-turn memory guard returning `PROTOCOL_ERROR`; `nsh-api/`
+  compatibility record refreshed for `0.5.0`.
+
 ### Workbench and examples
 
 - **workbench:** V0.5.0 HITL/multimodal workbench, docs truthfulness sync and hygiene ([#96](https://github.com/42ch-dev/agents-hub/pull/96))
