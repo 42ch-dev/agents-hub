@@ -138,11 +138,70 @@ pub struct CheckResult {
     pub evidence: Vec<String>,
 }
 
+/// Version 0.4-0.5+ governance contract identity in report order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractName {
+    /// Interactive human-in-the-loop approvals.
+    InteractiveHitl,
+    /// Ordered multimodal content blocks.
+    Multimodal,
+    /// Session sandbox policy enforcement.
+    SandboxPolicy,
+    /// Resume-token closed loop.
+    ResumeToken,
+    /// Mid-turn steering.
+    Steer,
+    /// In-place model switching.
+    SetModel,
+    /// Structured-shot turns.
+    StructuredShot,
+    /// Rich token and cost usage.
+    RichUsage,
+    /// Structured tool call updates.
+    StructuredToolCallUpdate,
+    /// Runtime model catalog.
+    ModelCatalog,
+    /// Actionable refusal codes with exact prompt dispatch state.
+    RefusalPromptDispatched,
+}
+
+impl ContractName {
+    /// Every governance contract in its closed wire order.
+    pub const ALL: [Self; 11] = [
+        Self::InteractiveHitl,
+        Self::Multimodal,
+        Self::SandboxPolicy,
+        Self::ResumeToken,
+        Self::Steer,
+        Self::SetModel,
+        Self::StructuredShot,
+        Self::RichUsage,
+        Self::StructuredToolCallUpdate,
+        Self::ModelCatalog,
+        Self::RefusalPromptDispatched,
+    ];
+}
+
+/// One governance contract result with redacted evidence strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractResult {
+    /// Contract identity.
+    pub name: ContractName,
+    /// Pass, fail or skip status.
+    #[serde(flatten)]
+    pub status: CheckStatus,
+    /// Stable counts, codes and observations; never host paths or credentials.
+    pub evidence: Vec<String>,
+}
+
 /// Full structured report returned by the library and printed by the binary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConformanceReport {
     /// Eight results in [`CheckName::ALL`] order.
     pub results: Vec<CheckResult>,
+    /// Governance contract results in [`ContractName::ALL`] order.
+    pub contracts: Vec<ContractResult>,
     /// Redacted projection of the final reclaim proof.
     pub reclaim: ReclaimProofReport,
 }
@@ -302,8 +361,6 @@ pub enum CleanupReport {
     Done,
     /// Cleanup failed; details are intentionally omitted.
     Failed,
-    /// Cleanup was skipped.
-    Skipped,
     /// Nothing was spawned, so no cleanup was needed.
     NotNeeded,
 }
@@ -363,7 +420,7 @@ impl ReclaimProofReport {
             tree_exit: TreeExitReport::Unverified,
             survivors: 0,
             abort: AbortObservation::NotRequested,
-            cleanup: CleanupReport::Skipped,
+            cleanup: CleanupReport::NotNeeded,
             escalated_to_kill: None,
             class: ReclaimClass::Unverified,
         }
@@ -590,8 +647,20 @@ fn skip_report(feature: &str) -> ConformanceReport {
             evidence: vec![reason.clone()],
         })
         .collect();
+    let contracts = ContractName::ALL
+        .iter()
+        .copied()
+        .map(|name| ContractResult {
+            name,
+            status: CheckStatus::Skip {
+                reason: reason.clone(),
+            },
+            evidence: vec![reason.clone()],
+        })
+        .collect();
     ConformanceReport {
         results,
+        contracts,
         reclaim: ReclaimProofReport::unverified(),
     }
 }
@@ -606,8 +675,18 @@ fn fail_report(code: Refusal, evidence: &str) -> ConformanceReport {
             evidence: vec![evidence.to_owned()],
         })
         .collect();
+    let contracts = ContractName::ALL
+        .iter()
+        .copied()
+        .map(|name| ContractResult {
+            name,
+            status: CheckStatus::Fail { code },
+            evidence: vec![evidence.to_owned()],
+        })
+        .collect();
     ConformanceReport {
         results,
+        contracts,
         reclaim: ReclaimProofReport::unverified(),
     }
 }

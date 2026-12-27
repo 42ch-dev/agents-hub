@@ -9,13 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
-use agents_hub::manifest::Manifest;
+use agents_hub::manifest::{CatalogBinding, Manifest};
 use agents_hub::{
-    Capabilities, CapabilitySupport, Destination, Driver, DriverId, FrameSink, McpServer,
-    McpTransport, PermissionMode, ProbeReport, ProfileBinding, PureReasoning, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile,
-    StopReason, StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    VerifiedRuntime,
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, Capabilities, CapabilitySupport,
+    CatalogSource, ContentBlock, Destination, Driver, DriverId, FrameSink, McpServer, McpTransport,
+    ModelSelection, PermissionMode, ProbeReport, ProfileBinding, PureReasoning,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk,
+    Session, SessionOptions, SessionProfile, StopReason, StructuredShotTask, ToolCallStatus,
+    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimClass, ReclaimProof,
@@ -29,7 +30,7 @@ use tokio::time::timeout;
 
 use crate::{
     ActiveDriver, CheckName, CheckResult, CheckStatus, ConformanceConfig, ConformanceReport,
-    FixtureKind, ReclaimProofReport, Suite,
+    ContractName, ContractResult, FixtureKind, ReclaimProofReport, Suite,
 };
 
 const CANARY: &str = "conformance_canary_do_not_emit";
@@ -48,16 +49,23 @@ pub(crate) async fn run_suite(suite: Suite) -> ConformanceReport {
             CheckName::ZeroToolSeal => check_zero_tool_seal(&suite).await,
             CheckName::McpInjection => check_mcp_injection(&suite).await,
         };
-        if let Some(proof) = outcome.proof {
+        if name != CheckName::ForceKillZeroOrphan
+            && let Some(proof) = outcome.proof
+        {
             last_proof = Some(proof);
         }
         results.push(outcome.result);
     }
+    let contracts = run_contracts(&suite).await;
     let reclaim = last_proof
         .as_ref()
         .map(ReclaimProofReport::project)
         .unwrap_or_else(ReclaimProofReport::unverified);
-    ConformanceReport { results, reclaim }
+    ConformanceReport {
+        results,
+        contracts,
+        reclaim,
+    }
 }
 
 struct CheckOutcome {
@@ -195,6 +203,27 @@ fn build_runtime(
     temp: &TempDir,
     extra: &[(&str, &str)],
 ) -> Result<(RuntimeHandle, RuntimeRegistry), Refusal> {
+    build_runtime_profile(suite, plan, temp, extra, None, None)
+}
+
+fn build_runtime_catalog(
+    suite: &Suite,
+    plan: &str,
+    temp: &TempDir,
+    extra: &[(&str, &str)],
+    catalog_source: Option<CatalogSource>,
+) -> Result<(RuntimeHandle, RuntimeRegistry), Refusal> {
+    build_runtime_profile(suite, plan, temp, extra, catalog_source, None)
+}
+
+fn build_runtime_profile(
+    suite: &Suite,
+    plan: &str,
+    temp: &TempDir,
+    extra: &[(&str, &str)],
+    catalog_source: Option<CatalogSource>,
+    extra_profile: Option<SessionProfile>,
+) -> Result<(RuntimeHandle, RuntimeRegistry), Refusal> {
     let prompt_count = temp
         .path()
         .join("prompt-count")
@@ -256,14 +285,21 @@ fn build_runtime(
             args: Vec::new(),
         },
     };
+    let binding_id = profile.as_str().to_owned();
+    let mut binding_profiles = vec![profile];
+    if let Some(extra_profile) = extra_profile
+        && !binding_profiles.contains(&extra_profile)
+    {
+        binding_profiles.push(extra_profile);
+    }
     let verified = VerifiedRuntime::verify(
         format!("conformance-{}", fixture_protocol(suite.config.fixture)),
         vec![ProfileBinding::new(
-            profile.as_str().to_owned(),
-            vec![profile],
+            binding_id.clone(),
+            binding_profiles,
             transport,
         )],
-        None,
+        catalog_source.map(|source| CatalogBinding::new(binding_id, source)),
         &suite.binary,
     )
     .map_err(|error| error.code)?;
@@ -291,26 +327,48 @@ fn write_fixture_scenario(
             "stream" => stream_scenario(),
             "cancel" => "cancel".to_owned(),
             "hang" | "timeout" => "silent-after-receipt".to_owned(),
-            "basic" => "positive".to_owned(),
+            "basic" | "resume" => "positive".to_owned(),
+            "multimodal" => "multimodal".to_owned(),
+            "rich" => "rich".to_owned(),
+            "steer" => "steer-active".to_owned(),
+            "prompt-error" => "wrong-prompt-shape".to_owned(),
             _ => return Err(Refusal::InvalidInput),
         },
         FixtureKind::OmpRpc => match plan {
             "stream" | "basic" => "positive".to_owned(),
             "cancel" => "cancel".to_owned(),
             "hang" | "timeout" => "timeout-result".to_owned(),
+            "rich" => "usage".to_owned(),
+            "prompt-error" => "prompt-rejected".to_owned(),
             _ => return Err(Refusal::InvalidInput),
         },
-        FixtureKind::Claude | FixtureKind::PiRpc => match plan {
+        FixtureKind::Claude => match plan {
             "stream" => stream_scenario(),
             "cancel" => "cancel".to_owned(),
             "hang" | "timeout" => "timeout".to_owned(),
             "basic" => "basic".to_owned(),
+            "permission" => "permission".to_owned(),
+            "multimodal" => "multimodal".to_owned(),
+            "rich" => "rich".to_owned(),
+            "prompt-error" => "rate-limit".to_owned(),
+            "structured-shot" => "structured-shot".to_owned(),
+            _ => return Err(Refusal::InvalidInput),
+        },
+        FixtureKind::PiRpc => match plan {
+            "stream" => stream_scenario(),
+            "cancel" => "cancel".to_owned(),
+            "hang" | "timeout" => "timeout".to_owned(),
+            "basic" => "basic".to_owned(),
+            "rich" => "tools-and-usage".to_owned(),
+            "steer" => "steer-active".to_owned(),
+            "prompt-error" => "wrong-prompt-id".to_owned(),
             _ => return Err(Refusal::InvalidInput),
         },
         FixtureKind::OmpStructuredShot => match plan {
             "stream" | "basic" => "success".to_owned(),
             "cancel" => "cancel".to_owned(),
             "hang" | "timeout" => "hang".to_owned(),
+            "prompt-error" => "malformed-yield".to_owned(),
             _ => return Err(Refusal::InvalidInput),
         },
         FixtureKind::Acp | FixtureKind::Codex => return Ok(()),
@@ -339,6 +397,29 @@ async fn open_scenario(
     open_driver(suite, &runtime, &registry, temp).await
 }
 
+fn session_options(suite: &Suite, temp: &TempDir) -> SessionOptions {
+    SessionOptions::new(temp.path().to_path_buf())
+        .with_profile(fixture_profile(suite.config.fixture))
+        .with_permission_mode(PermissionMode::DenyAll)
+        .with_timeout(Some(suite.config.deadline))
+}
+
+async fn open_fixture_with(
+    suite: &Suite,
+    plan: &str,
+    temp: &TempDir,
+    extra: &[(&str, &str)],
+    customize: impl FnOnce(SessionOptions) -> SessionOptions,
+) -> Result<Box<dyn Session>, Refusal> {
+    write_fixture_scenario(suite.config.fixture, plan, temp, extra)?;
+    let (runtime, registry) = build_runtime(suite, plan, temp, extra)?;
+    suite
+        .driver
+        .open(&runtime, &registry, customize(session_options(suite, temp)))
+        .await
+        .map_err(|error| error.code)
+}
+
 async fn open_driver(
     suite: &Suite,
     runtime: &RuntimeHandle,
@@ -347,14 +428,7 @@ async fn open_driver(
 ) -> Result<Box<dyn Session>, Refusal> {
     suite
         .driver
-        .open(
-            runtime,
-            registry,
-            SessionOptions::new(temp.path().to_path_buf())
-                .with_profile(fixture_profile(suite.config.fixture))
-                .with_permission_mode(PermissionMode::DenyAll)
-                .with_timeout(Some(suite.config.deadline)),
-        )
+        .open(runtime, registry, session_options(suite, temp))
         .await
         .map_err(|error| error.code)
 }
@@ -1806,9 +1880,6 @@ async fn unsupported_zero_tool_seal_evidence(
     suite: &Suite,
     temp: &TempDir,
 ) -> Result<Vec<String>, Refusal> {
-    if suite.driver.pure_reasoning_support().is_supported() {
-        return Ok(vec!["selected_zero_tool_seal=true".to_owned()]);
-    }
     let session = open_fixture(suite, "basic", temp, &[]).await?;
     let mut outcome = Ok(());
     match session.attest().await {
@@ -1842,6 +1913,8 @@ async fn unsupported_zero_tool_seal_evidence(
     let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
     match (outcome, close) {
         (Ok(()), Ok(_)) if prompts == 0 => Ok(vec![
+            format!("fixture={}", fixture_name(suite.config.fixture)),
+            format!("driver={}", driver_name(suite.config.driver)),
             "selected_zero_tool_seal=false".to_owned(),
             "unsupported_driver_zero_tool_seal=UNSUPPORTED".to_owned(),
             format!("unsupported_driver_prompt_writes={prompts}"),
@@ -1856,15 +1929,9 @@ async fn unsupported_zero_tool_seal_evidence(
 async fn omp_zero_tool_seal(
     suite: &Suite,
 ) -> Result<(Vec<String>, Option<ReclaimProof>), (Refusal, Vec<String>, Option<ReclaimProof>)> {
-    let omp_suite = sub_suite(
-        suite,
-        FixtureKind::OmpRpc,
-        ActiveDriver::OmpRpc(agents_hub::OmpRpcDriver::new()),
-        suite.config.deadline,
-    );
     let mut evidence = vec![
-        "fixture=omp-rpc".to_owned(),
-        format!("driver={}", driver_name(DriverId::OmpRpc)),
+        format!("fixture={}", fixture_name(suite.config.fixture)),
+        format!("driver={}", driver_name(suite.config.driver)),
     ];
     let mut last_proof: Option<ReclaimProof> = None;
     for (scenario, expected) in OMP_PRELUDE_REFUSALS {
@@ -1875,7 +1942,7 @@ async fn omp_zero_tool_seal(
                 last_proof.clone(),
             )
         })?;
-        let session = match open_scenario(&omp_suite, scenario, &temp).await {
+        let session = match open_scenario(suite, scenario, &temp).await {
             Ok(session) => session,
             Err(code) => {
                 return Err((
@@ -1973,7 +2040,7 @@ async fn omp_zero_tool_seal(
             last_proof.clone(),
         )
     })?;
-    let session = match open_scenario(&omp_suite, "positive", &temp).await {
+    let session = match open_scenario(suite, "positive", &temp).await {
         Ok(session) => session,
         Err(code) => {
             return Err((
@@ -2063,40 +2130,35 @@ async fn omp_zero_tool_seal(
     ));
     evidence.push(format!("prelude_refusals={}", OMP_PRELUDE_REFUSALS.len()));
     evidence.push("refused_prompt_writes=0".to_owned());
-    let unsupported_temp = match tempfile::tempdir() {
-        Ok(temp) => temp,
-        Err(_) => {
-            return Err((
-                Refusal::Internal,
-                vec!["unsupported_driver_check=tempdir_failed".to_owned()],
-                last_proof,
-            ));
-        }
-    };
-    match unsupported_zero_tool_seal_evidence(suite, &unsupported_temp).await {
-        Ok(lines) => evidence.extend(lines),
-        Err(code) => {
-            return Err((
-                code,
-                vec![format!("unsupported_driver_check={}", code.as_str())],
-                last_proof,
-            ));
-        }
-    }
     Ok((evidence, last_proof))
 }
 
 async fn check_zero_tool_seal(suite: &Suite) -> CheckOutcome {
     let name = CheckName::ZeroToolSeal;
-    #[cfg(not(feature = "omp-rpc"))]
-    {
-        let _ = suite;
-        CheckOutcome::skip(name, "driver feature disabled: omp-rpc")
+    if suite.driver.pure_reasoning_support().is_supported() {
+        #[cfg(feature = "omp-rpc")]
+        {
+            return match omp_zero_tool_seal(suite).await {
+                Ok((evidence, proof)) => CheckOutcome::pass(name, evidence, proof),
+                Err((code, evidence, proof)) => {
+                    CheckOutcome::fail_with_proof(name, code, evidence, proof)
+                }
+            };
+        }
+        #[cfg(not(feature = "omp-rpc"))]
+        {
+            return CheckOutcome::skip(name, "driver feature disabled: omp-rpc");
+        }
     }
-    #[cfg(feature = "omp-rpc")]
-    match omp_zero_tool_seal(suite).await {
-        Ok((evidence, proof)) => CheckOutcome::pass(name, evidence, proof),
-        Err((code, evidence, proof)) => CheckOutcome::fail_with_proof(name, code, evidence, proof),
+    let temp = match tempfile::tempdir() {
+        Ok(temp) => temp,
+        Err(_) => {
+            return CheckOutcome::fail(name, Refusal::Internal, vec!["tempdir=failed".to_owned()]);
+        }
+    };
+    match unsupported_zero_tool_seal_evidence(suite, &temp).await {
+        Ok(evidence) => CheckOutcome::pass(name, evidence, None),
+        Err(code) => CheckOutcome::fail(name, code, vec![format!("failure={}", code.as_str())]),
     }
 }
 
@@ -2252,13 +2314,13 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
     Ok(evidence)
 }
 
-#[cfg(feature = "dsh")]
+#[cfg(test)]
 enum RefusalProbe {
     Returned(Result<TurnOutcome, Refusal>),
     OuterExpired,
 }
 
-#[cfg(feature = "dsh")]
+#[cfg(test)]
 async fn probe_refusal_turn<F>(outer_bound: Duration, turn: F) -> RefusalProbe
 where
     F: Future<Output = Result<TurnOutcome, Refused>>,
@@ -2270,14 +2332,14 @@ where
     }
 }
 
-#[cfg(feature = "dsh")]
+#[cfg(test)]
 fn admission_watchdog_bound(admission: Duration, request: Duration) -> Duration {
     admission
         .saturating_add(request)
         .saturating_add(Duration::from_secs(2))
 }
 
-#[cfg(feature = "dsh")]
+#[cfg(test)]
 fn judge_mcp_case(
     scenario: &str,
     expected_refusal: Option<Refusal>,
@@ -2333,48 +2395,50 @@ fn judge_mcp_case(
     }
 }
 
-#[cfg(feature = "dsh")]
-async fn dsh_mcp_injection(
+fn mcp_fixture_server() -> McpServer {
+    McpServer::new(
+        "factory".to_owned(),
+        McpTransport::Stdio {
+            command: "fixture-mcp".to_owned(),
+            args: Vec::new(),
+            env_keys: Vec::new(),
+        },
+    )
+}
+
+async fn mcp_injection_case(
     suite: &Suite,
 ) -> Result<(Vec<String>, Option<ReclaimProof>), (Refusal, Vec<String>, Option<ReclaimProof>)> {
-    let deadline = suite.config.deadline;
-    let admission = deadline.max(Duration::from_secs(1));
-    let request = Duration::from_secs(10);
-    let watchdog = admission_watchdog_bound(admission, request);
-    let dsh_suite = sub_suite(
-        suite,
-        FixtureKind::Dsh,
-        ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
-            agents_hub::DshTimeouts::new(request),
-        )),
-        deadline,
-    );
+    let declared = suite.driver.declared();
     let mut evidence = vec![
-        "fixture=dsh".to_owned(),
-        format!("driver={}", driver_name(DriverId::Dsh)),
+        format!("fixture={}", fixture_name(suite.config.fixture)),
+        format!("driver={}", driver_name(suite.config.driver)),
+        format!("selected_driver_mcp_injection={}", declared.mcp_injection),
     ];
     let mut last_proof: Option<ReclaimProof> = None;
-    let mut matching_proof: Option<ReclaimProof> = None;
-    let cases: [(&str, Option<Refusal>); 1] = [("missing-receipts", None)];
-    for (scenario, expected_refusal) in cases {
-        let temp = tempfile::tempdir().map_err(|_| {
-            (
-                Refusal::Internal,
-                vec![format!("case={scenario}:tempdir=failed")],
-                last_proof.clone(),
-            )
-        })?;
-        let session = match open_scenario(&dsh_suite, scenario, &temp).await {
+    let temp = tempfile::tempdir().map_err(|_| {
+        (
+            Refusal::Internal,
+            vec!["case=mcp:tempdir_failed".to_owned()],
+            None,
+        )
+    })?;
+    if declared.mcp_injection {
+        let session = match open_fixture_with(suite, "basic", &temp, &[], |options| {
+            options.with_mcp_servers(vec![mcp_fixture_server()])
+        })
+        .await
+        {
             Ok(session) => session,
             Err(code) => {
                 return Err((
                     code,
-                    vec![format!("case={scenario}:open={}", code.as_str())],
+                    vec![format!("case=mcp-admitted:open={}", code.as_str())],
                     last_proof,
                 ));
             }
         };
-        let request = match turn_request(FixtureKind::Dsh, "carrier") {
+        let request = match turn_request(suite.config.fixture, "mcp") {
             Ok(request) => request,
             Err(code) => {
                 let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
@@ -2383,37 +2447,110 @@ async fn dsh_mcp_injection(
                 }
                 return Err((
                     code,
-                    vec![format!("case={scenario}:request={}", code.as_str())],
+                    vec![format!("case=mcp-admitted:request={}", code.as_str())],
                     last_proof,
                 ));
             }
         };
         let mut sink = RecordingSink::collector();
-        let probe = probe_refusal_turn(watchdog, session.turn(request, &mut sink)).await;
+        let result = timeout(
+            first_frame_bound(&suite.config),
+            session.turn(request, &mut sink),
+        )
+        .await;
         let prompts = prompt_count(&temp);
-        let frames_empty = sink.frames().is_empty();
         let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
-        let case_line = judge_mcp_case(
-            scenario,
-            expected_refusal,
-            &probe,
-            prompts,
-            frames_empty,
-            close.as_ref().map(|_| ()).map_err(|code| *code),
-        );
         if let Ok(proof) = close {
-            if expected_refusal.is_none() {
-                matching_proof = Some(proof.clone());
-            }
             last_proof = Some(proof);
         }
-        let case_line = match case_line {
-            Ok(line) => line,
-            Err((code, evidence)) => return Err((code, evidence, last_proof)),
+        match result {
+            Ok(Ok(outcome)) if outcome.stop == StopReason::EndTurn && prompts == 1 => {
+                evidence.push(format!(
+                    "case=mcp-admitted:admitted=true:prompt_writes={prompts}"
+                ));
+                evidence.push(format!("matching_prompt_writes={prompts}"));
+            }
+            Ok(Ok(outcome)) => {
+                return Err((
+                    Refusal::ProtocolError,
+                    vec![format!(
+                        "case=mcp-admitted:outcome={:?}:prompt_writes={prompts}",
+                        outcome.stop
+                    )],
+                    last_proof,
+                ));
+            }
+            Ok(Err(error)) => {
+                return Err((
+                    error.code,
+                    vec![format!(
+                        "case=mcp-admitted:refusal={}:prompt_writes={prompts}",
+                        error.code.as_str()
+                    )],
+                    last_proof,
+                ));
+            }
+            Err(_) => {
+                return Err((
+                    Refusal::Timeout,
+                    vec![format!(
+                        "case=mcp-admitted:outer_timeout=true:prompt_writes={prompts}"
+                    )],
+                    last_proof,
+                ));
+            }
+        }
+    } else {
+        let (runtime, registry) = match build_runtime(suite, "basic", &temp, &[]) {
+            Ok(built) => built,
+            Err(code) => {
+                return Err((
+                    code,
+                    vec![format!("case=mcp-refused:runtime={}", code.as_str())],
+                    last_proof,
+                ));
+            }
         };
-        evidence.push(case_line);
+        let options = SessionOptions::new(temp.path().to_path_buf())
+            .with_profile(SessionProfile::Agentic)
+            .with_permission_mode(PermissionMode::DenyAll)
+            .with_timeout(Some(suite.config.deadline))
+            .with_mcp_servers(vec![mcp_fixture_server()]);
+        match suite.driver.open(&runtime, &registry, options).await {
+            Err(error) if error.code == Refusal::Unsupported => {
+                let prompts = prompt_count(&temp);
+                if prompts != 0 {
+                    return Err((
+                        Refusal::ProtocolError,
+                        vec![format!(
+                            "case=mcp-refused:prompt_writes={prompts}; expected=0"
+                        )],
+                        last_proof,
+                    ));
+                }
+                evidence.push("case=mcp-refused:refusal=UNSUPPORTED:prompt_writes=0".to_owned());
+                evidence.push("matching_prompt_writes=0".to_owned());
+            }
+            Err(error) => {
+                return Err((
+                    error.code,
+                    vec![format!(
+                        "case=mcp-refused:refusal={}; expected=UNSUPPORTED",
+                        error.code.as_str()
+                    )],
+                    last_proof,
+                ));
+            }
+            Ok(session) => {
+                let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                return Err((
+                    Refusal::ProtocolError,
+                    vec!["case=mcp-refused:unexpected_admission=true".to_owned()],
+                    last_proof,
+                ));
+            }
+        }
     }
-    evidence.push("matching_prompt_writes=1".to_owned());
     match mcp_admission_evidence(suite).await {
         Ok(lines) => evidence.extend(lines),
         Err(code) => {
@@ -2424,21 +2561,1848 @@ async fn dsh_mcp_injection(
             ));
         }
     }
-    Ok((evidence, matching_proof.or(last_proof)))
+    Ok((evidence, last_proof))
 }
 
 async fn check_mcp_injection(suite: &Suite) -> CheckOutcome {
     let name = CheckName::McpInjection;
-    #[cfg(not(feature = "dsh"))]
-    {
-        let _ = suite;
-        CheckOutcome::skip(name, "driver feature disabled: dsh")
-    }
-    #[cfg(feature = "dsh")]
-    match dsh_mcp_injection(suite).await {
+    match mcp_injection_case(suite).await {
         Ok((evidence, proof)) => CheckOutcome::pass(name, evidence, proof),
         Err((code, evidence, proof)) => CheckOutcome::fail_with_proof(name, code, evidence, proof),
     }
+}
+
+struct ScriptedApproval {
+    decision: Option<Result<ApprovalDecision, Refusal>>,
+    requests: Mutex<Vec<ApprovalRequest>>,
+}
+
+impl ScriptedApproval {
+    fn new(decision: Option<Result<ApprovalDecision, Refusal>>) -> Arc<Self> {
+        Arc::new(Self {
+            decision,
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<ApprovalRequest> {
+        self.requests
+            .lock()
+            .map(|requests| requests.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl ApprovalHandler for ScriptedApproval {
+    fn approve<'life0, 'async_trait>(
+        &'life0 self,
+        request: ApprovalRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ApprovalDecision, Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if let Ok(mut requests) = self.requests.lock() {
+                requests.push(request);
+            }
+            match &self.decision {
+                Some(Ok(decision)) => Ok(decision.clone()),
+                Some(Err(code)) => Err(Refused::from(*code)),
+                None => Ok(ApprovalDecision::DenyOnce),
+            }
+        })
+    }
+}
+
+fn contract_error(code: Refusal, evidence: impl Into<String>) -> (Refusal, Vec<String>) {
+    (code, vec![evidence.into()])
+}
+
+type ContractCheckResult = Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)>;
+type ContractCheckFuture<'a> = Pin<Box<dyn Future<Output = ContractCheckResult> + Send + 'a>>;
+type ApprovalCase = (
+    &'static str,
+    Option<Result<ApprovalDecision, Refusal>>,
+    &'static str,
+);
+
+async fn run_contracts(suite: &Suite) -> Vec<ContractResult> {
+    let checks: [(ContractName, ContractCheckFuture<'_>); 11] = [
+        (
+            ContractName::InteractiveHitl,
+            Box::pin(contract_interactive_hitl(suite)),
+        ),
+        (
+            ContractName::Multimodal,
+            Box::pin(contract_multimodal(suite)),
+        ),
+        (
+            ContractName::SandboxPolicy,
+            Box::pin(contract_sandbox_policy(suite)),
+        ),
+        (
+            ContractName::ResumeToken,
+            Box::pin(contract_resume_token(suite)),
+        ),
+        (ContractName::Steer, Box::pin(contract_steer(suite))),
+        (ContractName::SetModel, Box::pin(contract_set_model(suite))),
+        (
+            ContractName::StructuredShot,
+            Box::pin(contract_structured_shot(suite)),
+        ),
+        (
+            ContractName::RichUsage,
+            Box::pin(contract_rich_usage(suite)),
+        ),
+        (
+            ContractName::StructuredToolCallUpdate,
+            Box::pin(contract_structured_tool_update(suite)),
+        ),
+        (
+            ContractName::ModelCatalog,
+            Box::pin(contract_model_catalog(suite)),
+        ),
+        (
+            ContractName::RefusalPromptDispatched,
+            Box::pin(contract_refusal_prompt_dispatched(suite)),
+        ),
+    ];
+    let mut results = Vec::with_capacity(checks.len());
+    for (name, check) in checks {
+        match check.await {
+            Ok((status, evidence)) => results.push(ContractResult {
+                name,
+                status,
+                evidence,
+            }),
+            Err((code, evidence)) => results.push(ContractResult {
+                name,
+                status: CheckStatus::Fail { code },
+                evidence,
+            }),
+        }
+    }
+    results
+}
+
+fn contract_profile(suite: &Suite) -> SessionProfile {
+    let profiles = suite.driver.supported_profiles();
+    if profiles.contains(&SessionProfile::Agentic) {
+        SessionProfile::Agentic
+    } else {
+        profiles
+            .first()
+            .copied()
+            .unwrap_or_else(|| fixture_profile(suite.config.fixture))
+    }
+}
+
+async fn open_fixture_profile(
+    suite: &Suite,
+    plan: &str,
+    temp: &TempDir,
+    profile: SessionProfile,
+    customize: impl FnOnce(SessionOptions) -> SessionOptions,
+) -> Result<Box<dyn Session>, Refusal> {
+    write_fixture_scenario(suite.config.fixture, plan, temp, &[])?;
+    let (runtime, registry) = build_runtime_profile(suite, plan, temp, &[], None, Some(profile))?;
+    let options = SessionOptions::new(temp.path().to_path_buf())
+        .with_profile(profile)
+        .with_permission_mode(PermissionMode::DenyAll)
+        .with_timeout(Some(suite.config.deadline));
+    suite
+        .driver
+        .open(&runtime, &registry, customize(options))
+        .await
+        .map_err(|error| error.code)
+}
+
+fn read_json_file(path: &Path) -> Option<serde_json::Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+}
+
+fn read_jsonl(path: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn last_request_params(temp: &TempDir, method: &str) -> Option<serde_json::Value> {
+    read_jsonl(&temp.path().join("fixture-requests.jsonl"))
+        .into_iter()
+        .rev()
+        .find(|entry| entry.get("method").and_then(serde_json::Value::as_str) == Some(method))
+        .and_then(|entry| entry.get("params").cloned())
+}
+
+async fn wait_prompt_count(temp: &TempDir, target: usize, bound: Duration) -> Result<(), Refusal> {
+    let started = Instant::now();
+    loop {
+        if prompt_count(temp) >= target {
+            return Ok(());
+        }
+        if started.elapsed() >= bound {
+            return Err(Refusal::Timeout);
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+fn write_probe_png(temp: &TempDir) -> Result<PathBuf, Refusal> {
+    let path = temp.path().join("shot.png");
+    fs::write(&path, b"\x89PNG\r\n\x1a\nfixture").map_err(|_| Refusal::Internal)?;
+    Ok(path)
+}
+
+fn multimodal_probe_blocks(temp: &TempDir) -> Result<Vec<ContentBlock>, Refusal> {
+    let image = write_probe_png(temp)?;
+    Ok(vec![
+        ContentBlock::text("look"),
+        ContentBlock::image_base64("image/png", "AAAA"),
+        ContentBlock::image_path(image.to_string_lossy().into_owned()),
+    ])
+}
+
+async fn contract_interactive_hitl(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    let profiles = suite.driver.supported_profiles();
+    if !suite.driver.supports_interactive_approval() {
+        let temp =
+            tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+        let expected = if profiles.contains(&SessionProfile::Agentic) {
+            Refusal::Unsupported
+        } else {
+            Refusal::InvalidInput
+        };
+        let (runtime, registry) = build_runtime(suite, "basic", &temp, &[])
+            .map_err(|code| contract_error(code, "runtime=failed"))?;
+        let options = SessionOptions::new(temp.path().to_path_buf())
+            .with_profile(contract_profile(suite))
+            .with_permission_mode(PermissionMode::Interactive)
+            .with_timeout(Some(suite.config.deadline));
+        match suite.driver.open(&runtime, &registry, options).await {
+            Err(error) if error.code == expected => Ok((
+                CheckStatus::Pass,
+                vec![
+                    format!("fixture={fixture}"),
+                    "supported=false".to_owned(),
+                    format!("refusal={}", expected.as_str()),
+                    "prompt_writes=0".to_owned(),
+                ],
+            )),
+            Err(error) => Err(contract_error(
+                error.code,
+                format!("unexpected_refusal={}", error.code.as_str()),
+            )),
+            Ok(session) => {
+                let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                Err(contract_error(
+                    Refusal::ProtocolError,
+                    "interactive_unexpectedly_admitted=true",
+                ))
+            }
+        }
+    } else {
+        let cases: [ApprovalCase; 5] = [
+            ("allow", Some(Ok(ApprovalDecision::AllowOnce)), "allow"),
+            ("deny", Some(Ok(ApprovalDecision::DenyOnce)), "deny"),
+            ("cancel", Some(Ok(ApprovalDecision::Cancel)), "deny"),
+            ("handler-error", Some(Err(Refusal::Internal)), "deny"),
+            ("missing-handler", None, "deny"),
+        ];
+        let mut evidence = vec![format!("fixture={fixture}"), "supported=true".to_owned()];
+        for (label, decision, expected_decision) in cases {
+            let temp = tempfile::tempdir()
+                .map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+            let handler = decision
+                .clone()
+                .map(|result| ScriptedApproval::new(Some(result)));
+            let handler_for_open = handler.clone();
+            let session = open_fixture_with(suite, "permission", &temp, &[], move |options| {
+                options
+                    .with_permission_mode(PermissionMode::Interactive)
+                    .with_approval_handler(handler_for_open.map(|h| h as Arc<dyn ApprovalHandler>))
+            })
+            .await
+            .map_err(|code| contract_error(code, format!("case={label}:open={}", code.as_str())))?;
+            let request = turn_request(suite.config.fixture, "permission")
+                .map_err(|code| contract_error(code, format!("case={label}:request=failed")))?;
+            let mut sink = RecordingSink::collector();
+            let bound = first_frame_bound(&suite.config);
+            let outcome = timeout(bound, session.turn(request, &mut sink)).await;
+            let prompts = prompt_count(&temp);
+            let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            if let Err(code) = close {
+                return Err(contract_error(
+                    code,
+                    format!("case={label}:close={}", code.as_str()),
+                ));
+            }
+            let outcome = match outcome {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => {
+                    return Err(contract_error(
+                        error.code,
+                        format!("case={label}:refusal={}", error.code.as_str()),
+                    ));
+                }
+                Err(_) => {
+                    return Err(contract_error(
+                        Refusal::Timeout,
+                        format!("case={label}:outer_timeout=true"),
+                    ));
+                }
+            };
+            let requests = handler.as_ref().map_or(0, |h| h.requests().len());
+            let expected_requests = if decision.is_some() { 1 } else { 0 };
+            if requests != expected_requests || prompts != 1 {
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!(
+                        "case={label}:requests={requests}; expected={expected_requests}; prompt_writes={prompts}"
+                    ),
+                ));
+            }
+            match suite.config.fixture {
+                FixtureKind::Acp => {
+                    let expected_stop = if label == "allow" {
+                        StopReason::EndTurn
+                    } else {
+                        StopReason::Cancelled
+                    };
+                    if outcome.stop != expected_stop {
+                        return Err(contract_error(
+                            Refusal::ProtocolError,
+                            format!(
+                                "case={label}:stop={:?}; expected={expected_stop:?}",
+                                outcome.stop
+                            ),
+                        ));
+                    }
+                }
+                FixtureKind::Claude => {
+                    let log = read_jsonl(&temp.path().join("fixture-permissions.log"));
+                    let observed = log
+                        .last()
+                        .and_then(|line| {
+                            let response = line.pointer("/response/response")?;
+                            Some((
+                                response
+                                    .get("behavior")
+                                    .and_then(serde_json::Value::as_str)?
+                                    .to_owned(),
+                                response
+                                    .get("interrupt")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false),
+                            ))
+                        })
+                        .unwrap_or_default();
+                    let expected_interrupt = label == "cancel";
+                    if outcome.stop != StopReason::EndTurn
+                        || observed.0 != expected_decision
+                        || observed.1 != expected_interrupt
+                    {
+                        return Err(contract_error(
+                            Refusal::ProtocolError,
+                            format!(
+                                "case={label}:behavior={}; interrupt={}; expected={expected_decision}:{expected_interrupt}",
+                                observed.0, observed.1
+                            ),
+                        ));
+                    }
+                }
+                FixtureKind::Codex => {
+                    let expected_output = if label == "allow" {
+                        "approved"
+                    } else {
+                        "declined"
+                    };
+                    let frames = sink.frames();
+                    let matched = frames.iter().any(|frame| {
+                        matches!(frame, TurnFrame::ToolCallUpdate { output, .. } if output == expected_output)
+                    });
+                    if outcome.stop != StopReason::EndTurn || !matched {
+                        return Err(contract_error(
+                            Refusal::ProtocolError,
+                            format!(
+                                "case={label}:expected_output={expected_output}; frames={frames:?}"
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            evidence.push(format!(
+                "case={label}:decision={expected_decision}:requests={requests}:prompt_writes={prompts}"
+            ));
+        }
+        Ok((CheckStatus::Pass, evidence))
+    }
+}
+
+async fn contract_multimodal(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    if !suite.driver.supports_multimodal() {
+        let temp =
+            tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+        let session =
+            open_fixture_profile(suite, "basic", &temp, contract_profile(suite), |options| {
+                options
+            })
+            .await
+            .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+        let mut sink = RecordingSink::collector();
+        let blocks = multimodal_probe_blocks(&temp)
+            .map_err(|code| contract_error(code, "multimodal_blocks=failed"))?;
+        let result = session
+            .turn(TurnRequest::multimodal(blocks), &mut sink)
+            .await;
+        let prompts = prompt_count(&temp);
+        let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+        return match result {
+            Err(error)
+                if error.code == Refusal::Unsupported
+                    && !error.prompt_dispatched
+                    && prompts == 0 =>
+            {
+                Ok((
+                    CheckStatus::Pass,
+                    vec![
+                        format!("fixture={fixture}"),
+                        "supported=false".to_owned(),
+                        "refusal=UNSUPPORTED".to_owned(),
+                        "prompt_dispatched=false".to_owned(),
+                        "prompt_writes=0".to_owned(),
+                    ],
+                ))
+            }
+            Err(error) => Err(contract_error(
+                error.code,
+                format!(
+                    "unexpected_refusal={}; prompt_writes={prompts}",
+                    error.code.as_str()
+                ),
+            )),
+            Ok(_) => Err(contract_error(
+                Refusal::ProtocolError,
+                "multimodal_unexpectedly_admitted=true",
+            )),
+        };
+    }
+    let temp =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    let session = open_fixture(suite, "multimodal", &temp, &[])
+        .await
+        .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+    let blocks = multimodal_probe_blocks(&temp)
+        .map_err(|code| contract_error(code, "multimodal_blocks=failed"))?;
+    let mut sink = RecordingSink::collector();
+    let outcome = session
+        .turn(TurnRequest::multimodal(blocks), &mut sink)
+        .await;
+    let prompts = prompt_count(&temp);
+    let result = match outcome {
+        Ok(outcome) if outcome.stop == StopReason::EndTurn && prompts == 1 => {
+            match suite.config.fixture {
+                FixtureKind::Acp => read_json_file(&temp.path().join("fixture-last-prompt.json"))
+                    .map(|value| value.to_string())
+                    .filter(|text| {
+                        text.contains("\"type\":\"image\"")
+                            && text.contains("AAAA")
+                            && text.contains("iVBORw0KGgpmaXh0dXJl")
+                    }),
+                FixtureKind::Claude => read_json_file(&temp.path().join("fixture-user.json"))
+                    .map(|value| value.to_string())
+                    .filter(|text| {
+                        text.contains("\"type\":\"image\"")
+                            && text.contains("AAAA")
+                            && text.contains("iVBORw0KGgpmaXh0dXJl")
+                            && text.contains("image/png")
+                    }),
+                FixtureKind::Codex => last_request_params(&temp, "turn/start")
+                    .map(|params| params.get("input").cloned().unwrap_or_default().to_string())
+                    .filter(|text| {
+                        text.contains("data:image/png;base64,AAAA") && text.contains("shot.png")
+                    }),
+                FixtureKind::Dsh => fs::read_to_string(temp.path().join("fixture-prompts.log"))
+                    .ok()
+                    .and_then(|log| log.lines().last().map(str::to_owned))
+                    .filter(|line| {
+                        line.contains("\"type\":\"image\"")
+                            && line.contains("AAAA")
+                            && line.contains("iVBORw0KGgpmaXh0dXJl")
+                    }),
+                _ => None,
+            }
+        }
+        Ok(_) => None,
+        Err(error) => {
+            let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            return Err(contract_error(
+                error.code,
+                format!("turn={}; prompt_writes={prompts}", error.code.as_str()),
+            ));
+        }
+    };
+    if result.is_none() {
+        let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+        return Err(contract_error(
+            Refusal::ProtocolError,
+            format!("multimodal_blocks_missing=true; prompt_writes={prompts}"),
+        ));
+    }
+    let mut evidence = vec![format!("fixture={fixture}"), "supported=true".to_owned()];
+    if !matches!(suite.config.fixture, FixtureKind::Acp) {
+        let mut refused_sink = RecordingSink::collector();
+        let refused = session
+            .turn(
+                TurnRequest::multimodal([ContentBlock::file_ref("notes.txt", None)]),
+                &mut refused_sink,
+            )
+            .await;
+        match refused {
+            Err(error)
+                if error.code == Refusal::Unsupported
+                    && !error.prompt_dispatched
+                    && prompt_count(&temp) == 1 =>
+            {
+                evidence.push("file_ref=refused".to_owned());
+            }
+            Err(error) => {
+                let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                return Err(contract_error(
+                    error.code,
+                    format!("file_ref_refusal={}", error.code.as_str()),
+                ));
+            }
+            Ok(_) => {
+                let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    "file_ref_unexpectedly_admitted=true",
+                ));
+            }
+        }
+    }
+    let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+    evidence.push("blocks=text,image_base64,image_path".to_owned());
+    evidence.push("prompt_writes=1".to_owned());
+    Ok((CheckStatus::Pass, evidence))
+}
+
+async fn contract_sandbox_policy(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    if !suite.driver.supports_sandbox_policy() {
+        let temp =
+            tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+        let (runtime, registry) = build_runtime(suite, "basic", &temp, &[])
+            .map_err(|code| contract_error(code, "runtime=failed"))?;
+        let options = SessionOptions::new(temp.path().to_path_buf())
+            .with_profile(contract_profile(suite))
+            .with_permission_mode(PermissionMode::DenyAll)
+            .with_sandbox_policy(SandboxPolicy::ReadOnly)
+            .with_timeout(Some(suite.config.deadline));
+        match suite.driver.open(&runtime, &registry, options).await {
+            Err(error) if error.code == Refusal::Unsupported && prompt_count(&temp) == 0 => Ok((
+                CheckStatus::Pass,
+                vec![
+                    format!("fixture={fixture}"),
+                    "supported=false".to_owned(),
+                    "refusal=UNSUPPORTED".to_owned(),
+                    "prompt_writes=0".to_owned(),
+                ],
+            )),
+            Err(error) => Err(contract_error(
+                error.code,
+                format!("unexpected_refusal={}", error.code.as_str()),
+            )),
+            Ok(session) => {
+                let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                Err(contract_error(
+                    Refusal::ProtocolError,
+                    "sandbox_unexpectedly_admitted=true",
+                ))
+            }
+        }
+    } else {
+        let cases = [
+            (
+                SandboxPolicy::ReadOnly,
+                "read-only",
+                "readOnly",
+                "read_only",
+            ),
+            (
+                SandboxPolicy::WorkspaceWrite,
+                "workspace-write",
+                "workspaceWrite",
+                "workspace_write",
+            ),
+            (
+                SandboxPolicy::FullAccess,
+                "danger-full-access",
+                "dangerFullAccess",
+                "full_access",
+            ),
+        ];
+        let mut evidence = vec![format!("fixture={fixture}"), "supported=true".to_owned()];
+        for (policy, expected_thread, expected_turn, label) in cases {
+            let temp = tempfile::tempdir()
+                .map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+            let session = open_fixture_with(suite, "sandbox", &temp, &[], move |options| {
+                options
+                    .with_permission_mode(PermissionMode::Default)
+                    .with_sandbox_policy(policy)
+            })
+            .await
+            .map_err(|code| contract_error(code, format!("case={label}:open={}", code.as_str())))?;
+            let mut sink = RecordingSink::collector();
+            let turn = session
+                .turn(
+                    turn_request(suite.config.fixture, "sandbox").unwrap(),
+                    &mut sink,
+                )
+                .await;
+            let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            if let Err(error) = turn {
+                return Err(contract_error(
+                    error.code,
+                    format!("case={label}:turn={}", error.code.as_str()),
+                ));
+            }
+            let thread = last_request_params(&temp, "thread/start");
+            let turn = last_request_params(&temp, "turn/start");
+            let observed_thread = thread
+                .as_ref()
+                .and_then(|params| params.get("sandbox"))
+                .and_then(serde_json::Value::as_str);
+            let observed_turn = turn
+                .as_ref()
+                .and_then(|params| params.pointer("/sandboxPolicy/type"))
+                .and_then(serde_json::Value::as_str);
+            if observed_thread != Some(expected_thread) || observed_turn != Some(expected_turn) {
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!(
+                        "case={label}:thread={:?}; turn={:?}",
+                        observed_thread, observed_turn
+                    ),
+                ));
+            }
+            evidence.push(format!(
+                "case={label}:thread={expected_thread}:turn={expected_turn}"
+            ));
+        }
+        Ok((CheckStatus::Pass, evidence))
+    }
+}
+
+fn args_contain_pair(args: &[String], flag: &str, value: &str) -> bool {
+    args.windows(2)
+        .any(|pair| pair[0] == flag && pair[1] == value)
+}
+
+async fn contract_resume_token(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    if !suite.driver.declared().resume {
+        let temp =
+            tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+        let profiles = suite.driver.supported_profiles();
+        let expected = if profiles.contains(&SessionProfile::Agentic) {
+            Refusal::Unsupported
+        } else {
+            Refusal::InvalidInput
+        };
+        let (runtime, registry) = build_runtime(suite, "basic", &temp, &[])
+            .map_err(|code| contract_error(code, "runtime=failed"))?;
+        let options = SessionOptions::new(temp.path().to_path_buf())
+            .with_profile(contract_profile(suite))
+            .with_timeout(Some(suite.config.deadline))
+            .with_resume(Some("fixture-resume-token".to_owned()));
+        return match suite.driver.open(&runtime, &registry, options).await {
+            Err(error) if error.code == expected && prompt_count(&temp) == 0 => Ok((
+                CheckStatus::Pass,
+                vec![
+                    format!("fixture={fixture}"),
+                    "supported=false".to_owned(),
+                    format!("refusal={}", expected.as_str()),
+                    "prompt_writes=0".to_owned(),
+                ],
+            )),
+            Err(error) => Err(contract_error(
+                error.code,
+                format!("unexpected_refusal={}", error.code.as_str()),
+            )),
+            Ok(session) => {
+                let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                Err(contract_error(
+                    Refusal::ProtocolError,
+                    "resume_unexpectedly_admitted=true",
+                ))
+            }
+        };
+    }
+    let plan = if matches!(suite.config.fixture, FixtureKind::Acp) {
+        "resume"
+    } else {
+        "basic"
+    };
+    let first =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    let session = open_fixture_with(suite, plan, &first, &[], |options| {
+        if matches!(suite.config.fixture, FixtureKind::PiRpc) {
+            options.with_persist_session(true)
+        } else {
+            options
+        }
+    })
+    .await
+    .map_err(|code| contract_error(code, format!("fresh_open={}", code.as_str())))?;
+    if matches!(suite.config.fixture, FixtureKind::Claude) {
+        let mut sink = RecordingSink::collector();
+        let turn = session
+            .turn(
+                turn_request(suite.config.fixture, "seed").unwrap(),
+                &mut sink,
+            )
+            .await;
+        if let Err(error) = turn {
+            let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            return Err(contract_error(
+                error.code,
+                format!("seed_turn={}", error.code.as_str()),
+            ));
+        }
+    }
+    let token = session.resume_token();
+    let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+    let Some(token) = token.filter(|token| !token.is_empty()) else {
+        return Err(contract_error(
+            Refusal::ProtocolError,
+            "resume_token_missing=true",
+        ));
+    };
+    let second =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    let resume_token = token.clone();
+    let resumed = open_fixture_with(suite, plan, &second, &[], move |options| {
+        options.with_resume(Some(resume_token.clone()))
+    })
+    .await
+    .map_err(|code| contract_error(code, format!("resume_open={}", code.as_str())))?;
+    let mut evidence = vec![format!("fixture={fixture}"), "supported=true".to_owned()];
+    match suite.config.fixture {
+        FixtureKind::Acp => {
+            let load = read_json_file(&second.path().join("fixture-load.json"));
+            let loaded = load
+                .as_ref()
+                .and_then(|value| value.pointer("/params/sessionId"))
+                .and_then(serde_json::Value::as_str);
+            if resumed.resume_token().as_deref() != Some(token.as_str())
+                || loaded != Some(token.as_str())
+            {
+                let _ = close_session(resumed.as_ref(), close_bound(&suite.config)).await;
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!("session_load_token_mismatch={loaded:?}"),
+                ));
+            }
+        }
+        FixtureKind::Claude => {
+            let mut sink = RecordingSink::collector();
+            let turn = resumed
+                .turn(
+                    turn_request(suite.config.fixture, "resume").unwrap(),
+                    &mut sink,
+                )
+                .await;
+            let args: Vec<String> = read_json_file(&second.path().join("fixture-args.json"))
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
+            if turn.is_err()
+                || resumed.resume_token().as_deref() != Some(token.as_str())
+                || !args_contain_pair(&args, "--resume", &token)
+            {
+                let _ = close_session(resumed.as_ref(), close_bound(&suite.config)).await;
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!("claude_resume_args={args:?}"),
+                ));
+            }
+        }
+        FixtureKind::Codex => {
+            let resume = last_request_params(&second, "thread/resume");
+            let resumed_token = resume
+                .as_ref()
+                .and_then(|params| params.get("threadId"))
+                .and_then(serde_json::Value::as_str);
+            if resumed.resume_token().as_deref() != Some(token.as_str())
+                || resumed_token != Some(token.as_str())
+            {
+                let _ = close_session(resumed.as_ref(), close_bound(&suite.config)).await;
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!("codex_thread_resume_mismatch={resumed_token:?}"),
+                ));
+            }
+        }
+        FixtureKind::Dsh => {
+            let resume = read_json_file(&second.path().join("fixture-resume.json"));
+            let resumed_token = resume
+                .as_ref()
+                .and_then(|params| params.get("sessionId"))
+                .and_then(serde_json::Value::as_str);
+            let mut sink = RecordingSink::collector();
+            let turn = resumed
+                .turn(
+                    turn_request(suite.config.fixture, "resume").unwrap(),
+                    &mut sink,
+                )
+                .await;
+            if turn.is_err()
+                || resumed.resume_token().as_deref() != Some(token.as_str())
+                || resumed_token != Some(token.as_str())
+            {
+                let _ = close_session(resumed.as_ref(), close_bound(&suite.config)).await;
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!("dsh_resume_token_mismatch={resumed_token:?}"),
+                ));
+            }
+        }
+        FixtureKind::PiRpc => {
+            let mut sink = RecordingSink::collector();
+            let turn = resumed
+                .turn(
+                    turn_request(suite.config.fixture, "resume").unwrap(),
+                    &mut sink,
+                )
+                .await;
+            let args: Vec<String> = read_json_file(&second.path().join("fixture-args.json"))
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
+            if turn.is_err()
+                || resumed.resume_token().as_deref() != Some(token.as_str())
+                || !args_contain_pair(&args, "--session", &token)
+            {
+                let _ = close_session(resumed.as_ref(), close_bound(&suite.config)).await;
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!("pi_resume_args={args:?}"),
+                ));
+            }
+        }
+        _ => {}
+    }
+    let _ = close_session(resumed.as_ref(), close_bound(&suite.config)).await;
+    evidence.push("closed_loop=true".to_owned());
+    evidence.push("token_roundtrip=true".to_owned());
+    Ok((CheckStatus::Pass, evidence))
+}
+
+async fn contract_steer(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    if !suite.driver.supports_steering() {
+        let temp =
+            tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+        let session =
+            open_fixture_profile(suite, "basic", &temp, contract_profile(suite), |options| {
+                options
+            })
+            .await
+            .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+        let result = session.steer("redirect".to_owned()).await;
+        let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+        return match result {
+            Err(error) if error.code == Refusal::Unsupported => Ok((
+                CheckStatus::Pass,
+                vec![
+                    format!("fixture={fixture}"),
+                    "supported=false".to_owned(),
+                    "refusal=UNSUPPORTED".to_owned(),
+                ],
+            )),
+            Err(error) => Err(contract_error(
+                error.code,
+                format!("unexpected_refusal={}", error.code.as_str()),
+            )),
+            Ok(()) => Err(contract_error(
+                Refusal::ProtocolError,
+                "steer_unexpectedly_admitted=true",
+            )),
+        };
+    }
+    let temp =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    let session = open_fixture(suite, "steer", &temp, &[])
+        .await
+        .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+    let session = Arc::<dyn Session>::from(session);
+    let sink = RecordingSink::collector();
+    let request = turn_request(suite.config.fixture, "steer").unwrap();
+    let task = spawn_turn(session.clone(), request, sink.clone());
+    let bound = first_frame_bound(&suite.config);
+    if let Err(code) = wait_prompt_count(&temp, 1, bound).await {
+        task.abort();
+        let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+        return Err(contract_error(code, "steer_prompt_not_observed=true"));
+    }
+    let steer = timeout(bound, session.steer("redirect".to_owned())).await;
+    if !matches!(steer, Ok(Ok(()))) {
+        task.abort();
+        let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+        return Err(contract_error(
+            Refusal::ProtocolError,
+            "steer_delivery_failed=true",
+        ));
+    }
+    let joined = timeout(bound, task).await;
+    let frames = sink.frames();
+    let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+    let outcome = match joined {
+        Ok(Ok(Ok(outcome))) => outcome,
+        Ok(Ok(Err(error))) => {
+            return Err(contract_error(
+                error.code,
+                format!("turn_refusal={}", error.code.as_str()),
+            ));
+        }
+        Ok(Err(_)) => {
+            return Err(contract_error(
+                Refusal::Internal,
+                "steer_turn_join_failed=true",
+            ));
+        }
+        Err(_) => {
+            return Err(contract_error(Refusal::Timeout, "steer_turn_timeout=true"));
+        }
+    };
+    if outcome.stop != StopReason::EndTurn
+        || !frames
+            .iter()
+            .any(|frame| matches!(frame, TurnFrame::Text { delta } if delta == "steered"))
+    {
+        return Err(contract_error(
+            Refusal::ProtocolError,
+            format!("steered_frame_missing=true; frames={frames:?}"),
+        ));
+    }
+    match suite.config.fixture {
+        FixtureKind::Codex => {
+            let steer_params = last_request_params(&temp, "turn/steer");
+            let text = steer_params
+                .as_ref()
+                .and_then(|params| params.pointer("/input/0/text"))
+                .and_then(serde_json::Value::as_str);
+            if text != Some("redirect") {
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!("turn_steer_text={text:?}"),
+                ));
+            }
+        }
+        FixtureKind::Dsh => {
+            let prompts =
+                fs::read_to_string(temp.path().join("fixture-prompts.log")).unwrap_or_default();
+            let lines: Vec<&str> = prompts.lines().filter(|l| !l.trim().is_empty()).collect();
+            let text = lines
+                .get(1)
+                .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .and_then(|value| {
+                    value
+                        .pointer("/params/contentBlocks/0/text")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                });
+            if text.as_deref() != Some("redirect") {
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!("dsh_steer_text={text:?}"),
+                ));
+            }
+        }
+        FixtureKind::PiRpc => {
+            let steers =
+                fs::read_to_string(temp.path().join("fixture-steers.log")).unwrap_or_default();
+            let message = steers
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .next_back()
+                .and_then(|value| {
+                    value
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                });
+            if message.as_deref() != Some("redirect") {
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!("pi_steer_message={message:?}"),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok((
+        CheckStatus::Pass,
+        vec![
+            format!("fixture={fixture}"),
+            "supported=true".to_owned(),
+            "steered=true".to_owned(),
+            "prompt_writes=1".to_owned(),
+        ],
+    ))
+}
+
+async fn contract_set_model(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    if !suite.driver.supports_set_model() {
+        let temp =
+            tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+        let session =
+            open_fixture_profile(suite, "basic", &temp, contract_profile(suite), |options| {
+                options
+            })
+            .await
+            .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+        let result = session.set_model(ModelSelection::new("other-model")).await;
+        let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+        return match result {
+            Err(error) if error.code == Refusal::Unsupported => Ok((
+                CheckStatus::Pass,
+                vec![
+                    format!("fixture={fixture}"),
+                    "supported=false".to_owned(),
+                    "refusal=UNSUPPORTED".to_owned(),
+                ],
+            )),
+            Err(error) => Err(contract_error(
+                error.code,
+                format!("unexpected_refusal={}", error.code.as_str()),
+            )),
+            Ok(()) => Err(contract_error(
+                Refusal::ProtocolError,
+                "set_model_unexpectedly_admitted=true",
+            )),
+        };
+    }
+    let temp =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    match suite.config.fixture {
+        FixtureKind::Acp => {
+            let session = open_fixture(suite, "model-config", &temp, &[])
+                .await
+                .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+            let switched = session
+                .set_model(ModelSelection::new("fixture-model-b"))
+                .await;
+            let current = session.current_model().await;
+            let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            match (switched, current) {
+                (Ok(()), Ok(Some(model))) if model.model_id == "fixture-model-b" => Ok((
+                    CheckStatus::Pass,
+                    vec![
+                        format!("fixture={fixture}"),
+                        "supported=true".to_owned(),
+                        "model=fixture-model-b".to_owned(),
+                    ],
+                )),
+                (Err(error), _) => Err(contract_error(
+                    error.code,
+                    format!("set_model={}", error.code.as_str()),
+                )),
+                (_, Err(error)) => Err(contract_error(
+                    error.code,
+                    format!("current_model={}", error.code.as_str()),
+                )),
+                _ => Err(contract_error(
+                    Refusal::ProtocolError,
+                    "acp_current_model_mismatch=true",
+                )),
+            }
+        }
+        FixtureKind::Codex => {
+            let session = open_fixture(suite, "basic", &temp, &[])
+                .await
+                .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+            let switched = session
+                .set_model(
+                    ModelSelection::new("fixture-model-b")
+                        .with_provider(Some("fixture".to_owned())),
+                )
+                .await;
+            if let Err(error) = switched {
+                let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                return Err(contract_error(
+                    error.code,
+                    format!("set_model={}", error.code.as_str()),
+                ));
+            }
+            let mut sink = RecordingSink::collector();
+            let turn = session
+                .turn(
+                    turn_request(suite.config.fixture, "model").unwrap(),
+                    &mut sink,
+                )
+                .await;
+            let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            if let Err(error) = turn {
+                return Err(contract_error(
+                    error.code,
+                    format!("turn={}", error.code.as_str()),
+                ));
+            }
+            let params = last_request_params(&temp, "turn/start");
+            let model = params
+                .as_ref()
+                .and_then(|params| params.get("model"))
+                .and_then(serde_json::Value::as_str);
+            if model != Some("fixture-model-b") {
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!("codex_model={model:?}"),
+                ));
+            }
+            Ok((
+                CheckStatus::Pass,
+                vec![
+                    format!("fixture={fixture}"),
+                    "supported=true".to_owned(),
+                    "model=fixture-model-b".to_owned(),
+                ],
+            ))
+        }
+        FixtureKind::PiRpc => {
+            let session = open_fixture(suite, "basic", &temp, &[])
+                .await
+                .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+            let switched = session
+                .set_model(
+                    ModelSelection::new("next-model").with_provider(Some("other".to_owned())),
+                )
+                .await;
+            let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            if let Err(error) = switched {
+                return Err(contract_error(
+                    error.code,
+                    format!("set_model={}", error.code.as_str()),
+                ));
+            }
+            let commands =
+                fs::read_to_string(temp.path().join("fixture-commands.log")).unwrap_or_default();
+            let recorded = commands.lines().rev().find(|line| {
+                line.contains("\"type\":\"set_model\"")
+                    && line.contains("next-model")
+                    && line.contains("other")
+            });
+            if recorded.is_none() {
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    "pi_set_model_command_missing=true",
+                ));
+            }
+            Ok((
+                CheckStatus::Pass,
+                vec![
+                    format!("fixture={fixture}"),
+                    "supported=true".to_owned(),
+                    "model=next-model".to_owned(),
+                    "provider=other".to_owned(),
+                ],
+            ))
+        }
+        _ => Ok((
+            CheckStatus::Skip {
+                reason: "driver has no set_model path".to_owned(),
+            },
+            vec![format!("fixture={fixture}")],
+        )),
+    }
+}
+
+async fn contract_structured_shot(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"]
+    });
+    if !suite.driver.structured_shot_support().is_supported() {
+        let temp =
+            tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+        let session =
+            open_fixture_profile(suite, "basic", &temp, contract_profile(suite), |options| {
+                options
+            })
+            .await
+            .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+        let mut sink = RecordingSink::collector();
+        let task = StructuredShotTask::new("compute".to_owned(), schema);
+        let result = session
+            .turn(TurnRequest::StructuredShot(task), &mut sink)
+            .await;
+        let prompts = prompt_count(&temp);
+        let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+        return match result {
+            Err(error)
+                if error.code == Refusal::Unsupported
+                    && !error.prompt_dispatched
+                    && prompts == 0 =>
+            {
+                Ok((
+                    CheckStatus::Pass,
+                    vec![
+                        format!("fixture={fixture}"),
+                        "supported=false".to_owned(),
+                        "refusal=UNSUPPORTED".to_owned(),
+                        "prompt_dispatched=false".to_owned(),
+                    ],
+                ))
+            }
+            Err(error) => Err(contract_error(
+                error.code,
+                format!(
+                    "unexpected_refusal={}; prompt_writes={prompts}",
+                    error.code.as_str()
+                ),
+            )),
+            Ok(_) => Err(contract_error(
+                Refusal::ProtocolError,
+                "structured_shot_unexpectedly_admitted=true",
+            )),
+        };
+    }
+    let temp =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    let plan = if matches!(suite.config.fixture, FixtureKind::OmpStructuredShot) {
+        "basic"
+    } else {
+        "structured-shot"
+    };
+    let session = open_fixture_profile(
+        suite,
+        plan,
+        &temp,
+        SessionProfile::StructuredShot,
+        |options| options,
+    )
+    .await
+    .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+    let mut sink = RecordingSink::collector();
+    let outcome = session
+        .turn(
+            TurnRequest::StructuredShot(StructuredShotTask::new(
+                "compute".to_owned(),
+                schema.clone(),
+            )),
+            &mut sink,
+        )
+        .await;
+    let frames = sink.frames();
+    let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+    match outcome {
+        Err(error) => Err(contract_error(
+            error.code,
+            format!("turn={}", error.code.as_str()),
+        )),
+        Ok(outcome) if outcome.stop != StopReason::EndTurn => Err(contract_error(
+            Refusal::ProtocolError,
+            format!("stop={:?}", outcome.stop),
+        )),
+        Ok(_) => {
+            match suite.config.fixture {
+                FixtureKind::Claude => {
+                    let expected = json!({"answer": 42});
+                    let text = frames.iter().find_map(|frame| match frame {
+                        TurnFrame::Text { delta } => Some(delta.clone()),
+                        _ => None,
+                    });
+                    let valid = text
+                        .as_deref()
+                        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                        .is_some_and(|value| value == expected);
+                    let args: Vec<String> = read_json_file(&temp.path().join("fixture-args.json"))
+                        .and_then(|value| serde_json::from_value(value).ok())
+                        .unwrap_or_default();
+                    let schema_flag = args
+                        .iter()
+                        .position(|arg| arg == "--json-schema")
+                        .and_then(|index| args.get(index + 1))
+                        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+                        .is_some_and(|value| value == schema);
+                    if !valid || !schema_flag {
+                        return Err(contract_error(
+                            Refusal::ProtocolError,
+                            format!(
+                                "claude_structured_output_valid={valid}; schema_flag={schema_flag}"
+                            ),
+                        ));
+                    }
+                }
+                FixtureKind::Codex => {
+                    let thread = last_request_params(&temp, "thread/start");
+                    let turn = last_request_params(&temp, "turn/start");
+                    let ephemeral = thread
+                        .as_ref()
+                        .and_then(|params| params.get("ephemeral"))
+                        .and_then(serde_json::Value::as_bool);
+                    let output_schema = turn.as_ref().and_then(|params| params.get("outputSchema"));
+                    if ephemeral != Some(true) || output_schema != Some(&schema) {
+                        return Err(contract_error(
+                            Refusal::ProtocolError,
+                            format!(
+                                "codex_ephemeral={ephemeral:?}; output_schema_present={}",
+                                output_schema.is_some()
+                            ),
+                        ));
+                    }
+                }
+                FixtureKind::OmpStructuredShot => {
+                    let text = frames.iter().find_map(|frame| match frame {
+                        TurnFrame::Text { delta } => Some(delta.clone()),
+                        _ => None,
+                    });
+                    let valid = text
+                        .as_deref()
+                        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                        .is_some_and(|value| value == json!({"answer": "structured-ok"}));
+                    if !valid {
+                        return Err(contract_error(
+                            Refusal::ProtocolError,
+                            format!("omp_structured_output_invalid=true; frames={frames:?}"),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            Ok((
+                CheckStatus::Pass,
+                vec![
+                    format!("fixture={fixture}"),
+                    "supported=true".to_owned(),
+                    "structured_output=true".to_owned(),
+                ],
+            ))
+        }
+    }
+}
+
+async fn contract_rich_usage(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    if matches!(
+        suite.config.fixture,
+        FixtureKind::Dsh | FixtureKind::OmpStructuredShot
+    ) {
+        return Ok((
+            CheckStatus::Skip {
+                reason: "driver does not report usage".to_owned(),
+            },
+            vec![format!("fixture={fixture}"), "usage=none".to_owned()],
+        ));
+    }
+    let temp =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    let session = open_fixture(suite, "rich", &temp, &[])
+        .await
+        .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+    let mut sink = RecordingSink::collector();
+    let outcome = session
+        .turn(
+            turn_request(suite.config.fixture, "usage").unwrap(),
+            &mut sink,
+        )
+        .await;
+    let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+    let outcome = match outcome {
+        Ok(outcome) if outcome.stop == StopReason::EndTurn => outcome,
+        Ok(outcome) => {
+            return Err(contract_error(
+                Refusal::ProtocolError,
+                format!("stop={:?}", outcome.stop),
+            ));
+        }
+        Err(error) => {
+            return Err(contract_error(
+                error.code,
+                format!("turn={}", error.code.as_str()),
+            ));
+        }
+    };
+    let Some(usage) = outcome.usage else {
+        return Err(contract_error(Refusal::ProtocolError, "usage_missing=true"));
+    };
+    let matches = match suite.config.fixture {
+        FixtureKind::Acp => {
+            usage.input_tokens == 0
+                && usage.output_tokens == 0
+                && usage.context_window_used == Some(1200)
+                && usage.context_window_size == Some(8192)
+                && usage.cost_usd == Some(0.25)
+        }
+        FixtureKind::Claude => {
+            usage
+                == Usage {
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    cache_read_tokens: Some(40),
+                    cache_write_tokens: Some(10),
+                    reasoning_tokens: Some(5),
+                    cost_usd: Some(0.25),
+                    context_window_used: Some(100),
+                    context_window_size: Some(200_000),
+                }
+        }
+        FixtureKind::Codex => {
+            usage.input_tokens == 100
+                && usage.output_tokens == 20
+                && usage.cache_read_tokens == Some(40)
+                && usage.cache_write_tokens == Some(10)
+                && usage.reasoning_tokens == Some(5)
+                && usage.context_window_used == Some(120)
+                && usage.context_window_size == Some(200_000)
+        }
+        FixtureKind::OmpRpc => usage.input_tokens == 7 && usage.output_tokens == 13,
+        FixtureKind::PiRpc => usage.input_tokens == 10 && usage.output_tokens == 20,
+        _ => false,
+    };
+    if !matches {
+        return Err(contract_error(
+            Refusal::ProtocolError,
+            format!("usage_mismatch={usage:?}"),
+        ));
+    }
+    Ok((
+        CheckStatus::Pass,
+        vec![
+            format!("fixture={fixture}"),
+            "supported=true".to_owned(),
+            format!(
+                "usage=input:{},output:{},cache_read:{:?},cache_write:{:?},reasoning:{:?},cost:{:?},context:{:?}/{:?}",
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens,
+                usage.reasoning_tokens,
+                usage.cost_usd,
+                usage.context_window_used,
+                usage.context_window_size
+            ),
+        ],
+    ))
+}
+
+async fn contract_structured_tool_update(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    if matches!(
+        suite.config.fixture,
+        FixtureKind::OmpRpc | FixtureKind::OmpStructuredShot
+    ) {
+        return Ok((
+            CheckStatus::Skip {
+                reason: "driver does not emit tool call updates".to_owned(),
+            },
+            vec![format!("fixture={fixture}")],
+        ));
+    }
+    let temp =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    let session = open_fixture(suite, "rich", &temp, &[])
+        .await
+        .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+    let mut sink = RecordingSink::collector();
+    let outcome = session
+        .turn(
+            turn_request(suite.config.fixture, "tools").unwrap(),
+            &mut sink,
+        )
+        .await;
+    let frames = sink.frames();
+    let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+    if let Err(error) = outcome {
+        return Err(contract_error(
+            error.code,
+            format!("turn={}", error.code.as_str()),
+        ));
+    }
+    let updates: Vec<&TurnFrame> = frames
+        .iter()
+        .filter(|frame| matches!(frame, TurnFrame::ToolCallUpdate { .. }))
+        .collect();
+    let structured = match suite.config.fixture {
+        FixtureKind::Acp => {
+            frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    TurnFrame::ToolCallUpdate {
+                        id,
+                        output,
+                        status: Some(ToolCallStatus::Completed),
+                        is_error: Some(false),
+                        exit_code: Some(0),
+                        diff: Some(diff),
+                    } if id == "call-1"
+                        && output == r#"{"exitCode":0}"#
+                        && diff.contains("-old line")
+                        && diff.contains("+new line")
+                )
+            }) && frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    TurnFrame::ToolCallUpdate {
+                        id,
+                        output,
+                        status: Some(ToolCallStatus::Failed),
+                        is_error: Some(true),
+                        exit_code: None,
+                        ..
+                    } if id == "call-2" && output == "term-1"
+                )
+            })
+        }
+        FixtureKind::Claude => {
+            frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    TurnFrame::ToolCallUpdate {
+                        id,
+                        output,
+                        status: Some(ToolCallStatus::Completed),
+                        is_error: Some(false),
+                        ..
+                    } if id == "mcp-1" && output == "mcp-ok"
+                )
+            }) && frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    TurnFrame::ToolCallUpdate {
+                        id,
+                        output,
+                        status: Some(ToolCallStatus::Failed),
+                        is_error: Some(true),
+                        ..
+                    } if id == "toolu_1" && output == "failed"
+                )
+            })
+        }
+        FixtureKind::Codex => {
+            frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    TurnFrame::ToolCallUpdate {
+                        id,
+                        output,
+                        status: Some(ToolCallStatus::Completed),
+                        is_error: Some(false),
+                        exit_code: Some(0),
+                        ..
+                    } if id == "cmd-1" && output == "done"
+                )
+            }) && frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    TurnFrame::ToolCallUpdate {
+                        id,
+                        output,
+                        status: Some(ToolCallStatus::Failed),
+                        is_error: Some(true),
+                        exit_code: Some(2),
+                        ..
+                    } if id == "cmd-2" && output == "boom"
+                )
+            })
+        }
+        FixtureKind::Dsh => {
+            frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    TurnFrame::ToolCallUpdate {
+                        id,
+                        output,
+                        status: Some(ToolCallStatus::Completed),
+                        is_error: Some(false),
+                        ..
+                    } if id == "tool-ok" && output == "done"
+                )
+            }) && frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    TurnFrame::ToolCallUpdate {
+                        id,
+                        output,
+                        status: Some(ToolCallStatus::Failed),
+                        is_error: Some(true),
+                        ..
+                    } if id == "tool-bad" && output == "boom"
+                )
+            })
+        }
+        FixtureKind::PiRpc => {
+            frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    TurnFrame::ToolCallUpdate {
+                        id,
+                        output,
+                        status: Some(ToolCallStatus::Completed),
+                        is_error: Some(false),
+                        ..
+                    } if id == "call-1" && output == "done"
+                )
+            }) && frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    TurnFrame::ToolCallUpdate {
+                        id,
+                        output,
+                        status: Some(ToolCallStatus::Failed),
+                        is_error: Some(true),
+                        ..
+                    } if id == "call-2" && output == "boom"
+                )
+            })
+        }
+        _ => false,
+    };
+    if !structured {
+        return Err(contract_error(
+            Refusal::ProtocolError,
+            format!("structured_tool_updates=false; frames={frames:?}"),
+        ));
+    }
+    Ok((
+        CheckStatus::Pass,
+        vec![
+            format!("fixture={fixture}"),
+            "supported=true".to_owned(),
+            format!("tool_call_updates={}", updates.len()),
+            "structured=true".to_owned(),
+        ],
+    ))
+}
+
+async fn contract_model_catalog(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    let source = match suite.config.fixture {
+        FixtureKind::Codex => Some(CatalogSource::CodexModelList),
+        FixtureKind::Dsh => Some(CatalogSource::DshDumpConfig),
+        FixtureKind::OmpRpc => Some(CatalogSource::OmpRpcAvailableModels),
+        FixtureKind::PiRpc => Some(CatalogSource::PiRpcAvailableModels),
+        _ => None,
+    };
+    let Some(source) = source else {
+        let temp =
+            tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+        let (runtime, registry) = build_runtime(suite, "basic", &temp, &[])
+            .map_err(|code| contract_error(code, "runtime=failed"))?;
+        return match suite.driver.list_models(&runtime, &registry).await {
+            Err(error) if error.code == Refusal::Unsupported => Ok((
+                CheckStatus::Pass,
+                vec![
+                    format!("fixture={fixture}"),
+                    "supported=false".to_owned(),
+                    "refusal=UNSUPPORTED".to_owned(),
+                ],
+            )),
+            Err(error) => Err(contract_error(
+                error.code,
+                format!("unexpected_refusal={}", error.code.as_str()),
+            )),
+            Ok(catalog) => Err(contract_error(
+                Refusal::ProtocolError,
+                format!(
+                    "catalog_unexpectedly_listed={} providers",
+                    catalog.providers.len()
+                ),
+            )),
+        };
+    };
+    let temp =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    let plan = if matches!(suite.config.fixture, FixtureKind::Codex) {
+        "catalog"
+    } else {
+        "basic"
+    };
+    let (runtime, registry) = build_runtime_catalog(suite, plan, &temp, &[], Some(source))
+        .map_err(|code| contract_error(code, format!("runtime={}", code.as_str())))?;
+    match suite.driver.list_models(&runtime, &registry).await {
+        Ok(catalog) if catalog.source == source => {
+            let provider_count = catalog.providers.len();
+            let model_count: usize = catalog
+                .providers
+                .iter()
+                .map(|provider| provider.models.len())
+                .sum();
+            if provider_count == 0 || model_count == 0 {
+                return Err(contract_error(
+                    Refusal::ProtocolError,
+                    format!("catalog_empty=true; providers={provider_count}; models={model_count}"),
+                ));
+            }
+            Ok((
+                CheckStatus::Pass,
+                vec![
+                    format!("fixture={fixture}"),
+                    "supported=true".to_owned(),
+                    format!("source={}", source.as_str()),
+                    format!("providers={provider_count}"),
+                    format!("models={model_count}"),
+                ],
+            ))
+        }
+        Ok(catalog) => Err(contract_error(
+            Refusal::ProtocolError,
+            format!("catalog_source_mismatch={}", catalog.source.as_str()),
+        )),
+        Err(error) => Err(contract_error(
+            error.code,
+            format!("catalog_error={}", error.code.as_str()),
+        )),
+    }
+}
+
+async fn contract_refusal_prompt_dispatched(
+    suite: &Suite,
+) -> Result<(CheckStatus, Vec<String>), (Refusal, Vec<String>)> {
+    let fixture = fixture_name(suite.config.fixture);
+    let expected_post = match suite.config.fixture {
+        FixtureKind::Acp | FixtureKind::Claude | FixtureKind::Codex | FixtureKind::OmpRpc => {
+            Refusal::RateLimited
+        }
+        _ => Refusal::ProtocolError,
+    };
+    let temp =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    let session = open_fixture(suite, "prompt-error", &temp, &[])
+        .await
+        .map_err(|code| contract_error(code, format!("open={}", code.as_str())))?;
+    let mut sink = RecordingSink::collector();
+    let request = turn_request(suite.config.fixture, "limited").unwrap();
+    let post = timeout(
+        first_frame_bound(&suite.config),
+        session.turn(request, &mut sink),
+    )
+    .await;
+    let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+    let post = match post {
+        Ok(Err(error)) => error,
+        Ok(Ok(_)) => {
+            return Err(contract_error(
+                Refusal::ProtocolError,
+                "post_prompt_unexpectedly_completed=true",
+            ));
+        }
+        Err(_) => {
+            return Err(contract_error(
+                Refusal::Timeout,
+                "post_prompt_outer_timeout=true",
+            ));
+        }
+    };
+    if post.code != expected_post || !post.prompt_dispatched {
+        return Err(contract_error(
+            Refusal::ProtocolError,
+            format!(
+                "post_prompt_code={}; expected={}; dispatched={}",
+                post.code.as_str(),
+                expected_post.as_str(),
+                post.prompt_dispatched
+            ),
+        ));
+    }
+    let pre_temp =
+        tempfile::tempdir().map_err(|_| contract_error(Refusal::Internal, "tempdir=failed"))?;
+    let pre_session = open_fixture_profile(
+        suite,
+        "basic",
+        &pre_temp,
+        contract_profile(suite),
+        |options| options,
+    )
+    .await
+    .map_err(|code| contract_error(code, format!("pre_open={}", code.as_str())))?;
+    let pre_request = match suite.config.fixture {
+        FixtureKind::Claude | FixtureKind::Codex => {
+            TurnRequest::multimodal([ContentBlock::file_ref("notes.txt", None)])
+        }
+        FixtureKind::OmpStructuredShot => TurnRequest::agentic("unsupported"),
+        _ => TurnRequest::StructuredShot(StructuredShotTask::new(
+            "unsupported".to_owned(),
+            json!({"type": "object"}),
+        )),
+    };
+    let mut pre_sink = RecordingSink::collector();
+    let pre = pre_session.turn(pre_request, &mut pre_sink).await;
+    let pre_prompts = prompt_count(&pre_temp);
+    let _ = close_session(pre_session.as_ref(), close_bound(&suite.config)).await;
+    let pre = match pre {
+        Err(error) if error.code == Refusal::Unsupported => error,
+        Err(error) => {
+            return Err(contract_error(
+                error.code,
+                format!("pre_prompt_refusal={}", error.code.as_str()),
+            ));
+        }
+        Ok(_) => {
+            return Err(contract_error(
+                Refusal::ProtocolError,
+                "pre_prompt_unexpectedly_admitted=true",
+            ));
+        }
+    };
+    if pre.prompt_dispatched || pre_prompts != 0 {
+        return Err(contract_error(
+            Refusal::ProtocolError,
+            format!(
+                "pre_prompt_dispatched={}; prompt_writes={pre_prompts}",
+                pre.prompt_dispatched
+            ),
+        ));
+    }
+    Ok((
+        CheckStatus::Pass,
+        vec![
+            format!("fixture={fixture}"),
+            format!("post_prompt_code={}", post.code.as_str()),
+            format!(
+                "post_prompt_recovery={}",
+                post.code.recovery_class().as_str()
+            ),
+            "post_prompt_dispatched=true".to_owned(),
+            format!("pre_prompt_code={}", pre.code.as_str()),
+            "pre_prompt_dispatched=false".to_owned(),
+            "pre_prompt_writes=0".to_owned(),
+        ],
+    ))
 }
 
 #[cfg(test)]

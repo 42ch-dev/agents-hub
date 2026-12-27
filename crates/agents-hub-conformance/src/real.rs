@@ -1742,7 +1742,6 @@ fn proof_evidence(proof: &ReclaimProofReport) -> Vec<String> {
     let cleanup = match proof.cleanup {
         crate::CleanupReport::Done => "done",
         crate::CleanupReport::Failed => "failed",
-        crate::CleanupReport::Skipped => "skipped",
         crate::CleanupReport::NotNeeded => "not_needed",
     };
     vec![
