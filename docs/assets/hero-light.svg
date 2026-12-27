@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400" role="img" aria-labelledby="hl-title hl-desc">
+  <title id="hl-title">agents-hub architecture overview (light theme)</title>
+  <desc id="hl-desc">Dual-surface architecture diagram showing Rust and native shell callers connecting over typed sessions into the agents-hub kernel (Pure-Rust Discovery, Typed Capabilities, Streaming &amp; HITL, Proven Reclaim) and supervising local coding-agent harnesses over stdio.</desc>
+  <defs>
+    <linearGradient id="hl-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
+    </linearGradient>
+    <linearGradient id="hl-accent-bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0f766e"/>
+      <stop offset="55%" stop-color="#0d9488"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <pattern id="hl-dots" x="0" y="0" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#94a3b8" fill-opacity="0.22"/>
+    </pattern>
+    <clipPath id="hl-frame-clip">
+      <rect x="8" y="8" width="1184" height="384" rx="16"/>
+    </clipPath>
+    <clipPath id="hl-kernel-clip">
+      <rect x="348" y="118" width="484" height="218" rx="12"/>
+    </clipPath>
+    <marker id="hl-arrow-teal" viewBox="0 0 10 10" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0f766e"/>
+    </marker>
+    <filter id="hl-panel-shadow" x="-5%" y="-5%" width="110%" height="118%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.05"/>
+    </filter>
+  </defs>
+
+  <!-- Outer frame + subtle dot grid -->
+  <g clip-path="url(#hl-frame-clip)">
+    <rect x="8" y="8" width="1184" height="384" fill="url(#hl-bg)"/>
+    <rect x="8" y="8" width="1184" height="384" fill="url(#hl-dots)"/>
+    <rect x="8" y="8" width="1184" height="3" fill="url(#hl-accent-bar)" fill-opacity="0.85"/>
+  </g>
+  <rect x="8" y="8" width="1184" height="384" rx="16" fill="none" stroke="#cbd5e1" stroke-width="1"/>
+
+  <!-- Header Area (y=32..96) -->
+  <g id="hl-header">
+    <!-- Logo mark: geometric node-hub emblem (36x36) -->
+    <rect x="36" y="34" width="36" height="36" rx="9" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.5"/>
+    <line x1="54" y1="52" x2="45" y2="43" stroke="#0f766e" stroke-width="1.6" stroke-linecap="round"/>
+    <line x1="54" y1="52" x2="63" y2="43" stroke="#1d4ed8" stroke-width="1.6" stroke-linecap="round"/>
+    <line x1="54" y1="52" x2="45" y2="61" stroke="#0f766e" stroke-width="1.6" stroke-linecap="round"/>
+    <line x1="54" y1="52" x2="63" y2="61" stroke="#0f766e" stroke-width="1.6" stroke-linecap="round"/>
+    <circle cx="45" cy="43" r="2.6" fill="#0f766e"/>
+    <circle cx="63" cy="43" r="2.6" fill="#1d4ed8"/>
+    <circle cx="45" cy="61" r="2.6" fill="#0f766e"/>
+    <circle cx="63" cy="61" r="2.6" fill="#0f766e"/>
+    <circle cx="54" cy="52" r="4.2" fill="#0f766e" stroke="#f0fdfa" stroke-width="1.5"/>
+
+    <!-- Wordmark + Subtitle -->
+    <text x="86" y="62" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="32" font-weight="700" letter-spacing="-0.03em" fill="#0f172a">agents-hub</text>
+    <text x="86" y="88" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="400" fill="#334155">Capability-typed local kernel for headless coding-agent harnesses</text>
+
+    <!-- Right-aligned mono pill badge -->
+    <rect x="876" y="38" width="288" height="28" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+    <circle cx="893" cy="52" r="3" fill="#0f766e"/>
+    <text x="1026" y="56" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#334155">Rust Kernel &#xB7; Native Shell Boundary</text>
+  </g>
+
+  <!-- Column 1: CALLER SURFACE (x=36..254, w=218, y=118..336, h=218) -->
+  <g id="hl-col-caller">
+    <rect x="36" y="118" width="218" height="218" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1" filter="url(#hl-panel-shadow)"/>
+    <text x="52" y="140" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.08em" fill="#475569">CALLER SURFACE</text>
+
+    <!-- Card 1: Rust App / Service -->
+    <rect x="50" y="154" width="190" height="62" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <rect x="57" y="166" width="3" height="38" rx="1.5" fill="#0f766e"/>
+    <text x="69" y="180" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a">Rust App / Service</text>
+    <text x="69" y="199" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#475569">agents-hub crate</text>
+
+    <!-- Card 2: Native Shell App -->
+    <rect x="50" y="228" width="190" height="62" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <rect x="57" y="240" width="3" height="38" rx="1.5" fill="#1d4ed8"/>
+    <text x="69" y="254" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#0f172a">Native Shell App</text>
+    <text x="69" y="273" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#475569">agents-hub-nshm &#xB7; opaque</text>
+
+    <!-- Footer pill -->
+    <rect x="50" y="302" width="190" height="22" rx="6" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="145" y="316.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#475569">caller env &#xB7; zero secrets</text>
+  </g>
+
+  <!-- Arrow 1: Caller -> Kernel (x=254..348, corridor=94px) -->
+  <g id="hl-edge-1">
+    <circle cx="254" cy="227" r="3" fill="#ffffff" stroke="#0f766e" stroke-width="1.5"/>
+    <line x1="257" y1="227" x2="345" y2="227" stroke="#0f766e" stroke-width="1.75" marker-end="url(#hl-arrow-teal)"/>
+    <text x="301" y="213" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#0f766e">typed session</text>
+  </g>
+
+  <!-- Column 2: agents-hub kernel (x=348..832, w=484, y=118..336, h=218) -->
+  <g id="hl-col-kernel">
+    <rect x="348" y="118" width="484" height="218" rx="12" fill="#ffffff" stroke="#0f766e" stroke-width="1.5" filter="url(#hl-panel-shadow)"/>
+    <g clip-path="url(#hl-kernel-clip)">
+      <rect x="348" y="118" width="484" height="4" fill="url(#hl-accent-bar)"/>
+    </g>
+    <circle cx="372" cy="138" r="3.5" fill="#0f766e"/>
+    <text x="383" y="141.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#0f766e">agents-hub kernel</text>
+
+    <!-- Pillar 1: Pure-Rust Discovery -->
+    <rect x="366" y="154" width="216" height="64" rx="8" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+    <text x="380" y="180" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Pure-Rust Discovery</text>
+    <text x="380" y="201" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#334155">PATH scan &#xB7; trust chain</text>
+    <!-- Radar/node glyph -->
+    <g stroke="#0f766e" stroke-width="1.3" fill="none" stroke-opacity="0.75">
+      <circle cx="561" cy="173" r="6"/>
+      <circle cx="561" cy="173" r="2" fill="#0f766e"/>
+      <line x1="565.5" y1="177.5" x2="569" y2="181" stroke-linecap="round"/>
+    </g>
+
+    <!-- Pillar 2: Typed Capabilities -->
+    <rect x="598" y="154" width="216" height="64" rx="8" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+    <text x="612" y="180" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Typed Capabilities</text>
+    <text x="612" y="201" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#334155">profiles &#xB7; models &#xB7; probe</text>
+    <!-- Grid glyph -->
+    <g stroke="#0f766e" stroke-width="1.3" fill="none" stroke-opacity="0.75">
+      <rect x="787" y="167" width="5.5" height="5.5" rx="1"/>
+      <rect x="795" y="167" width="5.5" height="5.5" rx="1"/>
+      <rect x="787" y="175" width="5.5" height="5.5" rx="1"/>
+      <rect x="795" y="175" width="5.5" height="5.5" rx="1" fill="#0f766e" fill-opacity="0.25"/>
+    </g>
+
+    <!-- Pillar 3: Streaming & HITL -->
+    <rect x="366" y="230" width="216" height="64" rx="8" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+    <text x="380" y="256" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Streaming &amp; HITL</text>
+    <text x="380" y="277" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#334155">ordered frames &#xB7; approvals</text>
+    <!-- Stream glyph -->
+    <g stroke="#0f766e" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.75">
+      <polyline points="553,252 556.5,252 559,246 562,257 564.5,252 568,252"/>
+    </g>
+
+    <!-- Pillar 4: Proven Reclaim -->
+    <rect x="598" y="230" width="216" height="64" rx="8" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+    <text x="612" y="256" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Proven Reclaim</text>
+    <text x="612" y="277" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#334155">process tree &#xB7; ReclaimProof</text>
+    <!-- Shield check glyph -->
+    <g stroke="#0f766e" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.75">
+      <path d="M 793.5 244 L 800 246.6 V 251.5 C 800 255.2 797.2 258 793.5 259.2 C 789.8 258 787 255.2 787 251.5 V 246.6 Z"/>
+      <polyline points="790.7,251.7 792.7,253.7 796.5,249.6"/>
+    </g>
+
+    <!-- Bottom pill strip -->
+    <rect x="366" y="302" width="448" height="22" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="590" y="316.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10" font-weight="600" fill="#0f766e">Profiles: agentic &#xB7; pure_reasoning &#xB7; structured_shot</text>
+  </g>
+
+  <!-- Arrow 2: Kernel -> Harnesses (x=832..926, corridor=94px) -->
+  <g id="hl-edge-2">
+    <circle cx="832" cy="227" r="3" fill="#ffffff" stroke="#0f766e" stroke-width="1.5"/>
+    <line x1="835" y1="227" x2="923" y2="227" stroke="#0f766e" stroke-width="1.75" marker-end="url(#hl-arrow-teal)"/>
+    <text x="879" y="213" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#0f766e">supervised stdio</text>
+  </g>
+
+  <!-- Column 3: LOCAL HARNESSES (x=926..1164, w=238, y=118..336, h=218) -->
+  <g id="hl-col-harnesses">
+    <rect x="926" y="118" width="238" height="218" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1" filter="url(#hl-panel-shadow)"/>
+    <text x="942" y="140" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="700" letter-spacing="0.08em" fill="#475569">LOCAL HARNESSES</text>
+
+    <!-- Row 1 -->
+    <rect x="940" y="154" width="100" height="40" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="990" y="171" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#0f172a">claude</text>
+    <text x="990" y="185" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="8.8" fill="#475569">native_sdk</text>
+
+    <rect x="1050" y="154" width="100" height="40" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="1100" y="171" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#0f172a">codex</text>
+    <text x="1100" y="185" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="8.8" fill="#475569">native_sdk</text>
+
+    <!-- Row 2 -->
+    <rect x="940" y="203" width="100" height="40" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="990" y="220" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#0f172a">omp</text>
+    <text x="990" y="234" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="8.8" fill="#475569">rpc &#xB7; headless</text>
+
+    <rect x="1050" y="203" width="100" height="40" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="1100" y="220" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#0f172a">dsh</text>
+    <text x="1100" y="234" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="8.8" fill="#475569">sdk &#xB7; acp</text>
+
+    <!-- Row 3 -->
+    <rect x="940" y="252" width="100" height="40" rx="7" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="990" y="269" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#0f172a">pi</text>
+    <text x="990" y="283" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="8.8" fill="#475569">pi-rpc</text>
+
+    <rect x="1050" y="252" width="100" height="40" rx="7" fill="#eff6ff" stroke="#93c5fd" stroke-width="1"/>
+    <text x="1100" y="269" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#1d4ed8">ACP</text>
+    <text x="1100" y="283" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="8.8" fill="#1e40af">23 hosts</text>
+
+    <!-- Footer caption -->
+    <rect x="940" y="302" width="210" height="22" rx="6" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="1045" y="316.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="500" fill="#475569">26 manifest hosts &#xB7; 7 drivers</text>
+  </g>
+
+  <!-- Bottom Footer Strip (y=356..376) -->
+  <g id="hl-footer">
+    <text x="600" y="369" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="500" letter-spacing="0.015em" fill="#475569">Pure-Rust Discovery  &#xB7;  Fail-Closed Permissions  &#xB7;  Zero Kernel Secrets  &#xB7;  Apache-2.0</text>
+  </g>
+</svg>
