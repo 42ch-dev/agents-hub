@@ -53,7 +53,7 @@ jobs:
             mkdir -p "$target_dir"
           fi
           printf 'CARGO_TARGET_DIR=%s\n' "$target_dir" >> "$GITHUB_ENV"
-          if cargo nextest --version 2>/dev/null | head -n1 | grep -qx 'cargo-nextest 0.9.152'; then
+          if cargo nextest --version 2>/dev/null | grep -qx 'release: 0.9.152'; then
             echo "nextest_ready=true" >> "$GITHUB_OUTPUT"
           else
             echo "nextest_ready=false" >> "$GITHUB_OUTPUT"
