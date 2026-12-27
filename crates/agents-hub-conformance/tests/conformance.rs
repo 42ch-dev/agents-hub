@@ -751,7 +751,7 @@ fn real_binary_exits_nonzero_for_enabled_tier2_request() {
     assert_eq!(report.status, RealStatus::Unsupported);
 }
 
-#[cfg(feature = "real-binaries")]
+#[cfg(all(unix, feature = "real-binaries"))]
 #[tokio::test]
 async fn local_acp_process_probe_and_reclaim_pass() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
