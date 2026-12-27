@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-27
+
+### Documentation
+
+- Add light/dark SVG hero banners, dynamic badges, and developer-first README/docs polish ([#104](https://github.com/42ch-dev/agents-hub/pull/104))
+
+### Workbench and examples
+
+- **conformance:** Close CI blind spots, cover v0.4-v0.5 contracts and verify live omp bindings ([#102](https://github.com/42ch-dev/agents-hub/pull/102))
+- **workbench,docs:** Adopt capability flags, upgrade examples and slim public docs ([#103](https://github.com/42ch-dev/agents-hub/pull/103))
+
+### agents-hub
+
+- **agents-hub:** Repair HITL, refusal, async TurnStream and cancel-safe drivers ([#100](https://github.com/42ch-dev/agents-hub/pull/100))
+
+### agents-hub-nshm
+
+- **agents-hub-nshm:** Align capability parity, approval bridge and dev approval passthrough ([#101](https://github.com/42ch-dev/agents-hub/pull/101))
+- **nshm:** Restore RefusalProbe v0.5.0 shape ([#106](https://github.com/42ch-dev/agents-hub/pull/106))
+
 ## [0.5.0] - 2026-12-27
 
 ### Breaking
