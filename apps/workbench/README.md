@@ -197,8 +197,13 @@ Unless `sending()` is true, an open session whose active binding has
 `supportsSetModel === true` also calls `session.setModel(...)`: `{ provider, modelId }`
 when `supportsModelProvider` is true and the effective provider (model `provider`
 first, then `effectiveConsent().provider`, trimmed) is non-blank and not
-`"host_managed"`, otherwise `{ modelId }`. This is driven by the projected capability
-flags rather than driver names, so `codex` sessions with `supportsSetModel === true`
+`"host_managed"`, otherwise `{ modelId }`. Provider-less switches are attempted live
+for capability-flag bindings that accept them (`codex`, ACP); when a
+`supportsModelProvider` driver refuses a provider-less `setModel` with an
+`INVALID_INPUT` refusal about a required provider (for example `pi-rpc`), the click
+keeps only the override and no `turnRefusal` is shown. Other `setModel` refusals are
+surfaced as `turnRefusal`. This is driven by the projected capability flags rather
+than driver names, so `codex` sessions with `supportsSetModel === true`
 switch models too. For `supportsSetModel !== true` bindings on an open session the
 advertised model buttons are disabled and only pre-session clicks fill the override.
 A successful `setModel` updates the observed current model and clears `turnRefusal`.

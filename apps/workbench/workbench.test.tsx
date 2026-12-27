@@ -5650,7 +5650,7 @@ test("track4 session_advertised skips fake refusal and preserves/selects models 
   const other: RuntimeView = { handle: "rt_000000000000000000000000000000c4", entry: "codex" };
   const m1 = makeModel({ modelId: "adv-1" });
   const m2 = makeModel({ modelId: "adv-2" });
-  const setModelCalls: string[] = [];
+  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
   let listModelsCalls = 0;
   const discovery: DiscoveryView = {
     runtimes: [runtime, other],
@@ -5693,7 +5693,7 @@ test("track4 session_advertised skips fake refusal and preserves/selects models 
         advertisedModels: async () => [m1, m2],
         currentModel: async () => m1,
         setModel: async (selection) => {
-          setModelCalls.push(selection.modelId);
+          setModelCalls.push(selection);
         },
         close: async () => RECLAIM_PROOF,
       }),
@@ -5704,13 +5704,12 @@ test("track4 session_advertised skips fake refusal and preserves/selects models 
   expect(listModelsCalls).toBe(0);
   expect(store.catalogRefusal()).toBe(null);
 
-  store.consent.set({ ...store.consent(), provider: "kimi" });
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
   await settle(16);
   expect(store.sessionAdvertisedModels().map((m) => m.modelId)).toEqual(["adv-1", "adv-2"]);
   await store.selectAdvertisedModel(m2);
-  expect(setModelCalls).toEqual(["adv-2"]);
+  expect(setModelCalls).toEqual([{ modelId: "adv-2" }]);
   expect(store.sessionCurrentModel()?.modelId).toBe("adv-2");
 
   await store.closeSession();
@@ -5720,7 +5719,7 @@ test("track4 session_advertised skips fake refusal and preserves/selects models 
 
   await store.selectAdvertisedModel(m1);
   expect(store.effectiveConsent().modelId).toBe("adv-1");
-  expect(setModelCalls).toEqual(["adv-2"]);
+  expect(setModelCalls).toEqual([{ modelId: "adv-2" }]);
 
   store.selectRuntime(other, "real");
   expect(store.sessionAdvertisedModels()).toEqual([]);
@@ -5823,7 +5822,7 @@ test("track4 advertised click fills override on closed click, ACP setModel succe
   store.dispose();
 });
 
-test("track4 pi_rpc advertised click skips provider-less setModel and forwards explicit provider", async () => {
+test("track4 pi_rpc advertised click falls back cleanly on provider-less refusal and forwards explicit provider", async () => {
   const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c7", entry: "pi" };
   const m1 = makeModel({ modelId: "pi-model-1" });
   const m2 = makeModel({ modelId: "pi-model-2" });
@@ -5860,6 +5859,9 @@ test("track4 pi_rpc advertised click skips provider-less setModel and forwards e
         currentModel: async () => m1,
         setModel: async (selection) => {
           setModelCalls.push(selection);
+          if (selection.provider == null || selection.provider.trim() === "") {
+            throw { code: "INVALID_INPUT", message: "pi RPC set_model requires an explicit provider", promptDispatched: false };
+          }
         },
         close: async () => RECLAIM_PROOF,
       }),
@@ -5879,22 +5881,31 @@ test("track4 pi_rpc advertised click skips provider-less setModel and forwards e
   setProvider("");
   await store.selectAdvertisedModel(m2);
   expect(store.override()?.modelId).toBe(m2.modelId);
-  expect(setModelCalls).toEqual([]);
+  expect(setModelCalls).toEqual([{ modelId: m2.modelId }]);
+  expect(store.turnRefusal()).toBe(null);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
 
   setProvider("   ");
   await store.selectAdvertisedModel(m2);
   expect(store.override()?.modelId).toBe(m2.modelId);
-  expect(setModelCalls).toEqual([]);
+  expect(setModelCalls).toEqual([{ modelId: m2.modelId }, { modelId: m2.modelId }]);
+  expect(store.turnRefusal()).toBe(null);
 
   setProvider("host_managed");
   await store.selectAdvertisedModel(m2);
   expect(store.override()?.modelId).toBe(m2.modelId);
-  expect(setModelCalls).toEqual([]);
+  expect(setModelCalls).toEqual([{ modelId: m2.modelId }, { modelId: m2.modelId }, { modelId: m2.modelId }]);
+  expect(store.turnRefusal()).toBe(null);
   expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
 
   setProvider("  openai  ");
   await store.selectAdvertisedModel(m2);
-  expect(setModelCalls).toEqual([{ provider: "openai", modelId: m2.modelId }]);
+  expect(setModelCalls).toEqual([
+    { modelId: m2.modelId },
+    { modelId: m2.modelId },
+    { modelId: m2.modelId },
+    { provider: "openai", modelId: m2.modelId },
+  ]);
   expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
   expect(store.turnRefusal()).toBe(null);
 
@@ -6913,6 +6924,7 @@ test("AC-1 codex and non-hardcoded drivers switch models by supportsSetModel and
   const m1 = makeModel({ modelId: "codex-m1" });
   const m2 = makeModel({ modelId: "codex-m2", provider: "openai" });
   const m3 = makeModel({ modelId: "codex-m3" });
+  const mBad = makeModel({ modelId: "codex-bad" });
   const calls: { modelId: string; provider?: string | null }[] = [];
   const discovery: DiscoveryView = {
     ...readyDiscovery(runtime),
@@ -6935,10 +6947,13 @@ test("AC-1 codex and non-hardcoded drivers switch models by supportsSetModel and
     fakeHub(discovery, {
       openSession: async () => ({
         turn: async () => ({ stop: { reason: "end_turn" } }),
-        advertisedModels: async () => [m1, m2, m3],
+        advertisedModels: async () => [m1, m2, m3, mBad],
         currentModel: async () => m1,
         setModel: async (selection) => {
           calls.push(selection);
+          if (selection.modelId === mBad.modelId) {
+            throw { code: "INVALID_INPUT", message: "unsafe model id", promptDispatched: false };
+          }
         },
         close: async () => RECLAIM_PROOF,
       }),
@@ -6961,12 +6976,32 @@ test("AC-1 codex and non-hardcoded drivers switch models by supportsSetModel and
 
   store.consent.set({ ...store.consent(), provider: "host_managed" });
   store.override.set(null);
+  await store.selectAdvertisedModel(m1);
+  expect(calls).toEqual([
+    { provider: "openai", modelId: "codex-m2" },
+    { provider: "openai", modelId: "codex-m3" },
+    { modelId: "codex-m1" },
+  ]);
+  expect(store.override()?.modelId).toBe("codex-m1");
+  expect(store.sessionCurrentModel()?.modelId).toBe("codex-m1");
+  expect(store.turnRefusal()).toBe(null);
+
+  store.consent.set({ ...store.consent(), provider: "" });
+  store.override.set(null);
   await store.selectAdvertisedModel(m3);
   expect(calls).toEqual([
     { provider: "openai", modelId: "codex-m2" },
     { provider: "openai", modelId: "codex-m3" },
+    { modelId: "codex-m1" },
+    { modelId: "codex-m3" },
   ]);
-  expect(store.override()?.modelId).toBe("codex-m3");
+  expect(store.sessionCurrentModel()?.modelId).toBe("codex-m3");
+
+  await store.selectAdvertisedModel(mBad);
+  expect(store.override()?.modelId).toBe("codex-bad");
+  expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
+  expect(store.turnRefusal()?.message).toBe("unsafe model id");
+  expect(store.sessionCurrentModel()?.modelId).toBe("codex-m3");
   store.dispose();
 
   const gated = createStore(async () =>
@@ -7006,7 +7041,7 @@ test("AC-1 codex and non-hardcoded drivers switch models by supportsSetModel and
   await gated.openSession();
   await settle(16);
   await gated.selectAdvertisedModel(m2);
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(5);
   expect(gated.effectiveConsent().modelId).toBe("codex-m2");
   expect(gated.sessionCurrentModel()?.modelId).toBe("codex-m1");
   gated.dispose();

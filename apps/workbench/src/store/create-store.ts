@@ -400,12 +400,10 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const binding = sessionBinding() ?? consoleBinding();
     if (binding?.supportsSetModel !== true) return;
     const provider = (modelProvider || effective.provider).trim();
-    // Provider-requiring drivers refuse a provider-less setModel; keep the override only.
-    const modelSelection: Parameters<Session["setModel"]>[0] | null =
-      binding.supportsModelProvider === true
-        ? (provider !== "" && provider !== "host_managed" ? { provider, modelId: model.modelId } : null)
-        : { modelId: model.modelId };
-    if (modelSelection === null) return;
+    const namedProvider = provider !== "" && provider !== "host_managed";
+    const providerAware = binding.supportsModelProvider === true;
+    const modelSelection: Parameters<Session["setModel"]>[0] =
+      providerAware && namedProvider ? { provider, modelId: model.modelId } : { modelId: model.modelId };
     const activeSession = session;
     try {
       await activeSession.setModel(modelSelection);
@@ -413,7 +411,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         sessionCurrentModel.set(model); turnRefusal.set(null);
       }
     } catch (error) {
-      if (!disposed && session === activeSession) turnRefusal.set(toRefusal(error));
+      if (disposed || session !== activeSession) return;
+      const next = toRefusal(error);
+      // Drivers that require an explicit provider refuse a provider-less setModel about
+      // the provider; keep the override only instead of showing an error card.
+      if (providerAware && !namedProvider && next.code === "INVALID_INPUT"
+        && /require/i.test(next.message) && /provider/i.test(next.message)) return;
+      turnRefusal.set(next);
     }
   }
 
