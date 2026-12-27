@@ -467,9 +467,9 @@ export function Console(props: { store: WorkbenchStore }) {
               testID="instructions-input"
               value={store.instructions()}
               onChange={(event) => store.instructions.set(event.value)}
-              readonly={consoleDisabled() || store.consoleBinding()?.supportsInstructions !== true}
-              disabled={consoleDisabled() || store.consoleBinding()?.supportsInstructions !== true}
-              style={[styles.input, (consoleDisabled() || store.consoleBinding()?.supportsInstructions !== true) && styles.readOnlyInput]}
+              readonly={consoleDisabled()}
+              disabled={consoleDisabled()}
+              style={[styles.input, consoleDisabled() && styles.readOnlyInput]}
               disabledStyle={styles.disabledInput}
             />
           </>

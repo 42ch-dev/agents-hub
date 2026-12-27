@@ -396,7 +396,9 @@ sends its parsed JSON as `TurnRequestView.outputSchema` with session `timeoutMs:
 invalid JSON is refused client-side with `INVALID_INPUT` and `promptDispatched: false`
 before `session.turn` is called. `pure_reasoning` and `structured_shot` also show
 `id:instructions-input` (`store.instructions()`); non-blank trimmed text is sent as
-`TurnRequestView.instructions` and blank text omits it. The `tool_call_update` frame
+`TurnRequestView.instructions` and blank text omits it. This task-level input stays
+editable while console transitions are idle and is not gated by
+`supportsInstructions`, which covers only agentic `SessionOptions.instructions`. The `tool_call_update` frame
 row renders its output in `id:frame-detail` alongside structured `status`, `isError`,
 `exitCode`, and `diff` rows (`id:tool-update-status`, `id:tool-update-is-error`,
 `id:tool-update-exit-code`, `id:tool-update-diff`) whenever those fields are non-null.
@@ -451,9 +453,9 @@ When `TurnOutcomeView.usage` reports them, `id:outcome-usage-details` also rende
   The agentic controls follow the active binding's capability flags: the
   `sandbox-policy-*` buttons disable when `supportsSandboxPolicy !== true`, and
   `id:instructions` and `id:max-turns` disable (and become read-only) when
-  `supportsInstructions` or `supportsMaxTurns` is not `true` (`id:instructions-input`
-  for `pure_reasoning`/`structured_shot` likewise disables on
-  `supportsInstructions !== true`). Non-empty agentic attachments are refused with
+  `supportsInstructions` or `supportsMaxTurns` is not `true`. The task-level
+  `id:instructions-input` for `pure_reasoning`/`structured_shot` is gated only by
+  console transitions, not by `supportsInstructions`. Non-empty agentic attachments are refused with
   `INVALID_INPUT` (`console.multimodalUnsupported`) when the session binding's
   `supportsMultimodal !== true`.
 - **Approval timeout**: under the agentic controls, numeric `id:approval-timeout-ms`

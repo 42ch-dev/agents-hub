@@ -2,6 +2,8 @@
 
 This guide shows you how to run an agentic turn with `agents-hub` and then adapt discovery, profiles, permission modes, model selection, MCP servers, and custom ACP agents.
 
+To compile-check every Rust snippet in the public documentation, run `bash docs/check-rust-snippets.sh` from the repository root.
+
 ## Run your first agentic turn
 
 Install the crate with `cargo add agents-hub`, or declare `agents-hub = "<version>"` with the version on crates.io. The default `all-drivers` feature enables all built-in drivers. You also need `tokio` with the `macros` and `rt-multi-thread` features, Rust edition 2024, and MSRV `1.89` or newer. Log in to an installed harness before running this example, because each harness authenticates itself.

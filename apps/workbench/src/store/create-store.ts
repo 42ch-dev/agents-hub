@@ -400,9 +400,12 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const binding = sessionBinding() ?? consoleBinding();
     if (binding?.supportsSetModel !== true) return;
     const provider = (modelProvider || effective.provider).trim();
-    const modelSelection: Parameters<Session["setModel"]>[0] =
-      binding.supportsModelProvider === true && provider !== "" && provider !== "host_managed"
-        ? { provider, modelId: model.modelId } : { modelId: model.modelId };
+    // Provider-requiring drivers refuse a provider-less setModel; keep the override only.
+    const modelSelection: Parameters<Session["setModel"]>[0] | null =
+      binding.supportsModelProvider === true
+        ? (provider !== "" && provider !== "host_managed" ? { provider, modelId: model.modelId } : null)
+        : { modelId: model.modelId };
+    if (modelSelection === null) return;
     const activeSession = session;
     try {
       await activeSession.setModel(modelSelection);

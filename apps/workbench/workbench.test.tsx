@@ -5704,6 +5704,7 @@ test("track4 session_advertised skips fake refusal and preserves/selects models 
   expect(listModelsCalls).toBe(0);
   expect(store.catalogRefusal()).toBe(null);
 
+  store.consent.set({ ...store.consent(), provider: "kimi" });
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
   await settle(16);
@@ -5822,7 +5823,7 @@ test("track4 advertised click fills override on closed click, ACP setModel succe
   store.dispose();
 });
 
-test("track4 pi_rpc advertised click forwards explicit provider and modelId-only fallback by flags", async () => {
+test("track4 pi_rpc advertised click skips provider-less setModel and forwards explicit provider", async () => {
   const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c7", entry: "pi" };
   const m1 = makeModel({ modelId: "pi-model-1" });
   const m2 = makeModel({ modelId: "pi-model-2" });
@@ -5878,25 +5879,22 @@ test("track4 pi_rpc advertised click forwards explicit provider and modelId-only
   setProvider("");
   await store.selectAdvertisedModel(m2);
   expect(store.override()?.modelId).toBe(m2.modelId);
-  expect(setModelCalls).toEqual([{ modelId: m2.modelId }]);
+  expect(setModelCalls).toEqual([]);
 
   setProvider("   ");
   await store.selectAdvertisedModel(m2);
   expect(store.override()?.modelId).toBe(m2.modelId);
-  expect(setModelCalls).toEqual([{ modelId: m2.modelId }, { modelId: m2.modelId }]);
+  expect(setModelCalls).toEqual([]);
 
   setProvider("host_managed");
   await store.selectAdvertisedModel(m2);
-  expect(setModelCalls).toEqual([
-    { modelId: m2.modelId },
-    { modelId: m2.modelId },
-    { modelId: m2.modelId },
-  ]);
+  expect(store.override()?.modelId).toBe(m2.modelId);
+  expect(setModelCalls).toEqual([]);
+  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
 
   setProvider("  openai  ");
   await store.selectAdvertisedModel(m2);
-  expect(setModelCalls).toHaveLength(4);
-  expect(setModelCalls[3]).toEqual({ provider: "openai", modelId: m2.modelId });
+  expect(setModelCalls).toEqual([{ provider: "openai", modelId: m2.modelId }]);
   expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
   expect(store.turnRefusal()).toBe(null);
 
@@ -6162,6 +6160,25 @@ test("track4 UI renders schema/instructions inputs, promptDispatched, binding in
   expect(app.enabled("id:close-session")).toBe(true);
   await app.press("id:close-session");
   await app.waitFor("id:session-open-badge", { state: "gone", timeout: 20_000 });
+});
+
+test("omp task-level instructions stay editable for pure_reasoning and structured_shot bindings", async () => {
+  const app = await launchHarness("omp-probe");
+  await app.waitFor("id:runtime-omp", { timeout: 30_000 });
+  await app.waitUntil(() => app.enabled("id:profile-pure_reasoning"), { timeout: 15_000 });
+
+  await app.press("id:profile-pure_reasoning");
+  await app.waitFor("id:instructions-input", { timeout: 15_000 });
+  expect(app.enabled("id:instructions-input")).toBe(true);
+  await app.type("id:instructions-input", "Answer concisely");
+  expect(app.value("id:instructions-input")).toBe("Answer concisely");
+
+  await app.press("id:profile-structured_shot");
+  await app.waitFor("id:output-schema-input", { timeout: 15_000 });
+  expect(app.enabled("id:instructions-input")).toBe(true);
+  await app.clear("id:instructions-input");
+  await app.type("id:instructions-input", "Short JSON");
+  expect(app.value("id:instructions-input")).toBe("Short JSON");
 });
 
 test("track4 UI shows session_advertised tier, clickable preserved models and resets search", async () => {
@@ -6948,8 +6965,8 @@ test("AC-1 codex and non-hardcoded drivers switch models by supportsSetModel and
   expect(calls).toEqual([
     { provider: "openai", modelId: "codex-m2" },
     { provider: "openai", modelId: "codex-m3" },
-    { modelId: "codex-m3" },
   ]);
+  expect(store.override()?.modelId).toBe("codex-m3");
   store.dispose();
 
   const gated = createStore(async () =>
@@ -6989,7 +7006,7 @@ test("AC-1 codex and non-hardcoded drivers switch models by supportsSetModel and
   await gated.openSession();
   await settle(16);
   await gated.selectAdvertisedModel(m2);
-  expect(calls).toHaveLength(3);
+  expect(calls).toHaveLength(2);
   expect(gated.effectiveConsent().modelId).toBe("codex-m2");
   expect(gated.sessionCurrentModel()?.modelId).toBe("codex-m1");
   gated.dispose();
