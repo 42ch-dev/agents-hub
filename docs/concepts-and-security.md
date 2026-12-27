@@ -175,7 +175,7 @@ and `omp-structured-shot`, and `ProtocolUnsupported` for every other built-in dr
 
 - `supports_model_selection()` is `true` for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`; `omp-rpc` reports `false`.
 - `supports_model_provider()` is `true` for `acp`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`. A `Some(provider)` override requires it.
-- `supports_reasoning_effort()` is `true` for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`. `supports_service_tier()` is `true` for `codex` only. Unsupported overrides return `UNSUPPORTED`.
+- `supports_reasoning_effort()` is `true` for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`. `supports_service_tier()` is `true` for `codex` only. Unsupported overrides return `UNSUPPORTED`; values failing `safe_catalog_name` return `INVALID_INPUT`.
 - Both flags are exposed on `ProfileBindingAdaptation` and `ProfileBindingView` as `supports_reasoning_effort` / `supportsReasoningEffort` and `supports_service_tier` / `supportsServiceTier`.
 - Provider admission requires the target binding's `supports_model_provider()` (`supportsModelProvider`) and a `safe_catalog_name`-valid string (non-empty bounded ASCII token; no surrounding whitespace, path separators, `..`, `://`, or credential-like segments). Unsafe names return `INVALID_INPUT` and are never rewritten into aliases.
 - Catalog membership is not required: the driver adjudicates the requested model/provider pair. Pass a real provider ID (`ProviderInfo.kind == Real` / `ProviderView.kind == "real"`) when you have one.

@@ -23,7 +23,7 @@
 
 | 领域 | 契约说明 |
 |---|---|
-| 发现与能力 | 纯 Rust 扫描 `PATH` 并签发不透明运行时句柄，支持显式开启的登录 shell 探测（真实 `HOME`）、自定义 ACP agent 注册，以及脱敏失败原因（`probeFailedReasons`、`untrustedReasons`）。在发送模型提示词前完成握手探测，并通过 `host_auth_status_for_binding` 按绑定跟踪主机认证状态。 |
+| 发现与能力 | 纯 Rust 扫描 `PATH` 并签发不透明运行时句柄，支持显式开启的登录 shell 探测（真实 `HOME`）、自定义 ACP agent 注册，以及脱敏失败原因（`probeFailedReasons`、`untrustedReasons`）。无需发送模型提示词即可完成握手探测，并通过 `host_auth_status_for_binding` 按绑定跟踪主机认证状态。 |
 | Profile 与模型 | 支持有序多绑定宿主路由（`SessionOptions.binding` / `ContractView.binding`），覆盖 `agentic`、`pure_reasoning`（授权目标 + 8 步 fail-closed 前置检查）和 `structured_shot`（`omp-structured-shot`、`claude` 与 `codex` 支持可选 `instructions`）。提供 `inspect_profile*`、`probe_for*`、一次性 `run_once` / `runOnce`、分级模型目录（`catalog`、`default_only`、`session_advertised`、`unavailable`）、真实（`kind: "real"`）与 `host_managed` provider 区分、模型选择及可选 `reasoning_effort` / `service_tier`，以及会话内 `advertised_models` / `current_model` / `set_model`。 |
 | 流式输出与审批 | 按顺序输出 `text`、`thought`、`tool_call`、`tool_call_update`（可选 `status`、`isError`、`exitCode`、`diff`）、`status` 与 `plan` 帧，载荷原样透传，每 turn 显式 64 MiB 帧内存上限超限时返回 `PROTOCOL_ERROR`。支持交互式 HITL 审批（`PermissionMode::Interactive`、`ApprovalHandler` / `onApproval`）、多模态 `ContentBlock` / `attachments`（`text`、`image_base64`、`image_path`、`file_ref`）、回合中 `steer()`、`resumeToken()` / `resume`、`SandboxPolicy`、agentic `instructions` / `maxTurns` / `env`、MCP 注入（带 tag 的 `McpServerView` 联合）、富 `UsageView` 字段；`FrameSink` 覆盖闭包、`()`、`Vec<TurnFrame>` 与 `Mutex` / `Arc<Mutex<Vec<TurnFrame>>>`（不要求 `Sync`）。 |
 | 监督与回收 | 单一整体 turn 超时限制（`SessionOptions.timeout` / `timeoutMs`）、协作式取消、带 `ReclaimProof` 的进程树监督回收（含 `Cleanup::NotNeeded` / `"not_needed"`），以及针对未回收进程树的同步 `Drop` 强制清理。 |
