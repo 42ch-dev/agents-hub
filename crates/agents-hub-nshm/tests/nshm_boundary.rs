@@ -30,23 +30,17 @@ fn assert_refusal_redacted(
         if value.is_empty() {
             continue;
         }
-        assert!(
-            !message.contains(value),
-            "refusal leaked supplied value {value:?}: {message}"
-        );
+        assert!(!message.contains(value), "refusal leaked a supplied value");
     }
     if let Some(root) = root {
         let root = root.to_string_lossy();
         assert!(
             !message.contains(root.as_ref()),
-            "refusal leaked a host location: {message}"
+            "refusal leaked a host location"
         );
     }
     for word in FORBIDDEN_HOST_WORDS {
-        assert!(
-            !message.contains(word),
-            "refusal leaked forbidden term {word:?}: {message}"
-        );
+        assert!(!message.contains(word), "refusal leaked a forbidden term");
     }
 }
 
@@ -550,10 +544,7 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
     .collect();
     assert_eq!(constructed, converted);
     let debug = format!("{:?}", views);
-    assert!(
-        !debug.contains("secret"),
-        "view debug must stay key-only: {debug}"
-    );
+    assert!(!debug.contains("secret"), "view debug must stay key-only");
     let json = to_json(&views);
     assert_eq!(
         json[1]["headerEnvKeys"],
@@ -563,7 +554,7 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
     let serialized = json.to_string();
     assert!(
         !serialized.contains("headerValues") && !serialized.contains("headerEnvValues"),
-        "header values must never be part of the view: {serialized}"
+        "header values must never be part of the view"
     );
 }
 
@@ -605,11 +596,14 @@ fn contract_view_round_trips_v0_5_fields_with_redacted_env() {
         ]
     );
     let debug = format!("{contract:?}");
-    assert!(debug.contains("API_TOKEN"), "{debug}");
-    assert!(debug.contains("[redacted]"), "{debug}");
+    assert!(debug.contains("API_TOKEN"), "contract debug missed env key");
+    assert!(
+        debug.contains("[redacted]"),
+        "contract debug missed redaction"
+    );
     assert!(
         !debug.contains("super-secret-env-value"),
-        "contract debug leaked env value: {debug}"
+        "contract debug leaked env value"
     );
     let pairs: Vec<(String, String)> = env.into_iter().map(Into::into).collect();
     assert_eq!(
@@ -798,10 +792,7 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
     );
     let text = json.to_string();
     for word in FORBIDDEN_HOST_WORDS {
-        assert!(
-            !text.contains(word),
-            "runtime view leaked forbidden term {word:?}: {text}"
-        );
+        assert!(!text.contains(word), "runtime view leaked a forbidden term");
     }
     for value in [
         "ls",
@@ -813,7 +804,7 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
     ] {
         assert!(
             !text.contains(value),
-            "runtime view leaked supplied value {value:?}: {text}"
+            "runtime view leaked a supplied value"
         );
     }
     let mut conflicting = spec;
@@ -1099,10 +1090,7 @@ async fn register_acp_agent_fixture_round_trip() {
     );
     let text = json.to_string();
     for word in FORBIDDEN_HOST_WORDS {
-        assert!(
-            !text.contains(word),
-            "runtime view leaked forbidden term {word:?}: {text}"
-        );
+        assert!(!text.contains(word), "runtime view leaked a forbidden term");
     }
     for value in [
         "acp-peer-fixture",
@@ -1112,7 +1100,7 @@ async fn register_acp_agent_fixture_round_trip() {
     ] {
         assert!(
             !text.contains(value),
-            "runtime view leaked supplied value {value:?}: {text}"
+            "runtime view leaked a supplied value"
         );
     }
     let repeated = AgentsHub::register_acp_agent(instance.clone(), spec)
@@ -2358,7 +2346,7 @@ fn probe_view_serializes_support_levels_without_host_details() {
     ] {
         assert!(
             !text.contains(forbidden),
-            "probe view leaks {forbidden:?}: {text}"
+            "probe view leaks a forbidden term"
         );
     }
 }
@@ -2396,14 +2384,11 @@ fn model_catalog_view_serializes_without_host_details() {
     let without_url = text.replace("https://test.invalid", "");
     assert!(
         !without_url.contains('/'),
-        "unexpected path separator in catalog:\n{text}"
+        "unexpected path separator in catalog"
     );
-    assert!(!text.contains("--"), "unexpected flag in catalog:\n{text}");
+    assert!(!text.contains("--"), "unexpected flag in catalog");
     for name in ["HOME", "PATH", "SHELL", "USER", "TMPDIR"] {
-        assert!(
-            !text.contains(name),
-            "environment name {name} leaked into catalog:\n{text}"
-        );
+        assert!(!text.contains(name), "environment name leaked into catalog");
     }
 }
 
@@ -2662,7 +2647,7 @@ fn model_catalog_conversion_filters_unsafe_values() {
             for marker in ["secret", "password", "credential", "bearer"] {
                 assert!(
                     !value.contains(marker),
-                    "credential value leaked ({marker}) in {value}"
+                    "credential value leaked ({marker})"
                 );
             }
         }
@@ -2696,7 +2681,7 @@ fn model_catalog_conversion_filters_unsafe_values() {
     ] {
         assert!(
             !text.contains(marker),
-            "unsafe catalog value leaked ({marker}):\n{text}"
+            "unsafe catalog value leaked ({marker})"
         );
     }
 }
@@ -3502,10 +3487,10 @@ mod acp_frame_boundary {
             .expect("options debug")
             .clone()
             .expect("captured options debug");
-        assert!(debug.contains("API_TOKEN"), "{debug}");
+        assert!(debug.contains("API_TOKEN"), "options debug missed env key");
         assert!(
             !debug.contains("super-secret-env-value"),
-            "kernel options debug leaked env value: {debug}"
+            "kernel options debug leaked env value"
         );
         Session::close(session).await.expect("close session");
         AgentsHub::close(instance).await.expect("close hub");
@@ -3528,8 +3513,7 @@ mod acp_frame_boundary {
         assert_eq!(error.code(), Some("INVALID_INPUT"));
         assert!(
             !error.message().contains("super-secret-env-value"),
-            "refusal leaked env value: {}",
-            error.message()
+            "refusal leaked env value"
         );
         AgentsHub::close(instance).await.expect("close hub");
     }
@@ -4874,14 +4858,11 @@ mod approval_boundary_tests {
             );
             for rendered in [js_message, message.as_str()] {
                 for secret in SECRETS {
-                    assert!(
-                        !rendered.contains(secret),
-                        "{mode} leaked {secret}: {rendered}"
-                    );
+                    assert!(!rendered.contains(secret), "{mode} leaked a secret");
                 }
                 assert!(
                     !rendered.contains('\u{202e}'),
-                    "{mode} kept a format character: {rendered}"
+                    "{mode} kept a format character"
                 );
             }
             Session::close(session).await.expect("close session");

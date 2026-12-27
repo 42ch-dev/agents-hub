@@ -1390,7 +1390,10 @@ mod tests {
         );
         assert!(redacted.message.starts_with("approval callback failed:"));
         for secret in ["sk-live-secret-123456", "ghp_secret12345", "hunter2"] {
-            assert!(!redacted.message.contains(secret), "leaked {secret}");
+            assert!(
+                !redacted.message.contains(secret),
+                "sanitized message leaked a secret"
+            );
         }
         assert!(!redacted.message.contains('\u{202e}'));
         assert_eq!(

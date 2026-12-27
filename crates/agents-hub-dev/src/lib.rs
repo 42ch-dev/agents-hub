@@ -16,8 +16,8 @@ use agents_hub_nshm::{
     AcpAgentSpecView, AdaptationView, AgentsHub, ApprovalAnswer, ApprovalRequestView,
     CapabilityView, CatalogSource, ContractView, DiscoveryOptionsView, DiscoveryView, FrameView,
     ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, ProbeView, ProfileBindingView,
-    RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView, Session,
-    SessionProfileView, TurnOutcomeView, TurnRequestView, refusal_to_js_error,
+    RecoveryClass, RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView, Session,
+    SessionProfileView, TrustFailureReason, TurnOutcomeView, TurnRequestView, refusal_to_js_error,
 };
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
 
@@ -243,6 +243,24 @@ impl DevAgentsHub {
     #[must_use]
     pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
         AgentsHub::parse_refusal(error)
+    }
+
+    /// Reports whether a refusal-shaped value can be retried unchanged.
+    #[must_use]
+    pub fn refusal_retryable(error: RefusalProbe) -> bool {
+        AgentsHub::refusal_retryable(error)
+    }
+
+    /// Returns how a caller can recover from a refusal; non-refusals are permanent.
+    #[must_use]
+    pub fn refusal_recovery_class(error: RefusalProbe) -> RecoveryClass {
+        AgentsHub::refusal_recovery_class(error)
+    }
+
+    /// Returns the sanitized trust failure reason for an untrusted-file refusal.
+    #[must_use]
+    pub fn refusal_trust_reason(error: RefusalProbe) -> Option<TrustFailureReason> {
+        AgentsHub::refusal_trust_reason(error)
     }
 
     /// Discovers built-in and development-only verified runtimes.
