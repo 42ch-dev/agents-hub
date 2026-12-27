@@ -5,8 +5,9 @@
 mod common;
 
 use common::{
-    ApprovalReply, Recorder, ScriptedApprovalHandler, assert_error_chain_redacted, current_uid,
-    group_members, lock_env,
+    ApprovalReply, HostEnv, Recorder, ScriptedApprovalHandler, assert_clean_proof,
+    assert_error_chain_redacted, assert_no_group_members, discover_verified, group_members,
+    install_fixture, lock_env, probe_env_for, read_env_kv, setup_fixture_home, write_executable,
 };
 
 use std::fs;
@@ -15,7 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
-use agents_hub::manifest::Manifest;
 use agents_hub::{
     AcpDriver, AgentsHub, ApprovalDecision, ApprovalKind, Capabilities, CapabilitySupport,
     CatalogBinding, CatalogSource, ClaudeDriver, CodexDriver, ContentBlock, Driver, DriverId,
@@ -52,71 +52,22 @@ struct Fixture {
 
 impl Fixture {
     fn new(_plan: &str) -> Self {
-        let root = tempfile::tempdir().expect("temporary fixture");
-        let home = root.path().join("home");
-        let bin = home.join("bin");
-        fs::create_dir_all(&bin).expect("fixture bin");
-        fs::write(
-            home.join(".zshrc"),
-            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
-        )
-        .expect("zshrc");
-        fs::write(
-            home.join(".bashrc"),
-            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
-        )
-        .expect("bashrc");
-        fs::write(home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n").expect("bash profile");
-        fs::write(home.join(".profile"), ". \"$HOME/.bashrc\"\n").expect("profile");
-        fs::create_dir_all(home.join(".config/fish")).expect("fish config");
-        fs::write(
-            home.join(".config/fish/config.fish"),
-            "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
-        )
-        .expect("fish config");
-        let executable = bin.join("codex");
-        if fs::hard_link(env!("CARGO_BIN_EXE_codex-app-server-fixture"), &executable).is_err() {
-            fs::copy(
-                env!("CARGO_BIN_EXE_codex-app-server-fixture"),
-                root.path().join("codex-fixture"),
-            )
-            .expect("copy fixture binary");
-            fs::rename(root.path().join("codex-fixture"), &executable)
-                .expect("install fixture binary");
-        }
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-            .expect("fixture executable mode");
+        let (root, home) =
+            setup_fixture_home("codex", env!("CARGO_BIN_EXE_codex-app-server-fixture"));
         Self { _root: root, home }
     }
 
     fn env(&self) -> ProbeEnv {
-        let mut env = std::collections::HashMap::new();
-        env.insert(
-            "PATH".to_owned(),
-            format!("{}/bin:/usr/bin:/bin", self.home.display()),
-        );
-        ProbeEnv::new(
-            PathBuf::from("/bin/zsh"),
-            self.home.clone(),
-            current_uid(),
-            Duration::from_secs(5),
-            env,
-        )
+        probe_env_for(&self.home)
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> agents_hub::RuntimeHandle {
-        let manifest = Manifest::parse(r#"{"version":2,"entries":[{"id":"codex","command":"codex","bindings":[{"id":"agentic","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"codex"}}}],"catalog":{"binding":"agentic","source":"codex_model_list"}}]}"#).expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), registry).await;
-        report
-            .candidates
-            .into_iter()
-            .map(|(_, verdict)| match verdict {
-                Discovered::Verified(handle) => handle,
-                other => panic!("fixture discovery failed: {other:?}"),
-            })
-            .next()
-            .expect("verified fixture runtime")
+        discover_verified(
+            r#"{"version":2,"entries":[{"id":"codex","command":"codex","bindings":[{"id":"agentic","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"codex"}}}],"catalog":{"binding":"agentic","source":"codex_model_list"}}]}"#,
+            &self.env(),
+            registry,
+        )
+        .await
     }
 
     async fn open(
@@ -215,36 +166,6 @@ impl Drop for FixtureEnv {
     }
 }
 
-struct HostEnv {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-}
-
-impl HostEnv {
-    fn set(vars: &[(&'static str, &str)]) -> Self {
-        let mut saved = Vec::with_capacity(vars.len());
-        for &(name, value) in vars {
-            saved.push((name, std::env::var_os(name)));
-            unsafe {
-                std::env::set_var(name, value);
-            }
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for HostEnv {
-    fn drop(&mut self) {
-        for (name, value) in self.saved.drain(..) {
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-    }
-}
-
 const SECRET_ENV: [(&str, &str); 5] = [
     ("OPENAI_API_KEY", "sentinel-openai-key"),
     ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
@@ -321,31 +242,21 @@ fn catalog_pid(home: &Path) -> u32 {
 }
 
 fn env_capture_wrapper(fixture: &Fixture, capture: &Path, name: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let executable = fixture.home.join("bin").join(name);
     let fixture_binary = fixture.home.join("bin/codex");
-    fs::write(
+    write_executable(
         &executable,
-        format!(
+        &format!(
             "#!/bin/sh\n/usr/bin/env > '{}'\nexec '{}' \"$@\"\n",
             capture.display(),
             fixture_binary.display()
         ),
-    )
-    .expect("env capture wrapper");
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
+    );
     executable
 }
 
-fn read_env_capture(path: &Path) -> std::collections::HashMap<String, String> {
-    fs::read_to_string(path)
-        .expect("env capture")
-        .lines()
-        .filter_map(|line| {
-            line.split_once('=')
-                .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        })
-        .collect()
+fn read_env_capture(path: &Path) -> std::collections::BTreeMap<String, String> {
+    read_env_kv(path)
 }
 
 async fn wait_turn_started(fixture: &Fixture) {
@@ -410,16 +321,6 @@ fn fixture_pid(fixture: &Fixture) -> u32 {
         .next()
         .and_then(|value| value.parse().ok())
         .expect("fixture pid")
-}
-
-async fn assert_no_group_members(pgid: u32) {
-    for _ in 0..500 {
-        if group_members(pgid).is_empty() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("fixture process group {pgid} survived handshake failure");
 }
 
 #[tokio::test]
@@ -1191,63 +1092,40 @@ async fn handshake_request_timeouts_reclaim_and_do_not_retry_thread_start() {
 }
 
 #[tokio::test]
-async fn empty_thread_id_is_protocol_error_and_reclaims() {
-    let _lock = lock_env();
-    let fixture = Fixture::new("echo 1 1");
-    let _env = FixtureEnv::set(&fixture, "empty-thread-id");
-    let error = open_handshake(&fixture)
-        .await
-        .err()
-        .expect("empty thread id");
-    assert_eq!(error.code, Refusal::ProtocolError);
-    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
-    assert_eq!(requests.matches("thread/start").count(), 1);
-    assert_no_group_members(fixture_pid(&fixture)).await;
+async fn invalid_thread_start_replies_are_protocol_errors_and_reclaim() {
+    for plan in ["empty-thread-id", "malformed-thread-start"] {
+        let _lock = lock_env();
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, plan);
+        let error = open_handshake(&fixture).await.err().expect(plan);
+        assert_eq!(error.code, Refusal::ProtocolError, "{plan}");
+        let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+        assert_eq!(requests.matches("thread/start").count(), 1, "{plan}");
+        assert_no_group_members(fixture_pid(&fixture)).await;
+    }
 }
 
 #[tokio::test]
-async fn malformed_thread_start_is_protocol_error() {
-    let _lock = lock_env();
-    let fixture = Fixture::new("echo 1 1");
-    let _env = FixtureEnv::set(&fixture, "malformed-thread-start");
-    let error = open_handshake(&fixture)
-        .await
-        .err()
-        .expect("malformed thread start");
-    assert_eq!(error.code, Refusal::ProtocolError);
-    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
-    assert_eq!(requests.matches("thread/start").count(), 1);
-    assert_no_group_members(fixture_pid(&fixture)).await;
-}
-
-#[tokio::test]
-async fn probe_handshake_error_reclaims_before_client_drop_without_orphans() {
-    let _lock = lock_env();
-    let fixture = Fixture::new("hang");
-    let _env = FixtureEnv::set(&fixture, "hang");
-    assert_probe_failure_reclaims(
-        &fixture,
-        "IFS= read -r request\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"fixture initialize failure\"}}'",
-        "rejecting-peer",
-        Refusal::ProtocolError,
-        Duration::from_secs(5),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn probe_failure_reclaims_before_client_drop_without_orphans() {
-    let _lock = lock_env();
-    let fixture = Fixture::new("hang");
-    let _env = FixtureEnv::set(&fixture, "hang");
-    assert_probe_failure_reclaims(
-        &fixture,
-        "trap '' TERM",
-        "stalled-codex",
-        Refusal::Timeout,
-        Duration::from_secs(13),
-    )
-    .await;
+async fn probe_failures_reclaim_before_client_drop_without_orphans() {
+    for (script, name, expected, budget) in [
+        (
+            "IFS= read -r request\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"fixture initialize failure\"}}'",
+            "rejecting-peer",
+            Refusal::ProtocolError,
+            Duration::from_secs(5),
+        ),
+        (
+            "trap '' TERM",
+            "stalled-codex",
+            Refusal::Timeout,
+            Duration::from_secs(13),
+        ),
+    ] {
+        let _lock = lock_env();
+        let fixture = Fixture::new("hang");
+        let _env = FixtureEnv::set(&fixture, "hang");
+        assert_probe_failure_reclaims(&fixture, script, name, expected, budget).await;
+    }
 }
 
 #[tokio::test]
@@ -4316,44 +4194,11 @@ async fn codex_destination_attestation_remains_protocol_unsupported() {
     session.close().await.expect("close");
 }
 
-struct EnvGuard {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-}
-
-impl EnvGuard {
-    fn set(pairs: &[(&'static str, &str)]) -> Self {
-        let mut saved = Vec::with_capacity(pairs.len());
-        for &(key, value) in pairs {
-            saved.push((key, std::env::var_os(key)));
-            unsafe {
-                std::env::set_var(key, value);
-            }
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in self.saved.drain(..) {
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-}
+type EnvGuard = HostEnv;
 
 fn copy_fixture_bin(dir: &Path, name: &str, src: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let path = dir.join(name);
-    if fs::hard_link(src, &path).is_err() {
-        fs::copy(src, &path).expect("copy fixture binary");
-    }
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fixture binary");
+    install_fixture(src, &path);
     path
 }
 
@@ -4988,19 +4833,5 @@ async fn dropped_turn_after_prompt_dispatch_closes_handle_and_reclaims_tree() {
         .expect_err("closed handle must refuse cancel");
     assert_eq!(error.code, Refusal::HandleClosed);
     let proof = session.close().await.expect("close");
-    assert!(
-        matches!(
-            proof.tree_exit,
-            agents_hub_dev::supervise::TreeExit::Gone
-                | agents_hub_dev::supervise::TreeExit::ZombiesOnly
-        ),
-        "tree was not reclaimed: {proof:?}"
-    );
-    assert!(
-        matches!(
-            proof.cleanup,
-            agents_hub_dev::supervise::Cleanup::Done { .. }
-        ),
-        "cleanup failed: {proof:?}"
-    );
+    assert_clean_proof(&proof);
 }

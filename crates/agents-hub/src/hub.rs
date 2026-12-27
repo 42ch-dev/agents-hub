@@ -1310,6 +1310,28 @@ mod tests {
         probe_error: Option<Refusal>,
     }
 
+    impl Default for StubDriver {
+        fn default() -> Self {
+            Self {
+                transport: acp_transport(),
+                profiles: vec![SessionProfile::Agentic],
+                declared: Capabilities {
+                    streaming: true,
+                    cancel: true,
+                    ..Capabilities::default()
+                },
+                pure_reasoning: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+                structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+                catalogs: Vec::new(),
+                advertises_session_models: false,
+                protocol_has_no_listing: false,
+                open_code: None,
+                probe_auth: HostAuthStatus::Unobserved,
+                probe_error: None,
+            }
+        }
+    }
+
     #[async_trait::async_trait]
     impl Driver for StubDriver {
         fn id(&self) -> DriverId {
@@ -1739,21 +1761,8 @@ mod tests {
 
     fn acp_driver(open_code: Option<Refusal>) -> StubDriver {
         StubDriver {
-            transport: acp_transport(),
-            profiles: vec![SessionProfile::Agentic],
-            declared: Capabilities {
-                streaming: true,
-                cancel: true,
-                ..Capabilities::default()
-            },
-            pure_reasoning: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
-            structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
-            catalogs: Vec::new(),
-            advertises_session_models: false,
-            protocol_has_no_listing: false,
             open_code,
-            probe_auth: HostAuthStatus::Unobserved,
-            probe_error: None,
+            ..StubDriver::default()
         }
     }
 
@@ -1761,19 +1770,10 @@ mod tests {
         StubDriver {
             transport: rpc_transport(),
             profiles: vec![SessionProfile::PureReasoning],
-            declared: Capabilities {
-                streaming: true,
-                cancel: true,
-                ..Capabilities::default()
-            },
             pure_reasoning: PureReasoningSupport::all(CapabilitySupport::Supported),
-            structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             catalogs: vec![CatalogSource::OmpRpcAvailableModels],
-            advertises_session_models: false,
-            protocol_has_no_listing: false,
             open_code,
-            probe_auth: HostAuthStatus::Unobserved,
-            probe_error: None,
+            ..StubDriver::default()
         }
     }
 
@@ -2704,53 +2704,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_once_carries_turn_prompt_dispatched_onto_close_error() {
-        let hub = AgentsHub::with_drivers(
-            vec![Arc::new(CloseFailureDriver {
-                transport: acp_transport(),
-                turn_fails: true,
-            })],
-            std::env::temp_dir(),
-        );
-        let runtime = issue(hub.registry(), bindings(), None);
-        let error = hub
-            .run_once(
-                &runtime,
-                SessionOptions::new(std::env::temp_dir()),
-                TurnRequest::Agentic {
-                    prompt: "prompt".to_owned(),
-                },
-                &mut (),
-            )
-            .await
-            .expect_err("both turn and close fail");
-        assert_eq!(error.code, Refusal::ReclaimUnverified);
-        assert!(error.prompt_dispatched);
-    }
-
-    #[tokio::test]
-    async fn run_once_marks_prompt_dispatched_when_close_fails_after_successful_turn() {
-        let hub = AgentsHub::with_drivers(
-            vec![Arc::new(CloseFailureDriver {
-                transport: acp_transport(),
-                turn_fails: false,
-            })],
-            std::env::temp_dir(),
-        );
-        let runtime = issue(hub.registry(), bindings(), None);
-        let error = hub
-            .run_once(
-                &runtime,
-                SessionOptions::new(std::env::temp_dir()),
-                TurnRequest::Agentic {
-                    prompt: "prompt".to_owned(),
-                },
-                &mut (),
-            )
-            .await
-            .expect_err("close fails after successful turn");
-        assert_eq!(error.code, Refusal::ReclaimUnverified);
-        assert!(error.prompt_dispatched);
+    async fn run_once_preserves_prompt_dispatched_when_close_fails() {
+        for (turn_fails, label) in [
+            (true, "both turn and close fail"),
+            (false, "close fails after successful turn"),
+        ] {
+            let hub = AgentsHub::with_drivers(
+                vec![Arc::new(CloseFailureDriver {
+                    transport: acp_transport(),
+                    turn_fails,
+                })],
+                std::env::temp_dir(),
+            );
+            let runtime = issue(hub.registry(), bindings(), None);
+            let error = hub
+                .run_once(
+                    &runtime,
+                    SessionOptions::new(std::env::temp_dir()),
+                    TurnRequest::Agentic {
+                        prompt: "prompt".to_owned(),
+                    },
+                    &mut (),
+                )
+                .await
+                .expect_err(label);
+            assert_eq!(error.code, Refusal::ReclaimUnverified, "{label}");
+            assert!(error.prompt_dispatched, "{label}");
+        }
     }
 
     struct TruthSession {

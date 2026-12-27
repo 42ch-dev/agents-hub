@@ -71,122 +71,100 @@ function withCode(t) {
   return { ...s, base };
 }
 
+function assertClassification(result, expected, label) {
+  assert.equal(result.status, 0, label ? `${label}: ${result.stderr}` : result.stderr);
+  assert.equal(result.stdout, `${expected}\n`, label);
+}
+
+function assertFailsClosed(result, pattern) {
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  if (pattern) assert.match(result.stderr, pattern);
+}
+
 test('a change confined to documentation is true', (t) => {
   const s = withCode(t);
-  s.write('README.md');
-  s.write('README.zh-CN.md');
-  s.write('.agents/specs/thing.md');
-  s.write('docs/guide.md');
-  s.write('LICENSE', 'license\n');
-  s.write('NOTICE', 'notice\n');
-  s.write('.agents/.gitkeep', '');
-  s.write('.agents/specs/.gitkeep', '');
-  s.write('docs/.gitkeep', '');
-  const head = s.commit('docs');
-
-  const result = s.run([s.base, head]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'true\n');
+  for (const path of [
+    'README.md',
+    'README.zh-CN.md',
+    '.agents/specs/thing.md',
+    'docs/guide.md',
+    'LICENSE',
+    'NOTICE',
+  ]) {
+    s.write(path);
+  }
+  for (const path of ['.agents/.gitkeep', '.agents/specs/.gitkeep', 'docs/.gitkeep']) {
+    s.write(path, '');
+  }
+  assertClassification(s.run([s.base, s.commit('docs')]), 'true');
 });
 
 test('a change only to the capability matrix is not documentation', (t) => {
   const s = withCode(t);
   s.write('docs/supported-harnesses.md');
-  const head = s.commit('capability matrix');
-
-  const result = s.run([s.base, head]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'false\n');
+  assertClassification(s.run([s.base, s.commit('capability matrix')]), 'false');
 });
 
 test('a change with documentation and code is false', (t) => {
   const s = withCode(t);
   s.write('README.md');
   s.write('crates/lib.rs', 'pub fn b() {}\n');
-  const head = s.commit('docs and code');
-
-  const result = s.run([s.base, head]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'false\n');
+  assertClassification(s.run([s.base, s.commit('docs and code')]), 'false');
 });
 
-// An allowlisted suffix is not enough: an executable, workflow, script or data
-// file below a documentation tree is code.
-for (const path of [
-  '.agents/run.sh',
-  '.agents/ci.yml',
-  '.agents/tool.mjs',
-  '.agents/specs/x.rs',
-  '.agents/data.json',
-  '.gitkeep',
-  // Non-Markdown files below docs/ are not documentation.
-  'docs/assets/architecture.svg',
-  'docs/run.sh',
-  // Markdown is documentation only under the documentation tree; a fixture,
-  // tooling or workflow path is source or test input.
-  'crates/agents-hub-fixtures/tests/fixtures/answer.md',
-  'tooling/guide.md',
-  '.github/x.md',
-  'CONTRIBUTING.md',
-  // A root-README pattern must not reach a nested path that starts with README.
-  'README-fixtures/input.md',
-]) {
-  test(`a non-documentation file keeps the change non-doc: ${path}`, (t) => {
-    const s = withCode(t);
-    s.write('README.md');
-    s.write(path, path.endsWith('.gitkeep') ? '' : 'x\n');
-    const head = s.commit('non-doc');
-
-    const result = s.run([s.base, head]);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, 'false\n');
-  });
-}
+// One representative per allowlist/denylist boundary of isDocumentation():
+// non-doc suffix below each root, root .gitkeep vs nested /.gitkeep, Markdown
+// outside doc roots, non-README root Markdown, and nested README* paths.
+test('a non-documentation file keeps the change non-doc', async (t) => {
+  const s = withCode(t);
+  const paths = [
+    '.agents/run.sh',
+    '.gitkeep',
+    'docs/assets/architecture.svg',
+    'crates/agents-hub-fixtures/tests/fixtures/answer.md',
+    'CONTRIBUTING.md',
+    'README-fixtures/input.md',
+  ];
+  for (const [index, path] of paths.entries()) {
+    await t.test(path, () => {
+      s.git('checkout', '--quiet', '-B', `non-doc-${index}`, s.base);
+      s.write('README.md');
+      s.write(path, path.endsWith('.gitkeep') ? '' : 'x\n');
+      assertClassification(s.run([s.base, s.commit(`non-doc ${path}`)]), 'false', path);
+    });
+  }
+});
 
 test('a source renamed into a documentation path is false', (t) => {
   const s = withCode(t);
   s.write('.agents/.gitkeep', '');
   s.git('mv', 'crates/lib.rs', '.agents/lib.md');
-  const head = s.commit('rename into docs');
-
-  const result = s.run([s.base, head]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'false\n');
+  assertClassification(s.run([s.base, s.commit('rename into docs')]), 'false');
 });
 
 test('a documentation rename is true only when it stays documentation', (t) => {
-  for (const [destination, expected] of [
+  const s = withCode(t);
+  s.write('.agents/guide.md');
+  const base = s.commit('docs');
+  for (const [index, [destination, expected]] of [
     ['crates/guide.rs', 'false'],
     ['.agents/handbook.md', 'true'],
-  ]) {
-    const s = withCode(t);
-    s.write('.agents/guide.md');
-    s.git('add', '--all');
-    s.git('commit', '--quiet', '-m', 'docs');
-    const base = s.git('rev-parse', 'HEAD');
+  ].entries()) {
+    s.git('checkout', '--quiet', '-B', `rename-${index}`, base);
     s.git('mv', '.agents/guide.md', destination);
-    const head = s.commit(`rename to ${destination}`);
-
-    const result = s.run([base, head]);
-    assert.equal(result.status, 0, `${destination}: ${result.stderr}`);
-    assert.equal(result.stdout, `${expected}\n`, destination);
+    assertClassification(s.run([base, s.commit(`rename to ${destination}`)]), expected, destination);
   }
 });
 
 test('an empty change is false', (t) => {
   const s = withCode(t);
-
-  const result = s.run([s.base, s.base]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'false\n');
+  assertClassification(s.run([s.base, s.base]), 'false');
 });
 
 test('an unknown SHA fails without a classification', (t) => {
   const s = withCode(t);
-
-  const result = s.run([s.base, '0'.repeat(40)]);
-  assert.notEqual(result.status, 0);
-  assert.equal(result.stdout, '');
+  assertFailsClosed(s.run([s.base, '0'.repeat(40)]));
 });
 
 test('a merge base ignores what only the base side changed', (t) => {
@@ -198,21 +176,14 @@ test('a merge base ignores what only the base side changed', (t) => {
   s.write('crates/other.rs', 'pub fn c() {}\n');
   s.write('README.md');
   const baseTip = s.commit('base code and docs');
-
-  const result = s.run([baseTip, feature]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'true\n');
+  assertClassification(s.run([baseTip, feature]), 'true');
 });
 
 test('names with spaces and newlines parse from the NUL-delimited list', (t) => {
   const s = withCode(t);
   s.write('.agents/name with space.md');
   s.write('.agents/line\nbreak.md');
-  const head = s.commit('odd names');
-
-  const result = s.run([s.base, head]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'true\n');
+  assertClassification(s.run([s.base, s.commit('odd names')]), 'true');
 });
 
 test('a Git that prints a documentation path then fails never yields true', (t) => {
@@ -220,44 +191,35 @@ test('a Git that prints a documentation path then fails never yields true', (t) 
   s.write('.agents/guide.md');
   const head = s.commit('docs');
   const mergeBase = s.git('merge-base', s.base, head);
-
   const fake = join(s.root, 'fake-bin');
   mkdirSync(fake);
-  const script = `#!/bin/sh
+  writeFileSync(
+    join(fake, 'git'),
+    `#!/bin/sh
 case "$1" in
   merge-base) printf '%s\\n' '${mergeBase}'; exit 0 ;;
   diff) printf '.agents/guide.md\\0'; exit 1 ;;
 esac
 exit 1
-`;
-  writeFileSync(join(fake, 'git'), script, { mode: 0o755 });
-
-  const result = s.run([s.base, head], { PATH: fake });
-  assert.notEqual(result.status, 0);
-  assert.equal(result.stdout, '');
+`,
+    { mode: 0o755 },
+  );
   // The merge base succeeded; the failure is the diff that printed a
   // documentation path first.
-  assert.match(result.stderr, /git diff .* failed/);
+  assertFailsClosed(s.run([s.base, head], { PATH: fake }), /git diff .* failed/);
 });
 
 test('a missing Git fails without a classification', (t) => {
   const s = withCode(t);
   const empty = join(s.root, 'empty-bin');
   mkdirSync(empty);
-
-  const result = s.run([s.base, s.base], { PATH: empty });
-  assert.notEqual(result.status, 0);
-  assert.equal(result.stdout, '');
+  assertFailsClosed(s.run([s.base, s.base], { PATH: empty }));
 });
 
 test('no arguments is a usage error, not a classification', (t) => {
   const s = sandbox();
   t.after(() => rmSync(s.root, { recursive: true, force: true }));
-
-  const result = s.run([]);
-  assert.notEqual(result.status, 0);
-  assert.equal(result.stdout, '');
-  assert.match(result.stderr, /usage/);
+  assertFailsClosed(s.run([]), /usage/);
 });
 
 // The gate is the trusted side of the judgement: it must run the classifier the
@@ -273,11 +235,7 @@ test('the gate reports a pure-documentation change as true', (t) => {
   const s = withTrustedBase(t);
   s.write('README.md');
   s.write('NOTICE', 'notice\n');
-  const head = s.commit('docs');
-
-  const result = s.runGate([s.base, head]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'true\n');
+  assertClassification(s.runGate([s.base, s.commit('docs')]), 'true');
 });
 
 test('the gate runs the base classifier even when the head rewrites it', (t) => {
@@ -286,55 +244,33 @@ test('the gate runs the base classifier even when the head rewrites it', (t) => 
   // executing the head's copy would print true.
   s.write('tooling/ci/docs-only.mjs', '#!/usr/bin/env node\nconsole.log("true");\n');
   s.write('crates/lib.rs', 'pub fn b() {}\n');
-  const head = s.commit('head rewrites the classifier and adds code');
-
-  const result = s.runGate([s.base, head]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'false\n');
+  assertClassification(
+    s.runGate([s.base, s.commit('head rewrites the classifier and adds code')]),
+    'false',
+  );
 });
 
-test('a base without the classifier fails closed', (t) => {
-  const s = withCode(t);
-  s.write('README.md');
-  const head = s.commit('docs');
-
-  const result = s.runGate([s.base, head]);
-  assert.notEqual(result.status, 0);
-  assert.equal(result.stdout, '');
-  assert.match(result.stderr, /has no tooling\/ci\/docs-only\.mjs/);
-});
-
-test('a failing base classifier never yields true', (t) => {
-  const s = withCode(t);
-  s.write('tooling/ci/docs-only.mjs', '#!/usr/bin/env node\nprocess.exit(1);\n');
-  const base = s.commit('base classifier fails');
-  s.write('README.md');
-  const head = s.commit('docs');
-
-  const result = s.runGate([base, head]);
-  assert.notEqual(result.status, 0);
-  assert.equal(result.stdout, '');
-  assert.match(result.stderr, /exited 1/);
-});
-
-test('a base classifier printing anything but true or false fails closed', (t) => {
-  const s = withCode(t);
-  s.write('tooling/ci/docs-only.mjs', '#!/usr/bin/env node\nconsole.log("maybe");\n');
-  const base = s.commit('base classifier is not a classifier');
-  s.write('README.md');
-  const head = s.commit('docs');
-
-  const result = s.runGate([base, head]);
-  assert.notEqual(result.status, 0);
-  assert.equal(result.stdout, '');
-  assert.match(result.stderr, /unexpected result/);
-});
-
-test('a head commit the clone does not have fails closed', (t) => {
-  const s = withTrustedBase(t);
-
-  const result = s.runGate([s.base, '0'.repeat(40)]);
-  assert.notEqual(result.status, 0);
-  assert.equal(result.stdout, '');
-  assert.match(result.stderr, /head commit .* is not in this clone/);
+test('gate fails closed on missing, failing, or unexpected base classifier and unknown head', async (t) => {
+  const cases = [
+    ['base without classifier', null, /has no tooling\/ci\/docs-only\.mjs/],
+    ['failing base classifier', '#!/usr/bin/env node\nprocess.exit(1);\n', /exited 1/],
+    [
+      'unexpected base classifier output',
+      '#!/usr/bin/env node\nconsole.log("maybe");\n',
+      /unexpected result/,
+    ],
+  ];
+  for (const [name, classifier, pattern] of cases) {
+    await t.test(name, (subtest) => {
+      const s = withCode(subtest);
+      if (classifier) s.write('tooling/ci/docs-only.mjs', classifier);
+      const base = classifier ? s.commit(name) : s.base;
+      s.write('README.md');
+      assertFailsClosed(s.runGate([base, s.commit('docs')]), pattern);
+    });
+  }
+  await t.test('head commit not in clone', (subtest) => {
+    const s = withTrustedBase(subtest);
+    assertFailsClosed(s.runGate([s.base, '0'.repeat(40)]), /head commit .* is not in this clone/);
+  });
 });

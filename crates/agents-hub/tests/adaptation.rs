@@ -12,6 +12,7 @@ use agents_hub::{
 
 struct StubDriver {
     transport: Transport,
+    declared: Capabilities,
     supported_profiles: Vec<SessionProfile>,
     pure_reasoning_support: PureReasoningSupport,
     structured_shot_support: StructuredShotSupport,
@@ -22,6 +23,31 @@ struct StubDriver {
     service_tier: bool,
     multimodal: bool,
     steering: bool,
+    projection_flags: bool,
+}
+
+impl Default for StubDriver {
+    fn default() -> Self {
+        Self {
+            transport: Transport::Acp { args: Vec::new() },
+            declared: Capabilities::default(),
+            supported_profiles: vec![SessionProfile::Agentic],
+            pure_reasoning_support: PureReasoningSupport::all(
+                CapabilitySupport::ProtocolUnsupported,
+            ),
+            structured_shot_support: StructuredShotSupport::all(
+                CapabilitySupport::ProtocolUnsupported,
+            ),
+            catalogs: Vec::new(),
+            model_selection: false,
+            model_provider: false,
+            reasoning_effort: false,
+            service_tier: false,
+            multimodal: false,
+            steering: false,
+            projection_flags: false,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -38,7 +64,7 @@ impl Driver for StubDriver {
     }
 
     fn declared(&self) -> Capabilities {
-        Capabilities::default()
+        self.declared
     }
 
     fn supported_profiles(&self) -> Vec<SessionProfile> {
@@ -79,6 +105,26 @@ impl Driver for StubDriver {
 
     fn supports_steering(&self) -> bool {
         self.steering
+    }
+
+    fn supports_sandbox_policy(&self) -> bool {
+        self.projection_flags
+    }
+
+    fn supports_instructions(&self) -> bool {
+        self.projection_flags
+    }
+
+    fn supports_max_turns(&self) -> bool {
+        self.projection_flags
+    }
+
+    fn supports_session_env(&self) -> bool {
+        self.projection_flags
+    }
+
+    fn supports_set_model(&self) -> bool {
+        self.projection_flags
     }
 
     async fn probe(
@@ -126,16 +172,12 @@ fn adaptation_classify_precedence_covers_five_rows() {
             transport: Transport::Acp {
                 args: vec!["--stub".to_owned()],
             },
-            supported_profiles: vec![SessionProfile::Agentic],
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
             structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Supported),
-            catalogs: Vec::new(),
             model_selection: true,
             model_provider: true,
             reasoning_effort: true,
-            service_tier: false,
-            multimodal: false,
-            steering: false,
+            ..StubDriver::default()
         })],
         std::env::temp_dir(),
     );
@@ -413,16 +455,8 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             },
             supported_profiles: vec![SessionProfile::PureReasoning],
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
-            structured_shot_support: StructuredShotSupport::all(
-                CapabilitySupport::ProtocolUnsupported,
-            ),
             catalogs: vec![CatalogSource::OmpRpcAvailableModels],
-            model_selection: false,
-            model_provider: false,
-            reasoning_effort: false,
-            service_tier: false,
-            multimodal: false,
-            steering: false,
+            ..StubDriver::default()
         })],
         std::env::temp_dir(),
     );
@@ -511,47 +545,21 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
         .find(|entry| entry.id == "opencode")
         .expect("opencode manifest entry")
         .clone();
+    let acp = Transport::Acp {
+        args: vec!["acp".to_owned()],
+    };
     let with_catalog = AgentsHub::with_drivers(
         vec![Arc::new(StubDriver {
-            transport: Transport::Acp {
-                args: vec!["acp".to_owned()],
-            },
-            supported_profiles: vec![SessionProfile::Agentic],
-            pure_reasoning_support: PureReasoningSupport::all(
-                CapabilitySupport::ProtocolUnsupported,
-            ),
-            structured_shot_support: StructuredShotSupport::all(
-                CapabilitySupport::ProtocolUnsupported,
-            ),
+            transport: acp.clone(),
             catalogs: vec![CatalogSource::OpencodeModels],
-            model_selection: false,
-            model_provider: false,
-            reasoning_effort: false,
-            service_tier: false,
-            multimodal: false,
-            steering: false,
+            ..StubDriver::default()
         })],
         std::env::temp_dir(),
     );
     let without_catalog = AgentsHub::with_drivers(
         vec![Arc::new(StubDriver {
-            transport: Transport::Acp {
-                args: vec!["acp".to_owned()],
-            },
-            supported_profiles: vec![SessionProfile::Agentic],
-            pure_reasoning_support: PureReasoningSupport::all(
-                CapabilitySupport::ProtocolUnsupported,
-            ),
-            structured_shot_support: StructuredShotSupport::all(
-                CapabilitySupport::ProtocolUnsupported,
-            ),
-            catalogs: Vec::new(),
-            model_selection: false,
-            model_provider: false,
-            reasoning_effort: false,
-            service_tier: false,
-            multimodal: false,
-            steering: false,
+            transport: acp,
+            ..StubDriver::default()
         })],
         std::env::temp_dir(),
     );
@@ -590,16 +598,11 @@ fn classify_surfaces_driver_multimodal_and_steering_support() {
             transport: Transport::Acp {
                 args: vec!["--stub".to_owned()],
             },
-            supported_profiles: vec![SessionProfile::Agentic],
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
             structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Supported),
-            catalogs: Vec::new(),
-            model_selection: false,
-            model_provider: false,
-            reasoning_effort: false,
-            service_tier: false,
             multimodal: true,
             steering: true,
+            ..StubDriver::default()
         })],
         std::env::temp_dir(),
     );
@@ -611,71 +614,6 @@ fn classify_surfaces_driver_multimodal_and_steering_support() {
     assert_eq!(adaptation.profile_bindings.len(), 1);
     assert!(adaptation.profile_bindings[0].supports_multimodal);
     assert!(adaptation.profile_bindings[0].supports_steering);
-}
-
-struct ProjectionDriver {
-    transport: Transport,
-    permission_policy: bool,
-}
-
-#[async_trait::async_trait]
-impl Driver for ProjectionDriver {
-    fn id(&self) -> DriverId {
-        DriverId::Acp
-    }
-
-    fn transport(&self) -> Transport {
-        self.transport.clone()
-    }
-
-    fn declared(&self) -> Capabilities {
-        Capabilities {
-            permission_policy: self.permission_policy,
-            ..Capabilities::default()
-        }
-    }
-
-    fn supported_profiles(&self) -> Vec<SessionProfile> {
-        vec![SessionProfile::Agentic]
-    }
-
-    fn supports_sandbox_policy(&self) -> bool {
-        true
-    }
-
-    fn supports_instructions(&self) -> bool {
-        true
-    }
-
-    fn supports_max_turns(&self) -> bool {
-        true
-    }
-
-    fn supports_session_env(&self) -> bool {
-        true
-    }
-
-    fn supports_set_model(&self) -> bool {
-        true
-    }
-
-    async fn probe(
-        &self,
-        _runtime: &RuntimeHandle,
-        _registry: &RuntimeRegistry,
-        _profile: SessionProfile,
-    ) -> Result<ProbeReport, Refused> {
-        Err(Refusal::Unsupported.into())
-    }
-
-    async fn open(
-        &self,
-        _runtime: &RuntimeHandle,
-        _registry: &RuntimeRegistry,
-        _options: SessionOptions,
-    ) -> Result<Box<dyn Session>, Refused> {
-        Err(Refusal::Unsupported.into())
-    }
 }
 
 #[test]
@@ -691,9 +629,14 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
         args: vec!["--projection".to_owned()],
     };
     let hub = AgentsHub::with_drivers(
-        vec![Arc::new(ProjectionDriver {
+        vec![Arc::new(StubDriver {
             transport: transport.clone(),
-            permission_policy: true,
+            declared: Capabilities {
+                permission_policy: true,
+                ..Capabilities::default()
+            },
+            projection_flags: true,
+            ..StubDriver::default()
         })],
         std::env::temp_dir(),
     );
@@ -711,9 +654,10 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
     assert!(row.supports_interactive_approval);
 
     let denied_hub = AgentsHub::with_drivers(
-        vec![Arc::new(ProjectionDriver {
+        vec![Arc::new(StubDriver {
             transport,
-            permission_policy: false,
+            projection_flags: true,
+            ..StubDriver::default()
         })],
         std::env::temp_dir(),
     );

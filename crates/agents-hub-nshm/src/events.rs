@@ -533,11 +533,14 @@ mod tests {
             TurnFrame::Text {
                 delta: "answer".to_owned(),
             },
+            TurnFrame::Plan {
+                text: "## Plan\n1. Inspect\n2. Patch".to_owned(),
+            },
         ];
         let mapped: Vec<_> = frames.into_iter().map(|frame| mapper.map(frame)).collect();
         assert_eq!(
             mapped.iter().map(FrameView::seq).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5]
+            [1, 2, 3, 4, 5, 6]
         );
         assert!(matches!(&mapped[0], FrameView::Thought { delta, .. } if delta == "reason"));
         assert!(matches!(&mapped[2], FrameView::ToolCall { name, .. } if name == "read"));
@@ -552,6 +555,13 @@ mod tests {
                 ..
             } if output == "done" && diff == "--- a\n+++ b"
         ));
+        assert_eq!(
+            mapped[5],
+            FrameView::Plan {
+                seq: 6,
+                text: "## Plan\n1. Inspect\n2. Patch".to_owned(),
+            }
+        );
         let mut second = EventMapper::default();
         assert_eq!(
             second
@@ -581,10 +591,17 @@ mod tests {
     fn preserves_tool_payloads_and_rejects_structural_metadata_failures() {
         let mut mapper = EventMapper::default();
         let input = json!({
-            "nested": {"password": "literal", "auth_token": "literal", "keep": "yes"},
+            "nested": {
+                "password": "literal",
+                "auth_token": "literal",
+                "keep": "yes",
+                "/Users/canary/private": 1,
+                "https://user@example.invalid/x?sig=canary": 1,
+            },
             "path": "/Users/private/file",
             "cwd": "/tmp/work",
-            "command": "printf \\\\"
+            "command": "printf \\\\",
+            "large": "x".repeat(512 * 1024),
         });
         let safe = mapper.map(TurnFrame::ToolCall {
             id: "safe".to_owned(),
@@ -642,32 +659,6 @@ mod tests {
                 }
             ));
         }
-    }
-
-    #[test]
-    fn preserves_oversized_tool_input_without_rewriting_to_failed() {
-        let mut mapper = EventMapper::default();
-        let large = "x".repeat(512 * 1024);
-        let input = json!({"value": large});
-        let mapped = mapper.map(TurnFrame::ToolCall {
-            id: "large".to_owned(),
-            name: "read".to_owned(),
-            input: input.clone(),
-        });
-        let FrameView::ToolCall { input: actual, .. } = mapped else {
-            panic!("expected tool call frame");
-        };
-        assert_eq!(actual, input);
-    }
-
-    #[test]
-    fn maps_kernel_plan_directly_to_plan_frame() {
-        let mut mapper = EventMapper::default();
-        let text = "## Plan\n1. Inspect\n2. Patch".to_owned();
-        assert_eq!(
-            mapper.map(TurnFrame::Plan { text: text.clone() }),
-            FrameView::Plan { seq: 1, text }
-        );
     }
 
     #[test]
@@ -843,25 +834,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_input_preserves_paths_commands_and_large_strings() {
-        let input = json!({
-            "path": "/Users/private/file",
-            "cwd": "/tmp/work",
-            "command": "test-command",
-            "api_key": "literal",
-            "nested": {"/Users/canary/private": 1},
-            "large": "x".repeat(MAX_METADATA_BYTES + 1)
-        });
-        let oversized = json!({"value": "x".repeat(512 * 1024)});
-        assert_eq!(validate_input(oversized.clone()), Some(oversized));
-        assert_eq!(validate_input(input.clone()), Some(input));
-        assert_eq!(
-            validate_input(json!({"nested": {"https://user@example.invalid/x?sig=canary": 1}})),
-            Some(json!({"nested": {"https://user@example.invalid/x?sig=canary": 1}}))
-        );
-    }
-
-    #[test]
     fn rejects_structural_metadata_violations_and_enforces_json_bounds() {
         for id in [
             "",
@@ -891,8 +863,6 @@ mod tests {
         let input = json!({"null": null, "bool": true, "number": 1.5, "array": ["safe"]});
         assert_eq!(validate_input(input.clone()), Some(input));
         assert_eq!(validate_input(json!([1, 2, 3])), Some(json!([1, 2, 3])));
-        let oversized = json!({"value": "x".repeat(512 * 1024)});
-        assert_eq!(validate_input(oversized.clone()), Some(oversized));
         let mut nested = Value::Null;
         for _ in 0..66 {
             nested = json!([nested]);

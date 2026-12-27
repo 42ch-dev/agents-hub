@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{current_uid, fixture_lock, set_mode, write_rc};
+use common::{HostEnv, current_uid, fixture_lock, install_fixture, set_mode, write_rc};
 
 use std::collections::HashMap;
 use std::fs;
@@ -52,10 +52,7 @@ impl Harness {
         let bin = home.join("bin");
         fs::create_dir_all(&bin).expect("bin dir");
         let target = bin.join("acp-peer-fixture");
-        if fs::hard_link(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).is_err() {
-            fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
-        }
-        set_mode(&target, 0o755);
+        install_fixture(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target);
         write_rc(&home);
         let pid_file = root.path().join("fixture-pids.txt");
         // SAFETY: every test holds FIXTURE_LOCK while the fixture variables are read.
@@ -422,60 +419,28 @@ fn prepare_private_home(command: &str) -> (TempDir, PathBuf) {
     (root, home)
 }
 
-struct PrivateEnvGuard {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-}
-
-impl PrivateEnvGuard {
-    fn set(home: &Path) -> Self {
-        const KEYS: [&str; 9] = [
-            "HOME",
-            "PATH",
-            "TMPDIR",
-            "XDG_CACHE_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "LANG",
-            "LC_ALL",
-            "TERM",
-        ];
-        let saved = KEYS
-            .iter()
-            .map(|key| (*key, std::env::var_os(key)))
-            .collect();
-        let path = format!(
-            "{}:{}:/usr/bin:/bin:/opt/homebrew/bin",
-            home.join(".local/bin").display(),
-            home.join("bin").display()
-        );
-        // SAFETY: callers hold FIXTURE_LOCK while private environment variables are live.
-        unsafe {
-            std::env::set_var("HOME", home);
-            std::env::set_var("PATH", path);
-            std::env::set_var("TMPDIR", home.join("tmp"));
-            std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
-            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
-            std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
-            std::env::set_var("LANG", "en_US.UTF-8");
-            std::env::set_var("LC_ALL", "en_US.UTF-8");
-            std::env::set_var("TERM", "dumb");
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for PrivateEnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: callers hold FIXTURE_LOCK while private environment variables are restored.
-        unsafe {
-            for (key, value) in self.saved.drain(..) {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
+fn set_private_env(home: &Path) -> HostEnv {
+    let path = format!(
+        "{}:{}:/usr/bin:/bin:/opt/homebrew/bin",
+        home.join(".local/bin").display(),
+        home.join("bin").display()
+    );
+    let tmp = home.join("tmp").to_string_lossy().into_owned();
+    let cache = home.join(".cache").to_string_lossy().into_owned();
+    let config = home.join(".config").to_string_lossy().into_owned();
+    let data = home.join(".local/share").to_string_lossy().into_owned();
+    let home_str = home.to_string_lossy().into_owned();
+    HostEnv::set(&[
+        ("HOME", &home_str),
+        ("PATH", &path),
+        ("TMPDIR", &tmp),
+        ("XDG_CACHE_HOME", &cache),
+        ("XDG_CONFIG_HOME", &config),
+        ("XDG_DATA_HOME", &data),
+        ("LANG", "en_US.UTF-8"),
+        ("LC_ALL", "en_US.UTF-8"),
+        ("TERM", "dumb"),
+    ])
 }
 
 fn bounded_text(bytes: &[u8]) -> String {
@@ -1325,7 +1290,7 @@ fn assert_bounded_handshake_outcome(tool: &str, mode: &str, run: &str, outcome: 
 async fn live_probe_tool(tool: &str, args: &[&str]) {
     let (_version_root, version_home) = prepare_private_home(tool);
     let verified = {
-        let _env = PrivateEnvGuard::set(&version_home);
+        let _env = set_private_env(&version_home);
         let target = match discover_diagnosis_target(tool, args, &version_home).await {
             Ok(target) => target,
             Err(DiagnosisFailure::NotInstalled) => {
@@ -1361,7 +1326,7 @@ async fn live_probe_tool(tool: &str, args: &[&str]) {
         let run = format!("cold{cold}");
         let (_direct_root, direct_home) = prepare_private_home(tool);
         let direct = {
-            let _env = PrivateEnvGuard::set(&direct_home);
+            let _env = set_private_env(&direct_home);
             match discover_diagnosis_target(tool, args, &direct_home).await {
                 Ok(target) => {
                     target
@@ -1403,7 +1368,7 @@ async fn live_probe_tool(tool: &str, args: &[&str]) {
         };
         let (_supervised_root, supervised_home) = prepare_private_home(tool);
         let supervised = {
-            let _env = PrivateEnvGuard::set(&supervised_home);
+            let _env = set_private_env(&supervised_home);
             match discover_diagnosis_target(tool, args, &supervised_home).await {
                 Ok(target) => {
                     target

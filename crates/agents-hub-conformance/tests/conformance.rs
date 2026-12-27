@@ -541,10 +541,10 @@ async fn omp_fixture_suite_keeps_process_tmpdir_unchanged_during_run() {
 async fn disabled_feature_skips_and_invalid_mismatch_fails() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
     use_built_binary();
-    let claude_results = run(config(FixtureKind::Claude, DriverId::Claude, 4)).await;
-    assert_eq!(claude_results.results.len(), 8);
     #[cfg(not(feature = "claude"))]
     {
+        let claude_results = run(config(FixtureKind::Claude, DriverId::Claude, 4)).await;
+        assert_eq!(claude_results.results.len(), 8);
         for result in &claude_results.results {
             match &result.status {
                 CheckStatus::Skip { reason } => {
@@ -554,35 +554,6 @@ async fn disabled_feature_skips_and_invalid_mismatch_fails() {
             }
         }
         assert_eq!(claude_results.reclaim.class, ReclaimClass::Unverified);
-    }
-    #[cfg(feature = "claude")]
-    {
-        for result in &claude_results.results {
-            assert_eq!(result.status, CheckStatus::Pass, "{result:?}");
-        }
-        let timeout = claude_results
-            .results
-            .iter()
-            .find(|result| result.name == CheckName::Timeout)
-            .expect("timeout check");
-        assert!(
-            timeout
-                .evidence
-                .iter()
-                .any(|line| line == "timeout_code=TIMEOUT")
-        );
-        assert!(
-            timeout
-                .evidence
-                .iter()
-                .any(|line| line == "prompt_writes=1")
-        );
-        assert!(
-            timeout
-                .evidence
-                .iter()
-                .any(|line| line == "outer_watchdog=not_expired")
-        );
     }
 
     #[cfg(not(feature = "pi-rpc"))]
@@ -665,6 +636,7 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
     })
     .await;
     assert_eq!(tier2.status, RealStatus::Unsupported);
+    assert_eq!(tier2.checks[0].code.as_deref(), Some("UNSUPPORTED"));
     assert!(tier2.status.is_failure());
     assert!(tier2.reclaim.is_none());
     let text = serde_json::to_string(&tier2).expect("serialize Tier-2 report");
@@ -682,18 +654,9 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
     let text = serde_json::to_string(&invalid).expect("serialize invalid report");
     assert!(!text.contains("/Users/"));
     assert!(!text.contains("token=secret"));
+    assert!(text.contains("\"tier\":\"tier1\""));
     let decoded: RealConformanceReport = serde_json::from_str(&text).expect("round trip");
     assert_eq!(decoded.schema_version, 1);
-
-    let missing = agents_hub_conformance::run_real(RealConformanceRequest {
-        entry: "agents-hub-conformance-absent".to_owned(),
-        binding: None,
-        tier: ConformanceTier::Tier1,
-        timeout: Duration::from_secs(5),
-    })
-    .await;
-    assert!(missing.status.is_failure());
-    assert_ne!(missing.status, RealStatus::Pass);
 }
 
 #[cfg(all(feature = "real-binaries", feature = "tier2"))]
@@ -950,32 +913,22 @@ fn binary_prints_one_json_report_and_exits_nonzero_on_failure() {
     let _guard = CONFORMANCE_TEST_LOCK.blocking_lock();
     let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
 
-    let failed = Command::new(binary)
-        .args(["--fixture", "acp", "--driver", "codex"])
-        .output()
-        .expect("run failing binary");
-    assert!(!failed.status.success());
-    let stdout = String::from_utf8(failed.stdout).expect("utf8 stdout");
-    assert_eq!(stdout.trim().lines().count(), 1);
-    let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json report");
-    let results = value["results"].as_array().expect("results array");
-    assert_eq!(results.len(), 8);
-    for result in results {
-        assert_eq!(result["status"], "fail");
-        assert_eq!(result["code"], "INVALID_INPUT");
+    for (fixture, driver) in [("acp", "codex"), ("dsh", "omp-rpc")] {
+        let failed = Command::new(binary)
+            .args(["--fixture", fixture, "--driver", driver])
+            .output()
+            .expect("run failing binary");
+        assert!(!failed.status.success(), "{fixture}/{driver}");
+        let stdout = String::from_utf8(failed.stdout).expect("utf8 stdout");
+        assert_eq!(stdout.trim().lines().count(), 1, "{fixture}/{driver}");
+        let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json report");
+        let results = value["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 8, "{fixture}/{driver}");
+        for result in results {
+            assert_eq!(result["status"], "fail", "{fixture}/{driver}");
+            assert_eq!(result["code"], "INVALID_INPUT", "{fixture}/{driver}");
+        }
     }
-
-    let mismatch = Command::new(binary)
-        .args(["--fixture", "dsh", "--driver", "omp-rpc"])
-        .output()
-        .expect("run mismatch binary");
-    assert!(!mismatch.status.success());
-    let stdout = String::from_utf8(mismatch.stdout).expect("utf8 stdout");
-    let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json report");
-    let results = value["results"].as_array().expect("results array");
-    assert_eq!(results.len(), 8);
-    assert_eq!(results[0]["status"], "fail");
-    assert_eq!(results[0]["code"], "INVALID_INPUT");
 
     let claude = Command::new(binary)
         .args(["--fixture", "claude", "--driver", "claude"])

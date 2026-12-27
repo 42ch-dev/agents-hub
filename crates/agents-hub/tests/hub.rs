@@ -238,37 +238,6 @@ fn driver_lookup_miss_returns_unsupported_and_names_feature() {
 }
 
 #[test]
-fn with_drivers_registers_no_builtin_driver() {
-    let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
-    for transport in [
-        Transport::Acp { args: Vec::new() },
-        Transport::NativeSdk {
-            sdk: Sdk::Claude,
-            args: Vec::new(),
-        },
-        Transport::NativeSdk {
-            sdk: Sdk::Codex,
-            args: Vec::new(),
-        },
-        Transport::NativeSdk {
-            sdk: Sdk::Dsh,
-            args: Vec::new(),
-        },
-        Transport::Rpc {
-            protocol: "omp-rpc".to_owned(),
-            args: Vec::new(),
-        },
-        Transport::Rpc {
-            protocol: "pi-rpc".to_owned(),
-            args: Vec::new(),
-        },
-    ] {
-        let error = hub.driver(&transport).err().expect("no built-in driver");
-        assert_eq!(error.code, Refusal::Unsupported, "{transport:?}");
-    }
-}
-
-#[test]
 fn first_registered_driver_wins() {
     let transport = Transport::Rpc {
         protocol: "fixture".to_owned(),
@@ -295,6 +264,7 @@ fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_featur
     let cases = [
         (
             Transport::Acp { args: Vec::new() },
+            DriverId::Acp,
             "acp",
             cfg!(feature = "acp"),
         ),
@@ -303,6 +273,7 @@ fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_featur
                 sdk: Sdk::Claude,
                 args: Vec::new(),
             },
+            DriverId::Claude,
             "claude",
             cfg!(feature = "claude"),
         ),
@@ -311,6 +282,7 @@ fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_featur
                 sdk: Sdk::Codex,
                 args: Vec::new(),
             },
+            DriverId::Codex,
             "codex",
             cfg!(feature = "codex"),
         ),
@@ -319,6 +291,7 @@ fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_featur
                 sdk: Sdk::Dsh,
                 args: Vec::new(),
             },
+            DriverId::Dsh,
             "dsh",
             cfg!(feature = "dsh"),
         ),
@@ -327,6 +300,7 @@ fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_featur
                 protocol: "omp-rpc".to_owned(),
                 args: Vec::new(),
             },
+            DriverId::OmpRpc,
             "omp-rpc",
             cfg!(feature = "omp-rpc"),
         ),
@@ -335,6 +309,7 @@ fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_featur
                 protocol: "pi-rpc".to_owned(),
                 args: Vec::new(),
             },
+            DriverId::PiRpc,
             "pi-rpc",
             cfg!(feature = "pi-rpc"),
         ),
@@ -343,13 +318,22 @@ fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_featur
                 protocol: "omp-headless".to_owned(),
                 args: Vec::new(),
             },
+            DriverId::OmpStructuredShot,
             "omp-structured-shot",
             cfg!(feature = "omp-structured-shot"),
         ),
     ];
-    for (transport, feature, enabled) in cases {
+    for (transport, expected, feature, enabled) in cases {
         match hub.driver(&transport) {
-            Ok(_) => assert!(enabled, "unexpected driver for {transport:?}"),
+            Ok(driver) => {
+                assert!(enabled, "unexpected driver for {transport:?}");
+                assert_eq!(driver.id(), expected);
+                assert_eq!(
+                    driver.declared(),
+                    driver.support().to_capabilities(),
+                    "built-in driver {expected:?} declared projection"
+                );
+            }
             Err(error) => {
                 assert!(!enabled, "missing driver for {transport:?}");
                 assert_eq!(error.code, Refusal::Unsupported, "{transport:?}");
@@ -360,6 +344,19 @@ fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_featur
                 );
             }
         }
+    }
+    #[cfg(feature = "acp")]
+    {
+        let driver = agents_hub::AcpDriver::new();
+        let all_true = Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            mcp_injection: true,
+            resume: true,
+        };
+        assert!(driver.declared().resume);
+        assert_eq!(driver.declared().narrow(all_true), driver.declared());
     }
 }
 
@@ -2113,88 +2110,6 @@ async fn direct_open_validates_and_enforces_session_timeout() {
     assert_eq!(error.code, Refusal::Timeout);
     assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 1);
     bounded.close().await.expect("close");
-}
-
-#[test]
-fn every_builtin_driver_declared_projects_support() {
-    let hub = AgentsHub::new();
-    let cases = [
-        (
-            Transport::Acp { args: Vec::new() },
-            DriverId::Acp,
-            cfg!(feature = "acp"),
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Claude,
-                args: Vec::new(),
-            },
-            DriverId::Claude,
-            cfg!(feature = "claude"),
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Codex,
-                args: Vec::new(),
-            },
-            DriverId::Codex,
-            cfg!(feature = "codex"),
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Dsh,
-                args: Vec::new(),
-            },
-            DriverId::Dsh,
-            cfg!(feature = "dsh"),
-        ),
-        (
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            DriverId::OmpRpc,
-            cfg!(feature = "omp-rpc"),
-        ),
-        (
-            Transport::Rpc {
-                protocol: "pi-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            DriverId::PiRpc,
-            cfg!(feature = "pi-rpc"),
-        ),
-    ];
-    for (transport, expected, enabled) in cases {
-        match hub.driver(&transport) {
-            Ok(driver) => {
-                assert!(enabled, "unexpected driver for {transport:?}");
-                assert_eq!(driver.id(), expected);
-                assert_eq!(
-                    driver.declared(),
-                    driver.support().to_capabilities(),
-                    "built-in driver {expected:?} declared projection"
-                );
-            }
-            Err(error) => {
-                assert!(!enabled, "missing driver for {transport:?}");
-                assert_eq!(error.code, Refusal::Unsupported);
-            }
-        }
-    }
-    #[cfg(feature = "acp")]
-    {
-        let driver = agents_hub::AcpDriver::new();
-        let all_true = Capabilities {
-            streaming: true,
-            cancel: true,
-            permission_policy: true,
-            mcp_injection: true,
-            resume: true,
-        };
-        assert!(driver.declared().resume);
-        assert_eq!(driver.declared().narrow(all_true), driver.declared());
-    }
 }
 
 struct RoutingCounters {

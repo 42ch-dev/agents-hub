@@ -2,18 +2,19 @@
 // Tests serialize environment mutations with a process-wide lock held across awaits.
 #![allow(clippy::await_holding_lock)]
 
+mod common;
+
+use common::{HostEnv, lock_env, write_executable};
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
 use agents_hub::{
     AcpDriver, AgentsHub, CatalogBinding, CatalogSource, Driver, ModelCatalog, ModelInfo,
     ProfileBinding, ProviderInfo, Refusal, Refused, SessionProfile, Transport, VerifiedRuntime,
     readonly_reason,
 };
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 const SENTINEL_ENV: &[(&str, &str)] = &[
     ("OPENAI_API_KEY", "sk-proj-sentinel-openai-key-000000"),
@@ -23,39 +24,24 @@ const SENTINEL_ENV: &[(&str, &str)] = &[
 ];
 
 struct EnvSentinels {
+    _env: HostEnv,
     _guard: MutexGuard<'static, ()>,
 }
 
 impl EnvSentinels {
     fn install() -> Self {
-        let guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (key, value) in SENTINEL_ENV {
-            // SAFETY: every test in this binary holds ENV_LOCK while these variables exist.
-            unsafe {
-                std::env::set_var(key, value);
-            }
-        }
-        Self { _guard: guard }
-    }
-}
-
-impl Drop for EnvSentinels {
-    fn drop(&mut self) {
-        for (key, _) in SENTINEL_ENV {
-            // SAFETY: every test in this binary holds ENV_LOCK while these variables exist.
-            unsafe {
-                std::env::remove_var(key);
-            }
+        let guard = lock_env();
+        let env = HostEnv::set(SENTINEL_ENV);
+        Self {
+            _env: env,
+            _guard: guard,
         }
     }
 }
 
 fn write_script(root: &Path, name: &str, body: &str) -> PathBuf {
     let path = root.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}")).expect("script");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("permissions");
+    write_executable(&path, &format!("#!/bin/sh\n{body}"));
     path
 }
 

@@ -59,19 +59,57 @@ fn runtime(view: &DiscoveryView, entry: &str) -> RuntimeView {
         .unwrap_or_else(|| panic!("missing runtime {entry}"))
 }
 
-#[tokio::test]
-async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
-    let _guard = TEST_LOCK.lock().await;
-    HubFake.install();
-    HubFake
-        .call("script", &[json!("structured-events")])
-        .expect("structured events plan");
+struct ScriptedFixtureGuard;
 
+impl ScriptedFixtureGuard {
+    fn install(plan: Option<&str>) -> Self {
+        HubFake.install();
+        if let Some(plan) = plan {
+            HubFake.call("script", &[json!(plan)]).expect("script plan");
+        }
+        Self
+    }
+}
+
+impl Drop for ScriptedFixtureGuard {
+    fn drop(&mut self) {
+        HubFake.install();
+    }
+}
+
+async fn open_scripted_hub(
+    plan: Option<&str>,
+) -> (Instance<DevAgentsHub>, RuntimeView, ScriptedFixtureGuard) {
+    let fake = ScriptedFixtureGuard::install(plan);
     let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
     let discovery = DevAgentsHub::discover(hub.clone(), None)
         .await
         .expect("discover");
     let scripted = runtime(&discovery, "fixture-scripted");
+    (hub, scripted, fake)
+}
+
+async fn open_latency_hub() -> (Instance<DevAgentsHub>, RuntimeView) {
+    let helper = PathBuf::from(env!("CARGO_BIN_EXE_nshm-latency-fixture"));
+    let hub = Instance::new(
+        DevAgentsHub::open_with_latency_fixture(None, Some(helper))
+            .await
+            .expect("open latency dev hub"),
+    );
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover");
+    let latency = runtime(&discovery, "fixture-latency-process");
+    (hub, latency)
+}
+
+#[tokio::test]
+async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
+    let _guard = TEST_LOCK.lock().await;
+    let (hub, scripted, _fake) = open_scripted_hub(Some("structured-events")).await;
+    let discovery = DevAgentsHub::discover(hub.clone(), None)
+        .await
+        .expect("discover");
 
     let adaptation = discovery
         .adaptations
@@ -149,55 +187,27 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
         .expect("close fixture session");
     assert_eq!(proof.class, ReclaimClass::Unverified);
     DevAgentsHub::close(hub).await.expect("close dev hub");
-    HubFake.install();
 }
 
 #[tokio::test]
-async fn structured_shot_without_a_plan_returns_unsupported() {
+async fn structured_shot_refuses_missing_plan_and_times_out() {
     let _guard = TEST_LOCK.lock().await;
-    HubFake.install();
-    let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
-    let discovery = DevAgentsHub::discover(hub.clone(), None)
-        .await
-        .expect("discover");
-    let scripted = runtime(&discovery, "fixture-scripted");
-    let session = Instance::new(
-        DevAgentsHub::open_session(hub.clone(), scripted, structured_shot_contract(100))
+    for (plan, timeout_ms, expected_code) in
+        [(None, 100, "UNSUPPORTED"), (Some("hang"), 20, "TIMEOUT")]
+    {
+        let (hub, scripted, _fake) = open_scripted_hub(plan).await;
+        let session = Instance::new(
+            DevAgentsHub::open_session(hub.clone(), scripted, structured_shot_contract(timeout_ms))
+                .await
+                .expect("open structured shot session"),
+        );
+        let error = DevSession::turn(session.clone(), structured_shot_request(), None, None)
             .await
-            .expect("open structured shot session"),
-    );
-    let error = DevSession::turn(session.clone(), structured_shot_request(), None, None)
-        .await
-        .expect_err("missing script plan refusal");
-    assert_eq!(error.code(), Some("UNSUPPORTED"));
-    DevSession::close(session).await.expect("close session");
-    DevAgentsHub::close(hub).await.expect("close hub");
-    HubFake.install();
-}
-
-#[tokio::test]
-async fn structured_shot_uses_the_session_timeout_through_the_dev_seam() {
-    let _guard = TEST_LOCK.lock().await;
-    HubFake.install();
-    HubFake.call("script", &[json!("hang")]).expect("hang plan");
-
-    let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
-    let discovery = DevAgentsHub::discover(hub.clone(), None)
-        .await
-        .expect("discover");
-    let scripted = runtime(&discovery, "fixture-scripted");
-    let session = Instance::new(
-        DevAgentsHub::open_session(hub.clone(), scripted, structured_shot_contract(20))
-            .await
-            .expect("open structured shot session"),
-    );
-    let error = DevSession::turn(session.clone(), structured_shot_request(), None, None)
-        .await
-        .expect_err("structured shot timeout");
-    assert_eq!(error.code(), Some("TIMEOUT"));
-    DevSession::close(session).await.expect("close session");
-    DevAgentsHub::close(hub).await.expect("close hub");
-    HubFake.install();
+            .expect_err("structured shot refusal");
+        assert_eq!(error.code(), Some(expected_code), "plan={plan:?}");
+        DevSession::close(session).await.expect("close session");
+        DevAgentsHub::close(hub).await.expect("close hub");
+    }
 }
 
 #[cfg(unix)]
@@ -245,15 +255,7 @@ async fn close_during_streaming_settles_the_turn_without_panicking() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let _guard = TEST_LOCK.lock().await;
-            HubFake.install();
-            HubFake
-                .call("script", &[json!("stream 20 1 5")])
-                .expect("stream plan");
-            let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
-            let discovery = DevAgentsHub::discover(hub.clone(), None)
-                .await
-                .expect("discover");
-            let scripted = runtime(&discovery, "fixture-scripted");
+            let (hub, scripted, _fake) = open_scripted_hub(Some("stream 20 1 5")).await;
             let session = Instance::new(
                 DevAgentsHub::open_session(hub.clone(), scripted, pure_reasoning_contract())
                     .await
@@ -273,66 +275,13 @@ async fn close_during_streaming_settles_the_turn_without_panicking() {
             let outcome = turn.await.expect("turn task").expect("turn settles");
             assert_eq!(outcome.stop.reason, StopReason::EndTurn);
             DevAgentsHub::close(hub).await.expect("close hub");
-            HubFake.install();
         })
         .await;
 }
 
 #[tokio::test]
-async fn latency_driver_reports_measured_frames_through_the_dev_session() {
-    let helper = PathBuf::from(env!("CARGO_BIN_EXE_nshm-latency-fixture"));
-    let hub = Instance::new(
-        DevAgentsHub::open_with_latency_fixture(None, Some(helper))
-            .await
-            .expect("open latency dev hub"),
-    );
-    let discovery = DevAgentsHub::discover(hub.clone(), None)
-        .await
-        .expect("discover");
-    let latency = runtime(&discovery, "fixture-latency-process");
-    let session = Instance::new(
-        DevAgentsHub::open_session(hub.clone(), latency, agentic_contract())
-            .await
-            .expect("open latency session"),
-    );
-    DevSession::begin_latency_turn(session.clone()).expect("begin latency");
-    let outcome = DevSession::turn(
-        session.clone(),
-        TurnRequestView::new(r#"{"frames":2}"#.to_owned())
-            .with_profile(Some(SessionProfileView::Agentic))
-            .with_consent(None)
-            .with_output_schema(None),
-        None,
-        None,
-    )
-    .await
-    .expect("latency turn");
-    assert_eq!(outcome.stop.reason, StopReason::EndTurn);
-    DevSession::ack_latency_frame(session.clone(), 1);
-    DevSession::ack_latency_frame(session.clone(), 2);
-    let report = DevSession::take_latency_report(session.clone()).expect("latency report");
-    assert_eq!(report.frames.len(), 2);
-    assert_eq!(report.frames[0].seq, 1);
-    assert_eq!(report.frames[1].seq, 2);
-    assert_eq!(report.final_post_after_driver_completion, None);
-    DevSession::close(session)
-        .await
-        .expect("close latency session");
-    DevAgentsHub::close(hub).await.expect("close latency hub");
-}
-
-#[tokio::test]
 async fn concurrent_dev_sessions_keep_latency_measurements_isolated() {
-    let helper = PathBuf::from(env!("CARGO_BIN_EXE_nshm-latency-fixture"));
-    let hub = Instance::new(
-        DevAgentsHub::open_with_latency_fixture(None, Some(helper))
-            .await
-            .expect("open latency dev hub"),
-    );
-    let discovery = DevAgentsHub::discover(hub.clone(), None)
-        .await
-        .expect("discover");
-    let latency = runtime(&discovery, "fixture-latency-process");
+    let (hub, latency) = open_latency_hub().await;
     let first = Instance::new(
         DevAgentsHub::open_session(hub.clone(), latency.clone(), agentic_contract())
             .await
@@ -400,6 +349,8 @@ async fn concurrent_dev_sessions_keep_latency_measurements_isolated() {
             .collect::<Vec<_>>(),
         vec![1, 2, 3, 4, 5]
     );
+    assert_eq!(first_report.final_post_after_driver_completion, None);
+    assert_eq!(second_report.final_post_after_driver_completion, None);
     DevSession::close(first)
         .await
         .expect("close first latency session");
@@ -412,12 +363,10 @@ async fn concurrent_dev_sessions_keep_latency_measurements_isolated() {
 #[tokio::test]
 async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_once() {
     let _guard = TEST_LOCK.lock().await;
-    HubFake.install();
-    let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
+    let (hub, scripted, _fake) = open_scripted_hub(None).await;
     let discovery = DevAgentsHub::discover(hub.clone(), None)
         .await
         .expect("discover");
-    let scripted = runtime(&discovery, "fixture-scripted");
 
     // 1. Ordered multi-binding exposed in adaptation (primary + fallback).
     let adaptation = discovery
@@ -535,7 +484,6 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
     );
 
     DevAgentsHub::close(hub).await.expect("close hub");
-    HubFake.install();
 }
 
 #[test]
@@ -586,7 +534,7 @@ fn dev_hub_refusal_helpers_delegate_and_fail_closed() {
 #[tokio::test]
 async fn dev_hub_exposes_binding_session_helpers_and_handle_closed() {
     let _guard = TEST_LOCK.lock().await;
-    HubFake.install();
+    let _fake = ScriptedFixtureGuard::install(None);
     let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
     let discovery = DevAgentsHub::discover(hub.clone(), Some(DiscoveryOptionsView::default()))
         .await
@@ -659,7 +607,6 @@ async fn dev_hub_exposes_binding_session_helpers_and_handle_closed() {
         .await
         .expect_err("disposed dev hub discover");
     assert_eq!(error.code(), Some("HANDLE_CLOSED"));
-    HubFake.install();
 }
 
 #[cfg(unix)]

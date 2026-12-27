@@ -344,15 +344,40 @@ export const FIXTURE_RUNTIME: RuntimeView = {
   entry: "fixture-scripted",
 };
 
-export function readyDiscovery(runtime: RuntimeView = FIXTURE_RUNTIME): DiscoveryView {
+export function makeDiscovery(
+  overrides: Partial<DiscoveryView> = {},
+): DiscoveryView {
+  const runtimes = overrides.runtimes ?? [];
+  const notInstalled = overrides.notInstalled ?? [];
+  const probeFailed = overrides.probeFailed ?? [];
+  const untrusted = overrides.untrusted ?? [];
+  const adaptations = overrides.adaptations ?? [];
+  const spellings =
+    overrides.spellings ??
+    Array.from(
+      new Set([
+        ...runtimes.map((runtime) => runtime.entry),
+        ...notInstalled,
+        ...probeFailed,
+        ...untrusted,
+        ...adaptations.map((adaptation) => adaptation.entry),
+      ]),
+    ).map((entry) => ({ spelling: entry, entry }));
   return {
-    runtimes: [runtime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
-    adaptations: [makeAdaptation(runtime.entry)],
-    spellings: [{ spelling: runtime.entry, entry: runtime.entry }],
+    runtimes,
+    notInstalled,
+    probeFailed,
+    probeFailedReasons: overrides.probeFailedReasons ?? [],
+    untrusted,
+    untrustedReasons: overrides.untrustedReasons ?? [],
+    adaptations,
+    spellings,
   };
+}
+
+export function readyDiscovery(runtime: RuntimeView = FIXTURE_RUNTIME): DiscoveryView {
+  return makeDiscovery({
+    runtimes: [runtime],
+    adaptations: [makeAdaptation(runtime.entry)],
+  });
 }

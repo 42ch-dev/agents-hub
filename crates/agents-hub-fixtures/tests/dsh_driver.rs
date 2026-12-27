@@ -5,8 +5,9 @@
 mod common;
 
 use common::{
-    Recorder, assert_error_chain_redacted, assert_no_group_members, current_uid, lock_env,
-    wait_for_file,
+    HostEnv, Recorder, assert_clean_proof, assert_error_chain_redacted, assert_no_group_members,
+    discover_verified, lock_env, probe_env_for, prompt_lines_in, read_pids_in, setup_fixture_home,
+    wait_for_file, wait_for_json_file,
 };
 
 use std::fs;
@@ -14,8 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
-use agents_hub::manifest::Manifest;
+use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, ContentBlock, Driver, DriverId,
     HostAuthStatus, McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal,
@@ -23,40 +23,10 @@ use agents_hub::{
     StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{DshDriver, DshTimeouts};
-use agents_hub_dev::supervise::{Cleanup, ReclaimProof, ReclaimReason, TreeExit};
+use agents_hub_dev::supervise::ReclaimReason;
 use agents_hub_dev::{DshApi, DshLoopbackDriver, DshModelConfig};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-struct HostEnv {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-}
-
-impl HostEnv {
-    fn set(vars: &[(&'static str, &str)]) -> Self {
-        let mut saved = Vec::with_capacity(vars.len());
-        for &(name, value) in vars {
-            saved.push((name, std::env::var_os(name)));
-            unsafe {
-                std::env::set_var(name, value);
-            }
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for HostEnv {
-    fn drop(&mut self) {
-        for (name, value) in self.saved.drain(..) {
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-    }
-}
 
 const SECRET_ENV: [(&str, &str); 5] = [
     ("OPENAI_API_KEY", "sentinel-openai-key"),
@@ -74,27 +44,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().expect("temporary fixture");
-        let home = root.path().join("home");
-        let bin = home.join("bin");
-        fs::create_dir_all(&bin).expect("fixture bin");
-        for name in [".zshrc", ".bashrc", ".profile"] {
-            fs::write(home.join(name), "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n")
-                .expect("shell rc");
-        }
-        fs::write(home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n").expect("bash profile");
-        fs::create_dir_all(home.join(".config/fish")).expect("fish config");
-        fs::write(
-            home.join(".config/fish/config.fish"),
-            "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
-        )
-        .expect("fish config");
-        let executable = bin.join("dsh");
-        if fs::hard_link(env!("CARGO_BIN_EXE_dsh-fixture"), &executable).is_err() {
-            fs::copy(env!("CARGO_BIN_EXE_dsh-fixture"), &executable).expect("copy fixture");
-        }
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("mode");
+        let (root, home) = setup_fixture_home("dsh", env!("CARGO_BIN_EXE_dsh-fixture"));
         Self {
             _root: root,
             home,
@@ -132,34 +82,16 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        let mut env = std::collections::HashMap::new();
-        env.insert(
-            "PATH".to_owned(),
-            format!("{}/bin:/usr/bin:/bin", self.home.display()),
-        );
-        ProbeEnv::new(
-            PathBuf::from("/bin/zsh"),
-            self.home.clone(),
-            current_uid(),
-            Duration::from_secs(5),
-            env,
-        )
+        probe_env_for(&self.home)
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
-        let manifest = Manifest::parse(
+        discover_verified(
             r#"{"version":2,"entries":[{"id":"dsh","command":"dsh","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"dsh"}}}]}]}"#,
-        ).expect("manifest");
-        let report = Discovery::run(&manifest, &self.env(), registry).await;
-        report
-            .candidates
-            .into_iter()
-            .map(|(_, verdict)| match verdict {
-                Discovered::Verified(handle) => handle,
-                other => panic!("fixture discovery failed: {other:?}"),
-            })
-            .next()
-            .expect("verified runtime")
+            &self.env(),
+            registry,
+        )
+        .await
     }
 
     fn run_dir(&self, scenario: &str) -> PathBuf {
@@ -213,31 +145,11 @@ impl Fixture {
 }
 
 fn fixture_pids(dir: &Path) -> Vec<u32> {
-    fs::read_to_string(dir.join("fixture-pids"))
-        .expect("pids")
-        .split_whitespace()
-        .filter_map(|value| value.parse().ok())
-        .collect()
+    read_pids_in(&dir.join("fixture-pids"))
 }
 
 fn prompt_lines(dir: &Path) -> Vec<String> {
-    fs::read_to_string(dir.join("fixture-prompts.log"))
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn assert_clean_proof(proof: &ReclaimProof) {
-    assert!(
-        matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
-        "tree not reclaimed: {proof:?}"
-    );
-    assert!(
-        matches!(proof.cleanup, Cleanup::Done { .. }),
-        "cleanup failed: {proof:?}"
-    );
+    prompt_lines_in(dir)
 }
 
 async fn wait_for_pids(dir: &Path) -> Vec<u32> {
@@ -250,15 +162,7 @@ fn short_driver(_admission: Duration) -> DshDriver {
 }
 
 async fn fixture_env(dir: &Path) -> Value {
-    for _ in 0..1000 {
-        if let Ok(text) = fs::read_to_string(dir.join("fixture-env.json"))
-            && let Ok(value) = serde_json::from_str::<Value>(&text)
-        {
-            return value;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("fixture never wrote fixture-env.json");
+    wait_for_json_file(&dir.join("fixture-env.json")).await
 }
 
 fn private_home(env: &Value) -> PathBuf {

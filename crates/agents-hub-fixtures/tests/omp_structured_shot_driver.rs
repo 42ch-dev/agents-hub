@@ -1,8 +1,14 @@
 #![cfg(unix)]
 
+mod common;
+
+use common::{
+    Recorder, assert_clean_proof, group_members, install_fixture, read_json, read_pids_in,
+    wait_for_file_within, wait_for_group_member, write_executable,
+};
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -12,13 +18,12 @@ use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::CatalogBinding;
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CatalogReason, CatalogSource, CatalogTier,
-    Destination, Driver, DriverId, FrameSink, HostAuthStatus, ModelSelection,
-    OmpStructuredShotDriver, ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, Session, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
-    StructuredShotTask, Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify,
-    same_transport,
+    Destination, Driver, DriverId, HostAuthStatus, ModelSelection, OmpStructuredShotDriver,
+    ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, Session,
+    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask,
+    Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify, same_transport,
 };
-use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
+use agents_hub_dev::supervise::Cleanup;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -64,20 +69,10 @@ impl Fixture {
         let bin = root.path().join("bin");
         fs::create_dir_all(&bin).expect("fixture bin");
         let executable = bin.join("omp");
-        if fs::hard_link(
+        install_fixture(
             env!("CARGO_BIN_EXE_omp-structured-shot-fixture"),
             &executable,
-        )
-        .is_err()
-        {
-            fs::copy(
-                env!("CARGO_BIN_EXE_omp-structured-shot-fixture"),
-                &executable,
-            )
-            .expect("copy fixture executable");
-        }
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-            .expect("fixture executable mode");
+        );
 
         let manifest = Discovery::builtin_manifest().expect("built-in manifest");
         let entry = manifest
@@ -126,22 +121,6 @@ impl Fixture {
     }
 }
 
-#[derive(Default, Clone)]
-struct Recorder(std::sync::Arc<Mutex<Vec<TurnFrame>>>);
-
-impl Recorder {
-    fn frames(&self) -> Vec<TurnFrame> {
-        self.0.lock().expect("recorder lock").clone()
-    }
-}
-
-impl FrameSink for Recorder {
-    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
-        self.0.lock().expect("recorder lock").push(frame);
-        Ok(())
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct SchemaObservation {
     cwd: PathBuf,
@@ -178,12 +157,6 @@ fn request(prompt: &str, schema: Value, _deadline: Option<Duration>) -> TurnRequ
     TurnRequest::StructuredShot(StructuredShotTask::new(prompt.to_owned(), schema))
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> T {
-    let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-    serde_json::from_slice(&bytes)
-        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
-}
-
 fn read_args(caller: &Path) -> Vec<String> {
     read_json(&caller.join("fixture-args.json"))
 }
@@ -197,11 +170,7 @@ fn read_observation(caller: &Path) -> SchemaObservation {
 }
 
 fn read_pids(caller: &Path) -> Vec<u32> {
-    fs::read_to_string(caller.join("fixture-pids"))
-        .expect("fixture pids")
-        .split_whitespace()
-        .map(|value| value.parse().expect("fixture pid"))
-        .collect()
+    read_pids_in(&caller.join("fixture-pids"))
 }
 
 fn read_exit_code(caller: &Path) -> i32 {
@@ -390,78 +359,8 @@ fn assert_refused_redacted(
     assert_error_chain_redacted(error, &forbidden);
 }
 
-fn group_members(pgid: u32) -> Vec<u32> {
-    let output = Command::new("/bin/ps")
-        .args(["-axo", "pgid=,stat=,pid="])
-        .output()
-        .expect("ps");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let group: u32 = fields.next()?.parse().ok()?;
-            let stat = fields.next()?;
-            let pid: u32 = fields.next()?.parse().ok()?;
-            (group == pgid && !stat.starts_with('Z')).then_some(pid)
-        })
-        .collect()
-}
-
 async fn wait_for_file(path: &Path) {
-    tokio::time::timeout(READY_BUDGET, async {
-        while !path.exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|error| {
-        let entries = path
-            .parent()
-            .map(|parent| {
-                fs::read_dir(parent)
-                    .map(|entries| {
-                        entries
-                            .map(|entry| entry.map(|entry| entry.path()).unwrap_or_default())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        panic!(
-            "fixture never wrote {} within {READY_BUDGET:?}: {error}; entries={entries:?}",
-            path.display()
-        );
-    });
-}
-
-async fn wait_for_group_member(pgid: u32, member: u32) {
-    tokio::time::timeout(WAIT_BUDGET, async {
-        while !group_members(pgid).contains(&member) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|error| {
-        panic!("fixture descendant {member} never joined group {pgid}: {error}");
-    });
-}
-
-fn assert_clean_proof(proof: &ReclaimProof) {
-    assert!(
-        matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
-        "tree was not reclaimed: {proof:?}"
-    );
-    assert!(
-        matches!(proof.cleanup, Cleanup::Done { .. }),
-        "cleanup failed: {proof:?}"
-    );
-    if let Some(pgid) = proof.pgid {
-        assert!(
-            group_members(pgid).is_empty(),
-            "process group {pgid} still has members: {:?}",
-            group_members(pgid)
-        );
-    }
+    wait_for_file_within(path, READY_BUDGET).await;
 }
 
 struct HangTeardown {
@@ -869,16 +768,13 @@ async fn probe_appends_binding_extras_after_sealed_args() {
     let executable = fixture._root.path().join("bin/omp");
     let probe_record = fixture._root.path().join("probe-argv.txt");
     let probe_wrapper = fixture._root.path().join("bin/omp-probe-wrapper");
-    fs::write(
+    write_executable(
         &probe_wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
             probe_record.display()
         ),
-    )
-    .expect("probe wrapper");
-    fs::set_permissions(&probe_wrapper, fs::Permissions::from_mode(0o755))
-        .expect("probe wrapper mode");
+    );
     let mut bindings = entry.bindings.clone();
     bindings[2].transport = Transport::Headless {
         protocol: "omp-headless".to_owned(),

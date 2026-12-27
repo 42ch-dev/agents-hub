@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    ApprovalReply, ScriptedApprovalHandler, assert_error_chain_redacted, current_uid, fixture_lock,
-    set_mode, write_rc,
+    ApprovalReply, HostEnv, ScriptedApprovalHandler, assert_error_chain_redacted, current_uid,
+    fixture_lock, install_fixture, set_mode, write_rc,
 };
 
 use std::collections::HashSet;
@@ -29,47 +29,6 @@ use agents_hub::{
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
 
-struct HostEnv {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-}
-
-impl HostEnv {
-    fn remove(vars: &[&'static str]) -> Self {
-        let mut saved = Vec::with_capacity(vars.len());
-        for &name in vars {
-            saved.push((name, std::env::var_os(name)));
-            unsafe {
-                std::env::remove_var(name);
-            }
-        }
-        Self { saved }
-    }
-
-    fn set(vars: &[(&'static str, &str)]) -> Self {
-        let mut saved = Vec::with_capacity(vars.len());
-        for &(name, value) in vars {
-            saved.push((name, std::env::var_os(name)));
-            unsafe {
-                std::env::set_var(name, value);
-            }
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for HostEnv {
-    fn drop(&mut self) {
-        for (name, value) in self.saved.drain(..) {
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-    }
-}
-
 const SECRET_ENV: [(&str, &str); 6] = [
     ("OPENAI_API_KEY", "sentinel-openai-key"),
     ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
@@ -78,13 +37,6 @@ const SECRET_ENV: [(&str, &str); 6] = [
     ("GOOGLE_API_KEY", "sentinel-google-key"),
     ("AGENTS_HUB_CALLER_SECRET_CANARY", "caller-secret-canary"),
 ];
-
-fn install_fixture(src: &str, target: &Path) {
-    if fs::hard_link(src, target).is_err() {
-        fs::copy(src, target).expect("copy fixture");
-    }
-    set_mode(target, 0o755);
-}
 
 struct Harness {
     _root: TempDir,
