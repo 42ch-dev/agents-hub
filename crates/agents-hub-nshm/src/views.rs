@@ -2606,8 +2606,6 @@ pub struct RefusalProbe {
     pub message: Option<String>,
     /// Whether the turn had already sent prompt bytes; defaults to `false`.
     pub prompt_dispatched: bool,
-    /// The sanitized trust failure reason literal, when present and recognized.
-    pub trust_reason: Option<TrustFailureReason>,
 }
 
 impl JsValue for RefusalProbe {
@@ -2629,6 +2627,55 @@ impl JsValue for RefusalProbe {
             code: string_field(value, "code"),
             message: string_field(value, "message"),
             prompt_dispatched,
+        })
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        for (key, value) in [
+            ("code", self.code.as_deref()),
+            ("message", self.message.as_deref()),
+        ] {
+            if let Some(value) = value {
+                let raw = host.new_string(value)?;
+                host.set_field(object, key, raw)?;
+            }
+        }
+        let dispatched = host.new_bool(self.prompt_dispatched);
+        host.set_field(object, "promptDispatched", dispatched)?;
+        Ok(owned)
+    }
+}
+
+/// A non-throwing probe of a thrown refusal's trust failure reason.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalTrustProbe {
+    /// The stable refusal code, when the input is a refusal-shaped object.
+    pub code: Option<String>,
+    /// The sanitized trust failure reason literal, when present and recognized.
+    pub trust_reason: Option<TrustFailureReason>,
+}
+
+impl RefusalTrustProbe {
+    #[must_use]
+    pub fn new(code: Option<String>, trust_reason: Option<TrustFailureReason>) -> Self {
+        Self { code, trust_reason }
+    }
+}
+
+impl JsValue for RefusalTrustProbe {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "unknown".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        fn string_field(value: JsIn<'_>, key: &str) -> Option<String> {
+            value.field(key).ok()?.get().as_string()
+        }
+        Ok(Self {
+            code: string_field(value, "code"),
             trust_reason: string_field(value, "trustReason")
                 .as_deref()
                 .and_then(TrustFailureReason::parse),
@@ -2640,7 +2687,6 @@ impl JsValue for RefusalProbe {
         let object = owned.get().raw();
         for (key, value) in [
             ("code", self.code.as_deref()),
-            ("message", self.message.as_deref()),
             (
                 "trustReason",
                 self.trust_reason.as_ref().map(TrustFailureReason::as_str),
@@ -2651,8 +2697,6 @@ impl JsValue for RefusalProbe {
                 host.set_field(object, key, raw)?;
             }
         }
-        let dispatched = host.new_bool(self.prompt_dispatched);
-        host.set_field(object, "promptDispatched", dispatched)?;
         Ok(owned)
     }
 }
@@ -2677,8 +2721,8 @@ pub(crate) fn refusal_recovery_class(error: RefusalProbe) -> RecoveryClass {
 
 /// Returns the sanitized trust failure reason for an untrusted-file refusal only.
 #[must_use]
-pub(crate) fn refusal_trust_reason(error: RefusalProbe) -> Option<TrustFailureReason> {
-    if refusal_from_probe(&error)? == Refusal::UntrustedFile {
+pub(crate) fn refusal_trust_reason(error: RefusalTrustProbe) -> Option<TrustFailureReason> {
+    if Refusal::parse(error.code.as_deref()?)? == Refusal::UntrustedFile {
         error.trust_reason
     } else {
         None

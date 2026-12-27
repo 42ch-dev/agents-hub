@@ -16,8 +16,9 @@ use agents_hub_nshm::{
     AcpAgentSpecView, AdaptationView, AgentsHub, ApprovalAnswer, ApprovalRequestView,
     CapabilityView, CatalogSource, ContractView, DiscoveryOptionsView, DiscoveryView, FrameView,
     ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, ProbeView, ProfileBindingView,
-    RecoveryClass, RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView, Session,
-    SessionProfileView, TrustFailureReason, TurnOutcomeView, TurnRequestView, refusal_to_js_error,
+    RecoveryClass, RefusalCode, RefusalProbe, RefusalTrustProbe, RefusalView, RunOnceResultView,
+    RuntimeView, Session, SessionProfileView, TrustFailureReason, TurnOutcomeView, TurnRequestView,
+    refusal_to_js_error,
 };
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
 
@@ -259,7 +260,7 @@ impl DevAgentsHub {
 
     /// Returns the sanitized trust failure reason for an untrusted-file refusal.
     #[must_use]
-    pub fn refusal_trust_reason(error: RefusalProbe) -> Option<TrustFailureReason> {
+    pub fn refusal_trust_reason(error: RefusalTrustProbe) -> Option<TrustFailureReason> {
         AgentsHub::refusal_trust_reason(error)
     }
 
