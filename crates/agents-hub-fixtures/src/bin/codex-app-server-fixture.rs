@@ -114,11 +114,17 @@ async fn run() {
                 }
                 continue;
             }
+            JsonRpcMessage::Error(error) => {
+                if let Some((_, _, replies)) = &active {
+                    let _ = replies
+                        .send(serde_json::to_value(&error).expect("fixture error response json"));
+                }
+                continue;
+            }
             JsonRpcMessage::Notification(notification) => {
                 record_notification(requests_file.as_deref(), &notification.method);
                 continue;
             }
-            _ => continue,
         };
         match request.method.as_str() {
             methods::MODELPROVIDER_LIST => {
@@ -1350,6 +1356,142 @@ async fn run_plan(
                     .to_string(),
                 );
             }
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "permissions-approval" => {
+            let request = JsonRpcRequest {
+                id: RequestId::String("permissions-1".to_owned()),
+                method: methods::PERMISSIONS_REQUEST_APPROVAL.to_owned(),
+                params: Some(serde_json::json!({
+                    "cwd": "/fixture",
+                    "itemId": "permissions-item",
+                    "permissions": {
+                        "fileSystem": {
+                            "read": ["/fixture/read"],
+                            "write": ["/fixture/write"]
+                        },
+                        "network": {"enabled": true}
+                    },
+                    "reason": "grant fixture permissions",
+                    "startedAtMs": 0,
+                    "threadId": thread_id,
+                    "turnId": turn_id
+                })),
+            };
+            let response = read(writer, request, replies).await.unwrap_or_default();
+            if let Some(path) = witness_file {
+                let _ =
+                    std::fs::write(format!("{path}.permissions-response"), response.to_string());
+            }
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "user-input-multi" => {
+            let request = JsonRpcRequest {
+                id: RequestId::String("user-input-multi-1".to_owned()),
+                method: methods::TOOL_REQUEST_USER_INPUT.to_owned(),
+                params: Some(
+                    serde_json::to_value(ToolRequestUserInputParams {
+                        auto_resolution_ms: None,
+                        is_blocking: true,
+                        item_id: "question-multi-item".to_owned(),
+                        questions: vec![
+                            ToolRequestUserInputQuestion {
+                                header: "First".to_owned(),
+                                id: "q1".to_owned(),
+                                is_other: None,
+                                is_secret: None,
+                                options: None,
+                                question: "First value?".to_owned(),
+                            },
+                            ToolRequestUserInputQuestion {
+                                header: "Second".to_owned(),
+                                id: "q2".to_owned(),
+                                is_other: None,
+                                is_secret: None,
+                                options: None,
+                                question: "Second value?".to_owned(),
+                            },
+                        ],
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    })
+                    .expect("multi user input params"),
+                ),
+            };
+            let response = read(writer, request, replies).await.unwrap_or_default();
+            if let Some(path) = witness_file {
+                let _ = std::fs::write(
+                    format!("{path}.user-input-multi-response"),
+                    response.to_string(),
+                );
+            }
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "command-stream" => {
+            let started_payload = ThreadItemPayload::CommandExecution {
+                aggregated_output: None,
+                command: "fixture-command".to_owned(),
+                command_actions: Vec::new(),
+                cwd: serde_json::json!("/fixture"),
+                duration_ms: None,
+                exit_code: None,
+                id: "cmd-stream".to_owned(),
+                plugin_id: None,
+                process_id: None,
+                script_path: None,
+                source: None,
+                status: CommandExecutionStatus::InProgress,
+            };
+            notify(
+                writer,
+                methods::ITEM_STARTED,
+                &ItemStartedNotification {
+                    item: started_payload.into(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    started_at_ms: 0,
+                },
+            )
+            .await;
+            for delta in ["hel", "lo"] {
+                notify(
+                    writer,
+                    methods::CMD_OUTPUT_DELTA,
+                    &CommandExecutionOutputDeltaNotification {
+                        delta: delta.to_owned(),
+                        item_id: "cmd-stream".to_owned(),
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    },
+                )
+                .await;
+            }
+            let completed_payload = ThreadItemPayload::CommandExecution {
+                aggregated_output: Some("hello".to_owned()),
+                command: "fixture-command".to_owned(),
+                command_actions: Vec::new(),
+                cwd: serde_json::json!("/fixture"),
+                duration_ms: None,
+                exit_code: Some(0),
+                id: "cmd-stream".to_owned(),
+                plugin_id: None,
+                process_id: None,
+                script_path: None,
+                source: None,
+                status: CommandExecutionStatus::Completed,
+            };
+            notify(
+                writer,
+                methods::ITEM_COMPLETED,
+                &ItemCompletedNotification {
+                    item: completed_payload.into(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    completed_at_ms: 1,
+                    content_token_count: None,
+                },
+            )
+            .await;
             complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
         }
         "hang" | "hang-ignore-cancel" => {

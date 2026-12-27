@@ -54,8 +54,9 @@ pub use contracts::{
     CatalogReason, CatalogSource, CatalogTier, ContentBlock, Destination, Driver, DriverId,
     FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
     ProbeReport, ProviderInfo, ProviderKind, PureReasoning, SandboxPolicy, Sdk, Session,
-    SessionOptions, SessionProfile, SessionSeal, StopReason, StructuredShotTask, ToolCallStatus,
-    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, open_bounded, readonly_reason,
+    SessionOptions, SessionProfile, SessionSeal, StopReason, StructuredShotTask,
+    TURN_STREAM_CAPACITY, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    TurnStream, Usage, open_bounded, readonly_reason,
 };
 /// Documented discovery contract; implementation details stay crate-private.
 pub mod discovery {
@@ -70,12 +71,12 @@ pub use discovery::{
     PathEnrichment, ProbeEnv, ProbeFailure, ProbeShell, ShellAnswer,
 };
 pub use handles::{
-    FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, VerifiedBinding, VerifiedCatalogBinding,
-    VerifiedRuntime,
+    FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TrustFailureReason, VerifiedBinding,
+    VerifiedCatalogBinding, VerifiedRuntime,
 };
 pub use hub::{AgentsHub, canonical_cwd, same_transport};
 pub use manifest::{CatalogBinding, CatalogParser, CliRecipe, ProfileBinding};
-pub use refusal::{Refusal, Refused};
+pub use refusal::{RecoveryClass, Refusal, Refused};
 pub use supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,
     TreeExit,

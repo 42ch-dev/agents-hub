@@ -129,6 +129,20 @@ fn main() {
                     );
                     hang();
                 }
+                if scenario == "rate-limit-error" {
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": request.get("id"),
+                            "error": {
+                                "code": -32000,
+                                "message": "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/private/host"
+                            }
+                        }),
+                    );
+                    hang();
+                }
                 if scenario == "init-events" {
                     notify(
                         &mut out,

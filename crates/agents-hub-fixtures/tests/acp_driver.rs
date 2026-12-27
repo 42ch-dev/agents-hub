@@ -1686,6 +1686,80 @@ async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
 }
 
 #[tokio::test]
+async fn session_env_scopes_mcp_env_and_explicit_headers_per_server() {
+    let harness = Harness::new("caps load-session http sse").await;
+    let _env = HostEnv::set(&[
+        ("MCP_EXTRA_VALUE", "host-value"),
+        ("MCP_HEADER_A", "host-header-a"),
+        ("MCP_HEADER_B", "host-header-b"),
+    ]);
+    let _absent = HostEnv::remove(&["MCP_ABSENT_VALUE"]);
+    let options = harness
+        .options(PermissionMode::DenyAll)
+        .with_env(vec![
+            ("MCP_EXTRA_VALUE".to_owned(), "session-value".to_owned()),
+            ("MCP_HEADER_A".to_owned(), "auth-a".to_owned()),
+            ("MCP_HEADER_B".to_owned(), "auth-b".to_owned()),
+        ])
+        .with_mcp_servers(vec![
+            McpServer::new(
+                "local-tools".to_owned(),
+                McpTransport::Stdio {
+                    command: "fixture-mcp".to_owned(),
+                    args: vec!["--stdio".to_owned()],
+                    env_keys: vec!["MCP_EXTRA_VALUE".to_owned(), "MCP_ABSENT_VALUE".to_owned()],
+                },
+            ),
+            McpServer::new(
+                "remote-http".to_owned(),
+                McpTransport::Http {
+                    url: "https://fixture.invalid/mcp".to_owned(),
+                    header_env_keys: vec![
+                        "Authorization=MCP_HEADER_A".to_owned(),
+                        "X-Custom=MCP_HEADER_B".to_owned(),
+                    ],
+                },
+            ),
+            McpServer::new(
+                "remote-sse".to_owned(),
+                McpTransport::Sse {
+                    url: "https://fixture.invalid/sse".to_owned(),
+                    header_env_keys: vec!["Authorization=MCP_HEADER_B".to_owned()],
+                },
+            ),
+        ]);
+    let debug = format!("{options:?}");
+    for forbidden in ["session-value", "auth-a", "auth-b", "host-value"] {
+        assert!(!debug.contains(forbidden), "leaked {forbidden} in {debug}");
+    }
+    let session = harness
+        .driver
+        .open(&harness.runtime, &harness.registry, options)
+        .await
+        .expect("open session with session-scoped MCP env");
+    let requests = harness.read_requests();
+    let servers = requests[0]["params"]["mcpServers"]
+        .as_array()
+        .expect("mcpServers array");
+    assert_eq!(
+        servers[0]["env"],
+        serde_json::json!([{"name": "MCP_EXTRA_VALUE", "value": "session-value"}])
+    );
+    assert_eq!(
+        servers[1]["headers"],
+        serde_json::json!([
+            {"name": "Authorization", "value": "auth-a"},
+            {"name": "X-Custom", "value": "auth-b"}
+        ])
+    );
+    assert_eq!(
+        servers[2]["headers"],
+        serde_json::json!([{"name": "Authorization", "value": "auth-b"}])
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn invalid_mcp_header_env_value_is_refused_without_echo() {
     let harness = Harness::new("caps load-session http").await;
     let _env = HostEnv::set(&[("MCP_BAD_HEADER", "bad\nsentinel-header-value")]);

@@ -14,7 +14,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::contracts::{ExtraArgPolicy, compose_launch_args, mcp_env_value};
 use crate::refusal::{upstream_refusal, upstream_refusal_for};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
@@ -210,7 +210,10 @@ fn apply_result_usage(state: &mut Option<Usage>, result: &claude_codes::io::Resu
     }
 }
 
-fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
+fn claude_mcp_config(
+    servers: &[McpServer],
+    session_env: &[(String, String)],
+) -> Result<Option<String>, Refused> {
     if servers.is_empty() {
         return Ok(None);
     }
@@ -224,7 +227,9 @@ fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
             } => {
                 let env: std::collections::HashMap<String, String> = env_keys
                     .iter()
-                    .filter_map(|key| std::env::var(key).ok().map(|value| (key.clone(), value)))
+                    .filter_map(|key| {
+                        mcp_env_value(session_env, key).map(|value| (key.clone(), value))
+                    })
                     .collect();
                 claude_codes::io::McpServerConfig::Stdio(claude_codes::io::McpStdioServerConfig {
                     command: command.clone(),
@@ -237,7 +242,7 @@ fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
                 header_env_keys,
             } => {
                 let headers: std::collections::HashMap<String, String> =
-                    crate::contracts::resolve_mcp_headers(header_env_keys)?
+                    crate::contracts::resolve_mcp_headers(header_env_keys, session_env)?
                         .into_iter()
                         .collect();
                 claude_codes::io::McpServerConfig::Http(claude_codes::io::McpHttpServerConfig {
@@ -250,7 +255,7 @@ fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
                 header_env_keys,
             } => {
                 let headers: std::collections::HashMap<String, String> =
-                    crate::contracts::resolve_mcp_headers(header_env_keys)?
+                    crate::contracts::resolve_mcp_headers(header_env_keys, session_env)?
                         .into_iter()
                         .collect();
                 claude_codes::io::McpServerConfig::Sse(claude_codes::io::McpSseServerConfig {
@@ -413,7 +418,10 @@ struct LaunchConfig<'a> {
     enable_partial_messages: bool,
 }
 
-async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused> {
+async fn spawn_connected(
+    config: LaunchConfig<'_>,
+    pending_tree: Option<&StdMutex<Option<TreeGuard>>>,
+) -> Result<Connected, Refused> {
     let builder = ClaudeCliBuilder::new()
         .command(config.executable.to_path_buf())
         .working_directory(config.cwd);
@@ -474,9 +482,21 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
             prompt_dispatched: false,
         })?;
     let (child, tree) = spawned.hand_over();
+    let mut local_tree = match pending_tree {
+        Some(slot) => {
+            *lock_pending(slot) = Some(tree);
+            None
+        }
+        None => Some(tree),
+    };
+    let mut take_tree = || match pending_tree {
+        Some(slot) => lock_pending(slot).take(),
+        None => local_tree.take(),
+    };
     let mut client = match AsyncClient::new(child) {
         Ok(client) => client,
         Err(error) => {
+            let tree = take_tree().expect("spawned tree is tracked");
             let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
             let primary = sdk_error(error);
             return Err(match ensure_reclaimed(proof) {
@@ -502,6 +522,7 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
             }),
         };
         if let Some(primary) = init_error {
+            let tree = take_tree().expect("spawned tree is tracked");
             let proof = reclaim_tree(tree, reclaim_reason_for(&primary)).await;
             drop(client);
             return Err(match ensure_reclaimed(proof) {
@@ -515,7 +536,7 @@ async fn spawn_connected(config: LaunchConfig<'_>) -> Result<Connected, Refused>
     }
     Ok(Connected {
         client,
-        tree,
+        tree: take_tree().expect("spawned tree is tracked"),
         mcp_config_guard: config.mcp_config_guard,
     })
 }
@@ -630,21 +651,24 @@ impl Driver for ClaudeDriver {
         validate_transport(&binding.transport)?;
         validate_binding_args(&binding.transport)?;
         let temp_dir = std::env::temp_dir();
-        let mut connected = spawn_connected(LaunchConfig {
-            executable: &verified.canonical,
-            cwd: &temp_dir,
-            resume: None,
-            model: None,
-            effort: None,
-            mcp_config_path: None,
-            mcp_config_guard: None,
-            json_schema: None,
-            system_prompt: None,
-            max_turns: None,
-            env: &[],
-            enable_permission_routing: false,
-            enable_partial_messages: false,
-        })
+        let mut connected = spawn_connected(
+            LaunchConfig {
+                executable: &verified.canonical,
+                cwd: &temp_dir,
+                resume: None,
+                model: None,
+                effort: None,
+                mcp_config_path: None,
+                mcp_config_guard: None,
+                json_schema: None,
+                system_prompt: None,
+                max_turns: None,
+                env: &[],
+                enable_permission_routing: false,
+                enable_partial_messages: false,
+            },
+            None,
+        )
         .await?;
         let evidence = tokio::time::timeout(
             Duration::from_secs(2),
@@ -706,7 +730,7 @@ impl Driver for ClaudeDriver {
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         validate_binding_args(&binding.transport)?;
-        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
+        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers, &options.env)? {
             Some(config) => Some(write_private_mcp_config(&config)?),
             None => None,
         };
@@ -739,21 +763,24 @@ impl Driver for ClaudeDriver {
                 let mcp_config_path = mcp_config_guard
                     .as_ref()
                     .map(|guard| guard.cli_path.clone());
-                let connected = spawn_connected(LaunchConfig {
-                    executable: &verified.canonical,
-                    cwd: &cwd,
-                    resume: options.resume.as_deref(),
-                    model: model.as_deref(),
-                    effort: effort.as_ref(),
-                    mcp_config_path,
-                    mcp_config_guard,
-                    json_schema: None,
-                    system_prompt: options.instructions.as_deref(),
-                    max_turns: options.max_turns,
-                    env: &options.env,
-                    enable_permission_routing: true,
-                    enable_partial_messages: true,
-                })
+                let connected = spawn_connected(
+                    LaunchConfig {
+                        executable: &verified.canonical,
+                        cwd: &cwd,
+                        resume: options.resume.as_deref(),
+                        model: model.as_deref(),
+                        effort: effort.as_ref(),
+                        mcp_config_path,
+                        mcp_config_guard,
+                        json_schema: None,
+                        system_prompt: options.instructions.as_deref(),
+                        max_turns: options.max_turns,
+                        env: &options.env,
+                        enable_permission_routing: true,
+                        enable_partial_messages: true,
+                    },
+                    None,
+                )
                 .await?;
                 (
                     Some(connected.client),
@@ -767,12 +794,14 @@ impl Driver for ClaudeDriver {
         Ok(Box::new(ClaudeSession {
             client: AsyncMutex::new(client),
             tree: AsyncMutex::new(tree),
+            pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(mcp_config_guard),
             profile: options.profile,
             permission_mode: options.permission_mode,
             approval_handler: options.approval_handler,
             executable: verified.canonical.clone(),
             cwd,
+            env: options.env,
             model,
             effort,
             handle: SessionHandle::mint(),
@@ -1198,12 +1227,30 @@ async fn drain_stream(
                     if perm_req.non_blocking == Some(true) {
                         continue;
                     }
-                    let response = interactive_permission_response(
-                        perm_req,
-                        &req.request_id,
-                        approval_handler,
-                    )
-                    .await;
+                    let response = tokio::select! {
+                        biased;
+                        () = async {
+                            loop {
+                                close_notify.notified().await;
+                                if closed.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
+                        } => return StreamPhase::Closed,
+                        () = async {
+                            loop {
+                                cancel_notify.notified().await;
+                                if cancel_requested.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
+                        } => return StreamPhase::Cancelled,
+                        response = interactive_permission_response(
+                            perm_req,
+                            &req.request_id,
+                            approval_handler,
+                        ) => response,
+                    };
                     if let Err(error) = client.send_control_response(response).await {
                         return StreamPhase::Done(Err(sdk_error(error)));
                     }
@@ -1318,17 +1365,27 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
     }
 }
 
+fn lock_pending(
+    slot: &StdMutex<Option<TreeGuard>>,
+) -> std::sync::MutexGuard<'_, Option<TreeGuard>> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A resident supervised Claude CLI session.
 #[non_exhaustive]
 pub struct ClaudeSession {
-    client: AsyncMutex<Option<AsyncClient>>,
+    // Declaration order is drop order: tree must drop before client.
     tree: AsyncMutex<Option<TreeGuard>>,
+    pending_tree: StdMutex<Option<TreeGuard>>,
+    client: AsyncMutex<Option<AsyncClient>>,
     mcp_config_guard: AsyncMutex<Option<McpConfigGuard>>,
     profile: SessionProfile,
     permission_mode: PermissionMode,
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
     executable: PathBuf,
     cwd: PathBuf,
+    env: Vec<(String, String)>,
     model: Option<String>,
     effort: Option<EffortLevel>,
     handle: SessionHandle,
@@ -1467,6 +1524,27 @@ impl ClaudeSession {
     }
 }
 
+struct TurnDropGuard<'a> {
+    session: &'a ClaudeSession,
+    armed: bool,
+}
+
+impl Drop for TurnDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // An unpublished spawned tree stays in `pending_tree` so `close()` can
+        // reclaim and observe it instead of synthesizing a clean proof.
+        let session = self.session;
+        session.closed.store(true, Ordering::Release);
+        session.active_turn.store(false, Ordering::Release);
+        session.cancel_requested.store(false, Ordering::Release);
+        session.cancel_notify.notify_one();
+        session.close_notify.notify_waiters();
+    }
+}
+
 enum ClaudePrompt {
     Text(String),
     Blocks(Vec<ContentBlock>),
@@ -1589,41 +1667,65 @@ impl Session for ClaudeSession {
             _ => return Err(Refusal::Unsupported.into()),
         };
         let is_structured_shot = schema_json.is_some();
+        let mut drop_guard = TurnDropGuard {
+            session: self,
+            armed: true,
+        };
         if let Some(schema_json) = schema_json.as_deref() {
-            let connected = spawn_connected(LaunchConfig {
-                executable: &self.executable,
-                cwd: &self.cwd,
-                resume: None,
-                model: self.model.as_deref(),
-                effort: self.effort.as_ref(),
-                mcp_config_path: None,
-                mcp_config_guard: None,
-                json_schema: Some(schema_json),
-                system_prompt: instructions.as_deref(),
-                max_turns: None,
-                env: &[],
-                enable_permission_routing: true,
-                enable_partial_messages: true,
-            })
-            .await?;
+            let connected = match spawn_connected(
+                LaunchConfig {
+                    executable: &self.executable,
+                    cwd: &self.cwd,
+                    resume: None,
+                    model: self.model.as_deref(),
+                    effort: self.effort.as_ref(),
+                    mcp_config_path: None,
+                    mcp_config_guard: None,
+                    json_schema: Some(schema_json),
+                    system_prompt: instructions.as_deref(),
+                    max_turns: None,
+                    env: &self.env,
+                    enable_permission_routing: true,
+                    enable_partial_messages: true,
+                },
+                Some(&self.pending_tree),
+            )
+            .await
+            {
+                Ok(connected) => connected,
+                Err(error) => {
+                    drop_guard.armed = false;
+                    return Err(error);
+                }
+            };
+            let Connected { client, tree, .. } = connected;
+            *lock_pending(&self.pending_tree) = Some(tree);
             // close() may have run while spawn_connected was in flight; do not
             // publish a live tree/client after it, and reclaim the new tree
             // while holding the tree lock so close cannot return ahead of us.
             let mut tree_guard = self.tree.lock().await;
             if self.closed.load(Ordering::Acquire) {
-                let proof = reclaim_tree(connected.tree, ReclaimReason::Shutdown).await;
-                drop(connected.client);
-                let mut cached = self.close_proof.lock().await;
-                if cached.is_none() {
-                    *cached = Some(proof.clone());
+                let pending = lock_pending(&self.pending_tree).take();
+                let proof = match pending {
+                    Some(tree) => Some(reclaim_tree(tree, ReclaimReason::Shutdown).await),
+                    None => None,
+                };
+                drop(client);
+                if let Some(proof) = &proof {
+                    let mut cached = self.close_proof.lock().await;
+                    if cached.is_none() {
+                        *cached = Some(proof.clone());
+                    }
                 }
-                drop(cached);
                 drop(tree_guard);
-                ensure_reclaimed(proof)?;
+                drop_guard.armed = false;
+                if let Some(proof) = proof {
+                    ensure_reclaimed(proof)?;
+                }
                 return Err(Refusal::HandleClosed.into());
             }
-            *self.client.lock().await = Some(connected.client);
-            *tree_guard = Some(connected.tree);
+            *self.client.lock().await = Some(client);
+            *tree_guard = lock_pending(&self.pending_tree).take();
         }
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
@@ -1650,6 +1752,7 @@ impl Session for ClaudeSession {
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                drop_guard.armed = false;
                 reclaim_result?;
                 Ok(outcome)
             }
@@ -1671,6 +1774,7 @@ impl Session for ClaudeSession {
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                drop_guard.armed = false;
                 if let Err(reclaim) = result {
                     return Err(reclaim.with_prompt_dispatched(error.prompt_dispatched));
                 }
@@ -1736,7 +1840,11 @@ impl Session for ClaudeSession {
             ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
-        let tree = self.tree.lock().await.take();
+        let tree = match self.tree.lock().await.take() {
+            Some(tree) => Some(tree),
+            None if turning.is_some() => lock_pending(&self.pending_tree).take(),
+            None => None,
+        };
         let proof = match tree {
             Some(tree) => {
                 let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
@@ -1820,21 +1928,24 @@ mod tests {
         let guard = write_private_mcp_config(r#"{"mcpServers":{}}"#).expect("private config");
         let config_dir = guard.dir.clone();
         let config_path = guard.cli_path.clone();
-        let error = match spawn_connected(LaunchConfig {
-            executable: &verified.canonical,
-            cwd: root.path(),
-            resume: None,
-            model: None,
-            effort: None,
-            mcp_config_path: Some(config_path),
-            mcp_config_guard: Some(guard),
-            json_schema: None,
-            system_prompt: None,
-            max_turns: None,
-            env: &[],
-            enable_permission_routing: true,
-            enable_partial_messages: true,
-        })
+        let error = match spawn_connected(
+            LaunchConfig {
+                executable: &verified.canonical,
+                cwd: root.path(),
+                resume: None,
+                model: None,
+                effort: None,
+                mcp_config_path: Some(config_path),
+                mcp_config_guard: Some(guard),
+                json_schema: None,
+                system_prompt: None,
+                max_turns: None,
+                env: &[],
+                enable_permission_routing: true,
+                enable_partial_messages: true,
+            },
+            None,
+        )
         .await
         {
             Ok(_) => panic!("missing executable must fail spawn"),
@@ -1995,6 +2106,7 @@ mod tests {
         let session = ClaudeSession {
             client: AsyncMutex::new(Some(fixture_client())),
             tree: AsyncMutex::new(None),
+            pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
@@ -2003,6 +2115,7 @@ mod tests {
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2084,26 +2197,30 @@ exec sleep 15
             &executable,
         )
         .expect("verified fixture");
-        let connected = spawn_connected(LaunchConfig {
-            executable: &verified.canonical,
-            cwd: root.path(),
-            resume: None,
-            model: None,
-            effort: None,
-            mcp_config_path: None,
-            mcp_config_guard: None,
-            json_schema: None,
-            system_prompt: None,
-            max_turns: None,
-            env: &[],
-            enable_permission_routing: true,
-            enable_partial_messages: true,
-        })
+        let connected = spawn_connected(
+            LaunchConfig {
+                executable: &verified.canonical,
+                cwd: root.path(),
+                resume: None,
+                model: None,
+                effort: None,
+                mcp_config_path: None,
+                mcp_config_guard: None,
+                json_schema: None,
+                system_prompt: None,
+                max_turns: None,
+                env: &[],
+                enable_permission_routing: true,
+                enable_partial_messages: true,
+            },
+            None,
+        )
         .await
         .expect("connected fixture");
         let session = ClaudeSession {
             client: AsyncMutex::new(Some(connected.client)),
             tree: AsyncMutex::new(Some(connected.tree)),
+            pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
             profile: SessionProfile::Agentic,
             permission_mode: PermissionMode::DenyAll,
@@ -2112,6 +2229,59 @@ exec sleep 15
             cwd: root.path().to_path_buf(),
             model: None,
             effort: None,
+            env: Vec::new(),
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        };
+        (root, Arc::new(session))
+    }
+
+    #[cfg(unix)]
+    async fn structured_shot_session(script: &str) -> (tempfile::TempDir, Arc<ClaudeSession>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let executable = root.path().join("claude-fixture");
+        fs::write(&executable, script).expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("executable mode");
+        let verified = VerifiedRuntime::verify(
+            "claude".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "structured".to_owned(),
+                profiles: vec![SessionProfile::StructuredShot],
+                transport: Transport::NativeSdk {
+                    sdk: Sdk::Claude,
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &executable,
+        )
+        .expect("verified fixture");
+        let session = ClaudeSession {
+            client: AsyncMutex::new(None),
+            tree: AsyncMutex::new(None),
+            pending_tree: StdMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
+            executable: verified.canonical.clone(),
+            cwd: root.path().to_path_buf(),
+            model: None,
+            effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2143,6 +2313,7 @@ exec sleep 15
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
             tree: AsyncMutex::new(None),
+            pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::Agentic,
             permission_mode: PermissionMode::DenyAll,
@@ -2151,6 +2322,7 @@ exec sleep 15
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2260,6 +2432,7 @@ exec sleep 15
         let session = Arc::new(ClaudeSession {
             client: AsyncMutex::new(None),
             tree: AsyncMutex::new(None),
+            pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
@@ -2268,6 +2441,7 @@ exec sleep 15
             cwd: root.path().to_path_buf(),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2321,6 +2495,7 @@ exec sleep 15
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
             tree: AsyncMutex::new(None),
+            pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
@@ -2329,6 +2504,7 @@ exec sleep 15
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2358,6 +2534,7 @@ exec sleep 15
         let session = ClaudeSession {
             client: AsyncMutex::new(None),
             tree: AsyncMutex::new(None),
+            pending_tree: StdMutex::new(None),
             mcp_config_guard: AsyncMutex::new(None),
             profile: SessionProfile::StructuredShot,
             permission_mode: PermissionMode::DenyAll,
@@ -2366,6 +2543,7 @@ exec sleep 15
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2406,5 +2584,194 @@ exec sleep 15
             .await
             .expect("repeat close must return the real cached proof");
         assert_eq!(proof, real);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_turn_future_closes_session_and_reclaims() {
+        let (_root, session) = fixture_session(HANDSHAKE_THEN_HANG).await;
+        let mut sink = RecordingSink;
+        {
+            let turn = session.turn(
+                TurnRequest::Agentic {
+                    prompt: "drop".to_owned(),
+                },
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = async {
+                    while !session.prompt_dispatched.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } => {}
+            }
+        }
+        assert!(session.prompt_dispatched.load(Ordering::Acquire));
+        assert!(session.closed.load(Ordering::Acquire));
+        assert!(!session.active_turn.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        let error = tokio::time::timeout(Duration::from_secs(1), session.cancel())
+            .await
+            .expect("cancel must settle after dropped turn")
+            .expect_err("dropped turn must close the handle");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "again".to_owned(),
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close");
+        assert!(ensure_reclaimed(&proof).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_shot_dropped_turn_during_spawn_closes_session() {
+        let (_root, session) = structured_shot_session("#!/bin/sh\nexec sleep 15\n").await;
+        let mut sink = RecordingSink;
+        {
+            let turn = session.turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "hello",
+                    serde_json::json!({"type": "object"}),
+                )),
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(session.closed.load(Ordering::Acquire));
+        assert!(!session.active_turn.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        assert!(
+            lock_pending(&session.pending_tree).is_some(),
+            "dropped spawn must leave its tree tracked for close"
+        );
+        let error = session
+            .turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "again",
+                    serde_json::json!({"type": "object"}),
+                )),
+                &mut sink,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close");
+        assert!(
+            proof.pgid.is_some(),
+            "close must observe a real tree reclaim, not a synthetic proof"
+        );
+        assert!(matches!(
+            proof.tree_exit,
+            TreeExit::Gone | TreeExit::ZombiesOnly
+        ));
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+        assert!(ensure_reclaimed(&proof).is_ok());
+        assert!(lock_pending(&session.pending_tree).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_shot_dropped_turn_during_publish_closes_session() {
+        let (_root, session) = structured_shot_session(HANDSHAKE_THEN_HANG).await;
+        let _held_tree = session.tree.lock().await;
+        let mut sink = RecordingSink;
+        {
+            let turn = session.turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "hello",
+                    serde_json::json!({"type": "object"}),
+                )),
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+        }
+        drop(_held_tree);
+        assert!(session.closed.load(Ordering::Acquire));
+        assert!(!session.active_turn.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        assert!(
+            lock_pending(&session.pending_tree).is_some(),
+            "dropped publish must leave its unpublished tree tracked for close"
+        );
+        let error = session
+            .turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "again",
+                    serde_json::json!({"type": "object"}),
+                )),
+                &mut sink,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close");
+        assert!(
+            proof.pgid.is_some(),
+            "close must observe a real tree reclaim, not a synthetic proof"
+        );
+        assert!(matches!(
+            proof.tree_exit,
+            TreeExit::Gone | TreeExit::ZombiesOnly
+        ));
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+        assert!(ensure_reclaimed(&proof).is_ok());
+        assert!(lock_pending(&session.pending_tree).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_shot_spawn_error_leaves_session_reusable() {
+        let mut sink = RecordingSink;
+        for (label, script, remove_executable) in [
+            ("handshake failure", "#!/bin/sh\nexit 1\n", false),
+            ("spawn failure", "#!/bin/sh\nexit 1\n", true),
+        ] {
+            let (_root, session) = structured_shot_session(script).await;
+            if remove_executable {
+                fs::remove_file(&session.executable).expect("remove fixture executable");
+            }
+            let request = || {
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "hello",
+                    serde_json::json!({"type": "object"}),
+                ))
+            };
+            let error = session
+                .turn(request(), &mut sink)
+                .await
+                .expect_err("failing spawn must refuse the turn");
+            assert_ne!(error.code, Refusal::HandleClosed, "{label}");
+            assert!(
+                !session.closed.load(Ordering::Acquire),
+                "{label}: ordinary spawn error must not close the session"
+            );
+            assert!(lock_pending(&session.pending_tree).is_none(), "{label}");
+            let again = session
+                .turn(request(), &mut sink)
+                .await
+                .expect_err("session stays reusable and fails the same way");
+            assert_ne!(again.code, Refusal::HandleClosed, "{label}");
+            assert!(!session.closed.load(Ordering::Acquire), "{label}");
+            let proof = session.close().await.expect("idle close");
+            assert!(ensure_reclaimed(&proof).is_ok(), "{label}");
+        }
     }
 }

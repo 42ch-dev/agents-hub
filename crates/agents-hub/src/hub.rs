@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
@@ -25,6 +25,7 @@ use crate::{
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 type DriverEntries = Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>;
+type SessionTracker = Arc<Mutex<BTreeMap<String, Weak<dyn Session>>>>;
 
 /// One hub over a runtime registry and an ordered driver set.
 #[derive(Clone)]
@@ -33,6 +34,8 @@ pub struct AgentsHub {
     drivers: DriverEntries,
     host_auth: HostAuthStates,
     registered_acp_agents: Arc<tokio::sync::Mutex<BTreeMap<String, (AcpAgentSpec, RuntimeHandle)>>>,
+    sessions: SessionTracker,
+    manifest: Option<Manifest>,
     cwd: PathBuf,
 }
 
@@ -75,6 +78,8 @@ impl AgentsHub {
             drivers: Arc::new(Mutex::new(Vec::new())),
             host_auth,
             registered_acp_agents: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            manifest: None,
             cwd: cwd.into(),
         };
         for driver in drivers {
@@ -90,6 +95,13 @@ impl AgentsHub {
         self
     }
 
+    /// Replaces the hub manifest used by [`Self::manifest`] and discovery.
+    #[must_use]
+    pub fn with_manifest(mut self, manifest: Manifest) -> Self {
+        self.manifest = Some(manifest);
+        self
+    }
+
     /// Appends a driver; the first matching transport wins.
     pub fn register_driver(&self, driver: Arc<dyn Driver>) {
         let transport = driver.transport();
@@ -97,6 +109,15 @@ impl AgentsHub {
             .lock()
             .expect("driver registry poisoned")
             .push((transport, driver));
+    }
+
+    /// Registers a driver ahead of existing entries, overriding any driver
+    /// already registered for the same transport identity.
+    pub fn register_driver_front(&self, driver: Arc<dyn Driver>) {
+        let transport = driver.transport();
+        let mut drivers = self.drivers.lock().expect("driver registry poisoned");
+        drivers.retain(|(candidate, _)| !same_transport(candidate, &transport));
+        drivers.insert(0, (transport, driver));
     }
 
     /// Returns the configured working directory for opened sessions.
@@ -136,11 +157,15 @@ impl AgentsHub {
             .ok_or_else(|| Refusal::UnknownRuntime.into())
     }
 
-    /// Reads the built-in manifest.
+    /// Reads the hub manifest: the override from [`Self::with_manifest`] when
+    /// set, otherwise the built-in manifest.
     ///
     /// # Errors
     /// Returns `INTERNAL` when the embedded manifest fails validation.
     pub fn manifest(&self) -> Result<Manifest, Refused> {
+        if let Some(manifest) = &self.manifest {
+            return Ok(manifest.clone());
+        }
         Discovery::builtin_manifest().map_err(|error| Refused {
             code: Refusal::Internal,
             message: error.to_string(),
@@ -786,11 +811,62 @@ impl AgentsHub {
         .inspect_err(|error| {
             self.record_open_auth_failure(runtime, &binding_id, error);
         })?;
-        Ok(Box::new(BoundedSession::new(session, timeout).with_auth(
-            Arc::clone(&self.host_auth),
-            runtime.clone(),
-            binding_id,
-        )))
+        let inner: Arc<dyn Session> = Arc::from(session);
+        let session_id = inner.id().as_str().to_owned();
+        let weak = Arc::downgrade(&inner);
+        let bounded = BoundedSession::new_shared(inner, timeout)
+            .with_auth(Arc::clone(&self.host_auth), runtime.clone(), binding_id)
+            .with_tracker(Arc::clone(&self.sessions), session_id.clone());
+        self.sessions
+            .lock()
+            .expect("session tracker poisoned")
+            .insert(session_id, weak);
+        Ok(Box::new(bounded))
+    }
+
+    /// Closes every active session opened through this hub and returns their
+    /// aggregated reclaim proof.
+    ///
+    /// Sessions already closed or dropped are skipped. When any close fails,
+    /// every session is still attempted and the first refusal is returned; the
+    /// failed sessions remain tracked for a later retry.
+    ///
+    /// # Errors
+    /// Returns the first deterministic close refusal from any active session.
+    pub async fn close_all(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+        let tracked: Vec<(String, Weak<dyn Session>)> = {
+            let mut sessions = self.sessions.lock().expect("session tracker poisoned");
+            std::mem::take(&mut *sessions).into_iter().collect()
+        };
+        let mut proofs = Vec::new();
+        let mut first_error: Option<Refused> = None;
+        let mut retry = Vec::new();
+        for (id, weak) in tracked {
+            let Some(session) = weak.upgrade() else {
+                continue;
+            };
+            match session.close().await {
+                Ok(proof) => proofs.push(proof),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    retry.push((id, weak));
+                }
+            }
+        }
+        if !retry.is_empty() {
+            let mut sessions = self.sessions.lock().expect("session tracker poisoned");
+            for (id, weak) in retry {
+                if weak.strong_count() > 0 {
+                    sessions.insert(id, weak);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(crate::supervise::aggregate_reclaim_proofs(&proofs))
     }
 
     /// Opens a session, runs one turn, and always closes the session.
@@ -860,20 +936,31 @@ impl AuthRecorder {
 }
 
 pub(crate) struct BoundedSession {
-    inner: Box<dyn Session>,
+    inner: Arc<dyn Session>,
     timeout: Option<Duration>,
     admission: tokio::sync::Mutex<()>,
     auth: Option<AuthRecorder>,
+    tracker: Option<(SessionTracker, String)>,
 }
 
 impl BoundedSession {
     pub(crate) fn new(inner: Box<dyn Session>, timeout: Option<Duration>) -> Self {
+        Self::new_shared(Arc::from(inner), timeout)
+    }
+
+    pub(crate) fn new_shared(inner: Arc<dyn Session>, timeout: Option<Duration>) -> Self {
         Self {
             inner,
             timeout,
             admission: tokio::sync::Mutex::new(()),
             auth: None,
+            tracker: None,
         }
+    }
+
+    pub(crate) fn with_tracker(mut self, tracker: SessionTracker, id: String) -> Self {
+        self.tracker = Some((tracker, id));
+        self
     }
 
     pub(crate) fn with_auth(
@@ -1077,7 +1164,13 @@ impl Session for BoundedSession {
     }
 
     async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
-        self.inner.close().await
+        let result = self.inner.close().await;
+        if result.is_ok()
+            && let Some((tracker, id)) = &self.tracker
+        {
+            tracker.lock().expect("session tracker poisoned").remove(id);
+        }
+        result
     }
 }
 

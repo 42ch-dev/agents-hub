@@ -3315,3 +3315,200 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
     assert_eq!(err.code, Refusal::DescendantsAlive);
     assert_eq!(closed.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn with_manifest_replaces_the_builtin_manifest() {
+    let custom = agents_hub::manifest::Manifest::new(
+        2,
+        vec![agents_hub::manifest::Entry::new(
+            "custom".to_owned(),
+            None,
+            Some("custom-bin".to_owned()),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )],
+    );
+    let hub = AgentsHub::new().with_manifest(custom.clone());
+    assert_eq!(hub.manifest().expect("custom manifest"), custom);
+    assert_ne!(AgentsHub::new().manifest().expect("builtin"), custom);
+}
+
+#[test]
+fn register_driver_front_overrides_the_builtin_driver() {
+    let transport = Transport::Acp { args: Vec::new() };
+    let hub = AgentsHub::new();
+    assert!(
+        hub.driver(&transport)
+            .expect("builtin acp")
+            .supports_multimodal()
+    );
+    hub.register_driver_front(stub(
+        DriverId::Acp,
+        transport.clone(),
+        Capabilities::default(),
+    ));
+    assert!(
+        !hub.driver(&transport)
+            .expect("overridden acp")
+            .supports_multimodal(),
+        "front registration must override the built-in driver for the same transport"
+    );
+}
+
+struct ClosingSession {
+    id: SessionHandle,
+    closed: Arc<AtomicUsize>,
+    proof: ReclaimProof,
+}
+
+#[async_trait::async_trait]
+impl Session for ClosingSession {
+    fn id(&self) -> SessionHandle {
+        self.id.clone()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        _request: TurnRequest,
+        _sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        Ok(TurnOutcome {
+            stop: StopReason::EndTurn,
+            usage: None,
+        })
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        self.closed.fetch_add(1, Ordering::SeqCst);
+        Ok(self.proof.clone())
+    }
+}
+
+struct ClosingDriver {
+    transport: Transport,
+    closed: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Driver for ClosingDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Claude
+    }
+
+    fn transport(&self) -> Transport {
+        self.transport.clone()
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        Ok(Box::new(ClosingSession {
+            id: SessionHandle::mint(),
+            closed: Arc::clone(&self.closed),
+            proof: ReclaimProof::new(
+                Some(4242),
+                ReclaimReason::Shutdown,
+                LeaderExit::Exited,
+                TreeExit::Gone,
+                AbortObservation::NotRequested,
+                Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            ),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn close_all_closes_tracked_sessions_and_aggregates_reclaim_proofs() {
+    let transport = Transport::NativeSdk {
+        sdk: Sdk::Claude,
+        args: Vec::new(),
+    };
+    let closed = Arc::new(AtomicUsize::new(0));
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(ClosingDriver {
+            transport: transport.clone(),
+            closed: Arc::clone(&closed),
+        })],
+        std::env::temp_dir(),
+    );
+    let handle = issued_handle(&hub, transport);
+    let first = hub
+        .open_session(&handle, SessionOptions::new(hub.cwd()))
+        .await
+        .expect("open first");
+    let second = hub
+        .open_session(&handle, SessionOptions::new(hub.cwd()))
+        .await
+        .expect("open second");
+
+    let proof = hub.close_all().await.expect("close all");
+    assert_eq!(closed.load(Ordering::SeqCst), 2);
+    assert_eq!(proof.pgid, None);
+    assert_eq!(proof.tree_exit, TreeExit::Gone);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+    assert_eq!(proof.class(), agents_hub::ReclaimClass::Reclaimed);
+    drop((first, second));
+
+    let empty = hub.close_all().await.expect("close all again");
+    assert_eq!(closed.load(Ordering::SeqCst), 2);
+    assert_eq!(empty.pgid, None);
+    assert_eq!(empty.cleanup, Cleanup::NotNeeded);
+
+    let third = hub
+        .open_session(&handle, SessionOptions::new(hub.cwd()))
+        .await
+        .expect("open third");
+    third.close().await.expect("explicit close");
+    assert_eq!(closed.load(Ordering::SeqCst), 3);
+    let after_explicit = hub.close_all().await.expect("close after explicit close");
+    assert_eq!(
+        closed.load(Ordering::SeqCst),
+        3,
+        "explicitly closed sessions must not be closed twice"
+    );
+    assert_eq!(after_explicit.cleanup, Cleanup::NotNeeded);
+}

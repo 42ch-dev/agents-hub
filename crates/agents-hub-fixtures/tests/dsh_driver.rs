@@ -1720,6 +1720,29 @@ async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
 }
 
 #[tokio::test]
+async fn initialize_rate_limit_rpc_error_classifies_as_upstream_refusal() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "rate-limit-error").await;
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "trigger".into(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("rate limit RPC error must refuse");
+    assert_eq!(error.code, Refusal::RateLimited);
+    assert!(!error.prompt_dispatched);
+    assert_error_chain_redacted(&error, &["sk-live-secret", "/private/host", "API_KEY"]);
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
 async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
     let _lock = lock_env();
     let fixture = Fixture::new();
@@ -2258,4 +2281,50 @@ async fn steer_splices_inbox_mid_turn_on_dsh() {
         Some("redirect")
     );
     let _ = session.close().await;
+}
+
+#[tokio::test]
+async fn dropped_turn_after_prompt_dispatch_closes_handle_and_reclaims_tree() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture
+        .open(&registry, &runtime, "silent-after-receipt")
+        .await;
+    let mut recorder = Recorder::default();
+    let marker = dir.join("fixture-prompt-ack");
+    {
+        let turn = session.turn(
+            TurnRequest::Agentic {
+                prompt: "drop".to_owned(),
+            },
+            &mut recorder,
+        );
+        tokio::pin!(turn);
+        tokio::select! {
+            result = &mut turn => panic!("turn must stay pending until dropped: {result:?}"),
+            () = wait_for_file(&marker) => {}
+        }
+    }
+    assert!(session.prompt_dispatched());
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "again".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("closed handle must refuse another turn");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let error = session
+        .cancel()
+        .await
+        .expect_err("closed handle must refuse cancel");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let pids = fixture_pids(&dir);
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert_no_group_members(pids[0]).await;
 }

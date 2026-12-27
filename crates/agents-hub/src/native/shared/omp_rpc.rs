@@ -1824,6 +1824,24 @@ pub struct OmpRpcSession {
     env: Vec<(String, OsString)>,
 }
 
+struct TurnDropGuard<'a> {
+    session: &'a OmpRpcSession,
+    armed: bool,
+}
+
+impl Drop for TurnDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let session = self.session;
+        session.closed.store(true, Ordering::Release);
+        session.active.store(false, Ordering::Release);
+        session.cancel_requested.store(false, Ordering::Release);
+        session.cancel_notify.notify_one();
+    }
+}
+
 impl OmpRpcSession {
     /// Returns the last reclaim proof once the process tree was reclaimed.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
@@ -2067,12 +2085,17 @@ impl Session for OmpRpcSession {
         self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
+        let mut drop_guard = TurnDropGuard {
+            session: self,
+            armed: true,
+        };
         let result = self.run_turn(pure, sink).await;
         let error = match result {
             Ok(outcome) => {
                 *self.cancel_complete.lock().await = Some(Ok(()));
                 self.active.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                drop_guard.armed = false;
                 return Ok(outcome);
             }
             Err(error) => error,
@@ -2087,6 +2110,7 @@ impl Session for OmpRpcSession {
             }));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
+            drop_guard.armed = false;
             return Err(error);
         };
         let closed = self.closed.load(Ordering::Acquire);
@@ -2123,6 +2147,7 @@ impl Session for OmpRpcSession {
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
         self.cancel_requested.store(false, Ordering::Release);
+        drop_guard.armed = false;
         Err(with_reclaim_verdict(error, reclaim))
     }
 
@@ -3211,5 +3236,96 @@ mod tests {
         );
         assert_eq!(refusal.code, Refusal::ProtocolError);
         assert_eq!(refusal.message, "omp RPC command was not successful");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_turn_future_closes_session_and_reclaims() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().expect("fixture root");
+        let program = root.path().join("omp");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").expect("write fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture mode");
+        let program = std::fs::canonicalize(&program).expect("canonical fixture");
+        let verified = super::VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![crate::SessionProfile::PureReasoning],
+                transport: crate::Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &program,
+        )
+        .expect("verified fixture");
+        let consent = crate::Destination {
+            provider: "fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "https://fixture.invalid".to_owned(),
+        };
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, root.path(), &consent, &[], &[])
+                .await
+                .expect("spawn fixture");
+        let session = OmpRpcSession {
+            handle: SessionHandle::mint(),
+            capabilities: super::declared_capabilities(),
+            timeouts: super::Timeouts::default(),
+            runtime: crate::RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            cancel_complete: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_notify: Arc::new(Notify::new()),
+            turning: Mutex::new(()),
+            process: Mutex::new(Some(process)),
+            close_proof: Mutex::new(None),
+            extra_args: Vec::new(),
+            env: Vec::new(),
+        };
+        let pure = crate::PureReasoning::new(
+            consent.clone(),
+            "drop".to_owned(),
+            json!({"type": "object"}),
+        )
+        .expect("pure request");
+        let mut sink = DiscardSink;
+        {
+            let turn = session.turn(crate::TurnRequest::PureReasoning(pure), &mut sink);
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(session.closed.load(Ordering::Acquire));
+        assert!(!session.active.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        let error = session
+            .cancel()
+            .await
+            .expect_err("dropped turn must close the handle");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let pure =
+            crate::PureReasoning::new(consent, "again".to_owned(), json!({"type": "object"}))
+                .expect("pure request");
+        let mut next = DiscardSink;
+        let error = session
+            .turn(crate::TurnRequest::PureReasoning(pure), &mut next)
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close");
+        super::ensure_reclaimed(proof).expect("clean reclaim");
     }
 }

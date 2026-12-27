@@ -43,17 +43,30 @@ pub(crate) async fn respond_request(
             };
             client.respond(id, &response).await.map_err(sdk_error)
         }
-        ServerRequest::PermissionsRequestApproval(_) => client
-            .respond(
-                id,
-                &codex_codes::PermissionsRequestApprovalResponse {
-                    permissions: codex_codes::GrantedPermissionProfile::default(),
-                    scope: None,
-                    strict_auto_review: None,
-                },
-            )
-            .await
-            .map_err(sdk_error),
+        ServerRequest::PermissionsRequestApproval(params) => {
+            if mode == PermissionMode::AllowAll {
+                client
+                    .respond(
+                        id,
+                        &codex_codes::PermissionsRequestApprovalResponse {
+                            permissions: codex_codes::GrantedPermissionProfile {
+                                file_system: params.permissions.file_system,
+                                network: params.permissions.network,
+                            },
+                            scope: serde_json::to_value(codex_codes::PermissionGrantScope::Session)
+                                .ok(),
+                            strict_auto_review: None,
+                        },
+                    )
+                    .await
+                    .map_err(sdk_error)
+            } else {
+                client
+                    .respond_error(id, -32000, "permission request denied")
+                    .await
+                    .map_err(sdk_error)
+            }
+        }
         ServerRequest::ToolRequestUserInput(_) => client
             .respond(id, &codex_codes::ToolRequestUserInputResponse::default())
             .await

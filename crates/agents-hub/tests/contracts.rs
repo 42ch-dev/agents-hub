@@ -9,10 +9,10 @@ use agents_hub::{
     AgentsHub, ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest,
     Attestation, Capabilities, CatalogSource, ContentBlock, Destination, Driver, DriverId,
     FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
-    ProbeReport, ProviderInfo, PureReasoning, ReclaimProof, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
-    SessionSeal, StructuredShotSupport, StructuredShotTask, ToolCallStatus, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
+    ProbeReport, ProviderInfo, PureReasoning, ReclaimProof, RecoveryClass, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions,
+    SessionProfile, SessionSeal, StructuredShotSupport, StructuredShotTask, ToolCallStatus,
+    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -1221,6 +1221,7 @@ fn session_options_v2_defaults_and_builder() {
     assert_eq!(options.timeout, None);
     assert_eq!(options.model, None);
     assert_eq!(options.resume, None);
+    assert!(!options.persist_session);
     assert!(options.mcp_servers.is_empty());
     let server = mcp_stdio("fixture-mcp", Vec::new(), Vec::new());
     let options = options
@@ -1230,9 +1231,11 @@ fn session_options_v2_defaults_and_builder() {
     assert_eq!(options.profile, SessionProfile::StructuredShot);
     assert_eq!(options.resume.as_deref(), Some("resume-token"));
     assert_eq!(options.mcp_servers, vec![server]);
-    let options = options.with_resume(None);
+    let options = options.with_resume(None).with_persist_session(true);
     assert_eq!(options.resume, None);
+    assert!(options.persist_session);
     let debug = format!("{options:?}");
+    assert!(debug.contains("persist_session: true"));
     assert!(debug.contains("profile: StructuredShot"));
     assert!(debug.contains("timeout: None"));
     assert!(debug.contains("model: None"));
@@ -1347,6 +1350,53 @@ fn mcp_server_validation_accepts_valid_transports_and_limits() {
         vec!["CUSTOM_MODE".into()],
     ))
     .expect("custom env key not on the ACP extension allowlist is allowed");
+    for key in [
+        "Authorization=MCP_AUTH_TOKEN",
+        "X-Api-Key=CUSTOM_MODE",
+        "Authorization=AWS_ACCESS_KEY_ID",
+    ] {
+        validate_mcp_server(&McpServer::new(
+            "explicit-header".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec![key.to_owned()],
+            },
+        ))
+        .expect("explicit Header-Name=ENV_VAR_NAME syntax is valid");
+    }
+}
+
+#[test]
+fn mcp_header_env_keys_reject_malformed_explicit_mappings() {
+    for key in [
+        "=MCP_AUTH_TOKEN",
+        "Authorization=",
+        "Bad Header=MCP_AUTH_TOKEN",
+        "Authorization=bad-lower",
+        "Authorization=PATH",
+        "Authorization=AUTH\n:TOKEN",
+        "Authorization=MCP_AUTH_TOKEN=EXTRA",
+    ] {
+        let server = McpServer::new(
+            "fixture".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec![key.to_owned()],
+            },
+        );
+        assert_invalid(&server, "malformed explicit header mapping", &[key]);
+    }
+    let duplicate = McpServer::new(
+        "fixture".to_owned(),
+        McpTransport::Sse {
+            url: "https://fixture.invalid/sse".to_owned(),
+            header_env_keys: vec![
+                "Authorization=TOKEN_A".to_owned(),
+                "authorization=TOKEN_B".to_owned(),
+            ],
+        },
+    );
+    assert_invalid(&duplicate, "duplicate resolved header", &["TOKEN_A"]);
 }
 
 #[test]
@@ -1700,4 +1750,140 @@ fn turn_request_multimodal_preserves_plain_text_ergonomics() {
             .into_content_blocks(),
         None
     );
+}
+
+#[test]
+fn refusal_recovery_classes_and_retryability_cover_every_variant() {
+    for code in Refusal::ALL {
+        let class = code.recovery_class();
+        assert!(
+            RecoveryClass::ALL.contains(&class),
+            "{code:?} has an unknown class"
+        );
+        assert_eq!(
+            code.is_retryable(),
+            class == RecoveryClass::Retry,
+            "{code:?}"
+        );
+    }
+    assert_eq!(Refusal::RateLimited.recovery_class(), RecoveryClass::Retry);
+    assert!(Refusal::Timeout.is_retryable());
+    assert!(Refusal::SpawnFailed.is_retryable());
+    assert!(!Refusal::InvalidInput.is_retryable());
+    assert_eq!(
+        Refusal::HostAuthUnavailable.recovery_class(),
+        RecoveryClass::ExternalAction
+    );
+    assert_eq!(
+        Refusal::ModelNotFound.recovery_class(),
+        RecoveryClass::CallerAction
+    );
+    assert_eq!(
+        Refusal::HandleClosed.recovery_class(),
+        RecoveryClass::Permanent
+    );
+    assert_eq!(RecoveryClass::Retry.as_str(), "retry");
+    assert_eq!(RecoveryClass::ALL.len(), 4);
+}
+
+#[test]
+fn driver_full_capability_matrix_matches_declared_permission_policy() {
+    let hub = AgentsHub::new();
+    let cases = [
+        (
+            Transport::Acp { args: Vec::new() },
+            (false, true, false, true, true),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            (false, true, true, true, false),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            (true, true, false, true, true),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            (false, false, false, true, false),
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            (false, false, false, true, false),
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            (false, false, false, true, true),
+        ),
+        (
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+            (false, false, false, false, false),
+        ),
+    ];
+    for (transport, (sandbox, instructions, max_turns, session_env, set_model)) in cases {
+        let driver = hub
+            .driver(&transport)
+            .expect("built-in driver is registered");
+        assert_eq!(
+            driver.supports_sandbox_policy(),
+            sandbox,
+            "sandbox {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_instructions(),
+            instructions,
+            "instructions {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_max_turns(),
+            max_turns,
+            "max_turns {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_session_env(),
+            session_env,
+            "session_env {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_set_model(),
+            set_model,
+            "set_model {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_interactive_approval(),
+            driver.declared().permission_policy,
+            "interactive approval {transport:?}"
+        );
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn turn_frame_status_variant_remains_constructible_and_round_trips() {
+    let frame = TurnFrame::Status {
+        message: "legacy".to_owned(),
+    };
+    match &frame {
+        TurnFrame::Status { message } => assert_eq!(message, "legacy"),
+        other => panic!("unexpected frame: {other:?}"),
+    }
+    let json = serde_json::to_value(&frame).expect("serialize status frame");
+    assert_eq!(json["kind"], "status");
 }

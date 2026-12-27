@@ -294,6 +294,13 @@ fn run() -> Result<i32, Box<dyn Error>> {
             );
             finish(&cwd, 1)
         }
+        "rate-limit-stderr" => {
+            emit_raw(&mut transcript, &cwd, &args, &home)?;
+            eprintln!(
+                "429 Too Many Requests: rate limit exceeded API_KEY=sk-test-not-real-0000 {RAW_STDERR_CANARY}"
+            );
+            finish(&cwd, 1)
+        }
         "missing-yield" => {
             emit_raw(&mut transcript, &cwd, &args, &home)?;
             emit(

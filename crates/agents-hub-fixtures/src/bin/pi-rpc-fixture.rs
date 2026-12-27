@@ -606,6 +606,75 @@ fn main() {
                             &json!({"type": "agent_settled", "aborted": false}),
                         );
                     }
+                    "tools-dedup" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "tool_execution_start",
+                                "toolCallId": "call-2",
+                                "toolName": "read",
+                                "args": {"path": "README.md"}
+                            }),
+                        );
+                        for partial in ["part", "partial"] {
+                            send_line(
+                                &mut out,
+                                &json!({
+                                    "type": "tool_execution_update",
+                                    "toolCallId": "call-2",
+                                    "toolName": "read",
+                                    "partialResult": {"content": [{"type": "text", "text": partial}]}
+                                }),
+                            );
+                        }
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "tool_execution_end",
+                                "toolCallId": "call-2",
+                                "toolName": "read",
+                                "isError": false,
+                                "result": {"content": [{"type": "text", "text": "partial"}]}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "tool_execution_start",
+                                "toolCallId": "call-3",
+                                "toolName": "write",
+                                "args": {"path": "out.txt"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "tool_execution_end",
+                                "toolCallId": "call-3",
+                                "toolName": "write",
+                                "isError": true,
+                                "result": {"content": [{"type": "text", "text": "boom"}]}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_settled", "aborted": false}),
+                        );
+                    }
                     "steer-active" => {
                         send_line(
                             &mut out,

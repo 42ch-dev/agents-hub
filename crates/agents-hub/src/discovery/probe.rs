@@ -630,7 +630,7 @@ pub(super) fn quote(value: &str) -> String {
 
 /// Applies the runtime-probe file rules and bounded shebang chain validation.
 pub(crate) fn trusted_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
-    crate::handles::trusted_file_chain(path, uid)
+    crate::handles::trusted_file_chain(path, uid).map_err(|reason| reason.to_string())
 }
 
 #[cfg(test)]
@@ -705,10 +705,9 @@ mod tests {
             validate_owner(1001, 1001).is_ok(),
             "equal nonroot owner is trusted"
         );
-        assert!(
-            validate_owner(1001, 1002)
-                .expect_err("unequal nonroot owner")
-                .contains("foreign owner")
+        assert_eq!(
+            validate_owner(1001, 1002).expect_err("unequal nonroot owner"),
+            crate::TrustFailureReason::ForeignOwner
         );
     }
 

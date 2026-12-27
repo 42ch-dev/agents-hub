@@ -612,3 +612,152 @@ fn classify_surfaces_driver_multimodal_and_steering_support() {
     assert!(adaptation.profile_bindings[0].supports_multimodal);
     assert!(adaptation.profile_bindings[0].supports_steering);
 }
+
+struct ProjectionDriver {
+    transport: Transport,
+    permission_policy: bool,
+}
+
+#[async_trait::async_trait]
+impl Driver for ProjectionDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Acp
+    }
+
+    fn transport(&self) -> Transport {
+        self.transport.clone()
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities {
+            permission_policy: self.permission_policy,
+            ..Capabilities::default()
+        }
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::Agentic]
+    }
+
+    fn supports_sandbox_policy(&self) -> bool {
+        true
+    }
+
+    fn supports_instructions(&self) -> bool {
+        true
+    }
+
+    fn supports_max_turns(&self) -> bool {
+        true
+    }
+
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
+    fn supports_set_model(&self) -> bool {
+        true
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+#[test]
+fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    let opencode = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "opencode")
+        .expect("opencode manifest entry")
+        .clone();
+    let transport = Transport::Acp {
+        args: vec!["--projection".to_owned()],
+    };
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(ProjectionDriver {
+            transport: transport.clone(),
+            permission_policy: true,
+        })],
+        std::env::temp_dir(),
+    );
+    let adaptation = classify(
+        &opencode,
+        &Discovered::Verified(RuntimeHandle::mint()),
+        &hub,
+    );
+    let row = &adaptation.profile_bindings[0];
+    assert!(row.supports_sandbox_policy);
+    assert!(row.supports_instructions);
+    assert!(row.supports_max_turns);
+    assert!(row.supports_session_env);
+    assert!(row.supports_set_model);
+    assert!(row.supports_interactive_approval);
+
+    let denied_hub = AgentsHub::with_drivers(
+        vec![Arc::new(ProjectionDriver {
+            transport,
+            permission_policy: false,
+        })],
+        std::env::temp_dir(),
+    );
+    let denied = classify(
+        &opencode,
+        &Discovered::Verified(RuntimeHandle::mint()),
+        &denied_hub,
+    );
+    assert!(!denied.profile_bindings[0].supports_interactive_approval);
+
+    let legacy = ProfileBindingAdaptation::new(
+        "agentic".to_owned(),
+        SessionProfile::Agentic,
+        AdaptationStatus::Ready,
+        AdaptationReason::None,
+        Some(DriverId::Acp),
+        CapabilitySupportSet::all(CapabilitySupport::Supported),
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        PureReasoningSupport::all(CapabilitySupport::Unobserved),
+        StructuredShotSupport::all(CapabilitySupport::Unobserved),
+        HostAuthStatus::Unobserved,
+    );
+    assert!(!legacy.supports_sandbox_policy);
+    assert!(!legacy.supports_instructions);
+    assert!(!legacy.supports_max_turns);
+    assert!(!legacy.supports_session_env);
+    assert!(!legacy.supports_set_model);
+    assert!(!legacy.supports_interactive_approval);
+    let built = legacy
+        .with_supports_sandbox_policy(true)
+        .with_supports_instructions(true)
+        .with_supports_max_turns(true)
+        .with_supports_session_env(true)
+        .with_supports_set_model(true)
+        .with_supports_interactive_approval(true);
+    assert!(built.supports_sandbox_policy);
+    assert!(built.supports_instructions);
+    assert!(built.supports_max_turns);
+    assert!(built.supports_session_env);
+    assert!(built.supports_set_model);
+    assert!(built.supports_interactive_approval);
+}

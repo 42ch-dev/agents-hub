@@ -17,8 +17,8 @@ use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
     DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ModelSelection, ProbeReport,
     ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, VerifiedRuntime,
+    Session, SessionHandle, SessionOptions, SessionProfile, StopReason, ToolCallStatus, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use deepseek_harness_sdk::{
@@ -1002,14 +1002,19 @@ fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
             if is_auth_failure(&error.message) {
                 return Err(host_auth_unavailable(DriverId::Dsh));
             }
-            let message = if error.code == Some(-32603)
+            if error.code == Some(-32603)
                 && error.message == "no adapter registered for provider \"loopback\""
             {
-                "DSH runtime has no adapter registered for the loopback provider"
-            } else {
-                "DSH protocol request failed"
-            };
-            Err(refused(Refusal::ProtocolError, message))
+                return Err(refused(
+                    Refusal::ProtocolError,
+                    "DSH runtime has no adapter registered for the loopback provider",
+                ));
+            }
+            Err(upstream_refusal(
+                Refusal::ProtocolError,
+                "DSH protocol request failed",
+                &error.message,
+            ))
         }
     }
 }
@@ -1476,11 +1481,16 @@ fn map_event(event: &Value, sink: &mut dyn FrameSink) -> Result<Option<TurnOutco
                             .iter()
                             .filter_map(|item| item.get("text").and_then(Value::as_str))
                             .collect::<String>();
+                        let is_error = block.get("isError").and_then(Value::as_bool);
                         Some(TurnFrame::ToolCallUpdate {
                             id: id.to_owned(),
                             output,
-                            status: None,
-                            is_error: None,
+                            status: Some(if is_error == Some(true) {
+                                ToolCallStatus::Failed
+                            } else {
+                                ToolCallStatus::Completed
+                            }),
+                            is_error,
                             exit_code: None,
                             diff: None,
                         })
@@ -1705,6 +1715,32 @@ pub struct DshSession {
     steer_notify: Notify,
 }
 
+struct TurnDropGuard<'a> {
+    session: &'a DshSession,
+    armed: bool,
+}
+
+impl Drop for TurnDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let session = self.session;
+        session.closed.store(true, Ordering::Release);
+        session.closed_tx.send_replace(true);
+        session.active_turn.store(false, Ordering::Release);
+        session.cancel_requested.store(false, Ordering::Release);
+        if let Ok(mut pending) = session.pending_steer.try_lock() {
+            for request in pending.drain(..) {
+                let _ = request.reply.send(Err(Refused::new(
+                    Refusal::HandleClosed,
+                    "DSH turn was dropped before completion",
+                )));
+            }
+        }
+    }
+}
+
 impl DshSession {
     /// Returns the final reclaim proof after cancellation, a failed turn, or close.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
@@ -1808,6 +1844,10 @@ impl Session for DshSession {
         self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
+        let mut drop_guard = TurnDropGuard {
+            session: self,
+            armed: true,
+        };
         let result = self
             .run_turn_locked(&mut client, content_blocks, sink)
             .await;
@@ -1861,6 +1901,7 @@ impl Session for DshSession {
         }
         self.active_turn.store(false, Ordering::Release);
         self.cancel_requested.store(false, Ordering::Release);
+        drop_guard.armed = false;
         turn_result
     }
 
@@ -2864,5 +2905,195 @@ for line in sys.stdin:
         });
         assert_eq!(generic.code, Refusal::ProtocolError);
         assert_eq!(generic.message, "DSH protocol failed");
+    }
+
+    #[test]
+    fn response_value_classifies_upstream_rpc_errors() {
+        use deepseek_harness_sdk::{JsonRpcErrorBody, JsonRpcResponseOutcome};
+        for (message, expected) in [
+            (
+                "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private",
+                Refusal::RateLimited,
+            ),
+            (
+                "insufficient_quota for account=alice",
+                Refusal::QuotaExceeded,
+            ),
+            (
+                "model_not_found for requested model",
+                Refusal::ModelNotFound,
+            ),
+            ("maximum context length exceeded", Refusal::ContextOverflow),
+        ] {
+            let response = JsonRpcResponse {
+                id: JsonRpcId::String("1".to_owned()),
+                outcome: JsonRpcResponseOutcome::Error {
+                    error: JsonRpcErrorBody {
+                        code: Some(-32000),
+                        message: message.to_owned(),
+                        data: None,
+                    },
+                },
+            };
+            let refusal = response_value(response).expect_err("RPC error response");
+            assert_eq!(refusal.code, expected, "{message}");
+            for forbidden in ["sk-live-secret", "/Users/private", "API_KEY", "alice"] {
+                assert!(
+                    !refusal.message.contains(forbidden),
+                    "leaked {forbidden}: {}",
+                    refusal.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn map_event_populates_tool_result_status_and_error() {
+        struct Sink(Vec<TurnFrame>);
+        impl FrameSink for Sink {
+            fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
+                self.0.push(frame);
+                Ok(())
+            }
+        }
+        for (is_error, expected_status, expected_error) in [
+            (Some(true), ToolCallStatus::Failed, Some(true)),
+            (Some(false), ToolCallStatus::Completed, Some(false)),
+            (None, ToolCallStatus::Completed, None),
+        ] {
+            let mut result = json!({
+                "type": "tool-result",
+                "toolCallId": "tool-1",
+                "content": [{"type": "text", "text": "done"}]
+            });
+            if let Some(is_error) = is_error {
+                result["isError"] = json!(is_error);
+            }
+            let event = json!({
+                "type": "assistant/message",
+                "data": {"message": {"content": [result]}}
+            });
+            let mut sink = Sink(Vec::new());
+            map_event(&event, &mut sink).expect("map tool result");
+            assert_eq!(
+                sink.0,
+                vec![TurnFrame::ToolCallUpdate {
+                    id: "tool-1".to_owned(),
+                    output: "done".to_owned(),
+                    status: Some(expected_status),
+                    is_error: expected_error,
+                    exit_code: None,
+                    diff: None,
+                }]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_turn_future_closes_session_and_reclaims() {
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("client pipes");
+        let stderr_state = Arc::new(std::sync::Mutex::new(StderrTail::default()));
+        let stderr_task = tokio::spawn(drain_stderr_tail(
+            child.stderr.take().expect("client stderr"),
+            Arc::clone(&stderr_state),
+        ));
+        let client = Client::new(
+            child.stdout.take().expect("client stdout"),
+            child.stdin.take().expect("client stdin"),
+            stderr_task,
+            Arc::clone(&stderr_state),
+            client_timeouts(Timeouts::default()),
+            mint_session_id().expect("session id"),
+            "loopback",
+            "loopback-model",
+            None,
+        );
+        let sleep_args = [OsString::from("30")];
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: Path::new("/bin/sleep"),
+                args: &sleep_args,
+                cwd: Path::new("/"),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Piped,
+            })
+            .await
+            .expect("spawn session tree");
+        let (tree, stdio) = spawned.into_parts();
+        drop(stdio);
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let session = DshSession {
+            client: AsyncMutex::new(client),
+            tree: AsyncMutex::new(Some(tree)),
+            cwd: PathBuf::new(),
+            session_id: "test-session".to_owned(),
+            initialized: AtomicBool::new(true),
+            resume_pending: AtomicBool::new(false),
+            handle: SessionHandle::mint(),
+            capabilities: Capabilities::default(),
+            prompt_dispatched: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            turning: AsyncMutex::new(()),
+            closed_tx,
+            closed_rx,
+            close_proof: AsyncMutex::new(None),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            pending_steer: AsyncMutex::new(Vec::new()),
+            steer_notify: Notify::new(),
+        };
+        let mut sink = Vec::new();
+        {
+            let turn = session.turn(
+                TurnRequest::Agentic {
+                    prompt: "drop".to_owned(),
+                },
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = async {
+                    while !session.prompt_dispatched.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } => {}
+            }
+        }
+        assert!(session.prompt_dispatched.load(Ordering::Acquire));
+        assert!(session.closed.load(Ordering::Acquire));
+        assert!(!session.active_turn.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        let error = session
+            .cancel()
+            .await
+            .expect_err("dropped turn must close the handle");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let mut next = Vec::new();
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "again".to_owned(),
+                },
+                &mut next,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close reclaims the tree");
+        ensure_reclaimed(&proof).expect("clean reclaim");
+        drop(child);
     }
 }

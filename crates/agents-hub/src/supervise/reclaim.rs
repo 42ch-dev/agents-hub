@@ -93,10 +93,17 @@ mod unix {
         }
     }
 
-    fn observe_group(pgid: u32, leader_exited: bool) -> GroupState {
-        let entries = match enumerate_group(pgid) {
-            Ok(entries) => entries,
-            Err(error) => return GroupState::Unverified(error),
+    async fn observe_group(pgid: u32, leader_exited: bool) -> GroupState {
+        // `/proc` reads and `proc_pidinfo` calls are blocking syscalls; keep them
+        // off Tokio worker threads so polling never stalls unrelated tasks.
+        let entries = match tokio::task::spawn_blocking(move || enumerate_group(pgid)).await {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(error)) => return GroupState::Unverified(error),
+            Err(error) => {
+                return GroupState::Unverified(format!(
+                    "process-group enumeration task failed: {error}"
+                ));
+            }
         };
         let live: Vec<Survivor> = entries
             .iter()
@@ -188,7 +195,7 @@ mod unix {
     async fn wait_clear(pgid: u32, leader_pid: u32, grace: Duration, poll: Duration) -> bool {
         let start = Instant::now();
         loop {
-            let state = observe_group(pgid, leader_exited_now(leader_pid));
+            let state = observe_group(pgid, leader_exited_now(leader_pid)).await;
             if matches!(state, GroupState::Gone | GroupState::ZombiesOnly) {
                 return true;
             }
@@ -258,7 +265,7 @@ mod unix {
             // An observation failure leaves the leader owned and unreaped; do not
             // use a failed observation as evidence that the group is already clear.
             let leader_exited = !leader_observation_failed && leader_exited_now(id.pid);
-            let initial = observe_group(id.pgid, leader_exited);
+            let initial = observe_group(id.pgid, leader_exited).await;
 
             // Early-exit fast path: an exited leader with no live group members needs no signal.
             if matches!(initial, GroupState::Gone | GroupState::ZombiesOnly)
@@ -333,7 +340,7 @@ mod unix {
         let leader_exited_evidence = leader_reaped
             || matches!(leader_exit, LeaderExit::Exited | LeaderExit::Gone)
             || leader_exited_now(id.pid);
-        let final_state = observe_group(id.pgid, leader_exited_evidence);
+        let final_state = observe_group(id.pgid, leader_exited_evidence).await;
         let mut tree_exit = match &final_state {
             GroupState::Gone => TreeExit::Gone,
             GroupState::ZombiesOnly => TreeExit::ZombiesOnly,

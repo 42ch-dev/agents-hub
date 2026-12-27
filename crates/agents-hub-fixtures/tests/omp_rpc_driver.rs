@@ -3323,3 +3323,39 @@ async fn post_prompt_failures_report_prompt_dispatched() {
         assert_clean_proof(&session.close().await.expect("close"));
     }
 }
+
+#[tokio::test]
+async fn dropped_turn_after_prompt_dispatch_closes_handle_and_reclaims_tree() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
+    let mut recorder = Recorder::default();
+    {
+        let turn = session.turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &mut recorder,
+        );
+        tokio::pin!(turn);
+        tokio::select! {
+            result = &mut turn => panic!("turn must stay pending until dropped: {result:?}"),
+            () = wait_for_prompt(&dir) => {}
+        }
+    }
+    assert!(session.prompt_dispatched());
+    let error = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"again":true}"#, json!({}))),
+            &mut recorder,
+        )
+        .await
+        .expect_err("closed handle must refuse another turn");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let error = session
+        .cancel()
+        .await
+        .expect_err("closed handle must refuse cancel");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+}

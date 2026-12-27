@@ -19,15 +19,16 @@ use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::driver_io::{StderrTail, drain_stderr_tail, read_line_limited};
 use crate::refusal::{host_auth_unavailable, upstream_refusal};
 use crate::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
+    AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
+    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource,
     ContentBlock, Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo,
     ModelSelection, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
+    StopReason, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
+    VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -259,6 +260,19 @@ fn add_usage(total: &mut Option<Usage>, delta: Usage) {
         }
         None => *total = Some(delta),
     }
+}
+
+fn delta_tool_output(previous: Option<&String>, output: String) -> String {
+    let Some(previous) = previous else {
+        return output;
+    };
+    if output == *previous {
+        return String::new();
+    }
+    if let Some(suffix) = output.strip_prefix(previous.as_str()) {
+        return suffix.to_owned();
+    }
+    output
 }
 
 fn extract_tool_output(value: Option<&Value>) -> String {
@@ -533,6 +547,10 @@ impl Driver for PiRpcDriver {
         true
     }
 
+    fn supports_set_model(&self) -> bool {
+        true
+    }
+
     fn supports_model_provider(&self) -> bool {
         true
     }
@@ -661,7 +679,8 @@ impl Driver for PiRpcDriver {
             )
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
-        let persistent = self.persistent_sessions || options.resume.is_some();
+        let persistent =
+            self.persistent_sessions || options.persist_session || options.resume.is_some();
         let base_args = build_launch_args(
             options.resume.as_deref(),
             options.model.as_ref(),
@@ -741,12 +760,33 @@ struct Process {
     reader: JoinHandle<()>,
     stderr: Arc<StdMutex<StderrTail>>,
     stderr_task: Option<JoinHandle<()>>,
+    stdout_eof: Arc<AtomicBool>,
 }
 
 impl Process {
+    fn terminal_state(&mut self) -> bool {
+        if self.stdout_eof.load(Ordering::Acquire) {
+            return true;
+        }
+        matches!(
+            self.tree.as_mut().map(|tree| tree.leader()),
+            Some(LeaderState::Exited(_) | LeaderState::AlreadyReaped)
+        )
+    }
+
     async fn classify(&mut self, error: Refused) -> Refused {
         if error.code != Refusal::ProtocolError {
             return error;
+        }
+        // Unrelated stderr text from a live process must not reclassify a
+        // protocol failure as missing host auth.
+        let deadline = Instant::now() + STDERR_CLASSIFY_BUDGET;
+        while !self.terminal_state() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return error;
+            }
+            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
         if let Some(task) = self.stderr_task.as_mut()
             && tokio::time::timeout(STDERR_CLASSIFY_BUDGET, &mut *task)
@@ -779,11 +819,16 @@ impl Drop for Process {
     }
 }
 
-async fn read_frames(stdout: ChildStdout, sender: mpsc::Sender<FrameEvent>) {
+async fn read_frames(
+    stdout: ChildStdout,
+    sender: mpsc::Sender<FrameEvent>,
+    stdout_eof: Arc<AtomicBool>,
+) {
     let mut reader = BufReader::new(stdout);
     loop {
         match read_line_limited(&mut reader, MAX_LINE_BYTES).await {
             Ok(None) => {
+                stdout_eof.store(true, Ordering::Release);
                 let _ = sender.send(FrameEvent::Closed).await;
                 break;
             }
@@ -852,7 +897,8 @@ async fn spawn_process(
     let stderr_state = Arc::new(StdMutex::new(StderrTail::default()));
     let stderr_task = tokio::spawn(drain_stderr_tail(stderr, Arc::clone(&stderr_state)));
     let (sender, frames) = mpsc::channel(64);
-    let reader = tokio::spawn(read_frames(stdio.stdout, sender));
+    let stdout_eof = Arc::new(AtomicBool::new(false));
+    let reader = tokio::spawn(read_frames(stdio.stdout, sender, Arc::clone(&stdout_eof)));
     Ok((
         stdio.stdin,
         Process {
@@ -861,6 +907,7 @@ async fn spawn_process(
             reader,
             stderr: stderr_state,
             stderr_task: Some(stderr_task),
+            stdout_eof,
         },
     ))
 }
@@ -1001,6 +1048,7 @@ async fn send_prompt(
         let mut accepted = false;
         let mut turn_usage: Option<Usage> = None;
         let mut saw_message_end_usage = false;
+        let mut last_tool_output: HashMap<String, String> = HashMap::new();
         loop {
             let deadline = (!accepted).then_some(ack_deadline);
             let frame = next_frame(&mut process.frames, deadline).await?;
@@ -1144,11 +1192,15 @@ async fn send_prompt(
                         .filter(|value| !value.is_empty())
                         .ok_or_else(|| {
                             protocol_error("pi RPC tool_execution_update is missing toolCallId")
-                        })?;
+                        })?
+                        .to_owned();
+                    let raw = extract_tool_output(frame.get("partialResult"));
+                    let output = delta_tool_output(last_tool_output.get(&call_id), raw.clone());
+                    last_tool_output.insert(call_id.clone(), raw);
                     sink.push(TurnFrame::ToolCallUpdate {
-                        id: call_id.to_owned(),
-                        output: extract_tool_output(frame.get("partialResult")),
-                        status: None,
+                        id: call_id,
+                        output,
+                        status: Some(ToolCallStatus::Running),
                         is_error: None,
                         exit_code: None,
                         diff: None,
@@ -1161,12 +1213,22 @@ async fn send_prompt(
                         .filter(|value| !value.is_empty())
                         .ok_or_else(|| {
                             protocol_error("pi RPC tool_execution_end is missing toolCallId")
-                        })?;
+                        })?
+                        .to_owned();
+                    let raw = extract_tool_output(frame.get("result"));
+                    let output = delta_tool_output(last_tool_output.get(&call_id), raw.clone());
+                    last_tool_output.insert(call_id.clone(), raw);
+                    let is_error = frame.get("isError").and_then(Value::as_bool);
+                    let status = Some(if is_error == Some(true) {
+                        ToolCallStatus::Failed
+                    } else {
+                        ToolCallStatus::Completed
+                    });
                     sink.push(TurnFrame::ToolCallUpdate {
-                        id: call_id.to_owned(),
-                        output: extract_tool_output(frame.get("result")),
-                        status: None,
-                        is_error: None,
+                        id: call_id,
+                        output,
+                        status,
+                        is_error,
                         exit_code: None,
                         diff: None,
                     })?;
@@ -1341,6 +1403,32 @@ pub struct PiRpcSession {
     process: AsyncMutex<Option<Process>>,
     pending_steer: AsyncMutex<HashMap<String, oneshot::Sender<Result<(), Refused>>>>,
     close_shared: Arc<CloseShared>,
+}
+
+struct TurnDropGuard<'a> {
+    session: &'a PiRpcSession,
+    armed: bool,
+}
+
+impl Drop for TurnDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let session = self.session;
+        session.closed.store(true, Ordering::Release);
+        session.active.store(false, Ordering::Release);
+        session.cancel_requested.store(false, Ordering::Release);
+        session.close_notify.notify_waiters();
+        if let Ok(mut waiters) = session.pending_steer.try_lock() {
+            for (_, waiter) in waiters.drain() {
+                let _ = waiter.send(Err(Refused::new(
+                    Refusal::HandleClosed,
+                    "pi RPC turn was dropped before completion",
+                )));
+            }
+        }
+    }
 }
 
 impl PiRpcSession {
@@ -1802,6 +1890,10 @@ impl Session for PiRpcSession {
         self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
+        let mut drop_guard = TurnDropGuard {
+            session: self,
+            armed: true,
+        };
         let result = self.run_turn(prompt, sink).await;
         self.fail_pending_steers().await;
         let error = match result {
@@ -1819,11 +1911,13 @@ impl Session for PiRpcSession {
                 *self.cancel_complete.lock().await = cancel_result;
                 self.active.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
+                drop_guard.armed = false;
                 return Ok(outcome);
             }
             Err(error) => error,
         };
         self.reclaim_after_failure(&error).await;
+        drop_guard.armed = false;
         if let Some(proof) = self.close_shared.proof()
             && let Err(reclaim) = ensure_reclaimed(&proof)
         {
@@ -2292,6 +2386,81 @@ done
         assert_clean_proof(&session.close().await.expect("close refused session"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_auth_markers_do_not_reclassify_live_process_protocol_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct NullSink;
+        impl FrameSink for NullSink {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("pi fixture dir");
+        let program = dir.path().join("pi");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+printf 'debug log: login required for optional telemetry plugin\n' >&2
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"isStreaming":false}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"sentinel-generic-failure"}\n' "$id"
+      sleep 30
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write pi fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("pi fixture mode");
+        let verified = VerifiedRuntime::verify(
+            "pi".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: PiRpcDriver::new().transport(),
+            }],
+            None,
+            &program,
+        )
+        .expect("verify pi fixture");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
+            handshake: Duration::from_secs(5),
+            command: Duration::from_secs(5),
+        });
+        let session = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path()).with_profile(SessionProfile::Agentic),
+            )
+            .await
+            .expect("open pi fixture");
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut NullSink,
+            )
+            .await
+            .expect_err("generic prompt rejection must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError, "{error:?}");
+        assert_eq!(error.message, "pi RPC prompt was rejected");
+        assert_clean_proof(&session.close().await.expect("close refused session"));
+    }
+
     fn test_session() -> PiRpcSession {
         PiRpcSession {
             handle: SessionHandle::mint(),
@@ -2563,5 +2732,88 @@ done
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_turn_future_closes_session_and_reclaims() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct NullSink;
+
+        impl FrameSink for NullSink {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let program = dir.path().join("pi");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").expect("write fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture mode");
+        let verified = VerifiedRuntime::verify(
+            "pi".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: PiRpcDriver::new().transport(),
+            }],
+            None,
+            &program,
+        )
+        .expect("verify fixture");
+        let args = vec![
+            "--mode".to_owned(),
+            "rpc".to_owned(),
+            "--no-session".to_owned(),
+        ];
+        let (stdin, process) = spawn_process(&verified, &args, dir.path(), &[])
+            .await
+            .expect("spawn fixture");
+        let session = test_session();
+        *session.stdin.lock().await = Some(stdin);
+        *session.process.lock().await = Some(process);
+        let mut sink = NullSink;
+        {
+            let turn = session.turn(
+                TurnRequest::Agentic {
+                    prompt: "drop".to_owned(),
+                },
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = async {
+                    while !session.prompt_dispatched.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } => {}
+            }
+        }
+        assert!(session.prompt_dispatched.load(Ordering::Acquire));
+        assert!(session.closed.load(Ordering::Acquire));
+        assert!(!session.active.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        let error = session
+            .cancel()
+            .await
+            .expect_err("dropped turn must close the handle");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let mut next = NullSink;
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "again".to_owned(),
+                },
+                &mut next,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close");
+        assert_clean_proof(&proof);
     }
 }

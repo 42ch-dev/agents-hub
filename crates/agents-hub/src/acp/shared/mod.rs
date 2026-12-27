@@ -691,6 +691,7 @@ fn support_from_agent(capabilities: &AgentCapabilities) -> CapabilitySupportSet 
 fn map_mcp_servers(
     servers: Vec<crate::McpServer>,
     capabilities: &AgentCapabilities,
+    session_env: &[(String, String)],
 ) -> Result<Vec<AcpMcpServer>, Refused> {
     let mut mapped = Vec::with_capacity(servers.len());
     for server in servers {
@@ -703,8 +704,7 @@ fn map_mcp_servers(
                 let env = env_keys
                     .into_iter()
                     .filter_map(|key| {
-                        std::env::var(&key)
-                            .ok()
+                        crate::contracts::mcp_env_value(session_env, &key)
                             .map(|value| EnvVariable::new(key, value))
                     })
                     .collect();
@@ -724,7 +724,7 @@ fn map_mcp_servers(
                         "ACP peer does not advertise HTTP MCP transport",
                     ));
                 }
-                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys)?
+                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys, session_env)?
                     .into_iter()
                     .map(|(name, value)| HttpHeader::new(name, value))
                     .collect();
@@ -740,7 +740,7 @@ fn map_mcp_servers(
                         "ACP peer does not advertise SSE MCP transport",
                     ));
                 }
-                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys)?
+                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys, session_env)?
                     .into_iter()
                     .map(|(name, value)| HttpHeader::new(name, value))
                     .collect();
@@ -1229,6 +1229,7 @@ impl AcpDriver {
         let resume = options.resume;
         let model = options.model;
         let requested_mcp = options.mcp_servers;
+        let session_env = options.env;
         let notify_shared = shared.clone();
         let init_shared = shared.clone();
         let task_trace = trace.clone();
@@ -1322,8 +1323,11 @@ impl AcpDriver {
                         )));
                         return Ok(());
                     }
-                    let mcp_servers = match map_mcp_servers(requested_mcp, &init.agent_capabilities)
-                    {
+                    let mcp_servers = match map_mcp_servers(
+                        requested_mcp,
+                        &init.agent_capabilities,
+                        &session_env,
+                    ) {
                         Ok(servers) => servers,
                         Err(error) => {
                             let _ = ready_tx.send(Err(error));
@@ -1545,6 +1549,10 @@ impl Driver for AcpDriver {
     }
 
     fn supports_model_selection(&self) -> bool {
+        true
+    }
+
+    fn supports_set_model(&self) -> bool {
         true
     }
 

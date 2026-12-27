@@ -1,12 +1,13 @@
 //! Codex app-server implementation using the native SDK for protocol access.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_name};
-use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::contracts::{ExtraArgPolicy, compose_launch_args, mcp_env_value};
 use crate::refusal::upstream_refusal_for;
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
@@ -71,7 +72,10 @@ fn support_levels() -> CapabilitySupportSet {
     }
 }
 
-fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, Refused> {
+fn codex_mcp_config(
+    servers: &[McpServer],
+    session_env: &[(String, String)],
+) -> Result<Option<serde_json::Value>, Refused> {
     if servers.is_empty() {
         return Ok(None);
     }
@@ -89,8 +93,7 @@ fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, 
                 let env: serde_json::Map<String, serde_json::Value> = env_keys
                     .iter()
                     .filter_map(|key| {
-                        std::env::var(key)
-                            .ok()
+                        mcp_env_value(session_env, key)
                             .map(|value| (key.clone(), serde_json::Value::String(value)))
                     })
                     .collect();
@@ -317,6 +320,10 @@ impl Driver for CodexDriver {
         true
     }
 
+    fn supports_set_model(&self) -> bool {
+        true
+    }
+
     fn supports_sandbox_policy(&self) -> bool {
         true
     }
@@ -458,7 +465,7 @@ impl Driver for CodexDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        let mcp_config = codex_mcp_config(&options.mcp_servers)?;
+        let mcp_config = codex_mcp_config(&options.mcp_servers, &options.env)?;
         let thread_config = mcp_config.clone();
         let observed = Capabilities {
             streaming: true,
@@ -501,15 +508,15 @@ impl Driver for CodexDriver {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             startup: AtomicBool::new(false),
-            active_turn: AsyncMutex::new(None),
+            active_turn: StdMutex::new(None),
             cancel_done: Arc::new(Notify::new()),
-            cancel_outcome: AsyncMutex::new(None),
+            cancel_outcome: StdMutex::new(None),
             interrupt_expired: AtomicBool::new(false),
             turning: AsyncMutex::new(()),
             close_notify: Arc::new(Notify::new()),
             cancel_notify: Arc::new(Notify::new()),
             close_proof: AsyncMutex::new(None),
-            pending_steer: AsyncMutex::new(Vec::new()),
+            pending_steer: StdMutex::new(Vec::new()),
             steer_notify: Arc::new(Notify::new()),
         }) as Box<dyn Session>)
     }
@@ -1031,10 +1038,11 @@ async fn reclaim_handshake_failure(
 /// A resident Codex thread.
 #[non_exhaustive]
 pub struct CodexSession {
+    // Declaration order is drop order: tree must drop before client.
+    tree: AsyncMutex<Option<TreeGuard>>,
     client: AsyncMutex<Option<AsyncClient>>,
     client_release_requested: AtomicBool,
     thread_id: String,
-    tree: AsyncMutex<Option<TreeGuard>>,
     mode: PermissionMode,
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
     profile: SessionProfile,
@@ -1048,15 +1056,15 @@ pub struct CodexSession {
     cancel_requested: AtomicBool,
     prompt_dispatched: AtomicBool,
     startup: AtomicBool,
-    active_turn: AsyncMutex<Option<(String, String)>>,
+    active_turn: StdMutex<Option<(String, String)>>,
     cancel_done: Arc<Notify>,
-    cancel_outcome: AsyncMutex<Option<Result<(), Refused>>>,
+    cancel_outcome: StdMutex<Option<Result<(), Refused>>>,
     interrupt_expired: AtomicBool,
     turning: AsyncMutex<()>,
     close_notify: Arc<Notify>,
     cancel_notify: Arc<Notify>,
     close_proof: AsyncMutex<Option<ReclaimProof>>,
-    pending_steer: AsyncMutex<Vec<SteerRequest>>,
+    pending_steer: StdMutex<Vec<SteerRequest>>,
     steer_notify: Arc<Notify>,
 }
 
@@ -1069,8 +1077,61 @@ struct SteerRequest {
 struct SteerContext<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
-    pending: &'a AsyncMutex<Vec<SteerRequest>>,
+    pending: &'a StdMutex<Vec<SteerRequest>>,
     notify: &'a Notify,
+}
+
+fn lock_std<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct TurnDropGuard<'a> {
+    session: &'a CodexSession,
+    armed: bool,
+}
+
+impl<'a> TurnDropGuard<'a> {
+    fn new(session: &'a CodexSession) -> Self {
+        Self {
+            session,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let session = self.session;
+        session.closed.store(true, Ordering::Release);
+        session.startup.store(false, Ordering::Release);
+        *lock_std(&session.active_turn) = None;
+        let dispatched = session.prompt_dispatched.load(Ordering::Acquire);
+        *lock_std(&session.cancel_outcome) = Some(Err(Refused::new(
+            Refusal::HandleClosed,
+            "codex turn was dropped before completion",
+        )
+        .with_prompt_dispatched(dispatched)));
+        session.cancel_done.notify_waiters();
+        session.close_notify.notify_waiters();
+        session.close_notify.notify_one();
+        let pending: Vec<SteerRequest> = lock_std(&session.pending_steer).drain(..).collect();
+        for request in pending {
+            let _ = request.reply.send(Err(Refused::new(
+                Refusal::HandleClosed,
+                "codex turn was dropped before completion",
+            )));
+        }
+        session.release_client_if_requested();
+    }
 }
 
 fn codex_input(content: Vec<ContentBlock>) -> Result<Vec<UserInput>, Refused> {
@@ -1097,7 +1158,7 @@ fn codex_input(content: Vec<ContentBlock>) -> Result<Vec<UserInput>, Refused> {
 }
 
 async fn deliver_steers(client: &mut AsyncClient, steer: SteerContext<'_>) {
-    let pending: Vec<SteerRequest> = steer.pending.lock().await.drain(..).collect();
+    let pending: Vec<SteerRequest> = lock_std(steer.pending).drain(..).collect();
     for request in pending {
         if request.reply.is_closed() {
             continue;
@@ -1126,7 +1187,7 @@ impl CodexSession {
     }
 
     async fn fail_pending_steers(&self) {
-        let pending: Vec<SteerRequest> = self.pending_steer.lock().await.drain(..).collect();
+        let pending: Vec<SteerRequest> = lock_std(&self.pending_steer).drain(..).collect();
         for request in pending {
             let _ = request.reply.send(Err(Refused::new(
                 Refusal::InvalidInput,
@@ -1266,9 +1327,11 @@ impl Session for CodexSession {
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
         self.interrupt_expired.store(false, Ordering::Release);
-        *self.cancel_outcome.lock().await = None;
+        *lock_std(&self.cancel_outcome) = None;
+        let mut drop_guard = TurnDropGuard::new(self);
         let mut client_guard = self.client.lock().await;
         let Some(client) = client_guard.as_mut() else {
+            drop_guard.disarm();
             return Err(Refusal::HandleClosed.into());
         };
         let model_selection = self.model.lock().await.clone();
@@ -1279,7 +1342,7 @@ impl Session for CodexSession {
         }
         let startup = {
             {
-                let _active = self.active_turn.lock().await;
+                let _active = lock_std(&self.active_turn);
                 self.startup.store(true, Ordering::Release);
             }
             let prepare = async {
@@ -1361,7 +1424,7 @@ impl Session for CodexSession {
         };
         let (turn_thread_id, turn_id) = match startup {
             Startup::Done(Ok((thread_id, turn_id))) => {
-                let mut active = self.active_turn.lock().await;
+                let mut active = lock_std(&self.active_turn);
                 *active = Some((thread_id.clone(), turn_id.clone()));
                 self.startup.store(false, Ordering::Release);
                 drop(active);
@@ -1369,13 +1432,13 @@ impl Session for CodexSession {
             }
             Startup::Done(Err(refusal)) => {
                 {
-                    let _active = self.active_turn.lock().await;
+                    let _active = lock_std(&self.active_turn);
                     self.startup.store(false, Ordering::Release);
                 }
                 drop(client_guard);
                 self.release_client_if_requested();
                 if self.cancel_requested.load(Ordering::Acquire) {
-                    *self.cancel_outcome.lock().await = Some(Err(Refused {
+                    *lock_std(&self.cancel_outcome) = Some(Err(Refused {
                         code: refusal.code,
                         message: refusal.message.clone(),
                         source: None,
@@ -1383,21 +1446,23 @@ impl Session for CodexSession {
                     }));
                     self.cancel_done.notify_one();
                 }
+                drop_guard.disarm();
                 return Err(refusal);
             }
             Startup::Close => {
                 {
-                    let _active = self.active_turn.lock().await;
+                    let _active = lock_std(&self.active_turn);
                     self.startup.store(false, Ordering::Release);
                 }
                 drop(client_guard);
                 self.release_client_if_requested();
+                drop_guard.disarm();
                 return Ok(cancelled_outcome());
             }
             Startup::Cancel => {
                 let prompt_dispatched = self.prompt_dispatched.load(Ordering::Acquire);
                 {
-                    let _active = self.active_turn.lock().await;
+                    let _active = lock_std(&self.active_turn);
                     self.startup.store(false, Ordering::Release);
                 }
                 drop(client_guard);
@@ -1411,8 +1476,9 @@ impl Session for CodexSession {
                         prompt_dispatched,
                     }),
                 };
-                *self.cancel_outcome.lock().await = Some(cancel_result);
+                *lock_std(&self.cancel_outcome) = Some(cancel_result);
                 self.cancel_done.notify_one();
+                drop_guard.disarm();
                 return Ok(cancelled_outcome());
             }
         };
@@ -1449,7 +1515,7 @@ impl Session for CodexSession {
                 Phase::Done(result) => result.map_err(|error| error.with_prompt_dispatched(true)),
                 Phase::Close => Ok(cancelled_outcome()),
                 Phase::Cancel => {
-                    *self.active_turn.lock().await = None;
+                    *lock_std(&self.active_turn) = None;
                     if self.closed.load(Ordering::Acquire) {
                         Ok(cancelled_outcome())
                     } else {
@@ -1487,7 +1553,7 @@ impl Session for CodexSession {
                 }
             }
         };
-        *self.active_turn.lock().await = None;
+        *lock_std(&self.active_turn) = None;
         self.fail_pending_steers().await;
         if self.cancel_requested.load(Ordering::Acquire) {
             let cancel_result = if self.interrupt_expired.load(Ordering::Acquire) {
@@ -1501,11 +1567,12 @@ impl Session for CodexSession {
                     prompt_dispatched: error.prompt_dispatched,
                 })
             };
-            *self.cancel_outcome.lock().await = Some(cancel_result);
+            *lock_std(&self.cancel_outcome) = Some(cancel_result);
             self.cancel_done.notify_one();
         }
         drop(client_guard);
         self.release_client_if_requested();
+        drop_guard.disarm();
         result
     }
 
@@ -1513,16 +1580,17 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let active = self.active_turn.lock().await;
-        if active.is_none() {
-            return Err(Refused::new(
-                Refusal::InvalidInput,
-                "no active turn to steer",
-            ));
+        {
+            let active = lock_std(&self.active_turn);
+            if active.is_none() {
+                return Err(Refused::new(
+                    Refusal::InvalidInput,
+                    "no active turn to steer",
+                ));
+            }
         }
-        drop(active);
         let (sender, receiver) = oneshot::channel();
-        self.pending_steer.lock().await.push(SteerRequest {
+        lock_std(&self.pending_steer).push(SteerRequest {
             prompt,
             reply: sender,
         });
@@ -1541,22 +1609,26 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let active = self.active_turn.lock().await;
-        if active.is_none() && !self.startup.load(Ordering::Acquire) {
-            return Err(Refusal::InvalidInput.into());
+        {
+            let active = lock_std(&self.active_turn);
+            if active.is_none() && !self.startup.load(Ordering::Acquire) {
+                return Err(Refusal::InvalidInput.into());
+            }
         }
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refusal::InvalidInput.into());
         }
-        drop(active);
         let settled = self.cancel_done.notified();
         tokio::pin!(settled);
         self.cancel_notify.notify_one();
         tokio::select! {
-            () = &mut settled => self.cancel_outcome.lock().await.take()
-                .ok_or_else(|| Refused::from(Refusal::Timeout)
-                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
-                .and_then(std::convert::identity),
+            () = &mut settled => {
+                let outcome = { lock_std(&self.cancel_outcome).take() };
+                outcome
+                    .ok_or_else(|| Refused::from(Refusal::Timeout)
+                        .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
+                    .and_then(std::convert::identity)
+            }
             () = self.close_notify.notified() => Err(Refused::from(Refusal::HandleClosed)
                 .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
             () = tokio::time::sleep(CANCEL_WAIT_BUDGET) => Err(Refused::from(Refusal::Timeout)
@@ -1583,8 +1655,8 @@ impl Session for CodexSession {
         }
         self.close_notify.notify_waiters();
         self.close_notify.notify_one();
-        *self.active_turn.lock().await = None;
-        *self.cancel_outcome.lock().await = Some(Ok(()));
+        *lock_std(&self.active_turn) = None;
+        *lock_std(&self.cancel_outcome) = Some(Ok(()));
         self.cancel_done.notify_one();
         let proof = self.reclaim_tree().await?;
         ensure_reclaimed(&proof)?;
@@ -1607,6 +1679,8 @@ async fn stream_turn(
     steer: Option<SteerContext<'_>>,
 ) -> Result<TurnOutcome, Refused> {
     let mut usage = None;
+    let mut streamed_command_items = HashSet::new();
+    let mut pending_refusal: Option<Refused> = None;
     loop {
         let message = match steer {
             Some(steer) => {
@@ -1633,7 +1707,11 @@ async fn stream_turn(
         match message {
             ServerMessage::Request { id, request } => {
                 if mode == PermissionMode::Interactive {
-                    respond_interactive_request(client, id, request, approval_handler).await?;
+                    if let Some(refusal) =
+                        respond_interactive_request(client, id, request, approval_handler).await?
+                    {
+                        pending_refusal.get_or_insert(refusal);
+                    }
                 } else {
                     respond_request(client, id, request, mode).await?;
                 }
@@ -1647,10 +1725,14 @@ async fn stream_turn(
                 {
                     return Err(refusal);
                 }
-                if let Some(frame) = notification_frame(&notification) {
+                if let Some(frame) = notification_frame(&notification, &mut streamed_command_items)
+                {
                     sink.push(frame)?;
                 }
                 if let Notification::TurnCompleted(completed) = notification {
+                    if let Some(refusal) = pending_refusal.take() {
+                        return Err(refusal);
+                    }
                     return Ok(TurnOutcome {
                         stop: match completed.turn.status {
                             TurnStatus::Completed => StopReason::EndTurn,
@@ -1699,12 +1781,91 @@ fn is_allow(decision: &ApprovalDecision) -> bool {
     )
 }
 
+fn codex_user_input_answers(
+    questions: &[codex_codes::ToolRequestUserInputQuestion],
+    text: &str,
+) -> Result<std::collections::BTreeMap<String, codex_codes::ToolRequestUserInputAnswer>, Refused> {
+    let mut answers = std::collections::BTreeMap::new();
+    let key_for = |question: &codex_codes::ToolRequestUserInputQuestion| {
+        if question.id.is_empty() {
+            "answer".to_owned()
+        } else {
+            question.id.clone()
+        }
+    };
+    if questions.len() <= 1 {
+        let key = questions
+            .first()
+            .map(key_for)
+            .unwrap_or_else(|| "answer".to_owned());
+        answers.insert(
+            key,
+            codex_codes::ToolRequestUserInputAnswer {
+                answers: vec![text.to_owned()],
+            },
+        );
+        return Ok(answers);
+    }
+    let mut keys = Vec::with_capacity(questions.len());
+    for question in questions {
+        let key = key_for(question);
+        if keys.contains(&key) {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "codex user input questions must have unique ids",
+            ));
+        }
+        keys.push(key);
+    }
+    let mapping = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(mapping)) => mapping,
+        _ => {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "codex multi-question user input must be a JSON object keyed by question id",
+            ));
+        }
+    };
+    for key in keys {
+        let Some(value) = mapping.get(&key) else {
+            continue;
+        };
+        let values = match value {
+            serde_json::Value::String(single) => vec![single.clone()],
+            serde_json::Value::Array(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(item) = item.as_str() else {
+                        return Err(Refused::new(
+                            Refusal::InvalidInput,
+                            "codex user input answer must be a string or array of strings",
+                        ));
+                    };
+                    values.push(item.to_owned());
+                }
+                values
+            }
+            _ => {
+                return Err(Refused::new(
+                    Refusal::InvalidInput,
+                    "codex user input answer must be a string or array of strings",
+                ));
+            }
+        };
+        answers.insert(
+            key,
+            codex_codes::ToolRequestUserInputAnswer { answers: values },
+        );
+    }
+    Ok(answers)
+}
+
 async fn respond_interactive_request(
     client: &mut AsyncClient,
     id: codex_codes::RequestId,
     request: ServerRequest,
     handler: Option<&Arc<dyn ApprovalHandler>>,
-) -> Result<(), Refused> {
+) -> Result<Option<Refused>, Refused> {
     match request {
         ServerRequest::CmdExecApproval(params) => {
             let request = ApprovalRequest::new(
@@ -1739,7 +1900,8 @@ async fn respond_interactive_request(
                 }
                 _ => codex_codes::CommandExecutionRequestApprovalResponse::decline(),
             };
-            client.respond(id, &response).await.map_err(sdk_error)
+            client.respond(id, &response).await.map_err(sdk_error)?;
+            Ok(None)
         }
         ServerRequest::FileChangeApproval(params) => {
             let request = ApprovalRequest::new(
@@ -1767,7 +1929,8 @@ async fn respond_interactive_request(
                 }
                 _ => codex_codes::FileChangeRequestApprovalResponse::decline(),
             };
-            client.respond(id, &response).await.map_err(sdk_error)
+            client.respond(id, &response).await.map_err(sdk_error)?;
+            Ok(None)
         }
         ServerRequest::ApplyPatchApproval(params) => {
             let request = ApprovalRequest::new(
@@ -1791,7 +1954,8 @@ async fn respond_interactive_request(
                 ApprovalDecision::Cancel => codex_codes::ApplyPatchApprovalResponse::abort(),
                 _ => codex_codes::ApplyPatchApprovalResponse::denied("denied by approval handler"),
             };
-            client.respond(id, &response).await.map_err(sdk_error)
+            client.respond(id, &response).await.map_err(sdk_error)?;
+            Ok(None)
         }
         ServerRequest::ExecCommandApproval(params) => {
             let title = if params.command.is_empty() {
@@ -1818,9 +1982,12 @@ async fn respond_interactive_request(
                 ApprovalDecision::Cancel => codex_codes::ExecCommandApprovalResponse::abort(),
                 _ => codex_codes::ExecCommandApprovalResponse::denied("denied by approval handler"),
             };
-            client.respond(id, &response).await.map_err(sdk_error)
+            client.respond(id, &response).await.map_err(sdk_error)?;
+            Ok(None)
         }
         ServerRequest::PermissionsRequestApproval(params) => {
+            let permissions =
+                serde_json::to_value(&params.permissions).unwrap_or_else(|_| json!({}));
             let request = ApprovalRequest::new(
                 approval_request_id(&[&params.item_id], "codex-permissions-approval"),
                 ApprovalKind::Permissions,
@@ -1830,27 +1997,40 @@ async fn respond_interactive_request(
                     .unwrap_or_else(|| "Grant permissions".to_owned()),
             )
             .with_detail(Some(json!({
+                "permissions": permissions,
                 "reason": params.reason,
                 "itemId": params.item_id,
+                "cwd": params.cwd,
             })));
             let decision = codex_approval_decision(handler, request).await;
             if is_allow(&decision) {
+                let granted = codex_codes::GrantedPermissionProfile {
+                    file_system: params.permissions.file_system,
+                    network: params.permissions.network,
+                };
+                let scope = serde_json::to_value(match decision {
+                    ApprovalDecision::AllowAlways => codex_codes::PermissionGrantScope::Session,
+                    _ => codex_codes::PermissionGrantScope::Turn,
+                })
+                .ok();
                 client
                     .respond(
                         id,
                         &codex_codes::PermissionsRequestApprovalResponse {
-                            permissions: codex_codes::GrantedPermissionProfile::default(),
-                            scope: None,
+                            permissions: granted,
+                            scope,
                             strict_auto_review: None,
                         },
                     )
                     .await
-                    .map_err(sdk_error)
+                    .map_err(sdk_error)?;
+                Ok(None)
             } else {
                 client
                     .respond_error(id, -32000, "permission request denied")
                     .await
-                    .map_err(sdk_error)
+                    .map_err(sdk_error)?;
+                Ok(None)
             }
         }
         ServerRequest::ToolRequestUserInput(params) => {
@@ -1867,37 +2047,31 @@ async fn respond_interactive_request(
             )
             .with_detail(Some(json!({ "questions": params.questions })));
             let decision = codex_approval_decision(handler, request).await;
-            let mut answers = std::collections::BTreeMap::new();
-            if let ApprovalDecision::UserInput { text } = decision {
-                if params.questions.is_empty() {
-                    answers.insert(
-                        "answer".to_owned(),
-                        codex_codes::ToolRequestUserInputAnswer {
-                            answers: vec![text],
-                        },
-                    );
-                } else {
-                    for question in &params.questions {
-                        let key = if question.id.is_empty() {
-                            "answer".to_owned()
-                        } else {
-                            question.id.clone()
-                        };
-                        answers.insert(
-                            key,
-                            codex_codes::ToolRequestUserInputAnswer {
-                                answers: vec![text.clone()],
-                            },
-                        );
+            let answers = match decision {
+                ApprovalDecision::UserInput { text } => {
+                    match codex_user_input_answers(&params.questions, &text) {
+                        Ok(answers) => answers,
+                        Err(refusal) => {
+                            client
+                                .respond_error(id, -32602, "invalid user input answer")
+                                .await
+                                .map_err(sdk_error)?;
+                            return Ok(Some(refusal));
+                        }
                     }
                 }
-            }
+                _ => std::collections::BTreeMap::new(),
+            };
             client
                 .respond(id, &codex_codes::ToolRequestUserInputResponse { answers })
                 .await
-                .map_err(sdk_error)
+                .map_err(sdk_error)?;
+            Ok(None)
         }
-        other => respond_request(client, id, other, PermissionMode::Interactive).await,
+        other => {
+            respond_request(client, id, other, PermissionMode::Interactive).await?;
+            Ok(None)
+        }
     }
 }
 
@@ -1931,7 +2105,10 @@ fn codex_plan_text(update: &codex_codes::TurnPlanUpdatedNotification) -> String 
     lines.join("\n")
 }
 
-fn notification_frame(notification: &Notification) -> Option<TurnFrame> {
+fn notification_frame(
+    notification: &Notification,
+    streamed_command_items: &mut HashSet<String>,
+) -> Option<TurnFrame> {
     match notification {
         Notification::AgentMessageDelta(delta) => Some(TurnFrame::Text {
             delta: delta.delta.clone(),
@@ -1942,14 +2119,17 @@ fn notification_frame(notification: &Notification) -> Option<TurnFrame> {
         Notification::ReasoningTextDelta(delta) => Some(TurnFrame::Thought {
             delta: delta.delta.clone(),
         }),
-        Notification::CmdOutputDelta(delta) => Some(TurnFrame::ToolCallUpdate {
-            id: delta.item_id.clone(),
-            output: delta.delta.clone(),
-            status: None,
-            is_error: None,
-            exit_code: None,
-            diff: None,
-        }),
+        Notification::CmdOutputDelta(delta) => {
+            streamed_command_items.insert(delta.item_id.clone());
+            Some(TurnFrame::ToolCallUpdate {
+                id: delta.item_id.clone(),
+                output: delta.delta.clone(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
+            })
+        }
         Notification::FileChangeOutputDelta(delta) => Some(TurnFrame::ToolCallUpdate {
             id: delta.item_id.clone(),
             output: delta.delta.clone(),
@@ -1974,7 +2154,14 @@ fn notification_frame(notification: &Notification) -> Option<TurnFrame> {
             text: codex_plan_text(update),
         }),
         Notification::ItemStarted(item) => item_frame(&item.item, true),
-        Notification::ItemCompleted(item) => item_frame(&item.item, false),
+        Notification::ItemCompleted(item) => {
+            let suppress = matches!(
+                &item.item.payload,
+                codex_codes::ThreadItemPayload::CommandExecution { id, .. }
+                    if streamed_command_items.contains(id)
+            );
+            item_frame_with(&item.item, false, suppress)
+        }
         _ => None,
     }
 }
@@ -1987,6 +2174,14 @@ fn json_status_str<T: serde::Serialize>(status: &T) -> String {
 }
 
 fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame> {
+    item_frame_with(item, started, false)
+}
+
+fn item_frame_with(
+    item: &codex_codes::ThreadItem,
+    started: bool,
+    suppress_command_output: bool,
+) -> Option<TurnFrame> {
     match &item.payload {
         codex_codes::ThreadItemPayload::CommandExecution {
             id,
@@ -2011,7 +2206,11 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                 };
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
-                    output: aggregated_output.clone().unwrap_or_default(),
+                    output: if suppress_command_output {
+                        String::new()
+                    } else {
+                        aggregated_output.clone().unwrap_or_default()
+                    },
                     status: Some(mapped_status),
                     is_error: match mapped_status {
                         ToolCallStatus::Failed => Some(true),
@@ -2371,6 +2570,113 @@ pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn multi_question_fixture() -> Vec<codex_codes::ToolRequestUserInputQuestion> {
+        vec![
+            codex_codes::ToolRequestUserInputQuestion {
+                header: "First".to_owned(),
+                id: "q1".to_owned(),
+                is_other: None,
+                is_secret: None,
+                options: None,
+                question: "First value?".to_owned(),
+            },
+            codex_codes::ToolRequestUserInputQuestion {
+                header: "Second".to_owned(),
+                id: "q2".to_owned(),
+                is_other: None,
+                is_secret: None,
+                options: None,
+                question: "Second value?".to_owned(),
+            },
+        ]
+    }
+
+    #[test]
+    fn codex_user_input_answers_refuses_non_object_multi_question_input() {
+        let questions = multi_question_fixture();
+        for text in [
+            "ambiguous",
+            r#"{"q1":"#,
+            "42",
+            r#"["a"]"#,
+            "null",
+            "true",
+            r#""hello""#,
+        ] {
+            let error = codex_user_input_answers(&questions, text)
+                .expect_err("multi-question input must be a JSON object");
+            assert_eq!(error.code, Refusal::InvalidInput, "{text}");
+            assert_eq!(
+                error.message,
+                "codex multi-question user input must be a JSON object keyed by question id",
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_user_input_answers_refuses_colliding_question_keys() {
+        let mut questions = multi_question_fixture();
+        questions[0].id.clear();
+        questions[1].id.clear();
+        let error = codex_user_input_answers(&questions, r#"{"answer":"x"}"#)
+            .expect_err("duplicate empty ids must collide");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(
+            error.message,
+            "codex user input questions must have unique ids"
+        );
+
+        questions[0].id = "q1".to_owned();
+        questions[1].id = "q1".to_owned();
+        assert_eq!(
+            codex_user_input_answers(&questions, r#"{"q1":"x"}"#)
+                .expect_err("duplicate ids must collide")
+                .code,
+            Refusal::InvalidInput
+        );
+
+        questions[0].id.clear();
+        questions[1].id = "answer".to_owned();
+        assert_eq!(
+            codex_user_input_answers(&questions, r#"{"answer":"x"}"#)
+                .expect_err("empty id fallback must collide with literal answer id")
+                .code,
+            Refusal::InvalidInput
+        );
+
+        questions[0].id.clear();
+        questions[1].id = "q2".to_owned();
+        let answers = codex_user_input_answers(&questions, r#"{"answer":"x","q2":["y"]}"#)
+            .expect("unique empty id maps to answer");
+        assert_eq!(answers["answer"].answers, vec!["x"]);
+        assert_eq!(answers["q2"].answers, vec!["y"]);
+    }
+
+    #[test]
+    fn codex_user_input_answers_maps_json_objects_and_rejects_malformed_values() {
+        let questions = multi_question_fixture();
+        let answers =
+            codex_user_input_answers(&questions, r#"{"q1":"alpha","q2":["beta","gamma"]}"#)
+                .expect("structured mapping");
+        assert_eq!(answers["q1"].answers, vec!["alpha"]);
+        assert_eq!(answers["q2"].answers, vec!["beta", "gamma"]);
+
+        for text in [
+            r#"{"q1":7,"q2":"ok"}"#,
+            r#"{"q1":"ok","q2":["ok",1]}"#,
+            r#"{"q1":null,"q2":"ok"}"#,
+        ] {
+            let error = codex_user_input_answers(&questions, text)
+                .expect_err("malformed JSON values must be refused");
+            assert_eq!(error.code, Refusal::InvalidInput);
+            assert_eq!(
+                error.message,
+                "codex user input answer must be a string or array of strings"
+            );
+        }
+    }
 
     #[test]
     fn invalid_params_rpc_errors_map_to_invalid_input() {
@@ -3147,16 +3453,16 @@ mod tests {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             startup: AtomicBool::new(false),
-            active_turn: AsyncMutex::new(None),
+            active_turn: StdMutex::new(None),
             cancel_done: Arc::new(Notify::new()),
-            cancel_outcome: AsyncMutex::new(None),
+            cancel_outcome: StdMutex::new(None),
             interrupt_expired: AtomicBool::new(false),
             turning: AsyncMutex::new(()),
             close_notify: Arc::new(Notify::new()),
             cancel_notify: Arc::new(Notify::new()),
             close_proof: AsyncMutex::new(proof),
             client_release_requested: AtomicBool::new(false),
-            pending_steer: AsyncMutex::new(Vec::new()),
+            pending_steer: StdMutex::new(Vec::new()),
             steer_notify: Arc::new(Notify::new()),
         }
     }
@@ -3271,5 +3577,103 @@ mod tests {
             .await
             .expect("repeat close must release the client");
         assert!(session.client.lock().await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_turn_future_closes_session_and_reclaims() {
+        let mut session = test_session(None, Some(clean_proof()));
+        session.client = AsyncMutex::new(Some(fixture_client().await));
+        let mut sink = ();
+        {
+            let turn = session.turn(
+                TurnRequest::Agentic {
+                    prompt: "drop".to_owned(),
+                },
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = async {
+                    while !session.prompt_dispatched.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } => {}
+            }
+        }
+        assert!(session.prompt_dispatched.load(Ordering::Acquire));
+        assert!(session.closed.load(Ordering::Acquire));
+        assert!(!session.startup.load(Ordering::Acquire));
+        assert!(lock_std(&session.active_turn).is_none());
+        let error = session
+            .cancel()
+            .await
+            .expect_err("dropped turn must close the handle");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "again".to_owned(),
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close cached proof");
+        assert!(ensure_reclaimed(proof).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_turn_reclaims_live_tree_and_closes_handle() {
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let spawned = Supervisor::new()
+            .spawn_command(command)
+            .await
+            .expect("spawn sleep tree");
+        let (child, tree) = spawned.hand_over();
+        drop(child);
+        let mut session = test_session(Some(tree), None);
+        session.client = AsyncMutex::new(Some(fixture_client().await));
+        let mut sink = ();
+        {
+            let turn = session.turn(
+                TurnRequest::Agentic {
+                    prompt: "drop".to_owned(),
+                },
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = async {
+                    while !session.prompt_dispatched.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } => {}
+            }
+        }
+        assert!(session.prompt_dispatched.load(Ordering::Acquire));
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "again".to_owned(),
+                },
+                &mut sink,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close reclaims the tree");
+        assert!(ensure_reclaimed(proof).is_ok());
     }
 }
