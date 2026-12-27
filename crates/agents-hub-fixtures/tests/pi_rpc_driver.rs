@@ -1328,7 +1328,7 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
             TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
                 output: "part".to_owned(),
-                status: None,
+                status: Some(agents_hub::ToolCallStatus::Running),
                 is_error: None,
                 exit_code: None,
                 diff: None,
@@ -1336,14 +1336,82 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
             TurnFrame::ToolCallUpdate {
                 id: "call-1".to_owned(),
                 output: "done".to_owned(),
-                status: None,
-                is_error: None,
+                status: Some(agents_hub::ToolCallStatus::Completed),
+                is_error: Some(false),
                 exit_code: None,
                 diff: None,
             },
         ]
     );
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn tool_updates_dedup_cumulative_output_and_surface_errors() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "tools-dedup").await;
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "use tools".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("dedup tools turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        recorder.frames(),
+        vec![
+            TurnFrame::ToolCall {
+                id: "call-2".to_owned(),
+                name: "read".to_owned(),
+                input: json!({"path": "README.md"}),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "call-2".to_owned(),
+                output: "part".to_owned(),
+                status: Some(agents_hub::ToolCallStatus::Running),
+                is_error: None,
+                exit_code: None,
+                diff: None,
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "call-2".to_owned(),
+                output: "ial".to_owned(),
+                status: Some(agents_hub::ToolCallStatus::Running),
+                is_error: None,
+                exit_code: None,
+                diff: None,
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "call-2".to_owned(),
+                output: String::new(),
+                status: Some(agents_hub::ToolCallStatus::Completed),
+                is_error: Some(false),
+                exit_code: None,
+                diff: None,
+            },
+            TurnFrame::ToolCall {
+                id: "call-3".to_owned(),
+                name: "write".to_owned(),
+                input: json!({"path": "out.txt"}),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "call-3".to_owned(),
+                output: "boom".to_owned(),
+                status: Some(agents_hub::ToolCallStatus::Failed),
+                is_error: Some(true),
+                exit_code: None,
+                diff: None,
+            },
+        ]
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+    let _ = dir;
 }
 
 #[tokio::test]
@@ -1854,6 +1922,37 @@ async fn persistent_session_opt_in_returns_resume_token_and_default_keeps_no_ses
     let args = read_args(&persistent_dir);
     assert_eq!(&args[1..], &["--mode", "rpc"]);
     session.close().await.expect("close persistent session");
+
+    let manifest = Discovery::builtin_manifest().expect("built-in manifest");
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "pi")
+        .expect("built-in pi entry");
+    let verified = agents_hub::VerifiedRuntime::verify(
+        entry.id.clone(),
+        entry.bindings.clone(),
+        entry.catalog.clone(),
+        &fixture.home.join("bin/pi"),
+    )
+    .expect("verified built-in pi runtime");
+    let hub = agents_hub::AgentsHub::new().with_cwd(&fixture.home);
+    let runtime = hub.registry().issue(verified);
+    let hub_dir = fixture.run_dir("positive");
+    let session = hub
+        .open_session(
+            &runtime,
+            SessionOptions::new(hub_dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_persist_session(true),
+        )
+        .await
+        .expect("open persistent pi session through hub");
+    assert_eq!(session.resume_token(), Some("fixture".to_owned()));
+    assert!(session.capabilities().resume);
+    let args = read_args(&hub_dir);
+    assert_eq!(&args[1..], &["--mode", "rpc"]);
+    session.close().await.expect("close hub persistent session");
 }
 
 #[tokio::test]

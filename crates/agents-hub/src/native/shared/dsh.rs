@@ -17,8 +17,8 @@ use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
     DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ModelSelection, ProbeReport,
     ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, VerifiedRuntime,
+    Session, SessionHandle, SessionOptions, SessionProfile, StopReason, ToolCallStatus, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use deepseek_harness_sdk::{
@@ -1002,14 +1002,19 @@ fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
             if is_auth_failure(&error.message) {
                 return Err(host_auth_unavailable(DriverId::Dsh));
             }
-            let message = if error.code == Some(-32603)
+            if error.code == Some(-32603)
                 && error.message == "no adapter registered for provider \"loopback\""
             {
-                "DSH runtime has no adapter registered for the loopback provider"
-            } else {
-                "DSH protocol request failed"
-            };
-            Err(refused(Refusal::ProtocolError, message))
+                return Err(refused(
+                    Refusal::ProtocolError,
+                    "DSH runtime has no adapter registered for the loopback provider",
+                ));
+            }
+            Err(upstream_refusal(
+                Refusal::ProtocolError,
+                "DSH protocol request failed",
+                &error.message,
+            ))
         }
     }
 }
@@ -1476,11 +1481,16 @@ fn map_event(event: &Value, sink: &mut dyn FrameSink) -> Result<Option<TurnOutco
                             .iter()
                             .filter_map(|item| item.get("text").and_then(Value::as_str))
                             .collect::<String>();
+                        let is_error = block.get("isError").and_then(Value::as_bool);
                         Some(TurnFrame::ToolCallUpdate {
                             id: id.to_owned(),
                             output,
-                            status: None,
-                            is_error: None,
+                            status: Some(if is_error == Some(true) {
+                                ToolCallStatus::Failed
+                            } else {
+                                ToolCallStatus::Completed
+                            }),
+                            is_error,
                             exit_code: None,
                             diff: None,
                         })
@@ -2864,5 +2874,87 @@ for line in sys.stdin:
         });
         assert_eq!(generic.code, Refusal::ProtocolError);
         assert_eq!(generic.message, "DSH protocol failed");
+    }
+
+    #[test]
+    fn response_value_classifies_upstream_rpc_errors() {
+        use deepseek_harness_sdk::{JsonRpcErrorBody, JsonRpcResponseOutcome};
+        for (message, expected) in [
+            (
+                "429 Too Many Requests: rate limit exceeded for API_KEY=sk-live-secret path=/Users/private",
+                Refusal::RateLimited,
+            ),
+            (
+                "insufficient_quota for account=alice",
+                Refusal::QuotaExceeded,
+            ),
+            (
+                "model_not_found for requested model",
+                Refusal::ModelNotFound,
+            ),
+            ("maximum context length exceeded", Refusal::ContextOverflow),
+        ] {
+            let response = JsonRpcResponse {
+                id: JsonRpcId::String("1".to_owned()),
+                outcome: JsonRpcResponseOutcome::Error {
+                    error: JsonRpcErrorBody {
+                        code: Some(-32000),
+                        message: message.to_owned(),
+                        data: None,
+                    },
+                },
+            };
+            let refusal = response_value(response).expect_err("RPC error response");
+            assert_eq!(refusal.code, expected, "{message}");
+            for forbidden in ["sk-live-secret", "/Users/private", "API_KEY", "alice"] {
+                assert!(
+                    !refusal.message.contains(forbidden),
+                    "leaked {forbidden}: {}",
+                    refusal.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn map_event_populates_tool_result_status_and_error() {
+        struct Sink(Vec<TurnFrame>);
+        impl FrameSink for Sink {
+            fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
+                self.0.push(frame);
+                Ok(())
+            }
+        }
+        for (is_error, expected_status, expected_error) in [
+            (Some(true), ToolCallStatus::Failed, Some(true)),
+            (Some(false), ToolCallStatus::Completed, Some(false)),
+            (None, ToolCallStatus::Completed, None),
+        ] {
+            let mut result = json!({
+                "type": "tool-result",
+                "toolCallId": "tool-1",
+                "content": [{"type": "text", "text": "done"}]
+            });
+            if let Some(is_error) = is_error {
+                result["isError"] = json!(is_error);
+            }
+            let event = json!({
+                "type": "assistant/message",
+                "data": {"message": {"content": [result]}}
+            });
+            let mut sink = Sink(Vec::new());
+            map_event(&event, &mut sink).expect("map tool result");
+            assert_eq!(
+                sink.0,
+                vec![TurnFrame::ToolCallUpdate {
+                    id: "tool-1".to_owned(),
+                    output: "done".to_owned(),
+                    status: Some(expected_status),
+                    is_error: expected_error,
+                    exit_code: None,
+                    diff: None,
+                }]
+            );
+        }
     }
 }

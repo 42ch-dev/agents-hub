@@ -10,7 +10,9 @@ use common::{
 };
 
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,11 +20,12 @@ use agents_hub::ClaudeDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    ApprovalDecision, ApprovalKind, Capabilities, CapabilitySupport, CapabilitySupportSet,
-    ContentBlock, Destination, Driver, DriverId, HostAuthStatus, McpServer, McpTransport,
-    ModelSelection, PermissionMode, ProfileBinding, PureReasoning, PureReasoningSupport, Refusal,
-    RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile,
-    StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
+    ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalRequest, Capabilities,
+    CapabilitySupport, CapabilitySupportSet, ContentBlock, Destination, Driver, DriverId,
+    HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode, ProfileBinding,
+    PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile, StopReason, ToolCallStatus,
+    Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde_json::{Value, json};
@@ -1049,6 +1052,82 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
 }
 
 #[tokio::test]
+async fn session_env_scopes_mcp_env_keys_and_explicit_headers() {
+    let _lock = lock_env();
+    let _host_env = HostEnv::set(&[
+        ("MCP_EXTRA_VALUE", "host-value"),
+        ("MCP_HOST_FALLBACK", "host-fallback"),
+        ("MCP_HEADER_A", "host-header-a"),
+        ("MCP_HEADER_B", "host-header-b"),
+    ]);
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    let options = SessionOptions::new(dir.clone())
+        .with_env(vec![
+            ("MCP_EXTRA_VALUE".to_owned(), "session-value".to_owned()),
+            ("MCP_HEADER_A".to_owned(), "header-a".to_owned()),
+            ("MCP_HEADER_B".to_owned(), "header-b".to_owned()),
+        ])
+        .with_mcp_servers(vec![
+            McpServer::new(
+                "local-probe".to_owned(),
+                McpTransport::Stdio {
+                    command: "python3".to_owned(),
+                    args: vec!["probe.py".to_owned()],
+                    env_keys: vec!["MCP_EXTRA_VALUE".to_owned(), "MCP_HOST_FALLBACK".to_owned()],
+                },
+            ),
+            McpServer::new(
+                "remote-http".to_owned(),
+                McpTransport::Http {
+                    url: "https://http.example.test/mcp".to_owned(),
+                    header_env_keys: vec![
+                        "Authorization=MCP_HEADER_A".to_owned(),
+                        "X-Custom=MCP_HEADER_B".to_owned(),
+                    ],
+                },
+            ),
+            McpServer::new(
+                "remote-sse".to_owned(),
+                McpTransport::Sse {
+                    url: "https://sse.example.test/mcp".to_owned(),
+                    header_env_keys: vec!["Authorization=MCP_HEADER_B".to_owned()],
+                },
+            ),
+        ]);
+    let debug = format!("{options:?}");
+    for forbidden in ["session-value", "header-a", "header-b", "host-fallback"] {
+        assert!(!debug.contains(forbidden), "leaked {forbidden} in {debug}");
+    }
+    let session = ClaudeDriver
+        .open(&runtime, &registry, options)
+        .await
+        .expect("open claude session with session-scoped MCP env");
+    let config = wait_for_json_file(&dir.join("fixture-mcp-config.json")).await;
+    assert_eq!(
+        config["mcpServers"]["local-probe"]["env"],
+        json!({
+            "MCP_EXTRA_VALUE": "session-value",
+            "MCP_HOST_FALLBACK": "host-fallback"
+        })
+    );
+    assert_eq!(
+        config["mcpServers"]["remote-http"]["headers"],
+        json!({
+            "Authorization": "header-a",
+            "X-Custom": "header-b"
+        })
+    );
+    assert_eq!(
+        config["mcpServers"]["remote-sse"]["headers"],
+        json!({"Authorization": "header-b"})
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
 async fn mcp_config_is_removed_on_early_error_and_turn_error() {
     let _lock = lock_env();
     let _host_env = HostEnv::set(&[("MCP_FIXTURE_VALUE", "sentinel-mcp-value")]);
@@ -1703,6 +1782,134 @@ async fn structured_shot_passes_json_schema_and_emits_structured_output() {
         .await
         .expect_err("turn after close must refuse");
     assert_eq!(err.code, Refusal::HandleClosed);
+}
+
+#[tokio::test]
+async fn structured_shot_applies_session_env() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let manifest = Manifest::parse(
+        r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"main","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
+    )
+    .expect("manifest");
+    let report = Discovery::run(&manifest, &fixture.env(), &registry).await;
+    let runtime = report
+        .candidates
+        .into_iter()
+        .map(|(_, verdict)| match verdict {
+            Discovered::Verified(handle) => handle,
+            other => panic!("discovery failed: {other:?}"),
+        })
+        .next()
+        .expect("verified runtime");
+    let dir = fixture.run_dir("structured-shot");
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::StructuredShot)
+                .with_env(vec![(
+                    "FIXTURE_SHOT_KEY".to_owned(),
+                    "shot-env-value".to_owned(),
+                )]),
+        )
+        .await
+        .expect("open structured shot session");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "compute answer".to_owned(),
+                json!({"type": "object"}),
+            )),
+            &mut recorder,
+        )
+        .await
+        .expect("structured shot turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let env = wait_for_json_file(&dir.join("fixture-env.json")).await;
+    assert_eq!(
+        env.get("FIXTURE_SHOT_KEY").and_then(Value::as_str),
+        Some("shot-env-value")
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+struct BlockingApproval {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl ApprovalHandler for BlockingApproval {
+    fn approve<'life0, 'async_trait>(
+        &'life0 self,
+        _request: ApprovalRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ApprovalDecision, Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.entered.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn interactive_permission_approval_cancel_and_close_are_prompt() {
+    let _lock = lock_env();
+    for close_instead_of_cancel in [false, true] {
+        let fixture = Fixture::new();
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let dir = fixture.run_dir("permission-cancel");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let handler = Arc::new(BlockingApproval {
+            entered: Arc::clone(&entered),
+        });
+        let session = ClaudeDriver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.clone())
+                    .with_permission_mode(PermissionMode::Interactive)
+                    .with_approval_handler(Some(handler)),
+            )
+            .await
+            .expect("open interactive claude session");
+        let mut recorder = Recorder::default();
+        let turn = session.turn(
+            TurnRequest::Agentic {
+                prompt: "run tool".to_owned(),
+            },
+            &mut recorder,
+        );
+        tokio::pin!(turn);
+        tokio::select! {
+            result = &mut turn => panic!("turn finished before approval: {result:?}"),
+            () = entered.notified() => {}
+        }
+        if close_instead_of_cancel {
+            let (close, outcome) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(session.close(), &mut turn)
+            })
+            .await
+            .expect("close must not wait for the approval handler");
+            assert_clean_proof(&close.expect("close"));
+            assert_eq!(outcome.expect("turn").stop, StopReason::Cancelled);
+        } else {
+            let (cancel, outcome) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(session.cancel(), &mut turn)
+            })
+            .await
+            .expect("cancel must not wait for the approval handler");
+            cancel.expect("cancel");
+            assert_eq!(outcome.expect("turn").stop, StopReason::Cancelled);
+            assert_clean_proof(&session.close().await.expect("close"));
+        }
+    }
 }
 
 #[tokio::test]

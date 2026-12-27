@@ -281,6 +281,7 @@ impl fmt::Display for Refused {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -292,6 +293,7 @@ const MAX_UPSTREAM_DETAIL_CHARS: usize = 160;
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -304,6 +306,7 @@ const MAX_UPSTREAM_RAW_CHARS: usize = 1024;
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -366,6 +369,7 @@ pub(crate) fn classify_upstream_refusal(raw: &str) -> Option<Refusal> {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -385,6 +389,7 @@ fn is_format_char(ch: char) -> bool {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -435,6 +440,7 @@ fn upstream_key_is_sensitive(key: &str) -> bool {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -473,6 +479,7 @@ fn is_boundary_trim_char(ch: char) -> bool {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -486,6 +493,7 @@ fn trim_token_boundary_punctuation(token: &str) -> &str {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -508,6 +516,7 @@ fn upstream_key_has_trailing_separator(token: &str) -> bool {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -522,6 +531,7 @@ fn upstream_token_is_bare_sensitive_key(token: &str) -> bool {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -542,6 +552,7 @@ fn auth_scheme_label(token: &str) -> Option<&'static str> {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -555,6 +566,7 @@ fn is_auth_scheme(token: &str) -> bool {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -586,6 +598,7 @@ fn token_ends_with_auth_scheme(token: &str) -> bool {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -605,6 +618,7 @@ fn opens_unclosed_quote(token: &str) -> Option<char> {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -725,6 +739,7 @@ fn upstream_token_is_sensitive(token: &str) -> bool {
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -811,6 +826,7 @@ pub(crate) fn sanitize_upstream_detail(raw: &str) -> Option<String> {
     feature = "claude",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]
@@ -826,6 +842,7 @@ pub(crate) fn upstream_refusal(fallback: Refusal, prefix: &str, raw: &str) -> Re
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc",
     test
 ))]

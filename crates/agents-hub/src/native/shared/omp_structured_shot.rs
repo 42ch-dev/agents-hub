@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
-use crate::refusal::host_auth_unavailable;
+use crate::refusal::{host_auth_unavailable, upstream_refusal};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor, TreeExit,
@@ -94,6 +94,9 @@ const STDERR_DIAGNOSTIC_CLASSES: &[(&str, &str)] = &[
     ("authentication failed", "auth_error"),
     ("forbidden", "forbidden"),
     ("403", "forbidden"),
+    ("insufficient_quota", "quota_exceeded"),
+    ("quota exceeded", "quota_exceeded"),
+    ("quota exhausted", "quota_exceeded"),
     ("rate limit", "rate_limited"),
     ("too many requests", "rate_limited"),
     ("quota", "rate_limited"),
@@ -361,6 +364,24 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
             return host_auth_unavailable(DriverId::OmpStructuredShot)
                 .with_prompt_dispatched(error.prompt_dispatched);
         }
+        if error.code == Refusal::ProtocolError
+            && let Some(marker) = summary.as_deref().and_then(|reason| match reason {
+                "rate_limited" => Some("rate limit"),
+                "quota_exceeded" => Some("quota exceeded"),
+                "model_not_found" | "unknown_model" | "invalid_model" | "no_models_available" => {
+                    Some("model not found")
+                }
+                "context_length" => Some("context length"),
+                _ => None,
+            })
+        {
+            return upstream_refusal(
+                Refusal::ProtocolError,
+                "omp headless request failed",
+                marker,
+            )
+            .with_prompt_dispatched(error.prompt_dispatched);
+        }
         error.message = match summary {
             Some(reason) => format!(
                 "{} (reason: {reason}; stderr: {} bytes)",
@@ -445,8 +466,8 @@ async fn write_prompt(
     prompt: &str,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
+    dispatched: &AtomicBool,
 ) -> Result<(), Refused> {
-    let dispatched = AtomicBool::new(false);
     let write = async {
         dispatched.store(true, Ordering::Release);
         stdin.write_all(prompt.as_bytes()).await.map_err(|_| {
@@ -920,6 +941,7 @@ impl Driver for OmpStructuredShotDriver {
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Notify::new(),
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
@@ -986,6 +1008,7 @@ pub struct OmpStructuredShotSession {
     closed: AtomicBool,
     active: AtomicBool,
     cancel_requested: AtomicBool,
+    prompt_dispatched: AtomicBool,
     cancel_notify: Notify,
     turning: AsyncMutex<()>,
     process: AsyncMutex<Option<ProcessTree>>,
@@ -1056,6 +1079,7 @@ impl OmpStructuredShotSession {
             prompt,
             &self.cancel_requested,
             &self.cancel_notify,
+            &self.prompt_dispatched,
         )
         .await?;
         drop(stdin);
@@ -1214,6 +1238,10 @@ impl Session for OmpStructuredShotSession {
         self.capabilities
     }
 
+    fn prompt_dispatched(&self) -> bool {
+        self.prompt_dispatched.load(Ordering::Acquire)
+    }
+
     async fn attest(&self) -> Result<Attestation, Refused> {
         Err(Refusal::Unsupported.into())
     }
@@ -1234,6 +1262,7 @@ impl Session for OmpStructuredShotSession {
             return Err(Refusal::Unsupported.into());
         };
         self.cancel_requested.store(false, Ordering::Release);
+        self.prompt_dispatched.store(false, Ordering::Release);
         self.active.store(true, Ordering::Release);
         let result = self.run_turn(task, sink).await;
         self.active.store(false, Ordering::Release);
@@ -1557,6 +1586,7 @@ exec sleep 60
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
             cancel_notify: Notify::new(),
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
@@ -2347,6 +2377,56 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     }
 
     #[test]
+    fn actionable_stderr_diagnostics_classify_upstream_refusals() {
+        for (raw, expected) in [
+            (
+                "429 Too Many Requests: rate limit exceeded API_KEY=secret",
+                Refusal::RateLimited,
+            ),
+            (
+                "insufficient_quota: billing hard limit reached account=alice",
+                Refusal::QuotaExceeded,
+            ),
+            (
+                "model not found for requested model",
+                Refusal::ModelNotFound,
+            ),
+            ("maximum context length exceeded", Refusal::ContextOverflow),
+        ] {
+            let mut tail = StderrTail::default();
+            tail.push(raw.as_bytes());
+            let error = append_stderr_diagnostic(
+                refused(
+                    Refusal::ProtocolError,
+                    "omp headless request failed (exit 1)",
+                ),
+                &tail,
+            );
+            assert_eq!(error.code, expected, "{raw}");
+            assert!(error.source.is_none());
+            assert!(!error.prompt_dispatched);
+            for forbidden in ["secret", "alice", "API_KEY"] {
+                assert!(
+                    !error.message.contains(forbidden),
+                    "leaked {forbidden} for {raw}: {}",
+                    error.message
+                );
+            }
+        }
+        let mut tail = StderrTail::default();
+        tail.push(b"429 Too Many Requests: rate limit exceeded");
+        let error = append_stderr_diagnostic(
+            Refused {
+                prompt_dispatched: true,
+                ..refused(Refusal::ProtocolError, "primary")
+            },
+            &tail,
+        );
+        assert_eq!(error.code, Refusal::RateLimited);
+        assert!(error.prompt_dispatched);
+    }
+
+    #[test]
     fn append_stderr_diagnostic_auth_stderr_classifies_only_protocol_and_probe() {
         let auth = auth_stderr();
         let cases = [
@@ -2693,6 +2773,24 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             Poll::Ready(())
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn session_prompt_dispatched_tracks_written_prompt() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let script = protocol_script(&format!(
+            "cat >/dev/null\nprintf '%s\\n' '{YIELD_LINE}' '{AGENT_END_LINE}'\n"
+        ));
+        write_executable(root.path(), &script);
+        let session = test_session(root.path(), None);
+        assert!(!session.prompt_dispatched());
+        let mut recorder = Recorder::default();
+        session
+            .turn(request(None), &mut recorder)
+            .await
+            .expect("structured shot turn");
+        assert!(session.prompt_dispatched());
+        session.close().await.expect("close");
     }
 
     #[tokio::test]

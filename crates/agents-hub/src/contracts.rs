@@ -591,10 +591,11 @@ pub enum McpTransport {
         args: Vec<String>,
         env_keys: Vec<String>,
     },
-    /// A remote MCP endpoint. `header_env_keys` names hub-process environment
-    /// variables whose values are sent as HTTP headers at spawn; each variable
-    /// name becomes the header name with `_` replaced by `-`. The transport
-    /// carries only variable names, never plaintext values.
+    /// A remote MCP endpoint. `header_env_keys` names environment variables
+    /// whose values are sent as HTTP headers at spawn. An entry is either
+    /// `ENV_VAR_NAME` (the variable name becomes the header name with `_`
+    /// replaced by `-`) or `Header-Name=ENV_VAR_NAME`. The transport carries
+    /// only variable names, never plaintext values.
     Http {
         url: String,
         header_env_keys: Vec<String>,
@@ -606,16 +607,38 @@ pub enum McpTransport {
     },
 }
 
-#[cfg(any(feature = "acp", feature = "claude"))]
 pub(crate) fn mcp_header_name(env_key: &str) -> String {
     env_key.replace('_', "-")
 }
 
+/// Splits one `header_env_keys` entry into its header name and environment key.
+pub(crate) fn mcp_header_parts(entry: &str) -> (String, &str) {
+    match entry.split_once('=') {
+        Some((header, env_key)) => (header.to_owned(), env_key),
+        None => (mcp_header_name(entry), entry),
+    }
+}
+
+/// Reads an MCP environment value from the per-session overlay first, then
+/// falls back to the hub process environment.
+#[cfg(any(feature = "acp", feature = "claude", feature = "codex"))]
+pub(crate) fn mcp_env_value(env: &[(String, String)], key: &str) -> Option<String> {
+    env.iter()
+        .rev()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var(key).ok())
+}
+
 #[cfg(any(feature = "acp", feature = "claude"))]
-pub(crate) fn resolve_mcp_headers(env_keys: &[String]) -> Result<Vec<(String, String)>, Refused> {
+pub(crate) fn resolve_mcp_headers(
+    env_keys: &[String],
+    env: &[(String, String)],
+) -> Result<Vec<(String, String)>, Refused> {
     let mut headers = Vec::new();
-    for key in env_keys {
-        let Ok(value) = std::env::var(key) else {
+    for entry in env_keys {
+        let (header, key) = mcp_header_parts(entry);
+        let Some(value) = mcp_env_value(env, key) else {
             continue;
         };
         if value.is_empty() || !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
@@ -624,7 +647,7 @@ pub(crate) fn resolve_mcp_headers(env_keys: &[String]) -> Result<Vec<(String, St
                 "MCP header environment value is invalid",
             ));
         }
-        headers.push((mcp_header_name(key), value));
+        headers.push((header, value));
     }
     Ok(headers)
 }
@@ -1469,6 +1492,8 @@ pub struct SessionOptions {
     pub model: Option<ModelSelection>,
     /// Optional token identifying a prior session to resume.
     pub resume: Option<String>,
+    /// Opts into a persistent Pi-RPC session so `resume_token()` closes the loop.
+    pub persist_session: bool,
     /// MCP servers requested for an agentic session.
     pub mcp_servers: Vec<McpServer>,
 }
@@ -1497,6 +1522,7 @@ impl SessionOptions {
             timeout: None,
             model: None,
             resume: None,
+            persist_session: false,
             mcp_servers: Vec::new(),
         }
     }
@@ -1588,6 +1614,13 @@ impl SessionOptions {
         self
     }
 
+    /// Opts into a persistent Pi-RPC session instead of `--no-session`.
+    #[must_use]
+    pub fn with_persist_session(mut self, persist_session: bool) -> Self {
+        self.persist_session = persist_session;
+        self
+    }
+
     /// Replaces the MCP servers requested for the session.
     #[must_use]
     pub fn with_mcp_servers(mut self, mcp_servers: Vec<McpServer>) -> Self {
@@ -1612,6 +1645,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("cwd", &self.cwd)
             .field("timeout", &self.timeout)
             .field("model", &self.model)
+            .field("persist_session", &self.persist_session)
             .finish()
     }
 }
@@ -1634,6 +1668,7 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
             || options.instructions.is_some()
             || options.max_turns.is_some()
             || options.resume.is_some()
+            || options.persist_session
             || !options.mcp_servers.is_empty())
     {
         return Err(Refusal::InvalidInput.into());

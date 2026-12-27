@@ -1221,6 +1221,7 @@ fn session_options_v2_defaults_and_builder() {
     assert_eq!(options.timeout, None);
     assert_eq!(options.model, None);
     assert_eq!(options.resume, None);
+    assert!(!options.persist_session);
     assert!(options.mcp_servers.is_empty());
     let server = mcp_stdio("fixture-mcp", Vec::new(), Vec::new());
     let options = options
@@ -1230,9 +1231,11 @@ fn session_options_v2_defaults_and_builder() {
     assert_eq!(options.profile, SessionProfile::StructuredShot);
     assert_eq!(options.resume.as_deref(), Some("resume-token"));
     assert_eq!(options.mcp_servers, vec![server]);
-    let options = options.with_resume(None);
+    let options = options.with_resume(None).with_persist_session(true);
     assert_eq!(options.resume, None);
+    assert!(options.persist_session);
     let debug = format!("{options:?}");
+    assert!(debug.contains("persist_session: true"));
     assert!(debug.contains("profile: StructuredShot"));
     assert!(debug.contains("timeout: None"));
     assert!(debug.contains("model: None"));
@@ -1347,6 +1350,53 @@ fn mcp_server_validation_accepts_valid_transports_and_limits() {
         vec!["CUSTOM_MODE".into()],
     ))
     .expect("custom env key not on the ACP extension allowlist is allowed");
+    for key in [
+        "Authorization=MCP_AUTH_TOKEN",
+        "X-Api-Key=CUSTOM_MODE",
+        "Authorization=AWS_ACCESS_KEY_ID",
+    ] {
+        validate_mcp_server(&McpServer::new(
+            "explicit-header".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec![key.to_owned()],
+            },
+        ))
+        .expect("explicit Header-Name=ENV_VAR_NAME syntax is valid");
+    }
+}
+
+#[test]
+fn mcp_header_env_keys_reject_malformed_explicit_mappings() {
+    for key in [
+        "=MCP_AUTH_TOKEN",
+        "Authorization=",
+        "Bad Header=MCP_AUTH_TOKEN",
+        "Authorization=bad-lower",
+        "Authorization=PATH",
+        "Authorization=AUTH\n:TOKEN",
+        "Authorization=MCP_AUTH_TOKEN=EXTRA",
+    ] {
+        let server = McpServer::new(
+            "fixture".to_owned(),
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+                header_env_keys: vec![key.to_owned()],
+            },
+        );
+        assert_invalid(&server, "malformed explicit header mapping", &[key]);
+    }
+    let duplicate = McpServer::new(
+        "fixture".to_owned(),
+        McpTransport::Sse {
+            url: "https://fixture.invalid/sse".to_owned(),
+            header_env_keys: vec![
+                "Authorization=TOKEN_A".to_owned(),
+                "authorization=TOKEN_B".to_owned(),
+            ],
+        },
+    );
+    assert_invalid(&duplicate, "duplicate resolved header", &["TOKEN_A"]);
 }
 
 #[test]

@@ -1720,6 +1720,29 @@ async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
 }
 
 #[tokio::test]
+async fn initialize_rate_limit_rpc_error_classifies_as_upstream_refusal() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "rate-limit-error").await;
+    let mut recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "trigger".into(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect_err("rate limit RPC error must refuse");
+    assert_eq!(error.code, Refusal::RateLimited);
+    assert!(!error.prompt_dispatched);
+    assert_error_chain_redacted(&error, &["sk-live-secret", "/private/host", "API_KEY"]);
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
 async fn resume_sends_session_resume_once_and_sanitizes_rejection() {
     let _lock = lock_env();
     let fixture = Fixture::new();

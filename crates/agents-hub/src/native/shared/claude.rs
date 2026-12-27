@@ -14,7 +14,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::contracts::{ExtraArgPolicy, compose_launch_args, mcp_env_value};
 use crate::refusal::{upstream_refusal, upstream_refusal_for};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
@@ -210,7 +210,10 @@ fn apply_result_usage(state: &mut Option<Usage>, result: &claude_codes::io::Resu
     }
 }
 
-fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
+fn claude_mcp_config(
+    servers: &[McpServer],
+    session_env: &[(String, String)],
+) -> Result<Option<String>, Refused> {
     if servers.is_empty() {
         return Ok(None);
     }
@@ -224,7 +227,9 @@ fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
             } => {
                 let env: std::collections::HashMap<String, String> = env_keys
                     .iter()
-                    .filter_map(|key| std::env::var(key).ok().map(|value| (key.clone(), value)))
+                    .filter_map(|key| {
+                        mcp_env_value(session_env, key).map(|value| (key.clone(), value))
+                    })
                     .collect();
                 claude_codes::io::McpServerConfig::Stdio(claude_codes::io::McpStdioServerConfig {
                     command: command.clone(),
@@ -237,7 +242,7 @@ fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
                 header_env_keys,
             } => {
                 let headers: std::collections::HashMap<String, String> =
-                    crate::contracts::resolve_mcp_headers(header_env_keys)?
+                    crate::contracts::resolve_mcp_headers(header_env_keys, session_env)?
                         .into_iter()
                         .collect();
                 claude_codes::io::McpServerConfig::Http(claude_codes::io::McpHttpServerConfig {
@@ -250,7 +255,7 @@ fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
                 header_env_keys,
             } => {
                 let headers: std::collections::HashMap<String, String> =
-                    crate::contracts::resolve_mcp_headers(header_env_keys)?
+                    crate::contracts::resolve_mcp_headers(header_env_keys, session_env)?
                         .into_iter()
                         .collect();
                 claude_codes::io::McpServerConfig::Sse(claude_codes::io::McpSseServerConfig {
@@ -706,7 +711,7 @@ impl Driver for ClaudeDriver {
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         validate_binding_args(&binding.transport)?;
-        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
+        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers, &options.env)? {
             Some(config) => Some(write_private_mcp_config(&config)?),
             None => None,
         };
@@ -773,6 +778,7 @@ impl Driver for ClaudeDriver {
             approval_handler: options.approval_handler,
             executable: verified.canonical.clone(),
             cwd,
+            env: options.env,
             model,
             effort,
             handle: SessionHandle::mint(),
@@ -1198,12 +1204,30 @@ async fn drain_stream(
                     if perm_req.non_blocking == Some(true) {
                         continue;
                     }
-                    let response = interactive_permission_response(
-                        perm_req,
-                        &req.request_id,
-                        approval_handler,
-                    )
-                    .await;
+                    let response = tokio::select! {
+                        biased;
+                        () = async {
+                            loop {
+                                close_notify.notified().await;
+                                if closed.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
+                        } => return StreamPhase::Closed,
+                        () = async {
+                            loop {
+                                cancel_notify.notified().await;
+                                if cancel_requested.load(Ordering::Acquire) {
+                                    break;
+                                }
+                            }
+                        } => return StreamPhase::Cancelled,
+                        response = interactive_permission_response(
+                            perm_req,
+                            &req.request_id,
+                            approval_handler,
+                        ) => response,
+                    };
                     if let Err(error) = client.send_control_response(response).await {
                         return StreamPhase::Done(Err(sdk_error(error)));
                     }
@@ -1329,6 +1353,7 @@ pub struct ClaudeSession {
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
     executable: PathBuf,
     cwd: PathBuf,
+    env: Vec<(String, String)>,
     model: Option<String>,
     effort: Option<EffortLevel>,
     handle: SessionHandle,
@@ -1601,7 +1626,7 @@ impl Session for ClaudeSession {
                 json_schema: Some(schema_json),
                 system_prompt: instructions.as_deref(),
                 max_turns: None,
-                env: &[],
+                env: &self.env,
                 enable_permission_routing: true,
                 enable_partial_messages: true,
             })
@@ -2003,6 +2028,7 @@ mod tests {
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2112,6 +2138,7 @@ exec sleep 15
             cwd: root.path().to_path_buf(),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2151,6 +2178,7 @@ exec sleep 15
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2268,6 +2296,7 @@ exec sleep 15
             cwd: root.path().to_path_buf(),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2329,6 +2358,7 @@ exec sleep 15
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),
@@ -2366,6 +2396,7 @@ exec sleep 15
             cwd: PathBuf::from("/"),
             model: None,
             effort: None,
+            env: Vec::new(),
             handle: SessionHandle::mint(),
             capabilities: ClaudeDriver.declared(),
             session_id: StdMutex::new(None),

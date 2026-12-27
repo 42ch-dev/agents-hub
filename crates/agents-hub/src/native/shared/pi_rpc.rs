@@ -27,7 +27,8 @@ use crate::{
     ContentBlock, Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo,
     ModelSelection, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
+    StopReason, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
+    VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -259,6 +260,19 @@ fn add_usage(total: &mut Option<Usage>, delta: Usage) {
         }
         None => *total = Some(delta),
     }
+}
+
+fn delta_tool_output(previous: Option<&String>, output: String) -> String {
+    let Some(previous) = previous else {
+        return output;
+    };
+    if output == *previous {
+        return String::new();
+    }
+    if let Some(suffix) = output.strip_prefix(previous.as_str()) {
+        return suffix.to_owned();
+    }
+    output
 }
 
 fn extract_tool_output(value: Option<&Value>) -> String {
@@ -661,7 +675,8 @@ impl Driver for PiRpcDriver {
             )
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
-        let persistent = self.persistent_sessions || options.resume.is_some();
+        let persistent =
+            self.persistent_sessions || options.persist_session || options.resume.is_some();
         let base_args = build_launch_args(
             options.resume.as_deref(),
             options.model.as_ref(),
@@ -1001,6 +1016,7 @@ async fn send_prompt(
         let mut accepted = false;
         let mut turn_usage: Option<Usage> = None;
         let mut saw_message_end_usage = false;
+        let mut last_tool_output: HashMap<String, String> = HashMap::new();
         loop {
             let deadline = (!accepted).then_some(ack_deadline);
             let frame = next_frame(&mut process.frames, deadline).await?;
@@ -1144,11 +1160,15 @@ async fn send_prompt(
                         .filter(|value| !value.is_empty())
                         .ok_or_else(|| {
                             protocol_error("pi RPC tool_execution_update is missing toolCallId")
-                        })?;
+                        })?
+                        .to_owned();
+                    let raw = extract_tool_output(frame.get("partialResult"));
+                    let output = delta_tool_output(last_tool_output.get(&call_id), raw.clone());
+                    last_tool_output.insert(call_id.clone(), raw);
                     sink.push(TurnFrame::ToolCallUpdate {
-                        id: call_id.to_owned(),
-                        output: extract_tool_output(frame.get("partialResult")),
-                        status: None,
+                        id: call_id,
+                        output,
+                        status: Some(ToolCallStatus::Running),
                         is_error: None,
                         exit_code: None,
                         diff: None,
@@ -1161,12 +1181,22 @@ async fn send_prompt(
                         .filter(|value| !value.is_empty())
                         .ok_or_else(|| {
                             protocol_error("pi RPC tool_execution_end is missing toolCallId")
-                        })?;
+                        })?
+                        .to_owned();
+                    let raw = extract_tool_output(frame.get("result"));
+                    let output = delta_tool_output(last_tool_output.get(&call_id), raw.clone());
+                    last_tool_output.insert(call_id.clone(), raw);
+                    let is_error = frame.get("isError").and_then(Value::as_bool);
+                    let status = Some(if is_error == Some(true) {
+                        ToolCallStatus::Failed
+                    } else {
+                        ToolCallStatus::Completed
+                    });
                     sink.push(TurnFrame::ToolCallUpdate {
-                        id: call_id.to_owned(),
-                        output: extract_tool_output(frame.get("result")),
-                        status: None,
-                        is_error: None,
+                        id: call_id,
+                        output,
+                        status,
+                        is_error,
                         exit_code: None,
                         diff: None,
                     })?;

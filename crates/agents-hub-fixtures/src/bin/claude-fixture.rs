@@ -260,6 +260,21 @@ fn main() {
                         wait_for_permission_response(&mut lines, &cwd);
                         send_text_result(&mut out, "perm-done");
                     }
+                    "permission-cancel" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "control_request",
+                                "request_id": "perm-1",
+                                "request": {
+                                    "subtype": "can_use_tool",
+                                    "tool_name": "Bash",
+                                    "input": {"command": "echo ok"}
+                                }
+                            }),
+                        );
+                        wait_for_interrupt(&mut lines, &mut out, &cwd);
+                    }
                     "structured-shot" => {
                         send_line(&mut out, &assistant_text("ignored prose"));
                         send_line(

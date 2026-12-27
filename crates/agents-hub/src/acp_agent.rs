@@ -1,6 +1,6 @@
 //! Custom ACP agent registration types and input validation.
 
-use crate::contracts::{McpServer, McpTransport};
+use crate::contracts::{McpServer, McpTransport, mcp_header_parts};
 use crate::manifest::Manifest;
 use crate::refusal::{Refusal, Refused};
 use crate::supervise::env::reserved_env_key;
@@ -360,7 +360,9 @@ fn validate_header_env_keys(name: &str, keys: &[String]) -> Result<(), Refused> 
             "header_env_keys must contain at most 32 entries",
         ));
     }
-    for (index, key) in keys.iter().enumerate() {
+    let mut seen_headers: Vec<String> = Vec::with_capacity(keys.len());
+    for entry in keys {
+        let (header, key) = mcp_header_parts(entry);
         if !valid_env_key(key) {
             return Err(invalid_input(
                 name,
@@ -373,12 +375,20 @@ fn validate_header_env_keys(name: &str, keys: &[String]) -> Result<(), Refused> 
                 "header_env_keys entries must not start or end with an underscore",
             ));
         }
-        if keys[..index].contains(key) {
+        if !valid_mcp_header_name(&header) {
+            return Err(invalid_input(
+                name,
+                "header_env_keys header names must be non-empty HTTP header tokens of at most 128 bytes",
+            ));
+        }
+        let normalized = header.to_ascii_lowercase();
+        if seen_headers.contains(&normalized) {
             return Err(invalid_input(
                 name,
                 "header_env_keys must not contain duplicate names",
             ));
         }
+        seen_headers.push(normalized);
         if reserved_env_key(key) {
             return Err(invalid_input(
                 name,
@@ -387,6 +397,32 @@ fn validate_header_env_keys(name: &str, keys: &[String]) -> Result<(), Refused> 
         }
     }
     Ok(())
+}
+
+fn valid_mcp_header_name(header: &str) -> bool {
+    let bytes = header.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 fn validate_mcp_stdio(

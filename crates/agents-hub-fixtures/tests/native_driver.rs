@@ -2146,6 +2146,262 @@ async fn interactive_codex_routes_all_approval_kinds_and_user_input() {
 }
 
 #[tokio::test]
+async fn interactive_codex_permissions_approval_exposes_detail_and_grants_profile() {
+    let _lock = lock_env();
+    for (label, reply, expected_scope) in [
+        ("allow once", ApprovalDecision::AllowOnce, "turn"),
+        ("allow always", ApprovalDecision::AllowAlways, "session"),
+    ] {
+        let fixture = Fixture::new("permissions-approval");
+        let _env = FixtureEnv::set(&fixture, "permissions-approval");
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.verified_runtime(&registry);
+        let handler = Arc::new(ScriptedApprovalHandler::new(vec![ApprovalReply::Decision(
+            reply,
+        )]));
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(PermissionMode::Interactive)
+                    .with_approval_handler(Some(handler.clone())),
+            )
+            .await
+            .expect("open interactive codex session");
+        let mut recorder = Recorder::default();
+        let outcome = session
+            .turn(TurnRequest::agentic("permissions"), &mut recorder)
+            .await
+            .expect("permissions turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn, "{label}");
+        let requests = handler.requests();
+        assert_eq!(requests.len(), 1, "{label}");
+        assert_eq!(requests[0].kind, ApprovalKind::Permissions, "{label}");
+        assert_eq!(requests[0].title, "grant fixture permissions", "{label}");
+        let detail = requests[0].detail.as_ref().expect("permissions detail");
+        assert_eq!(
+            detail["permissions"]["fileSystem"]["read"],
+            serde_json::json!(["/fixture/read"]),
+            "{label}"
+        );
+        assert_eq!(
+            detail["permissions"]["fileSystem"]["write"],
+            serde_json::json!(["/fixture/write"]),
+            "{label}"
+        );
+        assert_eq!(detail["permissions"]["network"]["enabled"], true, "{label}");
+        assert_eq!(detail["cwd"], "/fixture", "{label}");
+        let witness: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(fixture.home.join("requests.permissions-response"))
+                .expect("permissions response witness"),
+        )
+        .expect("permissions response json");
+        assert_eq!(
+            witness["permissions"]["fileSystem"]["read"],
+            serde_json::json!(["/fixture/read"]),
+            "{label}"
+        );
+        assert_eq!(
+            witness["permissions"]["fileSystem"]["write"],
+            serde_json::json!(["/fixture/write"]),
+            "{label}"
+        );
+        assert_eq!(
+            witness["permissions"]["network"]["enabled"], true,
+            "{label}"
+        );
+        assert_eq!(witness["scope"], expected_scope, "{label}");
+        assert!(witness.get("strictAutoReview").is_none(), "{label}");
+        session.close().await.expect("close");
+    }
+
+    let fixture = Fixture::new("permissions-approval");
+    let _env = FixtureEnv::set(&fixture, "permissions-approval");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let handler = Arc::new(ScriptedApprovalHandler::new(vec![ApprovalReply::Decision(
+        ApprovalDecision::DenyOnce,
+    )]));
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::Interactive)
+                .with_approval_handler(Some(handler.clone())),
+        )
+        .await
+        .expect("open interactive codex session");
+    let mut recorder = Recorder::default();
+    session
+        .turn(TurnRequest::agentic("permissions"), &mut recorder)
+        .await
+        .expect("denied permissions turn");
+    let witness: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(fixture.home.join("requests.permissions-response"))
+            .expect("permissions response witness"),
+    )
+    .expect("permissions response json");
+    assert!(witness.get("error").is_some(), "denial must fail closed");
+    assert!(witness.get("permissions").is_none());
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn interactive_codex_multi_question_user_input_requires_structured_mapping() {
+    let _lock = lock_env();
+    for (label, text, expected_q1, expected_q2) in [
+        (
+            "structured mapping",
+            r#"{"q1":"alpha","q2":["beta","gamma"]}"#,
+            Some(vec!["alpha"]),
+            Some(vec!["beta", "gamma"]),
+        ),
+        ("plain text is not duplicated", "ambiguous", None, None),
+    ] {
+        let fixture = Fixture::new("user-input-multi");
+        let _env = FixtureEnv::set(&fixture, "user-input-multi");
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.verified_runtime(&registry);
+        let handler = Arc::new(ScriptedApprovalHandler::new(vec![ApprovalReply::Decision(
+            ApprovalDecision::UserInput {
+                text: text.to_owned(),
+            },
+        )]));
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_permission_mode(PermissionMode::Interactive)
+                    .with_approval_handler(Some(handler.clone())),
+            )
+            .await
+            .expect("open interactive codex session");
+        let mut recorder = Recorder::default();
+        let outcome = session
+            .turn(TurnRequest::agentic("ask"), &mut recorder)
+            .await
+            .expect("multi-question turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn, "{label}");
+        let witness: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(fixture.home.join("requests.user-input-multi-response"))
+                .expect("multi input witness"),
+        )
+        .expect("multi input json");
+        if expected_q1.is_none() {
+            assert_eq!(
+                witness["answers"].as_object().map(serde_json::Map::len),
+                Some(0),
+                "{label}: plain text must not be copied into every question"
+            );
+        } else {
+            assert_eq!(
+                witness["answers"]["q1"]["answers"],
+                serde_json::json!(expected_q1),
+                "{label}"
+            );
+            assert_eq!(
+                witness["answers"]["q2"]["answers"],
+                serde_json::json!(expected_q2),
+                "{label}"
+            );
+        }
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn codex_streamed_command_deltas_suppress_duplicate_aggregate() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("command-stream");
+    let _env = FixtureEnv::set(&fixture, "command-stream");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open command-stream session");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(TurnRequest::agentic("run"), &mut recorder)
+        .await
+        .expect("command stream turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let updates: Vec<_> = recorder
+        .frames()
+        .into_iter()
+        .filter_map(|frame| match frame {
+            TurnFrame::ToolCallUpdate {
+                id,
+                output,
+                status,
+                is_error,
+                exit_code,
+                diff,
+            } if id == "cmd-stream" => Some((output, status, is_error, exit_code, diff)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates.len(), 3, "{updates:?}");
+    assert_eq!(updates[0].0, "hel");
+    assert_eq!(updates[1].0, "lo");
+    assert_eq!(updates[2].0, "", "aggregated output must not repeat deltas");
+    assert_eq!(updates[2].1, Some(agents_hub::ToolCallStatus::Completed));
+    assert_eq!(updates[2].2, Some(false));
+    assert_eq!(updates[2].3, Some(0));
+    let combined: String = updates.iter().map(|(output, ..)| output.as_str()).collect();
+    assert_eq!(combined, "hello");
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn codex_mcp_env_keys_prefer_session_overlay_over_host_env() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let _host_env = HostEnv::set(&[
+        ("MCP_EXTRA_VALUE", "host-value"),
+        ("MCP_FALLBACK_VALUE", "host-fallback"),
+    ]);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let options = SessionOptions::new(fixture.home.clone())
+        .with_env(vec![(
+            "MCP_EXTRA_VALUE".to_owned(),
+            "session-value".to_owned(),
+        )])
+        .with_mcp_servers(vec![stdio_server(
+            "probe",
+            "python3",
+            &["server.py"],
+            &["MCP_EXTRA_VALUE", "MCP_FALLBACK_VALUE", "MCP_MISSING_VALUE"],
+        )]);
+    let debug = format!("{options:?}");
+    assert!(!debug.contains("session-value"));
+    assert!(!debug.contains("host-value"));
+    let session = fixture
+        .open_with(&registry, &runtime, options)
+        .await
+        .expect("session with MCP config");
+    let params = params_witness(&fixture.home.join("requests.thread-start"));
+    let probe = &params["config"]["mcp_servers"]["probe"];
+    assert_eq!(
+        probe["env"],
+        serde_json::json!({
+            "MCP_EXTRA_VALUE": "session-value",
+            "MCP_FALLBACK_VALUE": "host-fallback"
+        })
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn sandbox_policy_maps_each_variant_on_codex() {
     let _lock = lock_env();
     let registry = RuntimeRegistry::new();

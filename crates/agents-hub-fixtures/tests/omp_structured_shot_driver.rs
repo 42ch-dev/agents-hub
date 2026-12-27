@@ -1077,6 +1077,38 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
 }
 
 #[tokio::test]
+async fn upstream_rate_limit_stderr_is_classified_and_sanitized() {
+    let fixture = Fixture::new();
+    let caller = fixture.caller("rate-limit-stderr");
+    let session = fixture.open(&caller, None).await;
+    let mut recorder = Recorder::default();
+    let schema = output_schema();
+    let error = session
+        .turn(request(PROMPT, schema.clone(), None), &mut recorder)
+        .await
+        .expect_err("rate-limit stderr scenario must fail");
+    let proof = session.close().await.expect("close session");
+    assert_eq!(error.code, Refusal::RateLimited);
+    for forbidden in [
+        "sk-test-not-real-0000",
+        "OPENAI_API_KEY",
+        "raw-stderr-canary",
+        "stderr:",
+    ] {
+        assert!(
+            !error.message.contains(forbidden),
+            "stderr secret leaked {forbidden:?} in {:?}",
+            error.message
+        );
+    }
+    let observation = assert_schema_observation(&caller, PROMPT, &schema);
+    let pids = read_pids(&caller);
+    assert_refused_redacted(&error, &caller, Some(&observation), &pids);
+    assert_clean_proof(&proof);
+    assert_private_cleanup(&observation);
+}
+
+#[tokio::test]
 async fn host_auth_cache_tracks_successful_turn() {
     let fixture = Fixture::new();
     let caller = fixture.caller("success");
@@ -1398,6 +1430,7 @@ async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
     teardown.disarm();
     let error = result.expect_err("hung fixture must time out");
     assert_eq!(error.code, Refusal::Timeout);
+    assert!(error.prompt_dispatched);
     assert!(recorder.frames().is_empty());
 
     let observation = assert_schema_observation(&caller, PROMPT, &output_schema());

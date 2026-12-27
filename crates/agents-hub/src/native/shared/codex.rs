@@ -1,12 +1,13 @@
 //! Codex app-server implementation using the native SDK for protocol access.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_name};
-use crate::contracts::{ExtraArgPolicy, compose_launch_args};
+use crate::contracts::{ExtraArgPolicy, compose_launch_args, mcp_env_value};
 use crate::refusal::upstream_refusal_for;
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
@@ -71,7 +72,10 @@ fn support_levels() -> CapabilitySupportSet {
     }
 }
 
-fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, Refused> {
+fn codex_mcp_config(
+    servers: &[McpServer],
+    session_env: &[(String, String)],
+) -> Result<Option<serde_json::Value>, Refused> {
     if servers.is_empty() {
         return Ok(None);
     }
@@ -89,8 +93,7 @@ fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, 
                 let env: serde_json::Map<String, serde_json::Value> = env_keys
                     .iter()
                     .filter_map(|key| {
-                        std::env::var(key)
-                            .ok()
+                        mcp_env_value(session_env, key)
                             .map(|value| (key.clone(), serde_json::Value::String(value)))
                     })
                     .collect();
@@ -458,7 +461,7 @@ impl Driver for CodexDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        let mcp_config = codex_mcp_config(&options.mcp_servers)?;
+        let mcp_config = codex_mcp_config(&options.mcp_servers, &options.env)?;
         let thread_config = mcp_config.clone();
         let observed = Capabilities {
             streaming: true,
@@ -1607,6 +1610,7 @@ async fn stream_turn(
     steer: Option<SteerContext<'_>>,
 ) -> Result<TurnOutcome, Refused> {
     let mut usage = None;
+    let mut streamed_command_items = HashSet::new();
     loop {
         let message = match steer {
             Some(steer) => {
@@ -1647,7 +1651,8 @@ async fn stream_turn(
                 {
                     return Err(refusal);
                 }
-                if let Some(frame) = notification_frame(&notification) {
+                if let Some(frame) = notification_frame(&notification, &mut streamed_command_items)
+                {
                     sink.push(frame)?;
                 }
                 if let Notification::TurnCompleted(completed) = notification {
@@ -1697,6 +1702,61 @@ fn is_allow(decision: &ApprovalDecision) -> bool {
         decision,
         ApprovalDecision::AllowOnce | ApprovalDecision::AllowAlways
     )
+}
+
+fn codex_user_input_answers(
+    questions: &[codex_codes::ToolRequestUserInputQuestion],
+    text: &str,
+) -> std::collections::BTreeMap<String, codex_codes::ToolRequestUserInputAnswer> {
+    let mut answers = std::collections::BTreeMap::new();
+    if questions.len() <= 1 {
+        let key = questions
+            .first()
+            .map(|question| {
+                if question.id.is_empty() {
+                    "answer".to_owned()
+                } else {
+                    question.id.clone()
+                }
+            })
+            .unwrap_or_else(|| "answer".to_owned());
+        answers.insert(
+            key,
+            codex_codes::ToolRequestUserInputAnswer {
+                answers: vec![text.to_owned()],
+            },
+        );
+        return answers;
+    }
+    let Ok(serde_json::Value::Object(mapping)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return answers;
+    };
+    for question in questions {
+        let key = if question.id.is_empty() {
+            "answer"
+        } else {
+            question.id.as_str()
+        };
+        let Some(value) = mapping.get(key) else {
+            continue;
+        };
+        let values: Option<Vec<String>> = match value {
+            serde_json::Value::String(single) => Some(vec![single.clone()]),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect(),
+            _ => None,
+        };
+        if let Some(values) = values {
+            answers.insert(
+                key.to_owned(),
+                codex_codes::ToolRequestUserInputAnswer { answers: values },
+            );
+        }
+    }
+    answers
 }
 
 async fn respond_interactive_request(
@@ -1821,6 +1881,8 @@ async fn respond_interactive_request(
             client.respond(id, &response).await.map_err(sdk_error)
         }
         ServerRequest::PermissionsRequestApproval(params) => {
+            let permissions =
+                serde_json::to_value(&params.permissions).unwrap_or_else(|_| json!({}));
             let request = ApprovalRequest::new(
                 approval_request_id(&[&params.item_id], "codex-permissions-approval"),
                 ApprovalKind::Permissions,
@@ -1830,17 +1892,28 @@ async fn respond_interactive_request(
                     .unwrap_or_else(|| "Grant permissions".to_owned()),
             )
             .with_detail(Some(json!({
+                "permissions": permissions,
                 "reason": params.reason,
                 "itemId": params.item_id,
+                "cwd": params.cwd,
             })));
             let decision = codex_approval_decision(handler, request).await;
             if is_allow(&decision) {
+                let granted = codex_codes::GrantedPermissionProfile {
+                    file_system: params.permissions.file_system,
+                    network: params.permissions.network,
+                };
+                let scope = serde_json::to_value(match decision {
+                    ApprovalDecision::AllowAlways => codex_codes::PermissionGrantScope::Session,
+                    _ => codex_codes::PermissionGrantScope::Turn,
+                })
+                .ok();
                 client
                     .respond(
                         id,
                         &codex_codes::PermissionsRequestApprovalResponse {
-                            permissions: codex_codes::GrantedPermissionProfile::default(),
-                            scope: None,
+                            permissions: granted,
+                            scope,
                             strict_auto_review: None,
                         },
                     )
@@ -1867,31 +1940,12 @@ async fn respond_interactive_request(
             )
             .with_detail(Some(json!({ "questions": params.questions })));
             let decision = codex_approval_decision(handler, request).await;
-            let mut answers = std::collections::BTreeMap::new();
-            if let ApprovalDecision::UserInput { text } = decision {
-                if params.questions.is_empty() {
-                    answers.insert(
-                        "answer".to_owned(),
-                        codex_codes::ToolRequestUserInputAnswer {
-                            answers: vec![text],
-                        },
-                    );
-                } else {
-                    for question in &params.questions {
-                        let key = if question.id.is_empty() {
-                            "answer".to_owned()
-                        } else {
-                            question.id.clone()
-                        };
-                        answers.insert(
-                            key,
-                            codex_codes::ToolRequestUserInputAnswer {
-                                answers: vec![text.clone()],
-                            },
-                        );
-                    }
+            let answers = match decision {
+                ApprovalDecision::UserInput { text } => {
+                    codex_user_input_answers(&params.questions, &text)
                 }
-            }
+                _ => std::collections::BTreeMap::new(),
+            };
             client
                 .respond(id, &codex_codes::ToolRequestUserInputResponse { answers })
                 .await
@@ -1931,7 +1985,10 @@ fn codex_plan_text(update: &codex_codes::TurnPlanUpdatedNotification) -> String 
     lines.join("\n")
 }
 
-fn notification_frame(notification: &Notification) -> Option<TurnFrame> {
+fn notification_frame(
+    notification: &Notification,
+    streamed_command_items: &mut HashSet<String>,
+) -> Option<TurnFrame> {
     match notification {
         Notification::AgentMessageDelta(delta) => Some(TurnFrame::Text {
             delta: delta.delta.clone(),
@@ -1942,14 +1999,17 @@ fn notification_frame(notification: &Notification) -> Option<TurnFrame> {
         Notification::ReasoningTextDelta(delta) => Some(TurnFrame::Thought {
             delta: delta.delta.clone(),
         }),
-        Notification::CmdOutputDelta(delta) => Some(TurnFrame::ToolCallUpdate {
-            id: delta.item_id.clone(),
-            output: delta.delta.clone(),
-            status: None,
-            is_error: None,
-            exit_code: None,
-            diff: None,
-        }),
+        Notification::CmdOutputDelta(delta) => {
+            streamed_command_items.insert(delta.item_id.clone());
+            Some(TurnFrame::ToolCallUpdate {
+                id: delta.item_id.clone(),
+                output: delta.delta.clone(),
+                status: None,
+                is_error: None,
+                exit_code: None,
+                diff: None,
+            })
+        }
         Notification::FileChangeOutputDelta(delta) => Some(TurnFrame::ToolCallUpdate {
             id: delta.item_id.clone(),
             output: delta.delta.clone(),
@@ -1974,7 +2034,14 @@ fn notification_frame(notification: &Notification) -> Option<TurnFrame> {
             text: codex_plan_text(update),
         }),
         Notification::ItemStarted(item) => item_frame(&item.item, true),
-        Notification::ItemCompleted(item) => item_frame(&item.item, false),
+        Notification::ItemCompleted(item) => {
+            let suppress = matches!(
+                &item.item.payload,
+                codex_codes::ThreadItemPayload::CommandExecution { id, .. }
+                    if streamed_command_items.contains(id)
+            );
+            item_frame_with(&item.item, false, suppress)
+        }
         _ => None,
     }
 }
@@ -1987,6 +2054,14 @@ fn json_status_str<T: serde::Serialize>(status: &T) -> String {
 }
 
 fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame> {
+    item_frame_with(item, started, false)
+}
+
+fn item_frame_with(
+    item: &codex_codes::ThreadItem,
+    started: bool,
+    suppress_command_output: bool,
+) -> Option<TurnFrame> {
     match &item.payload {
         codex_codes::ThreadItemPayload::CommandExecution {
             id,
@@ -2011,7 +2086,11 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
                 };
                 Some(TurnFrame::ToolCallUpdate {
                     id: id.clone(),
-                    output: aggregated_output.clone().unwrap_or_default(),
+                    output: if suppress_command_output {
+                        String::new()
+                    } else {
+                        aggregated_output.clone().unwrap_or_default()
+                    },
                     status: Some(mapped_status),
                     is_error: match mapped_status {
                         ToolCallStatus::Failed => Some(true),
