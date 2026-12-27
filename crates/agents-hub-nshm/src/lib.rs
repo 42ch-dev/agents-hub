@@ -427,7 +427,7 @@ impl AgentsHub {
             nsh_core::element::background(async move { hub.probe_for(&handle, profile).await })
                 .await
                 .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-                .map_err(refusal_to_js_error)?;
+                .map_err(refusal_with_driver_hint)?;
         probe_view(report, &registry)
     }
 
@@ -456,7 +456,7 @@ impl AgentsHub {
         })
         .await
         .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-        .map_err(refusal_to_js_error)?;
+        .map_err(refusal_with_driver_hint)?;
         probe_view(report, &registry)
     }
 
@@ -487,7 +487,7 @@ impl AgentsHub {
         let catalog = nsh_core::element::background(async move { hub.list_models(&handle).await })
             .await
             .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-            .map_err(refusal_to_js_error)?;
+            .map_err(refusal_with_driver_hint)?;
         let mut catalog: ModelCatalogView = catalog.into();
         if let Some(source) = catalog_source {
             catalog.source = source;
@@ -687,8 +687,22 @@ async fn open_core_session(
     })
     .await
     .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-    .map_err(refusal_to_js_error)?;
+    .map_err(refusal_with_driver_hint)?;
     Ok(OpenedSession { session, approval })
+}
+
+fn refusal_with_driver_hint(refused: agents_hub::Refused) -> JsError {
+    let mut refused = refused;
+    if refused.code == Refusal::Unsupported
+        && refused
+            .message
+            .starts_with("no driver registered for transport")
+    {
+        refused.message.push_str(
+            "; or enable the driver feature (or \"all-drivers\") under agents-hub-nshm.features in nsh.json",
+        );
+    }
+    refusal_to_js_error(refused)
 }
 
 fn merge_close_error(close_error: Refused, context: &JsError, label: &str) -> JsError {
@@ -1431,6 +1445,14 @@ mod tests {
                     "supportsModelProvider": false,
                     "supportsReasoningEffort": false,
                     "supportsServiceTier": false,
+                    "supportsMultimodal": false,
+                    "supportsSteering": false,
+                    "supportsSandboxPolicy": false,
+                    "supportsInstructions": false,
+                    "supportsMaxTurns": false,
+                    "supportsSessionEnv": false,
+                    "supportsSetModel": false,
+                    "supportsInteractiveApproval": false,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",
@@ -1480,6 +1502,14 @@ mod tests {
                     "supportsModelProvider": false,
                     "supportsReasoningEffort": false,
                     "supportsServiceTier": false,
+                    "supportsMultimodal": false,
+                    "supportsSteering": false,
+                    "supportsSandboxPolicy": false,
+                    "supportsInstructions": false,
+                    "supportsMaxTurns": false,
+                    "supportsSessionEnv": false,
+                    "supportsSetModel": false,
+                    "supportsInteractiveApproval": false,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",
@@ -2574,11 +2604,18 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.code(), Some("UNSUPPORTED"));
-        assert!(
-            error.message().contains("Cargo feature"),
-            "missing-driver refusal must name the Cargo feature: {}",
-            error.message()
-        );
+        for expected in [
+            "Cargo feature",
+            "nsh.json",
+            "agents-hub-nshm.features",
+            "all-drivers",
+        ] {
+            assert!(
+                error.message().contains(expected),
+                "missing-driver refusal must name {expected:?}: {}",
+                error.message()
+            );
+        }
         for runtime in [unknown, no_driver] {
             let error =
                 match AgentsHub::open_session(instance.clone(), runtime, contract(missing.clone()))

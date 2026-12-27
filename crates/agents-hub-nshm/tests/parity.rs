@@ -1557,6 +1557,46 @@ const PAIRS: &[Pair] = &[
             ),
             field!(
                 agents_hub::ProfileBindingAdaptation,
+                supports_multimodal,
+                "supportsMultimodal?: boolean | null"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                supports_steering,
+                "supportsSteering?: boolean | null"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                supports_sandbox_policy,
+                "supportsSandboxPolicy?: boolean | null"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                supports_instructions,
+                "supportsInstructions?: boolean | null"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                supports_max_turns,
+                "supportsMaxTurns?: boolean | null"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                supports_session_env,
+                "supportsSessionEnv?: boolean | null"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                supports_set_model,
+                "supportsSetModel?: boolean | null"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                supports_interactive_approval,
+                "supportsInteractiveApproval?: boolean | null"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
                 support,
                 "support: CapabilitySupportView"
             ),
@@ -3002,6 +3042,44 @@ fn rust_names_exist() {
         agents_hub::DiscoveryOptions::from;
 }
 
+fn debug_struct_fields(value: &impl std::fmt::Debug) -> BTreeSet<String> {
+    let text = format!("{value:?}");
+    let body = text
+        .split_once('{')
+        .and_then(|(_, rest)| rest.rsplit_once('}'))
+        .map_or("", |(body, _)| body);
+    let mut fields = BTreeSet::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, ch) in body.char_indices() {
+        match ch {
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                push_debug_field(&body[start..index], &mut fields);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    push_debug_field(&body[start..], &mut fields);
+    fields
+}
+
+fn push_debug_field(segment: &str, fields: &mut BTreeSet<String>) {
+    let Some((name, _)) = segment.split_once(':') else {
+        return;
+    };
+    let name = name.trim();
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        fields.insert(name.to_owned());
+    }
+}
+
 fn turn_frame_variant_name(frame: &agents_hub::TurnFrame) -> &'static str {
     match frame {
         agents_hub::TurnFrame::Text { .. } => "Text",
@@ -3138,20 +3216,105 @@ fn rust_projection_sources_are_anchored() {
         let _: agents_hub::CatalogTier = adaptation.catalog_tier;
         let _: &Option<agents_hub::CatalogReason> = &adaptation.catalog_reason;
     };
+    // `ProfileBindingAdaptation` is `#[non_exhaustive]` in the kernel crate, so
+    // this destructuring must keep `..`; `profile_binding_projection_covers_every_kernel_field`
+    // fails if the kernel adds a field that is not projected onto `ProfileBindingView`.
     let _ = |row: &agents_hub::ProfileBindingAdaptation| {
-        let _: &String = &row.binding;
-        let _: agents_hub::SessionProfile = row.profile;
-        let _: agents_hub::AdaptationStatus = row.status;
-        let _: agents_hub::AdaptationReason = row.reason;
-        let _: &Option<agents_hub::DriverId> = &row.driver;
-        let _: agents_hub::CapabilitySupportSet = row.support;
-        let _: bool = row.supports_model_selection;
-        let _: bool = row.supports_model_provider;
-        let _: bool = row.supports_reasoning_effort;
-        let _: bool = row.supports_service_tier;
-        let _: agents_hub::PureReasoningSupport = row.pure_reasoning_support;
-        let _: agents_hub::StructuredShotSupport = row.structured_shot_support;
-        let _: agents_hub::HostAuthStatus = row.host_auth;
+        let agents_hub::ProfileBindingAdaptation {
+            binding,
+            profile,
+            status,
+            reason,
+            driver,
+            support,
+            supports_model_selection,
+            supports_model_provider,
+            supports_reasoning_effort,
+            supports_service_tier,
+            supports_multimodal,
+            supports_steering,
+            supports_sandbox_policy,
+            supports_instructions,
+            supports_max_turns,
+            supports_session_env,
+            supports_set_model,
+            supports_interactive_approval,
+            pure_reasoning_support,
+            structured_shot_support,
+            host_auth,
+            ..
+        } = row;
+        let _: &String = binding;
+        let _: &agents_hub::SessionProfile = profile;
+        let _: &agents_hub::AdaptationStatus = status;
+        let _: &agents_hub::AdaptationReason = reason;
+        let _: &Option<agents_hub::DriverId> = driver;
+        let _: &agents_hub::CapabilitySupportSet = support;
+        let _: &bool = supports_model_selection;
+        let _: &bool = supports_model_provider;
+        let _: &bool = supports_reasoning_effort;
+        let _: &bool = supports_service_tier;
+        let _: &bool = supports_multimodal;
+        let _: &bool = supports_steering;
+        let _: &bool = supports_sandbox_policy;
+        let _: &bool = supports_instructions;
+        let _: &bool = supports_max_turns;
+        let _: &bool = supports_session_env;
+        let _: &bool = supports_set_model;
+        let _: &bool = supports_interactive_approval;
+        let _: &agents_hub::PureReasoningSupport = pure_reasoning_support;
+        let _: &agents_hub::StructuredShotSupport = structured_shot_support;
+        let _: &agents_hub::HostAuthStatus = host_auth;
+    };
+    // Exhaustive destructuring: a field added to `ProfileBindingView` without a
+    // parity table entry fails to compile here.
+    let _ = |view: &agents_hub_nshm::ProfileBindingView| {
+        let agents_hub_nshm::ProfileBindingView {
+            binding,
+            profile,
+            status,
+            reason,
+            driver,
+            capabilities,
+            supports_model_selection,
+            supports_model_provider,
+            supports_reasoning_effort,
+            supports_service_tier,
+            supports_multimodal,
+            supports_steering,
+            supports_sandbox_policy,
+            supports_instructions,
+            supports_max_turns,
+            supports_session_env,
+            supports_set_model,
+            supports_interactive_approval,
+            support,
+            pure_reasoning_support,
+            structured_shot_support,
+            host_auth,
+        } = view;
+        let _: &String = binding;
+        let _: &agents_hub_nshm::SessionProfileView = profile;
+        let _: &agents_hub_nshm::AdaptationStatus = status;
+        let _: &agents_hub_nshm::AdaptationReason = reason;
+        let _: &Option<agents_hub_nshm::DriverId> = driver;
+        let _: &agents_hub_nshm::CapabilityView = capabilities;
+        let _: &bool = supports_model_selection;
+        let _: &bool = supports_model_provider;
+        let _: &bool = supports_reasoning_effort;
+        let _: &bool = supports_service_tier;
+        let _: &Option<bool> = supports_multimodal;
+        let _: &Option<bool> = supports_steering;
+        let _: &Option<bool> = supports_sandbox_policy;
+        let _: &Option<bool> = supports_instructions;
+        let _: &Option<bool> = supports_max_turns;
+        let _: &Option<bool> = supports_session_env;
+        let _: &Option<bool> = supports_set_model;
+        let _: &Option<bool> = supports_interactive_approval;
+        let _: &agents_hub_nshm::CapabilitySupportView = support;
+        let _: &agents_hub_nshm::PureReasoningSupportView = pure_reasoning_support;
+        let _: &agents_hub_nshm::StructuredShotSupportView = structured_shot_support;
+        let _: &agents_hub_nshm::HostAuthStatus = host_auth;
     };
     let _ = |support: &agents_hub::StructuredShotSupport| {
         let _: agents_hub::CapabilitySupport = support.output_schema;
@@ -3564,6 +3727,69 @@ fn refusal_and_adaptation_literals_match_core() {
         .into();
         assert_eq!(view.reason.js_name(), reason.as_str());
     }
+}
+
+#[test]
+fn profile_binding_projection_covers_every_kernel_field() {
+    let adaptation = agents_hub::ProfileBindingAdaptation::new(
+        "binding".to_owned(),
+        agents_hub::SessionProfile::Agentic,
+        agents_hub::AdaptationStatus::Ready,
+        agents_hub::AdaptationReason::None,
+        None,
+        agents_hub::CapabilitySupportSet::all(agents_hub::CapabilitySupport::Unobserved),
+        true,
+        false,
+        true,
+        false,
+        true,
+        false,
+        agents_hub::PureReasoningSupport::all(agents_hub::CapabilitySupport::Unobserved),
+        agents_hub::StructuredShotSupport::all(agents_hub::CapabilitySupport::Unobserved),
+        agents_hub::HostAuthStatus::Unobserved,
+    )
+    .with_supports_sandbox_policy(true)
+    .with_supports_max_turns(true)
+    .with_supports_set_model(true);
+    let view = agents_hub_nshm::ProfileBindingView::from(adaptation.clone());
+    assert_eq!(view.supports_multimodal, Some(true));
+    assert_eq!(view.supports_steering, Some(false));
+    assert_eq!(view.supports_sandbox_policy, Some(true));
+    assert_eq!(view.supports_instructions, Some(false));
+    assert_eq!(view.supports_max_turns, Some(true));
+    assert_eq!(view.supports_session_env, Some(false));
+    assert_eq!(view.supports_set_model, Some(true));
+    assert_eq!(view.supports_interactive_approval, Some(false));
+    assert_eq!(
+        debug_struct_fields(&adaptation),
+        [
+            "binding",
+            "driver",
+            "host_auth",
+            "profile",
+            "pure_reasoning_support",
+            "reason",
+            "status",
+            "structured_shot_support",
+            "support",
+            "supports_instructions",
+            "supports_interactive_approval",
+            "supports_max_turns",
+            "supports_model_provider",
+            "supports_model_selection",
+            "supports_multimodal",
+            "supports_reasoning_effort",
+            "supports_sandbox_policy",
+            "supports_service_tier",
+            "supports_session_env",
+            "supports_set_model",
+            "supports_steering",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>(),
+        "ProfileBindingAdaptation fields drifted; project each new field onto ProfileBindingView and PAIRS"
+    );
 }
 
 #[test]

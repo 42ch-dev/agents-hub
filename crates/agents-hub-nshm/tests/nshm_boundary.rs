@@ -98,6 +98,14 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
                 "supportsModelProvider": false,
                 "supportsReasoningEffort": false,
                 "supportsServiceTier": false,
+                "supportsMultimodal": false,
+                "supportsSteering": false,
+                "supportsSandboxPolicy": false,
+                "supportsInstructions": false,
+                "supportsMaxTurns": false,
+                "supportsSessionEnv": false,
+                "supportsSetModel": false,
+                "supportsInteractiveApproval": false,
                 "support": {
                     "streaming": "unobserved",
                     "cancel": "unobserved",
@@ -142,12 +150,18 @@ fn binding_view_projects_model_selection_capability() {
             !supported,
             !supported,
             supported,
-            false,
-            false,
+            supported,
+            supported,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
             CoreHostAuthStatus::Unobserved,
-        );
+        )
+        .with_supports_sandbox_policy(supported)
+        .with_supports_instructions(supported)
+        .with_supports_max_turns(supported)
+        .with_supports_session_env(supported)
+        .with_supports_set_model(supported)
+        .with_supports_interactive_approval(supported);
         let view = agents_hub_nshm::ProfileBindingView::from(adaptation);
         assert_eq!(view.status, agents_hub_nshm::AdaptationStatus::Ready);
         assert_eq!(view.reason, agents_hub_nshm::AdaptationReason::None);
@@ -156,6 +170,26 @@ fn binding_view_projects_model_selection_capability() {
         assert_eq!(json["supportsModelProvider"], !supported);
         assert_eq!(json["supportsReasoningEffort"], !supported);
         assert_eq!(json["supportsServiceTier"], supported);
+        assert_eq!(view.supports_multimodal, Some(supported));
+        assert_eq!(view.supports_steering, Some(supported));
+        assert_eq!(view.supports_sandbox_policy, Some(supported));
+        assert_eq!(view.supports_instructions, Some(supported));
+        assert_eq!(view.supports_max_turns, Some(supported));
+        assert_eq!(view.supports_session_env, Some(supported));
+        assert_eq!(view.supports_set_model, Some(supported));
+        assert_eq!(view.supports_interactive_approval, Some(supported));
+        for field in [
+            "supportsMultimodal",
+            "supportsSteering",
+            "supportsSandboxPolicy",
+            "supportsInstructions",
+            "supportsMaxTurns",
+            "supportsSessionEnv",
+            "supportsSetModel",
+            "supportsInteractiveApproval",
+        ] {
+            assert_eq!(json[field], supported, "unexpected {field}");
+        }
     }
 }
 
@@ -1433,6 +1467,7 @@ fn closed_enum_wire_literals_match_core() {
     for (view, literal) in [
         (ViewAbortObservation::NotRequested, "not_requested"),
         (ViewAbortObservation::Requested, "requested"),
+        (ViewAbortObservation::Observed, "observed"),
     ] {
         assert_eq!(to_json(&view), serde_json::json!(literal));
     }
@@ -1457,6 +1492,14 @@ fn closed_enum_wire_literals_match_core() {
         to_json(&ViewReclaimClass::from(ReclaimClass::Reclaimed)),
         serde_json::json!("reclaimed")
     );
+    for (view, literal) in [
+        (ViewCleanup::Done, "done"),
+        (ViewCleanup::Failed, "failed"),
+        (ViewCleanup::Skipped, "skipped"),
+        (ViewCleanup::NotNeeded, "not_needed"),
+    ] {
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
     for (core, view, literal) in [
         (TreeExit::Gone, ViewTreeExit::Gone, "gone"),
         (

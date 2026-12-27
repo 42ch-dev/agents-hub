@@ -256,10 +256,11 @@ impl From<StructuredShotSupport> for StructuredShotSupportView {
     }
 }
 
+// Not `#[non_exhaustive]`: parity tests destructure this view exhaustively so an
+// added view field fails to compile until it is projected.
 /// Adaptation facts for one `(binding, profile)` row; no host details.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
-#[non_exhaustive]
 pub struct ProfileBindingView {
     /// Binding identifier.
     pub binding: String,
@@ -281,6 +282,22 @@ pub struct ProfileBindingView {
     pub supports_reasoning_effort: bool,
     /// Whether the binding driver accepts a per-session service tier override.
     pub supports_service_tier: bool,
+    /// Whether the binding driver accepts multimodal content blocks; always `Some` when projected.
+    pub supports_multimodal: Option<bool>,
+    /// Whether the binding driver can steer an active turn mid-flight; always `Some` when projected.
+    pub supports_steering: Option<bool>,
+    /// Whether the binding driver enforces a non-default sandbox policy; always `Some` when projected.
+    pub supports_sandbox_policy: Option<bool>,
+    /// Whether the binding driver accepts per-session instructions; always `Some` when projected.
+    pub supports_instructions: Option<bool>,
+    /// Whether the binding driver enforces a per-session turn bound; always `Some` when projected.
+    pub supports_max_turns: Option<bool>,
+    /// Whether the binding driver applies a session environment overlay; always `Some` when projected.
+    pub supports_session_env: Option<bool>,
+    /// Whether the binding driver can switch models on an open session; always `Some` when projected.
+    pub supports_set_model: Option<bool>,
+    /// Whether the binding driver routes interactive approval requests; always `Some` when projected.
+    pub supports_interactive_approval: Option<bool>,
     /// Per-capability support levels for the binding driver.
     pub support: CapabilitySupportView,
     /// PureReasoning-scoped seal and attestation support levels.
@@ -338,6 +355,14 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
             supports_model_provider: adaptation.supports_model_provider,
             supports_reasoning_effort: adaptation.supports_reasoning_effort,
             supports_service_tier: adaptation.supports_service_tier,
+            supports_multimodal: Some(adaptation.supports_multimodal),
+            supports_steering: Some(adaptation.supports_steering),
+            supports_sandbox_policy: Some(adaptation.supports_sandbox_policy),
+            supports_instructions: Some(adaptation.supports_instructions),
+            supports_max_turns: Some(adaptation.supports_max_turns),
+            supports_session_env: Some(adaptation.supports_session_env),
+            supports_set_model: Some(adaptation.supports_set_model),
+            supports_interactive_approval: Some(adaptation.supports_interactive_approval),
             support: adaptation.support.into(),
             pure_reasoning_support: adaptation.pure_reasoning_support.into(),
             structured_shot_support: adaptation.structured_shot_support.into(),
@@ -1680,7 +1705,8 @@ pub enum AbortObservation {
     /// An abort was requested by the caller.
     #[prop(rename = "requested")]
     Requested,
-    /// The abort was observed to complete.
+    /// Deprecated: legacy literal retained for 0.5.0 NSHM union compatibility;
+    /// the kernel never emits this state.
     #[prop(rename = "observed")]
     Observed,
 }
@@ -1705,7 +1731,8 @@ pub enum Cleanup {
     /// Cleanup could not be completed or proven.
     #[prop(rename = "failed")]
     Failed,
-    /// Cleanup was skipped.
+    /// Deprecated: legacy literal retained for 0.5.0 NSHM union compatibility;
+    /// the kernel never emits this state.
     #[prop(rename = "skipped")]
     Skipped,
     /// Nothing was started, so no cleanup was needed.
