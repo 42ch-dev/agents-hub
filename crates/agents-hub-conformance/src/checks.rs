@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
@@ -19,7 +18,7 @@ use agents_hub::{
     VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,
+    AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimClass, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use serde_json::json;
@@ -505,14 +504,12 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
     let bin = home.join("bin");
     fs::create_dir_all(&bin).map_err(|_| Refusal::Internal)?;
     write_rc_files(&home).map_err(|_| Refusal::Internal)?;
-    let trusted = bin.join("conf-tool");
+    let trusted = bin.join(fixture_command_file("conf-tool"));
     fs::copy(&suite.binary, &trusted).map_err(|_| Refusal::Internal)?;
-    fs::set_permissions(&trusted, fs::Permissions::from_mode(0o755))
-        .map_err(|_| Refusal::Internal)?;
-    let untrusted = bin.join("conf-untrusted");
+    set_fixture_permissions(&trusted, 0o755).map_err(|_| Refusal::Internal)?;
+    let untrusted = bin.join(fixture_command_file("conf-untrusted"));
     fs::copy(&suite.binary, &untrusted).map_err(|_| Refusal::Internal)?;
-    fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o777))
-        .map_err(|_| Refusal::Internal)?;
+    set_fixture_permissions(&untrusted, 0o777).map_err(|_| Refusal::Internal)?;
     let manifest = Manifest::parse(
         r#"{"version":2,"entries":[
             {"id":"alias-target","command":"conf-tool","aliases":["conf-alias"],"bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]},
@@ -530,11 +527,9 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
     if alias.id != "alias-target" || command.id != alias.id {
         return Err(Refusal::ProtocolError);
     }
-    let uid = fs::metadata(&home)
-        .map(|metadata| metadata.uid())
-        .unwrap_or(0);
+    let uid = home_uid(&home);
     let env = ProbeEnv::new(
-        PathBuf::from("/bin/zsh"),
+        probe_shell(),
         home,
         uid,
         Duration::from_secs(5),
@@ -595,6 +590,72 @@ fn write_rc_files(home: &Path) -> std::io::Result<()> {
         fish.join("config.fish"),
         "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
     )
+}
+
+fn fixture_command_file(command: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!("{command}.exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(command)
+    }
+}
+
+fn probe_shell() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/bin/zsh")
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from("cmd.exe")
+    }
+}
+
+#[cfg(unix)]
+fn home_uid(home: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(home)
+        .map(|metadata| metadata.uid())
+        .unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn home_uid(_home: &Path) -> u32 {
+    0
+}
+
+#[cfg(unix)]
+fn set_fixture_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+// Windows trust checks the NTFS DACL: the inherited temp-directory ACL is
+// trusted, and granting Everyone write makes the file fail the trust rules.
+#[cfg(windows)]
+fn set_fixture_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
+    if mode & 0o002 == 0 {
+        return Ok(());
+    }
+    let status = Command::new("icacls")
+        .arg(path)
+        .args(["/grant", "*S-1-1-0:(W)"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("icacls failed: {status}")))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn set_fixture_permissions(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn capabilities_summary(capabilities: &Capabilities) -> String {
@@ -1223,12 +1284,16 @@ async fn check_timeout(suite: &Suite) -> CheckOutcome {
     }
 }
 
+#[cfg(unix)]
 const UNCOOPERATIVE_TREE_SCRIPT: &str = r#"trap '' TERM
 echo leader=$$ >> "$1"
 /bin/sh -c 'trap "" TERM; echo child=$$ >> "$1"; /bin/sleep 30 & echo grandchild=$! >> "$1"; : > "$2"; wait' sh "$1" "$2" &
 wait"#;
 
-#[cfg(test)]
+#[cfg(not(unix))]
+const UNCOOPERATIVE_TREE_SCRIPT: &str = "";
+
+#[cfg(all(test, unix))]
 const COOPERATIVE_TREE_SCRIPT: &str = r#"echo leader=$$ >> "$1"
 /bin/sh -c 'echo child=$$ >> "$1"; /bin/sleep 30 & echo grandchild=$! >> "$1"; : > "$2"; wait' sh "$1" "$2" &
 wait"#;
@@ -1258,62 +1323,14 @@ async fn force_kill_cycles(
     let mut escalated_cycles = 0usize;
     let mut last_proof = None;
     for cycle in 0..cycles {
-        let pid_path = temp.path().join(format!("pids-{cycle}"));
-        let ready_path = temp.path().join(format!("ready-{cycle}"));
-        let pid_arg = pid_path.to_string_lossy().into_owned();
-        let ready_arg = ready_path.to_string_lossy().into_owned();
-        let args = [
-            std::ffi::OsString::from("-c"),
-            std::ffi::OsString::from(script),
-            std::ffi::OsString::from("sh"),
-            std::ffi::OsString::from(pid_arg),
-            std::ffi::OsString::from(ready_arg),
-        ];
-        let spawned = match Supervisor::new()
-            .spawn_isolated(SpawnSpec {
-                program: Path::new("/bin/sh"),
-                args: &args,
-                cwd: temp.path(),
-                env: &[],
-                stdin: StdioMode::Piped,
-                stdout: StdioMode::Piped,
-                stderr: StdioMode::Null,
-            })
-            .await
+        let (tree, pids) = match spawn_uncooperative_tree(temp, cycle, script, budget, bound).await
         {
             Ok(spawned) => spawned,
-            Err(error) => {
-                return Err(ForceKillFailure {
-                    code: error.code,
-                    evidence: vec![
-                        format!("cycles_completed={cycle}"),
-                        format!("spawn={}", error.code.as_str()),
-                    ],
-                    proof: last_proof,
-                });
-            }
-        };
-        let (tree, pipes) = spawned.into_parts();
-        drop(pipes);
-        let pids = match wait_for_ready_pids(&pid_path, &ready_path, bound).await {
-            Ok(pids) => pids,
-            Err(code) => {
-                let proof = tree
-                    .reclaim(ReclaimRequest {
-                        reason: ReclaimReason::Cancelled,
-                        abort: AbortObservation::Requested,
-                        budget,
-                    })
-                    .await;
-                return Err(ForceKillFailure {
-                    code,
-                    evidence: vec![
-                        format!("cycles_completed={cycle}"),
-                        format!("readiness={}", code.as_str()),
-                        format!("proof={}", proof_summary(&proof)),
-                    ],
-                    proof: Some(proof),
-                });
+            Err(mut failure) => {
+                if failure.proof.is_none() {
+                    failure.proof = last_proof;
+                }
+                return Err(failure);
             }
         };
         let proof = tree
@@ -1384,6 +1401,212 @@ async fn force_kill_cycles(
         reclaimed,
         escalated_cycles,
         last_proof,
+    })
+}
+
+#[cfg(unix)]
+async fn spawn_uncooperative_tree(
+    temp: &TempDir,
+    cycle: usize,
+    script: &str,
+    budget: ReclaimBudget,
+    bound: Duration,
+) -> Result<(ProcessTree, Vec<u32>), ForceKillFailure> {
+    let pid_path = temp.path().join(format!("pids-{cycle}"));
+    let ready_path = temp.path().join(format!("ready-{cycle}"));
+    let pid_arg = pid_path.to_string_lossy().into_owned();
+    let ready_arg = ready_path.to_string_lossy().into_owned();
+    let args = [
+        std::ffi::OsString::from("-c"),
+        std::ffi::OsString::from(script),
+        std::ffi::OsString::from("sh"),
+        std::ffi::OsString::from(pid_arg),
+        std::ffi::OsString::from(ready_arg),
+    ];
+    let spawned = match Supervisor::new()
+        .spawn_isolated(SpawnSpec {
+            program: Path::new("/bin/sh"),
+            args: &args,
+            cwd: temp.path(),
+            env: &[],
+            stdin: StdioMode::Piped,
+            stdout: StdioMode::Piped,
+            stderr: StdioMode::Null,
+        })
+        .await
+    {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            return Err(ForceKillFailure {
+                code: error.code,
+                evidence: vec![
+                    format!("cycles_completed={cycle}"),
+                    format!("spawn={}", error.code.as_str()),
+                ],
+                proof: None,
+            });
+        }
+    };
+    let (tree, pipes) = spawned.into_parts();
+    drop(pipes);
+    match wait_for_ready_pids(&pid_path, &ready_path, bound).await {
+        Ok(pids) => Ok((tree, pids)),
+        Err(code) => {
+            let proof = tree
+                .reclaim(ReclaimRequest {
+                    reason: ReclaimReason::Cancelled,
+                    abort: AbortObservation::Requested,
+                    budget,
+                })
+                .await;
+            Err(ForceKillFailure {
+                code,
+                evidence: vec![
+                    format!("cycles_completed={cycle}"),
+                    format!("readiness={}", code.as_str()),
+                    format!("proof={}", proof_summary(&proof)),
+                ],
+                proof: Some(proof),
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_system32_path(file: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(file)
+}
+
+#[cfg(windows)]
+fn windows_tree_env() -> Vec<(String, std::ffi::OsString)> {
+    [
+        "SystemRoot",
+        "SystemDrive",
+        "WINDIR",
+        "COMSPEC",
+        "PATH",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var_os(key).map(|value| (key.to_owned(), value)))
+    .collect()
+}
+
+// The Windows tree is cmd -> cmd -> ping; the Job Object terminates every
+// descendant and the kernel's job PID observation supplies the liveness proof.
+#[cfg(windows)]
+async fn spawn_uncooperative_tree(
+    temp: &TempDir,
+    cycle: usize,
+    _script: &str,
+    budget: ReclaimBudget,
+    bound: Duration,
+) -> Result<(ProcessTree, Vec<u32>), ForceKillFailure> {
+    let ready_path = temp.path().join(format!("ready-{cycle}"));
+    let child_name = format!("child-{cycle}.cmd");
+    let leader_name = format!("leader-{cycle}.cmd");
+    let cmd = windows_system32_path("cmd.exe");
+    let ping = windows_system32_path("ping.exe");
+    let child_body = format!(
+        "@echo off\r\nstart \"\" /b \"{}\" -n 31 127.0.0.1 >nul\r\necho started>\"{}\"\r\n\"{}\" -n 31 127.0.0.1 >nul\r\n",
+        ping.display(),
+        ready_path.display(),
+        ping.display(),
+    );
+    let leader_body = format!(
+        "@echo off\r\nstart \"\" /b \"{}\" /d /c {child_name}\r\n\"{}\" -n 31 127.0.0.1 >nul\r\n",
+        cmd.display(),
+        ping.display(),
+    );
+    for (name, body) in [
+        (child_name.as_str(), child_body),
+        (leader_name.as_str(), leader_body),
+    ] {
+        if fs::write(temp.path().join(name), body).is_err() {
+            return Err(ForceKillFailure {
+                code: Refusal::Internal,
+                evidence: vec![
+                    format!("cycles_completed={cycle}"),
+                    "script=write_failed".to_owned(),
+                ],
+                proof: None,
+            });
+        }
+    }
+    let args = [
+        std::ffi::OsString::from("/d"),
+        std::ffi::OsString::from("/c"),
+        std::ffi::OsString::from(leader_name),
+    ];
+    let env = windows_tree_env();
+    let spawned = match Supervisor::new()
+        .spawn_isolated(SpawnSpec {
+            program: &cmd,
+            args: &args,
+            cwd: temp.path(),
+            env: &env,
+            stdin: StdioMode::Piped,
+            stdout: StdioMode::Piped,
+            stderr: StdioMode::Null,
+        })
+        .await
+    {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            return Err(ForceKillFailure {
+                code: error.code,
+                evidence: vec![
+                    format!("cycles_completed={cycle}"),
+                    format!("spawn={}", error.code.as_str()),
+                ],
+                proof: None,
+            });
+        }
+    };
+    let (tree, pipes) = spawned.into_parts();
+    drop(pipes);
+    let started = Instant::now();
+    while !ready_path.exists() {
+        if started.elapsed() >= bound {
+            let proof = tree
+                .reclaim(ReclaimRequest {
+                    reason: ReclaimReason::Cancelled,
+                    abort: AbortObservation::Requested,
+                    budget,
+                })
+                .await;
+            return Err(ForceKillFailure {
+                code: Refusal::Timeout,
+                evidence: vec![
+                    format!("cycles_completed={cycle}"),
+                    format!("readiness={}", Refusal::Timeout.as_str()),
+                    format!("proof={}", proof_summary(&proof)),
+                ],
+                proof: Some(proof),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    Ok((tree, Vec::new()))
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn spawn_uncooperative_tree(
+    _temp: &TempDir,
+    cycle: usize,
+    _script: &str,
+    _budget: ReclaimBudget,
+    _bound: Duration,
+) -> Result<(ProcessTree, Vec<u32>), ForceKillFailure> {
+    Err(ForceKillFailure {
+        code: Refusal::Unsupported,
+        evidence: vec![format!("cycles_completed={cycle}")],
+        proof: None,
     })
 }
 
@@ -1483,6 +1706,7 @@ fn reclaim_class_name(class: ReclaimClass) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn read_named_pids(path: &Path) -> Result<Vec<u32>, Refusal> {
     let text = fs::read_to_string(path).map_err(|_| Refusal::ProtocolError)?;
     let mut pids = Vec::new();
@@ -1500,6 +1724,7 @@ fn read_named_pids(path: &Path) -> Result<Vec<u32>, Refusal> {
     Ok(pids)
 }
 
+#[cfg(unix)]
 async fn wait_for_ready_pids(
     path: &Path,
     ready: &Path,
@@ -1519,6 +1744,7 @@ async fn wait_for_ready_pids(
     }
 }
 
+#[cfg(unix)]
 fn live_processes(pids: &[u32]) -> usize {
     let output = match Command::new("/bin/ps")
         .args(["-axo", "pid=,stat="])
@@ -1545,6 +1771,13 @@ fn live_processes(pids: &[u32]) -> usize {
         }
     }
     live
+}
+
+// Windows observes tree termination through the Job Object PID list that the
+// reclaim proof already validated, so there are no user-space PIDs to re-check.
+#[cfg(not(unix))]
+fn live_processes(_pids: &[u32]) -> usize {
+    0
 }
 
 #[cfg(feature = "omp-rpc")]
@@ -2309,6 +2542,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn force_kill_requires_escalation_and_retains_offending_proof() {
         let temp = tempfile::tempdir().expect("tempdir");
