@@ -2436,6 +2436,35 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Session::prompt_dispatched",
         "Rust session dispatch-state accessor; NSHM reports promptDispatched on refusals",
     ),
+    (
+        "AgentsHub::close_all",
+        "Rust-only facade shutdown reclaim aggregation over active sessions",
+    ),
+    (
+        "AgentsHub::register_driver_front",
+        "Rust-only facade extension point for registering a custom driver",
+    ),
+    (
+        "AgentsHub::with_manifest",
+        "Rust-only facade constructor accepting a caller-supplied manifest",
+    ),
+    (
+        "RecoveryClass",
+        "Rust-only refusal recovery classification; remains RUST_ONLY until projected onto NSHM views in the follow-up NSHM pass",
+    ),
+    (
+        "Session::turn_stream",
+        "Rust-only additive async turn stream accessor",
+    ),
+    (
+        "TURN_STREAM_CAPACITY",
+        "Rust-only bounded TurnStream backpressure capacity constant",
+    ),
+    (
+        "TrustFailureReason",
+        "Rust-only concrete trust failure reason; remains RUST_ONLY until projected onto NSHM views in the follow-up NSHM pass",
+    ),
+    ("TurnStream", "Rust-only additive async turn stream type"),
 ];
 
 const NSHM_ONLY: &[(&str, &str)] = &[
