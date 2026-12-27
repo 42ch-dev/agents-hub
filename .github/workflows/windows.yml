@@ -42,9 +42,10 @@ jobs:
       # discovery paths, and the Windows-only reclaim regressions are compiled
       # into `--lib`; the remaining targets are cross-platform.
       - run: cargo test --locked -p agents-hub --all-features --lib --test adaptation --test contracts --test docs_matrix --test hub --test manifest --test public_inputs --test structured_shot_contract --test turn_stream --test handles_windows --test discovery_windows
-      # The fixture integration targets are `#![cfg(unix)]`, so only their
-      # compilation is exercised on Windows.
-      - run: cargo test --locked -p agents-hub-fixtures --all-targets
+      # The fixture test targets are `#![cfg(unix)]` and the fixture binaries
+      # use Unix libc `close`, so Windows compile-checks the fixture crate
+      # instead of linking Unix fixture binaries.
+      - run: cargo check --locked -p agents-hub-fixtures --lib --tests
       # Conformance runs cross-platform: NTFS DACL trust, PATHEXT discovery and
       # Win32 Job Object reclaim are the Windows implementations of the same
       # checks; real-binary runs stay Unix-only.
