@@ -1634,6 +1634,10 @@ impl Session for ClaudeSession {
             _ => return Err(Refusal::Unsupported.into()),
         };
         let is_structured_shot = schema_json.is_some();
+        let mut drop_guard = TurnDropGuard {
+            session: self,
+            armed: true,
+        };
         if let Some(schema_json) = schema_json.as_deref() {
             let connected = spawn_connected(LaunchConfig {
                 executable: &self.executable,
@@ -1664,6 +1668,7 @@ impl Session for ClaudeSession {
                 }
                 drop(cached);
                 drop(tree_guard);
+                drop_guard.armed = false;
                 ensure_reclaimed(proof)?;
                 return Err(Refusal::HandleClosed.into());
             }
@@ -1673,10 +1678,6 @@ impl Session for ClaudeSession {
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
-        let mut drop_guard = TurnDropGuard {
-            session: self,
-            armed: true,
-        };
         let result = self.run_turn(prompt, is_structured_shot, sink).await;
         let was_cancelled = self.cancel_requested.load(Ordering::Acquire);
         match result {
@@ -2181,6 +2182,57 @@ exec sleep 15
         (root, Arc::new(session))
     }
 
+    #[cfg(unix)]
+    async fn structured_shot_session(script: &str) -> (tempfile::TempDir, Arc<ClaudeSession>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let executable = root.path().join("claude-fixture");
+        fs::write(&executable, script).expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("executable mode");
+        let verified = VerifiedRuntime::verify(
+            "claude".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "structured".to_owned(),
+                profiles: vec![SessionProfile::StructuredShot],
+                transport: Transport::NativeSdk {
+                    sdk: Sdk::Claude,
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &executable,
+        )
+        .expect("verified fixture");
+        let session = ClaudeSession {
+            client: AsyncMutex::new(None),
+            tree: AsyncMutex::new(None),
+            mcp_config_guard: AsyncMutex::new(None),
+            profile: SessionProfile::StructuredShot,
+            permission_mode: PermissionMode::DenyAll,
+            approval_handler: None,
+            executable: verified.canonical.clone(),
+            cwd: root.path().to_path_buf(),
+            model: None,
+            effort: None,
+            env: Vec::new(),
+            handle: SessionHandle::mint(),
+            capabilities: ClaudeDriver.declared(),
+            session_id: StdMutex::new(None),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        };
+        (root, Arc::new(session))
+    }
+
     #[tokio::test]
     async fn repeated_close_validates_cached_proof() {
         let invalid = ReclaimProof {
@@ -2502,6 +2554,82 @@ exec sleep 15
                 TurnRequest::Agentic {
                     prompt: "again".to_owned(),
                 },
+                &mut sink,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close");
+        assert!(ensure_reclaimed(&proof).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_shot_dropped_turn_during_spawn_closes_session() {
+        let (_root, session) = structured_shot_session("#!/bin/sh\nexec sleep 15\n").await;
+        let mut sink = RecordingSink;
+        {
+            let turn = session.turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "hello",
+                    serde_json::json!({"type": "object"}),
+                )),
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(session.closed.load(Ordering::Acquire));
+        assert!(!session.active_turn.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        let error = session
+            .turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "again",
+                    serde_json::json!({"type": "object"}),
+                )),
+                &mut sink,
+            )
+            .await
+            .expect_err("closed handle must refuse another turn");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        let proof = session.close().await.expect("close");
+        assert!(ensure_reclaimed(&proof).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_shot_dropped_turn_during_publish_closes_session() {
+        let (_root, session) = structured_shot_session(HANDSHAKE_THEN_HANG).await;
+        let _held_tree = session.tree.lock().await;
+        let mut sink = RecordingSink;
+        {
+            let turn = session.turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "hello",
+                    serde_json::json!({"type": "object"}),
+                )),
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+        }
+        drop(_held_tree);
+        assert!(session.closed.load(Ordering::Acquire));
+        assert!(!session.active_turn.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        let error = session
+            .turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "again",
+                    serde_json::json!({"type": "object"}),
+                )),
                 &mut sink,
             )
             .await

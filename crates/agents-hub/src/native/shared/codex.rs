@@ -1776,18 +1776,19 @@ fn is_allow(decision: &ApprovalDecision) -> bool {
 fn codex_user_input_answers(
     questions: &[codex_codes::ToolRequestUserInputQuestion],
     text: &str,
-) -> std::collections::BTreeMap<String, codex_codes::ToolRequestUserInputAnswer> {
+) -> Result<std::collections::BTreeMap<String, codex_codes::ToolRequestUserInputAnswer>, Refused> {
     let mut answers = std::collections::BTreeMap::new();
+    let key_for = |question: &codex_codes::ToolRequestUserInputQuestion| {
+        if question.id.is_empty() {
+            "answer".to_owned()
+        } else {
+            question.id.clone()
+        }
+    };
     if questions.len() <= 1 {
         let key = questions
             .first()
-            .map(|question| {
-                if question.id.is_empty() {
-                    "answer".to_owned()
-                } else {
-                    question.id.clone()
-                }
-            })
+            .map(key_for)
             .unwrap_or_else(|| "answer".to_owned());
         answers.insert(
             key,
@@ -1795,37 +1796,55 @@ fn codex_user_input_answers(
                 answers: vec![text.to_owned()],
             },
         );
-        return answers;
+        return Ok(answers);
     }
-    let Ok(serde_json::Value::Object(mapping)) = serde_json::from_str::<serde_json::Value>(text)
-    else {
-        return answers;
+    let mapping = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(mapping)) => mapping,
+        _ => {
+            for question in questions {
+                answers.insert(
+                    key_for(question),
+                    codex_codes::ToolRequestUserInputAnswer {
+                        answers: vec![text.to_owned()],
+                    },
+                );
+            }
+            return Ok(answers);
+        }
     };
     for question in questions {
-        let key = if question.id.is_empty() {
-            "answer"
-        } else {
-            question.id.as_str()
-        };
-        let Some(value) = mapping.get(key) else {
+        let key = key_for(question);
+        let Some(value) = mapping.get(&key) else {
             continue;
         };
-        let values: Option<Vec<String>> = match value {
-            serde_json::Value::String(single) => Some(vec![single.clone()]),
-            serde_json::Value::Array(items) => items
-                .iter()
-                .map(|item| item.as_str().map(str::to_owned))
-                .collect(),
-            _ => None,
+        let values = match value {
+            serde_json::Value::String(single) => vec![single.clone()],
+            serde_json::Value::Array(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(item) = item.as_str() else {
+                        return Err(Refused::new(
+                            Refusal::InvalidInput,
+                            "codex user input answer must be a string or array of strings",
+                        ));
+                    };
+                    values.push(item.to_owned());
+                }
+                values
+            }
+            _ => {
+                return Err(Refused::new(
+                    Refusal::InvalidInput,
+                    "codex user input answer must be a string or array of strings",
+                ));
+            }
         };
-        if let Some(values) = values {
-            answers.insert(
-                key.to_owned(),
-                codex_codes::ToolRequestUserInputAnswer { answers: values },
-            );
-        }
+        answers.insert(
+            key,
+            codex_codes::ToolRequestUserInputAnswer { answers: values },
+        );
     }
-    answers
+    Ok(answers)
 }
 
 async fn respond_interactive_request(
@@ -2011,7 +2030,7 @@ async fn respond_interactive_request(
             let decision = codex_approval_decision(handler, request).await;
             let answers = match decision {
                 ApprovalDecision::UserInput { text } => {
-                    codex_user_input_answers(&params.questions, &text)
+                    codex_user_input_answers(&params.questions, &text)?
                 }
                 _ => std::collections::BTreeMap::new(),
             };
@@ -2519,6 +2538,62 @@ pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn multi_question_fixture() -> Vec<codex_codes::ToolRequestUserInputQuestion> {
+        vec![
+            codex_codes::ToolRequestUserInputQuestion {
+                header: "First".to_owned(),
+                id: "q1".to_owned(),
+                is_other: None,
+                is_secret: None,
+                options: None,
+                question: "First value?".to_owned(),
+            },
+            codex_codes::ToolRequestUserInputQuestion {
+                header: "Second".to_owned(),
+                id: "q2".to_owned(),
+                is_other: None,
+                is_secret: None,
+                options: None,
+                question: "Second value?".to_owned(),
+            },
+        ]
+    }
+
+    #[test]
+    fn codex_user_input_answers_falls_back_to_plain_text_for_multiple_questions() {
+        let questions = multi_question_fixture();
+        for text in ["ambiguous", r#"{"q1":"#] {
+            let answers = codex_user_input_answers(&questions, text).expect("plain text fallback");
+            assert_eq!(answers.len(), 2);
+            assert_eq!(answers["q1"].answers, vec![text.to_owned()]);
+            assert_eq!(answers["q2"].answers, vec![text.to_owned()]);
+        }
+    }
+
+    #[test]
+    fn codex_user_input_answers_maps_json_objects_and_rejects_malformed_values() {
+        let questions = multi_question_fixture();
+        let answers =
+            codex_user_input_answers(&questions, r#"{"q1":"alpha","q2":["beta","gamma"]}"#)
+                .expect("structured mapping");
+        assert_eq!(answers["q1"].answers, vec!["alpha"]);
+        assert_eq!(answers["q2"].answers, vec!["beta", "gamma"]);
+
+        for text in [
+            r#"{"q1":7,"q2":"ok"}"#,
+            r#"{"q1":"ok","q2":["ok",1]}"#,
+            r#"{"q1":null,"q2":"ok"}"#,
+        ] {
+            let error = codex_user_input_answers(&questions, text)
+                .expect_err("malformed JSON values must be refused");
+            assert_eq!(error.code, Refusal::InvalidInput);
+            assert_eq!(
+                error.message,
+                "codex user input answer must be a string or array of strings"
+            );
+        }
+    }
 
     #[test]
     fn invalid_params_rpc_errors_map_to_invalid_input() {

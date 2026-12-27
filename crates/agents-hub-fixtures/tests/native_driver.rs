@@ -2249,16 +2249,21 @@ async fn interactive_codex_permissions_approval_exposes_detail_and_grants_profil
 }
 
 #[tokio::test]
-async fn interactive_codex_multi_question_user_input_requires_structured_mapping() {
+async fn interactive_codex_multi_question_user_input_maps_json_and_plain_text() {
     let _lock = lock_env();
     for (label, text, expected_q1, expected_q2) in [
         (
             "structured mapping",
             r#"{"q1":"alpha","q2":["beta","gamma"]}"#,
-            Some(vec!["alpha"]),
-            Some(vec!["beta", "gamma"]),
+            vec!["alpha"],
+            vec!["beta", "gamma"],
         ),
-        ("plain text is not duplicated", "ambiguous", None, None),
+        (
+            "plain text applies to every question",
+            "ambiguous",
+            vec!["ambiguous"],
+            vec!["ambiguous"],
+        ),
     ] {
         let fixture = Fixture::new("user-input-multi");
         let _env = FixtureEnv::set(&fixture, "user-input-multi");
@@ -2290,24 +2295,16 @@ async fn interactive_codex_multi_question_user_input_requires_structured_mapping
                 .expect("multi input witness"),
         )
         .expect("multi input json");
-        if expected_q1.is_none() {
-            assert_eq!(
-                witness["answers"].as_object().map(serde_json::Map::len),
-                Some(0),
-                "{label}: plain text must not be copied into every question"
-            );
-        } else {
-            assert_eq!(
-                witness["answers"]["q1"]["answers"],
-                serde_json::json!(expected_q1),
-                "{label}"
-            );
-            assert_eq!(
-                witness["answers"]["q2"]["answers"],
-                serde_json::json!(expected_q2),
-                "{label}"
-            );
-        }
+        assert_eq!(
+            witness["answers"]["q1"]["answers"],
+            serde_json::json!(expected_q1),
+            "{label}"
+        );
+        assert_eq!(
+            witness["answers"]["q2"]["answers"],
+            serde_json::json!(expected_q2),
+            "{label}"
+        );
         session.close().await.expect("close");
     }
 }
