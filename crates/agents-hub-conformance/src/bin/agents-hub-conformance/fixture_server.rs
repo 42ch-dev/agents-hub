@@ -102,8 +102,164 @@ fn acp_text(writer: &Writer, kind: &str, text: String) {
     );
 }
 
+fn jsonrpc_key(id: &Value) -> String {
+    match id {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn send_jsonrpc_error(writer: &Writer, id: Value, code: i64, message: &str) {
+    send(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": code, "message": message}
+        }),
+    );
+}
+
+fn acp_config_options(current_model: &str) -> Value {
+    json!([{
+        "id": "model-sel",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": current_model,
+        "options": [
+            {"value": "fixture-model-a", "name": "Model A"},
+            {"value": "fixture-model-b", "name": "Model B"}
+        ]
+    }])
+}
+
+fn acp_rich_prompt(writer: &Writer, id: Value) {
+    let update = |writer: &Writer, value: Value| {
+        send(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "fixture-session", "update": value}
+            }),
+        );
+    };
+    update(
+        writer,
+        json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                {"content": "inspect", "priority": "high", "status": "pending"},
+                {"content": "fix", "priority": "medium", "status": "in_progress"}
+            ]
+        }),
+    );
+    update(
+        writer,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "in_progress"
+        }),
+    );
+    update(
+        writer,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "completed",
+            "content": [
+                {
+                    "type": "diff",
+                    "path": "/tmp/fixture.rs",
+                    "oldText": "old line",
+                    "newText": "new line"
+                },
+                {"type": "content", "content": {"type": "text", "text": "done"}}
+            ],
+            "rawOutput": {"exitCode": 0}
+        }),
+    );
+    update(
+        writer,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-2",
+            "status": "failed",
+            "content": [{"type": "terminal", "terminalId": "term-1"}]
+        }),
+    );
+    update(
+        writer,
+        json!({
+            "sessionUpdate": "usage_update",
+            "used": 1200,
+            "size": 8192,
+            "cost": {"amount": 0.25, "currency": "USD"}
+        }),
+    );
+    send_acp_result(writer, id, json!({"stopReason": "end_turn"}));
+}
+
+fn acp_permission_prompt(
+    writer: Writer,
+    id: Value,
+    pending: Arc<Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<Value>>>>,
+) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Ok(mut map) = pending.lock() {
+        map.insert("perm-1".to_owned(), sender);
+    }
+    send(
+        &writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "perm-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "fixture-session",
+                "toolCall": {
+                    "toolCallId": "fixture-call-1",
+                    "title": "Run the fixture tool",
+                    "name": "fixture.tool"
+                },
+                "options": [
+                    {"optionId": "deny-once", "name": "Deny", "kind": "reject_once"},
+                    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"}
+                ]
+            }
+        }),
+    );
+    let response = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or(Value::Null);
+    let allowed = response.pointer("/result/outcome").is_some_and(|outcome| {
+        outcome.get("outcome").and_then(Value::as_str) == Some("selected")
+            && outcome.get("optionId").and_then(Value::as_str) == Some("allow-once")
+    });
+    acp_text(
+        &writer,
+        "agent_message_chunk",
+        if allowed {
+            "permission-allowed".to_owned()
+        } else {
+            "permission-denied".to_owned()
+        },
+    );
+    send_acp_result(
+        &writer,
+        id,
+        json!({"stopReason": if allowed { "end_turn" } else { "cancelled" }}),
+    );
+}
+
 fn run_acp(parsed: &FixtureArgs, writer: Writer) {
     let cancelled = Arc::new(AtomicBool::new(false));
+    let pending: Arc<Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<Value>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let model_state = Arc::new(Mutex::new("fixture-model-a".to_owned()));
+    let cwd = std::env::current_dir().ok();
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
@@ -118,17 +274,30 @@ fn run_acp(parsed: &FixtureArgs, writer: Writer) {
         };
         let id = message.get("id").cloned();
         let method = message.get("method").and_then(Value::as_str);
+        if method.is_none() {
+            if let Some(id) = &id
+                && let Some(sender) = pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&jsonrpc_key(id)))
+            {
+                let _ = sender.send(message);
+            }
+            continue;
+        }
         match method {
             Some("initialize") => {
                 if let Some(id) = id {
+                    let image = parsed.plan == "multimodal";
+                    let load_session = parsed.plan == "resume";
                     send_acp_result(
                         &writer,
                         id,
                         json!({
                             "protocolVersion": 1,
                             "agentCapabilities": {
-                                "loadSession": false,
-                                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
+                                "loadSession": load_session,
+                                "promptCapabilities": {"image": image, "audio": false, "embeddedContext": false},
                                 "mcpCapabilities": {"http": false, "sse": false},
                                 "sessionCapabilities": {},
                                 "auth": {}
@@ -140,7 +309,67 @@ fn run_acp(parsed: &FixtureArgs, writer: Writer) {
             }
             Some("session/new") => {
                 if let Some(id) = id {
-                    send_acp_result(&writer, id, json!({"sessionId": "fixture-session"}));
+                    let mut result = json!({"sessionId": "fixture-session"});
+                    if parsed.plan == "model-config" {
+                        let current = model_state
+                            .lock()
+                            .map(|state| state.clone())
+                            .unwrap_or_else(|_| "fixture-model-a".to_owned());
+                        result["configOptions"] = acp_config_options(&current);
+                    }
+                    send_acp_result(&writer, id, result);
+                }
+            }
+            Some("session/load") => {
+                if let Some(dir) = &cwd {
+                    let body = json!({"params": message.get("params")});
+                    let _ = fs::write(
+                        dir.join("fixture-load.json"),
+                        serde_json::to_string(&body).unwrap_or_default(),
+                    );
+                }
+                if let Some(id) = id {
+                    let mut result = json!({});
+                    if parsed.plan == "model-config" {
+                        let current = model_state
+                            .lock()
+                            .map(|state| state.clone())
+                            .unwrap_or_else(|_| "fixture-model-a".to_owned());
+                        result["configOptions"] = acp_config_options(&current);
+                    }
+                    send_acp_result(&writer, id, result);
+                }
+            }
+            Some("session/set_config_option") => {
+                if let Some(id) = id {
+                    let params = message.get("params");
+                    let config_id = params
+                        .and_then(|params| params.get("configId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let value = params
+                        .and_then(|params| params.get("value"))
+                        .and_then(|value| {
+                            value
+                                .as_str()
+                                .or_else(|| value.get("value").and_then(Value::as_str))
+                        })
+                        .unwrap_or("");
+                    if config_id == "model-sel"
+                        && !value.is_empty()
+                        && let Ok(mut state) = model_state.lock()
+                    {
+                        *state = value.to_owned();
+                    }
+                    let current = model_state
+                        .lock()
+                        .map(|state| state.clone())
+                        .unwrap_or_else(|_| "fixture-model-a".to_owned());
+                    send_acp_result(
+                        &writer,
+                        id,
+                        json!({"configOptions": acp_config_options(&current)}),
+                    );
                 }
             }
             Some("session/prompt") => {
@@ -149,11 +378,46 @@ fn run_acp(parsed: &FixtureArgs, writer: Writer) {
                     cancelled.store(false, Ordering::SeqCst);
                     let plan = parsed.plan.clone();
                     let frames = parsed.frames;
-                    let writer = writer.clone();
-                    let cancelled = cancelled.clone();
-                    std::thread::spawn(move || {
-                        acp_prompt(plan, frames, id, writer, cancelled);
-                    });
+                    match plan.as_str() {
+                        "stream" | "cancel" | "hang" | "timeout" => {
+                            let writer = writer.clone();
+                            let cancelled = cancelled.clone();
+                            std::thread::spawn(move || {
+                                acp_prompt(plan, frames, id, writer, cancelled);
+                            });
+                        }
+                        "permission" => {
+                            let writer = writer.clone();
+                            let pending = Arc::clone(&pending);
+                            std::thread::spawn(move || {
+                                acp_permission_prompt(writer, id, pending);
+                            });
+                        }
+                        "rich" => {
+                            acp_rich_prompt(&writer, id);
+                        }
+                        "prompt-error" => {
+                            send_jsonrpc_error(
+                                &writer,
+                                id,
+                                -32603,
+                                "429 Too Many Requests: rate limit exceeded for API_KEY=fixture-key path=/fixture/private/config",
+                            );
+                        }
+                        "multimodal" => {
+                            if let Some(dir) = &cwd {
+                                let body = json!({"params": message.get("params")});
+                                let _ = fs::write(
+                                    dir.join("fixture-last-prompt.json"),
+                                    serde_json::to_string(&body).unwrap_or_default(),
+                                );
+                            }
+                            send_acp_result(&writer, id, json!({"stopReason": "end_turn"}));
+                        }
+                        _ => {
+                            send_acp_result(&writer, id, json!({"stopReason": "end_turn"}));
+                        }
+                    }
                 }
             }
             Some("session/cancel") => {
@@ -254,8 +518,226 @@ fn codex_provider_list(default_provider: &str, providers: &[&str]) -> Value {
     })
 }
 
+fn codex_record_request(cwd: &Path, method: &str, params: Option<&Value>) {
+    use std::io::Write as _;
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cwd.join("fixture-requests.jsonl"))
+    {
+        let entry = json!({"method": method, "params": params.cloned().unwrap_or(Value::Null)});
+        let _ = writeln!(file, "{entry}");
+        let _ = file.flush();
+    }
+}
+
+fn codex_complete(writer: &Writer, thread_id: &str, turn_id: &str, status: &str) {
+    send(
+        writer,
+        &codex_notification(
+            "turn/completed",
+            json!({
+                "threadId": thread_id,
+                "turn": {"id": turn_id, "items": [], "status": status}
+            }),
+        ),
+    );
+}
+
+fn codex_request(writer: &Writer, id: &str, method: &str, params: Value) {
+    send(
+        writer,
+        &json!({"id": id, "method": method, "params": params}),
+    );
+}
+
+fn codex_permission_turn(
+    writer: Writer,
+    thread_id: String,
+    turn_id: String,
+    pending: Arc<Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<Value>>>>,
+) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Ok(mut map) = pending.lock() {
+        map.insert("approval-1".to_owned(), sender);
+    }
+    send(
+        &writer,
+        &codex_notification(
+            "item/started",
+            json!({
+                "item": command_item("cmd-perm".to_owned(), "inProgress", None, None),
+                "startedAtMs": 0,
+                "threadId": thread_id,
+                "turnId": turn_id
+            }),
+        ),
+    );
+    codex_request(
+        &writer,
+        "approval-1",
+        "item/commandExecution/requestApproval",
+        json!({
+            "command": "fixture-command",
+            "cwd": "/fixture",
+            "itemId": "cmd-perm",
+            "startedAtMs": 0,
+            "threadId": thread_id,
+            "turnId": turn_id
+        }),
+    );
+    let response = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or(Value::Null);
+    let decision = response
+        .pointer("/result/decision")
+        .and_then(Value::as_str)
+        .unwrap_or("decline");
+    let accepted = decision == "accept";
+    send(
+        &writer,
+        &codex_notification(
+            "item/completed",
+            json!({
+                "completedAtMs": 1,
+                "item": command_item(
+                    "cmd-perm".to_owned(),
+                    if accepted { "completed" } else { "declined" },
+                    Some(if accepted { "approved" } else { "declined" }),
+                    Some(if accepted { 0 } else { 1 })
+                ),
+                "threadId": thread_id,
+                "turnId": turn_id
+            }),
+        ),
+    );
+    codex_complete(&writer, &thread_id, &turn_id, "completed");
+}
+
+fn codex_rich_turn(writer: Writer, thread_id: String, turn_id: String) {
+    send(
+        &writer,
+        &codex_notification(
+            "item/started",
+            json!({
+                "item": command_item("cmd-1".to_owned(), "inProgress", None, None),
+                "startedAtMs": 0,
+                "threadId": thread_id,
+                "turnId": turn_id
+            }),
+        ),
+    );
+    send(
+        &writer,
+        &codex_notification(
+            "item/completed",
+            json!({
+                "completedAtMs": 1,
+                "item": command_item("cmd-1".to_owned(), "completed", Some("done"), Some(0)),
+                "threadId": thread_id,
+                "turnId": turn_id
+            }),
+        ),
+    );
+    send(
+        &writer,
+        &codex_notification(
+            "item/completed",
+            json!({
+                "completedAtMs": 1,
+                "item": command_item("cmd-2".to_owned(), "failed", Some("boom"), Some(2)),
+                "threadId": thread_id,
+                "turnId": turn_id
+            }),
+        ),
+    );
+    send(
+        &writer,
+        &codex_notification(
+            "thread/tokenUsage/updated",
+            json!({
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "tokenUsage": {
+                    "last": {
+                        "cacheWriteInputTokens": 10,
+                        "cachedInputTokens": 40,
+                        "inputTokens": 100,
+                        "outputTokens": 20,
+                        "reasoningOutputTokens": 5,
+                        "totalTokens": 120
+                    },
+                    "total": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120},
+                    "modelContextWindow": 200000
+                }
+            }),
+        ),
+    );
+    codex_complete(&writer, &thread_id, &turn_id, "completed");
+}
+
+fn codex_steer_turn(writer: Writer, thread_id: String, turn_id: String, steered: Arc<AtomicBool>) {
+    send(
+        &writer,
+        &codex_notification(
+            "item/agentMessage/delta",
+            json!({
+                "delta": "ready",
+                "itemId": "item-ready",
+                "threadId": thread_id,
+                "turnId": turn_id
+            }),
+        ),
+    );
+    let started = std::time::Instant::now();
+    while !steered.load(Ordering::SeqCst) {
+        if started.elapsed() >= Duration::from_secs(10) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    send(
+        &writer,
+        &codex_notification(
+            "item/agentMessage/delta",
+            json!({
+                "delta": "steered",
+                "itemId": "item-steered",
+                "threadId": thread_id,
+                "turnId": turn_id
+            }),
+        ),
+    );
+    codex_complete(&writer, &thread_id, &turn_id, "completed");
+}
+
+fn codex_rate_limit_turn(writer: Writer, thread_id: String, turn_id: String) {
+    send(
+        &writer,
+        &codex_notification(
+            "turn/completed",
+            json!({
+                "threadId": thread_id,
+                "turn": {
+                    "id": turn_id,
+                    "items": [],
+                    "status": "failed",
+                    "error": {
+                        "codexErrorInfo": "rateLimitExceeded",
+                        "message": "429 Too Many Requests: rate limit exceeded for API_KEY=fixture-key path=/fixture/private/config"
+                    }
+                }
+            }),
+        ),
+    );
+}
+
 fn run_codex(parsed: &FixtureArgs, writer: Writer) {
     let interrupted = Arc::new(AtomicBool::new(false));
+    let steered = Arc::new(AtomicBool::new(false));
+    let pending: Arc<Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<Value>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let cwd = std::env::current_dir().expect("fixture cwd");
     let mut thread_id = String::new();
     let mut turn_index = 0u64;
     let stdin = std::io::stdin();
@@ -272,6 +754,19 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
         };
         let id = message.get("id").cloned();
         let method = message.get("method").and_then(Value::as_str);
+        if let Some(method) = method {
+            codex_record_request(&cwd, method, message.get("params"));
+        } else {
+            if let Some(id) = &id
+                && let Some(sender) = pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&jsonrpc_key(id)))
+            {
+                let _ = sender.send(message);
+            }
+            continue;
+        }
         match method {
             Some("modelProvider/list") => {
                 if let Some(id) = id {
@@ -332,6 +827,22 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
                             &writer,
                             &json!({"id": id, "error": {"code": -32600, "message": "fixture secondary provider failure"}}),
                         );
+                    } else if parsed.plan == "catalog" {
+                        send(
+                            &writer,
+                            &codex_response(
+                                id,
+                                json!({"data": [{
+                                    "id": "fixture-model",
+                                    "model": "fixture-model",
+                                    "displayName": "Fixture Model",
+                                    "description": "fixture",
+                                    "defaultReasoningEffort": "medium",
+                                    "hidden": false,
+                                    "isDefault": true
+                                }]}),
+                            ),
+                        );
                     } else if parsed.plan == "models-multi-provider" && provider == Some("openai") {
                         send(
                             &writer,
@@ -378,6 +889,12 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
                     .to_owned();
                 let quoted_cwd =
                     serde_json::to_string(&cwd).unwrap_or_else(|_| "\"/tmp\"".to_owned());
+                let model = message
+                    .get("params")
+                    .and_then(|params| params.get("model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("fixture-model")
+                    .to_owned();
                 let model_provider = message
                     .get("params")
                     .and_then(|params| params.get("modelProvider"))
@@ -395,7 +912,7 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
                                 "approvalsReviewer": null,
                                 "cwd": quoted_cwd,
                                 "disabledPluginIds": [],
-                                "model": "fixture-model",
+                                "model": model,
                                 "modelProvider": model_provider,
                                 "sandbox": {"type": "read-only"},
                                 "thread": {
@@ -404,7 +921,7 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
                                     "cwd": cwd,
                                     "ephemeral": false,
                                     "id": thread_id,
-                                    "model": "fixture-model",
+                                    "model": model,
                                     "modelProvider": model_provider,
                                     "preview": "",
                                     "sessionId": "",
@@ -418,10 +935,75 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
                     );
                 }
             }
+            Some("thread/resume") => {
+                let token = message
+                    .pointer("/params/threadId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("thread-fixture")
+                    .to_owned();
+                let cwd_value = message
+                    .pointer("/params/cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/fixture")
+                    .to_owned();
+                let quoted_cwd =
+                    serde_json::to_string(&cwd_value).unwrap_or_else(|_| "\"/fixture\"".to_owned());
+                let model = message
+                    .pointer("/params/model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("fixture-model")
+                    .to_owned();
+                let model_provider = message
+                    .pointer("/params/modelProvider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("openai")
+                    .to_owned();
+                thread_id = token.clone();
+                if let Some(id) = id {
+                    send(
+                        &writer,
+                        &codex_response(
+                            id,
+                            json!({
+                                "approvalPolicy": "on-request",
+                                "approvalsReviewer": null,
+                                "collaborationMode": null,
+                                "cwd": quoted_cwd,
+                                "disabledPluginIds": [],
+                                "instructionSources": null,
+                                "itemsBackwardsCursor": null,
+                                "itemsRevision": null,
+                                "model": model,
+                                "modelProvider": model_provider,
+                                "reasoningEffort": null,
+                                "sandbox": {"type": "read-only"},
+                                "serviceTier": null,
+                                "thread": {
+                                    "cliVersion": "fixture",
+                                    "createdAt": 0,
+                                    "cwd": cwd_value,
+                                    "ephemeral": false,
+                                    "id": token,
+                                    "model": model,
+                                    "modelProvider": model_provider,
+                                    "preview": "",
+                                    "sessionId": "",
+                                    "source": null,
+                                    "status": null,
+                                    "turns": [],
+                                    "updatedAt": 0
+                                },
+                                "turnsBackwardsCursor": null
+                            }),
+                        ),
+                    );
+                }
+            }
             Some("turn/start") => {
                 if let Some(id) = id {
                     increment_prompt(parsed.prompt_count_file.as_deref());
                     interrupted.store(false, Ordering::SeqCst);
+                    steered.store(false, Ordering::SeqCst);
                     let turn_id = format!("turn-fixture-{turn_index}");
                     turn_index += 1;
                     send(
@@ -452,10 +1034,50 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
                     let writer = writer.clone();
                     let interrupted = interrupted.clone();
                     let plan_thread_id = thread_id.clone();
-                    std::thread::spawn(move || {
-                        codex_turn(plan, frames, &plan_thread_id, &turn_id, writer, interrupted);
+                    let pending_for_turn = Arc::clone(&pending);
+                    let steered_for_turn = Arc::clone(&steered);
+                    std::thread::spawn(move || match plan.as_str() {
+                        "permission" => {
+                            codex_permission_turn(
+                                writer,
+                                plan_thread_id,
+                                turn_id,
+                                pending_for_turn,
+                            );
+                        }
+                        "rich" => codex_rich_turn(writer, plan_thread_id, turn_id),
+                        "steer" => {
+                            codex_steer_turn(writer, plan_thread_id, turn_id, steered_for_turn);
+                        }
+                        "rate-limit" | "prompt-error" => {
+                            codex_rate_limit_turn(writer, plan_thread_id, turn_id);
+                        }
+                        _ => {
+                            codex_turn(
+                                plan,
+                                frames,
+                                &plan_thread_id,
+                                &turn_id,
+                                writer,
+                                interrupted,
+                            );
+                        }
                     });
                 }
+            }
+            Some("turn/steer") => {
+                let expected_turn = message
+                    .pointer("/params/expectedTurnId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if let Some(id) = id {
+                    send(
+                        &writer,
+                        &codex_response(id, json!({"turnId": expected_turn})),
+                    );
+                }
+                steered.store(true, Ordering::SeqCst);
             }
             Some("turn/interrupt") => {
                 if let Some(id) = id {
@@ -827,6 +1449,7 @@ fn run_dsh_runtime(args: &[String]) {
     let mut lines = stdin.lock().lines();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    let mut prompt_count = 0_u32;
     loop {
         let line = match lines.next() {
             Some(Ok(line)) => line,
@@ -846,8 +1469,36 @@ fn run_dsh_runtime(args: &[String]) {
                 &id,
                 json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "fixture"}}),
             ),
+            "session/resume" => {
+                if let Ok(mut file) = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(cwd.join("fixture-resume.json"))
+                {
+                    let _ = file.write_all(
+                        request
+                            .get("params")
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                            .to_string()
+                            .as_bytes(),
+                    );
+                    let _ = file.flush();
+                }
+                jsonrpc_respond(&mut out, &id, json!({}));
+            }
             "session/prompt" => {
                 increment_prompt(Some(&cwd.join("prompt-count")));
+                if let Ok(mut file) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(cwd.join("fixture-prompts.log"))
+                {
+                    let _ = writeln!(file, "{}", line.trim());
+                    let _ = file.flush();
+                }
+                prompt_count += 1;
                 let session_id = request
                     .pointer("/params/sessionId")
                     .and_then(Value::as_str)
@@ -856,6 +1507,9 @@ fn run_dsh_runtime(args: &[String]) {
                 // files, not DSH no-receipt negatives. Every prompt emits the
                 // durable inbox receipt required by the DSH driver.
                 match scenario.as_str() {
+                    "wrong-prompt-shape" => {
+                        jsonrpc_respond(&mut out, &id, json!({"messageId": 7}));
+                    }
                     "cancel" => {
                         jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
                         dsh_inbox_receipt(&mut out, session_id);
@@ -871,6 +1525,72 @@ fn run_dsh_runtime(args: &[String]) {
                     "silent-after-receipt" => {
                         jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
                         dsh_inbox_receipt(&mut out, session_id);
+                    }
+                    "steer-active" => {
+                        if prompt_count == 1 {
+                            jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
+                            let _ = fs::write(cwd.join("fixture-prompt-received"), "1");
+                        } else {
+                            jsonrpc_respond(
+                                &mut out,
+                                &id,
+                                json!({"messageId": format!("msg-{prompt_count}")}),
+                            );
+                            dsh_inbox_receipt(&mut out, session_id);
+                            dsh_event(
+                                &mut out,
+                                session_id,
+                                json!({
+                                    "type": "assistant/message",
+                                    "data": {"message": {"content": [{"type": "text", "text": "steered"}]}}
+                                }),
+                            );
+                            dsh_event(
+                                &mut out,
+                                session_id,
+                                json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}}),
+                            );
+                        }
+                    }
+                    "multimodal" => {
+                        jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
+                        dsh_inbox_receipt(&mut out, session_id);
+                        dsh_event(
+                            &mut out,
+                            session_id,
+                            json!({
+                                "type": "assistant/message",
+                                "data": {"message": {"content": [{"type": "text", "text": "multimodal-ok"}]}}
+                            }),
+                        );
+                        dsh_event(
+                            &mut out,
+                            session_id,
+                            json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}}),
+                        );
+                    }
+                    "rich" => {
+                        jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
+                        dsh_inbox_receipt(&mut out, session_id);
+                        dsh_event(
+                            &mut out,
+                            session_id,
+                            json!({
+                                "type": "assistant/message",
+                                "data": {"message": {"content": [
+                                    {"type": "text", "text": "txt"},
+                                    {"type": "tool-call", "id": "tool-ok", "name": "fixture.tool", "arguments": "{}"},
+                                    {"type": "tool-result", "toolCallId": "tool-ok", "content": [{"type": "text", "text": "done"}], "isError": false},
+                                    {"type": "tool-call", "id": "tool-bad", "name": "fixture.tool", "arguments": "{}"},
+                                    {"type": "tool-result", "toolCallId": "tool-bad", "content": [{"type": "text", "text": "boom"}], "isError": true}
+                                ]}}
+                            }),
+                        );
+                        dsh_event(
+                            &mut out,
+                            session_id,
+                            json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}}),
+                        );
                     }
                     other => {
                         jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
@@ -1151,6 +1871,43 @@ fn run_omp_runtime(args: &[String]) {
                     "timeout-result" => {
                         omp_respond(&mut out, &id, json!({"agentInvoked": true}));
                     }
+                    "prompt-rejected" => {
+                        write_json_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id.clone(),
+                                "success": false,
+                                "error": {
+                                    "message": "429 Too Many Requests: rate limit exceeded for API_KEY=fixture-key path=/fixture/private/config"
+                                }
+                            }),
+                        );
+                    }
+                    "usage" => {
+                        omp_respond(&mut out, &id, json!({"agentInvoked": true}));
+                        write_json_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_end",
+                                "message": {
+                                    "role": "assistant",
+                                    "provider": consent.provider,
+                                    "model": consent.model_id
+                                }
+                            }),
+                        );
+                        write_json_line(
+                            &mut out,
+                            &json!({
+                                "type": "prompt_result",
+                                "id": id.clone(),
+                                "status": "completed",
+                                "sessionSettled": true,
+                                "usage": {"input": 7, "output": 13}
+                            }),
+                        );
+                    }
                     _ => {
                         omp_respond(&mut out, &id, json!({"agentInvoked": true}));
                         write_json_line(
@@ -1220,6 +1977,40 @@ fn claude_result(out: &mut impl Write) {
     );
 }
 
+fn send_claude_text_result(out: &mut impl Write, text: &str) {
+    claude_assistant(out, vec![json!({"type": "text", "text": text})]);
+    claude_result(out);
+}
+
+fn wait_for_permission_response(lines: &mut std::io::Lines<std::io::StdinLock<'_>>, cwd: &Path) {
+    use std::io::Write as _;
+    loop {
+        let line = match lines.next() {
+            Some(Ok(line)) => line,
+            _ => fixture_hang(),
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if parsed.get("type").and_then(Value::as_str) == Some("control_response")
+            && parsed
+                .pointer("/response/request_id")
+                .and_then(Value::as_str)
+                == Some("perm-1")
+        {
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(cwd.join("fixture-permissions.log"))
+            {
+                let _ = writeln!(file, "{}", line.trim());
+                let _ = file.flush();
+            }
+            return;
+        }
+    }
+}
+
 fn run_claude() {
     let cwd = std::env::current_dir().expect("fixture cwd");
     let scenario = fs::read_to_string(cwd.join("fixture-scenario"))
@@ -1241,11 +2032,14 @@ fn run_claude() {
         for _ in stdin.lock().lines() {}
         return;
     }
+    let args: Vec<String> = std::env::args().collect();
+    let _ = fs::write(
+        cwd.join("fixture-args.json"),
+        serde_json::to_string(&args).unwrap_or_default(),
+    );
     let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
-            break;
-        };
+    let mut lines = stdin.lock().lines();
+    while let Some(Ok(line)) = lines.next() {
         if line.trim().is_empty() {
             continue;
         }
@@ -1310,11 +2104,130 @@ fn run_claude() {
                         }
                     }
                     claude_result(&mut out);
-                } else if scenario == "cancel" {
-                    claude_assistant(
-                        &mut out,
-                        vec![json!({"type": "text", "text": "cancel-ready"})],
-                    );
+                } else {
+                    match scenario.as_str() {
+                        "cancel" => claude_assistant(
+                            &mut out,
+                            vec![json!({"type": "text", "text": "cancel-ready"})],
+                        ),
+                        "timeout" => {}
+                        "basic" | "resume" => send_claude_text_result(&mut out, "reply"),
+                        "structured-shot" => {
+                            claude_assistant(
+                                &mut out,
+                                vec![json!({"type": "text", "text": "ignored prose"})],
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "result",
+                                    "subtype": "success",
+                                    "is_error": false,
+                                    "duration_ms": 1,
+                                    "duration_api_ms": 1,
+                                    "num_turns": 1,
+                                    "session_id": CLAUDE_SESSION_ID,
+                                    "total_cost_usd": 0.0,
+                                    "usage": {"input_tokens": 3, "output_tokens": 4},
+                                    "structured_output": {"answer": 42}
+                                }),
+                            );
+                        }
+                        "multimodal" => {
+                            let _ = fs::write(cwd.join("fixture-user.json"), line.trim());
+                            send_claude_text_result(&mut out, "multimodal-ok");
+                        }
+                        "rich" => {
+                            claude_assistant(
+                                &mut out,
+                                vec![json!({
+                                    "type": "mcp_tool_use",
+                                    "id": "mcp-1",
+                                    "name": "read",
+                                    "server_name": "docs",
+                                    "input": {"path": "README.md"}
+                                })],
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "user",
+                                    "message": {
+                                        "role": "user",
+                                        "content": [
+                                            {
+                                                "type": "mcp_tool_result",
+                                                "tool_use_id": "mcp-1",
+                                                "content": "mcp-ok",
+                                                "is_error": false
+                                            },
+                                            {
+                                                "type": "tool_result",
+                                                "tool_use_id": "toolu_1",
+                                                "content": "failed",
+                                                "is_error": true
+                                            }
+                                        ]
+                                    },
+                                    "session_id": CLAUDE_SESSION_ID
+                                }),
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "result",
+                                    "subtype": "success",
+                                    "is_error": false,
+                                    "duration_ms": 1,
+                                    "duration_api_ms": 1,
+                                    "num_turns": 1,
+                                    "session_id": CLAUDE_SESSION_ID,
+                                    "total_cost_usd": 0.25,
+                                    "usage": {
+                                        "input_tokens": 100,
+                                        "output_tokens": 20,
+                                        "cache_read_input_tokens": 40,
+                                        "cache_creation_input_tokens": 10,
+                                        "output_tokens_details": {"thinking_tokens": 5},
+                                        "iterations": [{"input_tokens": 90, "output_tokens": 10}]
+                                    },
+                                    "modelUsage": {"fixture-model": {"contextWindow": 200000}}
+                                }),
+                            );
+                        }
+                        "rate-limit" => write_json_line(
+                            &mut out,
+                            &json!({
+                                "type": "result",
+                                "subtype": "error_during_execution",
+                                "is_error": true,
+                                "duration_ms": 1,
+                                "duration_api_ms": 1,
+                                "num_turns": 1,
+                                "session_id": CLAUDE_SESSION_ID,
+                                "total_cost_usd": 0.0,
+                                "api_error_status": 429,
+                                "result": "429 Too Many Requests: rate limit exceeded for API_KEY=fixture-key path=/fixture/private/config"
+                            }),
+                        ),
+                        "permission" => {
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "control_request",
+                                    "request_id": "perm-1",
+                                    "request": {
+                                        "subtype": "can_use_tool",
+                                        "tool_name": "Bash",
+                                        "input": {"command": "echo ok"}
+                                    }
+                                }),
+                            );
+                            wait_for_permission_response(&mut lines, &cwd);
+                            send_claude_text_result(&mut out, "perm-done");
+                        }
+                        _ => send_claude_text_result(&mut out, "reply"),
+                    }
                 }
             }
             "control_request" => {
@@ -1347,18 +2260,39 @@ fn run_claude() {
 
 fn run_pi_rpc() {
     let cwd = std::env::current_dir().expect("fixture cwd");
-    let scenario = fs::read_to_string(cwd.join("fixture-scenario"))
+    let scenario_file = fs::read_to_string(cwd.join("fixture-scenario")).ok();
+    let scenario = scenario_file
+        .as_deref()
         .map(|value| value.trim().to_owned())
-        .unwrap_or_else(|_| "positive".to_owned());
+        .unwrap_or_default();
+    if scenario_file.is_some() {
+        let args: Vec<String> = std::env::args().collect();
+        let _ = fs::write(
+            cwd.join("fixture-args.json"),
+            serde_json::to_string(&args).unwrap_or_default(),
+        );
+    }
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let stdin = std::io::stdin();
+    let mut active_model = "fixture-model".to_owned();
+    let mut active_provider = "fixture".to_owned();
+    let mut prompt_count = 0_u32;
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             break;
         };
         if line.trim().is_empty() {
             continue;
+        }
+        if scenario_file.is_some()
+            && let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(cwd.join("fixture-commands.log"))
+        {
+            let _ = writeln!(file, "{}", line.trim());
+            let _ = file.flush();
         }
         let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -1373,11 +2307,92 @@ fn run_pi_rpc() {
                     "id": id,
                     "command": "get_state",
                     "success": true,
-                    "data": {"sessionId": "fixture", "isStreaming": false}
+                    "data": {
+                        "sessionId": "fixture",
+                        "isStreaming": false,
+                        "model": {"id": active_model, "provider": active_provider}
+                    }
                 }),
             ),
+            "get_available_models" => write_json_line(
+                &mut out,
+                &json!({
+                    "type": "response",
+                    "id": id,
+                    "command": "get_available_models",
+                    "success": true,
+                    "data": {
+                        "models": [
+                            {
+                                "provider": "fixture",
+                                "id": "fixture-model",
+                                "api": "openai-completions",
+                                "baseUrl": "http://127.0.0.1:43117/v1"
+                            },
+                            {"provider": "other", "id": "next-model"}
+                        ]
+                    }
+                }),
+            ),
+            "set_model" => {
+                let provider = parsed.get("provider").and_then(Value::as_str);
+                let model_id = parsed.get("modelId").and_then(Value::as_str);
+                match (provider, model_id) {
+                    (Some(provider), Some(model_id)) if model_id != "missing" => {
+                        active_provider = provider.to_owned();
+                        active_model = model_id.to_owned();
+                        write_json_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "set_model",
+                                "success": true,
+                                "data": {"provider": active_provider, "id": active_model}
+                            }),
+                        );
+                    }
+                    _ => write_json_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "set_model",
+                            "success": false,
+                            "error": "Model not found"
+                        }),
+                    ),
+                }
+            }
+            "set_thinking_level" => {
+                let level = parsed.get("level").and_then(Value::as_str).unwrap_or("");
+                write_json_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "set_thinking_level",
+                        "success": true,
+                        "data": {"level": level}
+                    }),
+                );
+            }
             "prompt" => {
                 increment_prompt(Some(&cwd.join("prompt-count")));
+                prompt_count += 1;
+                if scenario == "wrong-prompt-id" {
+                    write_json_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": "wrong",
+                            "command": "prompt",
+                            "success": true,
+                            "data": {"disposition": "started"}
+                        }),
+                    );
+                    continue;
+                }
                 write_json_line(
                     &mut out,
                     &json!({
@@ -1411,16 +2426,155 @@ fn run_pi_rpc() {
                         &mut out,
                         &json!({"type": "agent_settled", "aborted": false}),
                     );
-                } else if scenario == "cancel" {
+                } else {
+                    match scenario.as_str() {
+                        "cancel" => write_json_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {
+                                    "type": "text_delta",
+                                    "delta": "cancel-ready"
+                                }
+                            }),
+                        ),
+                        "timeout" => {}
+                        "steer-active" => {
+                            let _ = fs::write(cwd.join("fixture-prompt-received"), "1");
+                        }
+                        "tools-and-usage" => {
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "tool_execution_start",
+                                    "toolCallId": "call-1",
+                                    "toolName": "read",
+                                    "args": {"path": "README.md"}
+                                }),
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "tool_execution_update",
+                                    "toolCallId": "call-1",
+                                    "toolName": "read",
+                                    "partialResult": {"content": [{"type": "text", "text": "part"}]}
+                                }),
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "tool_execution_end",
+                                    "toolCallId": "call-1",
+                                    "toolName": "read",
+                                    "isError": false,
+                                    "result": {"content": [{"type": "text", "text": "done"}]}
+                                }),
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "tool_execution_start",
+                                    "toolCallId": "call-2",
+                                    "toolName": "write",
+                                    "args": {"path": "out.txt"}
+                                }),
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "tool_execution_end",
+                                    "toolCallId": "call-2",
+                                    "toolName": "write",
+                                    "isError": true,
+                                    "result": {"content": [{"type": "text", "text": "boom"}]}
+                                }),
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "message_end",
+                                    "message": {
+                                        "role": "assistant",
+                                        "usage": {"input": 10, "output": 20}
+                                    }
+                                }),
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({"type": "agent_settled", "aborted": false}),
+                            );
+                        }
+                        _ => {
+                            write_json_line(&mut out, &json!({"type": "agent_start"}));
+                            write_json_line(
+                                &mut out,
+                                &json!({
+                                    "type": "message_update",
+                                    "assistantMessageEvent": {
+                                        "type": "text_delta",
+                                        "contentIndex": 0,
+                                        "delta": "Hello"
+                                    }
+                                }),
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                            );
+                            write_json_line(
+                                &mut out,
+                                &json!({"type": "agent_settled", "aborted": false}),
+                            );
+                        }
+                    }
+                }
+                let _ = prompt_count;
+            }
+            "steer" => {
+                use std::io::Write as _;
+                let message = parsed.get("message").and_then(Value::as_str).unwrap_or("");
+                if let Ok(mut file) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(cwd.join("fixture-steers.log"))
+                {
+                    let _ = writeln!(file, "{}", json!({"message": message}));
+                    let _ = file.flush();
+                }
+                write_json_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "steer",
+                        "success": true,
+                        "data": {"disposition": "queued"}
+                    }),
+                );
+                if scenario == "steer-active" {
                     write_json_line(
                         &mut out,
                         &json!({
                             "type": "message_update",
                             "assistantMessageEvent": {
                                 "type": "text_delta",
-                                "delta": "cancel-ready"
+                                "contentIndex": 0,
+                                "delta": "steered"
                             }
                         }),
+                    );
+                    write_json_line(
+                        &mut out,
+                        &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                    );
+                    write_json_line(
+                        &mut out,
+                        &json!({"type": "agent_settled", "aborted": false}),
                     );
                 }
             }
@@ -1455,6 +2609,20 @@ fn run_omp_structured_shot(args: &[String]) {
     let _ = std::io::stdin().read_to_end(&mut prompt);
     match scenario.as_str() {
         "hang" | "cancel" => fixture_hang(),
+        "malformed-yield" => {
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            write_json_line(
+                &mut out,
+                &json!({
+                    "type": "tool_execution_end",
+                    "toolName": "yield",
+                    "isError": false,
+                    "result": {"details": {"status": "error"}}
+                }),
+            );
+            write_json_line(&mut out, &json!({"type": "agent_end"}));
+        }
         _ => {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();

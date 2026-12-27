@@ -35,10 +35,19 @@ jobs:
           cache-on-failure: true
       - run: cargo clippy --locked -p agents-hub --all-targets --all-features -- -D warnings
       - run: cargo check --locked -p agents-hub-nshm --all-targets --all-features
-      # Explicit integration targets only: acp_agent, acp_handshake_probes,
-      # handles and discovery are `#![cfg(unix)]`; hub and
-      # structured_shot_contract exercise Unix shells or executable trust,
-      # which fails closed on non-Unix platforms. The Windows-only targets
-      # handles_windows and discovery_windows run here, and the Windows-only
-      # reclaim integration test is compiled into --lib.
-      - run: cargo test --locked -p agents-hub --all-features --lib --test adaptation --test contracts --test docs_matrix --test manifest --test public_inputs --test handles_windows --test discovery_windows
+      # Integration targets that are `#![cfg(unix)]` (acp_agent,
+      # acp_handshake_probes, handles and discovery) build as empty test
+      # binaries on Windows. The Windows-only targets handles_windows and
+      # discovery_windows cover the native NTFS DACL trust and PATHEXT
+      # discovery paths, and the Windows-only reclaim regressions are compiled
+      # into `--lib`; the remaining targets are cross-platform.
+      - run: cargo test --locked -p agents-hub --all-features --lib --test adaptation --test contracts --test docs_matrix --test hub --test manifest --test public_inputs --test structured_shot_contract --test turn_stream --test handles_windows --test discovery_windows
+      # The fixture test targets are `#![cfg(unix)]` and the fixture binaries
+      # use Unix libc `close`, so Windows compile-checks the fixture crate
+      # instead of linking Unix fixture binaries.
+      - run: cargo check --locked -p agents-hub-fixtures --lib --tests
+      # Conformance runs cross-platform: NTFS DACL trust, PATHEXT discovery and
+      # Win32 Job Object reclaim are the Windows implementations of the same
+      # checks; real-binary runs stay Unix-only.
+      - run: cargo test --locked -p agents-hub-conformance
+      - run: cargo test --locked -p agents-hub-nshm --all-features --tests

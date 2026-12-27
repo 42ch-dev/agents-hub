@@ -19,8 +19,8 @@ use agents_hub::Driver;
 )))]
 use agents_hub::Refusal;
 use agents_hub::{
-    Capabilities, ProbeReport, PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionOptions, SessionProfile, StructuredShotSupport,
+    Capabilities, ModelCatalog, ProbeReport, PureReasoningSupport, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, SessionProfile, StructuredShotSupport,
 };
 
 /// Driver selected for a conformance run.
@@ -142,6 +142,216 @@ impl ActiveDriver {
             )))]
             Self::Unavailable => {
                 StructuredShotSupport::all(agents_hub::CapabilitySupport::ProtocolUnsupported)
+            }
+        }
+    }
+
+    pub(crate) fn supported_profiles(&self) -> Vec<SessionProfile> {
+        match self {
+            #[cfg(feature = "acp")]
+            Self::Acp(driver) => driver.supported_profiles(),
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.supported_profiles(),
+            #[cfg(feature = "codex")]
+            Self::Codex(driver) => driver.supported_profiles(),
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.supported_profiles(),
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.supported_profiles(),
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.supported_profiles(),
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.supported_profiles(),
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "claude",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc",
+                feature = "omp-structured-shot",
+                feature = "pi-rpc"
+            )))]
+            Self::Unavailable => Vec::new(),
+        }
+    }
+
+    pub(crate) fn supports_interactive_approval(&self) -> bool {
+        match self {
+            #[cfg(feature = "acp")]
+            Self::Acp(driver) => driver.supports_interactive_approval(),
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.supports_interactive_approval(),
+            #[cfg(feature = "codex")]
+            Self::Codex(driver) => driver.supports_interactive_approval(),
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.supports_interactive_approval(),
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.supports_interactive_approval(),
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.supports_interactive_approval(),
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.supports_interactive_approval(),
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "claude",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc",
+                feature = "omp-structured-shot",
+                feature = "pi-rpc"
+            )))]
+            Self::Unavailable => false,
+        }
+    }
+
+    pub(crate) fn supports_multimodal(&self) -> bool {
+        match self {
+            #[cfg(feature = "acp")]
+            Self::Acp(driver) => driver.supports_multimodal(),
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.supports_multimodal(),
+            #[cfg(feature = "codex")]
+            Self::Codex(driver) => driver.supports_multimodal(),
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.supports_multimodal(),
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.supports_multimodal(),
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.supports_multimodal(),
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.supports_multimodal(),
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "claude",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc",
+                feature = "omp-structured-shot",
+                feature = "pi-rpc"
+            )))]
+            Self::Unavailable => false,
+        }
+    }
+
+    pub(crate) fn supports_sandbox_policy(&self) -> bool {
+        match self {
+            #[cfg(feature = "acp")]
+            Self::Acp(driver) => driver.supports_sandbox_policy(),
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.supports_sandbox_policy(),
+            #[cfg(feature = "codex")]
+            Self::Codex(driver) => driver.supports_sandbox_policy(),
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.supports_sandbox_policy(),
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.supports_sandbox_policy(),
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.supports_sandbox_policy(),
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.supports_sandbox_policy(),
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "claude",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc",
+                feature = "omp-structured-shot",
+                feature = "pi-rpc"
+            )))]
+            Self::Unavailable => false,
+        }
+    }
+
+    pub(crate) fn supports_steering(&self) -> bool {
+        match self {
+            #[cfg(feature = "acp")]
+            Self::Acp(driver) => driver.supports_steering(),
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.supports_steering(),
+            #[cfg(feature = "codex")]
+            Self::Codex(driver) => driver.supports_steering(),
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.supports_steering(),
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.supports_steering(),
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.supports_steering(),
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.supports_steering(),
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "claude",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc",
+                feature = "omp-structured-shot",
+                feature = "pi-rpc"
+            )))]
+            Self::Unavailable => false,
+        }
+    }
+
+    pub(crate) fn supports_set_model(&self) -> bool {
+        match self {
+            #[cfg(feature = "acp")]
+            Self::Acp(driver) => driver.supports_set_model(),
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.supports_set_model(),
+            #[cfg(feature = "codex")]
+            Self::Codex(driver) => driver.supports_set_model(),
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.supports_set_model(),
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.supports_set_model(),
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.supports_set_model(),
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.supports_set_model(),
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "claude",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc",
+                feature = "omp-structured-shot",
+                feature = "pi-rpc"
+            )))]
+            Self::Unavailable => false,
+        }
+    }
+
+    pub(crate) async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        match self {
+            #[cfg(feature = "acp")]
+            Self::Acp(driver) => driver.list_models(runtime, registry).await,
+            #[cfg(feature = "claude")]
+            Self::Claude(driver) => driver.list_models(runtime, registry).await,
+            #[cfg(feature = "codex")]
+            Self::Codex(driver) => driver.list_models(runtime, registry).await,
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.list_models(runtime, registry).await,
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.list_models(runtime, registry).await,
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.list_models(runtime, registry).await,
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.list_models(runtime, registry).await,
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "claude",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc",
+                feature = "omp-structured-shot",
+                feature = "pi-rpc"
+            )))]
+            Self::Unavailable => {
+                let _ = (runtime, registry);
+                Err(Refusal::Unsupported.into())
             }
         }
     }

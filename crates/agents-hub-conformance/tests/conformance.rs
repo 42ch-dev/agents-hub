@@ -6,7 +6,8 @@ use std::time::Duration;
 use agents_hub::DriverId;
 use agents_hub::ReclaimClass;
 use agents_hub_conformance::{
-    CheckName, CheckStatus, CleanupReport, ConformanceConfig, FixtureKind, TreeExitReport, run,
+    CheckName, CheckStatus, CleanupReport, ConformanceConfig, ConformanceReport, ContractName,
+    ContractResult, FixtureKind, TreeExitReport, run,
 };
 #[cfg(feature = "real-binaries")]
 use agents_hub_conformance::{
@@ -36,6 +37,257 @@ fn config(fixture: FixtureKind, driver: DriverId, stream_frames: u32) -> Conform
         stream_frames,
         deadline: Duration::from_millis(250),
     }
+}
+
+fn contract(report: &ConformanceReport, name: ContractName) -> &ContractResult {
+    report
+        .contracts
+        .iter()
+        .find(|contract| contract.name == name)
+        .unwrap_or_else(|| panic!("missing contract {name:?}"))
+}
+
+fn has_line(contract: &ContractResult, expected: &str) -> bool {
+    contract.evidence.iter().any(|line| line == expected)
+}
+
+fn assert_contracts(report: &ConformanceReport, fixture: FixtureKind) {
+    let names: Vec<ContractName> = report
+        .contracts
+        .iter()
+        .map(|contract| contract.name)
+        .collect();
+    assert_eq!(names, ContractName::ALL);
+    for contract in &report.contracts {
+        assert!(!contract.evidence.is_empty(), "{fixture:?} {contract:?}");
+        let expected_skip = matches!(
+            (contract.name, fixture),
+            (
+                ContractName::RichUsage,
+                FixtureKind::Dsh | FixtureKind::OmpStructuredShot
+            ) | (
+                ContractName::StructuredToolCallUpdate,
+                FixtureKind::OmpRpc | FixtureKind::OmpStructuredShot
+            )
+        );
+        match &contract.status {
+            CheckStatus::Skip { reason } if expected_skip => {
+                assert!(!reason.is_empty(), "{fixture:?} {contract:?}");
+            }
+            CheckStatus::Pass if !expected_skip => {}
+            other => panic!(
+                "{fixture:?} {:?} unexpected status {other:?}",
+                contract.name
+            ),
+        }
+    }
+
+    let hitl = contract(report, ContractName::InteractiveHitl);
+    if matches!(
+        fixture,
+        FixtureKind::Acp | FixtureKind::Claude | FixtureKind::Codex
+    ) {
+        assert!(has_line(hitl, "supported=true"), "{fixture:?} {hitl:?}");
+        for case in [
+            "case=allow:",
+            "case=deny:",
+            "case=cancel:",
+            "case=handler-error:",
+            "case=missing-handler:",
+        ] {
+            assert!(
+                hitl.evidence.iter().any(|line| line.starts_with(case)),
+                "{fixture:?} {hitl:?}"
+            );
+        }
+    } else {
+        assert!(has_line(hitl, "supported=false"), "{fixture:?} {hitl:?}");
+        assert!(
+            hitl.evidence
+                .iter()
+                .any(|line| line == "refusal=UNSUPPORTED" || line == "refusal=INVALID_INPUT"),
+            "{fixture:?} {hitl:?}"
+        );
+    }
+
+    let multimodal = contract(report, ContractName::Multimodal);
+    if matches!(
+        fixture,
+        FixtureKind::Acp | FixtureKind::Claude | FixtureKind::Codex | FixtureKind::Dsh
+    ) {
+        assert!(
+            has_line(multimodal, "supported=true"),
+            "{fixture:?} {multimodal:?}"
+        );
+        assert!(has_line(multimodal, "blocks=text,image_base64,image_path"));
+    } else {
+        assert!(
+            has_line(multimodal, "supported=false"),
+            "{fixture:?} {multimodal:?}"
+        );
+        assert!(has_line(multimodal, "prompt_dispatched=false"));
+    }
+
+    let sandbox = contract(report, ContractName::SandboxPolicy);
+    if fixture == FixtureKind::Codex {
+        assert!(has_line(sandbox, "supported=true"), "{sandbox:?}");
+        for case in [
+            "case=read_only:thread=read-only:turn=readOnly",
+            "case=workspace_write:thread=workspace-write:turn=workspaceWrite",
+            "case=full_access:thread=danger-full-access:turn=dangerFullAccess",
+        ] {
+            assert!(has_line(sandbox, case), "{sandbox:?}");
+        }
+    } else {
+        assert!(
+            has_line(sandbox, "supported=false"),
+            "{fixture:?} {sandbox:?}"
+        );
+        assert!(has_line(sandbox, "refusal=UNSUPPORTED"));
+    }
+
+    let resume = contract(report, ContractName::ResumeToken);
+    if matches!(
+        fixture,
+        FixtureKind::Acp
+            | FixtureKind::Claude
+            | FixtureKind::Codex
+            | FixtureKind::Dsh
+            | FixtureKind::PiRpc
+    ) {
+        assert!(
+            has_line(resume, "closed_loop=true"),
+            "{fixture:?} {resume:?}"
+        );
+        assert!(has_line(resume, "token_roundtrip=true"));
+    } else {
+        assert!(
+            has_line(resume, "supported=false"),
+            "{fixture:?} {resume:?}"
+        );
+    }
+
+    let steer = contract(report, ContractName::Steer);
+    if matches!(
+        fixture,
+        FixtureKind::Codex | FixtureKind::Dsh | FixtureKind::PiRpc
+    ) {
+        assert!(has_line(steer, "steered=true"), "{fixture:?} {steer:?}");
+    } else {
+        assert!(has_line(steer, "supported=false"), "{fixture:?} {steer:?}");
+        assert!(has_line(steer, "refusal=UNSUPPORTED"));
+    }
+
+    let set_model = contract(report, ContractName::SetModel);
+    if matches!(
+        fixture,
+        FixtureKind::Acp | FixtureKind::Codex | FixtureKind::PiRpc
+    ) {
+        assert!(
+            has_line(set_model, "supported=true"),
+            "{fixture:?} {set_model:?}"
+        );
+    } else {
+        assert!(
+            has_line(set_model, "supported=false"),
+            "{fixture:?} {set_model:?}"
+        );
+        assert!(has_line(set_model, "refusal=UNSUPPORTED"));
+    }
+
+    let structured = contract(report, ContractName::StructuredShot);
+    if matches!(
+        fixture,
+        FixtureKind::Claude | FixtureKind::Codex | FixtureKind::OmpStructuredShot
+    ) {
+        assert!(
+            has_line(structured, "structured_output=true"),
+            "{fixture:?} {structured:?}"
+        );
+    } else {
+        assert!(
+            has_line(structured, "supported=false"),
+            "{fixture:?} {structured:?}"
+        );
+        assert!(has_line(structured, "prompt_dispatched=false"));
+    }
+
+    let usage = contract(report, ContractName::RichUsage);
+    if matches!(
+        fixture,
+        FixtureKind::Acp
+            | FixtureKind::Claude
+            | FixtureKind::Codex
+            | FixtureKind::OmpRpc
+            | FixtureKind::PiRpc
+    ) {
+        assert!(
+            usage.evidence.iter().any(|line| line.starts_with("usage=")),
+            "{fixture:?} {usage:?}"
+        );
+    } else {
+        assert!(has_line(usage, "usage=none"), "{fixture:?} {usage:?}");
+    }
+
+    let tool_update = contract(report, ContractName::StructuredToolCallUpdate);
+    if matches!(
+        fixture,
+        FixtureKind::OmpRpc | FixtureKind::OmpStructuredShot
+    ) {
+        assert!(
+            tool_update
+                .evidence
+                .iter()
+                .any(|line| line.contains("driver does not emit tool call updates"))
+                || matches!(tool_update.status, CheckStatus::Skip { .. }),
+            "{fixture:?} {tool_update:?}"
+        );
+    } else {
+        assert!(
+            has_line(tool_update, "structured=true"),
+            "{fixture:?} {tool_update:?}"
+        );
+    }
+
+    let catalog = contract(report, ContractName::ModelCatalog);
+    let catalog_source = match fixture {
+        FixtureKind::Codex => Some("source=codex_model_list"),
+        FixtureKind::Dsh => Some("source=dsh_dump_config"),
+        FixtureKind::OmpRpc => Some("source=omp_rpc_available_models"),
+        FixtureKind::PiRpc => Some("source=pi_rpc_available_models"),
+        _ => None,
+    };
+    match catalog_source {
+        Some(source) => {
+            assert!(
+                has_line(catalog, "supported=true"),
+                "{fixture:?} {catalog:?}"
+            );
+            assert!(has_line(catalog, source), "{fixture:?} {catalog:?}");
+        }
+        None => {
+            assert!(
+                has_line(catalog, "supported=false"),
+                "{fixture:?} {catalog:?}"
+            );
+            assert!(has_line(catalog, "refusal=UNSUPPORTED"));
+        }
+    }
+
+    let refusal = contract(report, ContractName::RefusalPromptDispatched);
+    let expected_code = if matches!(
+        fixture,
+        FixtureKind::Acp | FixtureKind::Claude | FixtureKind::Codex | FixtureKind::OmpRpc
+    ) {
+        "post_prompt_code=RATE_LIMITED"
+    } else {
+        "post_prompt_code=PROTOCOL_ERROR"
+    };
+    assert!(has_line(refusal, expected_code), "{fixture:?} {refusal:?}");
+    assert!(has_line(refusal, "post_prompt_dispatched=true"));
+    assert!(has_line(refusal, "pre_prompt_code=UNSUPPORTED"));
+    assert!(has_line(refusal, "pre_prompt_dispatched=false"));
+    assert!(has_line(refusal, "pre_prompt_writes=0"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -104,46 +356,106 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
                 .any(|line| line == "live_orphans=0")
         );
         let seal_evidence = &result(CheckName::ZeroToolSeal).evidence;
-        assert!(seal_evidence.iter().any(|line| line == "fixture=omp-rpc"));
-        assert!(
-            seal_evidence
+        if fixture == FixtureKind::OmpRpc {
+            assert!(seal_evidence.iter().any(|line| line == "fixture=omp-rpc"));
+            assert!(seal_evidence.iter().any(|line| line == "driver=omp_rpc"));
+            assert!(
+                seal_evidence
+                    .iter()
+                    .any(|line| line == "prelude_refusals=18")
+            );
+            let seal_cases: Vec<&String> = seal_evidence
                 .iter()
-                .any(|line| line == "prelude_refusals=18")
-        );
-        let seal_cases: Vec<&String> = seal_evidence
-            .iter()
-            .filter(|line| line.starts_with("case="))
-            .collect();
-        assert_eq!(seal_cases.len(), 18);
-        assert!(
-            seal_cases
-                .iter()
-                .all(|line| line.ends_with("prompt_writes=0"))
-        );
-        assert!(
-            seal_evidence
-                .iter()
-                .any(|line| line.contains("matching_prompt_writes=1"))
-        );
+                .filter(|line| line.starts_with("case="))
+                .collect();
+            assert_eq!(seal_cases.len(), 18);
+            assert!(
+                seal_cases
+                    .iter()
+                    .all(|line| line.ends_with("prompt_writes=0"))
+            );
+            assert!(
+                seal_evidence
+                    .iter()
+                    .any(|line| line.contains("matching_prompt_writes=1"))
+            );
+        } else {
+            assert!(
+                seal_evidence
+                    .iter()
+                    .any(|line| line == "selected_zero_tool_seal=false"),
+                "{fixture:?}: {seal_evidence:?}"
+            );
+            assert!(
+                seal_evidence
+                    .iter()
+                    .any(|line| line == "unsupported_driver_zero_tool_seal=UNSUPPORTED")
+            );
+            assert!(
+                seal_evidence
+                    .iter()
+                    .any(|line| line == "unsupported_driver_prompt_writes=0")
+            );
+            assert!(
+                !seal_evidence.iter().any(|line| line == "fixture=omp-rpc"),
+                "selected driver substituted another fixture: {seal_evidence:?}"
+            );
+        }
         let mcp_evidence = &result(CheckName::McpInjection).evidence;
-        assert!(mcp_evidence.iter().any(|line| line == "fixture=dsh"));
-        assert!(
-            mcp_evidence
-                .iter()
-                .any(|line| line == "case=missing-receipts:admitted=true:prompt_writes=1")
+        let mcp_supported = matches!(
+            fixture,
+            FixtureKind::Acp | FixtureKind::Claude | FixtureKind::Codex
         );
         assert!(
             mcp_evidence
                 .iter()
-                .any(|line| line == "matching_prompt_writes=1")
+                .any(|line| line == &format!("selected_driver_mcp_injection={mcp_supported}")),
+            "{fixture:?}: {mcp_evidence:?}"
         );
+        if mcp_supported {
+            assert!(
+                mcp_evidence
+                    .iter()
+                    .any(|line| line == "case=mcp-admitted:admitted=true:prompt_writes=1"),
+                "{fixture:?}: {mcp_evidence:?}"
+            );
+            assert!(
+                mcp_evidence
+                    .iter()
+                    .any(|line| line == "matching_prompt_writes=1")
+            );
+        } else {
+            assert!(
+                mcp_evidence
+                    .iter()
+                    .any(|line| line == "case=mcp-refused:refusal=UNSUPPORTED:prompt_writes=0"),
+                "{fixture:?}: {mcp_evidence:?}"
+            );
+            assert!(
+                mcp_evidence
+                    .iter()
+                    .any(|line| line == "matching_prompt_writes=0")
+            );
+        }
+        assert!(
+            !mcp_evidence.iter().any(|line| line == "fixture=dsh") || fixture == FixtureKind::Dsh,
+            "selected driver substituted another fixture: {mcp_evidence:?}"
+        );
+        assert_contracts(&report, fixture);
         assert!(matches!(
             report.reclaim.tree_exit,
             TreeExitReport::Gone | TreeExitReport::ZombiesOnly
         ));
         assert_eq!(report.reclaim.cleanup, CleanupReport::Done);
         assert_eq!(report.reclaim.survivors, 0);
-        assert_eq!(report.reclaim.class, ReclaimClass::Reclaimed);
+        let expected_class = if matches!(fixture, FixtureKind::Dsh | FixtureKind::OmpStructuredShot)
+        {
+            ReclaimClass::Cancelled
+        } else {
+            ReclaimClass::Reclaimed
+        };
+        assert_eq!(report.reclaim.class, expected_class);
+        assert_ne!(report.reclaim.cleanup, CleanupReport::NotNeeded);
 
         let value = serde_json::to_value(&report).expect("serialize report");
         let results = value["results"].as_array().expect("results array");
@@ -151,6 +463,15 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
         for result in results {
             assert!(result["status"].is_string(), "flattened status: {result}");
             assert!(result["evidence"].is_array());
+        }
+        let contracts = value["contracts"].as_array().expect("contracts array");
+        assert_eq!(contracts.len(), ContractName::ALL.len());
+        for contract in contracts {
+            assert!(
+                contract["status"].is_string(),
+                "flattened status: {contract}"
+            );
+            assert!(contract["evidence"].is_array());
         }
         let reclaim = value["reclaim"].as_object().expect("reclaim object");
         let mut keys: Vec<&str> = reclaim.keys().map(String::as_str).collect();
@@ -322,6 +643,7 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
     let skipped = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "agents-hub-conformance-missing-entry".to_owned(),
+        binding: None,
         tier: ConformanceTier::Tier1,
         timeout: Duration::from_secs(5),
     })
@@ -337,6 +659,7 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
 
     let tier2 = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "hermes".to_owned(),
+        binding: None,
         tier: ConformanceTier::Tier2,
         timeout: Duration::from_secs(5),
     })
@@ -350,6 +673,7 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
 
     let invalid = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "/Users/private/token=secret".to_owned(),
+        binding: None,
         tier: ConformanceTier::Tier1,
         timeout: Duration::from_secs(5),
     })
@@ -363,6 +687,7 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
 
     let missing = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "agents-hub-conformance-absent".to_owned(),
+        binding: None,
         tier: ConformanceTier::Tier1,
         timeout: Duration::from_secs(5),
     })
@@ -426,7 +751,7 @@ fn real_binary_exits_nonzero_for_enabled_tier2_request() {
     assert_eq!(report.status, RealStatus::Unsupported);
 }
 
-#[cfg(feature = "real-binaries")]
+#[cfg(all(unix, feature = "real-binaries"))]
 #[tokio::test]
 async fn local_acp_process_probe_and_reclaim_pass() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
@@ -452,6 +777,7 @@ async fn local_acp_process_probe_and_reclaim_pass() {
     let report = agents_hub_conformance::run_real_with_env(
         RealConformanceRequest {
             entry: "hermes".to_owned(),
+            binding: None,
             tier: ConformanceTier::Tier1,
             timeout: Duration::from_secs(30),
         },
@@ -539,6 +865,7 @@ int main(void) {{
     let report = agents_hub_conformance::run_real_with_env(
         RealConformanceRequest {
             entry: "hermes".to_owned(),
+            binding: None,
             tier: ConformanceTier::Tier1,
             timeout: Duration::from_secs(30),
         },
@@ -579,6 +906,29 @@ int main(void) {{
         "{report:?}"
     );
     assert!(report.reclaim.is_none(), "{report:?}");
+}
+
+#[cfg(feature = "real-binaries")]
+#[test]
+fn real_unknown_binding_fails_invalid_input_without_launching() {
+    let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
+    let output = Command::new(binary)
+        .args([
+            "--real",
+            "--entry",
+            "omp",
+            "--binding",
+            "missing",
+            "--tier",
+            "tier1",
+        ])
+        .output()
+        .expect("run real binary with unknown binding");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let report: RealConformanceReport = serde_json::from_str(stdout.trim()).expect("real JSON");
+    assert_eq!(report.status, RealStatus::Fail);
+    assert_eq!(report.checks[0].code.as_deref(), Some("INVALID_INPUT"));
 }
 
 #[cfg(feature = "real-binaries")]

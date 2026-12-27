@@ -89,6 +89,16 @@ test('a change confined to documentation is true', (t) => {
   assert.equal(result.stdout, 'true\n');
 });
 
+test('a change only to the capability matrix is not documentation', (t) => {
+  const s = withCode(t);
+  s.write('docs/supported-harnesses.md');
+  const head = s.commit('capability matrix');
+
+  const result = s.run([s.base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'false\n');
+});
+
 test('a change with documentation and code is false', (t) => {
   const s = withCode(t);
   s.write('README.md');

@@ -16,6 +16,9 @@ import { spawnSync } from 'node:child_process';
 // input (crates/**/fixtures/*.md), so it runs every job.
 const DOCUMENTATION_FILES = new Set(['LICENSE', 'NOTICE']);
 const DOCUMENTATION_ROOTS = ['.agents/', 'docs/'];
+// The capability matrix mirrors the compiled driver tables that the Rust
+// `docs_matrix` test validates, so a change to it must run the code lanes.
+const CAPABILITY_MATRIX_FILES = new Set(['docs/supported-harnesses.md']);
 // Path lists are small, but a pathological PR must not turn into a spawn error.
 const MAX_OUTPUT = 64 * 1024 * 1024;
 
@@ -34,11 +37,12 @@ const isUnderDocumentationRoot = (path) =>
   DOCUMENTATION_ROOTS.some((root) => path.startsWith(root));
 
 const isDocumentation = (path) =>
-  DOCUMENTATION_FILES.has(path) ||
-  (isUnderDocumentationRoot(path) && (path.endsWith('.md') || path.endsWith('/.gitkeep'))) ||
-  // Only the repository's own README files are documentation at the root:
-  // CONTRIBUTING.md, CHANGELOG.md and test fixtures are not.
-  (!path.includes('/') && path.startsWith('README') && path.endsWith('.md'));
+  !CAPABILITY_MATRIX_FILES.has(path) &&
+  (DOCUMENTATION_FILES.has(path) ||
+    (isUnderDocumentationRoot(path) && (path.endsWith('.md') || path.endsWith('/.gitkeep'))) ||
+    // Only the repository's own README files are documentation at the root:
+    // CONTRIBUTING.md, CHANGELOG.md and test fixtures are not.
+    (!path.includes('/') && path.startsWith('README') && path.endsWith('.md')));
 
 function classify(argv) {
   const [base, head, ...extra] = argv;

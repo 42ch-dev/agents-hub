@@ -13,10 +13,11 @@ use std::io::{Seek, SeekFrom, Write as _};
 use std::sync::{Arc, Mutex};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
+use agents_hub::manifest::{Entry, ProfileBinding};
 #[cfg(feature = "tier2")]
 use agents_hub::{
-    Destination, FrameSink, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    StopReason, TurnFrame, TurnRequest,
+    Destination, FrameSink, ModelSelection, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, StopReason, StructuredShotTask, TurnFrame, TurnRequest,
 };
 use agents_hub::{
     HostAuthStatus, PermissionMode, Refusal, SessionOptions, SessionProfile, Transport,
@@ -63,6 +64,7 @@ async fn run_inner(
     let mut reclaim = None;
     let mut status;
     let entry = request.entry.trim().to_owned();
+    let requested_binding = request.binding.clone();
 
     let invalid = entry.is_empty()
         || entry.contains(['/', '\\'])
@@ -95,12 +97,31 @@ async fn run_inner(
             status = RealStatus::Unsupported;
         }
     } else {
-        let outcome = tokio::time::timeout(request.timeout, async {
+        let budget = request.timeout;
+        let outcome = tokio::time::timeout(budget, async {
             match injected {
                 Some((env, cwd)) => {
-                    run_tier1_with_env(&entry, &mut checks, &mut reclaim, env, cwd).await
+                    run_tier1_with_env(
+                        &entry,
+                        requested_binding.as_deref(),
+                        &mut checks,
+                        &mut reclaim,
+                        env,
+                        cwd,
+                        budget,
+                    )
+                    .await
                 }
-                None => run_tier1(&entry, &mut checks, &mut reclaim).await,
+                None => {
+                    run_tier1(
+                        &entry,
+                        requested_binding.as_deref(),
+                        &mut checks,
+                        &mut reclaim,
+                        budget,
+                    )
+                    .await
+                }
             }
         })
         .await;
@@ -204,8 +225,10 @@ fn install_host_binary(command: &str, home: &Path) {
 
 async fn run_tier1(
     entry: &str,
+    binding_request: Option<&str>,
     checks: &mut Vec<RealCheckResult>,
     reclaim: &mut Option<ReclaimProofReport>,
+    budget: Duration,
 ) -> Result<RealStatus, Refusal> {
     let temp = TempDir::new().map_err(|_| Refusal::Internal)?;
     let home = temp.path().join("home");
@@ -223,15 +246,27 @@ async fn run_tier1(
         Duration::from_secs(5),
         HashMap::new(),
     );
-    run_tier1_with_env(entry, checks, reclaim, env, temp.path().to_path_buf()).await
+    run_tier1_with_env(
+        entry,
+        binding_request,
+        checks,
+        reclaim,
+        env,
+        temp.path().to_path_buf(),
+        budget,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tier1_with_env(
     entry: &str,
+    binding_request: Option<&str>,
     checks: &mut Vec<RealCheckResult>,
     reclaim: &mut Option<ReclaimProofReport>,
     env: ProbeEnv,
     cwd: PathBuf,
+    probe_budget: Duration,
 ) -> Result<RealStatus, Refusal> {
     let manifest = Discovery::builtin_manifest().map_err(|_| Refusal::InvalidInput)?;
     let selected = manifest.normalize(entry).ok_or(Refusal::InvalidInput)?;
@@ -239,38 +274,8 @@ async fn run_tier1_with_env(
         selected.command.as_deref().unwrap_or(&selected.id),
         &env.home,
     );
-    let profile = if selected.id == "omp" {
-        SessionProfile::PureReasoning
-    } else {
-        SessionProfile::Agentic
-    };
-    let binding = selected
-        .bindings
-        .iter()
-        .find(|binding| binding.profiles.contains(&profile))
-        .ok_or(Refusal::Unsupported)?;
-    let transport = binding.transport.clone();
-    let driver = match &transport {
-        Transport::Acp { .. } => active_acp().ok_or(Refusal::Unsupported)?,
-        Transport::NativeSdk { sdk, .. } => match sdk {
-            agents_hub::Sdk::Codex => active_codex().ok_or(Refusal::Unsupported)?,
-            agents_hub::Sdk::Dsh => active_dsh().ok_or(Refusal::Unsupported)?,
-            agents_hub::Sdk::Claude => {
-                return Err(Refusal::Unsupported);
-            }
-            _ => return Err(Refusal::Unsupported),
-        },
-        Transport::Rpc { protocol, .. } if protocol == "omp-rpc" => {
-            active_omp().ok_or(Refusal::Unsupported)?
-        }
-        Transport::Rpc { protocol, .. } if protocol == "pi-rpc" => {
-            active_pi().ok_or(Refusal::Unsupported)?
-        }
-        Transport::Rpc { .. } | Transport::Headless { .. } => {
-            return Err(Refusal::Unsupported);
-        }
-        _ => return Err(Refusal::Unsupported),
-    };
+    let (binding, profile) = select_request_binding(selected, binding_request)?;
+    let driver = driver_for_transport(&binding.transport)?;
 
     let registry = agents_hub::RuntimeRegistry::new();
     let discovery = Discovery::run(&manifest, &env, &registry).await;
@@ -354,7 +359,7 @@ async fn run_tier1_with_env(
     };
 
     let probe = match tokio::time::timeout(
-        Duration::from_secs(15),
+        probe_budget,
         driver.probe_binding(&runtime, &registry, profile, Some(&binding.id)),
     )
     .await
@@ -414,6 +419,7 @@ async fn run_tier1_with_env(
         None,
         vec![
             format!("driver={:?}", probe.driver),
+            format!("binding={}", binding.id),
             format!("handshake_ms={}", probe.handshake.as_millis()),
             format!("host_auth={}", probe.host_auth.as_str()),
         ],
@@ -425,6 +431,7 @@ async fn run_tier1_with_env(
             &registry,
             SessionOptions::new(cwd)
                 .with_profile(profile)
+                .with_binding(Some(binding.id.clone()))
                 .with_permission_mode(PermissionMode::DenyAll),
         )
         .await
@@ -584,6 +591,102 @@ fn downgrade_for_unclean_reclaim(
     }
 }
 
+fn default_profile_for(entry: &str) -> SessionProfile {
+    if entry == "omp" {
+        SessionProfile::PureReasoning
+    } else {
+        SessionProfile::Agentic
+    }
+}
+
+fn binding_matches_request(binding: &ProfileBinding, requested: &str) -> bool {
+    if binding.id.eq_ignore_ascii_case(requested) {
+        return true;
+    }
+    let normalized = requested.trim().to_ascii_lowercase().replace('_', "-");
+    if binding
+        .id
+        .replace('_', "-")
+        .eq_ignore_ascii_case(&normalized)
+    {
+        return true;
+    }
+    match normalized.as_str() {
+        "acp" => matches!(binding.transport, Transport::Acp { .. }),
+        "native-sdk" => matches!(binding.transport, Transport::NativeSdk { .. }),
+        "omp-rpc" => matches!(
+            &binding.transport,
+            Transport::Rpc { protocol, .. } if protocol == "omp-rpc"
+        ),
+        "pi-rpc" => matches!(
+            &binding.transport,
+            Transport::Rpc { protocol, .. } if protocol == "pi-rpc"
+        ),
+        "omp-structured-shot" | "omp-headless" => matches!(
+            &binding.transport,
+            Transport::Headless { protocol, .. } if protocol == "omp-headless"
+        ),
+        _ => false,
+    }
+}
+
+fn select_request_binding<'a>(
+    selected: &'a Entry,
+    requested: Option<&str>,
+) -> Result<(&'a ProfileBinding, SessionProfile), Refusal> {
+    let default_profile = default_profile_for(&selected.id);
+    if let Some(requested) = requested {
+        let requested = requested.trim();
+        if requested.is_empty() {
+            return Err(Refusal::InvalidInput);
+        }
+        let binding = selected
+            .bindings
+            .iter()
+            .find(|binding| binding_matches_request(binding, requested))
+            .ok_or(Refusal::InvalidInput)?;
+        let profile = if binding.profiles.contains(&default_profile) {
+            default_profile
+        } else {
+            binding
+                .profiles
+                .first()
+                .copied()
+                .ok_or(Refusal::Unsupported)?
+        };
+        return Ok((binding, profile));
+    }
+    let binding = selected
+        .bindings
+        .iter()
+        .find(|binding| binding.profiles.contains(&default_profile))
+        .ok_or(Refusal::Unsupported)?;
+    Ok((binding, default_profile))
+}
+
+fn driver_for_transport(transport: &Transport) -> Result<ActiveDriver, Refusal> {
+    match transport {
+        Transport::Acp { .. } => active_acp().ok_or(Refusal::Unsupported),
+        Transport::NativeSdk { sdk, .. } => match sdk {
+            agents_hub::Sdk::Claude => active_claude().ok_or(Refusal::Unsupported),
+            agents_hub::Sdk::Codex => active_codex().ok_or(Refusal::Unsupported),
+            agents_hub::Sdk::Dsh => active_dsh().ok_or(Refusal::Unsupported),
+            _ => Err(Refusal::Unsupported),
+        },
+        Transport::Rpc { protocol, .. } if protocol == "omp-rpc" => {
+            active_omp().ok_or(Refusal::Unsupported)
+        }
+        Transport::Rpc { protocol, .. } if protocol == "pi-rpc" => {
+            active_pi().ok_or(Refusal::Unsupported)
+        }
+        Transport::Headless { protocol, .. } if protocol == "omp-headless" => {
+            active_omp_structured_shot().ok_or(Refusal::Unsupported)
+        }
+        Transport::Rpc { .. } | Transport::Headless { .. } => Err(Refusal::Unsupported),
+        _ => Err(Refusal::Unsupported),
+    }
+}
+
 #[cfg(feature = "tier2")]
 const TIER2_SUPPORTED: [&str; 3] = ["omp", "codex", "opencode"];
 #[cfg(feature = "tier2")]
@@ -725,6 +828,32 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         );
         return finish_report(entry, RealStatus::Unsupported, checks, None, started);
     }
+    let binding_id = match select_request_binding(selected, request.binding.as_deref()) {
+        Ok((binding, _)) => binding.id.clone(),
+        Err(code) => {
+            let (status, check, message) = if code == Refusal::InvalidInput {
+                (
+                    RealStatus::Fail,
+                    "request",
+                    "request must name a known manifest binding",
+                )
+            } else {
+                (
+                    RealStatus::Unsupported,
+                    "real_turn",
+                    "entry has no binding for its default profile",
+                )
+            };
+            push(
+                &mut checks,
+                check,
+                status,
+                Some(code.as_str()),
+                vec![message.to_owned()],
+            );
+            return finish_report(entry, status, checks, None, started);
+        }
+    };
     let command = selected
         .command
         .as_deref()
@@ -790,6 +919,8 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         "--real".into(),
         "--entry".into(),
         entry.clone().into(),
+        "--binding".into(),
+        binding_id.into(),
         "--tier".into(),
         "tier2".into(),
         "--internal-tier2-child".into(),
@@ -991,6 +1122,32 @@ async fn run_tier2_child(
         );
         return finish_report(entry, RealStatus::Unsupported, checks, reclaim, started);
     }
+    let (binding, profile) = match select_request_binding(selected, request.binding.as_deref()) {
+        Ok(selection) => selection,
+        Err(code) => {
+            let (status, check, message) = if code == Refusal::InvalidInput {
+                (
+                    RealStatus::Fail,
+                    "request",
+                    "request must name a known manifest binding",
+                )
+            } else {
+                (
+                    RealStatus::Unsupported,
+                    "real_turn",
+                    "entry has no binding for its default profile",
+                )
+            };
+            push(
+                &mut checks,
+                check,
+                status,
+                Some(code.as_str()),
+                vec![message.to_owned()],
+            );
+            return finish_report(entry, status, checks, reclaim, started);
+        }
+    };
     let home = dirs.home.clone();
     let probe_env = ProbeEnv::new(
         PathBuf::from("/bin/zsh"),
@@ -1069,20 +1226,26 @@ async fn run_tier2_child(
         vec![
             "clean_batch=true".to_owned(),
             format!("entry={}", selected.id),
+            format!("binding={}", binding.id),
         ],
     );
-    let Some(driver) = tier2_driver_for(&selected.id) else {
-        push(
-            &mut checks,
-            "real_turn",
-            RealStatus::Unsupported,
-            Some("UNSUPPORTED"),
-            vec!["driver_feature=disabled".to_owned()],
-        );
-        return finish_report(entry, RealStatus::Unsupported, checks, reclaim, started);
+    let driver = match driver_for_transport(&binding.transport) {
+        Ok(driver) => driver,
+        Err(_) => {
+            push(
+                &mut checks,
+                "real_turn",
+                RealStatus::Unsupported,
+                Some("UNSUPPORTED"),
+                vec!["driver_feature=disabled".to_owned()],
+            );
+            return finish_report(entry, RealStatus::Unsupported, checks, reclaim, started);
+        }
     };
     let positive = match run_positive_phase(
         &selected.id,
+        &binding.id,
+        profile,
         &driver,
         &runtime,
         &registry,
@@ -1133,6 +1296,8 @@ async fn run_tier2_child(
     reclaim = None;
     let cancel = match run_cancel_phase(
         &selected.id,
+        &binding.id,
+        profile,
         &driver,
         &runtime,
         &registry,
@@ -1357,6 +1522,19 @@ fn set_private_dir(path: &Path) -> Result<(), Refusal> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+#[cfg(feature = "tier2")]
+fn ensure_private_dir(path: &Path) -> Result<(), Refusal> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => set_private_dir(path),
+        Ok(_) => Err(Refusal::InvalidInput),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path).map_err(|_| Refusal::Internal)?;
+            set_private_dir(path)
+        }
+        Err(_) => Err(Refusal::Internal),
+    }
 }
 
 #[cfg(feature = "tier2")]
@@ -1594,7 +1772,21 @@ fn configure_loopback(
             });
             write_private_file(&dir.join("opencode.json"), &config.to_string(), state)
         }
-        "omp" => Ok(()),
+        "omp" => {
+            let quoted_base = serde_json::to_string(base_url).map_err(|_| Refusal::Internal)?;
+            let models = format!(
+                "providers:\n  \"loopback\":\n    baseUrl: {quoted_base}\n    api: \"openai-completions\"\n    auth: none\n    serverSideFallback: false\n    models:\n      - id: \"loopback-model\"\n        name: \"loopback-model\"\n        api: \"openai-completions\"\n        reasoning: false\n        input: [text]\n        contextWindow: 8192\n        maxTokens: 256\n        cost:\n          input: 0\n          output: 0\n          cacheRead: 0\n          cacheWrite: 0\n"
+            );
+            let config = format!(
+                "modelRoles:\n  default: \"loopback/loopback-model\"\nenabledModels:\n  - \"loopback/loopback-model\"\nretry:\n  modelFallback: false\n  fallbackOn: any\nproviders:\n  \"loopback\":\n    serverSideFallback: false\n    api: \"openai-completions\"\n    baseUrl: {quoted_base}\n    model: \"loopback-model\"\nadvisor:\n  enabled: false\nmagicKeywords:\n  enabled: false\nmodels:\n  offline: true\n  noJudge: true\n  noSpotlight: true\nupdate:\n  auto: false\ntelemetry:\n  otlpExportEnabled: false\n"
+            );
+            let omp_dir = dirs.home.join(".omp");
+            let dir = omp_dir.join("agent");
+            ensure_private_dir(&omp_dir)?;
+            ensure_private_dir(&dir)?;
+            write_private_file(&dir.join("models.yml"), &models, state)?;
+            write_private_file(&dir.join("config.yml"), &config, state)
+        }
         _ => Err(Refusal::Unsupported),
     }
 }
@@ -1679,44 +1871,44 @@ fn expected_loopback_path(entry: &str) -> &'static str {
 }
 
 #[cfg(feature = "tier2")]
-fn turn_request(entry: &str, base_url: &str) -> Result<TurnRequest, Refusal> {
-    if entry == "omp" {
-        let destination = Destination::new(
-            "loopback".to_owned(),
-            "loopback-model".to_owned(),
-            "openai-completions".to_owned(),
-            base_url.to_owned(),
-        );
-        PureReasoning::new(
-            destination,
-            r#"{"ok":true,"at":"@safe"}"#.to_owned(),
+fn turn_request(profile: SessionProfile, base_url: &str) -> Result<TurnRequest, Refusal> {
+    match profile {
+        SessionProfile::PureReasoning => {
+            let destination = Destination::new(
+                "loopback".to_owned(),
+                "loopback-model".to_owned(),
+                "openai-completions".to_owned(),
+                base_url.to_owned(),
+            );
+            PureReasoning::new(
+                destination,
+                r#"{"ok":true,"at":"@safe"}"#.to_owned(),
+                serde_json::json!({"type": "object"}),
+            )
+            .map(TurnRequest::PureReasoning)
+            .map_err(|error| error.code)
+        }
+        SessionProfile::StructuredShot => Ok(TurnRequest::StructuredShot(StructuredShotTask::new(
+            "Reply with the word loopback".to_owned(),
             serde_json::json!({"type": "object"}),
-        )
-        .map(TurnRequest::PureReasoning)
-        .map_err(|error| error.code)
-    } else {
-        Ok(TurnRequest::Agentic {
+        ))),
+        _ => Ok(TurnRequest::Agentic {
             prompt: "Reply with the word loopback".to_owned(),
-        })
+        }),
     }
 }
 
 #[cfg(feature = "tier2")]
-fn tier2_driver_for(entry: &str) -> Option<ActiveDriver> {
-    match entry {
-        "omp" => {
-            #[cfg(feature = "omp-rpc")]
-            {
-                Some(ActiveDriver::OmpRpc(agents_hub::OmpRpcDriver::new()))
-            }
-            #[cfg(not(feature = "omp-rpc"))]
-            {
-                None
-            }
-        }
-        "codex" => active_codex(),
-        "opencode" => active_acp(),
-        _ => None,
+fn session_options(cwd: &Path, profile: SessionProfile, binding_id: &str) -> SessionOptions {
+    let options = SessionOptions::new(cwd.to_path_buf())
+        .with_profile(profile)
+        .with_binding(Some(binding_id.to_owned()));
+    if matches!(profile, SessionProfile::StructuredShot) {
+        options.with_model(Some(
+            ModelSelection::new("loopback-model").with_provider(Some("loopback".to_owned())),
+        ))
+    } else {
+        options
     }
 }
 
@@ -1742,7 +1934,6 @@ fn proof_evidence(proof: &ReclaimProofReport) -> Vec<String> {
     let cleanup = match proof.cleanup {
         crate::CleanupReport::Done => "done",
         crate::CleanupReport::Failed => "failed",
-        crate::CleanupReport::Skipped => "skipped",
         crate::CleanupReport::NotNeeded => "not_needed",
     };
     vec![
@@ -1756,6 +1947,8 @@ fn proof_evidence(proof: &ReclaimProofReport) -> Vec<String> {
 #[allow(clippy::too_many_arguments)]
 async fn run_positive_phase(
     entry: &str,
+    binding_id: &str,
+    profile: SessionProfile,
     driver: &ActiveDriver,
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
@@ -1789,13 +1982,7 @@ async fn run_positive_phase(
         driver.open(
             runtime,
             registry,
-            SessionOptions::new(cwd.to_path_buf())
-                .with_profile(if entry == "omp" {
-                    SessionProfile::PureReasoning
-                } else {
-                    SessionProfile::Agentic
-                })
-                .with_permission_mode(PermissionMode::DenyAll),
+            session_options(cwd, profile, binding_id).with_permission_mode(PermissionMode::DenyAll),
         ),
     )
     .await
@@ -1820,7 +2007,7 @@ async fn run_positive_phase(
             ));
         }
     };
-    let request = match turn_request(entry, &server.base_url()) {
+    let request = match turn_request(profile, &server.base_url()) {
         Ok(request) => request,
         Err(code) => {
             let _ = tokio::time::timeout(Duration::from_secs(15), session.close()).await;
@@ -1929,6 +2116,8 @@ fn open_failure_status(code: Refusal) -> RealStatus {
 #[allow(clippy::too_many_arguments)]
 async fn run_cancel_phase(
     entry: &str,
+    binding_id: &str,
+    profile: SessionProfile,
     driver: &ActiveDriver,
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
@@ -1971,13 +2160,7 @@ async fn run_cancel_phase(
         driver.open(
             runtime,
             registry,
-            SessionOptions::new(cwd.to_path_buf())
-                .with_profile(if entry == "omp" {
-                    SessionProfile::PureReasoning
-                } else {
-                    SessionProfile::Agentic
-                })
-                .with_permission_mode(PermissionMode::DenyAll),
+            session_options(cwd, profile, binding_id).with_permission_mode(PermissionMode::DenyAll),
         ),
     )
     .await
@@ -2002,7 +2185,7 @@ async fn run_cancel_phase(
             ));
         }
     };
-    let request = match turn_request(entry, &server.base_url()) {
+    let request = match turn_request(profile, &server.base_url()) {
         Ok(request) => request,
         Err(code) => {
             let _ = tokio::time::timeout(Duration::from_secs(15), session.close()).await;
@@ -2020,11 +2203,12 @@ async fn run_cancel_phase(
     let mut turn_sink = recorder.clone();
     let mut turn_task =
         tokio::spawn(async move { turn_session.turn(request, &mut turn_sink).await });
+    let expected_path = expected_loopback_path(entry);
     let wait_request =
-        tokio::time::timeout(Duration::from_secs(15), server.wait_for_requests(1)).await;
+        wait_for_generation_request(&server, expected_path, Duration::from_secs(15)).await;
     let mut cancel_us = 0u128;
     let mut cancel_failure = None;
-    if wait_request.is_err() {
+    if !wait_request {
         cancel_failure = Some(PhaseFailure::new(
             RealStatus::Unverified,
             "TIMEOUT",
@@ -2081,7 +2265,12 @@ async fn run_cancel_phase(
         None
     };
     let close = tokio::time::timeout(Duration::from_secs(15), session.close()).await;
-    let requests = server.requests().get().len();
+    let requests = server
+        .requests()
+        .get()
+        .iter()
+        .filter(|request| request.path == expected_path)
+        .count();
     server.shutdown().await;
     let proof = match close {
         Ok(Ok(proof)) => ReclaimProofReport::project(&proof),
@@ -2125,7 +2314,7 @@ async fn run_cancel_phase(
     let (cancelled, stop) = match turn_result {
         Ok(outcome) if outcome.stop == StopReason::Cancelled => (true, "cancelled"),
         Ok(_) => (false, "unexpected_stop"),
-        Err(error) if entry == "omp" && error.code == Refusal::Cancelled => (true, "cancelled"),
+        Err(error) if error.code == Refusal::Cancelled => (true, "cancelled"),
         Err(_) => (false, "refused"),
     };
     if !cancelled || requests == 0 {
@@ -2146,6 +2335,29 @@ async fn run_cancel_phase(
         requests,
         stop,
     })
+}
+
+#[cfg(feature = "tier2")]
+async fn wait_for_generation_request(
+    server: &LoopbackServer,
+    expected_path: &str,
+    budget: Duration,
+) -> bool {
+    tokio::time::timeout(budget, async {
+        loop {
+            let log = server.requests();
+            if log
+                .get()
+                .iter()
+                .any(|request| request.path == expected_path)
+            {
+                return;
+            }
+            server.wait_for_requests(log.get().len() + 1).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 fn push(
@@ -2228,6 +2440,16 @@ fn active_acp() -> Option<ActiveDriver> {
     None
 }
 
+#[cfg(feature = "claude")]
+fn active_claude() -> Option<ActiveDriver> {
+    Some(ActiveDriver::Claude(agents_hub::ClaudeDriver))
+}
+
+#[cfg(not(feature = "claude"))]
+fn active_claude() -> Option<ActiveDriver> {
+    None
+}
+
 #[cfg(feature = "codex")]
 fn active_codex() -> Option<ActiveDriver> {
     Some(ActiveDriver::Codex(agents_hub::CodexDriver))
@@ -2265,6 +2487,18 @@ fn active_omp() -> Option<ActiveDriver> {
     None
 }
 
+#[cfg(feature = "omp-structured-shot")]
+fn active_omp_structured_shot() -> Option<ActiveDriver> {
+    Some(ActiveDriver::OmpStructuredShot(
+        agents_hub::OmpStructuredShotDriver::new(),
+    ))
+}
+
+#[cfg(not(feature = "omp-structured-shot"))]
+fn active_omp_structured_shot() -> Option<ActiveDriver> {
+    None
+}
+
 #[cfg(feature = "pi-rpc")]
 fn active_pi() -> Option<ActiveDriver> {
     Some(ActiveDriver::PiRpc(agents_hub::PiRpcDriver::new()))
@@ -2287,9 +2521,140 @@ mod tests {
     fn request(entry: &str, tier: ConformanceTier) -> RealConformanceRequest {
         RealConformanceRequest {
             entry: entry.to_owned(),
+            binding: None,
             tier,
             timeout: Duration::from_secs(30),
         }
+    }
+
+    #[test]
+    fn binding_selection_preserves_defaults_and_selects_omp_and_dsh_bindings() {
+        let manifest = Discovery::builtin_manifest().expect("manifest");
+        let omp = manifest.normalize("omp").expect("omp entry");
+        let (binding, profile) = select_request_binding(omp, None).expect("omp default");
+        assert_eq!(binding.id, "pure_reasoning");
+        assert_eq!(profile, SessionProfile::PureReasoning);
+        for (requested, expected_id, expected_profile) in [
+            ("acp", "acp", SessionProfile::Agentic),
+            ("omp-rpc", "pure_reasoning", SessionProfile::PureReasoning),
+            (
+                "pure_reasoning",
+                "pure_reasoning",
+                SessionProfile::PureReasoning,
+            ),
+            (
+                "omp-structured-shot",
+                "structured_shot",
+                SessionProfile::StructuredShot,
+            ),
+            (
+                "structured_shot",
+                "structured_shot",
+                SessionProfile::StructuredShot,
+            ),
+        ] {
+            let (binding, profile) =
+                select_request_binding(omp, Some(requested)).expect("omp binding");
+            assert_eq!(binding.id, expected_id, "{requested}");
+            assert_eq!(profile, expected_profile, "{requested}");
+        }
+        assert_eq!(
+            select_request_binding(omp, Some("missing")).unwrap_err(),
+            Refusal::InvalidInput
+        );
+        assert_eq!(
+            select_request_binding(omp, Some("  ")).unwrap_err(),
+            Refusal::InvalidInput
+        );
+
+        let dsh = manifest.normalize("dsh").expect("dsh entry");
+        let (binding, profile) = select_request_binding(dsh, None).expect("dsh default");
+        assert_eq!(binding.id, "agentic");
+        assert_eq!(profile, SessionProfile::Agentic);
+        for (requested, expected_id) in [
+            ("native_sdk", "agentic"),
+            ("native-sdk", "agentic"),
+            ("agentic", "agentic"),
+            ("acp", "acp"),
+        ] {
+            let (binding, profile) =
+                select_request_binding(dsh, Some(requested)).expect("dsh binding");
+            assert_eq!(binding.id, expected_id, "{requested}");
+            assert_eq!(profile, SessionProfile::Agentic, "{requested}");
+        }
+        assert_eq!(
+            select_request_binding(dsh, Some("missing")).unwrap_err(),
+            Refusal::InvalidInput
+        );
+    }
+
+    #[test]
+    fn driver_selection_uses_claude_and_omp_headless_drivers_honestly() {
+        let claude = Transport::NativeSdk {
+            sdk: agents_hub::Sdk::Claude,
+            args: Vec::new(),
+        };
+        #[cfg(feature = "claude")]
+        assert!(driver_for_transport(&claude).is_ok());
+        #[cfg(not(feature = "claude"))]
+        assert_eq!(
+            driver_for_transport(&claude).err(),
+            Some(Refusal::Unsupported)
+        );
+
+        let headless = Transport::Headless {
+            protocol: "omp-headless".to_owned(),
+            args: Vec::new(),
+        };
+        #[cfg(feature = "omp-structured-shot")]
+        {
+            let driver = driver_for_transport(&headless).expect("omp headless driver");
+            assert!(
+                driver
+                    .supported_profiles()
+                    .contains(&SessionProfile::StructuredShot)
+            );
+        }
+        #[cfg(not(feature = "omp-structured-shot"))]
+        assert_eq!(
+            driver_for_transport(&headless).err(),
+            Some(Refusal::Unsupported)
+        );
+
+        for transport in [
+            Transport::Rpc {
+                protocol: "unknown-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            Transport::Headless {
+                protocol: "unknown-headless".to_owned(),
+                args: Vec::new(),
+            },
+        ] {
+            assert_eq!(
+                driver_for_transport(&transport).err(),
+                Some(Refusal::Unsupported)
+            );
+        }
+    }
+
+    #[cfg(feature = "tier2")]
+    #[test]
+    fn turn_request_follows_selected_profile() {
+        let base_url = "http://127.0.0.1:9/v1";
+        assert!(matches!(
+            turn_request(SessionProfile::PureReasoning, base_url).expect("pure turn request"),
+            TurnRequest::PureReasoning(_)
+        ));
+        assert!(matches!(
+            turn_request(SessionProfile::Agentic, base_url).expect("agentic turn request"),
+            TurnRequest::Agentic { .. }
+        ));
+        assert!(matches!(
+            turn_request(SessionProfile::StructuredShot, base_url)
+                .expect("structured shot turn request"),
+            TurnRequest::StructuredShot(_)
+        ));
     }
 
     #[tokio::test]
@@ -2814,6 +3179,7 @@ mod tests {
                 "opencode",
                 dirs.xdg_config_home.join("opencode/opencode.json"),
             ),
+            ("omp", dirs.home.join(".omp/agent/models.yml")),
         ] {
             configure_loopback(entry, "http://127.0.0.1:9/v1", &dirs, &mut state).unwrap();
             assert!(
@@ -2855,6 +3221,64 @@ mod tests {
     }
 
     #[cfg(feature = "tier2")]
+    #[test]
+    fn omp_loopback_config_writes_private_models_and_default_model() {
+        let root = tempfile::Builder::new()
+            .prefix("agents-hub-tier2-")
+            .tempdir()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let env_paths = make_private_tree(root.path());
+        let dirs = validate_private_root_paths(root.path(), &env_paths).unwrap();
+        let mut state = PrivateConfigState::default();
+        let models_path = dirs.home.join(".omp/agent/models.yml");
+        let config_path = dirs.home.join(".omp/agent/config.yml");
+        configure_loopback("omp", "http://127.0.0.1:9/v1", &dirs, &mut state).unwrap();
+        assert_eq!(state.created.len(), 2);
+        let models = fs::read_to_string(&models_path).unwrap();
+        assert!(
+            models.contains("baseUrl: \"http://127.0.0.1:9/v1\""),
+            "{models}"
+        );
+        assert!(models.contains("api: \"openai-completions\""), "{models}");
+        assert!(models.contains("auth: none"), "{models}");
+        assert!(models.contains("id: \"loopback-model\""), "{models}");
+        assert!(models.contains("serverSideFallback: false"), "{models}");
+        assert!(!models.to_ascii_lowercase().contains("api_key"), "{models}");
+        let config = fs::read_to_string(&config_path).unwrap();
+        assert!(
+            config.contains("default: \"loopback/loopback-model\""),
+            "{config}"
+        );
+        assert!(config.contains("modelFallback: false"), "{config}");
+        assert!(config.contains("offline: true"), "{config}");
+        assert!(!config.to_ascii_lowercase().contains("api_key"), "{config}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for path in [&models_path, &config_path] {
+                assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+            }
+            for dir in [dirs.home.join(".omp"), dirs.home.join(".omp/agent")] {
+                assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
+            }
+        }
+        configure_loopback("omp", "http://127.0.0.1:10/v1", &dirs, &mut state).unwrap();
+        let rewritten = fs::read_to_string(&models_path).unwrap();
+        assert!(rewritten.contains("baseUrl: \"http://127.0.0.1:10/v1\""));
+        assert!(
+            fs::read_to_string(&config_path)
+                .unwrap()
+                .contains("baseUrl: \"http://127.0.0.1:10/v1\"")
+        );
+        assert_eq!(state.created.len(), 2);
+    }
+
+    #[cfg(feature = "tier2")]
     #[tokio::test]
     async fn env_marker_cannot_bypass_tier2_internal_root_validation() {
         unsafe {
@@ -2882,5 +3306,53 @@ mod tests {
         unsafe {
             std::env::remove_var("AGENTS_HUB_CONFORMANCE_TIER2_CHILD");
         }
+    }
+
+    #[cfg(feature = "tier2")]
+    async fn send_loopback_request(
+        port: u16,
+        method: &'static str,
+        path: &'static str,
+        body: &'static str,
+    ) {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).expect("write request");
+            let mut response = [0_u8; 1024];
+            let _ = stream.read(&mut response);
+        })
+        .await
+        .expect("loopback request task");
+    }
+
+    #[cfg(feature = "tier2")]
+    #[tokio::test]
+    async fn cancel_wait_tracks_generation_request_not_startup_probes() {
+        let server = LoopbackServer::bind().await.expect("loopback server");
+        let port = server.port();
+        send_loopback_request(port, "GET", "/v1/models", "").await;
+        assert!(
+            !wait_for_generation_request(
+                &server,
+                "/v1/chat/completions",
+                Duration::from_millis(200)
+            )
+            .await,
+            "startup probe satisfied the generation wait"
+        );
+        let sender = tokio::spawn(async move {
+            send_loopback_request(port, "POST", "/v1/chat/completions", "{}").await;
+        });
+        assert!(
+            wait_for_generation_request(&server, "/v1/chat/completions", Duration::from_secs(2))
+                .await
+        );
+        sender.await.expect("chat sender");
+        server.shutdown().await;
     }
 }

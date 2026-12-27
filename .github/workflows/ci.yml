@@ -632,8 +632,9 @@ jobs:
       # CARGO_PROFILE_TEST_DEBUG=0); none of its UI/contract tests assert
       # release-only behavior, and avoiding --release trims cold/incremental
       # compile overhead. The workbench leg also type-checks (`nsh check`) and
-      # checks its derived design fixture; the examples only type-check. One
-      # command per consumer avoids paying for a second full build.
+      # checks its derived design fixture; both examples run their lifecycle
+      # tests with `nsh test`. One command per consumer avoids paying for a
+      # second full build.
       matrix:
         include:
           - consumer: apps/workbench
@@ -642,12 +643,12 @@ jobs:
             command: nsh test
           - consumer: examples/mind-viewer-pure-reasoning
             slug: mind-viewer-pure-reasoning
-            mode: check
-            command: nsh check
+            mode: test
+            command: nsh test
           - consumer: examples/mstar-factory-desktop
             slug: mstar-factory-desktop
-            mode: check
-            command: nsh check
+            mode: test
+            command: nsh test
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
