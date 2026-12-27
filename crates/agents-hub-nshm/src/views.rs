@@ -1258,10 +1258,14 @@ pub struct ContractView {
     pub cwd: Option<String>,
     /// One-turn wall-clock bound in milliseconds.
     pub timeout_ms: Option<u64>,
+    /// Optional wall-clock bound in milliseconds for one interactive approval callback; independent of `timeout_ms` and absent means 300 seconds.
+    pub approval_timeout_ms: Option<u64>,
     /// Optional model override for an agentic or structured-shot session.
     pub model: Option<ModelSelectionView>,
     /// Optional token identifying a prior session to resume.
     pub resume: Option<String>,
+    /// Opts into a persistent driver session so `resumeToken()` can be reused; agentic sessions only.
+    pub persist_session: Option<bool>,
     /// MCP servers requested for an agentic session.
     pub mcp_servers: Option<Vec<McpServerView>>,
     /// Sandbox policy requested for an agentic session; absent means host default.
@@ -1284,8 +1288,10 @@ impl ContractView {
             permission_mode: None,
             cwd: None,
             timeout_ms: None,
+            approval_timeout_ms: None,
             model: None,
             resume: None,
+            persist_session: None,
             mcp_servers: None,
             sandbox_policy: None,
             instructions: None,
@@ -1329,6 +1335,13 @@ impl ContractView {
         self
     }
 
+    /// Replaces the optional approval callback timeout in milliseconds.
+    #[must_use]
+    pub fn with_approval_timeout_ms(mut self, approval_timeout_ms: Option<u64>) -> Self {
+        self.approval_timeout_ms = approval_timeout_ms;
+        self
+    }
+
     /// Replaces the optional model selection.
     #[must_use]
     pub fn with_model(mut self, model: Option<ModelSelectionView>) -> Self {
@@ -1340,6 +1353,13 @@ impl ContractView {
     #[must_use]
     pub fn with_resume(mut self, resume: Option<String>) -> Self {
         self.resume = resume;
+        self
+    }
+
+    /// Opts into a persistent driver session.
+    #[must_use]
+    pub fn with_persist_session(mut self, persist_session: Option<bool>) -> Self {
+        self.persist_session = persist_session;
         self
     }
 

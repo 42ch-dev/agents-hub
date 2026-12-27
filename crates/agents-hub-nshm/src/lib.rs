@@ -510,7 +510,12 @@ impl AgentsHub {
         }
         let profile_name = contract.profile;
         let opened = open_core_session(&this, runtime, contract).await?;
-        Ok(Session::new(opened.session, profile_name, opened.approval))
+        Ok(Session::new(
+            opened.session,
+            profile_name,
+            opened.approval,
+            opened.turn_timeout,
+        ))
     }
 
     /// Opens a session, runs one turn streaming sanitized frames, and always closes the session.
@@ -536,6 +541,7 @@ impl AgentsHub {
         let profile_name = contract.profile;
         let opened = open_core_session(&this, runtime, contract).await?;
         let approval = opened.approval;
+        let turn_timeout = opened.turn_timeout;
         let session: Arc<dyn agents_hub::Session> = Arc::from(opened.session);
         let request = match Session::prepare_turn(&session, profile_name, request).await {
             Ok(request) => request,
@@ -554,6 +560,7 @@ impl AgentsHub {
             on_frame.as_ref(),
             on_approval.as_ref(),
             approval.as_deref(),
+            turn_timeout,
         )
         .await;
         let close_result = close_session(session).await;
@@ -616,6 +623,7 @@ fn probe_view(
 struct OpenedSession {
     session: Box<dyn agents_hub::Session>,
     approval: Option<Arc<ApprovalBridge>>,
+    turn_timeout: Option<Duration>,
 }
 
 async fn open_core_session(
@@ -638,19 +646,36 @@ async fn open_core_session(
         .map_err(refusal_to_js_error)?;
     let profile: agents_hub::SessionProfile = contract.profile.into();
     let timeout = contract.timeout_ms.map(Duration::from_millis);
+    let approval_timeout = match contract.approval_timeout_ms {
+        Some(milliseconds) => {
+            let duration = Duration::from_millis(milliseconds);
+            if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
+                return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
+            }
+            duration
+        }
+        None => DEFAULT_APPROVAL_TIMEOUT,
+    };
     let permission_mode = contract
         .permission_mode
         .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
     let interactive = contract.permission_mode == Some(PermissionMode::Interactive);
-    let approval = interactive.then(|| {
-        Arc::new(ApprovalBridge::new(
-            timeout.unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
-        ))
-    });
+    if interactive
+        && let Some(timeout) = timeout
+        && (timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none())
+    {
+        return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
+    }
+    let approval = interactive.then(|| Arc::new(ApprovalBridge::new(approval_timeout)));
     let approval_handler: Option<Arc<dyn agents_hub::ApprovalHandler>> = approval
         .as_ref()
         .map(|bridge| Arc::clone(bridge) as Arc<dyn agents_hub::ApprovalHandler>);
+    // Interactive turns pause the wall-clock bound while an approval is pending,
+    // so the kernel turn bound applies only to non-interactive sessions.
+    let turn_timeout = if interactive { timeout } else { None };
+    let kernel_timeout = if interactive { None } else { timeout };
     let resume = contract.resume;
+    let persist_session = contract.persist_session.unwrap_or(false);
     let mcp_servers: Vec<agents_hub::McpServer> = contract
         .mcp_servers
         .map(|servers| servers.into_iter().map(Into::into).collect())
@@ -677,9 +702,10 @@ async fn open_core_session(
                 .with_instructions(instructions)
                 .with_max_turns(max_turns)
                 .with_env(env)
-                .with_timeout(timeout)
+                .with_timeout(kernel_timeout)
                 .with_model(model)
                 .with_resume(resume)
+                .with_persist_session(persist_session)
                 .with_mcp_servers(mcp_servers)
                 .with_approval_handler(approval_handler),
         )
@@ -688,7 +714,11 @@ async fn open_core_session(
     .await
     .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
     .map_err(refusal_with_driver_hint)?;
-    Ok(OpenedSession { session, approval })
+    Ok(OpenedSession {
+        session,
+        approval,
+        turn_timeout,
+    })
 }
 
 fn refusal_with_driver_hint(refused: agents_hub::Refused) -> JsError {
@@ -835,6 +865,7 @@ mod tests {
         Instance::new(Session::new(
             Box::new(StubSession { state }),
             SessionProfileView::Agentic,
+            None,
             None,
         ))
     }
@@ -1927,6 +1958,8 @@ mod tests {
             instructions: None,
             max_turns: None,
             env: None,
+            approval_timeout_ms: None,
+            persist_session: None,
         }
     }
 
@@ -2189,6 +2222,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2217,6 +2252,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2253,6 +2290,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2279,6 +2318,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2317,6 +2358,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2431,6 +2474,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2458,6 +2503,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2503,6 +2550,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2581,6 +2630,8 @@ mod tests {
             instructions: None,
             max_turns: None,
             env: None,
+            approval_timeout_ms: None,
+            persist_session: None,
         };
         let error = match AgentsHub::open_session(
             instance.clone(),
@@ -2795,6 +2846,8 @@ mod tests {
                     instructions: None,
                     max_turns: None,
                     env: None,
+                    approval_timeout_ms: None,
+                    persist_session: None,
                 },
             )
             .await
@@ -2948,6 +3001,8 @@ done
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await

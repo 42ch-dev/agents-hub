@@ -2096,6 +2096,11 @@ const PAIRS: &[Pair] = &[
             ),
             field!(
                 agents_hub_nshm::ContractView,
+                approval_timeout_ms,
+                "approvalTimeoutMs?: number | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
                 model,
                 "model?: ModelSelectionView | null"
             ),
@@ -2103,6 +2108,11 @@ const PAIRS: &[Pair] = &[
                 agents_hub_nshm::ContractView,
                 resume,
                 "resume?: string | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
+                persist_session,
+                "persistSession?: boolean | null"
             ),
             field!(
                 agents_hub_nshm::ContractView,
@@ -3632,8 +3642,10 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<agents_hub_nshm::PermissionMode> = &view.permission_mode;
         let _: &Option<String> = &view.cwd;
         let _: &Option<u64> = &view.timeout_ms;
+        let _: &Option<u64> = &view.approval_timeout_ms;
         let _: &Option<agents_hub_nshm::ModelSelectionView> = &view.model;
         let _: &Option<String> = &view.resume;
+        let _: &Option<bool> = &view.persist_session;
         let _: &Option<Vec<agents_hub_nshm::McpServerView>> = &view.mcp_servers;
         let _: &Option<agents_hub_nshm::SandboxPolicyView> = &view.sandbox_policy;
         let _: &Option<String> = &view.instructions;

@@ -30,6 +30,18 @@ fn approval_unavailable() -> Refused {
     Refused::new(Refusal::Cancelled, "approval callback unavailable")
 }
 
+fn approval_callback_failed(detail: &str) -> Refused {
+    let detail: String = detail
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(160)
+        .collect();
+    Refused::new(
+        Refusal::Internal,
+        format!("approval callback failed: {detail}"),
+    )
+}
+
 struct ApprovalJob {
     request: ApprovalRequestView,
     reply: oneshot::Sender<Result<ApprovalDecision, Refused>>,
@@ -187,7 +199,9 @@ pub(crate) async fn stream_turn(
     on_frame: Option<&Callback<FrameView, ()>>,
     on_approval: Option<&Callback<ApprovalRequestView, ApprovalAnswer>>,
     approval: Option<&ApprovalBridge>,
+    turn_timeout: Option<Duration>,
 ) -> Result<TurnOutcomeView, JsError> {
+    let cancel_session = Arc::clone(&session);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let task = BackgroundTask::spawn(async move {
         let mut sink = JsFrameSink {
@@ -205,10 +219,18 @@ pub(crate) async fn stream_turn(
         }
         _ => (None, None),
     };
-    pump_frames(task, &mut receiver, on_frame, on_approval, approval_rx)
-        .await
-        .map(TurnOutcomeView::from)
-        .map_err(refusal_to_js_error)
+    pump_frames(
+        task,
+        &mut receiver,
+        on_frame,
+        on_approval,
+        approval_rx,
+        cancel_session,
+        turn_timeout,
+    )
+    .await
+    .map(TurnOutcomeView::from)
+    .map_err(refusal_to_js_error)
 }
 
 async fn pump_frames<T>(
@@ -217,8 +239,13 @@ async fn pump_frames<T>(
     on_frame: Option<&Callback<FrameView, ()>>,
     on_approval: Option<&Callback<ApprovalRequestView, ApprovalAnswer>>,
     mut approval_rx: Option<mpsc::UnboundedReceiver<ApprovalJob>>,
+    session: Arc<dyn DriverSession>,
+    turn_timeout: Option<Duration>,
 ) -> Result<T, Refused> {
     let mut pending: Vec<PendingApproval> = Vec::new();
+    let mut deadline =
+        turn_timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
+    let mut paused_at: Option<tokio::time::Instant> = None;
     let result = loop {
         tokio::select! {
             biased;
@@ -249,6 +276,9 @@ async fn pump_frames<T>(
             }, if approval_rx.is_some() => match job {
                 Some(job) => match on_approval {
                     Some(callback) => {
+                        if pending.is_empty() && paused_at.is_none() {
+                            paused_at = Some(tokio::time::Instant::now());
+                        }
                         let answer = callback.call_async(job.request);
                         pending.push(PendingApproval {
                             answer,
@@ -265,9 +295,21 @@ async fn pump_frames<T>(
                 let (result, reply) = done;
                 let decision = match result {
                     Ok(answer) => Ok(ApprovalDecision::from(answer.0)),
-                    Err(_) => Err(approval_unavailable()),
+                    Err(detail) => Err(approval_callback_failed(&detail)),
                 };
                 let _ = reply.send(decision);
+                if pending.is_empty()
+                    && let (Some(deadline), Some(paused)) = (deadline.as_mut(), paused_at.take())
+                {
+                    *deadline += paused.elapsed();
+                }
+            }
+            _ = tokio::time::sleep_until(
+                deadline.unwrap_or_else(tokio::time::Instant::now)
+            ), if deadline.is_some() && pending.is_empty() => {
+                let _ = tokio::time::timeout(Duration::from_secs(5), session.cancel()).await;
+                break Err(Refused::from(Refusal::Timeout)
+                    .with_prompt_dispatched(session.prompt_dispatched()));
             }
         }
     };
@@ -290,6 +332,8 @@ pub struct Session {
     profile: SessionProfileView,
     cancel: Arc<AsyncMutex<Option<CancelState>>>,
     approval: Option<Arc<ApprovalBridge>>,
+    turn_gate: Arc<AsyncMutex<()>>,
+    turn_timeout: Option<Duration>,
 }
 
 impl Session {
@@ -297,12 +341,15 @@ impl Session {
         session: Box<dyn DriverSession>,
         profile: SessionProfileView,
         approval: Option<Arc<ApprovalBridge>>,
+        turn_timeout: Option<Duration>,
     ) -> Self {
         Self {
             session: Arc::from(session),
             profile,
             cancel: Arc::new(AsyncMutex::new(None)),
             approval,
+            turn_gate: Arc::new(AsyncMutex::new(())),
+            turn_timeout,
         }
     }
 
@@ -416,8 +463,19 @@ impl Session {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let (session, profile, approval) =
-            this.with(|value| (value.session.clone(), value.profile, value.approval.clone()));
+        let (session, profile, approval, turn_gate, turn_timeout) = this.with(|value| {
+            (
+                value.session.clone(),
+                value.profile,
+                value.approval.clone(),
+                value.turn_gate.clone(),
+                value.turn_timeout,
+            )
+        });
+        let _turn = turn_gate.lock().await;
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
         let request = Self::prepare_turn(&session, profile, request).await?;
         stream_turn(
             session,
@@ -425,6 +483,7 @@ impl Session {
             on_frame.as_ref(),
             on_approval.as_ref(),
             approval.as_deref(),
+            turn_timeout,
         )
         .await
     }
@@ -798,8 +857,75 @@ mod tests {
             tokio::task::yield_now().await;
             Ok::<_, Refused>(7_u32)
         });
-        let outcome = pump_frames(task, &mut receiver, None, None, None).await;
+        let outcome = pump_frames(
+            task,
+            &mut receiver,
+            None,
+            None,
+            None,
+            Arc::new(ZombieDriver),
+            None,
+        )
+        .await;
         assert_eq!(outcome.expect("turn outcome"), 7);
+    }
+
+    struct HangingDriver {
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl DriverSession for HangingDriver {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            std::future::pending().await
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            self.cancelled.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_timeout_cancels_and_refuses_interactive_turn() {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver = Arc::new(HangingDriver {
+            cancelled: Arc::clone(&cancelled),
+        }) as Arc<dyn DriverSession>;
+        let error = stream_turn(
+            driver,
+            TurnRequest::Agentic {
+                prompt: "hang".to_owned(),
+            },
+            None,
+            None,
+            None,
+            Some(Duration::from_millis(20)),
+        )
+        .await
+        .expect_err("bounded interactive turn must time out");
+        assert_eq!(error.code(), Some("TIMEOUT"));
+        assert!(cancelled.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -807,6 +933,7 @@ mod tests {
         let instance = Instance::new(Session::new(
             Box::new(ZombieDriver),
             SessionProfileView::Agentic,
+            None,
             None,
         ));
         let proof = Session::close(instance.clone())
@@ -838,6 +965,7 @@ mod tests {
                         ),
                     }),
                     SessionProfileView::Agentic,
+                    None,
                     None,
                 ));
                 let close_instance = instance.clone();

@@ -299,11 +299,15 @@ fn session_options_and_structured_shot_views_parse_strictly() {
             "profile": "structured_shot",
             "cwd": "/tmp/session",
             "timeoutMs": 1500,
+            "approvalTimeoutMs": 1200,
+            "persistSession": true,
             "model": {"provider": "provider", "modelId": "model"}
         }))
         .expect("options contract");
     assert_eq!(contract.cwd.as_deref(), Some("/tmp/session"));
     assert_eq!(contract.timeout_ms, Some(1500));
+    assert_eq!(contract.approval_timeout_ms, Some(1200));
+    assert_eq!(contract.persist_session, Some(true));
     assert_eq!(
         contract.model,
         Some(
@@ -340,6 +344,15 @@ fn session_options_and_structured_shot_views_parse_strictly() {
     )
     .expect_err("fractional duration must fail");
     assert!(error.0.contains("timeoutMs"), "unexpected: {}", error.0);
+    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
+        &serde_json::json!({"profile": "agentic", "approvalTimeoutMs": 1.5}),
+    )
+    .expect_err("fractional approval timeout must fail");
+    assert!(
+        error.0.contains("approvalTimeoutMs"),
+        "unexpected: {}",
+        error.0
+    );
     for invalid in [
         serde_json::json!(null),
         serde_json::json!(1_500),
@@ -2680,6 +2693,7 @@ mod acp_frame_boundary {
         env: Vec<(String, String)>,
         model: Option<agents_hub::ModelSelection>,
         resume: Option<String>,
+        persist_session: bool,
         mcp_servers: Vec<agents_hub::McpServer>,
     }
 
@@ -2773,6 +2787,7 @@ mod acp_frame_boundary {
                 env: options.env.clone(),
                 model: options.model.clone(),
                 resume: options.resume.clone(),
+                persist_session: options.persist_session,
                 mcp_servers: options.mcp_servers.clone(),
             });
             Ok(Box::new(FrameSession {
@@ -3527,6 +3542,57 @@ mod acp_frame_boundary {
     }
 
     #[tokio::test]
+    async fn open_session_forwards_persist_session_for_resume_tokens() {
+        let (instance, runtime, _directory, capture) = frame_hub_with(Vec::new(), None).await;
+        let default_session = Instance::new(
+            AgentsHub::open_session(
+                instance.clone(),
+                runtime.clone(),
+                ContractView::new(SessionProfileView::Agentic),
+            )
+            .await
+            .expect("open default session"),
+        );
+        assert!(
+            !capture
+                .options
+                .lock()
+                .expect("options")
+                .as_ref()
+                .expect("captured options")
+                .persist_session
+        );
+        Session::close(default_session)
+            .await
+            .expect("close default session");
+
+        let session = Instance::new(
+            AgentsHub::open_session(
+                instance.clone(),
+                runtime,
+                ContractView::new(SessionProfileView::Agentic).with_persist_session(Some(true)),
+            )
+            .await
+            .expect("open persistent session"),
+        );
+        assert!(
+            capture
+                .options
+                .lock()
+                .expect("options")
+                .as_ref()
+                .expect("captured options")
+                .persist_session
+        );
+        assert_eq!(
+            Session::resume_token(session.clone()).expect("resume token"),
+            Some("resume-token-1".to_owned())
+        );
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
     async fn session_set_model_passes_through_reasoning_effort_literals() {
         use agents_hub_nshm::ModelSelectionView;
 
@@ -4230,7 +4296,7 @@ mod approval_boundary_tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum RecordedApproval {
         Decision(ApprovalDecision),
-        Error(Refusal),
+        Error { code: Refusal, message: String },
     }
 
     #[derive(Default)]
@@ -4344,7 +4410,10 @@ mod approval_boundary_tests {
             };
             let recorded = match &outcome {
                 Ok(decision) => RecordedApproval::Decision(decision.clone()),
-                Err(error) => RecordedApproval::Error(error.code),
+                Err(error) => RecordedApproval::Error {
+                    code: error.code,
+                    message: error.message.clone(),
+                },
             };
             *self.capture.decision.lock().expect("decision") = Some(recorded);
             match outcome {
@@ -4463,6 +4532,13 @@ mod approval_boundary_tests {
             .expect("approval callback")
     }
 
+    fn recorded_error(capture: &ApprovalCapture) -> (Refusal, String) {
+        match capture.decision.lock().expect("decision").as_ref() {
+            Some(RecordedApproval::Error { code, message }) => (*code, message.clone()),
+            other => panic!("expected recorded approval error, got {other:?}"),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_turn_bridges_sync_approval_decisions() {
         for (mode, expected) in [
@@ -4547,7 +4623,11 @@ mod approval_boundary_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn approval_errors_and_rejections_are_fail_closed() {
-        for mode in ["error", "rejected", "invalid"] {
+        for (mode, detail) in [
+            ("error", Some("approval callback threw")),
+            ("rejected", Some("approval promise rejected")),
+            ("invalid", None),
+        ] {
             let (instance, runtime, _directory, capture) = approval_hub(Vec::new(), false).await;
             let session = Instance::new(
                 AgentsHub::open_session(instance.clone(), runtime, interactive_contract())
@@ -4566,13 +4646,26 @@ mod approval_boundary_tests {
             .await
             .expect("turn");
             assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
-            assert!(
-                matches!(
-                    capture.decision.lock().expect("decision").as_ref(),
-                    Some(RecordedApproval::Error(Refusal::Cancelled))
-                ),
-                "{mode} must fail closed"
+            let (code, message) = recorded_error(&capture);
+            assert_eq!(
+                code,
+                Refusal::Internal,
+                "{mode} must propagate callback failure"
             );
+            assert!(
+                message.starts_with("approval callback failed:"),
+                "{mode} must identify the callback failure: {message}"
+            );
+            assert!(
+                !message.contains("approval callback unavailable"),
+                "{mode} must not be reported as a missing callback: {message}"
+            );
+            if let Some(detail) = detail {
+                assert!(
+                    message.contains(detail),
+                    "{mode} must preserve the JS error detail: {message}"
+                );
+            }
             Session::close(session).await.expect("close session");
             AgentsHub::close(instance).await.expect("close hub");
         }
@@ -4595,10 +4688,9 @@ mod approval_boundary_tests {
         .await
         .expect("turn");
         assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
-        assert!(matches!(
-            capture.decision.lock().expect("decision").as_ref(),
-            Some(RecordedApproval::Error(Refusal::Cancelled))
-        ));
+        let (code, message) = recorded_error(&capture);
+        assert_eq!(code, Refusal::Cancelled);
+        assert_eq!(message, "approval callback unavailable");
         Session::close(session).await.expect("close session");
         AgentsHub::close(instance).await.expect("close hub");
     }
@@ -4606,7 +4698,9 @@ mod approval_boundary_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn approval_timeout_is_fail_closed() {
         let (instance, runtime, _directory, capture) = approval_hub(Vec::new(), false).await;
-        let contract = interactive_contract().with_timeout_ms(Some(60));
+        let contract = interactive_contract()
+            .with_timeout_ms(Some(5_000))
+            .with_approval_timeout_ms(Some(60));
         let session = Instance::new(
             AgentsHub::open_session(instance.clone(), runtime, contract)
                 .await
@@ -4628,10 +4722,157 @@ mod approval_boundary_tests {
         .expect("timeout must not hang the turn")
         .expect("turn");
         assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
-        assert!(matches!(
+        let (code, message) = recorded_error(&capture);
+        assert_eq!(code, Refusal::Timeout);
+        assert_eq!(message, "approval callback timed out");
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_turn_timeout_does_not_cut_approval_wait() {
+        let (instance, runtime, _directory, capture) = approval_hub(Vec::new(), false).await;
+        let contract = interactive_contract().with_timeout_ms(Some(60));
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, contract)
+                .await
+                .expect("open session"),
+        );
+        let (control, mut events) = ApprovalControl::new();
+        let host = JsonTestHost::with_approval(control.clone());
+        let callback = approval_callback(&host, "deferred");
+        let turn_session = session.clone();
+        let turn_host = host.clone();
+        let turn_control = control.clone();
+        let outcome = tokio::task::LocalSet::new()
+            .run_until(async move {
+                let turn = tokio::task::spawn_local(async move {
+                    Session::turn(
+                        turn_session,
+                        TurnRequestView::new("hello".to_owned()),
+                        None,
+                        Some(callback),
+                    )
+                    .await
+                });
+                tokio::time::timeout(Duration::from_secs(2), events.recv())
+                    .await
+                    .expect("approval request posted")
+                    .expect("approval event");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                assert!(
+                    !turn.is_finished(),
+                    "a short timeoutMs must not cut off a pending approval"
+                );
+                let call = turn_control
+                    .pending
+                    .borrow_mut()
+                    .pop()
+                    .expect("pending approval call");
+                let raw = turn_host.put(json!({"kind": "allow_once"}));
+                call.reply(Ok(JsIn::new(&turn_host, raw)));
+                tokio::time::timeout(Duration::from_secs(2), turn)
+                    .await
+                    .expect("turn completion")
+                    .expect("turn task")
+                    .expect("turn outcome")
+            })
+            .await;
+        assert_eq!(outcome.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+        assert_eq!(
             capture.decision.lock().expect("decision").as_ref(),
-            Some(RecordedApproval::Error(Refusal::Timeout))
-        ));
+            Some(&RecordedApproval::Decision(ApprovalDecision::AllowOnce))
+        );
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_turns_do_not_hijack_active_approval_channel() {
+        let (instance, runtime, _directory, capture) = approval_hub(Vec::new(), false).await;
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, interactive_contract())
+                .await
+                .expect("open session"),
+        );
+        let (control1, mut events1) = ApprovalControl::new();
+        let host1 = JsonTestHost::with_approval(control1.clone());
+        let callback1 = approval_callback(&host1, "deferred");
+        let (control2, mut events2) = ApprovalControl::new();
+        let host2 = JsonTestHost::with_approval(control2.clone());
+        let callback2 = approval_callback(&host2, "deferred");
+        let turn_session1 = session.clone();
+        let turn_session2 = session.clone();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let turn1 = tokio::task::spawn_local(async move {
+                    Session::turn(
+                        turn_session1,
+                        TurnRequestView::new("first".to_owned()),
+                        None,
+                        Some(callback1),
+                    )
+                    .await
+                });
+                tokio::time::timeout(Duration::from_secs(2), events1.recv())
+                    .await
+                    .expect("first approval posted")
+                    .expect("first approval event");
+                let turn2 = tokio::task::spawn_local(async move {
+                    Session::turn(
+                        turn_session2,
+                        TurnRequestView::new("second".to_owned()),
+                        None,
+                        Some(callback2),
+                    )
+                    .await
+                });
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(150), events2.recv())
+                        .await
+                        .is_err(),
+                    "the second turn must wait for turn admission"
+                );
+                assert!(!turn1.is_finished());
+                assert!(!turn2.is_finished());
+                assert!(control2.requests.borrow().is_empty());
+                let call = control1
+                    .pending
+                    .borrow_mut()
+                    .pop()
+                    .expect("first pending approval");
+                let raw = host1.put(json!({"kind": "deny_once"}));
+                call.reply(Ok(JsIn::new(&host1, raw)));
+                tokio::time::timeout(Duration::from_secs(2), turn1)
+                    .await
+                    .expect("first turn completion")
+                    .expect("first turn task")
+                    .expect("first turn outcome");
+                tokio::time::timeout(Duration::from_secs(2), events2.recv())
+                    .await
+                    .expect("second approval posted")
+                    .expect("second approval event");
+                assert_eq!(control1.requests.borrow().len(), 1);
+                assert_eq!(control2.requests.borrow().len(), 1);
+                let call = control2
+                    .pending
+                    .borrow_mut()
+                    .pop()
+                    .expect("second pending approval");
+                let raw = host2.put(json!({"kind": "allow_once"}));
+                call.reply(Ok(JsIn::new(&host2, raw)));
+                let second = tokio::time::timeout(Duration::from_secs(2), turn2)
+                    .await
+                    .expect("second turn completion")
+                    .expect("second turn task")
+                    .expect("second turn outcome");
+                assert_eq!(second.stop.reason, agents_hub_nshm::StopReason::EndTurn);
+            })
+            .await;
+        assert_eq!(
+            capture.decision.lock().expect("decision").as_ref(),
+            Some(&RecordedApproval::Decision(ApprovalDecision::AllowOnce))
+        );
         Session::close(session).await.expect("close session");
         AgentsHub::close(instance).await.expect("close hub");
     }
@@ -4738,7 +4979,7 @@ mod approval_boundary_tests {
         )
         .await
         .expect_err("approval failure must refuse the turn");
-        assert_eq!(error.code(), Some("CANCELLED"));
+        assert_eq!(error.code(), Some("INTERNAL"));
         let nsh_core::element::JsError::Fields(fields) = &error else {
             panic!("approval refusal must attach fields");
         };
@@ -4748,10 +4989,12 @@ mod approval_boundary_tests {
                 .and_then(serde_json::Value::as_bool),
             Some(true)
         );
-        assert!(matches!(
-            capture.decision.lock().expect("decision").as_ref(),
-            Some(RecordedApproval::Error(Refusal::Cancelled))
-        ));
+        let (code, message) = recorded_error(&capture);
+        assert_eq!(code, Refusal::Internal);
+        assert!(
+            message.contains("approval callback failed: approval callback threw"),
+            "unexpected approval error: {message}"
+        );
         Session::close(session).await.expect("close session");
         AgentsHub::close(instance).await.expect("close hub");
     }
@@ -4809,10 +5052,9 @@ mod approval_boundary_tests {
             result.outcome.stop.reason,
             agents_hub_nshm::StopReason::EndTurn
         );
-        assert!(matches!(
-            capture.decision.lock().expect("decision").as_ref(),
-            Some(RecordedApproval::Error(Refusal::Cancelled))
-        ));
+        let (code, message) = recorded_error(&capture);
+        assert_eq!(code, Refusal::Cancelled);
+        assert_eq!(message, "approval callback unavailable");
         AgentsHub::close(instance).await.expect("close hub");
     }
 }
