@@ -9,8 +9,9 @@ use agents_hub::{
     DriverId as CoreDriverId, LeaderExit as CoreLeaderExit, McpServer, McpTransport, ModelCatalog,
     ModelInfo, ProfileBindingAdaptation, ProviderInfo, ProviderKind as CoreProviderKind,
     PureReasoningSupport, ReclaimClass as CoreReclaimClass, ReclaimProof,
-    ReclaimReason as CoreReclaimReason, Refusal, SandboxPolicy as CoreSandboxPolicy,
-    SessionProfile, StopReason as CoreStopReason, StructuredShotSupport, TreeExit as CoreTreeExit,
+    ReclaimReason as CoreReclaimReason, RecoveryClass as CoreRecoveryClass, Refusal,
+    SandboxPolicy as CoreSandboxPolicy, SessionProfile, StopReason as CoreStopReason,
+    StructuredShotSupport, TreeExit as CoreTreeExit, TrustFailureReason as CoreTrustFailureReason,
     TurnOutcome,
 };
 use nsh_core::element::{
@@ -2402,6 +2403,140 @@ impl From<ModelCatalog> for ModelCatalogView {
     }
 }
 
+/// Concrete sanitized reason an executable failed trust validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum TrustFailureReason {
+    /// File metadata could not be read.
+    #[prop(rename = "unreadable")]
+    Unreadable,
+    /// The path is not a regular file.
+    #[prop(rename = "not_regular_file")]
+    NotRegularFile,
+    /// The file has no executable permission bit.
+    #[prop(rename = "not_executable")]
+    NotExecutable,
+    /// The file is world writable.
+    #[prop(rename = "world_writable")]
+    WorldWritable,
+    /// The file is owned by neither root nor the caller.
+    #[prop(rename = "foreign_owner")]
+    ForeignOwner,
+    /// File identity could not be observed after canonicalization.
+    #[prop(rename = "identity_unobservable")]
+    IdentityUnobservable,
+    /// File identity no longer matches verification.
+    #[prop(rename = "identity_changed")]
+    IdentityChanged,
+    /// A shebang interpreter chain exceeds four files.
+    #[prop(rename = "shebang_chain_too_deep")]
+    ShebangChainTooDeep,
+    /// A shebang line exceeds 4096 bytes.
+    #[prop(rename = "shebang_line_too_long")]
+    ShebangLineTooLong,
+    /// A shebang line is not valid UTF-8.
+    #[prop(rename = "shebang_not_utf8")]
+    ShebangNotUtf8,
+    /// A shebang line has no interpreter.
+    #[prop(rename = "empty_shebang")]
+    EmptyShebang,
+    /// A shebang interpreter path is not absolute.
+    #[prop(rename = "shebang_not_absolute")]
+    ShebangNotAbsolute,
+    /// The Windows security descriptor or DACL could not be read.
+    #[prop(rename = "dacl_unreadable")]
+    DaclUnreadable,
+    /// The Windows DACL grants write access to an untrusted trustee.
+    #[prop(rename = "untrusted_dacl")]
+    UntrustedDacl,
+    /// The Windows file owner is not a trusted owner.
+    #[prop(rename = "untrusted_owner")]
+    UntrustedOwner,
+    /// This platform cannot evaluate executable trust.
+    #[prop(rename = "unsupported_platform")]
+    UnsupportedPlatform,
+}
+
+impl TrustFailureReason {
+    /// Returns the stable snake_case literal for this reason.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable",
+            Self::NotRegularFile => "not_regular_file",
+            Self::NotExecutable => "not_executable",
+            Self::WorldWritable => "world_writable",
+            Self::ForeignOwner => "foreign_owner",
+            Self::IdentityUnobservable => "identity_unobservable",
+            Self::IdentityChanged => "identity_changed",
+            Self::ShebangChainTooDeep => "shebang_chain_too_deep",
+            Self::ShebangLineTooLong => "shebang_line_too_long",
+            Self::ShebangNotUtf8 => "shebang_not_utf8",
+            Self::EmptyShebang => "empty_shebang",
+            Self::ShebangNotAbsolute => "shebang_not_absolute",
+            Self::DaclUnreadable => "dacl_unreadable",
+            Self::UntrustedDacl => "untrusted_dacl",
+            Self::UntrustedOwner => "untrusted_owner",
+            Self::UnsupportedPlatform => "unsupported_platform",
+        }
+    }
+
+    /// Parses one stable snake_case literal, rejecting unknown input.
+    #[must_use]
+    pub fn parse(literal: &str) -> Option<Self> {
+        Some(match literal {
+            "unreadable" => Self::Unreadable,
+            "not_regular_file" => Self::NotRegularFile,
+            "not_executable" => Self::NotExecutable,
+            "world_writable" => Self::WorldWritable,
+            "foreign_owner" => Self::ForeignOwner,
+            "identity_unobservable" => Self::IdentityUnobservable,
+            "identity_changed" => Self::IdentityChanged,
+            "shebang_chain_too_deep" => Self::ShebangChainTooDeep,
+            "shebang_line_too_long" => Self::ShebangLineTooLong,
+            "shebang_not_utf8" => Self::ShebangNotUtf8,
+            "empty_shebang" => Self::EmptyShebang,
+            "shebang_not_absolute" => Self::ShebangNotAbsolute,
+            "dacl_unreadable" => Self::DaclUnreadable,
+            "untrusted_dacl" => Self::UntrustedDacl,
+            "untrusted_owner" => Self::UntrustedOwner,
+            "unsupported_platform" => Self::UnsupportedPlatform,
+            _ => return None,
+        })
+    }
+}
+
+/// How a caller can recover from a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum RecoveryClass {
+    /// Retry the same operation, optionally after a short delay.
+    #[prop(rename = "retry")]
+    Retry,
+    /// Correct caller input, consent, or options before retrying.
+    #[prop(rename = "caller_action")]
+    CallerAction,
+    /// Wait for an external state change such as installation, login, or quota reset.
+    #[prop(rename = "external_action")]
+    ExternalAction,
+    /// The refusal is permanent for this runtime or handle.
+    #[prop(rename = "permanent")]
+    Permanent,
+}
+
+impl From<CoreRecoveryClass> for RecoveryClass {
+    fn from(class: CoreRecoveryClass) -> Self {
+        match class {
+            CoreRecoveryClass::Retry => Self::Retry,
+            CoreRecoveryClass::CallerAction => Self::CallerAction,
+            CoreRecoveryClass::ExternalAction => Self::ExternalAction,
+            CoreRecoveryClass::Permanent => Self::Permanent,
+            // Unknown future classes stay non-retryable until projected.
+            _ => Self::Permanent,
+        }
+    }
+}
+
 /// A stable refusal code with caller-facing detail.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct RefusalView {
@@ -2411,6 +2546,12 @@ pub struct RefusalView {
     pub message: String,
     /// Whether the turn had already sent prompt bytes before refusing.
     pub prompt_dispatched: bool,
+    /// Whether retrying the same operation can succeed unchanged; always `Some` when projected.
+    pub retryable: Option<bool>,
+    /// Recovery classification for this refusal; always `Some` when projected.
+    pub recovery_class: Option<RecoveryClass>,
+    /// Concrete sanitized trust failure reason for untrusted-file refusals.
+    pub trust_reason: Option<TrustFailureReason>,
 }
 
 /// A non-throwing probe of a thrown refusal.
@@ -2422,6 +2563,8 @@ pub struct RefusalProbe {
     pub message: Option<String>,
     /// Whether the turn had already sent prompt bytes; defaults to `false`.
     pub prompt_dispatched: bool,
+    /// The sanitized trust failure reason literal, when present and recognized.
+    pub trust_reason: Option<TrustFailureReason>,
 }
 
 impl JsValue for RefusalProbe {
@@ -2443,6 +2586,9 @@ impl JsValue for RefusalProbe {
             code: string_field(value, "code"),
             message: string_field(value, "message"),
             prompt_dispatched,
+            trust_reason: string_field(value, "trustReason")
+                .as_deref()
+                .and_then(TrustFailureReason::parse),
         })
     }
 
@@ -2452,6 +2598,10 @@ impl JsValue for RefusalProbe {
         for (key, value) in [
             ("code", self.code.as_deref()),
             ("message", self.message.as_deref()),
+            (
+                "trustReason",
+                self.trust_reason.as_ref().map(TrustFailureReason::as_str),
+            ),
         ] {
             if let Some(value) = value {
                 let raw = host.new_string(value)?;
@@ -2468,19 +2618,38 @@ impl JsValue for RefusalProbe {
 #[must_use]
 pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
     let refusal = Refusal::parse(error.code.as_deref()?)?;
+    let code = RefusalCode::from_refusal(refusal)?;
+    let recovery_class = refusal.recovery_class();
     Some(RefusalView {
-        code: RefusalCode::from_refusal(refusal)?,
+        code,
         message: error.message?,
         prompt_dispatched: error.prompt_dispatched,
+        retryable: Some(refusal.is_retryable()),
+        recovery_class: Some(recovery_class.into()),
+        trust_reason: if refusal == Refusal::UntrustedFile {
+            error.trust_reason
+        } else {
+            None
+        },
     })
 }
 
 /// Converts a kernel refusal into a JavaScript error with its stable code.
 #[must_use]
 pub fn refusal_to_js_error(refused: agents_hub::Refused) -> JsError {
-    JsError::Error(refused.message)
+    let trust_reason = refused
+        .source
+        .as_deref()
+        .and_then(|source| source.downcast_ref::<CoreTrustFailureReason>())
+        .map(CoreTrustFailureReason::as_str);
+    let error = JsError::Error(refused.message)
         .with_code(refused.code.as_str())
-        .with("promptDispatched", refused.prompt_dispatched)
+        .with("promptDispatched", refused.prompt_dispatched);
+    if let Some(reason) = trust_reason {
+        error.with("trustReason", reason)
+    } else {
+        error
+    }
 }
 
 /// Builds the disposed-handle refusal error.

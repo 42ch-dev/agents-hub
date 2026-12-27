@@ -1230,6 +1230,7 @@ fn refusal_probes_require_a_known_code_and_message() {
         code: Some("UNKNOWN_RUNTIME".to_owned()),
         message: Some("unknown runtime handle".to_owned()),
         prompt_dispatched: false,
+        trust_reason: None,
     })
     .expect("known refusal");
     assert_eq!(view.code, RefusalCode::UnknownRuntime);
@@ -1240,6 +1241,7 @@ fn refusal_probes_require_a_known_code_and_message() {
             code: Some("NOT_A_CODE".to_owned()),
             message: Some("detail".to_owned()),
             prompt_dispatched: false,
+            trust_reason: None,
         })
         .is_none()
     );
@@ -1247,6 +1249,7 @@ fn refusal_probes_require_a_known_code_and_message() {
         code: Some("PROTOCOL_ERROR".to_owned()),
         message: Some("post-send failure".to_owned()),
         prompt_dispatched: true,
+        trust_reason: None,
     })
     .expect("post-send refusal");
     assert!(dispatched.prompt_dispatched);
@@ -1257,6 +1260,9 @@ fn refusal_probes_require_a_known_code_and_message() {
             "code": "PROTOCOL_ERROR",
             "message": "post-send failure",
             "promptDispatched": true,
+            "retryable": true,
+            "recoveryClass": "retry",
+            "trustReason": null,
         })
     );
 }
@@ -1327,6 +1333,235 @@ fn refusal_conversion_preserves_code_and_detail() {
         fields.field("promptDispatched"),
         Some(&serde_json::json!(true))
     );
+}
+
+#[test]
+fn trust_failure_and_recovery_literals_match_core() {
+    use agents_hub::{
+        RecoveryClass as CoreRecoveryClass, TrustFailureReason as CoreTrustFailureReason,
+    };
+    use agents_hub_nshm::{RecoveryClass, TrustFailureReason};
+
+    for (core, view, literal) in [
+        (
+            CoreTrustFailureReason::Unreadable,
+            TrustFailureReason::Unreadable,
+            "unreadable",
+        ),
+        (
+            CoreTrustFailureReason::NotRegularFile,
+            TrustFailureReason::NotRegularFile,
+            "not_regular_file",
+        ),
+        (
+            CoreTrustFailureReason::NotExecutable,
+            TrustFailureReason::NotExecutable,
+            "not_executable",
+        ),
+        (
+            CoreTrustFailureReason::WorldWritable,
+            TrustFailureReason::WorldWritable,
+            "world_writable",
+        ),
+        (
+            CoreTrustFailureReason::ForeignOwner,
+            TrustFailureReason::ForeignOwner,
+            "foreign_owner",
+        ),
+        (
+            CoreTrustFailureReason::IdentityUnobservable,
+            TrustFailureReason::IdentityUnobservable,
+            "identity_unobservable",
+        ),
+        (
+            CoreTrustFailureReason::IdentityChanged,
+            TrustFailureReason::IdentityChanged,
+            "identity_changed",
+        ),
+        (
+            CoreTrustFailureReason::ShebangChainTooDeep,
+            TrustFailureReason::ShebangChainTooDeep,
+            "shebang_chain_too_deep",
+        ),
+        (
+            CoreTrustFailureReason::ShebangLineTooLong,
+            TrustFailureReason::ShebangLineTooLong,
+            "shebang_line_too_long",
+        ),
+        (
+            CoreTrustFailureReason::ShebangNotUtf8,
+            TrustFailureReason::ShebangNotUtf8,
+            "shebang_not_utf8",
+        ),
+        (
+            CoreTrustFailureReason::EmptyShebang,
+            TrustFailureReason::EmptyShebang,
+            "empty_shebang",
+        ),
+        (
+            CoreTrustFailureReason::ShebangNotAbsolute,
+            TrustFailureReason::ShebangNotAbsolute,
+            "shebang_not_absolute",
+        ),
+        (
+            CoreTrustFailureReason::DaclUnreadable,
+            TrustFailureReason::DaclUnreadable,
+            "dacl_unreadable",
+        ),
+        (
+            CoreTrustFailureReason::UntrustedDacl,
+            TrustFailureReason::UntrustedDacl,
+            "untrusted_dacl",
+        ),
+        (
+            CoreTrustFailureReason::UntrustedOwner,
+            TrustFailureReason::UntrustedOwner,
+            "untrusted_owner",
+        ),
+        (
+            CoreTrustFailureReason::UnsupportedPlatform,
+            TrustFailureReason::UnsupportedPlatform,
+            "unsupported_platform",
+        ),
+    ] {
+        assert_eq!(core.as_str(), literal);
+        assert_eq!(view.as_str(), literal);
+        assert_eq!(TrustFailureReason::parse(literal), Some(view));
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    assert_eq!(TrustFailureReason::parse("/private/bin/tool"), None);
+    assert_eq!(TrustFailureReason::parse("WORLD_WRITABLE"), None);
+    for (core, view, literal) in [
+        (CoreRecoveryClass::Retry, RecoveryClass::Retry, "retry"),
+        (
+            CoreRecoveryClass::CallerAction,
+            RecoveryClass::CallerAction,
+            "caller_action",
+        ),
+        (
+            CoreRecoveryClass::ExternalAction,
+            RecoveryClass::ExternalAction,
+            "external_action",
+        ),
+        (
+            CoreRecoveryClass::Permanent,
+            RecoveryClass::Permanent,
+            "permanent",
+        ),
+    ] {
+        assert_eq!(core.as_str(), literal);
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+        assert_eq!(RecoveryClass::from(core), view);
+    }
+}
+
+#[test]
+fn refusal_view_projects_retryability_and_recovery_class() {
+    use agents_hub::Refusal;
+    use agents_hub_nshm::{RecoveryClass, RefusalProbe};
+
+    for refusal in Refusal::ALL {
+        let probe: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+            "code": refusal.as_str(),
+            "message": "detail"
+        }))
+        .expect("refusal probe");
+        let view = AgentsHub::parse_refusal(probe).expect("parsed refusal");
+        assert_eq!(view.retryable, Some(refusal.is_retryable()), "{refusal:?}");
+        assert_eq!(
+            view.recovery_class,
+            Some(RecoveryClass::from(refusal.recovery_class())),
+            "{refusal:?}"
+        );
+        assert_eq!(view.trust_reason, None);
+        assert_eq!(
+            view.retryable,
+            Some(view.recovery_class == Some(RecoveryClass::Retry))
+        );
+    }
+    for (literal, class, retryable) in [
+        ("TIMEOUT", RecoveryClass::Retry, true),
+        ("RATE_LIMITED", RecoveryClass::Retry, true),
+        ("INVALID_INPUT", RecoveryClass::CallerAction, false),
+        ("QUOTA_EXCEEDED", RecoveryClass::ExternalAction, false),
+        ("UNSUPPORTED", RecoveryClass::Permanent, false),
+    ] {
+        let probe: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+            "code": literal,
+            "message": "detail"
+        }))
+        .expect("refusal probe");
+        let view = AgentsHub::parse_refusal(probe).expect("parsed refusal");
+        assert_eq!(view.recovery_class, Some(class), "{literal}");
+        assert_eq!(view.retryable, Some(retryable), "{literal}");
+    }
+}
+
+#[test]
+fn untrusted_refusal_projects_sanitized_trust_reason_fail_closed() {
+    use agents_hub::{Refusal, Refused, TrustFailureReason as CoreTrustFailureReason};
+    use agents_hub_nshm::{RecoveryClass, RefusalCode, RefusalProbe, TrustFailureReason};
+
+    let error = agents_hub_nshm::refusal_to_js_error(Refused {
+        code: Refusal::UntrustedFile,
+        message: "file is not trusted: world writable".to_owned(),
+        source: Some(Box::new(CoreTrustFailureReason::WorldWritable)),
+        prompt_dispatched: false,
+    });
+    let nsh_core::element::JsError::Fields(fields) = &error else {
+        panic!("untrusted refusal must attach fields");
+    };
+    assert_eq!(
+        fields.field("code"),
+        Some(&serde_json::json!("UNTRUSTED_FILE"))
+    );
+    assert_eq!(
+        fields.field("trustReason"),
+        Some(&serde_json::json!("world_writable"))
+    );
+    let probe: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+        "message": fields.message.clone(),
+        "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
+        "trustReason": fields.field("trustReason").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+    .expect("untrusted probe");
+    let view = AgentsHub::parse_refusal(probe).expect("parsed untrusted refusal");
+    assert_eq!(view.code, RefusalCode::UntrustedFile);
+    assert_eq!(view.trust_reason, Some(TrustFailureReason::WorldWritable));
+    assert_eq!(view.recovery_class, Some(RecoveryClass::ExternalAction));
+    assert_eq!(view.retryable, Some(false));
+    assert_eq!(to_json(&view)["trustReason"], "world_writable");
+
+    let plain = agents_hub_nshm::refusal_to_js_error(Refusal::UntrustedFile.into());
+    let nsh_core::element::JsError::Fields(fields) = &plain else {
+        panic!("untrusted refusal must attach fields");
+    };
+    assert_eq!(fields.field("trustReason"), None);
+
+    for bogus in ["/private/bin/tool", "world writable", "WORLD_WRITABLE"] {
+        let probe: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+            "code": "UNTRUSTED_FILE",
+            "message": "detail",
+            "trustReason": bogus
+        }))
+        .expect("probe with unrecognized trust reason");
+        let view = AgentsHub::parse_refusal(probe).expect("parsed refusal");
+        assert_eq!(view.trust_reason, None, "{bogus}");
+        let json = to_json(&view);
+        assert_eq!(json["trustReason"], serde_json::Value::Null);
+        assert!(!json.to_string().contains(bogus), "{bogus}");
+    }
+
+    let mismatched: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": "TIMEOUT",
+        "message": "detail",
+        "trustReason": "world_writable"
+    }))
+    .expect("mismatched probe");
+    let view = AgentsHub::parse_refusal(mismatched).expect("parsed timeout");
+    assert_eq!(view.trust_reason, None);
+    assert_eq!(view.recovery_class, Some(RecoveryClass::Retry));
 }
 
 #[test]

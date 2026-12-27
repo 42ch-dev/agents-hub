@@ -67,10 +67,10 @@ pub use views::{
     DiscoveryView, DriverId, EnvVarView, HostAuthStatus, LeaderExit, McpServerView,
     ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
     ProfileBindingView, ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass,
-    ReclaimProofView, ReclaimReason, RefusalCode, RefusalProbe, RefusalView, RunOnceResultView,
-    RuntimeView, SandboxPolicyView, SessionProfileView, SpellingView, StopReason, StopView,
-    StructuredShotSupportView, TreeExit, TurnOutcomeView, TurnRequestView, UsageView,
-    parse_refusal, parse_runtime, refusal_to_js_error,
+    ReclaimProofView, ReclaimReason, RecoveryClass, RefusalCode, RefusalProbe, RefusalView,
+    RunOnceResultView, RuntimeView, SandboxPolicyView, SessionProfileView, SpellingView,
+    StopReason, StopView, StructuredShotSupportView, TreeExit, TrustFailureReason, TurnOutcomeView,
+    TurnRequestView, UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -1452,7 +1452,7 @@ mod tests {
                     "supportsMaxTurns": false,
                     "supportsSessionEnv": false,
                     "supportsSetModel": false,
-                    "supportsInteractiveApproval": false,
+                    "supportsInteractiveApproval": true,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",
@@ -1509,7 +1509,7 @@ mod tests {
                     "supportsMaxTurns": false,
                     "supportsSessionEnv": false,
                     "supportsSetModel": false,
-                    "supportsInteractiveApproval": false,
+                    "supportsInteractiveApproval": true,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",

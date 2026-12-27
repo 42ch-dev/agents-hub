@@ -1084,6 +1084,92 @@ const CLEANUP_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::Cleanup, NotNeeded, "not_needed"),
 ];
 
+const TRUST_FAILURE_REASON_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::TrustFailureReason, Unreadable, "unreadable"),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        NotRegularFile,
+        "not_regular_file"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        NotExecutable,
+        "not_executable"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        WorldWritable,
+        "world_writable"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        ForeignOwner,
+        "foreign_owner"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        IdentityUnobservable,
+        "identity_unobservable"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        IdentityChanged,
+        "identity_changed"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        ShebangChainTooDeep,
+        "shebang_chain_too_deep"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        ShebangLineTooLong,
+        "shebang_line_too_long"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        ShebangNotUtf8,
+        "shebang_not_utf8"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        EmptyShebang,
+        "empty_shebang"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        ShebangNotAbsolute,
+        "shebang_not_absolute"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        DaclUnreadable,
+        "dacl_unreadable"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        UntrustedDacl,
+        "untrusted_dacl"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        UntrustedOwner,
+        "untrusted_owner"
+    ),
+    string_member!(
+        agents_hub::TrustFailureReason,
+        UnsupportedPlatform,
+        "unsupported_platform"
+    ),
+];
+
+const RECOVERY_CLASS_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::RecoveryClass, Retry, "retry"),
+    string_member!(agents_hub::RecoveryClass, CallerAction, "caller_action"),
+    string_member!(agents_hub::RecoveryClass, ExternalAction, "external_action"),
+    string_member!(agents_hub::RecoveryClass, Permanent, "permanent"),
+];
+
 const RECLAIM_CLASS_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::ReclaimClass, Reclaimed, "reclaimed"),
     string_member!(agents_hub::ReclaimClass, Cancelled, "cancelled"),
@@ -1233,6 +1319,12 @@ const PAIRS: &[Pair] = &[
         "static refusalCodes(): (RefusalCode)[]",
     ),
     Pair::string_union("Refusal::ALL", "RefusalCode", REFUSAL_MEMBERS),
+    Pair::string_union(
+        "TrustFailureReason",
+        "TrustFailureReason",
+        TRUST_FAILURE_REASON_MEMBERS,
+    ),
+    Pair::string_union("RecoveryClass", "RecoveryClass", RECOVERY_CLASS_MEMBERS),
     Pair::string_union(
         "ToolCallStatus",
         "ToolCallStatusView",
@@ -2489,20 +2581,12 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust-only facade constructor accepting a caller-supplied manifest",
     ),
     (
-        "RecoveryClass",
-        "Rust-only refusal recovery classification; remains RUST_ONLY until projected onto NSHM views in the follow-up NSHM pass",
-    ),
-    (
         "Session::turn_stream",
         "Rust-only additive async turn stream accessor",
     ),
     (
         "TURN_STREAM_CAPACITY",
         "Rust-only bounded TurnStream backpressure capacity constant",
-    ),
-    (
-        "TrustFailureReason",
-        "Rust-only concrete trust failure reason; remains RUST_ONLY until projected onto NSHM views in the follow-up NSHM pass",
     ),
     ("TurnStream", "Rust-only additive async turn stream type"),
 ];
