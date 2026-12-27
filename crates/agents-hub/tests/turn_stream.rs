@@ -24,6 +24,11 @@ struct MockSession {
     steered: AtomicBool,
     steer_delivered: AtomicUsize,
     cancel_requested: AtomicBool,
+    hold_cancel: bool,
+    cancel_entered: AtomicBool,
+    pause_after: Option<usize>,
+    pause_gate: Option<Arc<Notify>>,
+    pause_reached: AtomicBool,
     signal: Notify,
 }
 
@@ -48,8 +53,22 @@ impl MockSession {
             steered: AtomicBool::new(false),
             steer_delivered: AtomicUsize::new(0),
             cancel_requested: AtomicBool::new(false),
+            hold_cancel: false,
+            cancel_entered: AtomicBool::new(false),
+            pause_after: None,
+            pause_gate: None,
+            pause_reached: AtomicBool::new(false),
             signal: Notify::new(),
         })
+    }
+
+    fn holding_cancel(total: usize, pause_after: usize, gate: Arc<Notify>) -> Arc<Self> {
+        let mut session = Self::burst(total);
+        let inner = Arc::get_mut(&mut session).expect("unique mock session");
+        inner.hold_cancel = true;
+        inner.pause_after = Some(pause_after);
+        inner.pause_gate = Some(gate);
+        session
     }
 
     fn streaming(total: usize) -> Arc<Self> {
@@ -58,10 +77,6 @@ impl MockSession {
 
     fn burst(total: usize) -> Arc<Self> {
         Self::with_options(total, false, false, true, None)
-    }
-
-    fn burst_waiting(total: usize) -> Arc<Self> {
-        Self::with_options(total, true, false, false, None)
     }
 
     fn observe_signals(&self, sink: &mut dyn FrameSink) -> Result<bool, Refused> {
@@ -177,6 +192,12 @@ impl Session for MockSession {
                 delta: format!("frame-{index}"),
             })?;
             self.pushed.fetch_add(1, Ordering::SeqCst);
+            if self.pause_after == Some(index + 1) {
+                self.pause_reached.store(true, Ordering::SeqCst);
+                if let Some(gate) = &self.pause_gate {
+                    gate.notified().await;
+                }
+            }
             if self.yield_between {
                 tokio::task::yield_now().await;
             }
@@ -191,6 +212,10 @@ impl Session for MockSession {
     async fn cancel(&self) -> Result<(), Refused> {
         if !self.turn_active.load(Ordering::SeqCst) {
             return Err(Refusal::InvalidInput.into());
+        }
+        if self.hold_cancel {
+            self.cancel_entered.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
         }
         self.cancel_requested.store(true, Ordering::SeqCst);
         self.signal.notify_one();
@@ -271,6 +296,16 @@ async fn wait_for_active(session: &MockSession) {
     })
     .await
     .expect("turn did not become active");
+}
+
+async fn wait_for_paused(session: &MockSession) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !session.pause_reached.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("turn did not reach pause point");
 }
 
 #[tokio::test]
@@ -744,24 +779,134 @@ async fn turn_stream_full_buffer_cancel_settles_sequentially_without_next_frame(
 }
 
 #[tokio::test]
-async fn turn_stream_full_buffer_steer_settles_sequentially_without_next_frame() {
-    let session = MockSession::burst_waiting(64);
-    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+async fn turn_stream_full_buffer_steer_preserves_frames_under_backpressure() {
+    let session = MockSession::burst(64);
+    let mut stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
     wait_for_buffered(&stream, stream.capacity()).await;
-    tokio::time::timeout(Duration::from_secs(2), stream.steer("redirect".to_owned()))
-        .await
-        .expect("full-buffer steer must not deadlock")
-        .expect("steer");
+    let session_handle = stream.session_arc();
+    let steer = async move { session_handle.steer("redirect".to_owned()).await };
+    let drain = async {
+        let mut frames = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
+                .await
+                .expect("full-buffer steer must not stall frame delivery")
+                .expect("frame stream");
+            assert!(stream.buffered_frames() <= stream.capacity());
+            match frame {
+                Some(frame) => frames.push(frame),
+                None => break,
+            }
+        }
+        frames
+    };
+    let (steer_result, frames) = tokio::join!(steer, drain);
+    steer_result.expect("steer");
     assert_eq!(session.steer_delivered.load(Ordering::SeqCst), 1);
-    assert!(session.turn_active.load(Ordering::SeqCst));
-    assert_eq!(stream.buffered_frames(), stream.capacity());
-    tokio::time::timeout(Duration::from_secs(2), stream.cancel())
-        .await
-        .expect("cancel after steer")
-        .expect("cancel");
+    let mut expected: Vec<TurnFrame> = (0..=16)
+        .map(|index| TurnFrame::Text {
+            delta: format!("frame-{index}"),
+        })
+        .collect();
+    expected.push(TurnFrame::Text {
+        delta: "steered".to_owned(),
+    });
+    expected.extend((17..64).map(|index| TurnFrame::Text {
+        delta: format!("frame-{index}"),
+    }));
+    assert_eq!(frames, expected, "steer must not discard any turn frames");
+    assert!(!session.turn_dropped.load(Ordering::SeqCst));
     assert_eq!(
-        stream.finish().await.expect("cancelled outcome").stop,
-        StopReason::Cancelled
+        stream.finish().await.expect("outcome").stop,
+        StopReason::EndTurn
+    );
+}
+
+#[tokio::test]
+async fn turn_stream_timed_out_steer_future_preserves_lossless_bounded_delivery() {
+    let session = MockSession::burst(64);
+    let mut stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(20),
+        stream.steer("redirect".to_owned()),
+    )
+    .await;
+    assert!(
+        timed_out.is_err(),
+        "full-buffer steer must wait under backpressure"
+    );
+    let mut frames = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
+            .await
+            .expect("dropped steer future must not stall frames")
+            .expect("frame stream");
+        assert!(stream.buffered_frames() <= stream.capacity());
+        match frame {
+            Some(frame) => frames.push(frame),
+            None => break,
+        }
+    }
+    let mut expected: Vec<TurnFrame> = (0..=16)
+        .map(|index| TurnFrame::Text {
+            delta: format!("frame-{index}"),
+        })
+        .collect();
+    expected.push(TurnFrame::Text {
+        delta: "steered".to_owned(),
+    });
+    expected.extend((17..64).map(|index| TurnFrame::Text {
+        delta: format!("frame-{index}"),
+    }));
+    assert_eq!(
+        frames, expected,
+        "a dropped steer future must not leave a frame-drop mode"
+    );
+    assert_eq!(session.steer_delivered.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stream.finish().await.expect("outcome").stop,
+        StopReason::EndTurn
+    );
+}
+
+#[tokio::test]
+async fn turn_stream_timed_out_cancel_future_restores_lossless_bounded_delivery() {
+    let gate = Arc::new(Notify::new());
+    let session = MockSession::holding_cancel(32, 16, Arc::clone(&gate));
+    let mut stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    wait_for_paused(&session).await;
+    let timed_out = tokio::time::timeout(Duration::from_millis(20), stream.cancel()).await;
+    assert!(timed_out.is_err(), "held cancel must time out");
+    assert!(session.cancel_entered.load(Ordering::SeqCst));
+    assert!(stream.buffered_frames() <= stream.capacity());
+    gate.notify_one();
+    let mut frames = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
+            .await
+            .expect("dropped cancel future must restore frame delivery")
+            .expect("frame stream");
+        assert!(stream.buffered_frames() <= stream.capacity());
+        match frame {
+            Some(frame) => frames.push(frame),
+            None => break,
+        }
+    }
+    let expected: Vec<TurnFrame> = (0..32)
+        .map(|index| TurnFrame::Text {
+            delta: format!("frame-{index}"),
+        })
+        .collect();
+    assert_eq!(
+        frames, expected,
+        "a dropped cancel future must not leave a frame-drop mode"
+    );
+    assert_eq!(session.pushed.load(Ordering::SeqCst), 32);
+    assert_eq!(
+        stream.finish().await.expect("outcome").stop,
+        StopReason::EndTurn
     );
 }
 

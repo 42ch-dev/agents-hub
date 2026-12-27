@@ -1225,9 +1225,10 @@ impl TurnStreamQueue {
             .lock()
             .map_err(|_| Refused::from(Refusal::Internal))?;
         while state.frames.len() >= self.capacity && !state.stopped && !state.consumer_closed {
-            if state.cancel_requested || state.steer_in_flight > 0 {
-                // Under backpressure a pending cancel or steer must reach the
-                // turn future, so drop this frame instead of parking the producer.
+            if state.cancel_requested {
+                // A pending cancel terminates the turn, so abandon overflow
+                // frames to let the turn future observe the cancellation.
+                // Steer keeps the turn running and waits for capacity instead.
                 return Ok(());
             }
             state = self
@@ -1244,30 +1245,38 @@ impl TurnStreamQueue {
         Ok(())
     }
 
-    fn request_cancel(&self) {
+    fn request_cancel(self: &Arc<Self>) -> CancelGuard {
         if let Ok(mut state) = self.state.lock() {
             state.cancel_requested = true;
         }
         self.space.notify_all();
+        CancelGuard {
+            queue: Arc::clone(self),
+        }
     }
 
     fn clear_cancel(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.cancel_requested = false;
         }
+        self.space.notify_all();
     }
 
-    fn begin_steer(&self) {
+    fn begin_steer(self: &Arc<Self>) -> SteerGuard {
         if let Ok(mut state) = self.state.lock() {
             state.steer_in_flight += 1;
         }
         self.space.notify_all();
+        SteerGuard {
+            queue: Arc::clone(self),
+        }
     }
 
     fn end_steer(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.steer_in_flight = state.steer_in_flight.saturating_sub(1);
         }
+        self.space.notify_all();
     }
 
     fn pop(&self) -> Option<TurnFrame> {
@@ -1313,6 +1322,30 @@ impl TurnStreamQueue {
         self.space.notify_all();
         self.stop.notify_one();
         self.wake.notify_one();
+    }
+}
+
+/// RAII guard that clears a queued steer request when its control future
+/// finishes or is dropped mid-await.
+struct SteerGuard {
+    queue: Arc<TurnStreamQueue>,
+}
+
+impl Drop for SteerGuard {
+    fn drop(&mut self) {
+        self.queue.end_steer();
+    }
+}
+
+/// RAII guard that clears a queued cancel request when its control future
+/// finishes or is dropped mid-await.
+struct CancelGuard {
+    queue: Arc<TurnStreamQueue>,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.queue.clear_cancel();
     }
 }
 
@@ -1450,9 +1483,11 @@ type TurnStreamFuture =
 
 /// Queue-aware wrapper around the session a [`TurnStream`] drives.
 ///
-/// `cancel` and `steer` release a producer parked on a full frame buffer so
-/// the turn future can observe the request. Generic over `T: ?Sized` so the
-/// [`Session::turn_stream`] default can wrap `Arc<dyn Session>` handles.
+/// `cancel` releases a producer parked on a full frame buffer by abandoning
+/// overflow frames so the turn future can observe the cancellation, while
+/// `steer` keeps the turn running under true backpressure without discarding
+/// frames. Generic over `T: ?Sized` so the [`Session::turn_stream`] default
+/// can wrap `Arc<dyn Session>` handles.
 struct StreamSession<T: ?Sized> {
     inner: Arc<T>,
     queue: Arc<TurnStreamQueue>,
@@ -1498,10 +1533,8 @@ impl<T: Session + ?Sized + 'static> Session for StreamSession<T> {
         if let Some(result) = poll_once(steer.as_mut()).await {
             return result;
         }
-        self.queue.begin_steer();
-        let result = steer.await;
-        self.queue.end_steer();
-        result
+        let _guard = self.queue.begin_steer();
+        steer.await
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -1530,12 +1563,8 @@ impl<T: Session + ?Sized + 'static> Session for StreamSession<T> {
         if let Some(result) = poll_once(cancel.as_mut()).await {
             return result;
         }
-        self.queue.request_cancel();
-        let result = cancel.await;
-        if result.is_err() {
-            self.queue.clear_cancel();
-        }
-        result
+        let _guard = self.queue.request_cancel();
+        cancel.await
     }
 
     async fn close(&self) -> Result<super::supervise::ReclaimProof, Refused> {
@@ -1559,9 +1588,10 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Option<F::Output> {
 /// future runs on its own producer thread and pauses before buffering more than
 /// [`TURN_STREAM_CAPACITY`] frames, so a slow consumer applies backpressure while
 /// `cancel` and `steer` still make progress. When the buffer is full, a pending
-/// `cancel` or `steer` releases the producer and frames that would exceed the
-/// capacity are discarded so the turn future can observe the request. The
-/// stream owns an `Arc` session handle, so construction returns immediately and
+/// `cancel` releases the producer and abandons overflow frames of the
+/// terminating turn so the turn future can observe the request; `steer` waits
+/// for capacity instead so no turn output frames are lost. The stream owns an
+/// `Arc` session handle, so construction returns immediately and
 /// the producer never borrows the session across threads. Dropping the stream
 /// stops and joins the producer, dropping the in-flight turn future and its
 /// cancel-safe Drop Guards.
@@ -1637,8 +1667,9 @@ impl TurnStream {
         self.session.as_ref()
     }
 
-    /// Returns a cloneable session handle whose `cancel` and `steer` release a
-    /// producer parked on a full frame buffer.
+    /// Returns a cloneable session handle whose `cancel` and `steer` drive the
+    /// stream's queue-aware control path: a full-buffer cancel releases the
+    /// producer, while a full-buffer steer preserves frames under backpressure.
     ///
     /// Use this handle for external cancellation or steering while the
     /// consumer is idle; a separately cloned raw session handle cannot signal
@@ -1665,10 +1696,11 @@ impl TurnStream {
     ///
     /// Waits asynchronously for the turn future's first poll before delegating
     /// to the session, so steering before the first frame still targets an
-    /// active turn. While steering is in flight under a full frame buffer,
-    /// frames that would exceed the capacity are discarded so the turn future
-    /// can reach its steer point; normal bounded buffering resumes once the
-    /// session settles the steer.
+    /// active turn. Steering never discards frames: while the frame buffer is
+    /// full the producer stays backpressured and steering settles as the
+    /// consumer drains frames, so a full buffer requires the consumer to keep
+    /// calling [`TurnStream::next_frame`] (or to steer through a
+    /// [`TurnStream::session_arc`] handle concurrently with draining).
     ///
     /// # Errors
     ///
