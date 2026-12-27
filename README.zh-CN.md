@@ -164,7 +164,7 @@ try {
 - **本次实机验证（单宿主、单版本）：** `omp 19.8.14` 在本机覆盖 `acp`、`omp-rpc` 与 `omp-structured-shot`。`omp-structured-shot` 的多回合、retry、取消、超时与干净回收 soak 通过，因此不再保留 Experimental 标签；`omp-rpc` 取消耗时（`26–41 ms`）高于 `20 ms` 宿主阈值，`acp` 在空私有 `HOME` 下仍返回 `-32603`。
 - **历史实测待复核：** `codex`、`dsh`、`opencode`、`kimi`、`pi`。
 - **仅 fixture 验证：** `claude`。
-- **未实机验证的社区 ACP 声明：** 17 个社区 ACP 宿主（`qwen --experimental-skills` 等风险提示见[分层说明](docs/supported-harnesses.md#unverified-community-acp-claims-17-hosts)）。
+- **未实机验证的社区 ACP 声明：** 19 个社区 ACP 宿主（`qwen --experimental-skills` 等风险提示见[分层说明](docs/supported-harnesses.md#unverified-community-acp-claims-19-hosts)）。
 
 CI 不执行真实 harness 二进制；确定性 fixture 测试覆盖每个内置驱动。
 

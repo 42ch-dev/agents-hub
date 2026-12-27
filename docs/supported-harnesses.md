@@ -458,7 +458,7 @@ those fixture guarantees:
   pass. Cancellation observed at `26–41 ms`, above the `20 ms` host threshold; treat
   that threshold as host-dependent.
 - **`omp-structured-shot`:** multi-turn, retry, malformed/exception yield,
-  cancellation, timeout, and a `10×10` clean-reclaim soak all pass. This evidence
+  cancellation, timeout, and a `10-cycle` clean-reclaim soak all pass. This evidence
   supports the Experimental-label removal recommendation; the label is removed
   from the public docs, and its code-level `output_schema` support remains
   `Supported`.
@@ -478,9 +478,9 @@ historical until rechecked on the current release.
 `claude` is covered by deterministic fixture tests only; the CLI was absent on the
 verification host.
 
-### Unverified community ACP claims (17 hosts)
+### Unverified community ACP claims (19 hosts)
 
-17 community-maintained ACP hosts are manifest declarations with no dated live
+19 community-maintained ACP hosts are manifest declarations with no dated live
 verification on the verification host (examples include `hermes`, `devin`, `grok`,
 `qwen`, `copilot`, `goose`, `gemini`, `cursor-agent`, `qodercli`, and `agy`). Risk
 notes: `qwen --experimental-skills` relies on an upstream experimental flag; `grok`

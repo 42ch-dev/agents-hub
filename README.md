@@ -164,7 +164,7 @@ See [Supported harnesses](docs/supported-harnesses.md) for the manifest table, c
 - **Live-verified this round (single host, single version):** `omp 19.8.14` across `acp`, `omp-rpc`, and `omp-structured-shot` on one host. `omp-structured-shot` multi-turn, retry, cancellation, timeout, and clean-reclaim soak pass, so no Experimental label remains; `omp-rpc` cancel (`26–41 ms`) exceeded the `20 ms` host threshold, and `acp` still returns `-32603` on an empty private `HOME`.
 - **Historical verification pending recheck:** `codex`, `dsh`, `opencode`, `kimi`, `pi`.
 - **Fixture-only:** `claude`.
-- **Unverified community ACP claims:** 17 community ACP hosts (risk notes such as `qwen --experimental-skills` are listed in the [tier section](docs/supported-harnesses.md#unverified-community-acp-claims-17-hosts)).
+- **Unverified community ACP claims:** 19 community ACP hosts (risk notes such as `qwen --experimental-skills` are listed in the [tier section](docs/supported-harnesses.md#unverified-community-acp-claims-19-hosts)).
 
 CI does not execute real harness binaries; deterministic fixture tests cover every built-in driver.
 

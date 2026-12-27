@@ -450,7 +450,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
 - **Verification boundary.** `omp-structured-shot` reports
   `StructuredShotSupport.output_schema = Supported` and carries no Experimental
   tier label after the single-host, single-version `omp 19.8.14` live run
-  (multi-turn, retry, malformed/exception yield, cancel, timeout, and 10×10 clean
+  (multi-turn, retry, malformed/exception yield, cancel, timeout, and 10-cycle clean
   reclaim). The outer-status yield contract is proven by deterministic fixtures
   plus that live run; the evidence makes no multi-host, multi-version, or
   real-provider-account claim. `omp` `acp` still returns `-32603` on an empty
