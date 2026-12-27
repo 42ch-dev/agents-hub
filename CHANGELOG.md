@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-27
+
+### Workbench and examples
+
+- **workbench:** V0.5.0 HITL/multimodal workbench, docs truthfulness sync and hygiene ([#96](https://github.com/42ch-dev/agents-hub/pull/96))
+
+### agents-hub
+
+- **core:** V0.5.0 core governance — resume, HITL, sandbox, multimodal, steer and lossless frames ([#93](https://github.com/42ch-dev/agents-hub/pull/93))
+- **windows:** Full Windows runtime support — NTFS DACL trust, PATHEXT/.cmd discovery, Job Object reclaim observation ([#94](https://github.com/42ch-dev/agents-hub/pull/94))
+
+### agents-hub-nshm
+
+- **nshm:** V0.5.0 NSHM boundary — HITL onApproval, multimodal, lossless streaming and actionable diagnostics ([#95](https://github.com/42ch-dev/agents-hub/pull/95))
+
 ## [0.4.0] - 2026-12-26
 
 ### Breaking
