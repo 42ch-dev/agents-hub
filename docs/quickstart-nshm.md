@@ -64,7 +64,10 @@ Opening a profile whose driver feature is disabled rejects with `UNSUPPORTED` an
 
 Use these methods to inspect a host before you open a session:
 
-- `await hub.discover(options?)` returns `DiscoveryView` with opaque `runtimes` (`{ handle, entry }`), `notInstalled`, `probeFailed`, `untrusted`, `probeFailedReasons` and `untrustedReasons` (`DiscoveryFailureView { entry, reason }` with `DiscoveryFailureReason` values `untrusted_executable`, `probe_batches_failed`, `probe_timeout`, `probe_exited`, `probe_output_limit`, `probe_spawn_failed`, `probe_failed`), `adaptations`, and `spellings`. `options` is optional `DiscoveryOptionsView` (`{ loginShell?: boolean; extraDirs?: string[] }`); omitted options keep the pure-Rust scan. Each `AdaptationView` row in `adaptations` includes `catalogAvailable`, `catalogSource`, `catalogTier`, and `catalogReason`. Executable paths never cross the boundary.
+- `await hub.discover(options?)` accepts optional `DiscoveryOptionsView` (`{ loginShell?: boolean; extraDirs?: string[] }`; omitted keeps the pure-Rust scan) and returns `DiscoveryView`:
+  - `runtimes` (opaque `{ handle, entry }` values), `notInstalled`, `probeFailed`, `untrusted`, `adaptations`, and `spellings`. Executable paths never cross the boundary.
+  - `probeFailedReasons` and `untrustedReasons` (`DiscoveryFailureView { entry, reason }`, where `DiscoveryFailureReason` is `untrusted_executable`, `probe_batches_failed`, `probe_timeout`, `probe_exited`, `probe_output_limit`, `probe_spawn_failed`, or `probe_failed`).
+  - Each `AdaptationView` row in `adaptations` includes `catalogAvailable`, `catalogSource`, `catalogTier`, and `catalogReason`.
 - `hub.inspectProfile(runtime, profile)` is synchronous and returns `ProfileBindingView`; `hub.inspectProfileBinding(runtime, binding, profile)` selects one named binding. Read `capabilities`, `support`, `pureReasoningSupport`, `structuredShotSupport`, `supportsModelSelection`, `supportsModelProvider`, `supportsReasoningEffort`, `supportsServiceTier`, and `hostAuth`.
 - `await hub.probeFor(runtime, profile)` and `await hub.probeForBinding(runtime, binding, profile)` perform the driver handshake without sending a prompt and return `ProbeView` (`driver`, `profile`, `negotiated`, `support`, `hostAuth`, `handshakeMs`, and related capability fields).
 - `await hub.runOnce(runtime, contract, request, onFrame?, onApproval?)` opens a session, runs one turn streaming validated frames (payload-faithful; no semantic redaction) with optional interactive approvals, and always closes the session, returning `RunOnceResultView` (`{ outcome, proof }`).
@@ -79,7 +82,8 @@ Use optional `ContractView.binding` when a host declares more than one binding f
 
 ## Choose a profile and turn request
 
-`ContractView.profile` is required and takes `"agentic"`, `"pure_reasoning"`, or `"structured_shot"`. `ContractView` also accepts optional `binding`, `permissionMode`, `cwd`, `timeoutMs`, `model`, `resume`, `mcpServers`, `sandboxPolicy` (`SandboxPolicyView`: `"host_default" | "read_only" | "workspace_write" | "full_access"`, omitted by default), `instructions` (agentic), `maxTurns` (positive integer, agentic), and `env` (`EnvVarView { key, value }`). A `TurnRequestView` carries `prompt` (required), optional `profile`, optional `consent` (`{ provider, modelId, api, baseUrl }`), optional `outputSchema`, optional `instructions` (`string | null` on `pure_reasoning` and `structured_shot`), and optional `attachments` (`ContentBlockView[]` on `agentic`).
+- **`ContractView`** requires `profile` (`"agentic"`, `"pure_reasoning"`, or `"structured_shot"`) and accepts optional `binding`, `permissionMode`, `cwd`, `timeoutMs`, `model`, `resume`, `mcpServers`, `sandboxPolicy` (`SandboxPolicyView`: `"host_default" | "read_only" | "workspace_write" | "full_access"`, omitted by default), `instructions` (`agentic`), `maxTurns` (positive integer, `agentic`), and `env` (`EnvVarView { key, value }`).
+- **`TurnRequestView`** requires `prompt` and accepts optional `profile`, `consent` (`{ provider, modelId, api, baseUrl }`), `outputSchema`, `instructions` (`string | null` on `pure_reasoning` and `structured_shot`), and `attachments` (`ContentBlockView[]` on `agentic`).
 
 - On `agentic` sessions, pass `{ prompt }` or `{ prompt, attachments }`. Attachments accept `{ type: "text", text }`, `{ type: "image_base64", mediaType, data }`, `{ type: "image_path", path }`, and `{ type: "file_ref", path, mimeType? }`; a non-empty list becomes `TurnRequest::Multimodal` with the prompt prepended as a text block. Supplying `consent`, `outputSchema`, or `instructions` throws `INVALID_INPUT`, and non-agentic profiles reject non-empty `attachments` with `INVALID_INPUT`.
 - On `structured_shot` sessions, pass `{ prompt, outputSchema }`. `outputSchema` is required, `consent` throws `INVALID_INPUT`, optional `instructions` supplies task-scoped instructions, and there is no request-level deadline field.
@@ -106,26 +110,21 @@ Per-driver mapping (Codex sandbox pinning, Claude routing, drivers without permi
 
 ## Set timeouts and models
 
-`timeoutMs` in `ContractView` sets the only overall turn deadline. It must be positive and representable as `u64`. Zero or unrepresentable values throw `INVALID_INPUT`, and there is no fixed upper cap. Omit `timeoutMs` to run without an overall deadline. Drivers still enforce their own protocol-step budgets for handshake, cancel, and close.
-
-`model` in `ContractView` has the shape `{ modelId, provider?, reasoningEffort?, serviceTier? }`. It is admitted on `agentic` and `structured_shot` and throws `INVALID_INPUT` on `pure_reasoning`. Admission requires `supportsModelSelection` on the binding row, `supportsModelProvider` for a provider override, and `safe_catalog_name`-valid values (`INVALID_INPUT` when unsafe, `UNSUPPORTED` when the driver lacks a flag). The kernel does not require catalog membership: pass a real provider ID (`kind === "real"`) when you have one, never `"host_managed"`, and omit `provider` for a `host_managed`-only or uncatalogued destination. Provider overrides are independent of `customizable` and `catalogAvailable`. Full model-selection and `setModel` rules are in [session profiles and support levels](concepts-and-security.md#session-profiles-and-support-levels).
-
-For `structured_shot` turns, `TurnRequestView.instructions` is optional and task-scoped: `omp-structured-shot` and `claude` pass it as the sealed `--system-prompt` argument for each ephemeral process, and `codex` starts an ephemeral per-turn thread with `developer_instructions`. Codex maps a JSON-RPC `-32602` (`InvalidParams`) structured-schema rejection to `INVALID_INPUT`. Keep `outputSchema` values inside the portable strict-object JSON Schema subset accepted by all three drivers: `type: "object"`, `additionalProperties: false`, every declared property listed in `required`, nullable fields expressed as `["<type>", "null"]`, and no `oneOf` + `const` discriminator idioms. There are no per-keyword schema dialect capability flags.
+- **`timeoutMs`** in `ContractView` sets the only overall turn deadline. It must be positive and representable as `u64`; zero or unrepresentable values throw `INVALID_INPUT`, and there is no fixed upper cap. Omit `timeoutMs` to run without an overall deadline. Drivers enforce separate protocol-step budgets for handshake, cancel, and close.
+- **`model`** in `ContractView` has the shape `{ modelId, provider?, reasoningEffort?, serviceTier? }`. It is admitted on `agentic` and `structured_shot` and throws `INVALID_INPUT` on `pure_reasoning`.
+  - Admission requires `supportsModelSelection` on the binding row, `supportsModelProvider` for a provider override, and `safe_catalog_name`-valid values (`INVALID_INPUT` when unsafe, `UNSUPPORTED` when the driver lacks a flag).
+  - Catalog membership is not required: pass a real provider ID (`kind === "real"`) when you have one, never `"host_managed"`, and omit `provider` for a `host_managed`-only or uncatalogued destination. Provider overrides are independent of `customizable` and `catalogAvailable`. Full rules live in [session profiles and support levels](concepts-and-security.md#session-profiles-and-support-levels).
+- **`structured_shot` instructions and schema:** `TurnRequestView.instructions` is optional and task-scoped: `omp-structured-shot` and `claude` pass it as the sealed `--system-prompt` argument for each ephemeral process, and `codex` starts an ephemeral per-turn thread with `developer_instructions`. Codex maps a JSON-RPC `-32602` (`InvalidParams`) structured-schema rejection to `INVALID_INPUT`. Keep `outputSchema` inside the portable strict-object JSON Schema subset accepted by all three drivers: `type: "object"`, `additionalProperties: false`, every declared property listed in `required`, nullable fields expressed as `["<type>", "null"]`, and no `oneOf` + `const` discriminator idioms. There are no per-keyword schema dialect capability flags.
 
 ## Read model catalogs and session models
 
-Read `catalogTier` and `catalogReason` on the runtime's `AdaptationView` row from
-`hub.discover()` alongside `hub.listModels(runtime)`. `catalogTier` is `"catalog"`,
-`"default_only"`, `"session_advertised"`, or `"unavailable"`; `catalogAvailable` is
-`true` only when discovery is verified and the tier is `"catalog"`, while `default_only`
-catalogs (`dsh`) still resolve through `listModels` with `defaultProvider`/`defaultModel`.
-`provider.kind` is `"real"` or `"host_managed"` (`defaultProvider` is never
-`host_managed`), and `droppedCount` is a sanitized count only. When `listModels`
-rejects, the error message is `model catalog is <tier> (<reason>)`: call
-`advertisedModels()` / `currentModel()` for `session_advertised`, or offer a manual
-`{ modelId }` override (with a typed real `provider` when `supportsModelProvider`) for
-`unavailable`. Full fields and recipes are in [supported harnesses](supported-harnesses.md#catalog-recipes-and-availability)
-and [session profiles and support levels](concepts-and-security.md#session-profiles-and-support-levels).
+Read `catalogTier` and `catalogReason` on the runtime's `AdaptationView` row from `hub.discover()` alongside `hub.listModels(runtime)`:
+
+- `catalogTier` is `"catalog"`, `"default_only"`, `"session_advertised"`, or `"unavailable"`. `catalogAvailable` is `true` only when discovery is verified and the tier is `"catalog"`; `default_only` catalogs (`dsh`) resolve through `listModels` with `defaultProvider`/`defaultModel`.
+- `provider.kind` is `"real"` or `"host_managed"` (`defaultProvider` is never `host_managed`), and `droppedCount` is a sanitized count only.
+- When `listModels` rejects, the message is `model catalog is <tier> (<reason>)`: call `advertisedModels()` / `currentModel()` for `session_advertised`, or offer a manual `{ modelId }` override (with a typed real `provider` when `supportsModelProvider`) for `unavailable`.
+
+Full fields and recipes are in [supported harnesses](supported-harnesses.md#catalog-recipes-and-availability) and [session profiles and support levels](concepts-and-security.md#session-profiles-and-support-levels).
 
 ```ts
 import { AgentsHub } from "agents-hub";
@@ -164,18 +163,9 @@ field never qualifies; there is no separate `exactDestination` boolean.
 
 ## Stream frames and handle refusals
 
-`session.turn(request, onFrame?, onApproval?)` streams `FrameView` values FIFO with
-monotonic `seq` and resolves with `TurnOutcomeView` (`{ stop: { reason }, usage? }`).
-Frames include `text`, `thought`, `tool_call`, `tool_call_update` (optional `status`,
-`isError`, `exitCode`, `diff`), `status`, and `plan` (payload-faithful text bounded
-only to the metadata limit). One explicit per-turn 64 MiB memory guard returns
-`PROTOCOL_ERROR` instead of truncating frames; model and tool payloads pass through
-faithfully. A failed turn rejects with `{ code, message }` and never resolves
-`"refused"`. `AgentsHub.parseRefusal(error)` returns
-`{ code, message, promptDispatched } | null` without throwing; `promptDispatched` is
-true only after prompt bytes were sent. Closed enums (`RefusalCode`, `Cleanup`,
-`PermissionMode`, `SandboxPolicyView`, ...) are `PropEnum` unions. See [frames,
-payload fidelity and the opaque boundary](concepts-and-security.md#frames-payload-fidelity-and-the-opaque-boundary).
+- **`session.turn(request, onFrame?, onApproval?)`** streams `FrameView` values FIFO with monotonic `seq` and resolves with `TurnOutcomeView` (`{ stop: { reason }, usage? }`).
+- **Frames** include `text`, `thought`, `tool_call`, `tool_call_update` (optional `status`, `isError`, `exitCode`, `diff`), `status`, and `plan` (payload-faithful text bounded only to the metadata limit). One explicit per-turn 64 MiB memory guard returns `PROTOCOL_ERROR` instead of truncating frames; model and tool payloads pass through faithfully.
+- **Refusals:** a failed turn rejects with `{ code, message }` and never resolves `"refused"`. `AgentsHub.parseRefusal(error)` returns `{ code, message, promptDispatched } | null` without throwing; `promptDispatched` is `true` only after prompt bytes were sent. Closed enums (`RefusalCode`, `Cleanup`, `PermissionMode`, `SandboxPolicyView`, ...) are `PropEnum` unions. See [frames, payload fidelity and the opaque boundary](concepts-and-security.md#frames-payload-fidelity-and-the-opaque-boundary).
 
 ## Cancel and close sessions
 
