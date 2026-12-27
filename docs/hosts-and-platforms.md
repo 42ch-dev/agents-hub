@@ -48,13 +48,15 @@ authoritative credential, environment, and host-auth policy.
 | Platform | Status | Details |
 |---|---|---|
 | Linux (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. Pull-request CI runs Linux jobs on `ubuntu-latest`. |
-| macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. A dedicated off-PR macOS workflow runs on `macos-latest` for main pushes, the daily schedule, and manual dispatch. |
+| macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. A dedicated off-PR macOS workflow runs on the self-hosted macOS ARM64 runner (`[self-hosted, macOS, ARM64]`) for main pushes, the daily schedule, and manual dispatch. |
 | Windows | Supported in code | NTFS DACL/SID executable trust, `PATHEXT`/`.cmd` discovery with validated batch invocation, and Win32 Job Object supervision with PID-list reclaim observation. A dedicated off-PR Windows workflow runs on `windows-latest` for main pushes, the daily schedule, and manual dispatch. |
 
 Pull-request CI runs on Ubuntu Linux only. The dedicated `.github/workflows/macos.yml`,
 `.github/workflows/windows.yml`, and `.github/workflows/nix.yml` workflows run off PR
-on pushes to `main`, the daily `schedule`, and `workflow_dispatch`: macOS tests
-`agents-hub` and `agents-hub-fixtures` on `macos-latest`, Windows runs clippy, checks
+on pushes to `main`, the daily `schedule`, and `workflow_dispatch`: macOS runs nextest
+for `agents-hub`, `agents-hub-fixtures`, `agents-hub-nshm`, `agents-hub-conformance`,
+and `agents-hub-dev` plus workspace doctests with `all-drivers` on the self-hosted
+macOS ARM64 runner (`[self-hosted, macOS, ARM64]`), Windows runs clippy, checks
 `agents-hub-nshm` and runs library plus explicit Windows integration tests
 (`handles_windows`, `discovery_windows`, and the Windows reclaim tests) on
 `windows-latest`, and Nix validates the locked flake and dev shell on `ubuntu-latest`.
