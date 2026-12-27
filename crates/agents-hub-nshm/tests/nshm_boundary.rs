@@ -1902,6 +1902,19 @@ impl ApprovalCallback {
                 "approval promise rejected".to_owned(),
             ))),
             "invalid" => self.respond(call, serde_json::json!({"kind": "unknown"})),
+            "secret_error" => call.reply(Err(nsh_core::element::Exception::from(
+                "policy\u{202e}failed: Bearer sk-live-secret-123456 token=ghp_secret12345 password=hunter2 secret=topsecret".to_owned(),
+            ))),
+            "secret_invalid" => self.respond(
+                call,
+                serde_json::json!({
+                    "kind": "user_input",
+                    "text": {
+                        "authorization": "Bearer sk-live-secret-123456",
+                        "token": "ghp_secret12345",
+                    },
+                }),
+            ),
             "deferred" | "hang" => {
                 self.control.pending.borrow_mut().push(call);
                 let _ = self.control.events.send(());
@@ -4309,6 +4322,7 @@ mod approval_boundary_tests {
     struct ApprovalDriver {
         frames: Vec<TurnFrame>,
         fail_on_approval_error: bool,
+        hang_on_approval_error: bool,
         capture: Arc<ApprovalCapture>,
     }
 
@@ -4359,6 +4373,7 @@ mod approval_boundary_tests {
                 handler: options.approval_handler,
                 frames: self.frames.clone(),
                 fail_on_approval_error: self.fail_on_approval_error,
+                hang_on_approval_error: self.hang_on_approval_error,
                 capture: Arc::clone(&self.capture),
             }))
         }
@@ -4368,6 +4383,7 @@ mod approval_boundary_tests {
         handler: Option<Arc<dyn ApprovalHandler>>,
         frames: Vec<TurnFrame>,
         fail_on_approval_error: bool,
+        hang_on_approval_error: bool,
         capture: Arc<ApprovalCapture>,
     }
 
@@ -4427,8 +4443,9 @@ mod approval_boundary_tests {
                     })
                 }
                 Err(error) if self.fail_on_approval_error => {
-                    Err(Refused::new(error.code, "approval failed").with_prompt_dispatched(true))
+                    Err(error.with_prompt_dispatched(true))
                 }
+                Err(_) if self.hang_on_approval_error => std::future::pending().await,
                 Err(_) => Ok(TurnOutcome {
                     stop: StopReason::EndTurn,
                     usage: None,
@@ -4457,6 +4474,19 @@ mod approval_boundary_tests {
     async fn approval_hub(
         frames: Vec<TurnFrame>,
         fail_on_approval_error: bool,
+    ) -> (
+        Instance<AgentsHub>,
+        agents_hub_nshm::RuntimeView,
+        tempfile::TempDir,
+        Arc<ApprovalCapture>,
+    ) {
+        approval_hub_with(frames, fail_on_approval_error, false).await
+    }
+
+    async fn approval_hub_with(
+        frames: Vec<TurnFrame>,
+        fail_on_approval_error: bool,
+        hang_on_approval_error: bool,
     ) -> (
         Instance<AgentsHub>,
         agents_hub_nshm::RuntimeView,
@@ -4495,6 +4525,7 @@ mod approval_boundary_tests {
             vec![Arc::new(ApprovalDriver {
                 frames,
                 fail_on_approval_error,
+                hang_on_approval_error,
                 capture: Arc::clone(&capture),
             }) as Arc<dyn Driver>],
             directory.path(),
@@ -4727,6 +4758,102 @@ mod approval_boundary_tests {
         assert_eq!(message, "approval callback timed out");
         Session::close(session).await.expect("close session");
         AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_timeout_does_not_disable_turn_timeout() {
+        let (instance, runtime, _directory, capture) =
+            approval_hub_with(Vec::new(), false, true).await;
+        let contract = interactive_contract()
+            .with_timeout_ms(Some(160))
+            .with_approval_timeout_ms(Some(100));
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, contract)
+                .await
+                .expect("open session"),
+        );
+        let (control, _events) = ApprovalControl::new();
+        let host = JsonTestHost::with_approval(control);
+        let callback = approval_callback(&host, "hang");
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            Session::turn(
+                session.clone(),
+                TurnRequestView::new("hello".to_owned()),
+                None,
+                Some(callback),
+            ),
+        )
+        .await
+        .expect("turn timeout must stay bounded after approval timeout")
+        .expect_err("continued turn must time out");
+        assert_eq!(error.code(), Some("TIMEOUT"));
+        assert!(
+            started.elapsed() >= Duration::from_millis(220),
+            "turn timeout must resume after the approval pause: {:?}",
+            started.elapsed()
+        );
+        let (code, message) = recorded_error(&capture);
+        assert_eq!(code, Refusal::Timeout);
+        assert_eq!(message, "approval callback timed out");
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_failures_redact_secrets() {
+        const SECRETS: [&str; 4] = [
+            "sk-live-secret-123456",
+            "ghp_secret12345",
+            "hunter2",
+            "topsecret",
+        ];
+        for mode in ["secret_error", "secret_invalid"] {
+            let (instance, runtime, _directory, capture) = approval_hub(Vec::new(), true).await;
+            let session = Instance::new(
+                AgentsHub::open_session(instance.clone(), runtime, interactive_contract())
+                    .await
+                    .expect("open session"),
+            );
+            let (control, _events) = ApprovalControl::new();
+            let host = JsonTestHost::with_approval(control);
+            let callback = approval_callback(&host, mode);
+            let error = Session::turn(
+                session.clone(),
+                TurnRequestView::new("hello".to_owned()),
+                None,
+                Some(callback),
+            )
+            .await
+            .expect_err("approval failure must refuse the turn");
+            assert_eq!(error.code(), Some("INTERNAL"));
+            let js_message = error.message();
+            assert!(
+                js_message.starts_with("approval callback failed:"),
+                "{mode} must identify the callback failure: {js_message}"
+            );
+            let (code, message) = recorded_error(&capture);
+            assert_eq!(code, Refusal::Internal);
+            assert!(
+                message.starts_with("approval callback failed:"),
+                "{mode} must identify the callback failure: {message}"
+            );
+            for rendered in [js_message, message.as_str()] {
+                for secret in SECRETS {
+                    assert!(
+                        !rendered.contains(secret),
+                        "{mode} leaked {secret}: {rendered}"
+                    );
+                }
+                assert!(
+                    !rendered.contains('\u{202e}'),
+                    "{mode} kept a format character: {rendered}"
+                );
+            }
+            Session::close(session).await.expect("close session");
+            AgentsHub::close(instance).await.expect("close hub");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

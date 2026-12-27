@@ -1256,7 +1256,7 @@ pub struct ContractView {
     pub permission_mode: Option<PermissionMode>,
     /// Working directory override for this session.
     pub cwd: Option<String>,
-    /// One-turn wall-clock bound in milliseconds.
+    /// One-turn wall-clock bound in milliseconds; interactive approval waits pause the bound while live, and non-`Timeout` cancel refusals during timeout enforcement are reported instead of `TIMEOUT`.
     pub timeout_ms: Option<u64>,
     /// Optional wall-clock bound in milliseconds for one interactive approval callback; independent of `timeout_ms` and absent means 300 seconds.
     pub approval_timeout_ms: Option<u64>,

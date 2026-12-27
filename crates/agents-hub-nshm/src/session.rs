@@ -30,16 +30,389 @@ fn approval_unavailable() -> Refused {
     Refused::new(Refusal::Cancelled, "approval callback unavailable")
 }
 
+const MAX_APPROVAL_RAW_CHARS: usize = 1024;
+const MAX_APPROVAL_DETAIL_CHARS: usize = 160;
+
 fn approval_callback_failed(detail: &str) -> Refused {
-    let detail: String = detail
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .take(160)
-        .collect();
-    Refused::new(
-        Refusal::Internal,
-        format!("approval callback failed: {detail}"),
+    let message = match sanitize_approval_detail(detail) {
+        Some(detail) => format!("approval callback failed: {detail}"),
+        None => "approval callback failed".to_owned(),
+    };
+    Refused::new(Refusal::Internal, message)
+}
+
+fn is_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{feff}'
     )
+}
+
+fn approval_key_is_sensitive(key: &str) -> bool {
+    let compact: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    matches!(
+        compact.as_str(),
+        "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "secret"
+            | "clientsecret"
+            | "key"
+            | "apikey"
+            | "xapikey"
+            | "password"
+            | "passwd"
+            | "auth"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "cookie"
+            | "session"
+            | "bearer"
+            | "privatekey"
+            | "user"
+            | "username"
+            | "email"
+            | "account"
+            | "accountid"
+            | "path"
+            | "file"
+            | "home"
+    ) || compact.ends_with("token")
+        || compact.ends_with("secret")
+        || compact.ends_with("password")
+        || compact.ends_with("apikey")
+}
+
+fn is_boundary_trim_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\''
+            | '`'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '<'
+            | '>'
+            | ','
+            | ';'
+            | ':'
+            | '.'
+            | '!'
+            | '?'
+            | '*'
+            | '_'
+            | '~'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{201c}'
+            | '\u{201d}'
+    )
+}
+
+fn trim_token_boundary_punctuation(token: &str) -> &str {
+    token.trim_matches(is_boundary_trim_char)
+}
+
+fn token_has_trailing_sensitive_key(token: &str) -> bool {
+    let trimmed =
+        token.trim_matches(|ch: char| is_boundary_trim_char(ch) && !matches!(ch, ':' | '='));
+    let Some(key) = trimmed
+        .strip_suffix(':')
+        .or_else(|| trimmed.strip_suffix('='))
+    else {
+        return false;
+    };
+    let key = key.trim_matches(is_boundary_trim_char);
+    !key.is_empty() && approval_key_is_sensitive(key)
+}
+
+fn token_is_bare_sensitive_key(token: &str) -> bool {
+    let key = trim_token_boundary_punctuation(token);
+    !key.is_empty() && approval_key_is_sensitive(key)
+}
+
+fn auth_scheme_label(token: &str) -> Option<&'static str> {
+    let trimmed = trim_token_boundary_punctuation(token);
+    if trimmed.eq_ignore_ascii_case("bearer") {
+        Some("Bearer")
+    } else if trimmed.eq_ignore_ascii_case("basic") {
+        Some("Basic")
+    } else {
+        None
+    }
+}
+
+fn is_auth_scheme(token: &str) -> bool {
+    auth_scheme_label(token).is_some()
+}
+
+fn token_ends_with_auth_scheme(token: &str) -> bool {
+    let trimmed = trim_token_boundary_punctuation(token).to_ascii_lowercase();
+    [
+        "=bearer",
+        ":bearer",
+        "=basic",
+        ":basic",
+        "=\"bearer",
+        ":\"bearer",
+        "='bearer",
+        ":'bearer",
+        "=`bearer",
+        ":`bearer",
+        "=\u{201c}bearer",
+        ":\u{201c}bearer",
+        "=\u{2018}bearer",
+        ":\u{2018}bearer",
+    ]
+    .iter()
+    .any(|suffix| trimmed.ends_with(*suffix))
+}
+
+fn unclosed_auth_scheme_quote(token: &str) -> Option<char> {
+    if let Some(quote) = opens_unclosed_quote(token) {
+        return Some(quote);
+    }
+    if !token_ends_with_auth_scheme(token) {
+        return None;
+    }
+    let trimmed = trim_token_boundary_punctuation(token);
+    let lower = trimmed.to_ascii_lowercase();
+    let scheme_len = if lower.ends_with("bearer") {
+        "bearer".len()
+    } else if lower.ends_with("basic") {
+        "basic".len()
+    } else {
+        return None;
+    };
+    let quote = trimmed[..trimmed.len() - scheme_len].chars().next_back()?;
+    matches!(quote, '"' | '\'' | '`' | '\u{201c}' | '\u{2018}').then_some(quote)
+}
+
+fn opens_unclosed_quote(token: &str) -> Option<char> {
+    let mut chars = token.chars();
+    let first = chars.next()?;
+    if matches!(first, '"' | '\'' | '`') && !chars.as_str().contains(first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// Mirrors the kernel upstream-error sanitizer for approval callback details.
+fn token_is_sensitive(token: &str) -> bool {
+    let token = trim_token_boundary_punctuation(token);
+    let lower = token.to_ascii_lowercase();
+    if let Some((_scheme, rest)) = token.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+        if let Some((_, query)) = rest.split_once('?') {
+            for pair in query.split('&') {
+                if let Some((key, value)) = pair.split_once('=')
+                    && !value.is_empty()
+                    && approval_key_is_sensitive(key)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if token.starts_with('/')
+        && [
+            "/users/",
+            "/home/",
+            "/root/",
+            "/private/",
+            "/var/",
+            "/etc/",
+            "/tmp/",
+            "/opt/",
+            "/library/",
+            "/applications/",
+            "/volumes/",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    if token.starts_with("~/")
+        || token.starts_with("~\\")
+        || lower.starts_with("c:\\")
+        || lower.starts_with("c:/")
+        || token.starts_with("\\\\")
+        || lower.contains("/users/")
+        || lower.contains("/home/")
+        || lower.contains("/private/")
+        || lower.contains("\\users\\")
+    {
+        return true;
+    }
+    if let Some((local, domain)) = token.split_once('@')
+        && !local.is_empty()
+        && domain.contains('.')
+        && !token.contains('/')
+    {
+        return true;
+    }
+    for separator in ['=', ':'] {
+        if let Some((key, value)) = token.split_once(separator)
+            && !value.is_empty()
+            && approval_key_is_sensitive(key)
+        {
+            return true;
+        }
+    }
+    if [
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "akia",
+        "asia",
+        "aiza",
+        "xoxb-",
+        "xoxp-",
+        "eyj",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    if lower.contains("sk-") || lower.contains("ghp_") || lower.contains("github_pat_") {
+        return true;
+    }
+    let len = token.len();
+    if len >= 32
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '_' | '-'))
+    {
+        let hexish = token.chars().all(|ch| ch.is_ascii_hexdigit());
+        let has_base64_punctuation =
+            token.contains('=') || token.contains('+') || token.contains('/');
+        let has_digit = token.chars().any(|ch| ch.is_ascii_digit());
+        let has_alpha = token.chars().any(|ch| ch.is_ascii_alphabetic());
+        if hexish
+            || has_base64_punctuation
+            || (has_digit && has_alpha && len >= 40 && !token.contains('-'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns a bounded, secret-free approval failure summary, or `None` when no
+/// safe detail remains.
+fn sanitize_approval_detail(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_APPROVAL_RAW_CHARS));
+    for ch in raw.chars().take(MAX_APPROVAL_RAW_CHARS) {
+        if ch.is_control() || is_format_char(ch) {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let mut parts = Vec::new();
+    let mut tokens = cleaned.split_whitespace().peekable();
+    let mut redact_next = false;
+    let mut redact_quote = None;
+    let mut redacted_only = true;
+    while let Some(token) = tokens.next() {
+        if let Some(quote) = redact_quote {
+            parts.push("[redacted]".to_owned());
+            if token.contains(quote) {
+                redact_quote = None;
+            }
+            continue;
+        }
+        if redact_next {
+            if let Some(label) = auth_scheme_label(token) {
+                parts.push(label.to_owned());
+                if let Some(quote) = unclosed_auth_scheme_quote(token) {
+                    redact_next = false;
+                    redact_quote = Some(quote);
+                }
+                continue;
+            }
+            parts.push("[redacted]".to_owned());
+            redact_next = false;
+            redact_quote = opens_unclosed_quote(token);
+            continue;
+        }
+        if let Some(label) = auth_scheme_label(token) {
+            parts.push(label.to_owned());
+            if let Some(quote) = unclosed_auth_scheme_quote(token) {
+                redact_quote = Some(quote);
+            } else {
+                redact_next = true;
+            }
+            continue;
+        }
+        let trailing_separator = token_has_trailing_sensitive_key(token);
+        let standalone_separator = !trailing_separator
+            && token_is_bare_sensitive_key(token)
+            && matches!(tokens.peek().copied(), Some(":") | Some("="));
+        if trailing_separator || standalone_separator {
+            parts.push("[redacted]".to_owned());
+            if standalone_separator && let Some(separator) = tokens.next() {
+                parts.push(separator.to_owned());
+            }
+            if matches!(tokens.peek().copied(), Some(next) if is_auth_scheme(next))
+                && let Some(next) = tokens.next()
+                && let Some(label) = auth_scheme_label(next)
+            {
+                parts.push(label.to_owned());
+                if let Some(quote) = unclosed_auth_scheme_quote(next) {
+                    redact_quote = Some(quote);
+                    continue;
+                }
+            }
+            redact_next = true;
+            continue;
+        }
+        if token_is_sensitive(token) {
+            parts.push("[redacted]".to_owned());
+            if token_ends_with_auth_scheme(token) {
+                if let Some(quote) = unclosed_auth_scheme_quote(token) {
+                    redact_quote = Some(quote);
+                } else {
+                    redact_next = true;
+                }
+            }
+        } else {
+            if token_is_bare_sensitive_key(token) {
+                redact_next = true;
+            }
+            redacted_only = false;
+            parts.push(token.to_owned());
+        }
+    }
+    if redacted_only {
+        return None;
+    }
+    let joined = parts.join(" ");
+    let bounded: String = joined.chars().take(MAX_APPROVAL_DETAIL_CHARS).collect();
+    let trimmed = bounded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 struct ApprovalJob {
@@ -122,17 +495,27 @@ struct PendingApproval {
     reply: oneshot::Sender<Result<ApprovalDecision, Refused>>,
 }
 
-async fn next_approval(
-    pending: &mut Vec<PendingApproval>,
-) -> (
-    Result<ApprovalAnswer, String>,
-    oneshot::Sender<Result<ApprovalDecision, Refused>>,
-) {
+enum PendingOutcome {
+    Answered(
+        Result<ApprovalAnswer, String>,
+        oneshot::Sender<Result<ApprovalDecision, Refused>>,
+    ),
+    Abandoned,
+}
+
+async fn next_approval(pending: &mut Vec<PendingApproval>) -> PendingOutcome {
     std::future::poll_fn(|cx| {
         for index in 0..pending.len() {
             if let Poll::Ready(result) = Pin::new(&mut pending[index].answer).poll(cx) {
                 let done = pending.swap_remove(index);
-                return Poll::Ready((result, done.reply));
+                return Poll::Ready(PendingOutcome::Answered(result, done.reply));
+            }
+            if Pin::new(&mut pending[index].reply)
+                .poll_closed(cx)
+                .is_ready()
+            {
+                pending.swap_remove(index);
+                return Poll::Ready(PendingOutcome::Abandoned);
             }
         }
         Poll::Pending
@@ -292,12 +675,13 @@ async fn pump_frames<T>(
                 None => approval_rx = None,
             },
             done = next_approval(&mut pending), if !pending.is_empty() => {
-                let (result, reply) = done;
-                let decision = match result {
-                    Ok(answer) => Ok(ApprovalDecision::from(answer.0)),
-                    Err(detail) => Err(approval_callback_failed(&detail)),
-                };
-                let _ = reply.send(decision);
+                if let PendingOutcome::Answered(result, reply) = done {
+                    let decision = match result {
+                        Ok(answer) => Ok(ApprovalDecision::from(answer.0)),
+                        Err(detail) => Err(approval_callback_failed(&detail)),
+                    };
+                    let _ = reply.send(decision);
+                }
                 if pending.is_empty()
                     && let (Some(deadline), Some(paused)) = (deadline.as_mut(), paused_at.take())
                 {
@@ -307,9 +691,16 @@ async fn pump_frames<T>(
             _ = tokio::time::sleep_until(
                 deadline.unwrap_or_else(tokio::time::Instant::now)
             ), if deadline.is_some() && pending.is_empty() => {
-                let _ = tokio::time::timeout(Duration::from_secs(5), session.cancel()).await;
-                break Err(Refused::from(Refusal::Timeout)
-                    .with_prompt_dispatched(session.prompt_dispatched()));
+                match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
+                    Ok(Err(error)) if error.code != Refusal::Timeout => {
+                        let dispatched = error.prompt_dispatched || session.prompt_dispatched();
+                        break Err(error.with_prompt_dispatched(dispatched));
+                    }
+                    _ => {
+                        break Err(Refused::from(Refusal::Timeout)
+                            .with_prompt_dispatched(session.prompt_dispatched()));
+                    }
+                }
             }
         }
     };
@@ -906,6 +1297,66 @@ mod tests {
         }
     }
 
+    struct CancelRefusingDriver;
+
+    #[async_trait]
+    impl DriverSession for CancelRefusingDriver {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            std::future::pending().await
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Err(Refused::new(Refusal::Internal, "cancel refused").with_prompt_dispatched(true))
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_timeout_preserves_non_timeout_cancel_refusal() {
+        let error = stream_turn(
+            Arc::new(CancelRefusingDriver),
+            TurnRequest::Agentic {
+                prompt: "hang".to_owned(),
+            },
+            None,
+            None,
+            None,
+            Some(Duration::from_millis(20)),
+        )
+        .await
+        .expect_err("refused cancel must surface instead of TIMEOUT");
+        assert_eq!(error.code(), Some("INTERNAL"));
+        assert_eq!(error.message(), "cancel refused");
+        let JsError::Fields(fields) = &error else {
+            panic!("cancel refusal must attach fields");
+        };
+        assert_eq!(
+            fields
+                .field("promptDispatched")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+    }
+
     #[tokio::test]
     async fn turn_timeout_cancels_and_refuses_interactive_turn() {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -926,6 +1377,28 @@ mod tests {
         .expect_err("bounded interactive turn must time out");
         assert_eq!(error.code(), Some("TIMEOUT"));
         assert!(cancelled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn approval_failure_details_are_sanitized_and_bounded() {
+        assert_eq!(
+            approval_callback_failed("approval callback threw").message,
+            "approval callback failed: approval callback threw"
+        );
+        let redacted = approval_callback_failed(
+            "policy failed: Bearer sk-live-secret-123456 token=ghp_secret12345 password=hunter2 \u{202e}",
+        );
+        assert!(redacted.message.starts_with("approval callback failed:"));
+        for secret in ["sk-live-secret-123456", "ghp_secret12345", "hunter2"] {
+            assert!(!redacted.message.contains(secret), "leaked {secret}");
+        }
+        assert!(!redacted.message.contains('\u{202e}'));
+        assert_eq!(
+            approval_callback_failed("Bearer sk-live-secret-123456").message,
+            "approval callback failed"
+        );
+        let long = approval_callback_failed(&"word ".repeat(100));
+        assert!(long.message.len() <= "approval callback failed: ".len() + 160);
     }
 
     #[tokio::test]
