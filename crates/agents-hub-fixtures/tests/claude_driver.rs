@@ -9,7 +9,6 @@ use common::{
     assert_no_group_members, current_uid, lock_env, wait_for_file,
 };
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -122,12 +121,17 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!("{}/bin:/usr/bin:/bin", self.home.display()),
+        );
         ProbeEnv::new(
             PathBuf::from("/bin/zsh"),
             self.home.clone(),
             current_uid(),
             Duration::from_secs(5),
-            HashMap::new(),
+            env,
         )
     }
 
