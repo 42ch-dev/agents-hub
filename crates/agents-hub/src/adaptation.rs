@@ -632,6 +632,21 @@ mod tests {
         protocol_has_no_listing: bool,
     }
 
+    impl Default for StubDriver {
+        fn default() -> Self {
+            Self {
+                transport: Transport::Acp { args: Vec::new() },
+                supported_profiles: vec![SessionProfile::Agentic],
+                supports_model_provider: false,
+                supports_reasoning_effort: false,
+                supports_service_tier: false,
+                catalogs: Vec::new(),
+                advertises_session_models: false,
+                protocol_has_no_listing: false,
+            }
+        }
+    }
+
     #[async_trait::async_trait]
     impl Driver for StubDriver {
         fn id(&self) -> DriverId {
@@ -772,14 +787,10 @@ mod tests {
     fn classify_partial_driver_keeps_registered_binding_ready() {
         let hub = AgentsHub::with_drivers(
             vec![Arc::new(StubDriver {
-                transport: Transport::Acp { args: Vec::new() },
-                supported_profiles: vec![SessionProfile::Agentic],
                 supports_model_provider: true,
                 supports_reasoning_effort: true,
-                supports_service_tier: false,
                 catalogs: vec![CatalogSource::OmpRpcAvailableModels],
-                advertises_session_models: false,
-                protocol_has_no_listing: false,
+                ..StubDriver::default()
             })],
             std::env::temp_dir(),
         );
@@ -840,14 +851,8 @@ mod tests {
         let hub = AgentsHub::with_drivers(
             vec![
                 Arc::new(StubDriver {
-                    transport: Transport::Acp { args: Vec::new() },
-                    supported_profiles: vec![SessionProfile::Agentic],
-                    supports_model_provider: false,
-                    supports_reasoning_effort: false,
-                    supports_service_tier: false,
                     catalogs: vec![CatalogSource::OmpRpcAvailableModels],
-                    advertises_session_models: false,
-                    protocol_has_no_listing: false,
+                    ..StubDriver::default()
                 }),
                 Arc::new(StubDriver {
                     transport: Transport::Rpc {
@@ -855,12 +860,8 @@ mod tests {
                         args: Vec::new(),
                     },
                     supported_profiles: vec![SessionProfile::PureReasoning],
-                    supports_model_provider: false,
-                    supports_reasoning_effort: false,
-                    supports_service_tier: false,
                     catalogs: vec![CatalogSource::OmpRpcAvailableModels],
-                    advertises_session_models: false,
-                    protocol_has_no_listing: false,
+                    ..StubDriver::default()
                 }),
             ],
             std::env::temp_dir(),
@@ -939,14 +940,10 @@ mod tests {
 
     fn driver(catalogs: Vec<CatalogSource>, ads: bool, no_listing: bool) -> StubDriver {
         StubDriver {
-            transport: Transport::Acp { args: Vec::new() },
-            supported_profiles: vec![SessionProfile::Agentic],
-            supports_model_provider: false,
-            supports_reasoning_effort: false,
-            supports_service_tier: false,
             catalogs,
             advertises_session_models: ads,
             protocol_has_no_listing: no_listing,
+            ..StubDriver::default()
         }
     }
 
@@ -1155,14 +1152,9 @@ mod tests {
     fn classify_marks_undeclared_profile_as_driver_not_registered() {
         let hub = AgentsHub::with_drivers(
             vec![Arc::new(StubDriver {
-                transport: Transport::Acp { args: Vec::new() },
                 supported_profiles: Vec::new(),
-                supports_model_provider: false,
-                supports_reasoning_effort: false,
-                supports_service_tier: false,
                 catalogs: vec![CatalogSource::OmpRpcAvailableModels],
-                advertises_session_models: false,
-                protocol_has_no_listing: false,
+                ..StubDriver::default()
             })],
             std::env::temp_dir(),
         );

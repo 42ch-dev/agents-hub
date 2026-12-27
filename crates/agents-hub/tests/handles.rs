@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use agents_hub::manifest::{CatalogParser, CliRecipe};
 use agents_hub::{
     CatalogBinding, CatalogSource, ClientInfo, ProfileBinding, Refusal, Refused, RuntimeRegistry,
     SessionProfile, Transport, TrustFailureReason, VerifiedRuntime,
@@ -122,6 +123,13 @@ fn revalidate_rejects_a_tampered_shebang_interpreter() {
         .revalidate(&handle)
         .expect_err("tampered interpreter fails revalidation");
     assert_eq!(error.code, Refusal::UntrustedFile);
+    set_mode(&directory.path().join("interpreter"), 0o755);
+    registry.revalidate(&handle).expect("restored interpreter");
+    set_mode(&program, 0o777);
+    let error = registry
+        .revalidate(&handle)
+        .expect_err("tampered executable fails revalidation");
+    assert_eq!(error.code, Refusal::UntrustedFile);
 }
 
 #[test]
@@ -153,10 +161,16 @@ fn verify_resolves_bindings_and_catalog_binding() {
             rpc(),
         ),
     ];
-    let catalog = Some(CatalogBinding::new(
-        "pure_reasoning".to_owned(),
-        CatalogSource::OmpRpcAvailableModels,
-    ));
+    let catalog = Some(
+        CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels,
+        )
+        .with_recipes(vec![CliRecipe::new(
+            vec!["--list-models".to_owned()],
+            CatalogParser::PiListModels,
+        )]),
+    );
     let verified = VerifiedRuntime::verify("omp".to_owned(), bindings, catalog, &program)
         .expect("trusted shebang chain verifies");
     assert_eq!(verified.bindings.len(), 2);
@@ -181,6 +195,8 @@ fn verify_resolves_bindings_and_catalog_binding() {
     assert_eq!(bound.binding, "pure_reasoning");
     assert_eq!(bound.source, CatalogSource::OmpRpcAvailableModels);
     assert_eq!(bound.transport, rpc());
+    assert_eq!(bound.recipes.len(), 1);
+    assert_eq!(bound.recipes[0].args, vec!["--list-models"]);
 }
 
 #[test]

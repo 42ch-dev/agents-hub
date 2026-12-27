@@ -3598,6 +3598,24 @@ mod tests {
         service_tier: bool,
     }
 
+    impl Default for ProfileStub {
+        fn default() -> Self {
+            Self {
+                declared: super::super::Capabilities {
+                    streaming: true,
+                    cancel: true,
+                    ..super::super::Capabilities::default()
+                },
+                pure_reasoning: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+                structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+                model_selection: true,
+                model_provider: false,
+                reasoning_effort: false,
+                service_tier: false,
+            }
+        }
+    }
+
     #[async_trait]
     impl Driver for ProfileStub {
         fn id(&self) -> DriverId {
@@ -3657,19 +3675,7 @@ mod tests {
 
     #[test]
     fn model_provider_requires_a_capable_driver_and_an_exact_catalog_id() {
-        let base = ProfileStub {
-            declared: super::super::Capabilities {
-                streaming: true,
-                cancel: true,
-                ..super::super::Capabilities::default()
-            },
-            pure_reasoning: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
-            structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
-            model_selection: true,
-            model_provider: false,
-            reasoning_effort: false,
-            service_tier: false,
-        };
+        let base = ProfileStub::default();
         let selected = SessionOptions::new(".").with_model(Some(
             ModelSelection::new("model-1").with_provider(Some("openai".to_owned())),
         ));
@@ -3698,19 +3704,7 @@ mod tests {
 
     #[test]
     fn reasoning_effort_and_service_tier_require_capability_and_safe_values() {
-        let base = ProfileStub {
-            declared: super::super::Capabilities {
-                streaming: true,
-                cancel: true,
-                ..super::super::Capabilities::default()
-            },
-            pure_reasoning: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
-            structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
-            model_selection: true,
-            model_provider: false,
-            reasoning_effort: false,
-            service_tier: false,
-        };
+        let base = ProfileStub::default();
         let effort = SessionOptions::new(".").with_model(Some(
             ModelSelection::new("model-1").with_reasoning_effort(Some("high".to_owned())),
         ));
@@ -3871,9 +3865,7 @@ mod tests {
                 pure_reasoning,
                 structured_shot,
                 model_selection: false,
-                model_provider: false,
-                reasoning_effort: false,
-                service_tier: false,
+                ..ProfileStub::default()
             };
             assert_eq!(driver.supported_profiles(), expected);
         }

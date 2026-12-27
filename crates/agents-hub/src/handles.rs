@@ -1011,8 +1011,6 @@ impl RuntimeRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::{RuntimeHandle, SessionHandle};
-
     fn fixture_bindings() -> Vec<super::ProfileBinding> {
         vec![super::ProfileBinding {
             id: "agentic".to_owned(),
@@ -1087,34 +1085,10 @@ mod tests {
     }
 
     #[test]
-    fn verify_refuses_untrusted_files() {
-        use std::fs;
-
-        #[cfg(unix)]
-        use std::os::unix::fs::PermissionsExt as _;
-
+    fn verify_refuses_missing_file() {
         use super::{Refusal, VerifiedRuntime};
 
         let directory = tempfile::tempdir().expect("create fixture directory");
-        let plain = directory.path().join("plain");
-        fs::write(&plain, b"#!/bin/sh\n").expect("write fixture");
-        #[cfg(unix)]
-        {
-            assert_eq!(
-                VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &plain)
-                    .expect_err("non-executable file")
-                    .code,
-                Refusal::UntrustedFile
-            );
-            fs::set_permissions(&plain, fs::Permissions::from_mode(0o777))
-                .expect("mark fixture world writable");
-            assert_eq!(
-                VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &plain)
-                    .expect_err("world-writable file")
-                    .code,
-                Refusal::UntrustedFile
-            );
-        }
         assert_eq!(
             VerifiedRuntime::verify(
                 "fixture".into(),
@@ -1141,35 +1115,6 @@ mod tests {
         assert_eq!(
             VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &regular)
                 .expect_err("regular file trust is unsupported")
-                .code,
-            Refusal::UntrustedFile
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn revalidate_refuses_untrusted_mode_after_registration() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt as _;
-
-        use super::{Refusal, RuntimeRegistry, VerifiedRuntime};
-
-        let directory = tempfile::tempdir().expect("create fixture directory");
-        let executable = directory.path().join("fixture");
-        fs::write(&executable, b"#!/bin/sh\n").expect("write fixture executable");
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-            .expect("mark fixture executable");
-        let registry = RuntimeRegistry::new();
-        let handle = registry.issue(
-            VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &executable)
-                .expect("verify fixture"),
-        );
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o777))
-            .expect("make fixture world-writable");
-        assert_eq!(
-            registry
-                .revalidate(&handle)
-                .expect_err("world-writable fixture")
                 .code,
             Refusal::UntrustedFile
         );
@@ -1233,133 +1178,5 @@ mod tests {
                 .map(|path| path.to_string_lossy().into_owned()),
             None
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn verified_runtime_resolves_bindings_and_catalog_and_rejects_invalid_routes() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt as _;
-
-        use super::{
-            CatalogBinding, CatalogSource, CliRecipe, ProfileBinding, Refusal, SessionProfile,
-            Transport, VerifiedRuntime,
-        };
-
-        let directory = tempfile::tempdir().expect("create fixture directory");
-        let executable = directory.path().join("fixture");
-        fs::write(&executable, b"#!/bin/sh\n").expect("write fixture executable");
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-            .expect("mark fixture executable");
-        let bindings = vec![
-            ProfileBinding {
-                id: "acp".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: Transport::Acp {
-                    args: vec!["--mode".to_owned(), "acp".to_owned()],
-                },
-            },
-            ProfileBinding {
-                id: "pure_reasoning".to_owned(),
-                profiles: vec![SessionProfile::PureReasoning],
-                transport: Transport::Rpc {
-                    protocol: "omp-rpc".to_owned(),
-                    args: Vec::new(),
-                },
-            },
-        ];
-        let catalog = Some(
-            CatalogBinding::new(
-                "pure_reasoning".to_owned(),
-                CatalogSource::OmpRpcAvailableModels,
-            )
-            .with_recipes(vec![CliRecipe::new(
-                vec!["--list-models".to_owned()],
-                crate::manifest::CatalogParser::PiListModels,
-            )]),
-        );
-        let verified = VerifiedRuntime::verify(
-            "omp".to_owned(),
-            bindings.clone(),
-            catalog.clone(),
-            &executable,
-        )
-        .expect("verify runtime");
-        assert_eq!(
-            verified
-                .binding_for_profile(SessionProfile::Agentic)
-                .map(|binding| binding.id.as_str()),
-            Some("acp")
-        );
-        assert_eq!(
-            verified
-                .binding_for_profile(SessionProfile::PureReasoning)
-                .map(|binding| binding.id.as_str()),
-            Some("pure_reasoning")
-        );
-        assert_eq!(
-            verified.binding_for_profile(SessionProfile::StructuredShot),
-            None
-        );
-        let resolved_catalog = verified.catalog_binding().expect("catalog binding");
-        assert_eq!(resolved_catalog.binding, "pure_reasoning");
-        assert_eq!(
-            resolved_catalog.source,
-            CatalogSource::OmpRpcAvailableModels
-        );
-        assert_eq!(
-            resolved_catalog.transport,
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            }
-        );
-        assert_eq!(resolved_catalog.recipes.len(), 1);
-        assert_eq!(resolved_catalog.recipes[0].args, vec!["--list-models"]);
-
-        let error = VerifiedRuntime::verify("omp".to_owned(), Vec::new(), None, &executable)
-            .expect_err("empty bindings fail");
-        assert_eq!(error.code, Refusal::InvalidInput);
-        let error = VerifiedRuntime::verify(
-            "omp".to_owned(),
-            bindings.clone(),
-            Some(CatalogBinding::new(
-                "missing".to_owned(),
-                CatalogSource::OmpRpcAvailableModels,
-            )),
-            &executable,
-        )
-        .expect_err("unknown catalog binding fails");
-        assert_eq!(error.code, Refusal::InvalidInput);
-        let error = VerifiedRuntime::verify(
-            "omp".to_owned(),
-            vec![ProfileBinding {
-                id: "dup".to_owned(),
-                profiles: vec![SessionProfile::Agentic, SessionProfile::Agentic],
-                transport: Transport::Acp { args: Vec::new() },
-            }],
-            None,
-            &executable,
-        )
-        .expect_err("duplicate profiles fail");
-        assert_eq!(error.code, Refusal::InvalidInput);
-    }
-
-    #[test]
-    fn minted_handles_have_the_pinned_opaque_shape() {
-        for (prefix, token) in [
-            ("rt_", RuntimeHandle::mint().as_str().to_owned()),
-            ("ses_", SessionHandle::mint().as_str().to_owned()),
-        ] {
-            assert!(token.starts_with(prefix));
-            assert_eq!(token.len(), prefix.len() + 32);
-            assert!(
-                token[prefix.len()..]
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            );
-        }
-        assert_ne!(RuntimeHandle::mint(), RuntimeHandle::mint());
-        assert_ne!(SessionHandle::mint(), SessionHandle::mint());
     }
 }

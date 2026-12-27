@@ -11,8 +11,8 @@ use agents_hub::{
     FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
     ProbeReport, ProviderInfo, PureReasoning, ReclaimProof, RecoveryClass, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, SessionSeal, StructuredShotSupport, StructuredShotTask, ToolCallStatus,
-    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
+    SessionProfile, SessionSeal, StructuredShotTask, ToolCallStatus, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -1093,12 +1093,6 @@ fn structured_shot_and_wire_contracts_keep_their_shapes() {
     ] {
         assert_eq!(transport.args(), ["--fixture"]);
     }
-    let structured_shot = StructuredShotSupport::all(agents_hub::CapabilitySupport::Supported);
-    assert!(structured_shot.is_supported());
-    assert_eq!(
-        serde_json::to_value(structured_shot).expect("serialize structured shot support"),
-        json!({"output_schema": "supported"})
-    );
     assert_eq!(
         serde_json::from_value::<Transport>(json!({"rpc": {"protocol": "fixture"}}))
             .expect("default args"),
@@ -1171,11 +1165,15 @@ fn session_profile_parses_and_converts() {
         assert_eq!(profile.to_string(), literal);
         assert_eq!(SessionProfile::parse(literal).expect("parse"), profile);
         assert_eq!(
+            serde_json::to_string(&profile).expect("serialize profile"),
+            format!("\"{literal}\"")
+        );
+        assert_eq!(
             literal.parse::<SessionProfile>().expect("from_str"),
             profile
         );
     }
-    for bad in ["", "Agentic", "pure-reasoning", "latency"] {
+    for bad in ["", "Agentic", "pure-reasoning", "latency", "one_shot"] {
         assert_eq!(
             SessionProfile::parse(bad)
                 .expect_err("unknown profile")
@@ -1657,69 +1655,6 @@ fn mcp_server_validation_rejects_bad_urls() {
 }
 
 #[test]
-fn driver_multimodal_and_steering_capability_matrix() {
-    let hub = AgentsHub::new();
-    let cases = [
-        (Transport::Acp { args: Vec::new() }, true, false),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Claude,
-                args: Vec::new(),
-            },
-            true,
-            false,
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Codex,
-                args: Vec::new(),
-            },
-            true,
-            true,
-        ),
-        (
-            Transport::NativeSdk {
-                sdk: Sdk::Dsh,
-                args: Vec::new(),
-            },
-            true,
-            true,
-        ),
-        (
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            false,
-            false,
-        ),
-        (
-            Transport::Rpc {
-                protocol: "pi-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            false,
-            true,
-        ),
-        (
-            Transport::Headless {
-                protocol: "omp-headless".to_owned(),
-                args: Vec::new(),
-            },
-            false,
-            false,
-        ),
-    ];
-    for (transport, multimodal, steering) in cases {
-        let driver = hub
-            .driver(&transport)
-            .expect("built-in driver is registered");
-        assert_eq!(driver.supports_multimodal(), multimodal, "{transport:?}");
-        assert_eq!(driver.supports_steering(), steering, "{transport:?}");
-    }
-}
-
-#[test]
 fn turn_request_multimodal_preserves_plain_text_ergonomics() {
     assert_eq!(
         TurnRequest::agentic("hello"),
@@ -1792,52 +1727,56 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
     let cases = [
         (
             Transport::Acp { args: Vec::new() },
-            (false, true, false, true, true),
+            (false, true, false, true, true, true, false),
         ),
         (
             Transport::NativeSdk {
                 sdk: Sdk::Claude,
                 args: Vec::new(),
             },
-            (false, true, true, true, false),
+            (false, true, true, true, false, true, false),
         ),
         (
             Transport::NativeSdk {
                 sdk: Sdk::Codex,
                 args: Vec::new(),
             },
-            (true, true, false, true, true),
+            (true, true, false, true, true, true, true),
         ),
         (
             Transport::NativeSdk {
                 sdk: Sdk::Dsh,
                 args: Vec::new(),
             },
-            (false, false, false, true, false),
+            (false, false, false, true, false, true, true),
         ),
         (
             Transport::Rpc {
                 protocol: "omp-rpc".to_owned(),
                 args: Vec::new(),
             },
-            (false, false, false, true, false),
+            (false, false, false, true, false, false, false),
         ),
         (
             Transport::Rpc {
                 protocol: "pi-rpc".to_owned(),
                 args: Vec::new(),
             },
-            (false, false, false, true, true),
+            (false, false, false, true, true, false, true),
         ),
         (
             Transport::Headless {
                 protocol: "omp-headless".to_owned(),
                 args: Vec::new(),
             },
-            (false, false, false, false, false),
+            (false, false, false, false, false, false, false),
         ),
     ];
-    for (transport, (sandbox, instructions, max_turns, session_env, set_model)) in cases {
+    for (
+        transport,
+        (sandbox, instructions, max_turns, session_env, set_model, multimodal, steering),
+    ) in cases
+    {
         let driver = hub
             .driver(&transport)
             .expect("built-in driver is registered");
@@ -1865,6 +1804,16 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
             driver.supports_set_model(),
             set_model,
             "set_model {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_multimodal(),
+            multimodal,
+            "multimodal {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_steering(),
+            steering,
+            "steering {transport:?}"
         );
         assert_eq!(
             driver.supports_interactive_approval(),
