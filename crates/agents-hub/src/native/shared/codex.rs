@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_name};
@@ -320,6 +320,10 @@ impl Driver for CodexDriver {
         true
     }
 
+    fn supports_set_model(&self) -> bool {
+        true
+    }
+
     fn supports_sandbox_policy(&self) -> bool {
         true
     }
@@ -504,15 +508,15 @@ impl Driver for CodexDriver {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             startup: AtomicBool::new(false),
-            active_turn: AsyncMutex::new(None),
+            active_turn: StdMutex::new(None),
             cancel_done: Arc::new(Notify::new()),
-            cancel_outcome: AsyncMutex::new(None),
+            cancel_outcome: StdMutex::new(None),
             interrupt_expired: AtomicBool::new(false),
             turning: AsyncMutex::new(()),
             close_notify: Arc::new(Notify::new()),
             cancel_notify: Arc::new(Notify::new()),
             close_proof: AsyncMutex::new(None),
-            pending_steer: AsyncMutex::new(Vec::new()),
+            pending_steer: StdMutex::new(Vec::new()),
             steer_notify: Arc::new(Notify::new()),
         }) as Box<dyn Session>)
     }
@@ -1034,10 +1038,11 @@ async fn reclaim_handshake_failure(
 /// A resident Codex thread.
 #[non_exhaustive]
 pub struct CodexSession {
+    // Declaration order is drop order: tree must drop before client.
+    tree: AsyncMutex<Option<TreeGuard>>,
     client: AsyncMutex<Option<AsyncClient>>,
     client_release_requested: AtomicBool,
     thread_id: String,
-    tree: AsyncMutex<Option<TreeGuard>>,
     mode: PermissionMode,
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
     profile: SessionProfile,
@@ -1051,15 +1056,15 @@ pub struct CodexSession {
     cancel_requested: AtomicBool,
     prompt_dispatched: AtomicBool,
     startup: AtomicBool,
-    active_turn: AsyncMutex<Option<(String, String)>>,
+    active_turn: StdMutex<Option<(String, String)>>,
     cancel_done: Arc<Notify>,
-    cancel_outcome: AsyncMutex<Option<Result<(), Refused>>>,
+    cancel_outcome: StdMutex<Option<Result<(), Refused>>>,
     interrupt_expired: AtomicBool,
     turning: AsyncMutex<()>,
     close_notify: Arc<Notify>,
     cancel_notify: Arc<Notify>,
     close_proof: AsyncMutex<Option<ReclaimProof>>,
-    pending_steer: AsyncMutex<Vec<SteerRequest>>,
+    pending_steer: StdMutex<Vec<SteerRequest>>,
     steer_notify: Arc<Notify>,
 }
 
@@ -1072,8 +1077,58 @@ struct SteerRequest {
 struct SteerContext<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
-    pending: &'a AsyncMutex<Vec<SteerRequest>>,
+    pending: &'a StdMutex<Vec<SteerRequest>>,
     notify: &'a Notify,
+}
+
+fn lock_std<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct TurnDropGuard<'a> {
+    session: &'a CodexSession,
+    armed: bool,
+}
+
+impl<'a> TurnDropGuard<'a> {
+    fn new(session: &'a CodexSession) -> Self {
+        Self {
+            session,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnDropGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let session = self.session;
+        session.startup.store(false, Ordering::Release);
+        *lock_std(&session.active_turn) = None;
+        let dispatched = session.prompt_dispatched.load(Ordering::Acquire);
+        *lock_std(&session.cancel_outcome) = Some(Err(Refused::new(
+            Refusal::Cancelled,
+            "codex turn was dropped before completion",
+        )
+        .with_prompt_dispatched(dispatched)));
+        session.cancel_done.notify_waiters();
+        let pending: Vec<SteerRequest> = lock_std(&session.pending_steer).drain(..).collect();
+        for request in pending {
+            let _ = request.reply.send(Err(Refused::new(
+                Refusal::InvalidInput,
+                "codex turn ended before steer was delivered",
+            )));
+        }
+        session.release_client_if_requested();
+    }
 }
 
 fn codex_input(content: Vec<ContentBlock>) -> Result<Vec<UserInput>, Refused> {
@@ -1100,7 +1155,7 @@ fn codex_input(content: Vec<ContentBlock>) -> Result<Vec<UserInput>, Refused> {
 }
 
 async fn deliver_steers(client: &mut AsyncClient, steer: SteerContext<'_>) {
-    let pending: Vec<SteerRequest> = steer.pending.lock().await.drain(..).collect();
+    let pending: Vec<SteerRequest> = lock_std(steer.pending).drain(..).collect();
     for request in pending {
         if request.reply.is_closed() {
             continue;
@@ -1129,7 +1184,7 @@ impl CodexSession {
     }
 
     async fn fail_pending_steers(&self) {
-        let pending: Vec<SteerRequest> = self.pending_steer.lock().await.drain(..).collect();
+        let pending: Vec<SteerRequest> = lock_std(&self.pending_steer).drain(..).collect();
         for request in pending {
             let _ = request.reply.send(Err(Refused::new(
                 Refusal::InvalidInput,
@@ -1269,9 +1324,11 @@ impl Session for CodexSession {
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
         self.interrupt_expired.store(false, Ordering::Release);
-        *self.cancel_outcome.lock().await = None;
+        *lock_std(&self.cancel_outcome) = None;
+        let mut drop_guard = TurnDropGuard::new(self);
         let mut client_guard = self.client.lock().await;
         let Some(client) = client_guard.as_mut() else {
+            drop_guard.disarm();
             return Err(Refusal::HandleClosed.into());
         };
         let model_selection = self.model.lock().await.clone();
@@ -1282,7 +1339,7 @@ impl Session for CodexSession {
         }
         let startup = {
             {
-                let _active = self.active_turn.lock().await;
+                let _active = lock_std(&self.active_turn);
                 self.startup.store(true, Ordering::Release);
             }
             let prepare = async {
@@ -1364,7 +1421,7 @@ impl Session for CodexSession {
         };
         let (turn_thread_id, turn_id) = match startup {
             Startup::Done(Ok((thread_id, turn_id))) => {
-                let mut active = self.active_turn.lock().await;
+                let mut active = lock_std(&self.active_turn);
                 *active = Some((thread_id.clone(), turn_id.clone()));
                 self.startup.store(false, Ordering::Release);
                 drop(active);
@@ -1372,13 +1429,13 @@ impl Session for CodexSession {
             }
             Startup::Done(Err(refusal)) => {
                 {
-                    let _active = self.active_turn.lock().await;
+                    let _active = lock_std(&self.active_turn);
                     self.startup.store(false, Ordering::Release);
                 }
                 drop(client_guard);
                 self.release_client_if_requested();
                 if self.cancel_requested.load(Ordering::Acquire) {
-                    *self.cancel_outcome.lock().await = Some(Err(Refused {
+                    *lock_std(&self.cancel_outcome) = Some(Err(Refused {
                         code: refusal.code,
                         message: refusal.message.clone(),
                         source: None,
@@ -1386,21 +1443,23 @@ impl Session for CodexSession {
                     }));
                     self.cancel_done.notify_one();
                 }
+                drop_guard.disarm();
                 return Err(refusal);
             }
             Startup::Close => {
                 {
-                    let _active = self.active_turn.lock().await;
+                    let _active = lock_std(&self.active_turn);
                     self.startup.store(false, Ordering::Release);
                 }
                 drop(client_guard);
                 self.release_client_if_requested();
+                drop_guard.disarm();
                 return Ok(cancelled_outcome());
             }
             Startup::Cancel => {
                 let prompt_dispatched = self.prompt_dispatched.load(Ordering::Acquire);
                 {
-                    let _active = self.active_turn.lock().await;
+                    let _active = lock_std(&self.active_turn);
                     self.startup.store(false, Ordering::Release);
                 }
                 drop(client_guard);
@@ -1414,8 +1473,9 @@ impl Session for CodexSession {
                         prompt_dispatched,
                     }),
                 };
-                *self.cancel_outcome.lock().await = Some(cancel_result);
+                *lock_std(&self.cancel_outcome) = Some(cancel_result);
                 self.cancel_done.notify_one();
+                drop_guard.disarm();
                 return Ok(cancelled_outcome());
             }
         };
@@ -1452,7 +1512,7 @@ impl Session for CodexSession {
                 Phase::Done(result) => result.map_err(|error| error.with_prompt_dispatched(true)),
                 Phase::Close => Ok(cancelled_outcome()),
                 Phase::Cancel => {
-                    *self.active_turn.lock().await = None;
+                    *lock_std(&self.active_turn) = None;
                     if self.closed.load(Ordering::Acquire) {
                         Ok(cancelled_outcome())
                     } else {
@@ -1490,7 +1550,7 @@ impl Session for CodexSession {
                 }
             }
         };
-        *self.active_turn.lock().await = None;
+        *lock_std(&self.active_turn) = None;
         self.fail_pending_steers().await;
         if self.cancel_requested.load(Ordering::Acquire) {
             let cancel_result = if self.interrupt_expired.load(Ordering::Acquire) {
@@ -1504,11 +1564,12 @@ impl Session for CodexSession {
                     prompt_dispatched: error.prompt_dispatched,
                 })
             };
-            *self.cancel_outcome.lock().await = Some(cancel_result);
+            *lock_std(&self.cancel_outcome) = Some(cancel_result);
             self.cancel_done.notify_one();
         }
         drop(client_guard);
         self.release_client_if_requested();
+        drop_guard.disarm();
         result
     }
 
@@ -1516,16 +1577,17 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let active = self.active_turn.lock().await;
-        if active.is_none() {
-            return Err(Refused::new(
-                Refusal::InvalidInput,
-                "no active turn to steer",
-            ));
+        {
+            let active = lock_std(&self.active_turn);
+            if active.is_none() {
+                return Err(Refused::new(
+                    Refusal::InvalidInput,
+                    "no active turn to steer",
+                ));
+            }
         }
-        drop(active);
         let (sender, receiver) = oneshot::channel();
-        self.pending_steer.lock().await.push(SteerRequest {
+        lock_std(&self.pending_steer).push(SteerRequest {
             prompt,
             reply: sender,
         });
@@ -1544,22 +1606,26 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let active = self.active_turn.lock().await;
-        if active.is_none() && !self.startup.load(Ordering::Acquire) {
-            return Err(Refusal::InvalidInput.into());
+        {
+            let active = lock_std(&self.active_turn);
+            if active.is_none() && !self.startup.load(Ordering::Acquire) {
+                return Err(Refusal::InvalidInput.into());
+            }
         }
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refusal::InvalidInput.into());
         }
-        drop(active);
         let settled = self.cancel_done.notified();
         tokio::pin!(settled);
         self.cancel_notify.notify_one();
         tokio::select! {
-            () = &mut settled => self.cancel_outcome.lock().await.take()
-                .ok_or_else(|| Refused::from(Refusal::Timeout)
-                    .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
-                .and_then(std::convert::identity),
+            () = &mut settled => {
+                let outcome = { lock_std(&self.cancel_outcome).take() };
+                outcome
+                    .ok_or_else(|| Refused::from(Refusal::Timeout)
+                        .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
+                    .and_then(std::convert::identity)
+            }
             () = self.close_notify.notified() => Err(Refused::from(Refusal::HandleClosed)
                 .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
             () = tokio::time::sleep(CANCEL_WAIT_BUDGET) => Err(Refused::from(Refusal::Timeout)
@@ -1586,8 +1652,8 @@ impl Session for CodexSession {
         }
         self.close_notify.notify_waiters();
         self.close_notify.notify_one();
-        *self.active_turn.lock().await = None;
-        *self.cancel_outcome.lock().await = Some(Ok(()));
+        *lock_std(&self.active_turn) = None;
+        *lock_std(&self.cancel_outcome) = Some(Ok(()));
         self.cancel_done.notify_one();
         let proof = self.reclaim_tree().await?;
         ensure_reclaimed(&proof)?;
@@ -3226,16 +3292,16 @@ mod tests {
             cancel_requested: AtomicBool::new(false),
             prompt_dispatched: AtomicBool::new(false),
             startup: AtomicBool::new(false),
-            active_turn: AsyncMutex::new(None),
+            active_turn: StdMutex::new(None),
             cancel_done: Arc::new(Notify::new()),
-            cancel_outcome: AsyncMutex::new(None),
+            cancel_outcome: StdMutex::new(None),
             interrupt_expired: AtomicBool::new(false),
             turning: AsyncMutex::new(()),
             close_notify: Arc::new(Notify::new()),
             cancel_notify: Arc::new(Notify::new()),
             close_proof: AsyncMutex::new(proof),
             client_release_requested: AtomicBool::new(false),
-            pending_steer: AsyncMutex::new(Vec::new()),
+            pending_steer: StdMutex::new(Vec::new()),
             steer_notify: Arc::new(Notify::new()),
         }
     }
@@ -3350,5 +3416,35 @@ mod tests {
             .await
             .expect("repeat close must release the client");
         assert!(session.client.lock().await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_turn_future_resets_active_state_and_allows_cancel() {
+        let mut session = test_session(None, Some(clean_proof()));
+        session.client = AsyncMutex::new(Some(fixture_client().await));
+        let mut sink = ();
+        {
+            let turn = session.turn(
+                TurnRequest::Agentic {
+                    prompt: "drop".to_owned(),
+                },
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(!session.startup.load(Ordering::Acquire));
+        assert!(lock_std(&session.active_turn).is_none());
+        let error = session
+            .cancel()
+            .await
+            .expect_err("dropped turn must not remain active");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        let proof = session.close().await.expect("close cached proof");
+        assert!(ensure_reclaimed(proof).is_ok());
     }
 }

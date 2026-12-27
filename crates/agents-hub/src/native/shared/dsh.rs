@@ -1715,6 +1715,19 @@ pub struct DshSession {
     steer_notify: Notify,
 }
 
+struct TurnDropGuard<'a> {
+    session: &'a DshSession,
+}
+
+impl Drop for TurnDropGuard<'_> {
+    fn drop(&mut self) {
+        self.session.active_turn.store(false, Ordering::Release);
+        self.session
+            .cancel_requested
+            .store(false, Ordering::Release);
+    }
+}
+
 impl DshSession {
     /// Returns the final reclaim proof after cancellation, a failed turn, or close.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
@@ -1818,6 +1831,7 @@ impl Session for DshSession {
         self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
+        let _drop_guard = TurnDropGuard { session: self };
         let result = self
             .run_turn_locked(&mut client, content_blocks, sink)
             .await;
@@ -2956,5 +2970,78 @@ for line in sys.stdin:
                 }]
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_turn_future_resets_active_state_and_allows_cancel() {
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("client pipes");
+        let stderr_state = Arc::new(std::sync::Mutex::new(StderrTail::default()));
+        let stderr_task = tokio::spawn(drain_stderr_tail(
+            child.stderr.take().expect("client stderr"),
+            Arc::clone(&stderr_state),
+        ));
+        let client = Client::new(
+            child.stdout.take().expect("client stdout"),
+            child.stdin.take().expect("client stdin"),
+            stderr_task,
+            Arc::clone(&stderr_state),
+            client_timeouts(Timeouts::default()),
+            mint_session_id().expect("session id"),
+            "loopback",
+            "loopback-model",
+            None,
+        );
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let session = DshSession {
+            client: AsyncMutex::new(client),
+            tree: AsyncMutex::new(None),
+            cwd: PathBuf::new(),
+            session_id: "test-session".to_owned(),
+            initialized: AtomicBool::new(false),
+            resume_pending: AtomicBool::new(false),
+            handle: SessionHandle::mint(),
+            capabilities: Capabilities::default(),
+            prompt_dispatched: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            turning: AsyncMutex::new(()),
+            closed_tx,
+            closed_rx,
+            close_proof: AsyncMutex::new(None),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            pending_steer: AsyncMutex::new(Vec::new()),
+            steer_notify: Notify::new(),
+        };
+        let mut sink = Vec::new();
+        {
+            let turn = session.turn(
+                TurnRequest::Agentic {
+                    prompt: "drop".to_owned(),
+                },
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(!session.active_turn.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        let error = session
+            .cancel()
+            .await
+            .expect_err("dropped turn must not remain active");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        drop(child);
     }
 }

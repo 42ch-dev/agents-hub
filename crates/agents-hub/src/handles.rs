@@ -54,6 +54,95 @@ opaque_handle!(
     "An opaque session token bound to one runtime."
 );
 
+/// Concrete sanitized reason an executable failed trust validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TrustFailureReason {
+    /// File metadata could not be read.
+    Unreadable,
+    /// The path is not a regular file.
+    NotRegularFile,
+    /// The file has no executable permission bit.
+    NotExecutable,
+    /// The file is world writable.
+    WorldWritable,
+    /// The file is owned by neither root nor the caller.
+    ForeignOwner,
+    /// File identity could not be observed after canonicalization.
+    IdentityUnobservable,
+    /// File identity no longer matches verification.
+    IdentityChanged,
+    /// A shebang interpreter chain exceeds four files.
+    ShebangChainTooDeep,
+    /// A shebang line exceeds 4096 bytes.
+    ShebangLineTooLong,
+    /// A shebang line is not valid UTF-8.
+    ShebangNotUtf8,
+    /// A shebang line has no interpreter.
+    EmptyShebang,
+    /// A shebang interpreter path is not absolute.
+    ShebangNotAbsolute,
+    /// The Windows security descriptor or DACL could not be read.
+    DaclUnreadable,
+    /// The Windows DACL grants write access to an untrusted trustee.
+    UntrustedDacl,
+    /// The Windows file owner is not a trusted owner.
+    UntrustedOwner,
+    /// This platform cannot evaluate executable trust.
+    UnsupportedPlatform,
+}
+
+impl TrustFailureReason {
+    /// Returns the stable snake_case literal for this reason.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable",
+            Self::NotRegularFile => "not_regular_file",
+            Self::NotExecutable => "not_executable",
+            Self::WorldWritable => "world_writable",
+            Self::ForeignOwner => "foreign_owner",
+            Self::IdentityUnobservable => "identity_unobservable",
+            Self::IdentityChanged => "identity_changed",
+            Self::ShebangChainTooDeep => "shebang_chain_too_deep",
+            Self::ShebangLineTooLong => "shebang_line_too_long",
+            Self::ShebangNotUtf8 => "shebang_not_utf8",
+            Self::EmptyShebang => "empty_shebang",
+            Self::ShebangNotAbsolute => "shebang_not_absolute",
+            Self::DaclUnreadable => "dacl_unreadable",
+            Self::UntrustedDacl => "untrusted_dacl",
+            Self::UntrustedOwner => "untrusted_owner",
+            Self::UnsupportedPlatform => "unsupported_platform",
+        }
+    }
+}
+
+impl fmt::Display for TrustFailureReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Unreadable => "cannot inspect executable metadata",
+            Self::NotRegularFile => "not a regular file",
+            Self::NotExecutable => "not executable",
+            Self::WorldWritable => "world writable",
+            Self::ForeignOwner => "foreign owner",
+            Self::IdentityUnobservable => "cannot observe file identity",
+            Self::IdentityChanged => "file identity changed since verification",
+            Self::ShebangChainTooDeep => "shebang interpreter chain exceeds four files",
+            Self::ShebangLineTooLong => "shebang line exceeds 4096 bytes",
+            Self::ShebangNotUtf8 => "shebang line is not UTF-8",
+            Self::EmptyShebang => "empty shebang",
+            Self::ShebangNotAbsolute => "shebang interpreter is not absolute",
+            Self::DaclUnreadable => "cannot read file dacl",
+            Self::UntrustedDacl => "untrusted writable dacl",
+            Self::UntrustedOwner => "untrusted file owner",
+            Self::UnsupportedPlatform => "unsupported executable trust on this platform",
+        })
+    }
+}
+
+impl std::error::Error for TrustFailureReason {}
+
 /// The file identity observed when a runtime was verified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileId {
@@ -180,20 +269,31 @@ pub struct VerifiedRuntime {
     pub catalog: Option<VerifiedCatalogBinding>,
 }
 
-fn trusted_canonical_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
-    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+fn trusted_canonical_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), TrustFailureReason> {
+    let metadata = fs::metadata(path).map_err(|_| TrustFailureReason::Unreadable)?;
     validate_mode(path, &metadata, uid)?;
-    let canonical = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    let canonical = fs::canonicalize(path).map_err(|_| TrustFailureReason::Unreadable)?;
     if !canonical.is_file() {
-        return Err("not a regular file".to_owned());
+        return Err(TrustFailureReason::NotRegularFile);
     }
-    let identity =
-        FileId::observe(&canonical).ok_or_else(|| "cannot observe file identity".to_owned())?;
+    let identity = FileId::observe(&canonical).ok_or(TrustFailureReason::IdentityUnobservable)?;
     Ok((canonical, identity))
 }
 
+fn untrusted_refusal(reason: TrustFailureReason) -> Refused {
+    Refused {
+        code: Refusal::UntrustedFile,
+        message: format!("file is not trusted: {reason}"),
+        source: Some(Box::new(reason)),
+        prompt_dispatched: false,
+    }
+}
+
 /// Applies the executable trust rules and bounded shebang chain validation.
-pub(crate) fn trusted_file_chain(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
+pub(crate) fn trusted_file_chain(
+    path: &Path,
+    uid: u32,
+) -> Result<(PathBuf, FileId), TrustFailureReason> {
     #[cfg(windows)]
     {
         // Windows verifies one canonical file and does not follow shebang lines.
@@ -210,50 +310,66 @@ pub(crate) fn trusted_file_chain(path: &Path, uid: u32) -> Result<(PathBuf, File
                 return Ok(entry.clone());
             };
             if depth == 3 {
-                return Err("shebang interpreter chain exceeds four files".to_owned());
+                return Err(TrustFailureReason::ShebangChainTooDeep);
             }
             current = interpreter;
         }
-        Err("shebang interpreter chain exceeds four files".to_owned())
+        Err(TrustFailureReason::ShebangChainTooDeep)
     }
 }
 
 #[cfg(unix)]
-fn validate_mode(_path: &Path, metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
+fn validate_mode(
+    _path: &Path,
+    metadata: &fs::Metadata,
+    uid: u32,
+) -> Result<(), TrustFailureReason> {
     use std::os::unix::fs::MetadataExt;
     if !metadata.is_file() {
-        return Err("not a regular file".to_owned());
+        return Err(TrustFailureReason::NotRegularFile);
     }
     if metadata.mode() & 0o111 == 0 {
-        return Err("not executable".to_owned());
+        return Err(TrustFailureReason::NotExecutable);
     }
     if metadata.mode() & 0o002 != 0 {
-        return Err("world writable".to_owned());
+        return Err(TrustFailureReason::WorldWritable);
     }
     validate_owner(metadata.uid(), uid)
 }
 
 #[cfg(windows)]
-fn validate_mode(path: &Path, metadata: &fs::Metadata, _uid: u32) -> Result<(), String> {
+fn validate_mode(
+    path: &Path,
+    metadata: &fs::Metadata,
+    _uid: u32,
+) -> Result<(), TrustFailureReason> {
     if !metadata.is_file() {
-        return Err("not a regular file".to_owned());
+        return Err(TrustFailureReason::NotRegularFile);
     }
-    windows_acl::validate_dacl(path)
+    windows_acl::validate_dacl(path).map_err(|detail| match detail.as_str() {
+        "untrusted writable dacl" => TrustFailureReason::UntrustedDacl,
+        "untrusted file owner" => TrustFailureReason::UntrustedOwner,
+        _ => TrustFailureReason::DaclUnreadable,
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn validate_mode(_path: &Path, metadata: &fs::Metadata, _uid: u32) -> Result<(), String> {
+fn validate_mode(
+    _path: &Path,
+    metadata: &fs::Metadata,
+    _uid: u32,
+) -> Result<(), TrustFailureReason> {
     if !metadata.is_file() {
-        return Err("not a regular file".to_owned());
+        return Err(TrustFailureReason::NotRegularFile);
     }
     // Unsupported platforms fail closed instead of trusting unknown file modes.
-    Err("unsupported executable trust on this platform".to_owned())
+    Err(TrustFailureReason::UnsupportedPlatform)
 }
 
 #[cfg(unix)]
-pub(crate) fn validate_owner(owner: u32, caller: u32) -> Result<(), String> {
+pub(crate) fn validate_owner(owner: u32, caller: u32) -> Result<(), TrustFailureReason> {
     if owner != 0 && owner != caller {
-        return Err("foreign owner".to_owned());
+        return Err(TrustFailureReason::ForeignOwner);
     }
     Ok(())
 }
@@ -273,16 +389,16 @@ pub(crate) fn current_uid() -> u32 {
 const SHEBANG_LINE_LIMIT: usize = 4096;
 
 #[cfg(not(windows))]
-fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
+fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, TrustFailureReason> {
     use std::io::Read as _;
 
-    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut file = fs::File::open(path).map_err(|_| TrustFailureReason::Unreadable)?;
     let mut prefix = [0_u8; 2];
     let mut filled = 0;
     while filled < prefix.len() {
         let count = file
             .read(&mut prefix[filled..])
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| TrustFailureReason::Unreadable)?;
         if count == 0 {
             break;
         }
@@ -294,31 +410,33 @@ fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
     let mut line = Vec::new();
     let mut chunk = [0_u8; 512];
     loop {
-        let count = file.read(&mut chunk).map_err(|error| error.to_string())?;
+        let count = file
+            .read(&mut chunk)
+            .map_err(|_| TrustFailureReason::Unreadable)?;
         if count == 0 {
             break;
         }
         let bytes = &chunk[..count];
         if let Some(index) = bytes.iter().position(|byte| *byte == b'\n') {
             if line.len() + index > SHEBANG_LINE_LIMIT {
-                return Err("shebang line exceeds 4096 bytes".to_owned());
+                return Err(TrustFailureReason::ShebangLineTooLong);
             }
             line.extend_from_slice(&bytes[..index]);
             break;
         }
         if line.len() + count > SHEBANG_LINE_LIMIT {
-            return Err("shebang line exceeds 4096 bytes".to_owned());
+            return Err(TrustFailureReason::ShebangLineTooLong);
         }
         line.extend_from_slice(bytes);
     }
-    let text = std::str::from_utf8(&line).map_err(|_| "shebang line is not UTF-8".to_owned())?;
+    let text = std::str::from_utf8(&line).map_err(|_| TrustFailureReason::ShebangNotUtf8)?;
     let trimmed = text.trim_end_matches('\r').trim_start_matches([' ', '\t']);
     let interpreter = trimmed.split([' ', '\t']).next().unwrap_or("");
     if interpreter.is_empty() {
-        return Err("empty shebang".to_owned());
+        return Err(TrustFailureReason::EmptyShebang);
     }
     if !Path::new(interpreter).is_absolute() {
-        return Err("shebang interpreter is not absolute".to_owned());
+        return Err(TrustFailureReason::ShebangNotAbsolute);
     }
     Ok(Some(PathBuf::from(interpreter)))
 }
@@ -716,8 +834,7 @@ impl VerifiedRuntime {
             })
             .transpose()?;
         let uid = current_uid();
-        let (canonical, file_id) =
-            trusted_file_chain(path, uid).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
+        let (canonical, file_id) = trusted_file_chain(path, uid).map_err(untrusted_refusal)?;
         Ok(Self {
             handle: RuntimeHandle::mint(),
             entry_id,
@@ -844,10 +961,10 @@ impl RuntimeRegistry {
     pub fn revalidate(&self, handle: &RuntimeHandle) -> Result<(), Refused> {
         let runtime = self.resolve(handle)?;
         let uid = current_uid();
-        let (canonical, file_id) = trusted_file_chain(&runtime.canonical, uid)
-            .map_err(|_| Refused::from(Refusal::UntrustedFile))?;
+        let (canonical, file_id) =
+            trusted_file_chain(&runtime.canonical, uid).map_err(untrusted_refusal)?;
         if canonical != runtime.canonical || file_id != runtime.file_id {
-            return Err(Refused::from(Refusal::UntrustedFile));
+            return Err(untrusted_refusal(TrustFailureReason::IdentityChanged));
         }
         Ok(())
     }

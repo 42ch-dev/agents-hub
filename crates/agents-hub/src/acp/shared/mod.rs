@@ -1552,6 +1552,10 @@ impl Driver for AcpDriver {
         true
     }
 
+    fn supports_set_model(&self) -> bool {
+        true
+    }
+
     fn supports_model_provider(&self) -> bool {
         true
     }

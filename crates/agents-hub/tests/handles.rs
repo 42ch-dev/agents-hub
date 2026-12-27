@@ -5,8 +5,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use agents_hub::{
-    CatalogBinding, CatalogSource, ClientInfo, ProfileBinding, Refusal, RuntimeRegistry,
-    SessionProfile, Transport, VerifiedRuntime,
+    CatalogBinding, CatalogSource, ClientInfo, ProfileBinding, Refusal, Refused, RuntimeRegistry,
+    SessionProfile, Transport, TrustFailureReason, VerifiedRuntime,
 };
 
 fn set_mode(path: &Path, mode: u32) {
@@ -279,5 +279,58 @@ fn verified_runtime_supports_ordered_multi_binding_lookup() {
         verified
             .binding_matching(SessionProfile::StructuredShot, Some("acp"), &secondary)
             .is_none()
+    );
+}
+
+fn trust_reason(error: &Refused) -> Option<TrustFailureReason> {
+    let source: &(dyn std::error::Error + 'static) = error.source.as_deref()?;
+    source.downcast_ref::<TrustFailureReason>().copied()
+}
+
+#[test]
+fn untrusted_file_refusals_retain_concrete_sanitized_trust_reason() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let program = directory.path().join("program");
+    write(&program, "#!/bin/sh\nexit 0\n", 0o644);
+    let error = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
+        .expect_err("non-executable file is untrusted");
+    assert_eq!(error.code, Refusal::UntrustedFile);
+    assert_eq!(
+        trust_reason(&error),
+        Some(TrustFailureReason::NotExecutable)
+    );
+    assert_eq!(TrustFailureReason::NotExecutable.as_str(), "not_executable");
+    assert!(error.message.contains("not executable"));
+    assert!(
+        !error
+            .message
+            .contains(&directory.path().display().to_string()),
+        "sanitized refusal must not echo the path: {}",
+        error.message
+    );
+
+    let world = shebang_chain(directory.path(), 0o777);
+    let error = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &world)
+        .expect_err("world-writable interpreter is untrusted");
+    assert_eq!(
+        trust_reason(&error),
+        Some(TrustFailureReason::WorldWritable)
+    );
+
+    let registry = RuntimeRegistry::new();
+    let trusted = shebang_chain(directory.path(), 0o755);
+    let handle = registry.issue(
+        VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &trusted)
+            .expect("trusted chain verifies"),
+    );
+    fs::write(&trusted, "#!/bin/sh\nexit 7\n").expect("replace program");
+    set_mode(&trusted, 0o755);
+    let error = registry
+        .revalidate(&handle)
+        .expect_err("changed file identity fails revalidation");
+    assert_eq!(error.code, Refusal::UntrustedFile);
+    assert_eq!(
+        trust_reason(&error),
+        Some(TrustFailureReason::IdentityChanged)
     );
 }

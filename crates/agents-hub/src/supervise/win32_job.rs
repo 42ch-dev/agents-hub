@@ -7,6 +7,76 @@ use win32job::{ExtendedLimitInfo, Job, JobError};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::JobObjects::TerminateJobObject;
 
+/// Windows creation flag that starts the child with its primary thread suspended.
+pub(crate) const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Marks a command to start suspended so the child joins the Job Object before it runs.
+pub(crate) fn prepare_suspended(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+
+    command.creation_flags(super::spawn::CREATE_NO_WINDOW | CREATE_SUSPENDED);
+}
+
+/// Resumes every thread of a suspended process after it was assigned to a job.
+pub(crate) fn resume_process(pid: u32) -> Result<(), String> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: the snapshot handle is owned by this function and closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err("failed to snapshot process threads".to_owned());
+    }
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        cntUsage: 0,
+        th32ThreadID: 0,
+        th32OwnerProcessID: 0,
+        tpBasePri: 0,
+        tpDeltaPri: 0,
+        dwFlags: 0,
+    };
+    let mut resumed = false;
+    let mut result = Ok(());
+    // SAFETY: entry is a valid THREADENTRY32 with dwSize initialized.
+    let mut found = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while found {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: the thread id comes from the OS snapshot.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                result = Err("failed to open suspended thread".to_owned());
+                break;
+            }
+            // SAFETY: thread is an owned handle opened with THREAD_SUSPEND_RESUME.
+            let previous = unsafe { ResumeThread(thread) };
+            // SAFETY: thread handle is owned by this function.
+            unsafe {
+                CloseHandle(thread);
+            }
+            if previous == u32::MAX {
+                result = Err("failed to resume suspended thread".to_owned());
+                break;
+            }
+            resumed = true;
+        }
+        // SAFETY: entry is a valid THREADENTRY32 reused across calls.
+        found = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: snapshot handle is owned by this function.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    if result.is_ok() && !resumed {
+        return Err("suspended process has no resumable thread".to_owned());
+    }
+    result
+}
+
 /// Owns a Job Object configured to kill its member processes when the last handle closes.
 ///
 /// Dropping the wrapper closes the job handle, which terminates every assigned process.

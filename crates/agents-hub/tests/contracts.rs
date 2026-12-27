@@ -9,10 +9,10 @@ use agents_hub::{
     AgentsHub, ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest,
     Attestation, Capabilities, CatalogSource, ContentBlock, Destination, Driver, DriverId,
     FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
-    ProbeReport, ProviderInfo, PureReasoning, ReclaimProof, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
-    SessionSeal, StructuredShotSupport, StructuredShotTask, ToolCallStatus, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
+    ProbeReport, ProviderInfo, PureReasoning, ReclaimProof, RecoveryClass, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions,
+    SessionProfile, SessionSeal, StructuredShotSupport, StructuredShotTask, ToolCallStatus,
+    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -1750,4 +1750,140 @@ fn turn_request_multimodal_preserves_plain_text_ergonomics() {
             .into_content_blocks(),
         None
     );
+}
+
+#[test]
+fn refusal_recovery_classes_and_retryability_cover_every_variant() {
+    for code in Refusal::ALL {
+        let class = code.recovery_class();
+        assert!(
+            RecoveryClass::ALL.contains(&class),
+            "{code:?} has an unknown class"
+        );
+        assert_eq!(
+            code.is_retryable(),
+            class == RecoveryClass::Retry,
+            "{code:?}"
+        );
+    }
+    assert_eq!(Refusal::RateLimited.recovery_class(), RecoveryClass::Retry);
+    assert!(Refusal::Timeout.is_retryable());
+    assert!(Refusal::SpawnFailed.is_retryable());
+    assert!(!Refusal::InvalidInput.is_retryable());
+    assert_eq!(
+        Refusal::HostAuthUnavailable.recovery_class(),
+        RecoveryClass::ExternalAction
+    );
+    assert_eq!(
+        Refusal::ModelNotFound.recovery_class(),
+        RecoveryClass::CallerAction
+    );
+    assert_eq!(
+        Refusal::HandleClosed.recovery_class(),
+        RecoveryClass::Permanent
+    );
+    assert_eq!(RecoveryClass::Retry.as_str(), "retry");
+    assert_eq!(RecoveryClass::ALL.len(), 4);
+}
+
+#[test]
+fn driver_full_capability_matrix_matches_declared_permission_policy() {
+    let hub = AgentsHub::new();
+    let cases = [
+        (
+            Transport::Acp { args: Vec::new() },
+            (false, true, false, true, true),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            (false, true, true, true, false),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            (true, true, false, true, true),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            (false, false, false, true, false),
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            (false, false, false, true, false),
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            (false, false, false, true, true),
+        ),
+        (
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+            (false, false, false, false, false),
+        ),
+    ];
+    for (transport, (sandbox, instructions, max_turns, session_env, set_model)) in cases {
+        let driver = hub
+            .driver(&transport)
+            .expect("built-in driver is registered");
+        assert_eq!(
+            driver.supports_sandbox_policy(),
+            sandbox,
+            "sandbox {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_instructions(),
+            instructions,
+            "instructions {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_max_turns(),
+            max_turns,
+            "max_turns {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_session_env(),
+            session_env,
+            "session_env {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_set_model(),
+            set_model,
+            "set_model {transport:?}"
+        );
+        assert_eq!(
+            driver.supports_interactive_approval(),
+            driver.declared().permission_policy,
+            "interactive approval {transport:?}"
+        );
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn turn_frame_status_variant_remains_constructible_and_round_trips() {
+    let frame = TurnFrame::Status {
+        message: "legacy".to_owned(),
+    };
+    match &frame {
+        TurnFrame::Status { message } => assert_eq!(message, "legacy"),
+        other => panic!("unexpected frame: {other:?}"),
+    }
+    let json = serde_json::to_value(&frame).expect("serialize status frame");
+    assert_eq!(json["kind"], "status");
 }

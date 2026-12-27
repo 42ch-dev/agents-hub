@@ -182,6 +182,101 @@ impl ReclaimProof {
     }
 }
 
+/// Aggregates per-session reclaim proofs into one shutdown proof.
+///
+/// An empty set is a clean never-spawned proof; a single proof is preserved
+/// verbatim. Multiple proofs report conservative tree state (any survivor or
+/// unverified tree dominates), requested abort if any session requested one,
+/// and a failed cleanup if any session failed.
+pub(crate) fn aggregate_reclaim_proofs(proofs: &[ReclaimProof]) -> ReclaimProof {
+    match proofs {
+        [] => ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::NotObserved,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::NotNeeded,
+        ),
+        [single] => single.clone(),
+        many => {
+            let mut survivors = Vec::new();
+            let mut any_alive = false;
+            let mut any_unverified = false;
+            let mut any_zombies = false;
+            let mut failed = Vec::new();
+            let mut escalated = false;
+            for proof in many {
+                match &proof.tree_exit {
+                    TreeExit::Gone => {}
+                    TreeExit::ZombiesOnly => any_zombies = true,
+                    TreeExit::Alive { survivors: live } => {
+                        any_alive = true;
+                        survivors.extend(live.iter().cloned());
+                    }
+                    TreeExit::Unverified => any_unverified = true,
+                }
+                match &proof.cleanup {
+                    Cleanup::Done { escalated_to_kill } => escalated |= *escalated_to_kill,
+                    Cleanup::NotNeeded => {}
+                    Cleanup::Failed { detail } => failed.push(detail.clone()),
+                }
+            }
+            let tree_exit = if any_alive {
+                TreeExit::Alive { survivors }
+            } else if any_unverified {
+                TreeExit::Unverified
+            } else if any_zombies {
+                TreeExit::ZombiesOnly
+            } else {
+                TreeExit::Gone
+            };
+            let leader_exit = if many
+                .iter()
+                .any(|proof| proof.leader_exit == LeaderExit::NotObserved)
+            {
+                LeaderExit::NotObserved
+            } else if many
+                .iter()
+                .any(|proof| proof.leader_exit == LeaderExit::Exited)
+            {
+                LeaderExit::Exited
+            } else {
+                LeaderExit::Gone
+            };
+            let abort = if many
+                .iter()
+                .any(|proof| proof.abort == AbortObservation::Requested)
+            {
+                AbortObservation::Requested
+            } else {
+                AbortObservation::NotRequested
+            };
+            let cleanup = if failed.is_empty() {
+                Cleanup::Done {
+                    escalated_to_kill: escalated,
+                }
+            } else {
+                Cleanup::Failed {
+                    detail: format!(
+                        "{} session(s) failed reclaim: {}",
+                        failed.len(),
+                        failed.join("; ")
+                    ),
+                }
+            };
+            ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                leader_exit,
+                tree_exit,
+                abort,
+                cleanup,
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +369,62 @@ mod tests {
             },
         );
         assert_eq!(alive.class(), ReclaimClass::DescendantsAlive);
+    }
+
+    #[test]
+    fn aggregate_keeps_clean_single_and_conservative_multi_proofs() {
+        let clean = ReclaimProof::new(
+            Some(10),
+            ReclaimReason::Shutdown,
+            LeaderExit::Exited,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        );
+        let empty = super::aggregate_reclaim_proofs(&[]);
+        assert_eq!(empty.class(), ReclaimClass::Reclaimed);
+        assert_eq!(
+            super::aggregate_reclaim_proofs(std::slice::from_ref(&clean)),
+            clean
+        );
+
+        let zombie = ReclaimProof::new(
+            Some(11),
+            ReclaimReason::Shutdown,
+            LeaderExit::Gone,
+            TreeExit::ZombiesOnly,
+            AbortObservation::Requested,
+            Cleanup::Done {
+                escalated_to_kill: true,
+            },
+        );
+        let combined = super::aggregate_reclaim_proofs(&[clean, zombie]);
+        assert_eq!(combined.pgid, None);
+        assert_eq!(combined.tree_exit, TreeExit::ZombiesOnly);
+        assert_eq!(combined.abort, AbortObservation::Requested);
+        assert_eq!(
+            combined.cleanup,
+            Cleanup::Done {
+                escalated_to_kill: true
+            }
+        );
+        assert_eq!(combined.class(), ReclaimClass::Reclaimed);
+
+        let alive = ReclaimProof::new(
+            Some(12),
+            ReclaimReason::Shutdown,
+            LeaderExit::NotObserved,
+            TreeExit::Alive {
+                survivors: vec![Survivor::new(99, 12, "sleep")],
+            },
+            AbortObservation::NotRequested,
+            Cleanup::Failed {
+                detail: "live members remain".to_string(),
+            },
+        );
+        let combined = super::aggregate_reclaim_proofs(&[alive]);
+        assert_eq!(combined.class(), ReclaimClass::DescendantsAlive);
     }
 }

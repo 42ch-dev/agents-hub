@@ -9,7 +9,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use super::reclaim;
 use super::spawn;
 #[cfg(windows)]
-use super::win32_job::Win32Job;
+use super::win32_job::{Win32Job, prepare_suspended, resume_process};
 use super::{ReclaimProof, ReclaimRequest};
 use crate::refusal::{Refusal, Refused};
 
@@ -295,6 +295,8 @@ impl Supervisor {
             .stdout(stdio(spec.stdout))
             .stderr(stdio(spec.stderr));
 
+        #[cfg(windows)]
+        prepare_suspended(&mut command);
         let job = TreeJob::create()?;
         let child = tokio::process::Command::from(command)
             .spawn()
@@ -304,14 +306,22 @@ impl Supervisor {
                 source: Some(Box::new(error)),
                 prompt_dispatched: false,
             })?;
-        #[cfg(windows)]
-        if let Err(error) = job.assign(&child) {
-            let mut child = child;
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(error);
-        }
         let pid = child.id().ok_or(Refusal::SpawnFailed)?;
+        #[cfg(windows)]
+        {
+            if let Err(error) = job.assign(&child) {
+                let mut child = child;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(error);
+            }
+            if let Err(detail) = resume_process(pid) {
+                let mut child = child;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(Refused::new(Refusal::SpawnFailed, detail));
+            }
+        }
         Ok((child, TreeId { pid, pgid: pid }, job))
     }
 
@@ -330,6 +340,8 @@ impl Supervisor {
             command.as_std().get_args(),
         )?;
         spawn::apply_detached_hygiene(command.as_std_mut());
+        #[cfg(windows)]
+        prepare_suspended(command.as_std_mut());
         let job = TreeJob::create()?;
         let child = command.spawn().map_err(|error| Refused {
             code: Refusal::SpawnFailed,
@@ -337,14 +349,22 @@ impl Supervisor {
             source: Some(Box::new(error)),
             prompt_dispatched: false,
         })?;
-        #[cfg(windows)]
-        if let Err(error) = job.assign(&child) {
-            let mut child = child;
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(error);
-        }
         let pid = child.id().ok_or(Refusal::SpawnFailed)?;
+        #[cfg(windows)]
+        {
+            if let Err(error) = job.assign(&child) {
+                let mut child = child;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(error);
+            }
+            if let Err(detail) = resume_process(pid) {
+                let mut child = child;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(Refused::new(Refusal::SpawnFailed, detail));
+            }
+        }
 
         Ok(SpawnedTree {
             leader: child,

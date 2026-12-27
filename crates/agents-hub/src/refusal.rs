@@ -190,6 +190,84 @@ impl Refusal {
             .copied()
             .find(|candidate| candidate.as_str() == code)
     }
+
+    /// Returns how a caller should recover from this refusal.
+    #[must_use]
+    pub const fn recovery_class(&self) -> RecoveryClass {
+        match self {
+            Self::ProbeFailed
+            | Self::PreludeModelUnreadable
+            | Self::SpawnFailed
+            | Self::ProtocolError
+            | Self::Timeout
+            | Self::Cancelled
+            | Self::DescendantsAlive
+            | Self::ReclaimUnverified
+            | Self::Internal
+            | Self::RateLimited => RecoveryClass::Retry,
+            Self::ConsentMissing
+            | Self::PreludeStateMissing
+            | Self::SealSystemPromptNotEmpty
+            | Self::SealToolsNotEmpty
+            | Self::SealHistoryNotEmpty
+            | Self::PreludeModelListNotPinned
+            | Self::DestinationChanged
+            | Self::UpstreamChanged
+            | Self::InvalidInput
+            | Self::ModelNotFound
+            | Self::ContextOverflow => RecoveryClass::CallerAction,
+            Self::NotInstalled
+            | Self::HostAuthUnavailable
+            | Self::UntrustedFile
+            | Self::QuotaExceeded => RecoveryClass::ExternalAction,
+            Self::UnknownRuntime
+            | Self::Unsupported
+            | Self::CapabilityUnproven
+            | Self::HandleClosed => RecoveryClass::Permanent,
+        }
+    }
+
+    /// Returns whether retrying the same operation can succeed unchanged.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self.recovery_class(), RecoveryClass::Retry)
+    }
+}
+
+/// How a caller can recover from a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RecoveryClass {
+    /// Retry the same operation, optionally after a short delay.
+    Retry,
+    /// Correct caller input, consent, or options before retrying.
+    CallerAction,
+    /// Wait for an external state change such as installation, login, or quota reset.
+    ExternalAction,
+    /// The refusal is permanent for this runtime or handle.
+    Permanent,
+}
+
+impl RecoveryClass {
+    /// Every recovery class in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::Retry,
+        Self::CallerAction,
+        Self::ExternalAction,
+        Self::Permanent,
+    ];
+
+    /// Returns the stable snake_case literal for this class.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Retry => "retry",
+            Self::CallerAction => "caller_action",
+            Self::ExternalAction => "external_action",
+            Self::Permanent => "permanent",
+        }
+    }
 }
 
 #[cfg(any(

@@ -114,6 +114,24 @@ pub struct ProfileBindingAdaptation {
     /// Whether the registered driver can steer an active turn mid-flight.
     /// Defaults to `false` when no driver is registered.
     pub supports_steering: bool,
+    /// Whether the registered driver enforces a non-default `SandboxPolicy`.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_sandbox_policy: bool,
+    /// Whether the registered driver accepts per-session instructions.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_instructions: bool,
+    /// Whether the registered driver enforces a per-session turn bound.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_max_turns: bool,
+    /// Whether the registered driver applies a session environment overlay.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_session_env: bool,
+    /// Whether the registered driver can switch models on an open session.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_set_model: bool,
+    /// Whether the registered driver routes interactive approval requests.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_interactive_approval: bool,
     /// PureReasoning-scoped support, or all `Unobserved` when no driver is registered.
     pub pure_reasoning_support: PureReasoningSupport,
     /// StructuredShot-scoped support, or all `Unobserved` when no driver is registered.
@@ -183,10 +201,58 @@ impl ProfileBindingAdaptation {
             supports_service_tier,
             supports_multimodal,
             supports_steering,
+            supports_sandbox_policy: false,
+            supports_instructions: false,
+            supports_max_turns: false,
+            supports_session_env: false,
+            supports_set_model: false,
+            supports_interactive_approval: false,
             pure_reasoning_support,
             structured_shot_support,
             host_auth,
         }
+    }
+
+    /// Sets whether the driver enforces a non-default sandbox policy.
+    #[must_use]
+    pub const fn with_supports_sandbox_policy(mut self, supported: bool) -> Self {
+        self.supports_sandbox_policy = supported;
+        self
+    }
+
+    /// Sets whether the driver accepts per-session instructions.
+    #[must_use]
+    pub const fn with_supports_instructions(mut self, supported: bool) -> Self {
+        self.supports_instructions = supported;
+        self
+    }
+
+    /// Sets whether the driver enforces a per-session turn bound.
+    #[must_use]
+    pub const fn with_supports_max_turns(mut self, supported: bool) -> Self {
+        self.supports_max_turns = supported;
+        self
+    }
+
+    /// Sets whether the driver applies a session environment overlay.
+    #[must_use]
+    pub const fn with_supports_session_env(mut self, supported: bool) -> Self {
+        self.supports_session_env = supported;
+        self
+    }
+
+    /// Sets whether the driver can switch models on an open session.
+    #[must_use]
+    pub const fn with_supports_set_model(mut self, supported: bool) -> Self {
+        self.supports_set_model = supported;
+        self
+    }
+
+    /// Sets whether the driver routes interactive approval requests.
+    #[must_use]
+    pub const fn with_supports_interactive_approval(mut self, supported: bool) -> Self {
+        self.supports_interactive_approval = supported;
+        self
     }
 }
 
@@ -320,6 +386,24 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
         let supports_steering = driver
             .as_ref()
             .is_some_and(|driver| driver.supports_steering());
+        let supports_sandbox_policy = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_sandbox_policy());
+        let supports_instructions = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_instructions());
+        let supports_max_turns = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_max_turns());
+        let supports_session_env = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_session_env());
+        let supports_set_model = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_set_model());
+        let supports_interactive_approval = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_interactive_approval());
         let pure_reasoning_support = driver.as_ref().map_or_else(
             || PureReasoningSupport::all(CapabilitySupport::Unobserved),
             |driver| driver.pure_reasoning_support(),
@@ -357,6 +441,12 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
                 supports_service_tier,
                 supports_multimodal,
                 supports_steering,
+                supports_sandbox_policy,
+                supports_instructions,
+                supports_max_turns,
+                supports_session_env,
+                supports_set_model,
+                supports_interactive_approval,
                 pure_reasoning_support,
                 structured_shot_support,
                 host_auth,

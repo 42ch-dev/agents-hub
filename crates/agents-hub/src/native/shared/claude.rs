@@ -1345,8 +1345,9 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
 /// A resident supervised Claude CLI session.
 #[non_exhaustive]
 pub struct ClaudeSession {
-    client: AsyncMutex<Option<AsyncClient>>,
+    // Declaration order is drop order: tree must drop before client.
     tree: AsyncMutex<Option<TreeGuard>>,
+    client: AsyncMutex<Option<AsyncClient>>,
     mcp_config_guard: AsyncMutex<Option<McpConfigGuard>>,
     profile: SessionProfile,
     permission_mode: PermissionMode,
@@ -1489,6 +1490,19 @@ impl ClaudeSession {
             *self.close_proof.lock().await = Some(proof.clone());
         }
         proof
+    }
+}
+
+struct TurnDropGuard<'a> {
+    session: &'a ClaudeSession,
+}
+
+impl Drop for TurnDropGuard<'_> {
+    fn drop(&mut self) {
+        self.session.active_turn.store(false, Ordering::Release);
+        self.session
+            .cancel_requested
+            .store(false, Ordering::Release);
     }
 }
 
@@ -1653,6 +1667,7 @@ impl Session for ClaudeSession {
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
+        let _drop_guard = TurnDropGuard { session: self };
         let result = self.run_turn(prompt, is_structured_shot, sink).await;
         let was_cancelled = self.cancel_requested.load(Ordering::Acquire);
         match result {
@@ -2437,5 +2452,34 @@ exec sleep 15
             .await
             .expect("repeat close must return the real cached proof");
         assert_eq!(proof, real);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_turn_future_resets_active_state_and_allows_cancel() {
+        let (_root, session) = fixture_session(HANDSHAKE_THEN_HANG).await;
+        let mut sink = RecordingSink;
+        {
+            let turn = session.turn(
+                TurnRequest::Agentic {
+                    prompt: "drop".to_owned(),
+                },
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(!session.active_turn.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        let error = tokio::time::timeout(Duration::from_secs(1), session.cancel())
+            .await
+            .expect("cancel must settle after dropped turn")
+            .expect_err("dropped turn must not remain active");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        let proof = session.close().await.expect("close");
+        assert!(ensure_reclaimed(&proof).is_ok());
     }
 }

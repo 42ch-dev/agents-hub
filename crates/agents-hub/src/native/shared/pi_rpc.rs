@@ -547,6 +547,10 @@ impl Driver for PiRpcDriver {
         true
     }
 
+    fn supports_set_model(&self) -> bool {
+        true
+    }
+
     fn supports_model_provider(&self) -> bool {
         true
     }
@@ -1373,6 +1377,19 @@ pub struct PiRpcSession {
     close_shared: Arc<CloseShared>,
 }
 
+struct TurnDropGuard<'a> {
+    session: &'a PiRpcSession,
+}
+
+impl Drop for TurnDropGuard<'_> {
+    fn drop(&mut self) {
+        self.session.active.store(false, Ordering::Release);
+        self.session
+            .cancel_requested
+            .store(false, Ordering::Release);
+    }
+}
+
 impl PiRpcSession {
     fn next_id(&self, prefix: &str) -> String {
         let next = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1832,6 +1849,7 @@ impl Session for PiRpcSession {
         self.prompt_dispatched.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
+        let _drop_guard = TurnDropGuard { session: self };
         let result = self.run_turn(prompt, sink).await;
         self.fail_pending_steers().await;
         let error = match result {
@@ -2593,5 +2611,70 @@ done
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_turn_future_resets_active_state_and_allows_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct NullSink;
+
+        impl FrameSink for NullSink {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let program = dir.path().join("pi");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").expect("write fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture mode");
+        let verified = VerifiedRuntime::verify(
+            "pi".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: PiRpcDriver::new().transport(),
+            }],
+            None,
+            &program,
+        )
+        .expect("verify fixture");
+        let args = vec![
+            "--mode".to_owned(),
+            "rpc".to_owned(),
+            "--no-session".to_owned(),
+        ];
+        let (stdin, process) = spawn_process(&verified, &args, dir.path(), &[])
+            .await
+            .expect("spawn fixture");
+        let session = test_session();
+        *session.stdin.lock().await = Some(stdin);
+        *session.process.lock().await = Some(process);
+        let mut sink = NullSink;
+        {
+            let turn = session.turn(
+                TurnRequest::Agentic {
+                    prompt: "drop".to_owned(),
+                },
+                &mut sink,
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                _ = &mut turn => panic!("turn must stay pending until dropped"),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(!session.active.load(Ordering::Acquire));
+        assert!(!session.cancel_requested.load(Ordering::Acquire));
+        let error = session
+            .cancel()
+            .await
+            .expect_err("dropped turn must not remain active");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        let proof = session.close().await.expect("close");
+        assert_clean_proof(&proof);
     }
 }
