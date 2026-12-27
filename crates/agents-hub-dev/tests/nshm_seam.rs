@@ -139,6 +139,7 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
             .with_consent(None)
             .with_output_schema(None),
         None,
+        None,
     )
     .await
     .expect("run fixture turn");
@@ -165,7 +166,7 @@ async fn structured_shot_without_a_plan_returns_unsupported() {
             .await
             .expect("open structured shot session"),
     );
-    let error = DevSession::turn(session.clone(), structured_shot_request(), None)
+    let error = DevSession::turn(session.clone(), structured_shot_request(), None, None)
         .await
         .expect_err("missing script plan refusal");
     assert_eq!(error.code(), Some("UNSUPPORTED"));
@@ -190,7 +191,7 @@ async fn structured_shot_uses_the_session_timeout_through_the_dev_seam() {
             .await
             .expect("open structured shot session"),
     );
-    let error = DevSession::turn(session.clone(), structured_shot_request(), None)
+    let error = DevSession::turn(session.clone(), structured_shot_request(), None, None)
         .await
         .expect_err("structured shot timeout");
     assert_eq!(error.code(), Some("TIMEOUT"));
@@ -260,7 +261,7 @@ async fn close_during_streaming_settles_the_turn_without_panicking() {
             );
             let turn_session = session.clone();
             let turn = tokio::task::spawn_local(async move {
-                DevSession::turn(turn_session, pure_reasoning_request(), None).await
+                DevSession::turn(turn_session, pure_reasoning_request(), None, None).await
             });
             while HubFake.call("prompt_count", &[]).expect("prompt count") != json!(1) {
                 tokio::task::yield_now().await;
@@ -301,6 +302,7 @@ async fn latency_driver_reports_measured_frames_through_the_dev_session() {
             .with_profile(Some(SessionProfileView::Agentic))
             .with_consent(None)
             .with_output_schema(None),
+        None,
         None,
     )
     .await
@@ -354,6 +356,7 @@ async fn concurrent_dev_sessions_keep_latency_measurements_isolated() {
             .with_consent(None)
             .with_output_schema(None),
         None,
+        None,
     );
     let second_turn = DevSession::turn(
         second.clone(),
@@ -361,6 +364,7 @@ async fn concurrent_dev_sessions_keep_latency_measurements_isolated() {
             .with_profile(Some(SessionProfileView::Agentic))
             .with_consent(None)
             .with_output_schema(None),
+        None,
         None,
     );
     let (first_outcome, second_outcome) = tokio::join!(first_turn, second_turn);
@@ -466,6 +470,7 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         agentic_contract().with_binding(Some("fixture-fallback".to_owned())),
         TurnRequestView::new("usage".to_owned()).with_profile(Some(SessionProfileView::Agentic)),
         None,
+        None,
     )
     .await
     .expect("run_once usage");
@@ -489,6 +494,7 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         agentic_contract().with_permission_mode(Some(agents_hub_nshm::PermissionMode::Default)),
         TurnRequestView::new("permission".to_owned())
             .with_profile(Some(SessionProfileView::Agentic)),
+        None,
         None,
     )
     .await
@@ -515,6 +521,7 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
         agentic_contract(),
         TurnRequestView::new("auth".to_owned()).with_profile(Some(SessionProfileView::Agentic)),
         None,
+        None,
     )
     .await
     .expect_err("host auth unavailable");
@@ -529,6 +536,51 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
 
     DevAgentsHub::close(hub).await.expect("close hub");
     HubFake.install();
+}
+
+#[test]
+fn dev_hub_refusal_helpers_delegate_and_fail_closed() {
+    use agents_hub_nshm::{RecoveryClass, RefusalProbe, TrustFailureReason};
+
+    let timeout: RefusalProbe = nsh_core::element::from_json(&json!({
+        "code": "TIMEOUT",
+        "message": "detail"
+    }))
+    .expect("timeout probe");
+    assert!(DevAgentsHub::refusal_retryable(timeout.clone()));
+    assert_eq!(
+        DevAgentsHub::refusal_recovery_class(timeout.clone()),
+        RecoveryClass::Retry
+    );
+    assert_eq!(DevAgentsHub::refusal_trust_reason(timeout), None);
+
+    let untrusted: RefusalProbe = nsh_core::element::from_json(&json!({
+        "code": "UNTRUSTED_FILE",
+        "message": "detail",
+        "trustReason": "world_writable"
+    }))
+    .expect("untrusted probe");
+    assert!(!DevAgentsHub::refusal_retryable(untrusted.clone()));
+    assert_eq!(
+        DevAgentsHub::refusal_recovery_class(untrusted.clone()),
+        RecoveryClass::ExternalAction
+    );
+    assert_eq!(
+        DevAgentsHub::refusal_trust_reason(untrusted),
+        Some(TrustFailureReason::WorldWritable)
+    );
+
+    let unknown: RefusalProbe = nsh_core::element::from_json(&json!({
+        "code": "NOT_A_CODE",
+        "message": "detail"
+    }))
+    .expect("unknown probe");
+    assert!(!DevAgentsHub::refusal_retryable(unknown.clone()));
+    assert_eq!(
+        DevAgentsHub::refusal_recovery_class(unknown.clone()),
+        RecoveryClass::Permanent
+    );
+    assert_eq!(DevAgentsHub::refusal_trust_reason(unknown), None);
 }
 
 #[tokio::test]
@@ -608,4 +660,655 @@ async fn dev_hub_exposes_binding_session_helpers_and_handle_closed() {
         .expect_err("disposed dev hub discover");
     assert_eq!(error.code(), Some("HANDLE_CLOSED"));
     HubFake.install();
+}
+
+#[cfg(unix)]
+mod approval_passthrough {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    use agents_hub::{
+        ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalOption, ApprovalRequest,
+        Attestation, Capabilities, Driver, DriverId, FrameSink, ProfileBinding, ReclaimProof,
+        Refusal, Refused, RuntimeRegistry, Session as DriverSession, SessionHandle, SessionOptions,
+        SessionProfile, Transport, TurnOutcome, TurnRequest, VerifiedRuntime,
+    };
+    use agents_hub_dev::{DevAgentsHub, DevSession};
+    use agents_hub_nshm::{
+        AgentsHub, ApprovalAnswer, ApprovalRequestView, ContractView, ExtraRuntime, PermissionMode,
+        RuntimeView, SessionProfileView, StopReason, TurnRequestView,
+    };
+    use async_trait::async_trait;
+    use nsh_core::element::{
+        Arg, Callback, CallbackHandle, Exception, Instance, JsCall, JsHost, JsIn, JsKind, JsRaw,
+    };
+    use serde_json::{Value, json};
+
+    use super::{TEST_LOCK, agentic_contract};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RecordedApproval {
+        Decision(ApprovalDecision),
+        Error { code: Refusal, message: String },
+    }
+
+    #[derive(Default)]
+    struct ApprovalCapture {
+        decision: Mutex<Option<RecordedApproval>>,
+    }
+
+    struct ApprovalDriver {
+        capture: Arc<ApprovalCapture>,
+    }
+
+    #[async_trait]
+    impl Driver for ApprovalDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Rpc {
+                protocol: "agents-hub-approval-dev".to_owned(),
+                args: Vec::new(),
+            }
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &agents_hub::RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<agents_hub::ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &agents_hub::RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            options: SessionOptions,
+        ) -> Result<Box<dyn DriverSession>, Refused> {
+            Ok(Box::new(ApprovalSession {
+                handler: options.approval_handler,
+                capture: Arc::clone(&self.capture),
+            }))
+        }
+    }
+
+    struct ApprovalSession {
+        handler: Option<Arc<dyn ApprovalHandler>>,
+        capture: Arc<ApprovalCapture>,
+    }
+
+    #[async_trait]
+    impl DriverSession for ApprovalSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            let request = ApprovalRequest::new("req-1", ApprovalKind::ToolCall, "Run tool")
+                .with_detail(Some(json!({"tool": "demo"})))
+                .with_options(vec![
+                    ApprovalOption::new("allow-once", "Allow once", ApprovalDecision::AllowOnce),
+                    ApprovalOption::new("deny-once", "Deny once", ApprovalDecision::DenyOnce),
+                ]);
+            let outcome = match &self.handler {
+                Some(handler) => handler.approve(request).await,
+                None => Err(Refusal::Cancelled.into()),
+            };
+            *self.capture.decision.lock().expect("decision") = Some(match outcome {
+                Ok(decision) => RecordedApproval::Decision(decision),
+                Err(error) => RecordedApproval::Error {
+                    code: error.code,
+                    message: error.message,
+                },
+            });
+            Ok(TurnOutcome {
+                stop: agents_hub::StopReason::EndTurn,
+                usage: None,
+            })
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Ok(ReclaimProof::new(
+                None,
+                agents_hub::ReclaimReason::Shutdown,
+                agents_hub::LeaderExit::Gone,
+                agents_hub::TreeExit::Gone,
+                agents_hub::AbortObservation::NotRequested,
+                agents_hub::Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            ))
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestHost {
+        values: Rc<RefCell<Vec<Value>>>,
+        requests: Rc<RefCell<Vec<Value>>>,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            Self {
+                values: Rc::new(RefCell::new(Vec::new())),
+                requests: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+
+        fn put(&self, value: Value) -> JsRaw {
+            let mut values = self.values.borrow_mut();
+            values.push(value);
+            JsRaw([(values.len() - 1) as u64, 0])
+        }
+
+        fn get(&self, raw: JsRaw) -> Value {
+            self.values.borrow()[raw.0[0] as usize].clone()
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.requests.borrow().clone()
+        }
+    }
+
+    impl JsHost for TestHost {
+        fn kind(&self, v: JsRaw) -> JsKind {
+            match self.get(v) {
+                Value::Null => JsKind::Null,
+                Value::Bool(_) => JsKind::Bool,
+                Value::Number(_) => JsKind::Number,
+                Value::String(_) => JsKind::String,
+                Value::Array(_) => JsKind::Array,
+                Value::Object(_) => JsKind::Object,
+            }
+        }
+
+        fn bool(&self, v: JsRaw) -> Option<bool> {
+            self.get(v).as_bool()
+        }
+
+        fn number(&self, v: JsRaw) -> Option<f64> {
+            self.get(v).as_f64()
+        }
+
+        fn string(&self, v: JsRaw) -> Option<String> {
+            self.get(v).as_str().map(str::to_owned)
+        }
+
+        fn bytes(&self, _v: JsRaw) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn len(&self, v: JsRaw) -> Result<Option<usize>, nsh_core::element::PropError> {
+            Ok(self.get(v).as_array().map(Vec::len))
+        }
+
+        fn index(&self, v: JsRaw, i: usize) -> Result<JsRaw, nsh_core::element::PropError> {
+            let value = self
+                .get(v)
+                .as_array()
+                .and_then(|items| items.get(i))
+                .cloned()
+                .unwrap_or(Value::Null);
+            Ok(self.put(value))
+        }
+
+        fn field(&self, v: JsRaw, key: &str) -> Result<JsRaw, nsh_core::element::PropError> {
+            let value = self.get(v).get(key).cloned().unwrap_or(Value::Null);
+            Ok(self.put(value))
+        }
+
+        fn keys(&self, v: JsRaw) -> Result<Vec<String>, nsh_core::element::PropError> {
+            Ok(self
+                .get(v)
+                .as_object()
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default())
+        }
+
+        fn date(&self, _v: JsRaw) -> Option<f64> {
+            None
+        }
+
+        fn to_json(&self, v: JsRaw) -> Result<nsh_core::JsonValue, nsh_core::element::PropError> {
+            Ok(self.get(v))
+        }
+
+        fn describe(&self, v: JsRaw) -> String {
+            self.get(v).to_string()
+        }
+
+        fn style(&self, _v: JsRaw) -> Result<nsh_core::StylePatch, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+
+        fn node(&self, _v: JsRaw) -> Option<nsh_core::NodeId> {
+            None
+        }
+
+        fn node_value(&self, _id: nsh_core::NodeId) -> JsRaw {
+            unimplemented!()
+        }
+
+        fn instance(&self, _v: JsRaw) -> Option<Rc<dyn nsh_core::element::ClassInstance>> {
+            None
+        }
+
+        fn callback(&self, v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
+            let mode = self
+                .get(v)
+                .get("__approval")
+                .and_then(Value::as_str)?
+                .to_owned();
+            Some(Rc::new(ApprovalCallback {
+                host: self.clone(),
+                mode,
+            }))
+        }
+
+        fn free(&self, _v: JsRaw) {}
+
+        fn undefined(&self) -> JsRaw {
+            self.put(Value::Null)
+        }
+
+        fn null(&self) -> JsRaw {
+            self.put(Value::Null)
+        }
+
+        fn new_bool(&self, b: bool) -> JsRaw {
+            self.put(Value::Bool(b))
+        }
+
+        fn new_number(&self, n: f64) -> JsRaw {
+            self.put(json!(n))
+        }
+
+        fn new_string(&self, s: &str) -> Result<JsRaw, nsh_core::element::PropError> {
+            Ok(self.put(Value::String(s.to_owned())))
+        }
+
+        fn new_bytes(&self, _bytes: &[u8]) -> Result<JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+
+        fn new_date(&self, _millis: f64) -> Result<JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+
+        fn new_array(&self, items: Vec<JsRaw>) -> Result<JsRaw, nsh_core::element::PropError> {
+            let values: Vec<Value> = items.into_iter().map(|item| self.get(item)).collect();
+            Ok(self.put(Value::Array(values)))
+        }
+
+        fn new_object(&self) -> Result<JsRaw, nsh_core::element::PropError> {
+            Ok(self.put(Value::Object(serde_json::Map::new())))
+        }
+
+        fn set_field(
+            &self,
+            obj: JsRaw,
+            key: &str,
+            value: JsRaw,
+        ) -> Result<(), nsh_core::element::PropError> {
+            let mut values = self.values.borrow_mut();
+            let field = values
+                .get(value.0[0] as usize)
+                .cloned()
+                .expect("field value");
+            let target = values.get_mut(obj.0[0] as usize).expect("object slot");
+            let Some(map) = target.as_object_mut() else {
+                panic!("set_field on a non-object");
+            };
+            map.insert(key.to_owned(), field);
+            Ok(())
+        }
+
+        fn json(&self, v: &nsh_core::JsonValue) -> Result<JsRaw, nsh_core::element::PropError> {
+            Ok(self.put(v.clone()))
+        }
+
+        fn wrap(
+            &self,
+            _instance: Rc<dyn nsh_core::element::ClassInstance>,
+        ) -> Result<JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+
+        fn arg(&self, _i: usize) -> JsRaw {
+            unimplemented!()
+        }
+
+        fn this(&self) -> JsRaw {
+            unimplemented!()
+        }
+
+        fn construct(
+            &self,
+            _instance: Rc<dyn nsh_core::element::ClassInstance>,
+        ) -> Result<JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+    }
+
+    struct ApprovalCallback {
+        host: TestHost,
+        mode: String,
+    }
+
+    impl ApprovalCallback {
+        fn handle(&self, mut call: JsCall) {
+            if let Ok(args) = call.args(&self.host) {
+                for arg in args {
+                    let request = self.host.get(arg.into_raw());
+                    self.host.requests.borrow_mut().push(request);
+                }
+            }
+            match self.mode.as_str() {
+                "allow_once" => self.respond(call, json!({"kind": "allow_once"})),
+                "deny_once" => self.respond(call, json!({"kind": "deny_once"})),
+                "user_input" => {
+                    self.respond(call, json!({"kind": "user_input", "text": "operator text"}))
+                }
+                "throw" => call.reply(Err(Exception::from("approval callback threw".to_owned()))),
+                "rejected" => {
+                    call.reply(Err(Exception::from("approval promise rejected".to_owned())))
+                }
+                "invalid" => self.respond(call, json!({"kind": "unknown"})),
+                other => panic!("unknown approval mode: {other}"),
+            }
+        }
+
+        fn respond(&self, call: JsCall, decision: Value) {
+            let raw = self.host.put(decision);
+            call.reply(Ok(JsIn::new(&self.host, raw)));
+        }
+    }
+
+    impl CallbackHandle for ApprovalCallback {
+        fn call_now(&self, call: JsCall) {
+            self.handle(call);
+        }
+
+        fn post(&self, call: JsCall) {
+            self.handle(call);
+        }
+    }
+
+    fn approval_callback(
+        host: &TestHost,
+        mode: &str,
+    ) -> Callback<ApprovalRequestView, ApprovalAnswer> {
+        let raw = host.put(json!({"__approval": mode}));
+        <Callback<ApprovalRequestView, ApprovalAnswer> as Arg>::from_js(JsIn::new(host, raw))
+            .expect("approval callback")
+    }
+
+    async fn approval_hub() -> (
+        Instance<DevAgentsHub>,
+        RuntimeView,
+        tempfile::TempDir,
+        Arc<ApprovalCapture>,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let script = directory.path().join("approval-runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("script mode");
+        let transport = Transport::Rpc {
+            protocol: "agents-hub-approval-dev".to_owned(),
+            args: Vec::new(),
+        };
+        let bindings = vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            transport,
+        )];
+        let entry = agents_hub::manifest::Entry::new(
+            "approval-dev".to_owned(),
+            None,
+            None,
+            Vec::new(),
+            bindings.clone(),
+            None,
+        );
+        let runtime = VerifiedRuntime::verify("approval-dev".to_owned(), bindings, None, &script)
+            .expect("verified runtime");
+        let capture = Arc::new(ApprovalCapture::default());
+        let hub = AgentsHub::with_extra_runtimes(
+            vec![Arc::new(ApprovalDriver {
+                capture: Arc::clone(&capture),
+            }) as Arc<dyn Driver>],
+            directory.path(),
+            vec![ExtraRuntime::new(entry, runtime)],
+        );
+        let hub = Instance::new(DevAgentsHub::with_nshm_hub(hub));
+        let discovery = DevAgentsHub::discover(hub.clone(), None)
+            .await
+            .expect("discover approval runtime");
+        let runtime = discovery
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.entry == "approval-dev")
+            .cloned()
+            .expect("approval runtime view");
+        (hub, runtime, directory, capture)
+    }
+
+    fn interactive_contract() -> ContractView {
+        agentic_contract().with_permission_mode(Some(PermissionMode::Interactive))
+    }
+
+    fn approval_request() -> TurnRequestView {
+        TurnRequestView::new("hello".to_owned()).with_profile(Some(SessionProfileView::Agentic))
+    }
+
+    fn recorded_error(capture: &ApprovalCapture) -> (Refusal, String) {
+        match capture.decision.lock().expect("decision").as_ref() {
+            Some(RecordedApproval::Error { code, message }) => (*code, message.clone()),
+            other => panic!("expected recorded approval error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dev_hub_run_once_and_session_turn_forward_approval_callbacks() {
+        let _guard = TEST_LOCK.lock().await;
+        let (hub, runtime, _directory, capture) = approval_hub().await;
+
+        for (mode, expected) in [
+            ("allow_once", ApprovalDecision::AllowOnce),
+            ("deny_once", ApprovalDecision::DenyOnce),
+            (
+                "user_input",
+                ApprovalDecision::UserInput {
+                    text: "operator text".to_owned(),
+                },
+            ),
+        ] {
+            let host = TestHost::new();
+            let callback = approval_callback(&host, mode);
+            let result = DevAgentsHub::run_once(
+                hub.clone(),
+                runtime.clone(),
+                interactive_contract(),
+                approval_request(),
+                None,
+                Some(callback),
+            )
+            .await
+            .expect("run_once interactive approval");
+            assert_eq!(result.outcome.stop.reason, StopReason::EndTurn);
+            assert_eq!(
+                capture.decision.lock().expect("decision").as_ref(),
+                Some(&RecordedApproval::Decision(expected))
+            );
+            let requests = host.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0],
+                json!({
+                    "id": "req-1",
+                    "kind": "tool_call",
+                    "title": "Run tool",
+                    "detail": {"tool": "demo"},
+                    "options": [
+                        {
+                            "id": "allow-once",
+                            "label": "Allow once",
+                            "decision": {"kind": "allow_once"},
+                        },
+                        {
+                            "id": "deny-once",
+                            "label": "Deny once",
+                            "decision": {"kind": "deny_once"},
+                        },
+                    ],
+                })
+            );
+        }
+
+        let session = Instance::new(
+            DevAgentsHub::open_session(hub.clone(), runtime.clone(), interactive_contract())
+                .await
+                .expect("open approval session"),
+        );
+        let host = TestHost::new();
+        let callback = approval_callback(&host, "allow_once");
+        let outcome = DevSession::turn(session.clone(), approval_request(), None, Some(callback))
+            .await
+            .expect("session turn interactive approval");
+        assert_eq!(outcome.stop.reason, StopReason::EndTurn);
+        assert_eq!(
+            capture.decision.lock().expect("decision").as_ref(),
+            Some(&RecordedApproval::Decision(ApprovalDecision::AllowOnce))
+        );
+        assert_eq!(host.requests().len(), 1);
+        DevSession::close(session)
+            .await
+            .expect("close approval session");
+
+        let result = DevAgentsHub::run_once(
+            hub.clone(),
+            runtime.clone(),
+            interactive_contract(),
+            approval_request(),
+            None,
+            None,
+        )
+        .await
+        .expect("run_once without approval callback");
+        assert_eq!(result.outcome.stop.reason, StopReason::EndTurn);
+        let (code, message) = recorded_error(&capture);
+        assert_eq!(code, Refusal::Cancelled);
+        assert_eq!(message, "approval callback unavailable");
+        DevAgentsHub::close(hub).await.expect("close dev hub");
+    }
+
+    #[tokio::test]
+    async fn dev_boundary_approval_callback_errors_are_fail_closed() {
+        let _guard = TEST_LOCK.lock().await;
+        let (hub, runtime, _directory, capture) = approval_hub().await;
+
+        for (mode, detail) in [
+            ("throw", Some("approval callback threw")),
+            ("rejected", Some("approval promise rejected")),
+            ("invalid", None),
+        ] {
+            let session = Instance::new(
+                DevAgentsHub::open_session(hub.clone(), runtime.clone(), interactive_contract())
+                    .await
+                    .expect("open approval session"),
+            );
+            let host = TestHost::new();
+            let callback = approval_callback(&host, mode);
+            let outcome =
+                DevSession::turn(session.clone(), approval_request(), None, Some(callback))
+                    .await
+                    .expect("turn settles fail-closed");
+            assert_eq!(outcome.stop.reason, StopReason::EndTurn);
+            let (code, message) = recorded_error(&capture);
+            assert_eq!(
+                code,
+                Refusal::Internal,
+                "{mode} must propagate callback failure"
+            );
+            assert!(
+                message.starts_with("approval callback failed:"),
+                "{mode} must identify the callback failure: {message}"
+            );
+            assert!(
+                !message.contains("approval callback unavailable"),
+                "{mode} must not be reported as a missing callback: {message}"
+            );
+            if let Some(detail) = detail {
+                assert!(
+                    message.contains(detail),
+                    "{mode} must preserve the JS error detail: {message}"
+                );
+            }
+            assert_eq!(host.requests().len(), 1);
+            DevSession::close(session)
+                .await
+                .expect("close approval session");
+        }
+
+        let host = TestHost::new();
+        let callback = approval_callback(&host, "invalid");
+        let result = DevAgentsHub::run_once(
+            hub.clone(),
+            runtime.clone(),
+            interactive_contract(),
+            approval_request(),
+            None,
+            Some(callback),
+        )
+        .await
+        .expect("run_once settles fail-closed");
+        assert_eq!(result.outcome.stop.reason, StopReason::EndTurn);
+        let (code, message) = recorded_error(&capture);
+        assert_eq!(code, Refusal::Internal);
+        assert!(message.starts_with("approval callback failed:"));
+        assert_eq!(host.requests().len(), 1);
+        DevAgentsHub::close(hub).await.expect("close dev hub");
+    }
 }

@@ -13,11 +13,11 @@ use agents_hub::{
     Driver, ProfileBinding, Refusal, Refused, SessionProfile, Transport, VerifiedRuntime,
 };
 use agents_hub_nshm::{
-    AcpAgentSpecView, AdaptationView, AgentsHub, CapabilityView, CatalogSource, ContractView,
-    DiscoveryOptionsView, DiscoveryView, FrameView, ModelCatalogView, ModelSelectionView,
-    ModelView, OpenOptions, ProbeView, ProfileBindingView, RefusalCode, RefusalProbe, RefusalView,
-    RunOnceResultView, RuntimeView, Session, SessionProfileView, TurnOutcomeView, TurnRequestView,
-    refusal_to_js_error,
+    AcpAgentSpecView, AdaptationView, AgentsHub, ApprovalAnswer, ApprovalRequestView,
+    CapabilityView, CatalogSource, ContractView, DiscoveryOptionsView, DiscoveryView, FrameView,
+    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, ProbeView, ProfileBindingView,
+    RecoveryClass, RefusalCode, RefusalProbe, RefusalView, RunOnceResultView, RuntimeView, Session,
+    SessionProfileView, TrustFailureReason, TurnOutcomeView, TurnRequestView, refusal_to_js_error,
 };
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
 
@@ -176,6 +176,16 @@ pub struct DevAgentsHub {
 }
 
 impl DevAgentsHub {
+    /// Rust-only test hook that wraps an explicitly built NSHM hub.
+    #[must_use]
+    pub fn with_nshm_hub(hub: AgentsHub) -> Self {
+        Self {
+            hub: Instance::new(hub),
+            missing_latency: None,
+            scripted_handle: String::new(),
+        }
+    }
+
     /// Rust-only test hook for an explicitly built latency helper.
     pub async fn open_with_latency_fixture(
         options: Option<OpenOptions>,
@@ -233,6 +243,24 @@ impl DevAgentsHub {
     #[must_use]
     pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
         AgentsHub::parse_refusal(error)
+    }
+
+    /// Reports whether a refusal-shaped value can be retried unchanged.
+    #[must_use]
+    pub fn refusal_retryable(error: RefusalProbe) -> bool {
+        AgentsHub::refusal_retryable(error)
+    }
+
+    /// Returns how a caller can recover from a refusal; non-refusals are permanent.
+    #[must_use]
+    pub fn refusal_recovery_class(error: RefusalProbe) -> RecoveryClass {
+        AgentsHub::refusal_recovery_class(error)
+    }
+
+    /// Returns the sanitized trust failure reason for an untrusted-file refusal.
+    #[must_use]
+    pub fn refusal_trust_reason(error: RefusalProbe) -> Option<TrustFailureReason> {
+        AgentsHub::refusal_trust_reason(error)
     }
 
     /// Discovers built-in and development-only verified runtimes.
@@ -362,12 +390,13 @@ impl DevAgentsHub {
         contract: ContractView,
         request: TurnRequestView,
         #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
+        #[args(request)] on_approval: Option<Callback<ApprovalRequestView, ApprovalAnswer>>,
     ) -> Result<RunOnceResultView, JsError> {
         if this.is_disposed() {
             return Err(handle_closed());
         }
         let hub = this.with(|value| value.hub.clone());
-        AgentsHub::run_once(hub, runtime, contract, request, on_frame, None).await
+        AgentsHub::run_once(hub, runtime, contract, request, on_frame, on_approval).await
     }
 
     /// Releases this development hub boundary.
@@ -407,12 +436,13 @@ impl DevSession {
         this: Instance<Self>,
         request: TurnRequestView,
         #[args(on_frame)] on_frame: Option<Callback<FrameView, ()>>,
+        #[args(request)] on_approval: Option<Callback<ApprovalRequestView, ApprovalAnswer>>,
     ) -> Result<TurnOutcomeView, JsError> {
         if this.is_disposed() {
             return Err(handle_closed());
         }
         let (session, latency) = this.with(|value| (value.session.clone(), value.latency.clone()));
-        let result = Session::turn(session, request, on_frame, None).await;
+        let result = Session::turn(session, request, on_frame, on_approval).await;
         latency.finish();
         result
     }

@@ -9,8 +9,9 @@ use agents_hub::{
     DriverId as CoreDriverId, LeaderExit as CoreLeaderExit, McpServer, McpTransport, ModelCatalog,
     ModelInfo, ProfileBindingAdaptation, ProviderInfo, ProviderKind as CoreProviderKind,
     PureReasoningSupport, ReclaimClass as CoreReclaimClass, ReclaimProof,
-    ReclaimReason as CoreReclaimReason, Refusal, SandboxPolicy as CoreSandboxPolicy,
-    SessionProfile, StopReason as CoreStopReason, StructuredShotSupport, TreeExit as CoreTreeExit,
+    ReclaimReason as CoreReclaimReason, RecoveryClass as CoreRecoveryClass, Refusal,
+    SandboxPolicy as CoreSandboxPolicy, SessionProfile, StopReason as CoreStopReason,
+    StructuredShotSupport, TreeExit as CoreTreeExit, TrustFailureReason as CoreTrustFailureReason,
     TurnOutcome,
 };
 use nsh_core::element::{
@@ -281,6 +282,22 @@ pub struct ProfileBindingView {
     pub supports_reasoning_effort: bool,
     /// Whether the binding driver accepts a per-session service tier override.
     pub supports_service_tier: bool,
+    /// Whether the binding driver accepts multimodal content blocks; always `Some` when projected.
+    pub supports_multimodal: Option<bool>,
+    /// Whether the binding driver can steer an active turn mid-flight; always `Some` when projected.
+    pub supports_steering: Option<bool>,
+    /// Whether the binding driver enforces a non-default sandbox policy; always `Some` when projected.
+    pub supports_sandbox_policy: Option<bool>,
+    /// Whether the binding driver accepts per-session instructions; always `Some` when projected.
+    pub supports_instructions: Option<bool>,
+    /// Whether the binding driver enforces a per-session turn bound; always `Some` when projected.
+    pub supports_max_turns: Option<bool>,
+    /// Whether the binding driver applies a session environment overlay; always `Some` when projected.
+    pub supports_session_env: Option<bool>,
+    /// Whether the binding driver can switch models on an open session; always `Some` when projected.
+    pub supports_set_model: Option<bool>,
+    /// Whether the binding driver routes interactive approval requests; always `Some` when projected.
+    pub supports_interactive_approval: Option<bool>,
     /// Per-capability support levels for the binding driver.
     pub support: CapabilitySupportView,
     /// PureReasoning-scoped seal and attestation support levels.
@@ -289,6 +306,36 @@ pub struct ProfileBindingView {
     pub structured_shot_support: StructuredShotSupportView,
     /// Host authentication observed for this runtime binding.
     pub host_auth: HostAuthStatus,
+}
+
+// Compile-time exhaustiveness guard: an added `ProfileBindingView` field must be
+// listed here (no `..`) so parity projection cannot silently drift.
+#[allow(dead_code)]
+fn assert_profile_binding_view_exhaustive(view: &ProfileBindingView) {
+    let ProfileBindingView {
+        binding: _,
+        profile: _,
+        status: _,
+        reason: _,
+        driver: _,
+        capabilities: _,
+        supports_model_selection: _,
+        supports_model_provider: _,
+        supports_reasoning_effort: _,
+        supports_service_tier: _,
+        supports_multimodal: _,
+        supports_steering: _,
+        supports_sandbox_policy: _,
+        supports_instructions: _,
+        supports_max_turns: _,
+        supports_session_env: _,
+        supports_set_model: _,
+        supports_interactive_approval: _,
+        support: _,
+        pure_reasoning_support: _,
+        structured_shot_support: _,
+        host_auth: _,
+    } = view;
 }
 
 impl ProbeView {
@@ -338,6 +385,14 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
             supports_model_provider: adaptation.supports_model_provider,
             supports_reasoning_effort: adaptation.supports_reasoning_effort,
             supports_service_tier: adaptation.supports_service_tier,
+            supports_multimodal: Some(adaptation.supports_multimodal),
+            supports_steering: Some(adaptation.supports_steering),
+            supports_sandbox_policy: Some(adaptation.supports_sandbox_policy),
+            supports_instructions: Some(adaptation.supports_instructions),
+            supports_max_turns: Some(adaptation.supports_max_turns),
+            supports_session_env: Some(adaptation.supports_session_env),
+            supports_set_model: Some(adaptation.supports_set_model),
+            supports_interactive_approval: Some(adaptation.supports_interactive_approval),
             support: adaptation.support.into(),
             pure_reasoning_support: adaptation.pure_reasoning_support.into(),
             structured_shot_support: adaptation.structured_shot_support.into(),
@@ -1230,12 +1285,16 @@ pub struct ContractView {
     pub permission_mode: Option<PermissionMode>,
     /// Working directory override for this session.
     pub cwd: Option<String>,
-    /// One-turn wall-clock bound in milliseconds.
+    /// One-turn wall-clock bound in milliseconds; interactive approval waits pause the bound while live, and non-`Timeout` cancel refusals during timeout enforcement are reported instead of `TIMEOUT`.
     pub timeout_ms: Option<u64>,
+    /// Optional wall-clock bound in milliseconds for one interactive approval callback; independent of `timeout_ms` and absent means 300 seconds.
+    pub approval_timeout_ms: Option<u64>,
     /// Optional model override for an agentic or structured-shot session.
     pub model: Option<ModelSelectionView>,
     /// Optional token identifying a prior session to resume.
     pub resume: Option<String>,
+    /// Opts into a persistent driver session so `resumeToken()` can be reused; agentic sessions only.
+    pub persist_session: Option<bool>,
     /// MCP servers requested for an agentic session.
     pub mcp_servers: Option<Vec<McpServerView>>,
     /// Sandbox policy requested for an agentic session; absent means host default.
@@ -1258,8 +1317,10 @@ impl ContractView {
             permission_mode: None,
             cwd: None,
             timeout_ms: None,
+            approval_timeout_ms: None,
             model: None,
             resume: None,
+            persist_session: None,
             mcp_servers: None,
             sandbox_policy: None,
             instructions: None,
@@ -1303,6 +1364,13 @@ impl ContractView {
         self
     }
 
+    /// Replaces the optional approval callback timeout in milliseconds.
+    #[must_use]
+    pub fn with_approval_timeout_ms(mut self, approval_timeout_ms: Option<u64>) -> Self {
+        self.approval_timeout_ms = approval_timeout_ms;
+        self
+    }
+
     /// Replaces the optional model selection.
     #[must_use]
     pub fn with_model(mut self, model: Option<ModelSelectionView>) -> Self {
@@ -1314,6 +1382,13 @@ impl ContractView {
     #[must_use]
     pub fn with_resume(mut self, resume: Option<String>) -> Self {
         self.resume = resume;
+        self
+    }
+
+    /// Opts into a persistent driver session.
+    #[must_use]
+    pub fn with_persist_session(mut self, persist_session: Option<bool>) -> Self {
+        self.persist_session = persist_session;
         self
     }
 
@@ -1680,7 +1755,8 @@ pub enum AbortObservation {
     /// An abort was requested by the caller.
     #[prop(rename = "requested")]
     Requested,
-    /// The abort was observed to complete.
+    /// Deprecated: legacy literal retained for 0.5.0 NSHM union compatibility;
+    /// the kernel never emits this state.
     #[prop(rename = "observed")]
     Observed,
 }
@@ -1705,7 +1781,8 @@ pub enum Cleanup {
     /// Cleanup could not be completed or proven.
     #[prop(rename = "failed")]
     Failed,
-    /// Cleanup was skipped.
+    /// Deprecated: legacy literal retained for 0.5.0 NSHM union compatibility;
+    /// the kernel never emits this state.
     #[prop(rename = "skipped")]
     Skipped,
     /// Nothing was started, so no cleanup was needed.
@@ -2375,6 +2452,140 @@ impl From<ModelCatalog> for ModelCatalogView {
     }
 }
 
+/// Concrete sanitized reason an executable failed trust validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum TrustFailureReason {
+    /// File metadata could not be read.
+    #[prop(rename = "unreadable")]
+    Unreadable,
+    /// The path is not a regular file.
+    #[prop(rename = "not_regular_file")]
+    NotRegularFile,
+    /// The file has no executable permission bit.
+    #[prop(rename = "not_executable")]
+    NotExecutable,
+    /// The file is world writable.
+    #[prop(rename = "world_writable")]
+    WorldWritable,
+    /// The file is owned by neither root nor the caller.
+    #[prop(rename = "foreign_owner")]
+    ForeignOwner,
+    /// File identity could not be observed after canonicalization.
+    #[prop(rename = "identity_unobservable")]
+    IdentityUnobservable,
+    /// File identity no longer matches verification.
+    #[prop(rename = "identity_changed")]
+    IdentityChanged,
+    /// A shebang interpreter chain exceeds four files.
+    #[prop(rename = "shebang_chain_too_deep")]
+    ShebangChainTooDeep,
+    /// A shebang line exceeds 4096 bytes.
+    #[prop(rename = "shebang_line_too_long")]
+    ShebangLineTooLong,
+    /// A shebang line is not valid UTF-8.
+    #[prop(rename = "shebang_not_utf8")]
+    ShebangNotUtf8,
+    /// A shebang line has no interpreter.
+    #[prop(rename = "empty_shebang")]
+    EmptyShebang,
+    /// A shebang interpreter path is not absolute.
+    #[prop(rename = "shebang_not_absolute")]
+    ShebangNotAbsolute,
+    /// The Windows security descriptor or DACL could not be read.
+    #[prop(rename = "dacl_unreadable")]
+    DaclUnreadable,
+    /// The Windows DACL grants write access to an untrusted trustee.
+    #[prop(rename = "untrusted_dacl")]
+    UntrustedDacl,
+    /// The Windows file owner is not a trusted owner.
+    #[prop(rename = "untrusted_owner")]
+    UntrustedOwner,
+    /// This platform cannot evaluate executable trust.
+    #[prop(rename = "unsupported_platform")]
+    UnsupportedPlatform,
+}
+
+impl TrustFailureReason {
+    /// Returns the stable snake_case literal for this reason.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable",
+            Self::NotRegularFile => "not_regular_file",
+            Self::NotExecutable => "not_executable",
+            Self::WorldWritable => "world_writable",
+            Self::ForeignOwner => "foreign_owner",
+            Self::IdentityUnobservable => "identity_unobservable",
+            Self::IdentityChanged => "identity_changed",
+            Self::ShebangChainTooDeep => "shebang_chain_too_deep",
+            Self::ShebangLineTooLong => "shebang_line_too_long",
+            Self::ShebangNotUtf8 => "shebang_not_utf8",
+            Self::EmptyShebang => "empty_shebang",
+            Self::ShebangNotAbsolute => "shebang_not_absolute",
+            Self::DaclUnreadable => "dacl_unreadable",
+            Self::UntrustedDacl => "untrusted_dacl",
+            Self::UntrustedOwner => "untrusted_owner",
+            Self::UnsupportedPlatform => "unsupported_platform",
+        }
+    }
+
+    /// Parses one stable snake_case literal, rejecting unknown input.
+    #[must_use]
+    pub fn parse(literal: &str) -> Option<Self> {
+        Some(match literal {
+            "unreadable" => Self::Unreadable,
+            "not_regular_file" => Self::NotRegularFile,
+            "not_executable" => Self::NotExecutable,
+            "world_writable" => Self::WorldWritable,
+            "foreign_owner" => Self::ForeignOwner,
+            "identity_unobservable" => Self::IdentityUnobservable,
+            "identity_changed" => Self::IdentityChanged,
+            "shebang_chain_too_deep" => Self::ShebangChainTooDeep,
+            "shebang_line_too_long" => Self::ShebangLineTooLong,
+            "shebang_not_utf8" => Self::ShebangNotUtf8,
+            "empty_shebang" => Self::EmptyShebang,
+            "shebang_not_absolute" => Self::ShebangNotAbsolute,
+            "dacl_unreadable" => Self::DaclUnreadable,
+            "untrusted_dacl" => Self::UntrustedDacl,
+            "untrusted_owner" => Self::UntrustedOwner,
+            "unsupported_platform" => Self::UnsupportedPlatform,
+            _ => return None,
+        })
+    }
+}
+
+/// How a caller can recover from a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum RecoveryClass {
+    /// Retry the same operation, optionally after a short delay.
+    #[prop(rename = "retry")]
+    Retry,
+    /// Correct caller input, consent, or options before retrying.
+    #[prop(rename = "caller_action")]
+    CallerAction,
+    /// Wait for an external state change such as installation, login, or quota reset.
+    #[prop(rename = "external_action")]
+    ExternalAction,
+    /// The refusal is permanent for this runtime or handle.
+    #[prop(rename = "permanent")]
+    Permanent,
+}
+
+impl From<CoreRecoveryClass> for RecoveryClass {
+    fn from(class: CoreRecoveryClass) -> Self {
+        match class {
+            CoreRecoveryClass::Retry => Self::Retry,
+            CoreRecoveryClass::CallerAction => Self::CallerAction,
+            CoreRecoveryClass::ExternalAction => Self::ExternalAction,
+            CoreRecoveryClass::Permanent => Self::Permanent,
+            // Unknown future classes stay non-retryable until projected.
+            _ => Self::Permanent,
+        }
+    }
+}
+
 /// A stable refusal code with caller-facing detail.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct RefusalView {
@@ -2395,6 +2606,8 @@ pub struct RefusalProbe {
     pub message: Option<String>,
     /// Whether the turn had already sent prompt bytes; defaults to `false`.
     pub prompt_dispatched: bool,
+    /// The sanitized trust failure reason literal, when present and recognized.
+    pub trust_reason: Option<TrustFailureReason>,
 }
 
 impl JsValue for RefusalProbe {
@@ -2416,6 +2629,9 @@ impl JsValue for RefusalProbe {
             code: string_field(value, "code"),
             message: string_field(value, "message"),
             prompt_dispatched,
+            trust_reason: string_field(value, "trustReason")
+                .as_deref()
+                .and_then(TrustFailureReason::parse),
         })
     }
 
@@ -2425,6 +2641,10 @@ impl JsValue for RefusalProbe {
         for (key, value) in [
             ("code", self.code.as_deref()),
             ("message", self.message.as_deref()),
+            (
+                "trustReason",
+                self.trust_reason.as_ref().map(TrustFailureReason::as_str),
+            ),
         ] {
             if let Some(value) = value {
                 let raw = host.new_string(value)?;
@@ -2437,12 +2657,41 @@ impl JsValue for RefusalProbe {
     }
 }
 
+fn refusal_from_probe(error: &RefusalProbe) -> Option<Refusal> {
+    Refusal::parse(error.code.as_deref()?)
+}
+
+/// Reports whether a refusal-shaped value can be retried unchanged; non-refusals are not retryable.
+#[must_use]
+pub(crate) fn refusal_retryable(error: RefusalProbe) -> bool {
+    refusal_from_probe(&error).is_some_and(|refusal| refusal.is_retryable())
+}
+
+/// Returns how a caller can recover from a refusal; non-refusals are permanent.
+#[must_use]
+pub(crate) fn refusal_recovery_class(error: RefusalProbe) -> RecoveryClass {
+    refusal_from_probe(&error).map_or(RecoveryClass::Permanent, |refusal| {
+        refusal.recovery_class().into()
+    })
+}
+
+/// Returns the sanitized trust failure reason for an untrusted-file refusal only.
+#[must_use]
+pub(crate) fn refusal_trust_reason(error: RefusalProbe) -> Option<TrustFailureReason> {
+    if refusal_from_probe(&error)? == Refusal::UntrustedFile {
+        error.trust_reason
+    } else {
+        None
+    }
+}
+
 /// Reads a refusal code, message and dispatch state from a thrown error.
 #[must_use]
 pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
     let refusal = Refusal::parse(error.code.as_deref()?)?;
+    let code = RefusalCode::from_refusal(refusal)?;
     Some(RefusalView {
-        code: RefusalCode::from_refusal(refusal)?,
+        code,
         message: error.message?,
         prompt_dispatched: error.prompt_dispatched,
     })
@@ -2451,9 +2700,19 @@ pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
 /// Converts a kernel refusal into a JavaScript error with its stable code.
 #[must_use]
 pub fn refusal_to_js_error(refused: agents_hub::Refused) -> JsError {
-    JsError::Error(refused.message)
+    let trust_reason = refused
+        .source
+        .as_deref()
+        .and_then(|source| source.downcast_ref::<CoreTrustFailureReason>())
+        .map(CoreTrustFailureReason::as_str);
+    let error = JsError::Error(refused.message)
         .with_code(refused.code.as_str())
-        .with("promptDispatched", refused.prompt_dispatched)
+        .with("promptDispatched", refused.prompt_dispatched);
+    if let Some(reason) = trust_reason {
+        error.with("trustReason", reason)
+    } else {
+        error
+    }
 }
 
 /// Builds the disposed-handle refusal error.

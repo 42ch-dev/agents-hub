@@ -67,10 +67,10 @@ pub use views::{
     DiscoveryView, DriverId, EnvVarView, HostAuthStatus, LeaderExit, McpServerView,
     ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
     ProfileBindingView, ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass,
-    ReclaimProofView, ReclaimReason, RefusalCode, RefusalProbe, RefusalView, RunOnceResultView,
-    RuntimeView, SandboxPolicyView, SessionProfileView, SpellingView, StopReason, StopView,
-    StructuredShotSupportView, TreeExit, TurnOutcomeView, TurnRequestView, UsageView,
-    parse_refusal, parse_runtime, refusal_to_js_error,
+    ReclaimProofView, ReclaimReason, RecoveryClass, RefusalCode, RefusalProbe, RefusalView,
+    RunOnceResultView, RuntimeView, SandboxPolicyView, SessionProfileView, SpellingView,
+    StopReason, StopView, StructuredShotSupportView, TreeExit, TrustFailureReason, TurnOutcomeView,
+    TurnRequestView, UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -220,6 +220,24 @@ impl AgentsHub {
     #[must_use]
     pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
         crate::parse_refusal(error)
+    }
+
+    /// Reports whether a refusal-shaped value can be retried unchanged.
+    #[must_use]
+    pub fn refusal_retryable(error: RefusalProbe) -> bool {
+        views::refusal_retryable(error)
+    }
+
+    /// Returns how a caller can recover from a refusal; non-refusals are permanent.
+    #[must_use]
+    pub fn refusal_recovery_class(error: RefusalProbe) -> RecoveryClass {
+        views::refusal_recovery_class(error)
+    }
+
+    /// Returns the sanitized trust failure reason for an untrusted-file refusal.
+    #[must_use]
+    pub fn refusal_trust_reason(error: RefusalProbe) -> Option<TrustFailureReason> {
+        views::refusal_trust_reason(error)
     }
 
     /// Discovers verified runtime handles without exposing host details.
@@ -427,7 +445,7 @@ impl AgentsHub {
             nsh_core::element::background(async move { hub.probe_for(&handle, profile).await })
                 .await
                 .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-                .map_err(refusal_to_js_error)?;
+                .map_err(refusal_with_driver_hint)?;
         probe_view(report, &registry)
     }
 
@@ -456,7 +474,7 @@ impl AgentsHub {
         })
         .await
         .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-        .map_err(refusal_to_js_error)?;
+        .map_err(refusal_with_driver_hint)?;
         probe_view(report, &registry)
     }
 
@@ -487,7 +505,7 @@ impl AgentsHub {
         let catalog = nsh_core::element::background(async move { hub.list_models(&handle).await })
             .await
             .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-            .map_err(refusal_to_js_error)?;
+            .map_err(refusal_with_driver_hint)?;
         let mut catalog: ModelCatalogView = catalog.into();
         if let Some(source) = catalog_source {
             catalog.source = source;
@@ -510,7 +528,12 @@ impl AgentsHub {
         }
         let profile_name = contract.profile;
         let opened = open_core_session(&this, runtime, contract).await?;
-        Ok(Session::new(opened.session, profile_name, opened.approval))
+        Ok(Session::new(
+            opened.session,
+            profile_name,
+            opened.approval,
+            opened.turn_timeout,
+        ))
     }
 
     /// Opens a session, runs one turn streaming sanitized frames, and always closes the session.
@@ -536,6 +559,7 @@ impl AgentsHub {
         let profile_name = contract.profile;
         let opened = open_core_session(&this, runtime, contract).await?;
         let approval = opened.approval;
+        let turn_timeout = opened.turn_timeout;
         let session: Arc<dyn agents_hub::Session> = Arc::from(opened.session);
         let request = match Session::prepare_turn(&session, profile_name, request).await {
             Ok(request) => request,
@@ -554,6 +578,7 @@ impl AgentsHub {
             on_frame.as_ref(),
             on_approval.as_ref(),
             approval.as_deref(),
+            turn_timeout,
         )
         .await;
         let close_result = close_session(session).await;
@@ -616,6 +641,7 @@ fn probe_view(
 struct OpenedSession {
     session: Box<dyn agents_hub::Session>,
     approval: Option<Arc<ApprovalBridge>>,
+    turn_timeout: Option<Duration>,
 }
 
 async fn open_core_session(
@@ -638,19 +664,36 @@ async fn open_core_session(
         .map_err(refusal_to_js_error)?;
     let profile: agents_hub::SessionProfile = contract.profile.into();
     let timeout = contract.timeout_ms.map(Duration::from_millis);
+    let approval_timeout = match contract.approval_timeout_ms {
+        Some(milliseconds) => {
+            let duration = Duration::from_millis(milliseconds);
+            if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
+                return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
+            }
+            duration
+        }
+        None => DEFAULT_APPROVAL_TIMEOUT,
+    };
     let permission_mode = contract
         .permission_mode
         .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
     let interactive = contract.permission_mode == Some(PermissionMode::Interactive);
-    let approval = interactive.then(|| {
-        Arc::new(ApprovalBridge::new(
-            timeout.unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
-        ))
-    });
+    if interactive
+        && let Some(timeout) = timeout
+        && (timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none())
+    {
+        return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
+    }
+    let approval = interactive.then(|| Arc::new(ApprovalBridge::new(approval_timeout)));
     let approval_handler: Option<Arc<dyn agents_hub::ApprovalHandler>> = approval
         .as_ref()
         .map(|bridge| Arc::clone(bridge) as Arc<dyn agents_hub::ApprovalHandler>);
+    // Interactive turns pause the wall-clock bound while an approval is pending,
+    // so the kernel turn bound applies only to non-interactive sessions.
+    let turn_timeout = if interactive { timeout } else { None };
+    let kernel_timeout = if interactive { None } else { timeout };
     let resume = contract.resume;
+    let persist_session = contract.persist_session.unwrap_or(false);
     let mcp_servers: Vec<agents_hub::McpServer> = contract
         .mcp_servers
         .map(|servers| servers.into_iter().map(Into::into).collect())
@@ -677,9 +720,10 @@ async fn open_core_session(
                 .with_instructions(instructions)
                 .with_max_turns(max_turns)
                 .with_env(env)
-                .with_timeout(timeout)
+                .with_timeout(kernel_timeout)
                 .with_model(model)
                 .with_resume(resume)
+                .with_persist_session(persist_session)
                 .with_mcp_servers(mcp_servers)
                 .with_approval_handler(approval_handler),
         )
@@ -687,8 +731,26 @@ async fn open_core_session(
     })
     .await
     .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-    .map_err(refusal_to_js_error)?;
-    Ok(OpenedSession { session, approval })
+    .map_err(refusal_with_driver_hint)?;
+    Ok(OpenedSession {
+        session,
+        approval,
+        turn_timeout,
+    })
+}
+
+fn refusal_with_driver_hint(refused: agents_hub::Refused) -> JsError {
+    let mut refused = refused;
+    if refused.code == Refusal::Unsupported
+        && refused
+            .message
+            .starts_with("no driver registered for transport")
+    {
+        refused.message.push_str(
+            "; or enable the driver feature (or \"all-drivers\") under agents-hub-nshm.features in nsh.json",
+        );
+    }
+    refusal_to_js_error(refused)
 }
 
 fn merge_close_error(close_error: Refused, context: &JsError, label: &str) -> JsError {
@@ -821,6 +883,7 @@ mod tests {
         Instance::new(Session::new(
             Box::new(StubSession { state }),
             SessionProfileView::Agentic,
+            None,
             None,
         ))
     }
@@ -1431,6 +1494,14 @@ mod tests {
                     "supportsModelProvider": false,
                     "supportsReasoningEffort": false,
                     "supportsServiceTier": false,
+                    "supportsMultimodal": false,
+                    "supportsSteering": false,
+                    "supportsSandboxPolicy": false,
+                    "supportsInstructions": false,
+                    "supportsMaxTurns": false,
+                    "supportsSessionEnv": false,
+                    "supportsSetModel": false,
+                    "supportsInteractiveApproval": true,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",
@@ -1480,6 +1551,14 @@ mod tests {
                     "supportsModelProvider": false,
                     "supportsReasoningEffort": false,
                     "supportsServiceTier": false,
+                    "supportsMultimodal": false,
+                    "supportsSteering": false,
+                    "supportsSandboxPolicy": false,
+                    "supportsInstructions": false,
+                    "supportsMaxTurns": false,
+                    "supportsSessionEnv": false,
+                    "supportsSetModel": false,
+                    "supportsInteractiveApproval": true,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",
@@ -1897,6 +1976,8 @@ mod tests {
             instructions: None,
             max_turns: None,
             env: None,
+            approval_timeout_ms: None,
+            persist_session: None,
         }
     }
 
@@ -2159,6 +2240,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2187,6 +2270,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2223,6 +2308,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2249,6 +2336,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2287,6 +2376,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2401,6 +2492,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2428,6 +2521,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2473,6 +2568,8 @@ mod tests {
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
@@ -2551,6 +2648,8 @@ mod tests {
             instructions: None,
             max_turns: None,
             env: None,
+            approval_timeout_ms: None,
+            persist_session: None,
         };
         let error = match AgentsHub::open_session(
             instance.clone(),
@@ -2574,11 +2673,18 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.code(), Some("UNSUPPORTED"));
-        assert!(
-            error.message().contains("Cargo feature"),
-            "missing-driver refusal must name the Cargo feature: {}",
-            error.message()
-        );
+        for expected in [
+            "Cargo feature",
+            "nsh.json",
+            "agents-hub-nshm.features",
+            "all-drivers",
+        ] {
+            assert!(
+                error.message().contains(expected),
+                "missing-driver refusal must name {expected:?}: {}",
+                error.message()
+            );
+        }
         for runtime in [unknown, no_driver] {
             let error =
                 match AgentsHub::open_session(instance.clone(), runtime, contract(missing.clone()))
@@ -2758,6 +2864,8 @@ mod tests {
                     instructions: None,
                     max_turns: None,
                     env: None,
+                    approval_timeout_ms: None,
+                    persist_session: None,
                 },
             )
             .await
@@ -2911,6 +3019,8 @@ done
                 instructions: None,
                 max_turns: None,
                 env: None,
+                approval_timeout_ms: None,
+                persist_session: None,
             },
         )
         .await
