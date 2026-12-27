@@ -232,6 +232,8 @@ impl ConformanceTier {
 pub struct RealConformanceRequest {
     /// Manifest entry id, never a host path.
     pub entry: String,
+    /// Optional manifest binding id or transport alias; the default entry binding applies when omitted.
+    pub binding: Option<String>,
     /// Requested real-binary tier.
     pub tier: ConformanceTier,
     /// Overall operation deadline.

@@ -643,6 +643,7 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
     let skipped = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "agents-hub-conformance-missing-entry".to_owned(),
+        binding: None,
         tier: ConformanceTier::Tier1,
         timeout: Duration::from_secs(5),
     })
@@ -658,6 +659,7 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
 
     let tier2 = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "hermes".to_owned(),
+        binding: None,
         tier: ConformanceTier::Tier2,
         timeout: Duration::from_secs(5),
     })
@@ -671,6 +673,7 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
 
     let invalid = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "/Users/private/token=secret".to_owned(),
+        binding: None,
         tier: ConformanceTier::Tier1,
         timeout: Duration::from_secs(5),
     })
@@ -684,6 +687,7 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
 
     let missing = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "agents-hub-conformance-absent".to_owned(),
+        binding: None,
         tier: ConformanceTier::Tier1,
         timeout: Duration::from_secs(5),
     })
@@ -773,6 +777,7 @@ async fn local_acp_process_probe_and_reclaim_pass() {
     let report = agents_hub_conformance::run_real_with_env(
         RealConformanceRequest {
             entry: "hermes".to_owned(),
+            binding: None,
             tier: ConformanceTier::Tier1,
             timeout: Duration::from_secs(30),
         },
@@ -860,6 +865,7 @@ int main(void) {{
     let report = agents_hub_conformance::run_real_with_env(
         RealConformanceRequest {
             entry: "hermes".to_owned(),
+            binding: None,
             tier: ConformanceTier::Tier1,
             timeout: Duration::from_secs(30),
         },
@@ -900,6 +906,29 @@ int main(void) {{
         "{report:?}"
     );
     assert!(report.reclaim.is_none(), "{report:?}");
+}
+
+#[cfg(feature = "real-binaries")]
+#[test]
+fn real_unknown_binding_fails_invalid_input_without_launching() {
+    let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
+    let output = Command::new(binary)
+        .args([
+            "--real",
+            "--entry",
+            "omp",
+            "--binding",
+            "missing",
+            "--tier",
+            "tier1",
+        ])
+        .output()
+        .expect("run real binary with unknown binding");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let report: RealConformanceReport = serde_json::from_str(stdout.trim()).expect("real JSON");
+    assert_eq!(report.status, RealStatus::Fail);
+    assert_eq!(report.checks[0].code.as_deref(), Some("INVALID_INPUT"));
 }
 
 #[cfg(feature = "real-binaries")]

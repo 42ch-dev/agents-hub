@@ -404,9 +404,9 @@ async fn private_home_assertions(attempt: &Path) {
     }
 }
 
-/// Raw SDK runtime falsifier: uses a shared persisted store directly, not the
-/// shipped driver, whose attempt-scoped storage cannot recall a prior session
-/// and reports resume as `NotImplemented`. Asserts only the runtime protocol.
+/// Raw SDK runtime falsifier: exercises the runtime protocol directly over a
+/// shared persisted `DSH_HOME`, independent of the shipped driver's
+/// `session/resume` open path. Asserts only the runtime session/resume wire contract.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_dsh_session_resume_uses_persisted_home() {
     const RESUME_SESSION_ID: &str = "11111111-2222-3333-4444-555555555555";

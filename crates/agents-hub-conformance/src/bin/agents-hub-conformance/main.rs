@@ -11,6 +11,7 @@ use agents_hub_conformance::{CheckStatus, ConformanceConfig, FixtureKind, run};
 #[derive(Default)]
 struct RealArgs {
     entry: Option<String>,
+    binding: Option<String>,
     tier: Option<agents_hub_conformance::ConformanceTier>,
     timeout_ms: Option<u64>,
     output: Option<std::path::PathBuf>,
@@ -31,6 +32,13 @@ fn parse_real_args(args: &[String]) -> Option<RealArgs> {
                 index += 1;
                 parsed.entry = Some(args.get(index).cloned().unwrap_or_else(|| {
                     eprintln!("missing value for --entry");
+                    std::process::exit(2);
+                }));
+            }
+            "--binding" => {
+                index += 1;
+                parsed.binding = Some(args.get(index).cloned().unwrap_or_else(|| {
+                    eprintln!("missing value for --binding");
                     std::process::exit(2);
                 }));
             }
@@ -76,7 +84,7 @@ fn parse_real_args(args: &[String]) -> Option<RealArgs> {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: agents-hub-conformance --real --entry ID [--tier tier1|tier2] [--timeout-ms N] [--output FILE]"
+                    "usage: agents-hub-conformance --real --entry ID [--binding ID] [--tier tier1|tier2] [--timeout-ms N] [--output FILE]"
                 );
                 std::process::exit(0);
             }
@@ -90,7 +98,7 @@ fn parse_real_args(args: &[String]) -> Option<RealArgs> {
     if parsed.entry.is_none() {
         eprintln!("missing value for --entry");
         eprintln!(
-            "usage: agents-hub-conformance --real --entry ID [--tier tier1|tier2] [--timeout-ms N] [--output FILE]"
+            "usage: agents-hub-conformance --real --entry ID [--binding ID] [--tier tier1|tier2] [--timeout-ms N] [--output FILE]"
         );
         std::process::exit(2);
     }
@@ -104,6 +112,7 @@ fn run_real_cli(args: RealArgs) -> ! {
     use agents_hub_conformance::{RealConformanceRequest, run_real};
     let RealArgs {
         entry,
+        binding,
         tier,
         timeout_ms,
         output,
@@ -111,6 +120,7 @@ fn run_real_cli(args: RealArgs) -> ! {
     } = args;
     let request = RealConformanceRequest {
         entry: entry.expect("--entry is required for --real"),
+        binding,
         tier: tier.unwrap_or(agents_hub_conformance::ConformanceTier::Tier1),
         timeout: Duration::from_millis(timeout_ms.unwrap_or(30_000)),
     };
