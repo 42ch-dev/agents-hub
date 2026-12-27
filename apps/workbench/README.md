@@ -383,7 +383,7 @@ When `TurnOutcomeView.usage` reports them, `id:outcome-usage-details` also rende
 `id:usage-cache-write`, `id:usage-reasoning`, `id:usage-cost`, `id:usage-context-used`,
 `id:usage-context-size`).
 
-### v0.5.0 interactive approvals, attachments, resume and steering
+### Interactive approvals, attachments, resume and steering
 
 - **HITL approvals (`interactive`)**: `store` passes an `onApproval` callback to
   `Session.turn`. Each incoming `ApprovalRequestView` is stored in
