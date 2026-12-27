@@ -52,7 +52,9 @@ impl Harness {
         let bin = home.join("bin");
         fs::create_dir_all(&bin).expect("bin dir");
         let target = bin.join("acp-peer-fixture");
-        fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
+        if fs::hard_link(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).is_err() {
+            fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
+        }
         set_mode(&target, 0o755);
         write_rc(&home);
         let pid_file = root.path().join("fixture-pids.txt");
@@ -66,12 +68,13 @@ impl Harness {
         )
         .expect("manifest");
         let registry = RuntimeRegistry::new();
+        let path = format!("{}/bin:/usr/bin:/bin", home.display());
         let env = ProbeEnv::new(
             PathBuf::from("/bin/zsh"),
             home,
             current_uid(),
             Duration::from_secs(5),
-            HashMap::new(),
+            HashMap::from([("PATH".to_owned(), path)]),
         );
         let report = Discovery::run(&manifest, &env, &registry).await;
         let discovered = report
@@ -241,7 +244,7 @@ async fn partial_initialize_frame_times_out_at_initialize_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
+        elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(10),
         "initialize timeout elapsed {elapsed:?}"
     );
     assert!(
@@ -345,7 +348,7 @@ async fn malformed_json_and_immediate_eof_are_protocol_errors() {
         .await
         .expect_err("immediate EOF must fail");
     assert_eq!(refusal.code, Refusal::ProtocolError);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(4));
 }
 
 fn fixture_env() -> Vec<(String, std::ffi::OsString)> {

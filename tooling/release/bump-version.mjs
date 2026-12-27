@@ -15,11 +15,11 @@
  * member) still carries a number whose `^` requirement would reject the bumped
  * version.
  *
- * The plain move is forward-only. `--prerelease` is the one backward step it
- * allows: it walks a stable workspace version to a prerelease of the same core
- * (`0.2.0 -> 0.2.0-alpha.1`), which is the cut an agent prepares.
+ * A stable workspace may also move to a prerelease of its own core
+ * (`0.2.0 -> 0.2.0-alpha.1`): the prerelease suffix in the target asks for that
+ * backward step, refused once that core is tagged.
  *
- * CLI: node tooling/release/bump-version.mjs <X.Y.Z[-pre]> [--prerelease]
+ * CLI: node tooling/release/bump-version.mjs <X.Y.Z[-pre]>
  *
  * @module tooling/release/bump-version
  */
@@ -414,17 +414,16 @@ function collectNshUpdates(root, version) {
 /**
  * @param {string} root
  * @param {string} target
- * @param {{ prerelease?: boolean }} [options]
  * @returns {{ current: string; members: string[]; version: string }}
  */
-export function bumpVersion(root, target, { prerelease = false } = {}) {
+export function bumpVersion(root, target) {
   const current = readWorkspaceVersion(root);
   const version = canonicalVersion(target);
   if (version === null) {
     throw new Error(`Invalid or noncanonical version: ${JSON.stringify(target)}`);
   }
   // One rule with next-version: forward-only, except the same-core prerelease move.
-  if (resolveNextVersion(current, version, root, { prerelease }) !== version) {
+  if (resolveNextVersion(current, version, root) !== version) {
     throw new Error(`Refusing to bump ${current} to ${version}.`);
   }
   // Every read and validation that can refuse the bump happens before the first
@@ -473,18 +472,15 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const argv = process.argv.slice(2);
   const flags = argv.filter((arg) => arg.startsWith("-"));
   const positional = argv.filter((arg) => !arg.startsWith("-"));
-  const unknown = flags.filter((flag) => flag !== "--prerelease");
-  if (positional.length !== 1 || unknown.length > 0) {
+  if (positional.length !== 1 || flags.length > 0) {
     console.error(
-      `Usage: node tooling/release/bump-version.mjs <X.Y.Z[-pre]> [--prerelease]` +
-        (unknown.length > 0 ? `\nunknown argument: ${unknown[0]}` : ""),
+      `Usage: node tooling/release/bump-version.mjs <X.Y.Z[-pre]>` +
+        (flags.length > 0 ? `\nunknown argument: ${flags[0]}` : ""),
     );
     process.exit(1);
   }
   try {
-    const { current, members, version } = bumpVersion(repoRoot(), positional[0], {
-      prerelease: flags.includes("--prerelease"),
-    });
+    const { current, members, version } = bumpVersion(repoRoot(), positional[0]);
     console.log(
       `Bumped workspace version ${current} -> ${version} (${members.length} lock entries: ${members.join(", ")}).`,
     );

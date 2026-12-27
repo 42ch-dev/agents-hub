@@ -64,11 +64,18 @@ impl Fixture {
         let bin = root.path().join("bin");
         fs::create_dir_all(&bin).expect("fixture bin");
         let executable = bin.join("omp");
-        fs::copy(
+        if fs::hard_link(
             env!("CARGO_BIN_EXE_omp-structured-shot-fixture"),
             &executable,
         )
-        .expect("copy fixture executable");
+        .is_err()
+        {
+            fs::copy(
+                env!("CARGO_BIN_EXE_omp-structured-shot-fixture"),
+                &executable,
+            )
+            .expect("copy fixture executable");
+        }
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("fixture executable mode");
 
