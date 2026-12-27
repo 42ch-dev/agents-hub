@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
@@ -1159,41 +1158,26 @@ impl FrameSink for std::sync::Arc<std::sync::Mutex<Vec<TurnFrame>>> {
 /// Default number of frames buffered by a [`TurnStream`] before the turn pauses.
 pub const TURN_STREAM_CAPACITY: usize = 16;
 
-/// Signals that the turn future has been polled at least until its first await
-/// point or first frame push, so `cancel`/`steer` can observe an active turn.
+/// Signals that the turn future has been polled at least once (or the producer
+/// exited), so `cancel`/`steer` can observe an active turn without blocking.
 struct EnteredSignal {
-    done: AtomicBool,
-    lock: StdMutex<()>,
-    cv: Condvar,
+    done: tokio::sync::watch::Sender<bool>,
 }
 
 impl EnteredSignal {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            done: AtomicBool::new(false),
-            lock: StdMutex::new(()),
-            cv: Condvar::new(),
+            done: tokio::sync::watch::channel(false).0,
         })
     }
 
     fn signal(&self) {
-        if !self.done.swap(true, Ordering::AcqRel) {
-            let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
-            self.cv.notify_all();
-        }
+        self.done.send_replace(true);
     }
 
-    fn wait(&self) {
-        if self.done.load(Ordering::Acquire) {
-            return;
-        }
-        let mut guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
-        while !self.done.load(Ordering::Acquire) {
-            guard = self
-                .cv
-                .wait(guard)
-                .unwrap_or_else(|error| error.into_inner());
-        }
+    async fn wait(&self) {
+        let mut done = self.done.subscribe();
+        let _ = done.wait_for(|entered| *entered).await;
     }
 }
 
@@ -1335,8 +1319,8 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-async fn run_producer<'a>(
-    mut future: TurnStreamFuture<'a>,
+async fn run_producer(
+    mut future: TurnStreamFuture,
     queue: Arc<TurnStreamQueue>,
 ) -> Option<Result<TurnOutcome, Refused>> {
     let stopped = async {
@@ -1371,18 +1355,13 @@ impl Drop for ProducerGuard {
     }
 }
 
-fn spawn_producer<'a>(
+fn spawn_producer(
     queue: Arc<TurnStreamQueue>,
-    future: TurnStreamFuture<'a>,
+    future: TurnStreamFuture,
 ) -> std::thread::JoinHandle<()> {
-    // SAFETY: the future borrows the session for `'a`. TurnStream owns this
-    // handle and joins the producer thread in Drop (stop wakes the future and
-    // blocked pushes), so the producer never touches the session after the
-    // stream's borrow can end.
-    let future: TurnStreamFuture<'static> = unsafe { std::mem::transmute(future) };
     let runtime = tokio::runtime::Handle::try_current().ok();
     let thread_queue = Arc::clone(&queue);
-    let spawned = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("agents-hub-turn-stream".to_owned())
         .spawn(move || {
             let mut guard = ProducerGuard {
@@ -1408,47 +1387,53 @@ fn spawn_producer<'a>(
                 guard.queue.set_outcome(result);
             }
         })
-        .expect("spawn turn stream producer");
-    queue.entered.wait();
-    spawned
+        .expect("spawn turn stream producer")
 }
 
-enum StreamSession<'a> {
-    Borrowed(&'a dyn Session),
-    Owned(Arc<dyn Session>),
+struct SignalAfterFirstPoll<F> {
+    inner: F,
+    entered: Arc<EnteredSignal>,
+    signaled: bool,
 }
 
-impl StreamSession<'_> {
-    fn get(&self) -> &dyn Session {
-        match self {
-            Self::Borrowed(session) => *session,
-            Self::Owned(session) => session.as_ref(),
+impl<F: Future + Unpin> Future for SignalAfterFirstPoll<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll(cx);
+        if !this.signaled {
+            this.signaled = true;
+            this.entered.signal();
         }
+        poll
     }
 }
 
-type TurnStreamFuture<'a> = Pin<Box<dyn Future<Output = Result<TurnOutcome, Refused>> + Send + 'a>>;
+type TurnStreamFuture =
+    Pin<Box<dyn Future<Output = Result<TurnOutcome, Refused>> + Send + 'static>>;
 
 /// Pull-based async frame stream for one turn.
 ///
 /// Frames are delivered one at a time with [`TurnStream::next_frame`]. The turn
 /// future runs on its own producer thread and pauses before buffering more than
 /// [`TURN_STREAM_CAPACITY`] frames, so a slow consumer applies backpressure while
-/// `cancel` and `steer` still make progress. Dropping the stream stops and joins
-/// the producer, dropping the in-flight turn future and its cancel-safe Drop
-/// Guards.
-pub struct TurnStream<'a> {
-    session: StreamSession<'a>,
+/// `cancel` and `steer` still make progress. The stream owns an `Arc` session
+/// handle, so construction returns immediately and the producer never borrows
+/// the session across threads. Dropping the stream stops and joins the producer,
+/// dropping the in-flight turn future and its cancel-safe Drop Guards.
+pub struct TurnStream {
+    session: Arc<dyn Session>,
     queue: Arc<TurnStreamQueue>,
     capacity: usize,
     producer: Option<std::thread::JoinHandle<()>>,
 }
 
-impl<'a> TurnStream<'a> {
+impl TurnStream {
     fn start(
-        session: StreamSession<'a>,
+        session: Arc<dyn Session>,
         queue: Arc<TurnStreamQueue>,
-        future: TurnStreamFuture<'a>,
+        future: TurnStreamFuture,
     ) -> Self {
         let producer = Some(spawn_producer(Arc::clone(&queue), future));
         Self {
@@ -1459,30 +1444,25 @@ impl<'a> TurnStream<'a> {
         }
     }
 
-    /// Creates a stream borrowing a session for the duration of one turn.
+    /// Creates a stream that owns an `Arc` session handle and drives one turn
+    /// on its producer thread.
     #[must_use]
-    pub fn new(session: &'a dyn Session, request: TurnRequest) -> Self {
+    pub fn from_arc(session: Arc<dyn Session>, request: TurnRequest) -> TurnStream {
         let queue = Arc::new(TurnStreamQueue::new(TURN_STREAM_CAPACITY));
         let sink_queue = Arc::clone(&queue);
-        let future = Box::pin(async move {
-            let mut sink = StreamFrameSink { queue: sink_queue };
-            session.turn(request, &mut sink).await
-        });
-        Self::start(StreamSession::Borrowed(session), queue, future)
-    }
-
-    /// Creates a stream that owns an `Arc` session handle, suitable for moving
-    /// into a spawned task or holding beyond one borrow scope.
-    #[must_use]
-    pub fn from_arc(session: Arc<dyn Session>, request: TurnRequest) -> TurnStream<'static> {
-        let queue = Arc::new(TurnStreamQueue::new(TURN_STREAM_CAPACITY));
-        let sink_queue = Arc::clone(&queue);
+        let entered = Arc::clone(&queue.entered);
         let turn_session = Arc::clone(&session);
         let future = Box::pin(async move {
             let mut sink = StreamFrameSink { queue: sink_queue };
-            turn_session.turn(request, &mut sink).await
+            let turn = turn_session.turn(request, &mut sink);
+            SignalAfterFirstPoll {
+                inner: turn,
+                entered,
+                signaled: false,
+            }
+            .await
         });
-        TurnStream::start(StreamSession::Owned(session), queue, future)
+        TurnStream::start(session, queue, future)
     }
 
     /// Returns the bounded frame buffer capacity.
@@ -1500,25 +1480,35 @@ impl<'a> TurnStream<'a> {
     /// Returns the session this stream drives.
     #[must_use]
     pub fn session(&self) -> &dyn Session {
-        self.session.get()
+        self.session.as_ref()
     }
 
     /// Requests cancellation of the active turn.
+    ///
+    /// Waits asynchronously for the turn future's first poll before delegating
+    /// to the session, so cancellation before the first frame still targets an
+    /// active turn.
     ///
     /// # Errors
     ///
     /// Returns the session's deterministic cancellation refusal.
     pub async fn cancel(&self) -> Result<(), Refused> {
-        self.session.get().cancel().await
+        self.queue.entered.wait().await;
+        self.session.cancel().await
     }
 
     /// Delivers a mid-turn steering prompt to the active turn.
+    ///
+    /// Waits asynchronously for the turn future's first poll before delegating
+    /// to the session, so steering before the first frame still targets an
+    /// active turn.
     ///
     /// # Errors
     ///
     /// Returns the session's deterministic steering refusal.
     pub async fn steer(&self, prompt: String) -> Result<(), Refused> {
-        self.session.get().steer(prompt).await
+        self.queue.entered.wait().await;
+        self.session.steer(prompt).await
     }
 
     /// Returns the next frame, `Ok(None)` after a successful completion, or the
@@ -1557,7 +1547,7 @@ impl<'a> TurnStream<'a> {
     }
 }
 
-impl Drop for TurnStream<'_> {
+impl Drop for TurnStream {
     fn drop(&mut self) {
         self.queue.stop();
         if let Some(producer) = self.producer.take() {
@@ -3153,13 +3143,14 @@ pub trait Session: Send + Sync {
     ///
     /// Additive convenience over [`Session::turn`]: frames are consumed with
     /// [`TurnStream::next_frame`] and the outcome with [`TurnStream::finish`].
+    /// The stream owns an `Arc` handle so its producer thread never borrows the
+    /// session across threads.
     #[must_use]
-    fn turn_stream(&self, request: TurnRequest) -> TurnStream<'_>
+    fn turn_stream(self: Arc<Self>, request: TurnRequest) -> TurnStream
     where
-        Self: Sized,
+        Self: Sized + 'static,
     {
-        let session: &dyn Session = self;
-        TurnStream::new(session, request)
+        TurnStream::from_arc(self, request)
     }
     /// Requests protocol-level cancellation and waits for the turn to settle.
     ///
