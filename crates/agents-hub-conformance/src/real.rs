@@ -97,7 +97,8 @@ async fn run_inner(
             status = RealStatus::Unsupported;
         }
     } else {
-        let outcome = tokio::time::timeout(request.timeout, async {
+        let budget = request.timeout;
+        let outcome = tokio::time::timeout(budget, async {
             match injected {
                 Some((env, cwd)) => {
                     run_tier1_with_env(
@@ -107,6 +108,7 @@ async fn run_inner(
                         &mut reclaim,
                         env,
                         cwd,
+                        budget,
                     )
                     .await
                 }
@@ -116,6 +118,7 @@ async fn run_inner(
                         requested_binding.as_deref(),
                         &mut checks,
                         &mut reclaim,
+                        budget,
                     )
                     .await
                 }
@@ -225,6 +228,7 @@ async fn run_tier1(
     binding_request: Option<&str>,
     checks: &mut Vec<RealCheckResult>,
     reclaim: &mut Option<ReclaimProofReport>,
+    budget: Duration,
 ) -> Result<RealStatus, Refusal> {
     let temp = TempDir::new().map_err(|_| Refusal::Internal)?;
     let home = temp.path().join("home");
@@ -249,10 +253,12 @@ async fn run_tier1(
         reclaim,
         env,
         temp.path().to_path_buf(),
+        budget,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tier1_with_env(
     entry: &str,
     binding_request: Option<&str>,
@@ -260,6 +266,7 @@ async fn run_tier1_with_env(
     reclaim: &mut Option<ReclaimProofReport>,
     env: ProbeEnv,
     cwd: PathBuf,
+    probe_budget: Duration,
 ) -> Result<RealStatus, Refusal> {
     let manifest = Discovery::builtin_manifest().map_err(|_| Refusal::InvalidInput)?;
     let selected = manifest.normalize(entry).ok_or(Refusal::InvalidInput)?;
@@ -352,7 +359,7 @@ async fn run_tier1_with_env(
     };
 
     let probe = match tokio::time::timeout(
-        Duration::from_secs(15),
+        probe_budget,
         driver.probe_binding(&runtime, &registry, profile, Some(&binding.id)),
     )
     .await
@@ -2196,11 +2203,12 @@ async fn run_cancel_phase(
     let mut turn_sink = recorder.clone();
     let mut turn_task =
         tokio::spawn(async move { turn_session.turn(request, &mut turn_sink).await });
+    let expected_path = expected_loopback_path(entry);
     let wait_request =
-        tokio::time::timeout(Duration::from_secs(15), server.wait_for_requests(1)).await;
+        wait_for_generation_request(&server, expected_path, Duration::from_secs(15)).await;
     let mut cancel_us = 0u128;
     let mut cancel_failure = None;
-    if wait_request.is_err() {
+    if !wait_request {
         cancel_failure = Some(PhaseFailure::new(
             RealStatus::Unverified,
             "TIMEOUT",
@@ -2257,7 +2265,12 @@ async fn run_cancel_phase(
         None
     };
     let close = tokio::time::timeout(Duration::from_secs(15), session.close()).await;
-    let requests = server.requests().get().len();
+    let requests = server
+        .requests()
+        .get()
+        .iter()
+        .filter(|request| request.path == expected_path)
+        .count();
     server.shutdown().await;
     let proof = match close {
         Ok(Ok(proof)) => ReclaimProofReport::project(&proof),
@@ -2322,6 +2335,29 @@ async fn run_cancel_phase(
         requests,
         stop,
     })
+}
+
+#[cfg(feature = "tier2")]
+async fn wait_for_generation_request(
+    server: &LoopbackServer,
+    expected_path: &str,
+    budget: Duration,
+) -> bool {
+    tokio::time::timeout(budget, async {
+        loop {
+            let log = server.requests();
+            if log
+                .get()
+                .iter()
+                .any(|request| request.path == expected_path)
+            {
+                return;
+            }
+            server.wait_for_requests(log.get().len() + 1).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 fn push(
@@ -3270,5 +3306,53 @@ mod tests {
         unsafe {
             std::env::remove_var("AGENTS_HUB_CONFORMANCE_TIER2_CHILD");
         }
+    }
+
+    #[cfg(feature = "tier2")]
+    async fn send_loopback_request(
+        port: u16,
+        method: &'static str,
+        path: &'static str,
+        body: &'static str,
+    ) {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).expect("write request");
+            let mut response = [0_u8; 1024];
+            let _ = stream.read(&mut response);
+        })
+        .await
+        .expect("loopback request task");
+    }
+
+    #[cfg(feature = "tier2")]
+    #[tokio::test]
+    async fn cancel_wait_tracks_generation_request_not_startup_probes() {
+        let server = LoopbackServer::bind().await.expect("loopback server");
+        let port = server.port();
+        send_loopback_request(port, "GET", "/v1/models", "").await;
+        assert!(
+            !wait_for_generation_request(
+                &server,
+                "/v1/chat/completions",
+                Duration::from_millis(200)
+            )
+            .await,
+            "startup probe satisfied the generation wait"
+        );
+        let sender = tokio::spawn(async move {
+            send_loopback_request(port, "POST", "/v1/chat/completions", "{}").await;
+        });
+        assert!(
+            wait_for_generation_request(&server, "/v1/chat/completions", Duration::from_secs(2))
+                .await
+        );
+        sender.await.expect("chat sender");
+        server.shutdown().await;
     }
 }
