@@ -111,12 +111,17 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
+        let mut env = HashMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!("{}/bin:/usr/bin:/bin", self.home.display()),
+        );
         ProbeEnv::new(
             PathBuf::from("/bin/zsh"),
             self.home.clone(),
             current_uid(),
             Duration::from_secs(5),
-            HashMap::new(),
+            env,
         )
     }
 

@@ -1,7 +1,13 @@
 name: macOS
 
-# macOS is too slow and unreliable on PR runs: it runs on main pushes, the
-# nightly schedule and manual dispatch only, never cancelled in progress.
+# Runs on the repository's self-hosted Apple Silicon macOS runner only, and
+# only off PR: main pushes, the nightly schedule and manual dispatch, never
+# cancelled in progress. This is a public repository, so untrusted fork PRs
+# must never execute on a self-hosted runner.
+#
+# Build artifacts and the Cargo target directory stay on local disk under a
+# repo- and runner-scoped cache path outside the workspace; the workflow uses
+# no GitHub Artifacts and no remote cache actions.
 on:
   push:
     branches: [main]
@@ -18,25 +24,49 @@ concurrency:
 
 jobs:
   macos:
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Prepare self-hosted environment
+        id: prep
+        shell: bash
+        run: |
+          # Prepend toolchain dirs that a minimal launchd PATH may omit.
+          for dir in "$HOME/.cargo/bin" "/opt/homebrew/bin"; do
+            if [ -d "$dir" ]; then
+              export PATH="$dir:$PATH"
+              printf '%s\n' "$dir" >> "$GITHUB_PATH"
+            fi
+          done
+          # Keep the target dir out of the workspace so checkout cleanup never
+          # wipes build artifacts, scoped per repo and runner to avoid collisions.
+          safe_repo="$(printf '%s' "$GITHUB_REPOSITORY" | tr -c 'A-Za-z0-9._-' '_')"
+          safe_runner="$(printf '%s' "$RUNNER_NAME" | tr -c 'A-Za-z0-9._-' '_')"
+          target_dir="${HOME}/.cache/gha-cargo-target/${safe_repo}/${safe_runner}"
+          mkdir -p "$target_dir"
+          # Cap local disk usage at 20 GiB (20971520 KiB); clear before building if over.
+          if [ "$(du -sk "$target_dir" | awk '{print $1}')" -gt 20971520 ]; then
+            rm -rf "$target_dir"
+            mkdir -p "$target_dir"
+          fi
+          printf 'CARGO_TARGET_DIR=%s\n' "$target_dir" >> "$GITHUB_ENV"
+          if cargo nextest --version 2>/dev/null | grep -qx 'release: 0.9.152'; then
+            echo "nextest_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "nextest_ready=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: macos-${{ hashFiles('Cargo.lock') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
       - name: Install nextest
+        if: steps.prep.outputs.nextest_ready != 'true'
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: nextest@0.9.152
-      - run: cargo nextest run --locked --profile ci -p agents-hub -p agents-hub-fixtures -p agents-hub-nshm -p agents-hub-conformance -p agents-hub-dev
+      - run: cargo nextest run --locked --profile ci --test-threads 4 -p agents-hub -p agents-hub-fixtures -p agents-hub-nshm -p agents-hub-conformance -p agents-hub-dev
       # nextest cannot execute doctests; run the workspace doctests explicitly
       # with the same driver feature groups as the Linux lane.
       - name: Doctests

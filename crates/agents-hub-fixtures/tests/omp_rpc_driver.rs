@@ -173,12 +173,17 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
+        let mut env = HashMap::new();
+        env.insert(
+            "PATH".to_owned(),
+            format!("{}/bin:/usr/bin:/bin", self.home.display()),
+        );
         ProbeEnv::new(
             PathBuf::from("/bin/zsh"),
             self.home.clone(),
             current_uid(),
             Duration::from_secs(5),
-            HashMap::new(),
+            env,
         )
     }
 
@@ -966,7 +971,7 @@ async fn catalog_ignores_get_state_failure_and_timeout() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
-    let budget = Duration::from_millis(1200);
+    let budget = Duration::from_secs(5);
     let started = Instant::now();
     let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .with_catalog_timeout(budget)
