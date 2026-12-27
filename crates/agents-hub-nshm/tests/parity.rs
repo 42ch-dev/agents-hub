@@ -2622,6 +2622,18 @@ const NSHM_ONLY: &[(&str, &str)] = &[
         "AgentsHub::parseRefusal",
         "NSHM thrown-error probe over RefusalView",
     ),
+    (
+        "AgentsHub::refusalRetryable",
+        "NSHM additive retryability helper over refusal-shaped values",
+    ),
+    (
+        "AgentsHub::refusalRecoveryClass",
+        "NSHM additive recovery-class helper over refusal-shaped values",
+    ),
+    (
+        "AgentsHub::refusalTrustReason",
+        "NSHM additive sanitized trust-reason helper over refusal-shaped values",
+    ),
     ("Session::dispose", "nsh-core automatic class disposal hook"),
     (
         "RefusalView",

@@ -2595,12 +2595,6 @@ pub struct RefusalView {
     pub message: String,
     /// Whether the turn had already sent prompt bytes before refusing.
     pub prompt_dispatched: bool,
-    /// Whether retrying the same operation can succeed unchanged; always `Some` when projected.
-    pub retryable: Option<bool>,
-    /// Recovery classification for this refusal; always `Some` when projected.
-    pub recovery_class: Option<RecoveryClass>,
-    /// Concrete sanitized trust failure reason for untrusted-file refusals.
-    pub trust_reason: Option<TrustFailureReason>,
 }
 
 /// A non-throwing probe of a thrown refusal.
@@ -2663,23 +2657,43 @@ impl JsValue for RefusalProbe {
     }
 }
 
+fn refusal_from_probe(error: &RefusalProbe) -> Option<Refusal> {
+    Refusal::parse(error.code.as_deref()?)
+}
+
+/// Reports whether a refusal-shaped value can be retried unchanged; non-refusals are not retryable.
+#[must_use]
+pub(crate) fn refusal_retryable(error: RefusalProbe) -> bool {
+    refusal_from_probe(&error).is_some_and(|refusal| refusal.is_retryable())
+}
+
+/// Returns how a caller can recover from a refusal; non-refusals are permanent.
+#[must_use]
+pub(crate) fn refusal_recovery_class(error: RefusalProbe) -> RecoveryClass {
+    refusal_from_probe(&error).map_or(RecoveryClass::Permanent, |refusal| {
+        refusal.recovery_class().into()
+    })
+}
+
+/// Returns the sanitized trust failure reason for an untrusted-file refusal only.
+#[must_use]
+pub(crate) fn refusal_trust_reason(error: RefusalProbe) -> Option<TrustFailureReason> {
+    if refusal_from_probe(&error)? == Refusal::UntrustedFile {
+        error.trust_reason
+    } else {
+        None
+    }
+}
+
 /// Reads a refusal code, message and dispatch state from a thrown error.
 #[must_use]
 pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
     let refusal = Refusal::parse(error.code.as_deref()?)?;
     let code = RefusalCode::from_refusal(refusal)?;
-    let recovery_class = refusal.recovery_class();
     Some(RefusalView {
         code,
         message: error.message?,
         prompt_dispatched: error.prompt_dispatched,
-        retryable: Some(refusal.is_retryable()),
-        recovery_class: Some(recovery_class.into()),
-        trust_reason: if refusal == Refusal::UntrustedFile {
-            error.trust_reason
-        } else {
-            None
-        },
     })
 }
 

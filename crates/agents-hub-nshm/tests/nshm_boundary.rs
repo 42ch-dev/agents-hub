@@ -1258,13 +1258,13 @@ fn refusal_probes_require_a_known_code_and_message() {
         })
         .is_none()
     );
-    let dispatched = AgentsHub::parse_refusal(agents_hub_nshm::RefusalProbe {
+    let probe = agents_hub_nshm::RefusalProbe {
         code: Some("PROTOCOL_ERROR".to_owned()),
         message: Some("post-send failure".to_owned()),
         prompt_dispatched: true,
         trust_reason: None,
-    })
-    .expect("post-send refusal");
+    };
+    let dispatched = AgentsHub::parse_refusal(probe.clone()).expect("post-send refusal");
     assert!(dispatched.prompt_dispatched);
     let json = to_json(&dispatched);
     assert_eq!(
@@ -1273,11 +1273,14 @@ fn refusal_probes_require_a_known_code_and_message() {
             "code": "PROTOCOL_ERROR",
             "message": "post-send failure",
             "promptDispatched": true,
-            "retryable": true,
-            "recoveryClass": "retry",
-            "trustReason": null,
         })
     );
+    assert!(AgentsHub::refusal_retryable(probe.clone()));
+    assert_eq!(
+        AgentsHub::refusal_recovery_class(probe.clone()),
+        agents_hub_nshm::RecoveryClass::Retry
+    );
+    assert_eq!(AgentsHub::refusal_trust_reason(probe), None);
 }
 
 #[test]
@@ -1479,17 +1482,23 @@ fn refusal_view_projects_retryability_and_recovery_class() {
             "message": "detail"
         }))
         .expect("refusal probe");
-        let view = AgentsHub::parse_refusal(probe).expect("parsed refusal");
-        assert_eq!(view.retryable, Some(refusal.is_retryable()), "{refusal:?}");
+        let view = AgentsHub::parse_refusal(probe.clone()).expect("parsed refusal");
+        assert_eq!(view.code.as_str(), refusal.as_str());
+        assert!(!view.prompt_dispatched);
         assert_eq!(
-            view.recovery_class,
-            Some(RecoveryClass::from(refusal.recovery_class())),
+            AgentsHub::refusal_retryable(probe.clone()),
+            refusal.is_retryable(),
             "{refusal:?}"
         );
-        assert_eq!(view.trust_reason, None);
         assert_eq!(
-            view.retryable,
-            Some(view.recovery_class == Some(RecoveryClass::Retry))
+            AgentsHub::refusal_recovery_class(probe.clone()),
+            RecoveryClass::from(refusal.recovery_class()),
+            "{refusal:?}"
+        );
+        assert_eq!(AgentsHub::refusal_trust_reason(probe.clone()), None);
+        assert_eq!(
+            AgentsHub::refusal_retryable(probe.clone()),
+            AgentsHub::refusal_recovery_class(probe) == RecoveryClass::Retry
         );
     }
     for (literal, class, retryable) in [
@@ -1504,10 +1513,24 @@ fn refusal_view_projects_retryability_and_recovery_class() {
             "message": "detail"
         }))
         .expect("refusal probe");
-        let view = AgentsHub::parse_refusal(probe).expect("parsed refusal");
-        assert_eq!(view.recovery_class, Some(class), "{literal}");
-        assert_eq!(view.retryable, Some(retryable), "{literal}");
+        assert_eq!(
+            AgentsHub::refusal_recovery_class(probe.clone()),
+            class,
+            "{literal}"
+        );
+        assert_eq!(AgentsHub::refusal_retryable(probe), retryable, "{literal}");
     }
+    let unknown: RefusalProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": "NOT_A_CODE",
+        "message": "detail"
+    }))
+    .expect("unknown refusal probe");
+    assert!(!AgentsHub::refusal_retryable(unknown.clone()));
+    assert_eq!(
+        AgentsHub::refusal_recovery_class(unknown.clone()),
+        RecoveryClass::Permanent
+    );
+    assert_eq!(AgentsHub::refusal_trust_reason(unknown), None);
 }
 
 #[test]
@@ -1539,12 +1562,18 @@ fn untrusted_refusal_projects_sanitized_trust_reason_fail_closed() {
         "trustReason": fields.field("trustReason").cloned().unwrap_or(serde_json::Value::Null),
     }))
     .expect("untrusted probe");
-    let view = AgentsHub::parse_refusal(probe).expect("parsed untrusted refusal");
+    let view = AgentsHub::parse_refusal(probe.clone()).expect("parsed untrusted refusal");
     assert_eq!(view.code, RefusalCode::UntrustedFile);
-    assert_eq!(view.trust_reason, Some(TrustFailureReason::WorldWritable));
-    assert_eq!(view.recovery_class, Some(RecoveryClass::ExternalAction));
-    assert_eq!(view.retryable, Some(false));
-    assert_eq!(to_json(&view)["trustReason"], "world_writable");
+    assert_eq!(
+        AgentsHub::refusal_trust_reason(probe.clone()),
+        Some(TrustFailureReason::WorldWritable)
+    );
+    assert_eq!(
+        AgentsHub::refusal_recovery_class(probe.clone()),
+        RecoveryClass::ExternalAction
+    );
+    assert!(!AgentsHub::refusal_retryable(probe));
+    assert_eq!(to_json(&view).get("trustReason"), None);
 
     let plain = agents_hub_nshm::refusal_to_js_error(Refusal::UntrustedFile.into());
     let nsh_core::element::JsError::Fields(fields) = &plain else {
@@ -1559,10 +1588,10 @@ fn untrusted_refusal_projects_sanitized_trust_reason_fail_closed() {
             "trustReason": bogus
         }))
         .expect("probe with unrecognized trust reason");
-        let view = AgentsHub::parse_refusal(probe).expect("parsed refusal");
-        assert_eq!(view.trust_reason, None, "{bogus}");
+        let view = AgentsHub::parse_refusal(probe.clone()).expect("parsed refusal");
+        assert_eq!(AgentsHub::refusal_trust_reason(probe), None, "{bogus}");
         let json = to_json(&view);
-        assert_eq!(json["trustReason"], serde_json::Value::Null);
+        assert_eq!(json.get("trustReason"), None);
         assert!(!json.to_string().contains(bogus), "{bogus}");
     }
 
@@ -1572,9 +1601,13 @@ fn untrusted_refusal_projects_sanitized_trust_reason_fail_closed() {
         "trustReason": "world_writable"
     }))
     .expect("mismatched probe");
-    let view = AgentsHub::parse_refusal(mismatched).expect("parsed timeout");
-    assert_eq!(view.trust_reason, None);
-    assert_eq!(view.recovery_class, Some(RecoveryClass::Retry));
+    let view = AgentsHub::parse_refusal(mismatched.clone()).expect("parsed timeout");
+    assert_eq!(view.code, RefusalCode::Timeout);
+    assert_eq!(AgentsHub::refusal_trust_reason(mismatched.clone()), None);
+    assert_eq!(
+        AgentsHub::refusal_recovery_class(mismatched),
+        RecoveryClass::Retry
+    );
 }
 
 #[test]

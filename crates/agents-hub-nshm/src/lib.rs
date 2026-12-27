@@ -222,6 +222,24 @@ impl AgentsHub {
         crate::parse_refusal(error)
     }
 
+    /// Reports whether a refusal-shaped value can be retried unchanged.
+    #[must_use]
+    pub fn refusal_retryable(error: RefusalProbe) -> bool {
+        views::refusal_retryable(error)
+    }
+
+    /// Returns how a caller can recover from a refusal; non-refusals are permanent.
+    #[must_use]
+    pub fn refusal_recovery_class(error: RefusalProbe) -> RecoveryClass {
+        views::refusal_recovery_class(error)
+    }
+
+    /// Returns the sanitized trust failure reason for an untrusted-file refusal.
+    #[must_use]
+    pub fn refusal_trust_reason(error: RefusalProbe) -> Option<TrustFailureReason> {
+        views::refusal_trust_reason(error)
+    }
+
     /// Discovers verified runtime handles without exposing host details.
     ///
     /// # Errors
