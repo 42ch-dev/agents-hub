@@ -258,7 +258,7 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
   }
 });
 
-test("v0.4 binding, catalog tier, structured-shot instructions, promptDispatched and session model surface", async () => {
+test("0.5.x binding, catalog tier, structured-shot instructions, promptDispatched and session model surface", async () => {
   const app = await open("./App.tsx");
   await app.fake("agents-hub", "script", ["permission"]);
   const { hub, discovery } = await openForemanHub();
@@ -319,7 +319,36 @@ test("v0.4 binding, catalog tier, structured-shot instructions, promptDispatched
   }
 });
 
-test("AgentsHub.open exposes the opaque v0.4 hub factory", async () => {
+test("App.tsx runs agentic allowAll, denyAll, MCP gate and structured_shot flows", async () => {
+  const app = await open("./App.tsx");
+  await app.fake("agents-hub", "script", ["permission"]);
+  expect(app.shows("id:run-allow-turn")).toBe(true);
+  expect(app.shows("id:run-deny-turn")).toBe(true);
+
+  await app.press("id:run-allow-turn");
+  await app.waitUntil(
+    () => app.enabled("id:run-deny-turn") && app.texts().some((text) => text.includes("permissionMode=allowAll") && text.includes("stop=end_turn")),
+    { timeout: 30_000 },
+  );
+  expect(app.texts().some((text) => text.includes("mcp=refused code=UNSUPPORTED"))).toBe(true);
+  expect(app.texts().some((text) => text.includes("reclaim=shutdown"))).toBe(true);
+
+  await app.fake("agents-hub", "script", ["permission"]);
+  await app.press("id:run-deny-turn");
+  await app.waitUntil(
+    () => app.enabled("id:run-shot-turn") && app.texts().some((text) => text.includes("permissionMode=denyAll") && text.includes("stop=cancelled")),
+    { timeout: 30_000 },
+  );
+
+  await app.fake("agents-hub", "script", ["permission"]);
+  await app.press("id:run-shot-turn");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("structured_shot probe=") && text.includes("stop=end_turn")),
+    { timeout: 30_000 },
+  );
+}, 90_000);
+
+test("AgentsHub.open exposes the opaque 0.5.x hub factory", async () => {
   const hub = await AgentsHub.open();
   try {
     expect(typeof hub.discover).toBe("function");

@@ -67,7 +67,42 @@ test("discovered drivers refuse PureReasoning instead of downgrading", async () 
   }
 });
 
-test("AgentsHub.open exposes the opaque v0.4 hub factory", async () => {
+test("App.tsx drives the scripted consent turn and destination refusal", async () => {
+  const app = await open("./App.tsx");
+  await app.fake("agents-hub", "script", ["attest ok"]);
+  expect(app.shows("id:run-scripted-turn")).toBe(true);
+  expect(app.shows("id:run-loopback-turn")).toBe(true);
+
+  await app.press("id:run-scripted-turn");
+  await app.waitUntil(
+    () => app.enabled("id:run-scripted-turn") && app.texts().some((text) => text.includes("status: done")),
+    { timeout: 30_000 },
+  );
+  const positiveTexts = app.texts();
+  expect(positiveTexts.some((text) => text.includes("consent=fixture/fixture-model https://fixture.invalid"))).toBe(true);
+  expect(positiveTexts.some((text) => text.includes('stop=end_turn frames={"ok":true}'))).toBe(true);
+
+  await app.press("id:consent-synthetic");
+  await app.press("id:run-scripted-turn");
+  await app.waitUntil(
+    () => app.enabled("id:run-scripted-turn") && app.texts().some((text) => text.includes("status: refused")),
+    { timeout: 30_000 },
+  );
+  const refusalTexts = app.texts();
+  expect(refusalTexts.some((text) => text.includes("refusal=DESTINATION_CHANGED promptDispatched=false"))).toBe(true);
+  expect(await app.fake("agents-hub", "prompt_count")).toBe(1);
+
+  await app.press("id:run-loopback-turn");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("status: unavailable") || text.includes("status: done") || text.includes("status: refused")),
+    { timeout: 30_000 },
+  );
+  if (!process.env.AGENTS_HUB_LOOPBACK_BASE_URL || !process.env.AGENTS_HUB_LOOPBACK_MODEL) {
+    expect(app.texts().some((text) => text.includes("loopback hook is absent"))).toBe(true);
+  }
+}, 90_000);
+
+test("AgentsHub.open exposes the opaque 0.5.x hub factory", async () => {
   const hub = await AgentsHub.open();
   try {
     expect(typeof hub.openSession).toBe("function");
