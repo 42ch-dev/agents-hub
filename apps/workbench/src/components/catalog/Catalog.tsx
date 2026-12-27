@@ -588,7 +588,7 @@ export function Catalog(props: { store: WorkbenchStore }) {
                   <Button
                     testID={`session-advertised-model-${model().modelId}`}
                     accessibilityLabel={label()}
-                    disabled={store.opening() || store.closing()}
+                    disabled={store.opening() || store.closing() || (store.sessionOpen() && store.consoleBinding()?.supportsSetModel !== true)}
                     selected={highlighted()}
                     style={[
                       styles.catalogListRow,

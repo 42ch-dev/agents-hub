@@ -20,7 +20,7 @@ import {
   realDefaults, validateAttachment, validateDestination, zeroCostBlock,
 } from "../helpers/format";
 import type {
-  ExecutionMode, PolicyChoice, Profile, ProfileFilter, Selection, SessionInfo,
+  ExecutionMode, PolicyChoice, Profile, ProfileFilter, Selection, SessionInfo, WorkbenchRefusal,
 } from "../helpers/format";
 
 export interface WorkbenchStore {
@@ -45,7 +45,7 @@ export interface WorkbenchStore {
   attachmentText: Signal<string>; attachmentMediaType: Signal<string>; attachmentData: Signal<string>;
   attachmentPath: Signal<string>; attachmentMimeType: Signal<string>; resumeToken: Signal<string | null>;
   resumePrefill: Signal<string | null>; sandboxPolicy: Signal<SandboxPolicyView | null>;
-  maxTurns: Signal<string>; steerText: Signal<string>;
+  maxTurns: Signal<string>; steerText: Signal<string>; approvalTimeoutMs: Signal<string>;
   effectiveConsent: () => DestinationView;
   inputsEditable: () => boolean;
   destinationFieldEditable: (field: keyof DestinationView) => boolean;
@@ -54,6 +54,7 @@ export interface WorkbenchStore {
   selected: () => Selection | null;
   selectedRuntime: () => RuntimeView | null;
   availableBindings: () => ProfileBindingView[];
+  consoleBinding: () => ProfileBindingView | null;
   selectRuntime: (runtime: RuntimeView | null, nextMode: ExecutionMode) => void;
   selectInspection: (spelling: string) => void;
   setProfileFilter: (next: ProfileFilter) => void;
@@ -104,10 +105,15 @@ async function openWorkbenchHub(): Promise<AgentsHub> {
   return appInfo().development || host.params.devBackend === true ? DevAgentsHub.open() : AgentsHub.open();
 }
 
-function toRefusal(error: unknown): RefusalView {
-  const parsed = AgentsHub.parseRefusal(error);
-  if (parsed) return parsed;
-  return refusal("INTERNAL", error instanceof Error ? error.message : String(error));
+function toRefusal(error: unknown): WorkbenchRefusal {
+  const parsed = AgentsHub.parseRefusal(error) ?? refusal("INTERNAL", error instanceof Error ? error.message : String(error));
+  const trustReason = AgentsHub.refusalTrustReason(error);
+  return {
+    ...parsed,
+    ...(trustReason ? { trustReason } : {}),
+    recoveryClass: AgentsHub.refusalRecoveryClass(parsed),
+    retryable: AgentsHub.refusalRetryable(parsed),
+  };
 }
 
 function modeConsent(entry: string, nextMode: ExecutionMode): DestinationView {
@@ -142,6 +148,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const attachmentPath = signal(""), attachmentMimeType = signal("");
   const resumeToken = signal<string | null>(null), resumePrefill = signal<string | null>(null);
   const sandboxPolicy = signal<SandboxPolicyView | null>(null), maxTurns = signal(""), steerText = signal("");
+  const approvalTimeoutMs = signal("");
 
   let hub: AgentsHub | null = null, hubOpening: Promise<AgentsHub> | null = null, session: Session | null = null;
   let disposed = false, catalogToken = 0, probeToken = 0, discoverToken = 0;
@@ -172,10 +179,6 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const effectiveConsent = (): DestinationView => override() ?? consent();
   const inputsEditable = (): boolean => catalog()?.customizable === true && customize();
 
-  function selected(): Selection | null {
-    return selection();
-  }
-
   function selectedRuntime(): RuntimeView | null {
     const handle = selection()?.handle;
     return discovery() && handle ? (discovery()!.runtimes.find((row) => row.handle === handle) ?? null) : null;
@@ -186,15 +189,18 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     return runtime ? bindingsForProfile(adaptationFor(discovery(), runtime.entry), profile()) : [];
   }
 
+  function consoleBinding(): ProfileBindingView | null {
+    const adaptation = selectionAdaptationFor(discovery(), selection());
+    const candidates = bindingsForProfile(adaptation, profile());
+    return bindingForProfile(adaptation, profile(), candidates.length > 1 ? selectedBinding() : null);
+  }
+
   function destinationFieldEditable(field: keyof DestinationView): boolean {
     if (!selectedRuntime() || busyTransition()) return false;
     if (field === "api" || field === "baseUrl") return inputsEditable();
     if ((field !== "modelId" && field !== "provider") || mode() !== "real") return false;
     if (profile() === "pure_reasoning") return inputsEditable();
-    const binding = bindingForProfile(
-      selectionAdaptationFor(discovery(), selected()), profile(),
-      availableBindings().length > 1 ? selectedBinding() : null,
-    );
+    const binding = consoleBinding();
     if (binding?.supportsModelSelection !== true) return false;
     return field === "modelId" || providerOverridePermitted(binding, catalog());
   }
@@ -235,7 +241,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     frames.set([]); outputSchema.set('{"type":"object"}'); instructions.set("");
     settlePendingApproval();
     attachments.set([]); resumeToken.set(null); resumePrefill.set(null);
-    sandboxPolicy.set(null); maxTurns.set(""); steerText.set("");
+    sandboxPolicy.set(null); maxTurns.set(""); steerText.set(""); approvalTimeoutMs.set("");
     outcome.set(null); reclaim.set(null);
     openRefusal.set(null); turnRefusal.set(null); closeRefusal.set(null);
   }
@@ -276,12 +282,16 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   }
 
   function loadConsoleCapabilities(runtime: RuntimeView | null, nextProfile: Profile) {
-    let next: CapabilityView | null = null;
+    let next: CapabilityView | null = null, supportsInteractive = false;
     if (hub && runtime) {
-      try { next = inspectBindingRow(runtime, nextProfile).capabilities; } catch { next = null; }
+      try {
+        const row = inspectBindingRow(runtime, nextProfile);
+        next = row.capabilities; supportsInteractive = row.supportsInteractiveApproval === true;
+      } catch { next = null; }
     }
     consoleCapabilities.set(next);
     if (!next?.permissionPolicy && policyChoice() === "allowAll") policyChoice.set("denyAll");
+    if (!supportsInteractive && policyChoice() === "interactive") policyChoice.set("denyAll");
   }
 
   function setProfileFilter(next: ProfileFilter) {
@@ -377,19 +387,23 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     consent.set(destination); override.set(null); customize.set(false);
   }
 
+  function sessionBinding(): ProfileBindingView | null {
+    const info = sessionInfo();
+    return info ? bindingForProfile(adaptationFor(discovery(), info.entry), info.profile, info.binding) : null;
+  }
+
   async function selectAdvertisedModel(model: ModelView) {
     if (disposed || closing()) return;
     const effective = effectiveConsent(), modelProvider = model.provider?.trim() ?? "";
     override.set(modelProvider !== "" ? { ...effective, modelId: model.modelId, provider: modelProvider } : { ...effective, modelId: model.modelId });
     if (sending() || !session || !sessionOpen()) return;
-    const info = sessionInfo();
-    const adaptation = info ? adaptationFor(discovery(), info.entry) : null;
-    const driver = bindingForProfile(adaptation, info?.profile ?? profile(), info?.binding)?.driver;
-    const provider = modelProvider !== "" ? modelProvider : effective.provider.trim();
-    const modelSelection: Parameters<Session["setModel"]>[0] | null =
-      driver === "acp" ? { modelId: model.modelId } :
-      driver === "pi_rpc" && provider !== "" && provider !== "host_managed" ? { provider, modelId: model.modelId } : null;
-    if (!modelSelection) return;
+    const binding = sessionBinding() ?? consoleBinding();
+    if (binding?.supportsSetModel !== true) return;
+    const provider = (modelProvider || effective.provider).trim();
+    const namedProvider = provider !== "" && provider !== "host_managed";
+    const providerAware = binding.supportsModelProvider === true;
+    const modelSelection: Parameters<Session["setModel"]>[0] =
+      providerAware && namedProvider ? { provider, modelId: model.modelId } : { modelId: model.modelId };
     const activeSession = session;
     try {
       await activeSession.setModel(modelSelection);
@@ -397,7 +411,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         sessionCurrentModel.set(model); turnRefusal.set(null);
       }
     } catch (error) {
-      if (!disposed && session === activeSession) turnRefusal.set(toRefusal(error));
+      if (disposed || session !== activeSession) return;
+      const next = toRefusal(error);
+      // Drivers that require an explicit provider refuse a provider-less setModel about
+      // the provider; keep the override only instead of showing an error card.
+      if (providerAware && !namedProvider && next.code === "INVALID_INPUT"
+        && /require/i.test(next.message) && /provider/i.test(next.message)) return;
+      turnRefusal.set(next);
     }
   }
 
@@ -507,12 +527,17 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (invalid) { openRefusal.set(refusal("INVALID_INPUT", invalid)); return; }
     const blocked = zeroCostBlock(mode(), runtime.entry, profile(), effectiveConsent(), entryProfiles(discovery(), runtime.entry));
     if (blocked) { openRefusal.set(refusal("UNSUPPORTED", blocked)); return; }
-    const maxTurnsRaw = maxTurns().trim();
-    let parsedMaxTurns: number | null = null;
+    const maxTurnsRaw = maxTurns().trim(), approvalTimeoutRaw = approvalTimeoutMs().trim();
+    let parsedMaxTurns: number | null = null, parsedApprovalTimeout: number | null = null;
     if (profile() === "agentic" && maxTurnsRaw !== "") {
       const value = Number(maxTurnsRaw);
       if (!Number.isInteger(value) || value <= 0) { openRefusal.set(refusal("INVALID_INPUT", t("console.invalidMaxTurns"))); return; }
       parsedMaxTurns = value;
+    }
+    if (profile() === "agentic" && approvalTimeoutRaw !== "") {
+      const value = Number(approvalTimeoutRaw);
+      if (!Number.isSafeInteger(value) || value <= 0) { openRefusal.set(refusal("INVALID_INPUT", t("console.invalidApprovalTimeout"))); return; }
+      parsedApprovalTimeout = value;
     }
     const token = ++openToken;
     settlePendingApproval();
@@ -539,6 +564,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       if (sandbox !== null) contract.sandboxPolicy = sandbox;
       if (agentInstructions) contract.instructions = agentInstructions;
       if (parsedMaxTurns !== null) contract.maxTurns = parsedMaxTurns;
+      if (parsedApprovalTimeout !== null) contract.approvalTimeoutMs = parsedApprovalTimeout;
     }
     try {
       const opened = await hub.openSession(runtime, contract);
@@ -558,14 +584,19 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   async function sendPrompt() {
     if (!hub || !session || sending() || closing() || opening()) return;
     const info = sessionInfo(), requestedProfile = info?.profile ?? profile();
-    const targetEntry = info?.entry ?? selected()?.entry ?? null;
+    const targetEntry = info?.entry ?? selection()?.entry ?? null;
     const invalid = validateDestination(effectiveConsent(), mode(), targetEntry);
     if (invalid) { turnRefusal.set(refusal("INVALID_INPUT", invalid)); return; }
     const blocked = zeroCostBlock(mode(), targetEntry, requestedProfile, effectiveConsent(), entryProfiles(discovery(), targetEntry));
     if (blocked) { turnRefusal.set(refusal("UNSUPPORTED", blocked)); return; }
     const attachmentBlocks = attachments();
     if (attachmentBlocks.length > 0) {
-      const attachmentError = requestedProfile !== "agentic" ? t("console.attachmentsAgenticOnly") : attachmentBlocks.map(validateAttachment).find((message) => message !== null);
+      const multimodalUnsupported = sessionBinding()?.supportsMultimodal !== true;
+      const attachmentError = requestedProfile !== "agentic"
+        ? t("console.attachmentsAgenticOnly")
+        : multimodalUnsupported
+          ? t("console.multimodalUnsupported")
+          : attachmentBlocks.map(validateAttachment).find((message) => message !== null);
       if (attachmentError) { turnRefusal.set(refusal("INVALID_INPUT", attachmentError)); return; }
     }
     const request: TurnRequestView = { profile: requestedProfile, prompt: prompt() };
@@ -707,11 +738,11 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     sessionCurrentModel, opening, closing, sending, cancelling, openRefusal, turnRefusal, closeRefusal,
     outcome, reclaim, frames, prompt, outputSchema, instructions, pendingApproval, approvalInput,
     attachments, attachmentKind, attachmentText, attachmentMediaType, attachmentData, attachmentPath,
-    attachmentMimeType, resumeToken, resumePrefill, sandboxPolicy, maxTurns, steerText,
+    attachmentMimeType, resumeToken, resumePrefill, sandboxPolicy, maxTurns, steerText, approvalTimeoutMs,
     effectiveConsent, inputsEditable, destinationFieldEditable,
     hasEditableDestination: () => (["provider", "modelId", "api", "baseUrl"] as const).some(destinationFieldEditable),
-    customizeError: () => override() === null ? null : validateDestination(effectiveConsent(), mode(), selected()?.entry ?? null),
-    selected, selectedRuntime, availableBindings, selectRuntime, selectInspection, setProfileFilter,
+    customizeError: () => override() === null ? null : validateDestination(effectiveConsent(), mode(), selection()?.entry ?? null),
+    selected: selection, selectedRuntime, availableBindings, consoleBinding, selectRuntime, selectInspection, setProfileFilter,
     setProfile, setBinding, toggleCustomize, editDestination, chooseMode, discover, refreshCatalog,
     selectCatalogDestination, selectAdvertisedModel, runProbe, openSession, sendPrompt,
     resolveApproval: settlePendingApproval, addAttachment, removeAttachment, applyResume,

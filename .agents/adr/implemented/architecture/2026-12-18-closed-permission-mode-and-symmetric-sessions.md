@@ -4,6 +4,8 @@ Status: implemented — permission decisions are a closed static `PermissionMode
 
 Date: 2026-12-18
 
+Superseded by: the interactive-approval, multimodal, closed-loop resume/steering, session-control, and Codex read-only-sandbox portions of `2026-12-27-v050-orchestration-kernel.md`. This record's surviving profile and session decisions remain implemented.
+
 ## Problem
 
 Permission decisions crossed the NSHM boundary as non-`Send` JavaScript callbacks (`PolicyCallback`, `PermissionRequestView`, `PermissionDecisionView` in `crates/agents-hub-nshm/src/callback.rs`) and crossed the Rust API as a `PermissionPolicy` closure escape hatch (`PermissionPolicyCall`, `DenyAll::policy()`). Driver sessions run on Tokio worker threads while `nsh-core` callback and answer handles are engine-thread-only, so no sound bridge existed. Real drivers therefore refused JS callbacks with `UNSUPPORTED`, and `AgenticSession::required_capabilities()` required `permission_policy: true`, which made `openSession("agentic")` refuse `claude`, `dsh` and `pi` even for the default no-policy case.

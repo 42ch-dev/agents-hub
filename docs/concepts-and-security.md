@@ -68,7 +68,7 @@ passes.
 
 The kernel records host-auth evidence by binding:
 
-- Built-in `omp-rpc` probes report `Ready`. Built-in `dsh`, `acp`, `claude`, `pi-rpc`, and `omp-structured-shot` probes report `Unobserved`.
+- Built-in `omp-rpc`, `dsh`, `acp`, `claude`, `pi-rpc`, and `omp-structured-shot` probes report `Unobserved`.
 - Built-in `codex` probes read `account/read` (`refresh_token: false`): an account present reports `Ready`; no account with `requires_openai_auth` is `Unavailable` and returns a `HOST_AUTH_UNAVAILABLE` refusal (recorded as `Unavailable`); no account without `requires_openai_auth`, or an unsupported `account/read` (`-32601`), reports `Unobserved`. HTTP `401`/`403` (`HttpConnectionFailed` / `ResponseStreamConnectionFailed` with status `401` or `403`) and `unauthorized` error info also map to `HOST_AUTH_UNAVAILABLE`.
 - A probe records the `host_auth` status in its report, and a probe or session-open refusal with code `HOST_AUTH_UNAVAILABLE` records `Unavailable`.
 - A successful `EndTurn` or attestation on a session records `Ready`. A successful `open_session` alone records no auth state.
@@ -125,9 +125,9 @@ and `Other`; each `ApprovalOption` carries `id`, `label`, and `decision`
 optional `onApproval` callback, which may return a decision or a Promise of one.
 The NSHM bridge pumps approval requests on the engine thread through
 `Callback::call_async` while frames continue; a missing callback returns
-`CANCELLED` (`approval callback unavailable`) and a callback timeout (session
-`timeoutMs` or a 300-second default) returns `TIMEOUT` (`approval callback timed
-out`), both fail-closed.
+`CANCELLED` (`approval callback unavailable`) and a callback timeout
+(`ContractView.approvalTimeoutMs`, default 300 seconds) returns `TIMEOUT`
+(`approval callback timed out`), both fail-closed.
 
 `permissionMode` is an `agentic`-only override. On `pure_reasoning` and
 `structured_shot` sessions, `AllowAll`, `Interactive`, `resume`, `instructions`,
@@ -151,8 +151,8 @@ The five core capabilities are `streaming`, `cancel`, `permission_policy`,
 separate profile-scoped metadata on `PureReasoningSupport` (`zero_tool_seal` and
 `destination_attestation`) and `StructuredShotSupport` (`output_schema`). All support
 levels use `CapabilitySupport` values: `Supported`, `NotImplemented`,
-`ProtocolUnsupported`, or `Unobserved`. An **Experimental** tier label does not change
-a code-level `Supported` value.
+`ProtocolUnsupported`, or `Unobserved`. A documentation tier label never changes a
+code-level `Supported` value.
 
 `Driver::supported_profiles()` derives admission by default and built-in drivers
 override it as follows:
@@ -161,7 +161,7 @@ override it as follows:
 |---|---|---|
 | `agentic` | `acp`, `claude`, `codex`, `dsh`, `pi-rpc` | Resident multi-turn harness session with optional permission mode, session timeout, and model override. |
 | `pure_reasoning` | `omp-rpc` only | Sealed zero-tool, zero-context reasoning turn bound to caller consent. |
-| `structured_shot` | `claude`, `codex`, `omp-structured-shot` (Experimental) | Stateless structured task with an output schema, optional model override, and session timeout. |
+| `structured_shot` | `claude`, `codex`, `omp-structured-shot` | Stateless structured task with an output schema, optional model override, and session timeout. |
 
 `omp-rpc` admits only `pure_reasoning`, so an `agentic` open on `omp-rpc` is refused
 with `UNSUPPORTED`. `PureReasoningSupport` reports both levels `Supported` for
@@ -190,11 +190,16 @@ Admission rejects unsafe provider strings with `INVALID_INPUT` through
 `safe_catalog_name` (non-empty bounded ASCII token, no surrounding whitespace,
 path separators, `..`, `://`, or credential-like segments), and an unsafe name is
 never rewritten into an alias. `Session::set_model(selection)` switches an open
-session in place: `acp` updates its advertised model config option (rejecting
-`provider` and `service_tier` with `UNSUPPORTED`, requiring an advertised
-thought-level option for `reasoning_effort`, and refusing during an active turn with
-`INVALID_INPUT`), `pi-rpc` forwards `set_model` with an explicit `provider`, and
-other drivers return `UNSUPPORTED`. `Session::advertised_models()` and
+session in place: `acp` updates its advertised model config option (accepting
+`provider` as validated selection metadata without sending it on the wire, rejecting
+`service_tier` with `UNSUPPORTED`, requiring an advertised thought-level option for
+`reasoning_effort`, and refusing during an active turn with `INVALID_INPUT`),
+`codex` stores a mid-session model selection and applies it on the next `turn/start`
+(refusing during an active turn with `INVALID_INPUT`), `pi-rpc` forwards `set_model`
+with an explicit `provider` (`INVALID_INPUT` when missing; applying
+`reasoning_effort` via `set_thinking_level` and rejecting `service_tier` with
+`UNSUPPORTED`), and other drivers return
+`UNSUPPORTED`. `Session::advertised_models()` and
 `Session::current_model()` read open-session model data independently of headless
 `list_models`, and `Session::id()`/`Session::capabilities()` expose the opaque
 `ses_…` handle and measured narrowed capabilities.
@@ -346,7 +351,7 @@ reports real observations from the job's PID list. On Unix, reclaim is
 process-group scoped: a descendant that calls `setsid()` leaves the supervised
 process group and is not observed or signalled by the group-scoped ladder.
 
-- `session.close().await` returns `ReclaimProof` (Native Shell `ReclaimProofView`). Inspect `reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()` instead of assuming cleanup succeeded. `Cleanup` is `Done`, `Failed`, `Skipped`, or `NotNeeded` (`not_needed` when a lazy driver never spawned a process, which still classifies as `Reclaimed`). `class()` returns `Reclaimed`, `Cancelled`, `Timeout`, `DescendantsAlive`, or `Unverified`. Native Shell `FrameView` adds `"plan"` (`seq`, payload-faithful `text` bounded only to the metadata byte limit) and structured `tool_call_update` fields (`status`, `isError`, `exitCode`, `diff`), `Session.id()`/`capabilities()` expose the opaque handle and measured narrowed capabilities, and disposed hub or session calls reject with `HANDLE_CLOSED`.
+- `session.close().await` returns `ReclaimProof` (Native Shell `ReclaimProofView`). Inspect `reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()` instead of assuming cleanup succeeded. `Cleanup` is `Done`, `Failed`, or `NotNeeded` (`not_needed` when a lazy driver never spawned a process, which still classifies as `Reclaimed`). `class()` returns `Reclaimed`, `Cancelled`, `Timeout`, `DescendantsAlive`, or `Unverified`. Native Shell `FrameView` adds `"plan"` (`seq`, payload-faithful `text` bounded only to the metadata byte limit) and structured `tool_call_update` fields (`status`, `isError`, `exitCode`, `diff`), `Session.id()`/`capabilities()` expose the opaque handle and measured narrowed capabilities, and disposed hub or session calls reject with `HANDLE_CLOSED`.
 - A synchronous `Drop` safety net on `ProcessTree` and `TreeGuard` sends `killpg(pgid, SIGKILL)` (or the platform equivalent) when a tree was not reclaimed. It covers early returns, panics, and JavaScript disposal paths, and it never replaces the explicit proof.
 - Every close, cancel, and timeout path evaluates the reclaim proof. If a turn fails and reclaim also fails, both are reported.
 
@@ -355,20 +360,10 @@ signal to handle remaining descendants rather than a successful cleanup.
 
 ## Verification tiers and limitations
 
-Documentation uses three verification tier labels:
-
-- **Supported.** The driver implements the profile and its behavior is covered by deterministic fixture tests under `crates/agents-hub-fixtures/tests/`. Fixture tests use no real harness binaries, credentials, or network.
-- **Experimental.** The driver is implemented and usable, but its interface is not committed to stability. `omp-structured-shot` is Experimental while its `output_schema` level stays `Supported`.
-- **Detection-only.** Discovery and trust verification can identify the executable, but no session wire behavior is asserted. `pig` is Detection-only and is not a built-in manifest entry.
-
-Absent binaries, dry-run rows, and `unsupported` results never count as passes. CI
-does not execute real harness binaries. Dated installed-host results live in
-[CHANGELOG.md](../CHANGELOG.md). See
-[supported harnesses](supported-harnesses.md) for tables and catalog recipes.
-
-Known limitations and roadmap items:
-
-- Native Shell testing helpers live in the non-published workspace crate `crates/agents-hub-dev` (`publish = false`); no standalone testing crate is published to crates.io. Its `supervise` module re-includes `crates/agents-hub/src/supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows) through `#[path]` attributes.
-- `flake.nix` pins a fenix Rust `1.97.0` toolchain source with a committed `flake.lock` validated by the off-PR `nix.yml` workflow; `nix develop` remains optional tooling outside PR CI and is not a crate-publish dependency.
-- Windows runtime support is implemented and verified by the off-PR `windows.yml` workflow on `windows-latest`: NTFS DACL/SID executable trust, `PATHEXT`/`.cmd` discovery with validated batch invocation, and Win32 Job Object supervision with PID-list reclaim observation. There is no PTY or TUI transport and no PowerShell or `cmd` login-shell probe.
-- On Unix, process reclaim is process-group scoped: a descendant that calls `setsid()` escapes the supervised process group and is not observed or signalled by the group-scoped reclaim ladder.
+Verification evidence is tiered in [supported harnesses](supported-harnesses.md#verification-tiers):
+live-verified this round (single host, single version `omp 19.8.14`), historical
+verification pending recheck, fixture-only, and unverified community ACP claims.
+Absent binaries, dry-run rows, and `unsupported` results never count as passes; CI
+does not execute real harness binaries. Dated installed-host records live in
+[CHANGELOG.md](../CHANGELOG.md). Platform, packaging, and known limitations are
+maintained in [hosts and platforms](hosts-and-platforms.md#known-limitations-and-roadmap).

@@ -1,12 +1,12 @@
 import { Text, View } from "nsh";
 import { t } from "nsh/i18n";
-import type { RefusalView } from "agents-hub";
-import { refusalCopy } from "../../helpers/format";
+import { recoveryClassCopy, refusalCopy, trustFailureReasonCopy } from "../../helpers/format";
+import type { WorkbenchRefusal } from "../../helpers/format";
 import { styles } from "../../theme/styles";
 
 export function RefusalCard(props: {
   title: string | (() => string);
-  refusal: RefusalView;
+  refusal: WorkbenchRefusal;
   testID: string;
 }) {
   const readTitle = () => (typeof props.title === "function" ? props.title() : props.title);
@@ -28,6 +28,20 @@ export function RefusalCard(props: {
           value: props.refusal.promptDispatched ? "true" : "false",
         })}
       </Text>
+      <If when={props.refusal.trustReason ?? null}>
+        {(reason) => (
+          <Text testID={`${props.testID}-trust-reason`} style={styles.refusalMessage}>
+            {t("refusal.trustReasonLabel", { reason: trustFailureReasonCopy(reason()) })}
+          </Text>
+        )}
+      </If>
+      <If when={props.refusal.recoveryClass ?? null}>
+        {(value) => (
+          <Text testID={`${props.testID}-recovery`} style={styles.refusalMessage}>
+            {t("refusal.recoveryClassLabel", { value: recoveryClassCopy(value()) })}
+          </Text>
+        )}
+      </If>
     </View>
   );
 }

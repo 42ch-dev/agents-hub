@@ -1,19 +1,22 @@
 # mstar-factory desktop prototype
 
 This Native Shell example shows a minimal consumer of the probe, agentic session,
-MCP metadata, and reclaim contracts. `App.tsx` mounts the app, and
-`src/foreman-turn.tsx` implements the consumer flow.
+MCP metadata, and reclaim contracts. `App.tsx` mounts a small interactive screen
+that runs probe/turn/MCP-gate/reclaim flows on the local `fixture-scripted`
+runtime, and `src/foreman-turn.tsx` implements the consumer flow helpers.
 
 ## Run
 
 ```sh
 cd examples/mstar-factory-desktop
 nsh check
-nsh test --release
+nsh test
 ```
 
-CI runs `nsh check` for this example; run `nsh test --release` locally to execute
-the test suite.
+CI (`.github/workflows/ci.yml`) runs `nsh check` and `nsh test` for this example.
+Run `nsh test` locally to execute the test suite (or `nsh test --release` for a
+release-mode run). Use `nsh run` to open the interactive screen and run
+`allowAll`, `denyAll`, `structured_shot`, and `injectMcp` capability-gate steps.
 
 The `nsh.json` manifest declares `agents-hub-nshm` by local path with `all-drivers`
 and uses the non-published `agents-hub-dev` module for scripted test runtimes.
@@ -59,7 +62,7 @@ checks `capabilities.mcpInjection`, throws `McpInjectionRefusal` with code
 
 ## Tests
 
-`foreman-turn.test.tsx` runs with `nsh test --release` and covers:
+`foreman-turn.test.tsx` runs with `nsh test` (or `nsh test --release`) and covers:
 
 - scripted `allowAll` and `denyAll` decisions, turn errors, and reclaim proof fields.
 - discovered real runtimes reporting `mcpInjection` in parity with their declared support, refusing `allowAll` where `permissionPolicy` is `false`, and refusing unadmitted `pure_reasoning` profiles.

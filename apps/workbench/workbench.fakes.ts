@@ -123,17 +123,29 @@ export function makeBinding(
     entry === "dsh" ||
     (entry === "omp" && profile === "structured_shot");
   const supportsServiceTier = entry === "codex";
+  const resolvedDriver = overrides.driver !== undefined ? overrides.driver : driver;
+  const hasDriverFlag = (drivers: readonly DriverId[]) =>
+    resolvedDriver !== null && drivers.includes(resolvedDriver);
+  const capabilities = overrides.capabilities ?? READY_CAPABILITIES;
   return {
     binding: profile,
     profile,
     status: "ready",
     reason: "none",
     driver,
-    capabilities: READY_CAPABILITIES,
+    capabilities,
     supportsModelSelection,
     supportsModelProvider,
     supportsReasoningEffort,
     supportsServiceTier,
+    supportsMultimodal: hasDriverFlag(["acp", "codex", "claude", "dsh"]),
+    supportsSteering: hasDriverFlag(["codex", "dsh", "pi_rpc"]),
+    supportsSandboxPolicy: hasDriverFlag(["codex"]),
+    supportsInstructions: hasDriverFlag(["acp", "codex", "claude"]),
+    supportsMaxTurns: hasDriverFlag(["claude"]),
+    supportsSessionEnv: hasDriverFlag(["acp", "codex", "claude", "dsh", "omp_rpc", "pi_rpc"]),
+    supportsSetModel: hasDriverFlag(["acp", "codex", "pi_rpc"]),
+    supportsInteractiveApproval: capabilities.permissionPolicy,
     support: READY_SUPPORT,
     hostAuth: "unobserved",
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
@@ -233,7 +245,7 @@ export const RECLAIM_PROOF: ReclaimProofView = {
   treeExit: "gone",
   survivors: 0,
   abort: "not_requested",
-  cleanup: "skipped",
+  cleanup: "done",
   escalatedToKill: false,
   class: "reclaimed",
 };

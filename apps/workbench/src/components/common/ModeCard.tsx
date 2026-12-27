@@ -137,7 +137,7 @@ export function ModeCard(props: { store: WorkbenchStore }) {
           testID="policy-interactive"
           label="interactive"
           selected={store.policyChoice() === "interactive"}
-          disabled={policyDisabled()}
+          disabled={policyDisabled() || store.consoleBinding()?.supportsInteractiveApproval !== true}
           onPress={() => store.policyChoice.set("interactive")}
         />
       </View>

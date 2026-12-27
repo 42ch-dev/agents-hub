@@ -70,17 +70,14 @@ export function unobservedSupport(): CapabilitySupportView {
 export function unobservedPureReasoningSupport(): PureReasoningSupportView {
   return { zeroToolSeal: "unobserved", destinationAttestation: "unobserved" };
 }
-export function unobservedStructuredShotSupport(): StructuredShotSupportView {
-  return { outputSchema: "unobserved" };
-}
+export function unobservedStructuredShotSupport(): StructuredShotSupportView { return { outputSchema: "unobserved" }; }
 
 export function bindingsForProfile(adaptation: AdaptationView | null, profile: Profile): ProfileBindingView[] {
   return adaptation ? adaptation.profileBindings.filter((row) => row.profile === profile) : [];
 }
 
-export function defaultBindingIdForProfile(adaptation: AdaptationView | null, profile: Profile): string | null {
-  return bindingForProfile(adaptation, profile)?.binding ?? null;
-}
+export const defaultBindingIdForProfile = (adaptation: AdaptationView | null, profile: Profile): string | null =>
+  bindingForProfile(adaptation, profile)?.binding ?? null;
 
 export function bindingForProfile(
   adaptation: AdaptationView | null, profile: Profile, bindingId?: string | null,
@@ -92,23 +89,11 @@ export function bindingForProfile(
 }
 
 export function catalogTierLabel(tier: CatalogTier): string {
-  switch (tier) {
-    case "catalog": return t("catalog.tier.catalog");
-    case "default_only": return t("catalog.tier.default_only");
-    case "session_advertised": return t("catalog.tier.session_advertised");
-    case "unavailable": return t("catalog.tier.unavailable");
-  }
+  return t(`catalog.tier.${tier}`);
 }
 
 export function catalogReasonLabel(reason: CatalogReason | null | undefined): string {
-  switch (reason) {
-    case "no_recipe": return t("catalog.reason.no_recipe");
-    case "driver_not_registered": return t("catalog.reason.driver_not_registered");
-    case "source_unsupported": return t("catalog.reason.source_unsupported");
-    case "runtime_unverified": return t("catalog.reason.runtime_unverified");
-    case "protocol_has_no_listing": return t("catalog.reason.protocol_has_no_listing");
-    default: return "";
-  }
+  return reason ? t(`catalog.reason.${reason}`) : "";
 }
 
 export function providerKindLabel(kind: ProviderKind): string {
@@ -116,7 +101,7 @@ export function providerKindLabel(kind: ProviderKind): string {
 }
 
 export function hostAuthLabel(status: HostAuthStatus): string {
-  return status === "ready" ? t("inspector.hostAuth.ready") : status === "unavailable" ? t("inspector.hostAuth.unavailable") : t("inspector.hostAuth.unobserved");
+  return t(`inspector.hostAuth.${status}`);
 }
 export function hostAuthToneStyle(status: HostAuthStatus) {
   return status === "ready" ? styles.tagGood : status === "unavailable" ? styles.tagWarn : styles.tagNeutral;
@@ -162,15 +147,7 @@ export function discoveryFailureForEntry(
 }
 
 export function discoveryFailureReasonCopy(reason: DiscoveryFailureReason): string {
-  switch (reason) {
-    case "untrusted_executable": return t("discovery.failureReason.untrusted_executable");
-    case "probe_batches_failed": return t("discovery.failureReason.probe_batches_failed");
-    case "probe_timeout": return t("discovery.failureReason.probe_timeout");
-    case "probe_exited": return t("discovery.failureReason.probe_exited");
-    case "probe_output_limit": return t("discovery.failureReason.probe_output_limit");
-    case "probe_spawn_failed": return t("discovery.failureReason.probe_spawn_failed");
-    case "probe_failed": return t("discovery.failureReason.probe_failed");
-  }
+  return t(`discovery.failureReason.${reason}`);
 }
 
 function aliasesForEntry(discovery: DiscoveryView, entry: string): string[] {
@@ -252,9 +229,7 @@ export function canonicalBucketRows(discovery: DiscoveryView | null, bucket: Buc
   return rows;
 }
 
-export function bucketRows(discovery: DiscoveryView | null, bucket: BucketKind): BucketRow[] {
-  return canonicalBucketRows(discovery, bucket);
-}
+export const bucketRows = canonicalBucketRows;
 
 export function attentionRows(discovery: DiscoveryView | null): AttentionRow[] {
   if (!discovery) return [];
@@ -314,16 +289,7 @@ export function taskReasonCategory(support: CapabilitySupport | null | undefined
 }
 
 function taskLabel(key: TaskKey): string {
-  switch (key) {
-    case "streaming": return t("inspector.tasks.streaming");
-    case "cancel": return t("inspector.tasks.cancel");
-    case "zeroToolSeal": return t("inspector.tasks.zeroToolSeal");
-    case "destinationAttestation": return t("inspector.tasks.destinationAttestation");
-    case "permissionPolicy": return t("inspector.tasks.permissionPolicy");
-    case "mcpInjection": return t("inspector.tasks.mcpInjection");
-    case "resume": return t("inspector.tasks.resume");
-    case "outputSchema": return t("inspector.tasks.outputSchema");
-  }
+  return t(`inspector.tasks.${key}`);
 }
 
 export function categoryLabel(category: ReasonCategory): string {
@@ -393,25 +359,22 @@ export function capabilitySummary(
 type CapabilityTableRow = { key: string; technicalId: string; label: string; onText: string; offText: string };
 
 function capabilityTableRow(key: TaskKey): CapabilityTableRow {
-  switch (key) {
-    case "streaming":
-      return { key, technicalId: key, label: t("capabilities.streaming.label"), onText: t("capabilities.streaming.on"), offText: t("capabilities.streaming.off") };
-    case "cancel":
-      return { key, technicalId: key, label: t("capabilities.cancel.label"), onText: t("capabilities.cancel.on"), offText: t("capabilities.cancel.off") };
-    case "permissionPolicy":
-      return { key, technicalId: key, label: t("capabilities.permissionPolicy.label"), onText: t("capabilities.permissionPolicy.on"), offText: t("capabilities.permissionPolicy.off") };
-    case "mcpInjection":
-      return { key, technicalId: key, label: t("capabilities.mcpInjection.label"), onText: t("capabilities.mcpInjection.on"), offText: t("capabilities.mcpInjection.off") };
-    case "resume":
-      return { key, technicalId: key, label: t("capabilities.resume.label"), onText: t("capabilities.resume.on"), offText: t("capabilities.resume.off") };
-    case "zeroToolSeal":
-      return { key, technicalId: key, label: t("capabilities.zeroToolSeal.label"), onText: t("capabilities.zeroToolSeal.on"), offText: t("capabilities.zeroToolSeal.off") };
-    case "destinationAttestation":
-      return { key, technicalId: key, label: t("capabilities.destinationAttestation.label"), onText: t("capabilities.destinationAttestation.on"), offText: t("capabilities.destinationAttestation.off") };
-    case "outputSchema":
-      return { key, technicalId: key, label: t("capabilities.outputSchema.label"), onText: t("capabilities.outputSchema.on"), offText: t("capabilities.outputSchema.off") };
-  }
+  return {
+    key, technicalId: key,
+    label: t(`capabilities.${key}.label`), onText: t(`capabilities.${key}.on`), offText: t(`capabilities.${key}.off`),
+  };
 }
+
+export const BINDING_FLAG_ROWS = [
+  { flag: "supportsMultimodal", testID: "multimodal", labelKey: "inspector.multimodal" },
+  { flag: "supportsSteering", testID: "steering", labelKey: "inspector.steering" },
+  { flag: "supportsSandboxPolicy", testID: "sandbox-policy", labelKey: "inspector.sandboxPolicy" },
+  { flag: "supportsInstructions", testID: "instructions", labelKey: "inspector.instructions" },
+  { flag: "supportsMaxTurns", testID: "max-turns", labelKey: "inspector.maxTurns" },
+  { flag: "supportsSessionEnv", testID: "session-env", labelKey: "inspector.sessionEnv" },
+  { flag: "supportsSetModel", testID: "set-model", labelKey: "inspector.setModel" },
+  { flag: "supportsInteractiveApproval", testID: "interactive-approval", labelKey: "inspector.interactiveApproval" },
+] as const;
 
 export function capabilityTableRows(profile: Profile = "agentic"): CapabilityTableRow[] {
   return PROFILE_TASK_KEYS[profile].map(capabilityTableRow);

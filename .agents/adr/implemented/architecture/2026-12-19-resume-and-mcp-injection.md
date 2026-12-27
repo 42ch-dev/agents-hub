@@ -4,6 +4,8 @@ Status: implemented — agentic `SessionOptions` and NSHM `ContractView` carry a
 
 Date: 2026-12-19
 
+Superseded by: the closed-loop resume-token/steering and MCP HTTP/SSE `header_env_keys` portions of `2026-12-27-v050-orchestration-kernel.md`. This record's validation boundary and per-driver support levels remain in force.
+
 ## Problem
 
 The 2026-12-18 ADR (`2026-12-18-closed-permission-mode-and-symmetric-sessions.md`) declared resume `false` everywhere and exposed no session parameter for it. That was honest for that release, but it left two workbench flows unavailable: resuming an earlier runtime conversation and attaching MCP tool servers to an agentic session. The underlying runtimes expose different surfaces — ACP peers advertise `loadSession` for resume and `mcpCapabilities` for HTTP/SSE MCP transport selection, codex has `thread/resume` and per-thread `config`, Claude has `--resume` and `--mcp-config`, DSH has `session/resume`, omp exposes resume/session flags only outside the sealed PureReasoning driver profile, and Pi's observed protocol has neither — so a single boolean or an unvalidated pass-through would either overclaim support or widen the trust boundary.

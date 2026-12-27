@@ -6,7 +6,6 @@ import type { FrameView } from "agents-hub";
 import {
   adaptationControls,
   adaptationCopy,
-  bindingForProfile,
   selectionAdaptationFor,
 } from "../../helpers/capabilities";
 import {
@@ -37,12 +36,6 @@ export function Console(props: { store: WorkbenchStore }) {
   const consoleDisabled = () => !sessionTargetAvailable();
   const profilesForEntry = (entry: string | null) => entryProfiles(store.discovery(), entry);
   const availableBindings = () => store.availableBindings();
-  const activeModelBinding = () =>
-    bindingForProfile(
-      selectedAdaptationRow(),
-      store.profile(),
-      availableBindings().length > 1 ? store.selectedBinding() : null,
-    );
   const zeroCostNote = computed(() =>
     selectedRuntime() !== null
       ? zeroCostBlock(
@@ -63,7 +56,7 @@ export function Console(props: { store: WorkbenchStore }) {
     if (currentMode() !== "real" || (profile !== "agentic" && profile !== "structured_shot")) {
       return null;
     }
-    const binding = activeModelBinding();
+    const binding = store.consoleBinding();
     if (!binding) return null;
     if (!binding.supportsModelSelection) return t("console.modelOverrideUnsupported");
     const effective = store.effectiveConsent();
@@ -491,35 +484,35 @@ export function Console(props: { store: WorkbenchStore }) {
                 testID="sandbox-policy-host_default"
                 label="host_default"
                 selected={store.sandboxPolicy() === "host_default"}
-                disabled={contractControlsDisabled()}
+                disabled={contractControlsDisabled() || store.consoleBinding()?.supportsSandboxPolicy !== true}
                 onPress={() => store.sandboxPolicy.set("host_default")}
               />
               <ToggleButton
                 testID="sandbox-policy-read_only"
                 label="read_only"
                 selected={store.sandboxPolicy() === "read_only"}
-                disabled={contractControlsDisabled()}
+                disabled={contractControlsDisabled() || store.consoleBinding()?.supportsSandboxPolicy !== true}
                 onPress={() => store.sandboxPolicy.set("read_only")}
               />
               <ToggleButton
                 testID="sandbox-policy-workspace_write"
                 label="workspace_write"
                 selected={store.sandboxPolicy() === "workspace_write"}
-                disabled={contractControlsDisabled()}
+                disabled={contractControlsDisabled() || store.consoleBinding()?.supportsSandboxPolicy !== true}
                 onPress={() => store.sandboxPolicy.set("workspace_write")}
               />
               <ToggleButton
                 testID="sandbox-policy-full_access"
                 label="full_access"
                 selected={store.sandboxPolicy() === "full_access"}
-                disabled={contractControlsDisabled()}
+                disabled={contractControlsDisabled() || store.consoleBinding()?.supportsSandboxPolicy !== true}
                 onPress={() => store.sandboxPolicy.set("full_access")}
               />
               <ToggleButton
                 testID="sandbox-policy-clear"
                 label={() => t("console.sandboxOmit")}
                 selected={store.sandboxPolicy() === null}
-                disabled={contractControlsDisabled()}
+                disabled={contractControlsDisabled() || store.consoleBinding()?.supportsSandboxPolicy !== true}
                 onPress={() => store.sandboxPolicy.set(null)}
               />
             </View>
@@ -528,9 +521,9 @@ export function Console(props: { store: WorkbenchStore }) {
               testID="instructions"
               value={store.instructions()}
               onChange={(event) => store.instructions.set(event.value)}
-              readonly={contractControlsDisabled()}
-              disabled={contractControlsDisabled()}
-              style={[styles.input, contractControlsDisabled() && styles.readOnlyInput]}
+              readonly={contractControlsDisabled() || store.consoleBinding()?.supportsInstructions !== true}
+              disabled={contractControlsDisabled() || store.consoleBinding()?.supportsInstructions !== true}
+              style={[styles.input, (contractControlsDisabled() || store.consoleBinding()?.supportsInstructions !== true) && styles.readOnlyInput]}
               disabledStyle={styles.disabledInput}
             />
             <Text style={styles.label}>{t("console.maxTurns")}</Text>
@@ -540,41 +533,56 @@ export function Console(props: { store: WorkbenchStore }) {
               value={store.maxTurns()}
               onChange={(event) => store.maxTurns.set(event.value)}
               placeholder={t("console.maxTurnsPlaceholder")}
-              readonly={contractControlsDisabled()}
-              disabled={contractControlsDisabled()}
-              style={[styles.input, contractControlsDisabled() && styles.readOnlyInput]}
+              readonly={contractControlsDisabled() || store.consoleBinding()?.supportsMaxTurns !== true}
+              disabled={contractControlsDisabled() || store.consoleBinding()?.supportsMaxTurns !== true}
+              style={[styles.input, (contractControlsDisabled() || store.consoleBinding()?.supportsMaxTurns !== true) && styles.readOnlyInput]}
+              disabledStyle={styles.disabledInput}
+            />
+            <Text style={styles.label}>{t("console.approvalTimeout")}</Text>
+            <Input
+              testID="approval-timeout-ms"
+              keyboardType="numeric"
+              value={store.approvalTimeoutMs()}
+              onChange={(event) => store.approvalTimeoutMs.set(event.value)}
+              placeholder={t("console.approvalTimeoutPlaceholder")}
+              readonly={contractControlsDisabled() || store.consoleBinding()?.supportsInteractiveApproval !== true}
+              disabled={contractControlsDisabled() || store.consoleBinding()?.supportsInteractiveApproval !== true}
+              style={[styles.input, (contractControlsDisabled() || store.consoleBinding()?.supportsInteractiveApproval !== true) && styles.readOnlyInput]}
               disabledStyle={styles.disabledInput}
             />
 
             <Text style={styles.label}>{t("console.attachments")}</Text>
+            <If when={store.consoleBinding()?.supportsMultimodal !== true}>
+              {() => <Text testID="multimodal-unsupported-note" style={styles.muted}>{t("console.multimodalUnsupported")}</Text>}
+            </If>
             <View testID="attachment-composer" style={styles.entryRow}>
               <View testID="attachment-kind" style={styles.row}>
                 <ToggleButton
                   testID="attachment-kind-text"
                   label="text"
                   selected={store.attachmentKind() === "text"}
-                  disabled={consoleDisabled()}
+                  disabled={consoleDisabled() || store.consoleBinding()?.supportsMultimodal !== true}
                   onPress={() => store.attachmentKind.set("text")}
                 />
                 <ToggleButton
                   testID="attachment-kind-image_base64"
                   label="image_base64"
                   selected={store.attachmentKind() === "image_base64"}
-                  disabled={consoleDisabled()}
+                  disabled={consoleDisabled() || store.consoleBinding()?.supportsMultimodal !== true}
                   onPress={() => store.attachmentKind.set("image_base64")}
                 />
                 <ToggleButton
                   testID="attachment-kind-image_path"
                   label="image_path"
                   selected={store.attachmentKind() === "image_path"}
-                  disabled={consoleDisabled()}
+                  disabled={consoleDisabled() || store.consoleBinding()?.supportsMultimodal !== true}
                   onPress={() => store.attachmentKind.set("image_path")}
                 />
                 <ToggleButton
                   testID="attachment-kind-file_ref"
                   label="file_ref"
                   selected={store.attachmentKind() === "file_ref"}
-                  disabled={consoleDisabled()}
+                  disabled={consoleDisabled() || store.consoleBinding()?.supportsMultimodal !== true}
                   onPress={() => store.attachmentKind.set("file_ref")}
                 />
               </View>
@@ -638,7 +646,7 @@ export function Console(props: { store: WorkbenchStore }) {
               <Button
                 testID="attachment-add"
                 onPress={() => store.addAttachment()}
-                disabled={consoleDisabled()}
+                disabled={consoleDisabled() || store.consoleBinding()?.supportsMultimodal !== true}
                 style={styles.button}
                 disabledStyle={styles.disabledStyle}
               >
@@ -711,6 +719,9 @@ export function Console(props: { store: WorkbenchStore }) {
         </Text>
       </View>
 
+      <If when={store.consoleBinding()?.supportsSteering !== true}>
+        {() => <Text testID="steering-unsupported-note" style={styles.muted}>{t("console.steeringUnsupported")}</Text>}
+      </If>
       <View style={styles.row}>
         <Input
           testID="steer-input"
@@ -718,11 +729,14 @@ export function Console(props: { store: WorkbenchStore }) {
           onChange={(event) => store.steerText.set(event.value)}
           onSubmit={() => void store.steer()}
           placeholder={t("console.steerPlaceholder")}
-          style={styles.input}
+          disabled={store.consoleBinding()?.supportsSteering !== true}
+          style={[styles.input, store.consoleBinding()?.supportsSteering !== true && styles.readOnlyInput]}
+          disabledStyle={styles.disabledInput}
         />
         <Button
           testID="steer-send"
           onPress={() => void store.steer()}
+          disabled={store.consoleBinding()?.supportsSteering !== true}
           style={styles.button}
           disabledStyle={styles.disabledStyle}
         >

@@ -10,6 +10,7 @@ import type {
   StructuredShotSupportView,
 } from "agents-hub";
 import {
+  BINDING_FLAG_ROWS,
   adaptationCopy,
   bindingForProfile,
   bindingsForProfile,
@@ -438,6 +439,30 @@ export function Inspector(props: { store: WorkbenchStore }) {
                   <Text testID="inspector-flag-service-tier" style={styles.muted}>
                     {`${t("inspector.serviceTier")}: ${binding().supportsServiceTier ? t("inspector.supported") : t("inspector.unsupported")}`}
                   </Text>
+                  <Each of={BINDING_FLAG_ROWS} key={(row) => row.testID}>
+                    {(row) => {
+                      const enabled = () => binding()[row().flag] === true;
+                      return (
+                        <View style={styles.row}>
+                          <Text style={styles.muted}>{t(row().labelKey)}</Text>
+                          <If when={enabled()}>
+                            {() => (
+                              <Text testID={`inspector-flag-${row().testID}`} style={[styles.tagText, styles.tagTextGood]}>
+                                {t("inspector.supported")}
+                              </Text>
+                            )}
+                          </If>
+                          <If when={!enabled()}>
+                            {() => (
+                              <Text testID={`inspector-flag-${row().testID}`} style={[styles.tagText, styles.tagTextNeutral]}>
+                                {t("inspector.unsupported")}
+                              </Text>
+                            )}
+                          </If>
+                        </View>
+                      );
+                    }}
+                  </Each>
                 </View>
               )}
             </If>

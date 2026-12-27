@@ -78,7 +78,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `Ok(Vec::new())` / `Ok(None)`), `set_model(selection)` (default
   `Err(UNSUPPORTED)`), and `Refused.prompt_dispatched` (`bool`,
   `with_prompt_dispatched`). `Cleanup` has
-  `Done`, `Failed`, `Skipped` and `NotNeeded`; a lazy driver that never spawned a
+  `Done`, `Failed`, and `NotNeeded`; a lazy driver that never spawned a
   process reports `NotNeeded` and still classifies as `Reclaimed`.
   `StructuredShotSupport { output_schema }` is the only StructuredShot-scoped
   support shape; `all(level)` sets that field and `is_supported()` checks only it.
@@ -142,12 +142,15 @@ fixture test plans and raw measurement logs live with the code or local evidence
   delegate directly to Rust). `probe_for_binding(runtime, binding_id, profile)`
   selects the named binding for the handshake and records `host_auth` for that
   binding (`probe_for` keeps first-runnable-binding behavior). `Session::set_model`
-  switches an open session in place through `validate_model_switch`; ACP rejects
-  `provider` and `service_tier` with `UNSUPPORTED`, rejects a switch during an active
-  turn with `INVALID_INPUT`, and requires an advertised thought-level option for
-  `reasoning_effort`; PiRPC requires an explicit `provider` (`INVALID_INPUT` when
-  missing) and rejects `reasoning_effort`/`service_tier` with `UNSUPPORTED`; other
-  built-in drivers return `UNSUPPORTED`.
+  switches an open session in place: ACP updates its advertised model config option
+  (accepting `provider` as validated selection metadata without sending it on the
+  wire, rejecting `service_tier` with `UNSUPPORTED`, rejecting a switch during an
+  active turn with `INVALID_INPUT`, and requiring an advertised thought-level option
+  for `reasoning_effort`); Codex stores a mid-session model selection and applies it
+  on the next `turn/start` (rejecting a switch during an active turn with
+  `INVALID_INPUT`); PiRPC requires an explicit `provider` (`INVALID_INPUT` when
+  missing), applies `reasoning_effort` via `set_thinking_level`, and rejects
+  `service_tier` with `UNSUPPORTED`; other built-in drivers return `UNSUPPORTED`.
   `run_once` (NSHM `runOnce`, returning `RunOnceResultView { outcome, proof }`)
   opens a session, runs one turn, and always closes it. `supported_profiles(runtime)` reports only
   verified binding profiles admitted by registered drivers in `SessionProfile::ALL`
@@ -203,8 +206,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `ProfileBindingView.supportsModelSelection`, `supportsModelProvider` and
   `hostAuth` (dedicated `HostAuthStatus`). Unregistered-driver rows report `false`
   for model selection and `Unobserved` for support/auth metadata, and rows retain
-  manifest binding/profile order. `omp-structured-shot` is **Experimental** and
-  uses `Transport::Headless { protocol: "omp-headless", args }`, declares streaming
+  manifest binding/profile order. `omp-structured-shot` carries no Experimental
+  label after single-host `omp 19.8.14` live verification and uses
+  `Transport::Headless { protocol: "omp-headless", args }`, declares streaming
   and cancel, and reports `StructuredShotSupport.output_schema = Supported`.
   `acp` uses protocol-step budgets of `30s` for session-new and `45s` for the
   handshake, not whole-turn budgets. `dsh` resolves its default model dynamically
@@ -244,8 +248,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   Installed `omp` ACP can remain generic `PROTOCOL_ERROR` in about 2 ms with no
   `-32000`, and installed `codex` can remain `TIMEOUT` after 80–90 s with no
   `unauthorized` event; these are host limitations, not passes. Installed `pi`
-  returns deterministic `HOST_AUTH_UNAVAILABLE`, while built-in `dsh` probes report
-  `Unobserved` (`omp-rpc` probes report `Ready`; `codex` probes read `account/read`
+  returns deterministic `HOST_AUTH_UNAVAILABLE`, while built-in `omp-rpc`, `dsh`,
+  `acp`, `claude`, `pi-rpc`, and `omp-structured-shot` probes report `Unobserved`
+  (`codex` probes read `account/read`
   and classify `Ready`, `Unavailable` on `HOST_AUTH_UNAVAILABLE`, or `Unobserved`,
   mapping HTTP `401`/`403` to `HOST_AUTH_UNAVAILABLE`). Across all drivers, the
   kernel never inspects
@@ -291,9 +296,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   acknowledgement, cancel, reclaim, close) and have no whole-turn driver budget; no
   hardcoded one-hour literal remains. `TurnRequestView` in NSHM carries no deadline
   field.
-- **omp StructuredShot isolation and wire contract.** `omp-structured-shot` is
-  **Experimental** in every kernel-owned surface (crate READMEs, kernel spec,
-  binding documentation). Each turn creates a private `0700` `TurnGuard` directory
+- **omp StructuredShot isolation and wire contract.** `omp-structured-shot`
+  carries no Experimental tier label after the single-host `omp 19.8.14` live run
+  (crate READMEs, kernel spec, binding documentation). Each turn creates a private `0700` `TurnGuard` directory
   holding only a `0600` `schema.json`, a `0600` `overlay.yml` and a temporary
   working directory; it launches one fresh `omp --mode json` process over the
   ambient host `HOME`, writes the prompt only to stdin and closes stdin. It never
@@ -314,8 +319,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   Exit `0` succeeds only with a valid yield and `agent_end`; exit `2` maps to
   `INVALID_INPUT`; exits `1`, `3` and `4` map to `PROTOCOL_ERROR`. Raw host records,
   stderr, paths, argv, environment, PIDs and session headers never enter frames,
-  DTOs or refusals. Experimental is a documentation label, not a support level; the
-  yield contract is fixture-proven until the separately authorized live run.
+  DTOs or refusals. The yield contract is proven by deterministic fixtures and the
+  single-host, single-version `omp 19.8.14` live run; this is not a multi-host or
+  multi-version guarantee.
 - **DSH turn correlation.** The driver captures the `messageId` returned by
   `session/prompt` and ignores notifications until a `session.event` of type
   `agent/inbox/spliced` carries that id in `data.inserted[].id`. Only after the
@@ -417,7 +423,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   decision or a Promise of one, is pumped on the engine thread through
   `Callback::call_async` concurrently with frame delivery, and is fail-closed (a
   missing active callback returns `CANCELLED` `approval callback unavailable`; a
-  timeout uses session `timeoutMs` or a 300-second default and returns `TIMEOUT`
+  timeout uses `ContractView.approvalTimeoutMs` (default 300 seconds) and returns `TIMEOUT`
   `approval callback timed out`). `DiscoveryView` adds `probeFailedReasons` and
   `untrustedReasons` (`DiscoveryFailureView { entry, reason }` with
   `DiscoveryFailureReason` categories). Frames stay FIFO with per-turn sequence
@@ -441,14 +447,15 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `HOST_AUTH_UNAVAILABLE` records `host_auth` evidence and classifies as
   `vendor_auth_locked`, so a tier-one handshake pass without auth evidence is not
   read as an authenticated host.
-- **Verification boundary.** `omp-structured-shot` is **Experimental**;
-  `StructuredShotSupport.output_schema` remains `Supported` because the driver
-  implements schema-constrained output. The explicit outer-status yield contract
-  is proven by deterministic fixtures and requires the separately authorized live
-  run for installed-host evidence. Fixture evidence makes no live provider,
-  network or credential claim; installed-host verification, including whether the
-  caller environment or a stored login supplied authentication, belongs to that
-  separate live-run evidence.
+- **Verification boundary.** `omp-structured-shot` reports
+  `StructuredShotSupport.output_schema = Supported` and carries no Experimental
+  tier label after the single-host, single-version `omp 19.8.14` live run
+  (multi-turn, retry, malformed/exception yield, cancel, timeout, and 10-cycle clean
+  reclaim). The outer-status yield contract is proven by deterministic fixtures
+  plus that live run; the evidence makes no multi-host, multi-version, or
+  real-provider-account claim. `omp` `acp` still returns `-32603` on an empty
+  private `HOME` (upstream limitation), and `omp-rpc` cancellation measured
+  `26–41 ms` against a `20 ms` host threshold.
 
 ## Invariants
 
@@ -471,7 +478,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `HOST_AUTH_UNAVAILABLE` (fixture-verified; CLI absent locally). Observed hosts
   that return generic `PROTOCOL_ERROR` (`omp` ACP, about 2 ms), `TIMEOUT` (`codex`,
   80–90 s), or deterministic `HOST_AUTH_UNAVAILABLE` (`pi`), plus `dsh` probes
-  reporting `Unobserved` (with `omp-rpc` probes reporting `Ready`, `codex` account-read
+  reporting `Unobserved` (with `omp-rpc` probes reporting `Unobserved`, `codex` account-read
   probes reporting `Ready`, `Unavailable` on `HOST_AUTH_UNAVAILABLE`, or `Unobserved`
   and mapping HTTP `401`/`403` to `HOST_AUTH_UNAVAILABLE`, and `acp`, `claude`,
   `pi-rpc` and `omp-structured-shot` probes reporting `Unobserved`), remain honestly
@@ -558,8 +565,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `INVALID_INPUT`, and portable `outputSchema` values stay in the strict-object
   JSON Schema subset (`type: "object"`, `additionalProperties: false`, all
   properties in `required`, nullable `["<type>", "null"]`, no `oneOf` + `const`).
-  `omp-structured-shot` is Experimental in every kernel-owned surface; Experimental
-  is not a support level.
+  `omp-structured-shot` carries no Experimental tier label; deterministic fixtures
+  and single-host `omp 19.8.14` live evidence cover this contract without a
+  cross-host or cross-version guarantee.
 - **Cross-mode model selection.** `SessionOptions.model` and NSHM
   `ContractView.model` are admitted on both `Agentic` and `StructuredShot`
   sessions, rejected with `INVALID_INPUT` on `PureReasoning`, and gated by
@@ -591,18 +599,17 @@ fixture test plans and raw measurement logs live with the code or local evidence
   by `customizable && customize()`.
   `ModelSelection.reasoning_effort`/`service_tier` overrides require
   `Driver::supports_reasoning_effort()` (`acp`, `claude`, `codex`, `dsh`,
-  `omp-structured-shot`) or `Driver::supports_service_tier()` (`codex` only), and
+  `omp-structured-shot`, `pi-rpc`) or `Driver::supports_service_tier()` (`codex` only), and
   `ProfileBindingAdaptation`/`ProfileBindingView` carry
   `supports_model_selection`/`supportsModelSelection`,
   `supports_model_provider`/`supportsModelProvider`,
   `supports_reasoning_effort`/`supportsReasoningEffort` and
   `supports_service_tier`/`supportsServiceTier`; consumers read those flags rather
-  than guessing from driver names. `Session::set_model` is validated by
-  `validate_model_switch` (`INVALID_INPUT` when `model_id` fails
-  `safe_catalog_model_id`, which accepts `/`-containing advertised model IDs as
-  exact identifiers, or when optional `provider`/`reasoning_effort`/`service_tier`
-  fails `safe_catalog_name`)
-  and switches only `acp` and `pi-rpc`; other drivers return `UNSUPPORTED`.
+  than guessing from driver names. `Session::set_model` validates the selection
+  (`INVALID_INPUT` when `model_id` fails `safe_catalog_model_id`, which accepts
+  `/`-containing advertised model IDs as exact identifiers, or when optional
+  `provider`/`reasoning_effort`/`service_tier` fails `safe_catalog_name`) and
+  switches only `acp`, `codex`, and `pi-rpc`; other drivers return `UNSUPPORTED`.
 - **Zero kernel credential handling and caller-environment inheritance.** No
   production spawn calls `env_clear()` or filters names through an allowlist; a
   variable set only in the parent environment reaches every production driver
