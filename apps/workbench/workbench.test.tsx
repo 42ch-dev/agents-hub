@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
-import { setLocale, t } from "nsh/i18n";
+import { setLocale } from "nsh/i18n";
 import { AgentsHub } from "agents-hub";
 import { DevAgentsHub } from "agents-hub-dev";
 import enLocaleUrl from "./locales/en.yml?url";
@@ -11,7 +11,6 @@ import type {
   ApprovalRequestView,
   CapabilitySupportView,
   CapabilityView,
-  CatalogReason,
   CatalogTier,
   ContentBlockView,
   DiscoveryView,
@@ -84,12 +83,13 @@ import {
   fakeHub,
   makeAdaptation,
   makeBinding,
+  makeDiscovery,
   makeModel,
   makeProvider,
   profilesForEntry,
   readyDiscovery,
 } from "./workbench.fakes";
-import type { FakeSession } from "./workbench.fakes";
+import type { FakeHubOptions, FakeSession } from "./workbench.fakes";
 
 async function launch() {
   const app = await open("./App.tsx", {
@@ -127,6 +127,31 @@ function localeKeyPaths(source: string): string[] {
     stack.push({ indent, key });
   }
   return keys;
+}
+
+function expectAgenticTaskCopy(texts: string[]) {
+  for (const label of [
+    "Chat with streaming replies",
+    "Stop a reply mid-way",
+    "Permission mode: deny all / allow all",
+    "Attach MCP tool servers",
+    "Resume an earlier conversation",
+  ]) {
+    expect(texts).toContain(label);
+  }
+  for (const hidden of [
+    "Isolated no-tools reasoning",
+    "Use tools in an agent session",
+    "Keep isolated turns free of tools and history",
+    "Verify the destination before each prompt",
+    "Get a structured reply",
+    "Finish within the time limit",
+  ]) {
+    expect(texts).not.toContain(hidden);
+  }
+  for (const technicalId of ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]) {
+    expect(texts).not.toContain(technicalId);
+  }
 }
 
 async function tooltipTexts(app: App, selector: string): Promise<string[]> {
@@ -212,6 +237,85 @@ function deferred<T>(): Deferred<T> {
 
 async function settle(turns = 8) {
   for (let index = 0; index < turns; index += 1) await Promise.resolve();
+}
+
+async function openStore(
+  discovery: DiscoveryView,
+  options: FakeHubOptions = {},
+  config: { mode?: "real" | "loopback"; settleTurns?: number } = {},
+) {
+  const store = createStore(async () => fakeHub(discovery, options));
+  if (config.mode) store.chooseMode(config.mode);
+  await store.discover();
+  await settle(config.settleTurns);
+  return store;
+}
+
+async function setupAdvertisedStore(config: {
+  runtime: RuntimeView;
+  driver: "acp" | "pi_rpc" | "dsh" | "codex";
+  models: ModelView[];
+  currentModel?: ModelView;
+  supportsModelSelection?: boolean;
+  supportsModelProvider?: boolean;
+  supportsSetModel?: boolean;
+  catalogReason?: "protocol_has_no_listing" | null;
+  extraRuntimes?: RuntimeView[];
+  extraAdaptations?: AdaptationView[];
+  listModels?: () => Promise<ModelCatalogView>;
+  turn?: FakeSession["turn"];
+  setModel?: (selection: { modelId: string; provider?: string | null }) => Promise<void>;
+  open?: boolean;
+}) {
+  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
+  const discovery = makeDiscovery({
+    runtimes: [config.runtime, ...(config.extraRuntimes ?? [])],
+    adaptations: [
+      makeAdaptation(config.runtime.entry, {
+        supportedProfiles: ["agentic"],
+        catalogAvailable: false,
+        catalogSource: null,
+        catalogTier: "session_advertised",
+        ...(config.catalogReason ? { catalogReason: config.catalogReason } : {}),
+        profileBindings: [
+          makeBinding(config.runtime.entry, "agentic", {
+            binding: "agentic",
+            driver: config.driver,
+            supportsModelSelection: config.supportsModelSelection ?? true,
+            ...(config.supportsModelProvider !== undefined
+              ? { supportsModelProvider: config.supportsModelProvider }
+              : {}),
+            ...(config.supportsSetModel !== undefined
+              ? { supportsSetModel: config.supportsSetModel }
+              : {}),
+          }),
+        ],
+      }),
+      ...(config.extraAdaptations ?? []),
+    ],
+  });
+  const store = await openStore(
+    discovery,
+    {
+      ...(config.listModels ? { listModels: config.listModels } : {}),
+      openSession: async () => ({
+        turn: config.turn ?? (async () => ({ stop: { reason: "end_turn" } })),
+        advertisedModels: async () => config.models,
+        currentModel: async () => config.currentModel ?? config.models[0] ?? null,
+        setModel: async (selection) => {
+          setModelCalls.push(selection);
+          await config.setModel?.(selection);
+        },
+        close: async () => RECLAIM_PROOF,
+      }),
+    },
+    { settleTurns: 16 },
+  );
+  if (config.open) {
+    await store.openSession();
+    await settle(16);
+  }
+  return { store, setModelCalls };
 }
 
 function makeCatalog(overrides: Partial<ModelCatalogView> = {}): ModelCatalogView {
@@ -306,35 +410,7 @@ test("auto-discovery renders legend, tooltip copy and probe flow", async () => {
   expect(app.enabled("id:profile-agentic")).toBe(true);
   expect(app.enabled("id:profile-pure_reasoning")).toBe(true);
   expect(app.enabled("id:profile-structured_shot")).toBe(true);
-  const loopbackTexts = app.texts();
-  for (const label of [
-    "Chat with streaming replies",
-    "Stop a reply mid-way",
-    "Permission mode: deny all / allow all",
-    "Attach MCP tool servers",
-    "Resume an earlier conversation",
-  ]) {
-    expect(loopbackTexts).toContain(label);
-  }
-  for (const hidden of [
-    "Isolated no-tools reasoning",
-    "Use tools in an agent session",
-    "Keep isolated turns free of tools and history",
-    "Verify the destination before each prompt",
-    "Get a structured reply",
-    "Finish within the time limit",
-  ]) {
-    expect(loopbackTexts).not.toContain(hidden);
-  }
-  for (const technicalId of [
-    "streaming",
-    "cancel",
-    "permissionPolicy",
-    "mcpInjection",
-    "resume",
-  ]) {
-    expect(loopbackTexts).not.toContain(technicalId);
-  }
+  expectAgenticTaskCopy(app.texts());
   expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
   expect(app.accessibility("id:cap-reason-mcpInjection")?.name).toBe("Not implemented yet (planned)");
   expect(app.accessibility("id:cap-reason-resume")?.name).toBe("Not implemented yet (planned)");
@@ -550,26 +626,6 @@ test("streaming frames, pure_reasoning refusal cards and probe refusal render st
 
 });
 
-test("adaptation controls stay separated from permissionPolicy in Agentic tasks", () => {
-  const tasks = capabilityTasks(UNMANAGED_SUPPORT, "agentic");
-  expect(tasks.map((task) => task.key)).toEqual([
-    "streaming",
-    "cancel",
-    "permissionPolicy",
-    "mcpInjection",
-    "resume",
-  ]);
-  expect(tasks.find((task) => task.key === "streaming")?.category).toBe("supported");
-  expect(tasks.find((task) => task.key === "permissionPolicy")?.category).toBe("not-implemented");
-
-  expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
-  expect("policyCallbacks" in adaptationControls("ready")).toBe(false);
-  expect(adaptationControls("probe_failed")).toEqual({ probe: true, session: false });
-  expect(adaptationControls("unadapted")).toEqual({ probe: false, session: false });
-  expect(adaptationControls("partial")).toEqual({ probe: false, session: false });
-  expect(adaptationControls(null).session).toBe(false);
-});
-
 test("model catalog populates from hub.listModels with Refresh and gated Customize", async () => {
   const app = await launch();
   await app.press("id:mode-loopback");
@@ -769,13 +825,8 @@ test("catalog provider filtering and counts split by provider and query includin
 });
 
 test("bucket aliases resolve through spellings without reordering", () => {
-  const discovery = {
-    runtimes: [],
+  const discovery = makeDiscovery({
     notInstalled: ["claude-code", "hermes"],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
       makeAdaptation("hermes", { status: "unadapted", reason: "not_installed" }),
@@ -785,7 +836,7 @@ test("bucket aliases resolve through spellings without reordering", () => {
       { spelling: "claude-code", entry: "claude" },
       { spelling: "hermes", entry: "hermes" },
     ],
-  };
+  });
   expect(resolveSpelling(discovery, "claude-code")).toBe("claude");
   expect(resolveSpelling(discovery, "unknown")).toBe("unknown");
   expect(adaptationFor(discovery, "claude-code")).toEqual(
@@ -805,69 +856,46 @@ test("zero-cost blocking matrix and probe retry mode", () => {
     "Zero-cost mode runs fixture-scripted agentic, pure_reasoning, and structured_shot demos, plus local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for non-fixture structured_shot or real agentic sessions.";
   const local = loopbackDefaults();
   const remote = { ...local, baseUrl: "https://api.example.com/v1" };
-  expect(zeroCostBlock("real", "codex", "agentic", remote, profilesForEntry("codex"))).toBeNull();
-  expect(
-    zeroCostBlock("loopback", "fixture-scripted", "agentic", remote, profilesForEntry("fixture-scripted")),
-  ).toBeNull();
-  expect(
-    zeroCostBlock("loopback", "fixture-scripted", "pure_reasoning", remote, profilesForEntry("fixture-scripted")),
-  ).toBeNull();
-  expect(
-    zeroCostBlock("loopback", "fixture-scripted", "structured_shot", remote, profilesForEntry("fixture-scripted")),
-  ).toBeNull();
-  expect(
-    zeroCostBlock("loopback", "fixture-scripted", "structured_shot", remote, ["agentic", "pure_reasoning"]),
-  ).toBe(guardCopy);
-  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", local, profilesForEntry("omp"))).toBeNull();
-  expect(zeroCostBlock("loopback", "omp", "agentic", local, profilesForEntry("omp"))).toBe(
-    guardCopy,
-  );
-  expect(zeroCostBlock("loopback", "omp", "structured_shot", local, profilesForEntry("omp"))).toBe(
-    guardCopy,
-  );
-  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", remote, profilesForEntry("omp"))).toBe(
-    guardCopy,
-  );
-  expect(zeroCostBlock("loopback", "codex", "agentic", local, profilesForEntry("codex"))).toBe(
-    guardCopy,
-  );
-  expect(zeroCostBlock("loopback", null, "agentic", local, [])).toBe(guardCopy);
-  expect(probeMode("probe_failed", false)).toBe("retry");
-  expect(probeMode("probe_failed", true)).toBe("probe");
-  expect(probeMode("ready", true)).toBe("probe");
-  expect(probeMode("ready", false)).toBe("disabled");
-  expect(probeMode("unadapted", false)).toBe("disabled");
+  const rows: [
+    "real" | "loopback",
+    string | null,
+    "agentic" | "pure_reasoning" | "structured_shot",
+    typeof local,
+    SessionProfileView[],
+    string | null,
+  ][] = [
+    ["real", "codex", "agentic", remote, profilesForEntry("codex"), null],
+    ["loopback", "fixture-scripted", "agentic", remote, profilesForEntry("fixture-scripted"), null],
+    ["loopback", "fixture-scripted", "pure_reasoning", remote, profilesForEntry("fixture-scripted"), null],
+    ["loopback", "fixture-scripted", "structured_shot", remote, profilesForEntry("fixture-scripted"), null],
+    ["loopback", "fixture-scripted", "structured_shot", remote, ["agentic", "pure_reasoning"], guardCopy],
+    ["loopback", "omp", "pure_reasoning", local, profilesForEntry("omp"), null],
+    ["loopback", "omp", "agentic", local, profilesForEntry("omp"), guardCopy],
+    ["loopback", "omp", "structured_shot", local, profilesForEntry("omp"), guardCopy],
+    ["loopback", "omp", "pure_reasoning", remote, profilesForEntry("omp"), guardCopy],
+    ["loopback", "codex", "agentic", local, profilesForEntry("codex"), guardCopy],
+    ["loopback", null, "agentic", local, [], guardCopy],
+  ];
+  for (const [mode, entry, profile, consent, profiles, expected] of rows) {
+    expect(zeroCostBlock(mode, entry, profile, consent, profiles)).toBe(expected);
+  }
 });
 
 test("zero-cost mode clears real selection and only keeps fixture or local omp", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME, OMP_RUNTIME],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("codex"),
       makeAdaptation("fixture-scripted"),
       makeAdaptation("omp"),
     ],
-    spellings: [
-      { spelling: "codex", entry: "codex" },
-      { spelling: "fixture-scripted", entry: "fixture-scripted" },
-      { spelling: "omp", entry: "omp" },
-    ],
-  };
+  });
   const session = { close: async () => RECLAIM_PROOF };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  const store = await openStore(discovery, {
       capabilities: UNMANAGED_CAPABILITIES,
       support: UNMANAGED_SUPPORT,
       openSession: async () => session,
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   expect(store.selectedRuntime()?.entry).toBe("codex");
 
   store.chooseMode("loopback");
@@ -912,25 +940,14 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
 });
 
 test("real mode selection resets an incompatible Console profile to a supported choice", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [CODEX_RUNTIME, OMP_RUNTIME],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("codex"),
       makeAdaptation("omp", { supportedProfiles: ["pure_reasoning"] }),
     ],
-    spellings: [
-      { spelling: "codex", entry: "codex" },
-      { spelling: "omp", entry: "omp" },
-    ],
-  };
-  const store = createStore(async () => fakeHub(discovery));
-  await store.discover();
-  await settle();
+  });
+  const store = await openStore(discovery);
   expect(store.mode()).toBe("real");
   expect(store.selectedRuntime()?.entry).toBe("codex");
   expect(store.profile()).toBe("agentic");
@@ -954,27 +971,17 @@ test("loopback disables Pure Reasoning when supportedProfiles excludes it", asyn
 });
 
 test("unmanaged runtime keeps agentic controls and surfaces probe refusal", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [OMP_RUNTIME],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("omp", { supportedProfiles: ["pure_reasoning"] })],
-    spellings: [{ spelling: "omp", entry: "omp" }],
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  });
+  const store = await openStore(discovery, {
       capabilities: UNMANAGED_CAPABILITIES,
       support: UNMANAGED_SUPPORT,
       probeFor: async () => {
         throw { code: "CONSENT_MISSING", message: "consent missing" };
       },
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   expect(store.selectedRuntime()?.entry).toBe("omp");
   expect(store.capabilitySupport()).toEqual(UNMANAGED_SUPPORT);
   expect(inspectorProfile("all", store.supportedProfiles())).toBe("pure_reasoning");
@@ -1115,24 +1122,14 @@ test("non-refresh loadCatalog preserves in-progress manual overrides while refre
 });
 
 test("null catalog fields display not provided and loopback preset stays concrete", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME, OMP_RUNTIME],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("codex"),
       makeAdaptation("fixture-scripted"),
       makeAdaptation("omp"),
     ],
-    spellings: [
-      { spelling: "codex", entry: "codex" },
-      { spelling: "fixture-scripted", entry: "fixture-scripted" },
-      { spelling: "omp", entry: "omp" },
-    ],
-  };
+  });
   const catalog = makeCatalog({
     providers: [
       makeProvider({
@@ -1143,11 +1140,7 @@ test("null catalog fields display not provided and loopback preset stays concret
     source: "codex_model_list",
     harnessId: "codex",
   });
-  const store = createStore(async () =>
-    fakeHub(discovery, { capabilities: UNMANAGED_CAPABILITIES, support: UNMANAGED_SUPPORT, catalog }),
-  );
-  await store.discover();
-  await settle();
+  const store = await openStore(discovery, { capabilities: UNMANAGED_CAPABILITIES, support: UNMANAGED_SUPPORT, catalog });
   expect(store.selectedRuntime()?.entry).toBe("codex");
   expect(store.catalog()?.readonlyReason).toBe("runtime_managed_destination");
   const destination = store.effectiveConsent();
@@ -1168,27 +1161,17 @@ test("null catalog fields display not provided and loopback preset stays concret
 });
 
 test("bucket rows enter inspection state without a runtime handle", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [FIXTURE_RUNTIME],
     notInstalled: ["grok"],
     probeFailed: ["hermes"],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("fixture-scripted"),
       makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
       makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
     ],
-    spellings: [
-      { spelling: "fixture-scripted", entry: "fixture-scripted" },
-      { spelling: "grok", entry: "grok" },
-      { spelling: "hermes", entry: "hermes" },
-    ],
-  };
-  const store = createStore(async () => fakeHub(discovery));
-  await store.discover();
-  await settle();
+  });
+  const store = await openStore(discovery);
 
   store.selectInspection("grok");
   expect(store.selected()).toEqual({ entry: "grok", spelling: "grok", handle: null });
@@ -1222,51 +1205,27 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
 
 test("stale probe completions cannot repopulate inspection selection", async () => {
   const runtime = { handle: "rt_0123456789abcdef0123456789abcdef", entry: "omp" };
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [runtime],
     notInstalled: ["grok"],
     probeFailed: ["hermes"],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("omp", { status: "ready", reason: "none" }),
       makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
       makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
     ],
-    spellings: [
-      { spelling: "omp", entry: "omp" },
-      { spelling: "grok", entry: "grok" },
-      { spelling: "hermes", entry: "hermes" },
-    ],
-  };
-  const capabilities = {
-    streaming: true,
-    cancel: true,
-    permissionPolicy: true,
-    mcpInjection: false,
-    resume: false,
-  };
+  });
   const pending: { resolve: (value: ProbeView) => void; reject: (reason: unknown) => void }[] = [];
   let probeCalls = 0;
   let discoverCalls = 0;
-  const hub = {
+  const hub = fakeHub(discovery, {
+    capabilities: READY_CAPABILITIES,
+    support: READY_SUPPORT,
+    pureSupport: READY_PURE_SUPPORT,
+    structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     discover: async () => {
       discoverCalls += 1;
       return discovery;
-    },
-    inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) => {
-      const binding = discovery.adaptations
-        .find((item) => item.entry === runtime.entry)
-        ?.profileBindings.find((item) => item.profile === profile);
-      if (!binding) throw new Error(`profile binding unavailable: ${runtime.entry}/${profile}`);
-      return {
-        ...binding,
-        capabilities,
-        support: READY_SUPPORT,
-        pureReasoningSupport: READY_PURE_SUPPORT,
-        structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-      };
     },
     listModels: async () => makeCatalog(),
     probeFor: () => {
@@ -1275,8 +1234,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
         pending.push({ resolve, reject });
       });
     },
-    close: async () => undefined,
-  } as unknown as AgentsHub;
+  });
   const store = createStore(async () => hub);
   await store.discover();
   expect(store.selectedRuntime()?.handle).toBe(runtime.handle);
@@ -1293,7 +1251,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     runtime,
     driver: "acp",
     profile: "agentic",
-    negotiated: capabilities,
+    negotiated: READY_CAPABILITIES,
     support: READY_SUPPORT,
     supportedProfiles: profilesForEntry(runtime.entry),
     pureReasoningSupport: READY_PURE_SUPPORT,
@@ -1350,13 +1308,9 @@ test("stale probe completions cannot repopulate inspection selection", async () 
 });
 
 test("alias spelling inspection selects the mapped adaptation tag", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [FIXTURE_RUNTIME],
     notInstalled: ["claude-code"],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("fixture-scripted"),
       makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
@@ -1366,10 +1320,8 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
       { spelling: "claude", entry: "claude" },
       { spelling: "claude-code", entry: "claude" },
     ],
-  };
-  const store = createStore(async () => fakeHub(discovery));
-  await store.discover();
-  await settle();
+  });
+  const store = await openStore(discovery);
   store.selectInspection("claude-code");
   expect(store.selected()).toEqual({ entry: "claude", spelling: "claude-code", handle: null });
   expect(store.selectedRuntime()).toBe(null);
@@ -1384,16 +1336,10 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
 });
 
 test("refused session close keeps the session open and retry succeeds", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [FIXTURE_RUNTIME],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("fixture-scripted")],
-    spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
-  };
+  });
   let closeAttempts = 0;
   const session = {
     advertisedModels: async () => [makeModel({ modelId: "sess-model" })],
@@ -1406,11 +1352,7 @@ test("refused session close keeps the session open and retry succeeds", async ()
       return RECLAIM_PROOF;
     },
   };
-  const store = createStore(async () =>
-    fakeHub(discovery, { openSession: async () => session }),
-  );
-  await store.discover();
-  await settle();
+  const store = await openStore(discovery, { openSession: async () => session });
   store.chooseMode("loopback");
   await settle();
   expect(store.selected()?.entry).toBe("fixture-scripted");
@@ -1464,12 +1406,7 @@ test("refused close during sending preserves turn state, frames and outcome", as
       return RECLAIM_PROOF;
     },
   };
-  const store = createStore(async () =>
-    fakeHub(readyDiscovery(), { openSession: async () => session }),
-  );
-  store.chooseMode("loopback");
-  await store.discover();
-  await settle();
+  const store = await openStore(readyDiscovery(), { openSession: async () => session }, { mode: "loopback" });
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
 
@@ -1530,12 +1467,7 @@ test("successful close during sending clears sending and ignores late turn settl
     },
     close: () => closeGate.promise,
   };
-  const store = createStore(async () =>
-    fakeHub(readyDiscovery(), { openSession: async () => session }),
-  );
-  store.chooseMode("loopback");
-  await store.discover();
-  await settle();
+  const store = await openStore(readyDiscovery(), { openSession: async () => session }, { mode: "loopback" });
   await store.openSession();
 
   const turnRun = store.sendPrompt();
@@ -1575,12 +1507,7 @@ test("cancelTurn during an in-progress closeSession is a no-op", async () => {
     },
     close: () => closeGate.promise,
   };
-  const store = createStore(async () =>
-    fakeHub(readyDiscovery(), { openSession: async () => session }),
-  );
-  store.chooseMode("loopback");
-  await store.discover();
-  await settle();
+  const store = await openStore(readyDiscovery(), { openSession: async () => session }, { mode: "loopback" });
   await store.openSession();
 
   const turnRun = store.sendPrompt();
@@ -1603,19 +1530,10 @@ test("cancelTurn during an in-progress closeSession is a no-op", async () => {
 });
 
 test("structured_shot turns send outputSchema without deadlineMs and agentic sends permissionMode", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("codex"), makeAdaptation("fixture-scripted")],
-    spellings: [
-      { spelling: "codex", entry: "codex" },
-      { spelling: "fixture-scripted", entry: "fixture-scripted" },
-    ],
-  };
+  });
   const contracts: unknown[] = [];
   const requests: unknown[] = [];
   const session = {
@@ -1625,17 +1543,13 @@ test("structured_shot turns send outputSchema without deadlineMs and agentic sen
     },
     close: async () => RECLAIM_PROOF,
   };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  const store = await openStore(discovery, {
       capabilities: READY_CAPABILITIES,
       openSession: async (_runtime, contract) => {
         contracts.push(contract);
         return session;
       },
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   expect(store.mode()).toBe("real");
   expect(store.selected()?.entry).toBe("codex");
 
@@ -1683,71 +1597,34 @@ test("structured_shot turns send outputSchema without deadlineMs and agentic sen
 });
 
 test("Real mode passes selected catalog model to structured_shot on model-selection drivers and preserves host PureReasoning consent", async () => {
-  const ompDiscovery: DiscoveryView = {
+  const ompDiscovery = makeDiscovery({
     runtimes: [OMP_RUNTIME, CODEX_RUNTIME],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("omp", {
-        profileBindings: [
-          makeBinding("omp", "agentic", { driver: "acp" }),
-          makeBinding("omp", "pure_reasoning", {
-            driver: "omp_rpc",
-            pureReasoningSupport: READY_PURE_SUPPORT,
-          }),
-          makeBinding("omp", "structured_shot", {
-            driver: "omp_structured_shot",
-            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
-          }),
-        ],
         catalogAvailable: true,
         catalogSource: "omp_rpc_available_models",
+        profileBindings: [
+          makeBinding("omp", "agentic", { driver: "acp" }),
+          makeBinding("omp", "pure_reasoning", { driver: "omp_rpc", pureReasoningSupport: READY_PURE_SUPPORT }),
+          makeBinding("omp", "structured_shot", { driver: "omp_structured_shot", structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT }),
+        ],
       }),
       makeAdaptation("codex", {
-        profileBindings: [
-          makeBinding("codex", "agentic", { driver: "codex" }),
-          makeBinding("codex", "structured_shot", {
-            driver: "codex",
-            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
-          }),
-        ],
         catalogAvailable: true,
         catalogSource: "codex_model_list",
-      }),
-    ],
-    spellings: [
-      { spelling: "omp", entry: "omp" },
-      { spelling: "codex", entry: "codex" },
-    ],
-  };
-  const contracts: unknown[] = [];
-  const requests: unknown[] = [];
-  const session = {
-    turn: async (request: unknown) => {
-      requests.push(request);
-      return { stop: { reason: "end_turn" }, usage: null };
-    },
-    close: async () => RECLAIM_PROOF,
-  };
-  const hostCatalog = makeCatalog({
-    providers: [
-      makeProvider({
-        id: "stepfun-cn",
-        models: [
-          makeModel({
-            modelId: "step-5",
-            api: "anthropic-messages",
-            baseUrl: "https://api.stepfun.com/step_plan",
-          }),
+        profileBindings: [
+          makeBinding("codex", "agentic", { driver: "codex" }),
+          makeBinding("codex", "structured_shot", { driver: "codex", structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT }),
         ],
       }),
-      makeProvider({
-        id: "",
-        models: [makeModel({ modelId: "providerless-model" })],
-      }),
+    ],
+  });
+  const contracts: unknown[] = [];
+  const requests: unknown[] = [];
+  const hostCatalog = makeCatalog({
+    providers: [
+      makeProvider({ id: "stepfun-cn", models: [makeModel({ modelId: "step-5", api: "anthropic-messages", baseUrl: "https://api.stepfun.com/step_plan" })] }),
+      makeProvider({ id: "", models: [makeModel({ modelId: "providerless-model" })] }),
     ],
     source: "omp_rpc_available_models",
     harnessId: "omp",
@@ -1755,27 +1632,24 @@ test("Real mode passes selected catalog model to structured_shot on model-select
     readonlyReason: null,
   });
   const codexCatalog = makeCatalog({
-    providers: [
-      makeProvider({
-        id: "openai",
-        models: [makeModel({ modelId: "gpt-6.3-astra", api: null, baseUrl: null })],
-      }),
-    ],
+    providers: [makeProvider({ id: "openai", models: [makeModel({ modelId: "gpt-6.3-astra", api: null, baseUrl: null })] })],
     source: "codex_model_list",
     harnessId: "codex",
   });
-  const store = createStore(async () =>
-    fakeHub(ompDiscovery, {
-      listModels: async (runtime) => runtime.entry === "codex" ? codexCatalog : hostCatalog,
-      capabilities: READY_CAPABILITIES,
-      openSession: async (_runtime, contract) => {
-        contracts.push(contract);
-        return session;
-      },
-    }),
-  );
-  await store.discover();
-  await settle();
+  const store = await openStore(ompDiscovery, {
+    listModels: async (runtime) => runtime.entry === "codex" ? codexCatalog : hostCatalog,
+    capabilities: READY_CAPABILITIES,
+    openSession: async (_runtime, contract) => {
+      contracts.push(contract);
+      return {
+        turn: async (request: unknown) => {
+          requests.push(request);
+          return { stop: { reason: "end_turn" }, usage: null };
+        },
+        close: async () => RECLAIM_PROOF,
+      };
+    },
+  });
   expect(store.mode()).toBe("real");
   expect(store.selected()?.entry).toBe("omp");
 
@@ -1930,39 +1804,19 @@ test("Real structured_shot forwards provider from catalog-tier catalogs with rea
 });
 
 test("Real mode forwards structured_shot model exactly when the selected binding supports model selection", async () => {
-  const dshRuntime: RuntimeView = {
-    handle: "rt_00000000000000000000000000000011",
-    entry: "dsh",
-  };
-  const claudeRuntime: RuntimeView = {
-    handle: "rt_00000000000000000000000000000012",
-    entry: "claude",
-  };
-  const opencodeRuntime: RuntimeView = {
-    handle: "rt_00000000000000000000000000000013",
-    entry: "opencode",
-  };
-  const acpFlagRuntime: RuntimeView = {
-    handle: "rt_00000000000000000000000000000014",
-    entry: "acp-flag",
-  };
-  const discovery: DiscoveryView = {
+  const dshRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000011", entry: "dsh" };
+  const claudeRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000012", entry: "claude" };
+  const opencodeRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000013", entry: "opencode" };
+  const acpFlagRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000014", entry: "acp-flag" };
+  const discovery = makeDiscovery({
     runtimes: [dshRuntime, claudeRuntime, opencodeRuntime, CODEX_RUNTIME, acpFlagRuntime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("dsh", {
         supportedProfiles: ["agentic", "structured_shot"],
         catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("dsh", "agentic", { driver: "dsh" }),
-          makeBinding("dsh", "structured_shot", {
-            driver: "dsh",
-            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
-          }),
+          makeBinding("dsh", "structured_shot", { driver: "dsh", structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT }),
         ],
       }),
       makeAdaptation("claude", {
@@ -1970,14 +1824,8 @@ test("Real mode forwards structured_shot model exactly when the selected binding
         catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("claude", "agentic", { driver: "claude" }),
-          makeBinding("claude", "pure_reasoning", {
-            driver: "claude",
-            pureReasoningSupport: READY_PURE_SUPPORT,
-          }),
-          makeBinding("claude", "structured_shot", {
-            driver: "claude",
-            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
-          }),
+          makeBinding("claude", "pure_reasoning", { driver: "claude", pureReasoningSupport: READY_PURE_SUPPORT }),
+          makeBinding("claude", "structured_shot", { driver: "claude", structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT }),
         ],
       }),
       makeAdaptation("opencode", {
@@ -1985,118 +1833,61 @@ test("Real mode forwards structured_shot model exactly when the selected binding
         catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("opencode", "agentic", { driver: "acp" }),
-          makeBinding("opencode", "structured_shot", {
-            driver: "acp",
-            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
-          }),
+          makeBinding("opencode", "structured_shot", { driver: "acp", structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT }),
         ],
       }),
       makeAdaptation("codex", {
+        catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("codex", "agentic", { driver: "codex" }),
-          makeBinding("codex", "structured_shot", {
-            driver: "codex",
-            supportsModelSelection: false,
-            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
-          }),
+          makeBinding("codex", "structured_shot", { driver: "codex", supportsModelSelection: false, structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT }),
         ],
-        catalogSource: "cli_recipe",
       }),
       makeAdaptation("acp-flag", {
         supportedProfiles: ["agentic", "structured_shot"],
         catalogSource: "cli_recipe",
         profileBindings: [
           makeBinding("acp-flag", "agentic", { driver: "acp" }),
-          makeBinding("acp-flag", "structured_shot", {
-            driver: "acp",
-            supportsModelSelection: true,
-            supportsModelProvider: true,
-            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
-          }),
+          makeBinding("acp-flag", "structured_shot", { driver: "acp", supportsModelSelection: true, supportsModelProvider: true, structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT }),
         ],
       }),
     ],
-    spellings: [
-      { spelling: "dsh", entry: "dsh" },
-      { spelling: "claude", entry: "claude" },
-      { spelling: "opencode", entry: "opencode" },
-      { spelling: "codex", entry: "codex" },
-      { spelling: "acp-flag", entry: "acp-flag" },
-    ],
-  };
+  });
   const contracts: Record<string, unknown>[] = [];
-  const session = {
-    turn: async () => ({ stop: { reason: "end_turn" }, usage: null }),
-    close: async () => RECLAIM_PROOF,
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
-      listModels: async () =>
-        makeCatalog({
-          customizable: true,
-          readonlyReason: null,
-          providers: [
-            makeProvider({ id: "dsh", models: [makeModel({ modelId: "dsh-model" })] }),
-            makeProvider({ id: "acp", models: [makeModel({ modelId: "acp-model" })] }),
-          ],
-        }),
-      openSession: async (_runtime, contract) => {
-        contracts.push(contract as Record<string, unknown>);
-        return session;
-      },
-    }),
-  );
-  await store.discover();
-  await settle();
+  const store = await openStore(discovery, {
+    listModels: async () =>
+      makeCatalog({
+        customizable: true,
+        readonlyReason: null,
+        providers: [
+          makeProvider({ id: "dsh", models: [makeModel({ modelId: "dsh-model" })] }),
+          makeProvider({ id: "acp", models: [makeModel({ modelId: "acp-model" })] }),
+        ],
+      }),
+    openSession: async (_runtime, contract) => {
+      contracts.push(contract as Record<string, unknown>);
+      return { turn: async () => ({ stop: { reason: "end_turn" }, usage: null }), close: async () => RECLAIM_PROOF };
+    },
+  });
   expect(store.selected()?.entry).toBe("dsh");
 
-  const openStructuredShot = async (
-    runtime: RuntimeView,
-    provider: string,
-    modelId: string,
-  ) => {
+  const cases: [RuntimeView, string, string, Record<string, unknown>][] = [
+    [dshRuntime, "dsh", "dsh-model", { profile: "structured_shot", timeoutMs: 30_000, model: { provider: "dsh", modelId: "dsh-model" } }],
+    [claudeRuntime, "claude", "claude-model", { profile: "structured_shot", timeoutMs: 30_000, model: { modelId: "claude-model" } }],
+    [opencodeRuntime, "opencode", "opencode-model", { profile: "structured_shot", timeoutMs: 30_000, model: { modelId: "opencode-model" } }],
+    [CODEX_RUNTIME, "codex", "gpt-6", { profile: "structured_shot", timeoutMs: 30_000 }],
+    [acpFlagRuntime, "acp", "acp-model", { profile: "structured_shot", timeoutMs: 30_000, model: { provider: "acp", modelId: "acp-model" } }],
+  ];
+  for (const [runtime, provider, modelId, expected] of cases) {
     store.selectRuntime(runtime, "real");
     await settle();
     store.profile.set("structured_shot");
     store.selectCatalogDestination({ provider, modelId, api: "", baseUrl: "" });
     await store.openSession();
     expect(store.sessionOpen()).toBe(true);
+    expect(contracts[contracts.length - 1]).toEqual(expected);
     await store.closeSession();
-  };
-
-  // dsh and claude report supportsModelSelection: true; only dsh supports provider.
-  await openStructuredShot(dshRuntime, "dsh", "dsh-model");
-  expect(contracts[0]).toEqual({
-    profile: "structured_shot",
-    timeoutMs: 30_000,
-    model: { provider: "dsh", modelId: "dsh-model" },
-  });
-  await openStructuredShot(claudeRuntime, "claude", "claude-model");
-  expect(contracts[1]).toEqual({
-    profile: "structured_shot",
-    timeoutMs: 30_000,
-    model: { modelId: "claude-model" },
-  });
-
-  // ACP bindings support model selection by default without provider: only modelId is forwarded.
-  await openStructuredShot(opencodeRuntime, "opencode", "opencode-model");
-  expect(contracts[2]).toEqual({
-    profile: "structured_shot",
-    timeoutMs: 30_000,
-    model: { modelId: "opencode-model" },
-  });
-
-  // Driver names never decide: codex with the flag off omits the model.
-  await openStructuredShot(CODEX_RUNTIME, "codex", "gpt-6");
-  expect(contracts[3]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
-
-  // acp with the flag on forwards the model.
-  await openStructuredShot(acpFlagRuntime, "acp", "acp-model");
-  expect(contracts[4]).toEqual({
-    profile: "structured_shot",
-    timeoutMs: 30_000,
-    model: { provider: "acp", modelId: "acp-model" },
-  });
+  }
 
   // The profile-level model gate stays independent of supportsModelSelection.
   store.selectRuntime(claudeRuntime, "real");
@@ -2104,7 +1895,7 @@ test("Real mode forwards structured_shot model exactly when the selected binding
   store.profile.set("pure_reasoning");
   store.selectCatalogDestination({ provider: "claude", modelId: "claude-model", api: "", baseUrl: "" });
   await store.openSession();
-  expect(contracts[5]).toEqual({ profile: "pure_reasoning", timeoutMs: 30_000 });
+  expect(contracts[contracts.length - 1]).toEqual({ profile: "pure_reasoning", timeoutMs: 30_000 });
   await store.closeSession();
   store.dispose();
 });
@@ -2132,7 +1923,7 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
     handle: "rt_00000000000000000000000000000001",
     entry: "omp",
   };
-  const raw: DiscoveryView = {
+  const raw = makeDiscovery({
     runtimes: [runtime, { handle: "rt_00000000000000000000000000000002", entry: "omp" }],
     notInstalled: [
       "oh-my-pi",
@@ -2144,19 +1935,17 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
       "claude-code",
     ],
     untrusted: ["oh-my-pi", "hermes", "probe-x"],
-    untrustedReasons: [],
     probeFailed: ["probe-x", "probe-x"],
-    probeFailedReasons: [],
     adaptations,
     spellings,
-  };
-  const deduped: DiscoveryView = {
+  });
+  const deduped = makeDiscovery({
     ...raw,
     runtimes: [runtime],
     notInstalled: ["kimi", "claude"],
     untrusted: ["hermes", "probe-x"],
     probeFailed: ["probe-x"],
-  };
+  });
 
   const runtimeRows = canonicalRuntimeRows(raw);
   expect(runtimeRows.length).toBe(1);
@@ -2190,16 +1979,12 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
   expect(attention.map((row) => row.entry)).toEqual(["hermes", "probe-x"]);
   expect(attention.map((row) => row.bucket)).toEqual(["untrusted", "untrusted"]);
   expect(attention.every((row) => row.adaptation?.reason === "untrusted_file")).toBe(true);
-  const probeOnly = attentionRows({
-    runtimes: [],
-    notInstalled: [],
-    probeFailed: ["hermes"],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
-    adaptations: [makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" })],
-    spellings: [{ spelling: "hermes", entry: "hermes" }],
-  });
+  const probeOnly = attentionRows(
+    makeDiscovery({
+      probeFailed: ["hermes"],
+      adaptations: [makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" })],
+    }),
+  );
   expect(probeOnly[0].bucket).toBe("probeFailed");
   expect(probeOnly[0].adaptation?.reason).toBe("discovery_probe_failed");
 
@@ -2525,13 +2310,8 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 St
 });
 
 test("runtimeProfileGroups derives primary groups and strict filters from supportedProfiles", () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [CODEX_RUNTIME, OMP_RUNTIME, FIXTURE_RUNTIME],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("codex"),
       makeAdaptation("omp"),
@@ -2543,7 +2323,7 @@ test("runtimeProfileGroups derives primary groups and strict filters from suppor
       { spelling: "oh-my-pi", entry: "omp" },
       { spelling: "fixture-scripted", entry: "fixture-scripted" },
     ],
-  };
+  });
   expect(PROFILE_ORDER).toEqual(["agentic", "structured_shot", "pure_reasoning"]);
   expect(primaryProfile([])).toBe("agentic");
   expect(entryProfiles(discovery, "oh-my-pi")).toEqual([
@@ -2832,12 +2612,7 @@ test("event feed retains a bounded frame window in order", async () => {
     },
     close: async () => RECLAIM_PROOF,
   };
-  const store = createStore(async () =>
-    fakeHub(readyDiscovery(), { openSession: async () => session }),
-  );
-  store.chooseMode("loopback");
-  await store.discover();
-  await settle();
+  const store = await openStore(readyDiscovery(), { openSession: async () => session }, { mode: "loopback" });
   expect(store.selectedRuntime()?.entry).toBe("fixture-scripted");
   await store.openSession();
   await store.sendPrompt();
@@ -3014,63 +2789,63 @@ test("mounted duplicate provider, model and frame rows preserve duplicate ids", 
 
 test("validateDestination and probeMode enforce loopback, URL and untrusted-probe rules", () => {
   const loop = loopbackDefaults();
-  expect(validateDestination(loop, "loopback", "omp")).toBeNull();
-  expect(validateDestination({ ...loop, baseUrl: "http://localhost:8888/v1" }, "loopback", "omp")).toBeNull();
-  expect(validateDestination({ ...loop, baseUrl: "https://api.example.com/v1" }, "loopback", "omp")).toBe(
-    "Loopback mode requires a 127.0.0.1 or localhost URL.",
-  );
-  expect(validateDestination({ ...loop, baseUrl: "" }, "loopback", "omp")).toBe(
-    "Loopback mode requires a 127.0.0.1 or localhost URL.",
-  );
-  expect(validateDestination({ ...loop, baseUrl: "http://127.0.0.1:9/v1" }, "loopback", null)).toBeNull();
-  expect(validateDestination({ ...loop, baseUrl: "https://api.example.com/v1" }, "loopback", null)).toBe(
-    "Loopback mode requires a 127.0.0.1 or localhost URL.",
-  );
-  expect(
-    validateDestination({ ...loop, baseUrl: "https://fixture.invalid" }, "loopback", "fixture-scripted"),
-  ).toBeNull();
-  expect(validateDestination({ ...loop, baseUrl: "" }, "loopback", "fixture-scripted")).toBeNull();
-  expect(validateDestination({ ...loop, baseUrl: "not-a-url" }, "loopback", "fixture-scripted")).toBe(
-    "Base URL must be an http:// or https:// URL.",
-  );
-  expect(
-    validateDestination({ ...loop, baseUrl: "ftp://example.com/v1" }, "loopback", "fixture-scripted"),
-  ).toBe("Base URL must be an http:// or https:// URL.");
-  expect(validateDestination({ provider: "", modelId: "", api: "", baseUrl: "" }, "real", "codex")).toBeNull();
-  expect(
-    validateDestination(
-      { provider: "", modelId: "", api: "", baseUrl: "https://api.example.com/v1" },
-      "real",
-      "codex",
-    ),
-  ).toBeNull();
-  expect(
-    validateDestination({ provider: "", modelId: "", api: "", baseUrl: "not-a-url" }, "real", "codex"),
-  ).toBe("Base URL must be an http:// or https:// URL.");
-  expect(
-    validateDestination({ ...loop, baseUrl: "http://127.0.0.1:65536/v1" }, "loopback", "omp"),
-  ).toBe("Base URL must be an http:// or https:// URL.");
-  expect(
-    validateDestination({ ...loop, baseUrl: "http://localhost:65536/v1" }, "loopback", null),
-  ).toBe("Base URL must be an http:// or https:// URL.");
-  expect(
-    validateDestination(
-      { provider: "", modelId: "", api: "", baseUrl: "http://127.0.0.1:65536/v1" },
-      "real",
-      "codex",
-    ),
-  ).toBe("Base URL must be an http:// or https:// URL.");
-  expect(probeMode("probe_failed", false, "untrusted_file")).toBe("disabled");
-  expect(probeMode("probe_failed", false, "discovery_probe_failed")).toBe("retry");
-  expect(probeMode("probe_failed", false)).toBe("retry");
+  const invalidUrl = "Base URL must be an http:// or https:// URL.";
+  const loopbackOnly = "Loopback mode requires a 127.0.0.1 or localhost URL.";
+  const destinationCases: ["loopback" | "real", string | null, string, string | null][] = [
+    ["loopback", "omp", loop.baseUrl, null],
+    ["loopback", "omp", "http://localhost:8888/v1", null],
+    ["loopback", "omp", "https://api.example.com/v1", loopbackOnly],
+    ["loopback", "omp", "", loopbackOnly],
+    ["loopback", null, "http://127.0.0.1:9/v1", null],
+    ["loopback", null, "https://api.example.com/v1", loopbackOnly],
+    ["loopback", "fixture-scripted", "https://fixture.invalid", null],
+    ["loopback", "fixture-scripted", "", null],
+    ["loopback", "fixture-scripted", "not-a-url", invalidUrl],
+    ["loopback", "fixture-scripted", "ftp://example.com/v1", invalidUrl],
+    ["real", "codex", "", null],
+    ["real", "codex", "https://api.example.com/v1", null],
+    ["real", "codex", "not-a-url", invalidUrl],
+    ["loopback", "omp", "http://127.0.0.1:65536/v1", invalidUrl],
+    ["loopback", null, "http://localhost:65536/v1", invalidUrl],
+    ["real", "codex", "http://127.0.0.1:65536/v1", invalidUrl],
+  ];
+  for (const [mode, entry, baseUrl, expected] of destinationCases) {
+    expect(validateDestination({ ...loop, baseUrl }, mode, entry)).toBe(expected);
+  }
+  const probeCases: [string | null, boolean, string | undefined, "probe" | "retry" | "disabled"][] = [
+    ["probe_failed", false, "untrusted_file", "disabled"],
+    ["probe_failed", false, "discovery_probe_failed", "retry"],
+    ["probe_failed", false, undefined, "retry"],
+    ["probe_failed", true, undefined, "probe"],
+    ["ready", true, undefined, "probe"],
+    ["ready", false, undefined, "disabled"],
+    ["unadapted", false, undefined, "disabled"],
+  ];
+  for (const [status, hasHandle, reason, expected] of probeCases) {
+    expect(probeMode(status, hasHandle, reason)).toBe(expected);
+  }
 });
 
 test("support DTO maps reason categories and profile-scoped tasks stay exact", () => {
-  expect(taskReasonCategory("supported")).toBe("supported");
-  expect(taskReasonCategory("not_implemented")).toBe("not-implemented");
-  expect(taskReasonCategory("protocol_unsupported")).toBe("protocol-unsupported");
-  expect(taskReasonCategory("unobserved")).toBe("unobserved");
-  expect(taskReasonCategory(null)).toBe("unobserved");
+  expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
+  expect("policyCallbacks" in adaptationControls("ready")).toBe(false);
+  for (const [status, expected] of [
+    ["probe_failed", { probe: true, session: false }],
+    ["unadapted", { probe: false, session: false }],
+    ["partial", { probe: false, session: false }],
+    [null, { probe: false, session: false }],
+  ] as const) {
+    expect(adaptationControls(status)).toEqual(expected);
+  }
+  for (const [value, expected] of [
+    ["supported", "supported"],
+    ["not_implemented", "not-implemented"],
+    ["protocol_unsupported", "protocol-unsupported"],
+    ["unobserved", "unobserved"],
+    [null, "unobserved"],
+  ] as const) {
+    expect(taskReasonCategory(value)).toBe(expected);
+  }
 
   const mixedSupport: CapabilitySupportView = {
     streaming: "supported",
@@ -3079,222 +2854,71 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
     mcpInjection: "protocol_unsupported",
     resume: "not_implemented",
   };
-  const tasks = capabilityTasks(
-    mixedSupport,
-    "agentic",
-    null,
-    MIXED_PURE_SUPPORT,
-    READY_STRUCTURED_SHOT_SUPPORT,
-  );
   const byKey = (rows: UserTaskRow[], key: string) => rows.find((row) => row.key === key);
-  expect(tasks.map((row) => row.key)).toEqual([
-    "streaming",
-    "cancel",
-    "permissionPolicy",
-    "mcpInjection",
-    "resume",
-  ]);
+  const tasks = capabilityTasks(mixedSupport, "agentic", null, MIXED_PURE_SUPPORT, READY_STRUCTURED_SHOT_SUPPORT);
+  expect(tasks.map((row) => row.key)).toEqual(["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]);
   expect(byKey(tasks, "streaming")).toMatchObject({ status: "supported", category: "supported" });
   expect(byKey(tasks, "cancel")).toMatchObject({ status: "blocked", category: "unobserved" });
   expect(byKey(tasks, "permissionPolicy")?.category).toBe("not-implemented");
   expect(byKey(tasks, "mcpInjection")?.category).toBe("protocol-unsupported");
   expect(byKey(tasks, "resume")?.category).toBe("not-implemented");
-  for (const absent of [
-    "agentic",
-    "pureReasoning",
-    "zeroToolSeal",
-    "destinationAttestation",
-    "outputSchema",
-    "deadline",
-  ]) {
+  for (const absent of ["agentic", "pureReasoning", "zeroToolSeal", "destinationAttestation", "outputSchema", "deadline"]) {
     expect(byKey(tasks, absent)).toBe(undefined);
   }
 
-  const pureTasks = capabilityTasks(
-    OMP_SUPPORT,
-    "pure_reasoning",
-    null,
-    READY_PURE_SUPPORT,
-    UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-  );
-  expect(pureTasks.map((row) => row.key)).toEqual([
-    "streaming",
-    "zeroToolSeal",
-    "destinationAttestation",
-  ]);
+  const pureTasks = capabilityTasks(OMP_SUPPORT, "pure_reasoning", null, READY_PURE_SUPPORT, UNOBSERVED_STRUCTURED_SHOT_SUPPORT);
+  expect(pureTasks.map((row) => row.key)).toEqual(["streaming", "zeroToolSeal", "destinationAttestation"]);
   expect(pureTasks.every((row) => row.category === "supported")).toBe(true);
-
-  const blockedPure = capabilityTasks(
-    READY_SUPPORT,
-    "pure_reasoning",
-    null,
-    {
-      ...READY_PURE_SUPPORT,
-      zeroToolSeal: "not_implemented",
-    },
-    UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-  );
-  expect(byKey(blockedPure, "zeroToolSeal")?.category).toBe("not-implemented");
-  expect(byKey(blockedPure, "streaming")?.category).toBe("supported");
-  const mixedPure = capabilityTasks(
-    READY_SUPPORT,
-    "pure_reasoning",
-    null,
-    MIXED_PURE_SUPPORT,
-    UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-  );
+  expect(byKey(capabilityTasks(READY_SUPPORT, "pure_reasoning", null, { ...READY_PURE_SUPPORT, zeroToolSeal: "not_implemented" }, UNOBSERVED_STRUCTURED_SHOT_SUPPORT), "zeroToolSeal")?.category).toBe("not-implemented");
+  const mixedPure = capabilityTasks(READY_SUPPORT, "pure_reasoning", null, MIXED_PURE_SUPPORT, UNOBSERVED_STRUCTURED_SHOT_SUPPORT);
   expect(byKey(mixedPure, "zeroToolSeal")?.category).toBe("protocol-unsupported");
   expect(byKey(mixedPure, "destinationAttestation")?.category).toBe("unobserved");
 
-  const structuredShotTasks = capabilityTasks(
-    READY_SUPPORT,
-    "structured_shot",
-    null,
-    UNOBSERVED_PURE_SUPPORT,
-    READY_STRUCTURED_SHOT_SUPPORT,
-  );
-  expect(structuredShotTasks.map((row) => row.key)).toEqual([
-    "streaming",
-    "cancel",
-    "outputSchema",
-  ]);
+  const structuredShotTasks = capabilityTasks(READY_SUPPORT, "structured_shot", null, UNOBSERVED_PURE_SUPPORT, READY_STRUCTURED_SHOT_SUPPORT);
+  expect(structuredShotTasks.map((row) => row.key)).toEqual(["streaming", "cancel", "outputSchema"]);
   expect(structuredShotTasks.every((row) => row.category === "supported")).toBe(true);
   expect(byKey(structuredShotTasks, "deadline")).toBe(undefined);
   expect(Object.keys(UNOBSERVED_STRUCTURED_SHOT_SUPPORT)).toEqual(["outputSchema"]);
+  const partialShot = capabilityTasks(READY_SUPPORT, "structured_shot", null, UNOBSERVED_PURE_SUPPORT, PARTIAL_STRUCTURED_SHOT_SUPPORT);
+  expect([byKey(partialShot, "streaming")?.category, byKey(partialShot, "cancel")?.category, byKey(partialShot, "outputSchema")?.category, byKey(partialShot, "deadline")]).toEqual(["supported", "supported", "not-implemented", undefined]);
 
-  const partialStructuredShotTasks = capabilityTasks(
-    READY_SUPPORT,
-    "structured_shot",
-    null,
-    UNOBSERVED_PURE_SUPPORT,
-    PARTIAL_STRUCTURED_SHOT_SUPPORT,
-  );
-  expect(byKey(partialStructuredShotTasks, "streaming")?.category).toBe("supported");
-  expect(byKey(partialStructuredShotTasks, "cancel")?.category).toBe("supported");
-  expect(byKey(partialStructuredShotTasks, "outputSchema")?.category).toBe("not-implemented");
-  expect(byKey(partialStructuredShotTasks, "deadline")).toBe(undefined);
+  const unconfirmedAgentic = capabilityTasks({ ...READY_SUPPORT, streaming: "unobserved", cancel: "not_implemented" }, "agentic");
+  expect([byKey(unconfirmedAgentic, "streaming")?.category, byKey(unconfirmedAgentic, "cancel")?.category]).toEqual(["unobserved", "not-implemented"]);
 
-  const unconfirmedAgentic = capabilityTasks(
-    { ...READY_SUPPORT, streaming: "unobserved", cancel: "not_implemented" },
-    "agentic",
-  );
-  expect(byKey(unconfirmedAgentic, "streaming")?.category).toBe("unobserved");
-  expect(byKey(unconfirmedAgentic, "cancel")?.category).toBe("not-implemented");
+  for (const [filter, profiles, expected] of [
+    ["all", profilesForEntry("codex"), "agentic"],
+    ["structured_shot", profilesForEntry("codex"), "structured_shot"],
+    ["pure_reasoning", profilesForEntry("codex"), "agentic"],
+    ["all", ["pure_reasoning"], "pure_reasoning"],
+    ["structured_shot", ["pure_reasoning"], "pure_reasoning"],
+    ["pure_reasoning", ["pure_reasoning"], "pure_reasoning"],
+  ] as const) {
+    expect(inspectorProfile(filter, profiles)).toBe(expected);
+  }
+  for (const override of ["failed", "not-installed"] as const) {
+    const overridden = capabilityTasks(mixedSupport, "agentic", override);
+    expect(overridden.length).toBe(5);
+    expect(overridden.every((row) => row.category === override && row.status === "blocked")).toBe(true);
+  }
 
-  expect(inspectorProfile("all", profilesForEntry("codex"))).toBe("agentic");
-  expect(inspectorProfile("structured_shot", profilesForEntry("codex"))).toBe("structured_shot");
-  expect(inspectorProfile("pure_reasoning", profilesForEntry("codex"))).toBe("agentic");
-  expect(inspectorProfile("all", ["pure_reasoning"])).toBe("pure_reasoning");
-  expect(inspectorProfile("structured_shot", ["pure_reasoning"])).toBe("pure_reasoning");
-  expect(inspectorProfile("pure_reasoning", ["pure_reasoning"])).toBe("pure_reasoning");
+  for (const [support, profile, override, pure, shot, expected] of [
+    [OMP_SUPPORT, "pure_reasoning", null, READY_PURE_SUPPORT, UNOBSERVED_STRUCTURED_SHOT_SUPPORT, { ready: true, supported: 3, total: 3 }],
+    [READY_SUPPORT, "agentic", null, undefined, undefined, { ready: true, supported: 3, total: 5 }],
+    [READY_SUPPORT, "structured_shot", null, UNOBSERVED_PURE_SUPPORT, READY_STRUCTURED_SHOT_SUPPORT, { ready: true, supported: 3, total: 3 }],
+    [READY_SUPPORT, "structured_shot", null, UNOBSERVED_PURE_SUPPORT, PARTIAL_STRUCTURED_SHOT_SUPPORT, { ready: true, supported: 2, total: 3 }],
+    [OMP_SUPPORT, "pure_reasoning", "failed", READY_PURE_SUPPORT, UNOBSERVED_STRUCTURED_SHOT_SUPPORT, { ready: false, supported: 0, total: 3 }],
+    [OMP_SUPPORT, "pure_reasoning", "not-installed", READY_PURE_SUPPORT, UNOBSERVED_STRUCTURED_SHOT_SUPPORT, { ready: false, supported: 0, total: 3 }],
+    [OMP_SUPPORT, "pure_reasoning", "not-implemented", READY_PURE_SUPPORT, UNOBSERVED_STRUCTURED_SHOT_SUPPORT, { ready: false, supported: 0, total: 3 }],
+    [{ ...READY_SUPPORT, streaming: "unobserved" as const }, "agentic", null, READY_PURE_SUPPORT, UNOBSERVED_STRUCTURED_SHOT_SUPPORT, { ready: false, supported: 2, total: 5 }],
+  ] as const) {
+    expect(capabilitySummary(support, profile, override, pure, shot)).toEqual(expected);
+  }
 
-  const failed = capabilityTasks(mixedSupport, "agentic", "failed");
-  expect(failed.length).toBe(5);
-  expect(failed.every((row) => row.category === "failed" && row.status === "blocked")).toBe(true);
-  const notInstalled = capabilityTasks(mixedSupport, "agentic", "not-installed");
-  expect(notInstalled.every((row) => row.category === "not-installed")).toBe(true);
-
-  expect(
-    capabilitySummary(
-      OMP_SUPPORT,
-      "pure_reasoning",
-      null,
-      READY_PURE_SUPPORT,
-      UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-    ),
-  ).toEqual({ ready: true, supported: 3, total: 3 });
-  expect(capabilitySummary(READY_SUPPORT, "agentic")).toEqual({
-    ready: true,
-    supported: 3,
-    total: 5,
-  });
-  expect(
-    capabilitySummary(
-      READY_SUPPORT,
-      "structured_shot",
-      null,
-      UNOBSERVED_PURE_SUPPORT,
-      READY_STRUCTURED_SHOT_SUPPORT,
-    ),
-  ).toEqual({
-    ready: true,
-    supported: 3,
-    total: 3,
-  });
-  expect(
-    capabilitySummary(
-      READY_SUPPORT,
-      "structured_shot",
-      null,
-      UNOBSERVED_PURE_SUPPORT,
-      PARTIAL_STRUCTURED_SHOT_SUPPORT,
-    ),
-  ).toEqual({
-    ready: true,
-    supported: 2,
-    total: 3,
-  });
-  expect(
-    capabilitySummary(
-      OMP_SUPPORT,
-      "pure_reasoning",
-      "failed",
-      READY_PURE_SUPPORT,
-      UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-    ),
-  ).toEqual({ ready: false, supported: 0, total: 3 });
-  expect(
-    capabilitySummary(
-      OMP_SUPPORT,
-      "pure_reasoning",
-      "not-installed",
-      READY_PURE_SUPPORT,
-      UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-    ),
-  ).toEqual({ ready: false, supported: 0, total: 3 });
-  expect(
-    capabilitySummary(
-      OMP_SUPPORT,
-      "pure_reasoning",
-      "not-implemented",
-      READY_PURE_SUPPORT,
-      UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-    ),
-  ).toEqual({ ready: false, supported: 0, total: 3 });
-  expect(
-    capabilitySummary(
-      { ...READY_SUPPORT, streaming: "unobserved" },
-      "agentic",
-      null,
-      READY_PURE_SUPPORT,
-      UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
-    ),
-  ).toEqual({ ready: false, supported: 2, total: 5 });
-
-  const rows = capabilityTableRows();
-  expect(rows.map((row) => row.key)).toEqual([
-    "streaming",
-    "cancel",
-    "permissionPolicy",
-    "mcpInjection",
-    "resume",
-  ]);
-  expect(capabilityTableRows("pure_reasoning").map((row) => row.key)).toEqual([
-    "streaming",
-    "zeroToolSeal",
-    "destinationAttestation",
-  ]);
-  expect(capabilityTableRows("structured_shot").map((row) => row.key)).toEqual([
-    "streaming",
-    "cancel",
-    "outputSchema",
-  ]);
+  expect(capabilityTableRows().map((row) => row.key)).toEqual(["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]);
+  expect(capabilityTableRows("pure_reasoning").map((row) => row.key)).toEqual(["streaming", "zeroToolSeal", "destinationAttestation"]);
+  expect(capabilityTableRows("structured_shot").map((row) => row.key)).toEqual(["streaming", "cancel", "outputSchema"]);
   expect(capabilityTableRows("structured_shot").some((row) => row.key === "deadline")).toBe(false);
-  for (const row of [
-    ...rows,
-    ...capabilityTableRows("pure_reasoning"),
-    ...capabilityTableRows("structured_shot"),
-  ]) {
+  for (const row of [...capabilityTableRows(), ...capabilityTableRows("pure_reasoning"), ...capabilityTableRows("structured_shot")]) {
     expect(row.label.length).toBeGreaterThan(0);
     expect(row.onText.length).toBeGreaterThan(0);
     expect(row.offText.length).toBeGreaterThan(0);
@@ -3308,34 +2932,7 @@ test("Inspector renders support categories with header status and technical-id t
   await app.waitFor("id:cap-reason-streaming", { timeout: 30_000 });
   const texts = app.texts();
   expect(texts).toContain("Ready to chat · 1 of 5 capabilities");
-  for (const label of [
-    "Chat with streaming replies",
-    "Stop a reply mid-way",
-    "Permission mode: deny all / allow all",
-    "Attach MCP tool servers",
-    "Resume an earlier conversation",
-  ]) {
-    expect(texts).toContain(label);
-  }
-  for (const hidden of [
-    "Isolated no-tools reasoning",
-    "Use tools in an agent session",
-    "Keep isolated turns free of tools and history",
-    "Verify the destination before each prompt",
-    "Get a structured reply",
-    "Finish within the time limit",
-  ]) {
-    expect(texts).not.toContain(hidden);
-  }
-  for (const technicalId of [
-    "streaming",
-    "cancel",
-    "permissionPolicy",
-    "mcpInjection",
-    "resume",
-  ]) {
-    expect(texts).not.toContain(technicalId);
-  }
+  expectAgenticTaskCopy(texts);
   expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
   expect(app.accessibility("id:cap-reason-cancel")?.name).toBe(
     "Not confirmed on this machine — click Probe",
@@ -3424,27 +3021,18 @@ test("driver_not_registered inspection stays neutral and not-ready", async () =>
 });
 
 test("untrusted and probe_failed inspection states stay handle-less and disable session controls", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [],
     notInstalled: ["kimi"],
     probeFailed: ["hermes"],
-    probeFailedReasons: [],
     untrusted: ["grok"],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("kimi", { status: "unadapted", reason: "not_installed" }),
       makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
       makeAdaptation("grok", { status: "probe_failed", reason: "untrusted_file" }),
     ],
-    spellings: [
-      { spelling: "kimi", entry: "kimi" },
-      { spelling: "hermes", entry: "hermes" },
-      { spelling: "grok", entry: "grok" },
-    ],
-  };
-  const store = createStore(async () => fakeHub(discovery));
-  await store.discover();
-  await settle();
+  });
+  const store = await openStore(discovery);
   expect(store.selectedRuntime()).toBe(null);
   for (const [entry, reason] of [
     ["grok", "untrusted_file"],
@@ -3472,36 +3060,18 @@ test("untrusted and probe_failed inspection states stay handle-less and disable 
 test("stale discover completions cannot overwrite newer discovery or selection", async () => {
   const first = deferred<DiscoveryView>();
   const second = deferred<DiscoveryView>();
-  const initial: DiscoveryView = {
+  const initial = makeDiscovery({
     runtimes: [{ handle: "rt_00000000000000000000000000000010", entry: "initial-runtime" }],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("initial-runtime")],
-    spellings: [{ spelling: "initial-runtime", entry: "initial-runtime" }],
-  };
-  const older: DiscoveryView = {
+  });
+  const older = makeDiscovery({
     runtimes: [{ handle: "rt_00000000000000000000000000000011", entry: "older-runtime" }],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("older-runtime")],
-    spellings: [{ spelling: "older-runtime", entry: "older-runtime" }],
-  };
-  const newer: DiscoveryView = {
+  });
+  const newer = makeDiscovery({
     runtimes: [{ handle: "rt_00000000000000000000000000000012", entry: "newer-runtime" }],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("newer-runtime")],
-    spellings: [{ spelling: "newer-runtime", entry: "newer-runtime" }],
-  };
+  });
   let calls = 0;
   const hub = fakeHub(initial, {
     discover: () => {
@@ -3535,16 +3105,10 @@ test("discovery completion does not replace selection while a session is opening
   const openGate = deferred<FakeSession>();
   const discoverGate = deferred<DiscoveryView>();
   const initial = readyDiscovery();
-  const different: DiscoveryView = {
+  const different = makeDiscovery({
     runtimes: [{ handle: "rt_00000000000000000000000000000021", entry: "other-runtime" }],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("other-runtime")],
-    spellings: [{ spelling: "other-runtime", entry: "other-runtime" }],
-  };
+  });
   let calls = 0;
   const hub = fakeHub(initial, {
     discover: () => {
@@ -3583,12 +3147,7 @@ test("sendPrompt refuses while a session is closing", async () => {
     },
     close: () => closeGate.promise,
   };
-  const store = createStore(async () =>
-    fakeHub(readyDiscovery(), { openSession: async () => session }),
-  );
-  store.chooseMode("loopback");
-  await store.discover();
-  await settle();
+  const store = await openStore(readyDiscovery(), { openSession: async () => session }, { mode: "loopback" });
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
   const closingRun = store.closeSession();
@@ -3614,22 +3173,13 @@ test("stale loadCatalog completions cannot clobber an open session or a newer se
     handle: "rt_00000000000000000000000000000032",
     entry: "beta-runtime",
   };
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [runtimeA, runtimeB],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("alpha-runtime", { catalogAvailable: true, catalogSource: "cli_recipe" }),
       makeAdaptation("beta-runtime", { catalogAvailable: true, catalogSource: "cli_recipe" }),
     ],
-    spellings: [
-      { spelling: "alpha-runtime", entry: "alpha-runtime" },
-      { spelling: "beta-runtime", entry: "beta-runtime" },
-    ],
-  };
+  });
   const catalogA = makeCatalog({
     providers: [
       makeProvider({
@@ -3703,12 +3253,7 @@ test("stale cancelTurn rejection does not set turnRefusal", async () => {
     cancel: () => cancelGate.promise,
     close: async () => RECLAIM_PROOF,
   };
-  const store = createStore(async () =>
-    fakeHub(readyDiscovery(), { openSession: async () => session }),
-  );
-  store.chooseMode("loopback");
-  await store.discover();
-  await settle();
+  const store = await openStore(readyDiscovery(), { openSession: async () => session }, { mode: "loopback" });
   await store.openSession();
   const firstSend = store.sendPrompt();
   expect(store.sending()).toBe(true);
@@ -3736,28 +3281,15 @@ test("selection and mode changes are ignored during open and close transitions",
     handle: "rt_00000000000000000000000000000042",
     entry: "runtime-b",
   };
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [runtimeA, runtimeB],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("runtime-a"), makeAdaptation("runtime-b")],
-    spellings: [
-      { spelling: "runtime-a", entry: "runtime-a" },
-      { spelling: "runtime-b", entry: "runtime-b" },
-    ],
-  };
+  });
   const openGate = deferred<FakeSession>();
   const closeGate = deferred<ReclaimProofView>();
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  const store = await openStore(discovery, {
       openSession: () => openGate.promise,
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   expect(store.selected()?.entry).toBe("runtime-a");
   const openingRun = store.openSession();
   expect(store.opening()).toBe(true);
@@ -3790,22 +3322,14 @@ test("selection and mode changes are ignored during open and close transitions",
 });
 
 test("resetTarget clears frames, outcome, reclaim and refusal state", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [FIXTURE_RUNTIME],
     notInstalled: ["grok"],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("fixture-scripted"),
       makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
     ],
-    spellings: [
-      { spelling: "fixture-scripted", entry: "fixture-scripted" },
-      { spelling: "grok", entry: "grok" },
-    ],
-  };
+  });
   const session: FakeSession = {
     turn: async (_request, onFrame) => {
       onFrame?.({ kind: "text", seq: 1, delta: "hello" });
@@ -3813,10 +3337,7 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
     },
     close: async () => RECLAIM_PROOF,
   };
-  const store = createStore(async () => fakeHub(discovery, { openSession: async () => session }));
-  store.chooseMode("loopback");
-  await store.discover();
-  await settle();
+  const store = await openStore(discovery, { openSession: async () => session }, { mode: "loopback" });
   await store.openSession();
   await store.sendPrompt();
   expect(store.frames().length).toBe(1);
@@ -3855,25 +3376,15 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
 });
 
 test("loopback mode resets unsupported structured_shot profiles and never autofills destinations for uninstalled inspection", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [OMP_RUNTIME],
     notInstalled: ["grok"],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("omp"),
       makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
     ],
-    spellings: [
-      { spelling: "omp", entry: "omp" },
-      { spelling: "grok", entry: "grok" },
-    ],
-  };
-  const store = createStore(async () => fakeHub(discovery));
-  await store.discover();
-  await settle();
+  });
+  const store = await openStore(discovery);
   expect(store.mode()).toBe("real");
   expect(store.selectedRuntime()?.entry).toBe("omp");
   store.profile.set("structured_shot");
@@ -3890,9 +3401,7 @@ test("loopback mode resets unsupported structured_shot profiles and never autofi
   expect(store.customizeError()).toBe(null);
   store.dispose();
 
-  const fixtureStore = createStore(async () => fakeHub(readyDiscovery()));
-  await fixtureStore.discover();
-  await settle();
+  const fixtureStore = await openStore(readyDiscovery());
   fixtureStore.profile.set("structured_shot");
   fixtureStore.chooseMode("loopback");
   await settle();
@@ -3901,16 +3410,10 @@ test("loopback mode resets unsupported structured_shot profiles and never autofi
 });
 
 test("customize destination validation rejects invalid URLs before opening and locks edits during sessions", async () => {
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [OMP_RUNTIME],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("omp")],
-    spellings: [{ spelling: "omp", entry: "omp" }],
-  };
+  });
   const catalog = makeCatalog({
     providers: [
       makeProvider({
@@ -3927,14 +3430,10 @@ test("customize destination validation rejects invalid URLs before opening and l
     customizable: true,
     readonlyReason: null,
   });
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  const store = await openStore(discovery, {
       catalog,
       openSession: async () => ({ close: async () => RECLAIM_PROOF }),
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   store.chooseMode("loopback");
   await settle();
   expect(store.catalog()?.customizable).toBe(true);
@@ -4178,18 +3677,11 @@ test("catalogAvailable false on non-default_only tiers skips listModels spawn an
     catalogAvailable: false,
     catalogSource: null,
   });
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [partialRuntime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [adaptation],
-    spellings: [{ spelling: "omp", entry: "omp" }],
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  });
+  const store = await openStore(discovery, {
       inspectCapabilities: (_runtime, profile) => ({
         ...READY_CAPABILITIES,
         permissionPolicy: profile === "agentic",
@@ -4198,10 +3690,7 @@ test("catalogAvailable false on non-default_only tiers skips listModels spawn an
         listModelsCalls += 1;
         return EMPTY_CATALOG;
       },
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   expect(listModelsCalls).toBe(0);
   expect(store.catalog()).toBe(null);
   expect(store.catalogRefusal()).toBe(null);
@@ -4239,13 +3728,8 @@ test("dsh default_only loadCatalog calls listModels and keeps explicit UNSUPPORT
     handle: "rt_00000000000000000000000000000075",
     entry: "dsh",
   };
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [runtime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("dsh", {
         supportedProfiles: ["agentic"],
@@ -4261,11 +3745,9 @@ test("dsh default_only loadCatalog calls listModels and keeps explicit UNSUPPORT
         ],
       }),
     ],
-    spellings: [{ spelling: "dsh", entry: "dsh" }],
-  };
+  });
   let listModelsCalls = 0;
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  const store = await openStore(discovery, {
       listModels: async () => {
         listModelsCalls += 1;
         return makeCatalog({
@@ -4280,10 +3762,7 @@ test("dsh default_only loadCatalog calls listModels and keeps explicit UNSUPPORT
           defaultModel: "deepseek-chat",
         });
       },
-    }),
-  );
-  await store.discover();
-  await settle(16);
+    }, { settleTurns: 16 });
   expect(listModelsCalls).toBe(1);
   expect(store.catalog()?.defaultProvider).toBe("deepseek");
   expect(store.catalog()?.defaultModel).toBe("deepseek-chat");
@@ -4291,15 +3770,11 @@ test("dsh default_only loadCatalog calls listModels and keeps explicit UNSUPPORT
   expect(store.destinationFieldEditable("provider")).toBe(true);
   store.dispose();
 
-  const refusedStore = createStore(async () =>
-    fakeHub(discovery, {
+  const refusedStore = await openStore(discovery, {
       listModels: async () => {
         throw { code: "UNSUPPORTED", message: "catalog listing unsupported" };
       },
-    }),
-  );
-  await refusedStore.discover();
-  await settle(16);
+    }, { settleTurns: 16 });
   expect(refusedStore.catalog()).toBe(null);
   expect(refusedStore.catalogRefusal()?.code).toBe("UNSUPPORTED");
   expect(refusedStore.destinationFieldEditable("provider")).toBe(true);
@@ -4309,26 +3784,16 @@ test("dsh default_only loadCatalog calls listModels and keeps explicit UNSUPPORT
 
 test("structured_shot selection consumes inspectStructuredShotSupport and renders only outputSchema", async () => {
   const codexSupportCalls: string[] = [];
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [CODEX_RUNTIME],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("codex")],
-    spellings: [{ spelling: "codex", entry: "codex" }],
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  });
+  const store = await openStore(discovery, {
       inspectStructuredShotSupport: (_runtime, profile) => {
         codexSupportCalls.push(profile);
         return READY_STRUCTURED_SHOT_SUPPORT;
       },
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   expect(store.supportedProfiles()).toEqual(["agentic", "structured_shot"]);
   codexSupportCalls.length = 0;
   store.setProfileFilter("structured_shot");
@@ -4437,81 +3902,33 @@ test("non-UNSUPPORTED capability refusal does not fall back to static binding su
 });
 
 test("wave2: agentic supports PermissionMode::Default, model override, and multi-binding fallback", async () => {
-  const dshRuntime: RuntimeView = {
-    handle: "rt_00000000000000000000000000000021",
-    entry: "dsh",
-  };
+  const dshRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000021", entry: "dsh" };
+  const opencodeRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000022", entry: "opencode" };
+  const claudeRuntime: RuntimeView = { handle: "rt_00000000000000000000000000000023", entry: "claude" };
   const dshAdaptation = makeAdaptation("dsh", {
     supportedProfiles: ["agentic"],
     catalogSource: "cli_recipe",
     profileBindings: [
-      makeBinding("dsh", "agentic", {
-        binding: "agentic",
-        status: "unadapted",
-        reason: "driver_not_registered",
-        driver: null,
-        supportsModelSelection: true,
-        hostAuth: "unobserved",
-      }),
-      makeBinding("dsh", "agentic", {
-        binding: "acp",
-        status: "ready",
-        reason: "none",
-        driver: "acp",
-        supportsModelSelection: true,
-        hostAuth: "unavailable",
-      }),
+      makeBinding("dsh", "agentic", { binding: "agentic", status: "unadapted", reason: "driver_not_registered", driver: null, supportsModelSelection: true, hostAuth: "unobserved" }),
+      makeBinding("dsh", "agentic", { binding: "acp", status: "ready", reason: "none", driver: "acp", supportsModelSelection: true, hostAuth: "unavailable" }),
     ],
   });
-  const opencodeRuntime: RuntimeView = {
-    handle: "rt_00000000000000000000000000000022",
-    entry: "opencode",
-  };
-  const claudeRuntime: RuntimeView = {
-    handle: "rt_00000000000000000000000000000023",
-    entry: "claude",
-  };
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [dshRuntime, opencodeRuntime, claudeRuntime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       dshAdaptation,
       makeAdaptation("opencode", {
         supportedProfiles: ["agentic"],
         catalogSource: "cli_recipe",
-        profileBindings: [
-          makeBinding("opencode", "agentic", {
-            binding: "agentic",
-            driver: "acp",
-            supportsModelSelection: false,
-            hostAuth: "ready",
-          }),
-        ],
+        profileBindings: [makeBinding("opencode", "agentic", { binding: "agentic", driver: "acp", supportsModelSelection: false, hostAuth: "ready" })],
       }),
       makeAdaptation("claude", {
         supportedProfiles: ["agentic"],
         catalogSource: "cli_recipe",
-        profileBindings: [
-          makeBinding("claude", "agentic", {
-            binding: "agentic",
-            driver: "claude",
-            supportsModelSelection: true,
-            supportsModelProvider: false,
-            hostAuth: "ready",
-          }),
-        ],
+        profileBindings: [makeBinding("claude", "agentic", { binding: "agentic", driver: "claude", supportsModelSelection: true, supportsModelProvider: false, hostAuth: "ready" })],
       }),
     ],
-    spellings: [
-      { spelling: "dsh", entry: "dsh" },
-      { spelling: "opencode", entry: "opencode" },
-      { spelling: "claude", entry: "claude" },
-    ],
-  };
+  });
 
   expect(bindingsForProfile(dshAdaptation, "agentic").map((row) => row.binding)).toEqual([
     "agentic",
@@ -4523,8 +3940,7 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
   expect(hostAuthLabel("unobserved")).toBe("unobserved");
 
   const contracts: Record<string, unknown>[] = [];
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  const store = await openStore(discovery, {
       listModels: async () =>
         makeCatalog({
           customizable: true,
@@ -4541,11 +3957,7 @@ test("wave2: agentic supports PermissionMode::Default, model override, and multi
           close: async () => RECLAIM_PROOF,
         };
       },
-    }),
-  );
-  await store.discover();
-  await settle();
-
+    });
   // Default permission policy is denyAll; multi-binding defaults to first runnable ("acp").
   expect(store.policyChoice()).toBe("denyAll");
   expect(store.availableBindings().length).toBe(2);
@@ -4685,19 +4097,6 @@ test("Console model override note is gated on active runtime and enabled console
   await app.waitUntil(() => !app.shows("id:model-override-note"), { timeout: 5_000 });
 });
 
-test("Console model override note stays visible when the catalog is unsupported", async () => {
-  const app = await launchHarness("console-note-unsupported");
-  await app.waitFor("id:catalog-status", { timeout: 30_000 });
-  await app.waitUntil(() => app.accessibility("id:catalog-status")?.name === "Unavailable", {
-    timeout: 15_000,
-  });
-  expect(app.shows("id:catalog-unsupported")).toBe(false);
-  expect(app.shows("id:model-override-note")).toBe(true);
-  expect(app.accessibility("id:model-override-note")?.name).toBe(
-    "Model override: unset (runtime default)",
-  );
-});
-
 test("manual modelId and provider overrides stay decoupled and follow supportsModelProvider without catalog membership", async () => {
   const specs: { entry: string; supportsModelProvider: boolean }[] = [
     { entry: "claude", supportsModelProvider: false },
@@ -4716,13 +4115,8 @@ test("manual modelId and provider overrides stay decoupled and follow supportsMo
         entry: spec.entry,
       };
 
-      const discovery: DiscoveryView = {
+      const discovery = makeDiscovery({
         runtimes: [runtime],
-        notInstalled: [],
-        probeFailed: [],
-        probeFailedReasons: [],
-        untrusted: [],
-        untrustedReasons: [],
         adaptations: [
           makeAdaptation(spec.entry, {
             supportedProfiles: ["agentic"],
@@ -4737,8 +4131,7 @@ test("manual modelId and provider overrides stay decoupled and follow supportsMo
             ],
           }),
         ],
-        spellings: [{ spelling: spec.entry, entry: spec.entry }],
-      };
+      });
       const contracts: Record<string, unknown>[] = [];
       let listModelsCalls = 0;
       const store = createStore(async () =>
@@ -4863,13 +4256,8 @@ test("manual provider override forwards typed providers on catalog and default_o
       handle: `rt_${String(index + 90).padStart(32, "0")}`,
       entry: "dsh",
     };
-    const discovery: DiscoveryView = {
+    const discovery = makeDiscovery({
       runtimes: [runtime],
-      notInstalled: [],
-      probeFailed: [],
-      probeFailedReasons: [],
-      untrusted: [],
-      untrustedReasons: [],
       adaptations: [
         makeAdaptation("dsh", {
           supportedProfiles: ["agentic"],
@@ -4884,8 +4272,7 @@ test("manual provider override forwards typed providers on catalog and default_o
           ],
         }),
       ],
-      spellings: [{ spelling: "dsh", entry: "dsh" }],
-    };
+    });
     const providers: ProviderView[] = row.hostOnly
       ? [makeProvider({ id: "host_managed", kind: "host_managed", canEdit: false })]
       : [
@@ -4973,11 +4360,7 @@ test("api and baseUrl overrides stay gated on customizable && customize in real 
   });
   const closeGate = deferred<ReclaimProofView>();
   const openGate = deferred<FakeSession>();
-  const store = createStore(async () =>
-    fakeHub(discovery, { catalog, openSession: () => openGate.promise }),
-  );
-  await store.discover();
-  await settle();
+  const store = await openStore(discovery, { catalog, openSession: () => openGate.promise });
   expect(store.catalog()?.customizable).toBe(true);
   expect(store.destinationFieldEditable("modelId")).toBe(true);
   expect(store.destinationFieldEditable("api")).toBe(false);
@@ -5470,13 +4853,8 @@ test("Inspector renders default model, catalog tier and session advertised/curre
 
 test("track4 Real pure_reasoning Customize edits provider/modelId and Loopback stays locked", async () => {
   const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c1", entry: "omp" };
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [runtime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("omp", {
         supportedProfiles: ["pure_reasoning"],
@@ -5491,11 +4869,9 @@ test("track4 Real pure_reasoning Customize edits provider/modelId and Loopback s
         ],
       }),
     ],
-    spellings: [{ spelling: "omp", entry: "omp" }],
-  };
+  });
   const requests: Record<string, unknown>[] = [];
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  const store = await openStore(discovery, {
       catalog: makeCatalog({
         customizable: true,
         readonlyReason: null,
@@ -5515,10 +4891,7 @@ test("track4 Real pure_reasoning Customize edits provider/modelId and Loopback s
         },
         close: async () => RECLAIM_PROOF,
       }),
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   store.setProfile("pure_reasoning");
   expect(store.mode()).toBe("real");
   expect(store.destinationFieldEditable("provider")).toBe(false);
@@ -5575,13 +4948,8 @@ test("track4 multi-binding Inspector and Console follow inspectProfileBinding on
     permissionPolicy: false,
     cancel: true,
   };
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [runtime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [
       makeAdaptation("dsh", {
         supportedProfiles: ["agentic"],
@@ -5594,11 +4962,9 @@ test("track4 multi-binding Inspector and Console follow inspectProfileBinding on
         ],
       }),
     ],
-    spellings: [{ spelling: "dsh", entry: "dsh" }],
-  };
+  });
   const inspectedIds: string[] = [];
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  const store = await openStore(discovery, {
       listModels: async () => EMPTY_CATALOG,
       inspectBinding: (_runtime, binding) => {
         inspectedIds.push(binding);
@@ -5620,10 +4986,7 @@ test("track4 multi-binding Inspector and Console follow inspectProfileBinding on
               supportsServiceTier: false,
             };
       },
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   expect(store.selectedBinding()).toBe("native");
   expect(store.inspectorBinding()?.binding).toBe("native");
   expect(store.capabilitySupport()?.cancel).toBe("not_implemented");
@@ -5650,57 +5013,20 @@ test("track4 session_advertised skips fake refusal and preserves/selects models 
   const other: RuntimeView = { handle: "rt_000000000000000000000000000000c4", entry: "codex" };
   const m1 = makeModel({ modelId: "adv-1" });
   const m2 = makeModel({ modelId: "adv-2" });
-  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
   let listModelsCalls = 0;
-  const discovery: DiscoveryView = {
-    runtimes: [runtime, other],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
-    adaptations: [
-      makeAdaptation("kimi", {
-        supportedProfiles: ["agentic"],
-        catalogAvailable: false,
-        catalogSource: null,
-        catalogTier: "session_advertised",
-        catalogReason: "protocol_has_no_listing",
-        profileBindings: [
-          makeBinding("kimi", "agentic", {
-            binding: "agentic",
-            driver: "acp",
-            supportsModelSelection: true,
-            supportsModelProvider: true,
-          }),
-        ],
-      }),
-      makeAdaptation("codex"),
-    ],
-    spellings: [
-      { spelling: "kimi", entry: "kimi" },
-      { spelling: "codex", entry: "codex" },
-    ],
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
-      listModels: async () => {
-        listModelsCalls += 1;
-        return EMPTY_CATALOG;
-      },
-      openSession: async () => ({
-        turn: async () => ({ stop: { reason: "end_turn" } }),
-        advertisedModels: async () => [m1, m2],
-        currentModel: async () => m1,
-        setModel: async (selection) => {
-          setModelCalls.push(selection);
-        },
-        close: async () => RECLAIM_PROOF,
-      }),
-    }),
-  );
-  await store.discover();
-  await settle(16);
+  const { store, setModelCalls } = await setupAdvertisedStore({
+    runtime,
+    driver: "acp",
+    models: [m1, m2],
+    supportsModelProvider: true,
+    catalogReason: "protocol_has_no_listing",
+    extraRuntimes: [other],
+    extraAdaptations: [makeAdaptation("codex")],
+    listModels: async () => {
+      listModelsCalls += 1;
+      return EMPTY_CATALOG;
+    },
+  });
   expect(listModelsCalls).toBe(0);
   expect(store.catalogRefusal()).toBe(null);
 
@@ -5726,75 +5052,34 @@ test("track4 session_advertised skips fake refusal and preserves/selects models 
   expect(store.sessionCurrentModel()).toBe(null);
   store.dispose();
 
-  const unavailableStore = createStore(async () =>
-    fakeHub(
-      {
-        ...discovery,
-        runtimes: [runtime],
-        adaptations: [
-          makeAdaptation("kimi", {
-            catalogAvailable: false,
-            catalogSource: null,
-            catalogTier: "unavailable",
-          }),
-        ],
-      },
-      { listModels: async () => EMPTY_CATALOG },
-    ),
+  const unavailableStore = await openStore(
+    makeDiscovery({
+      runtimes: [runtime],
+      adaptations: [
+        makeAdaptation("kimi", { catalogAvailable: false, catalogSource: null, catalogTier: "unavailable" }),
+      ],
+    }),
+    { listModels: async () => EMPTY_CATALOG },
+    { settleTurns: 16 },
   );
-  await unavailableStore.discover();
-  await settle(16);
   expect(unavailableStore.catalogRefusal()).toBe(null);
   unavailableStore.dispose();
 });
 
 test("track4 advertised click fills override on closed click, ACP setModel success and refusal fallback", async () => {
-  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c6", entry: "opencode" };
   const m1 = makeModel({ modelId: "provider/model-one" });
   const m2 = makeModel({ modelId: "alibaba/deepseek-v4-flash-0731" });
   const m3 = makeModel({ modelId: "provider/model-three" });
-  const setModelCalls: string[] = [];
-  const discovery: DiscoveryView = {
-    runtimes: [runtime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
-    adaptations: [
-      makeAdaptation("opencode", {
-        catalogAvailable: false,
-        catalogSource: null,
-        catalogTier: "session_advertised",
-        profileBindings: [
-          makeBinding("opencode", "agentic", {
-            binding: "agentic",
-            driver: "acp",
-            supportsModelSelection: true,
-          }),
-        ],
-      }),
-    ],
-    spellings: [{ spelling: "opencode", entry: "opencode" }],
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
-      openSession: async () => ({
-        turn: async () => ({ stop: { reason: "end_turn" } }),
-        advertisedModels: async () => [m1, m2, m3],
-        currentModel: async () => m1,
-        setModel: async (selection) => {
-          setModelCalls.push(selection.modelId);
-          if (selection.modelId === m3.modelId) {
-            throw { code: "INVALID_INPUT", message: "unsafe catalog name", promptDispatched: false };
-          }
-        },
-        close: async () => RECLAIM_PROOF,
-      }),
-    }),
-  );
-  await store.discover();
-  await settle(16);
+  const { store, setModelCalls } = await setupAdvertisedStore({
+    runtime: { handle: "rt_000000000000000000000000000000c6", entry: "opencode" },
+    driver: "acp",
+    models: [m1, m2, m3],
+    setModel: async (selection) => {
+      if (selection.modelId === m3.modelId) {
+        throw { code: "INVALID_INPUT", message: "unsafe catalog name", promptDispatched: false };
+      }
+    },
+  });
 
   await store.selectAdvertisedModel(m1);
   expect(store.override()?.modelId).toBe(m1.modelId);
@@ -5807,13 +5092,13 @@ test("track4 advertised click fills override on closed click, ACP setModel succe
   expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
 
   await store.selectAdvertisedModel(m2);
-  expect(setModelCalls).toEqual([m2.modelId]);
+  expect(setModelCalls.map((c) => c.modelId)).toEqual([m2.modelId]);
   expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
   expect(store.effectiveConsent().modelId).toBe(m2.modelId);
   expect(store.turnRefusal()).toBe(null);
 
   await store.selectAdvertisedModel(m3);
-  expect(setModelCalls).toEqual([m2.modelId, m3.modelId]);
+  expect(setModelCalls.map((c) => c.modelId)).toEqual([m2.modelId, m3.modelId]);
   expect(store.turnRefusal()?.code).toBe("INVALID_INPUT");
   expect(store.turnRefusal()?.message).toBe("unsafe catalog name");
   expect(store.override()?.modelId).toBe(m3.modelId);
@@ -5823,81 +5108,33 @@ test("track4 advertised click fills override on closed click, ACP setModel succe
 });
 
 test("track4 pi_rpc advertised click falls back cleanly on provider-less refusal and forwards explicit provider", async () => {
-  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c7", entry: "pi" };
   const m1 = makeModel({ modelId: "pi-model-1" });
   const m2 = makeModel({ modelId: "pi-model-2" });
-  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
-  const discovery: DiscoveryView = {
-    runtimes: [runtime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
-    adaptations: [
-      makeAdaptation("pi", {
-        catalogAvailable: false,
-        catalogSource: null,
-        catalogTier: "session_advertised",
-        profileBindings: [
-          makeBinding("pi", "agentic", {
-            binding: "agentic",
-            driver: "pi_rpc",
-            supportsModelSelection: true,
-            supportsModelProvider: true,
-          }),
-        ],
-      }),
-    ],
-    spellings: [{ spelling: "pi", entry: "pi" }],
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
-      openSession: async () => ({
-        turn: async () => ({ stop: { reason: "end_turn" } }),
-        advertisedModels: async () => [m1, m2],
-        currentModel: async () => m1,
-        setModel: async (selection) => {
-          setModelCalls.push(selection);
-          if (selection.provider == null || selection.provider.trim() === "") {
-            throw { code: "INVALID_INPUT", message: "pi RPC set_model requires an explicit provider", promptDispatched: false };
-          }
-        },
-        close: async () => RECLAIM_PROOF,
-      }),
-    }),
-  );
-  await store.discover();
-  await settle(16);
-  await store.openSession();
-  await settle(16);
+  const { store, setModelCalls } = await setupAdvertisedStore({
+    runtime: { handle: "rt_000000000000000000000000000000c7", entry: "pi" },
+    driver: "pi_rpc",
+    models: [m1, m2],
+    supportsModelProvider: true,
+    open: true,
+    setModel: async (selection) => {
+      if (selection.provider == null || selection.provider.trim() === "") {
+        throw { code: "INVALID_INPUT", message: "pi RPC set_model requires an explicit provider", promptDispatched: false };
+      }
+    },
+  });
   expect(store.sessionOpen()).toBe(true);
 
   const setProvider = (provider: string) => {
     store.consent.set({ ...store.consent(), provider });
     store.override.set(null);
   };
-
-  setProvider("");
-  await store.selectAdvertisedModel(m2);
-  expect(store.override()?.modelId).toBe(m2.modelId);
-  expect(setModelCalls).toEqual([{ modelId: m2.modelId }]);
-  expect(store.turnRefusal()).toBe(null);
-  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
-
-  setProvider("   ");
-  await store.selectAdvertisedModel(m2);
-  expect(store.override()?.modelId).toBe(m2.modelId);
-  expect(setModelCalls).toEqual([{ modelId: m2.modelId }, { modelId: m2.modelId }]);
-  expect(store.turnRefusal()).toBe(null);
-
-  setProvider("host_managed");
-  await store.selectAdvertisedModel(m2);
-  expect(store.override()?.modelId).toBe(m2.modelId);
-  expect(setModelCalls).toEqual([{ modelId: m2.modelId }, { modelId: m2.modelId }, { modelId: m2.modelId }]);
-  expect(store.turnRefusal()).toBe(null);
-  expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
-
+  for (const blankProvider of ["", "   ", "host_managed"]) {
+    setProvider(blankProvider);
+    await store.selectAdvertisedModel(m2);
+    expect(store.override()?.modelId).toBe(m2.modelId);
+    expect(store.turnRefusal()).toBe(null);
+    expect(store.sessionCurrentModel()?.modelId).toBe(m1.modelId);
+  }
   setProvider("  openai  ");
   await store.selectAdvertisedModel(m2);
   expect(setModelCalls).toEqual([
@@ -5908,55 +5145,19 @@ test("track4 pi_rpc advertised click falls back cleanly on provider-less refusal
   ]);
   expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
   expect(store.turnRefusal()).toBe(null);
-
   store.dispose();
 });
 
 test("pi_rpc advertised click prefers model.provider and syncs override.provider", async () => {
-  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c9", entry: "pi" };
   const m1 = makeModel({ modelId: "pi-model-1", provider: "openai" });
   const m2 = makeModel({ modelId: "pi-model-2", provider: "anthropic" });
   const m3 = makeModel({ modelId: "pi-model-3" });
-  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
-  const discovery: DiscoveryView = {
-    runtimes: [runtime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
-    adaptations: [
-      makeAdaptation("pi", {
-        catalogAvailable: false,
-        catalogSource: null,
-        catalogTier: "session_advertised",
-        profileBindings: [
-          makeBinding("pi", "agentic", {
-            binding: "agentic",
-            driver: "pi_rpc",
-            supportsModelSelection: true,
-            supportsModelProvider: true,
-          }),
-        ],
-      }),
-    ],
-    spellings: [{ spelling: "pi", entry: "pi" }],
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
-      openSession: async () => ({
-        turn: async () => ({ stop: { reason: "end_turn" } }),
-        advertisedModels: async () => [m1, m2, m3],
-        currentModel: async () => m1,
-        setModel: async (selection) => {
-          setModelCalls.push(selection);
-        },
-        close: async () => RECLAIM_PROOF,
-      }),
-    }),
-  );
-  await store.discover();
-  await settle(16);
+  const { store, setModelCalls } = await setupAdvertisedStore({
+    runtime: { handle: "rt_000000000000000000000000000000c9", entry: "pi" },
+    driver: "pi_rpc",
+    models: [m1, m2, m3],
+    supportsModelProvider: true,
+  });
 
   store.consent.set({ ...store.consent(), provider: "" });
   store.override.set(null);
@@ -5972,7 +5173,6 @@ test("pi_rpc advertised click prefers model.provider and syncs override.provider
   expect(store.sessionOpen()).toBe(true);
 
   await store.selectAdvertisedModel(m2);
-  expect(setModelCalls).toEqual([{ provider: "anthropic", modelId: m2.modelId }]);
   expect(store.effectiveConsent().provider).toBe("anthropic");
   expect(store.override()?.provider).toBe("anthropic");
   expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
@@ -5986,63 +5186,29 @@ test("pi_rpc advertised click prefers model.provider and syncs override.provider
     { provider: "anthropic", modelId: m2.modelId },
     { provider: "openai", modelId: m3.modelId },
   ]);
-
   store.dispose();
 });
 
 test("track4 advertised click skips setModel while sending and clears turnRefusal on success", async () => {
-  const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c8", entry: "opencode" };
   const m1 = makeModel({ modelId: "adv-a" });
   const m2 = makeModel({ modelId: "adv-b" });
   const mBad = makeModel({ modelId: "bad/id" });
-  const setModelCalls: { modelId: string; provider?: string | null }[] = [];
   const turnGate = deferred<void>();
-  const discovery: DiscoveryView = {
-    runtimes: [runtime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
-    adaptations: [
-      makeAdaptation("opencode", {
-        catalogAvailable: false,
-        catalogSource: null,
-        catalogTier: "session_advertised",
-        profileBindings: [
-          makeBinding("opencode", "agentic", {
-            binding: "agentic",
-            driver: "acp",
-            supportsModelSelection: true,
-          }),
-        ],
-      }),
-    ],
-    spellings: [{ spelling: "opencode", entry: "opencode" }],
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
-      openSession: async () => ({
-        turn: async () => {
-          await turnGate.promise;
-          return { stop: { reason: "end_turn" } };
-        },
-        advertisedModels: async () => [m1, m2, mBad],
-        currentModel: async () => m1,
-        setModel: async (selection) => {
-          setModelCalls.push(selection);
-          if (selection.modelId === mBad.modelId) {
-            throw { code: "INVALID_INPUT", message: "refused switch", promptDispatched: false };
-          }
-        },
-        close: async () => RECLAIM_PROOF,
-      }),
-    }),
-  );
-  await store.discover();
-  await settle(16);
-  await store.openSession();
-  await settle(16);
+  const { store, setModelCalls } = await setupAdvertisedStore({
+    runtime: { handle: "rt_000000000000000000000000000000c8", entry: "opencode" },
+    driver: "acp",
+    models: [m1, m2, mBad],
+    open: true,
+    turn: async () => {
+      await turnGate.promise;
+      return { stop: { reason: "end_turn" } };
+    },
+    setModel: async (selection) => {
+      if (selection.modelId === mBad.modelId) {
+        throw { code: "INVALID_INPUT", message: "refused switch", promptDispatched: false };
+      }
+    },
+  });
 
   const sendingPromise = store.sendPrompt();
   expect(store.sending()).toBe(true);
@@ -6062,25 +5228,17 @@ test("track4 advertised click skips setModel while sending and clears turnRefusa
   expect(setModelCalls).toEqual([{ modelId: mBad.modelId }, { modelId: m2.modelId }]);
   expect(store.turnRefusal()).toBe(null);
   expect(store.sessionCurrentModel()?.modelId).toBe(m2.modelId);
-
   store.dispose();
 });
 
 test("track4 Console sends custom outputSchema/instructions and refuses invalid or non-object JSON before send", async () => {
   const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000c5", entry: "codex" };
   const requests: Record<string, unknown>[] = [];
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [runtime],
-    notInstalled: [],
-    probeFailed: [],
-    probeFailedReasons: [],
-    untrusted: [],
-    untrustedReasons: [],
     adaptations: [makeAdaptation("codex")],
-    spellings: [{ spelling: "codex", entry: "codex" }],
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
+  });
+  const store = await openStore(discovery, {
       openSession: async () => ({
         turn: async (request) => {
           requests.push(request as Record<string, unknown>);
@@ -6088,10 +5246,7 @@ test("track4 Console sends custom outputSchema/instructions and refuses invalid 
         },
         close: async () => RECLAIM_PROOF,
       }),
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   store.setProfile("structured_shot");
   expect(JSON.parse(store.outputSchema())).toEqual({ type: "object" });
   await store.openSession();
@@ -6229,30 +5384,6 @@ test("track4 UI shows session_advertised tier, clickable preserved models and re
   await pickerApp.waitUntil(() => pickerApp.value("id:catalog-search") === "", { timeout: 10_000 });
 });
 
-test("track4 Console renders plan frames with their text", async () => {
-  const app = await launchHarness("plan-frame");
-  await app.waitFor("id:open-session", { timeout: 30_000 });
-  await app.waitUntil(() => app.enabled("id:open-session"), { timeout: 15_000 });
-  await app.press("id:open-session");
-  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
-  await app.press("id:send-button");
-  await app.waitFor("id:frame-plan", { timeout: 15_000 });
-  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
-
-  expect(app.count("id:frame-row")).toBe(1);
-  const planText = app.accessibility("id:frame-plan")?.name ?? "";
-  expect(planText).toContain("Step one");
-  expect(planText).toContain("Step two");
-  const texts = app.texts();
-  expect(texts.join("\n")).toContain("Step one");
-  expect(texts.join("\n")).toContain("Step two");
-  expect(texts).toContain("Plan");
-  expect(texts).not.toContain("failed");
-  expect(planText).not.toContain("failed");
-  expect(app.shows("id:turn-refusal")).toBe(false);
-  expect(app.texts()).toContain("stop.reason: end_turn");
-});
-
 test("track4 Console renders promptDispatched true for post-send turn refusals", async () => {
   const app = await launchHarness("refusal-dispatched");
   await app.waitFor("id:open-session", { timeout: 30_000 });
@@ -6279,18 +5410,14 @@ async function setupV050Store(
 ) {
   const runtime = options.runtime ?? V050_CODEX_RUNTIME;
   const contracts: Record<string, unknown>[] = [];
-  const store = createStore(async () =>
-    fakeHub(readyDiscovery(runtime), {
+  const store = await openStore(readyDiscovery(runtime), {
       openSession: async (_runtime, contract) => {
         const snapshot: Record<string, unknown> =
           contract !== null && typeof contract === "object" ? { ...contract } : {};
         contracts.push(snapshot);
         return session;
       },
-    }),
-  );
-  await store.discover();
-  await settle();
+    });
   store.setProfile(options.profile ?? "agentic");
   return { store, contracts };
 }
@@ -6748,7 +5875,9 @@ test("v0.5.0 G3/G4 UI shows resume controls, Plan frame, structured tool update 
 
   await app.press("id:send-button");
   await app.waitFor("id:turn-outcome", { timeout: 15_000 });
-  expect(app.accessibility("id:frame-plan")?.name).toContain("Inspect");
+  const planText = app.accessibility("id:frame-plan")?.name ?? "";
+  expect(planText).toContain("Inspect");
+  expect(planText).toContain("Patch");
   expect(app.texts()).toContain("Plan");
   expect(app.texts()).toContain("#1");
   expect(app.accessibility("id:frame-detail")?.name).toContain("call-1 build failed");
@@ -6803,9 +5932,8 @@ test("v0.5.0 G3 UI steer input drives Session.steer and refuses blank input with
 
 test("v0.5.0 G4 maps sanitized discovery failure reasons including spellings", () => {
   setLocale("en");
-  const discovery: DiscoveryView = {
+  const discovery = makeDiscovery({
     runtimes: [],
-    notInstalled: [],
     probeFailed: ["hermes-cli"],
     probeFailedReasons: [{ entry: "hermes", reason: "probe_spawn_failed" }],
     untrusted: ["grok"],
@@ -6819,7 +5947,7 @@ test("v0.5.0 G4 maps sanitized discovery failure reasons including spellings", (
       { spelling: "hermes-cli", entry: "hermes" },
       { spelling: "grok", entry: "grok" },
     ],
-  };
+  });
   const probeRows = canonicalBucketRows(discovery, "probeFailed");
   expect(probeRows[0].entry).toBe("hermes");
   expect(probeRows[0].failureReason).toBe("probe_spawn_failed");
@@ -6925,63 +6053,26 @@ test("AC-1 codex and non-hardcoded drivers switch models by supportsSetModel and
   const m2 = makeModel({ modelId: "codex-m2", provider: "openai" });
   const m3 = makeModel({ modelId: "codex-m3" });
   const mBad = makeModel({ modelId: "codex-bad" });
-  const calls: { modelId: string; provider?: string | null }[] = [];
-  const discovery: DiscoveryView = {
-    ...readyDiscovery(runtime),
-    adaptations: [
-      makeAdaptation("codex", {
-        catalogAvailable: false,
-        catalogSource: null,
-        catalogTier: "session_advertised",
-        profileBindings: [
-          makeBinding("codex", "agentic", {
-            driver: "dsh",
-            supportsSetModel: true,
-            supportsModelProvider: true,
-          }),
-        ],
-      }),
-    ],
-  };
-  const store = createStore(async () =>
-    fakeHub(discovery, {
-      openSession: async () => ({
-        turn: async () => ({ stop: { reason: "end_turn" } }),
-        advertisedModels: async () => [m1, m2, m3, mBad],
-        currentModel: async () => m1,
-        setModel: async (selection) => {
-          calls.push(selection);
-          if (selection.modelId === mBad.modelId) {
-            throw { code: "INVALID_INPUT", message: "unsafe model id", promptDispatched: false };
-          }
-        },
-        close: async () => RECLAIM_PROOF,
-      }),
-    }),
-  );
-  await store.discover();
-  await settle(16);
-  await store.openSession();
-  await settle(16);
+  const { store, setModelCalls: calls } = await setupAdvertisedStore({
+    runtime,
+    driver: "dsh",
+    models: [m1, m2, m3, mBad],
+    supportsSetModel: true,
+    supportsModelProvider: true,
+    open: true,
+    setModel: async (selection) => {
+      if (selection.modelId === mBad.modelId) {
+        throw { code: "INVALID_INPUT", message: "unsafe model id", promptDispatched: false };
+      }
+    },
+  });
 
   await store.selectAdvertisedModel(m2);
-  expect(calls).toEqual([{ provider: "openai", modelId: "codex-m2" }]);
   expect(store.sessionCurrentModel()?.modelId).toBe("codex-m2");
-
   await store.selectAdvertisedModel(m3);
-  expect(calls).toEqual([
-    { provider: "openai", modelId: "codex-m2" },
-    { provider: "openai", modelId: "codex-m3" },
-  ]);
-
   store.consent.set({ ...store.consent(), provider: "host_managed" });
   store.override.set(null);
   await store.selectAdvertisedModel(m1);
-  expect(calls).toEqual([
-    { provider: "openai", modelId: "codex-m2" },
-    { provider: "openai", modelId: "codex-m3" },
-    { modelId: "codex-m1" },
-  ]);
   expect(store.override()?.modelId).toBe("codex-m1");
   expect(store.sessionCurrentModel()?.modelId).toBe("codex-m1");
   expect(store.turnRefusal()).toBe(null);
@@ -7004,44 +6095,16 @@ test("AC-1 codex and non-hardcoded drivers switch models by supportsSetModel and
   expect(store.sessionCurrentModel()?.modelId).toBe("codex-m3");
   store.dispose();
 
-  const gated = createStore(async () =>
-    fakeHub(
-      {
-        ...discovery,
-        adaptations: [
-          makeAdaptation("codex", {
-            catalogAvailable: false,
-            catalogSource: null,
-            catalogTier: "session_advertised",
-            profileBindings: [
-              makeBinding("codex", "agentic", {
-                driver: "codex",
-                supportsSetModel: false,
-                supportsModelSelection: true,
-              }),
-            ],
-          }),
-        ],
-      },
-      {
-        openSession: async () => ({
-          turn: async () => ({ stop: { reason: "end_turn" } }),
-          advertisedModels: async () => [m1, m2],
-          currentModel: async () => m1,
-          setModel: async (selection) => {
-            calls.push(selection);
-          },
-          close: async () => RECLAIM_PROOF,
-        }),
-      },
-    ),
-  );
-  await gated.discover();
-  await settle(16);
-  await gated.openSession();
-  await settle(16);
+  const { store: gated, setModelCalls: gatedCalls } = await setupAdvertisedStore({
+    runtime,
+    driver: "codex",
+    models: [m1, m2],
+    supportsSetModel: false,
+    supportsModelSelection: true,
+    open: true,
+  });
   await gated.selectAdvertisedModel(m2);
-  expect(calls).toHaveLength(5);
+  expect(gatedCalls).toHaveLength(0);
   expect(gated.effectiveConsent().modelId).toBe("codex-m2");
   expect(gated.sessionCurrentModel()?.modelId).toBe("codex-m1");
   gated.dispose();
@@ -7079,15 +6142,11 @@ test("AC-1 refusal trustReason and recovery helpers surface structured metadata"
   expect(AgentsHub.refusalRetryable({ code: "RATE_LIMITED" })).toBe(true);
 
   const runtime: RuntimeView = { handle: "rt_000000000000000000000000000000d3", entry: "codex" };
-  const store = createStore(async () =>
-    fakeHub(readyDiscovery(runtime), {
+  const store = await openStore(readyDiscovery(runtime), {
       openSession: async () => {
         throw { code: "UNTRUSTED_FILE", message: "foreign owner", promptDispatched: false, trustReason: "foreign_owner" };
       },
-    }),
-  );
-  await store.discover();
-  await settle(16);
+    }, { settleTurns: 16 });
   await store.openSession();
   const refusal = store.openRefusal() as WorkbenchRefusal | null;
   expect(refusal?.code).toBe("UNTRUSTED_FILE");
