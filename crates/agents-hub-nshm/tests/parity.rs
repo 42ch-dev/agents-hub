@@ -2435,6 +2435,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust argument probe for the NSHM unknown refusal parser",
     ),
     (
+        "RefusalTrustProbe",
+        "Rust argument probe for the NSHM unknown trust-reason parser",
+    ),
+    (
         "manifest::*",
         "Rust-only layered manifest types and helpers",
     ),

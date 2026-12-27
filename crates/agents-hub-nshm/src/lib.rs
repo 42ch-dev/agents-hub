@@ -67,10 +67,10 @@ pub use views::{
     DiscoveryView, DriverId, EnvVarView, HostAuthStatus, LeaderExit, McpServerView,
     ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
     ProfileBindingView, ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass,
-    ReclaimProofView, ReclaimReason, RecoveryClass, RefusalCode, RefusalProbe, RefusalView,
-    RunOnceResultView, RuntimeView, SandboxPolicyView, SessionProfileView, SpellingView,
-    StopReason, StopView, StructuredShotSupportView, TreeExit, TrustFailureReason, TurnOutcomeView,
-    TurnRequestView, UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
+    ReclaimProofView, ReclaimReason, RecoveryClass, RefusalCode, RefusalProbe, RefusalTrustProbe,
+    RefusalView, RunOnceResultView, RuntimeView, SandboxPolicyView, SessionProfileView,
+    SpellingView, StopReason, StopView, StructuredShotSupportView, TreeExit, TrustFailureReason,
+    TurnOutcomeView, TurnRequestView, UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -236,7 +236,7 @@ impl AgentsHub {
 
     /// Returns the sanitized trust failure reason for an untrusted-file refusal.
     #[must_use]
-    pub fn refusal_trust_reason(error: RefusalProbe) -> Option<TrustFailureReason> {
+    pub fn refusal_trust_reason(error: RefusalTrustProbe) -> Option<TrustFailureReason> {
         views::refusal_trust_reason(error)
     }
 
