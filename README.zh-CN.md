@@ -18,7 +18,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 下面的示例用纯 Rust 扫描 `PATH`，打开第一个支持 `agentic` profile 的已验证运行时，将一条提示词的输出写入 `Vec<TurnFrame>` sink，并在关闭时获取回收证明。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。
 
-```rust
+```rust,no_run
 use std::time::Duration;
 
 use agents_hub::{AgentsHub, Discovered, SessionOptions, SessionProfile, TurnFrame, TurnRequest};

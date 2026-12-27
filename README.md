@@ -18,7 +18,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 The example below scans your `PATH` in pure Rust, opens the first verified runtime that admits an `agentic` profile, runs one prompt into a `Vec<TurnFrame>` sink, and closes with a reclaim proof. `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`.
 
-```rust
+```rust,no_run
 use std::time::Duration;
 
 use agents_hub::{AgentsHub, Discovered, SessionOptions, SessionProfile, TurnFrame, TurnRequest};

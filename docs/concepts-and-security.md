@@ -68,7 +68,7 @@ passes.
 
 The kernel records host-auth evidence by binding:
 
-- Built-in `omp-rpc` probes report `Ready`. Built-in `dsh`, `acp`, `claude`, `pi-rpc`, and `omp-structured-shot` probes report `Unobserved`.
+- Built-in `omp-rpc`, `dsh`, `acp`, `claude`, `pi-rpc`, and `omp-structured-shot` probes report `Unobserved`.
 - Built-in `codex` probes read `account/read` (`refresh_token: false`): an account present reports `Ready`; no account with `requires_openai_auth` is `Unavailable` and returns a `HOST_AUTH_UNAVAILABLE` refusal (recorded as `Unavailable`); no account without `requires_openai_auth`, or an unsupported `account/read` (`-32601`), reports `Unobserved`. HTTP `401`/`403` (`HttpConnectionFailed` / `ResponseStreamConnectionFailed` with status `401` or `403`) and `unauthorized` error info also map to `HOST_AUTH_UNAVAILABLE`.
 - A probe records the `host_auth` status in its report, and a probe or session-open refusal with code `HOST_AUTH_UNAVAILABLE` records `Unavailable`.
 - A successful `EndTurn` or attestation on a session records `Ready`. A successful `open_session` alone records no auth state.
@@ -190,11 +190,16 @@ Admission rejects unsafe provider strings with `INVALID_INPUT` through
 `safe_catalog_name` (non-empty bounded ASCII token, no surrounding whitespace,
 path separators, `..`, `://`, or credential-like segments), and an unsafe name is
 never rewritten into an alias. `Session::set_model(selection)` switches an open
-session in place: `acp` updates its advertised model config option (rejecting
-`provider` and `service_tier` with `UNSUPPORTED`, requiring an advertised
-thought-level option for `reasoning_effort`, and refusing during an active turn with
-`INVALID_INPUT`), `pi-rpc` forwards `set_model` with an explicit `provider`, and
-other drivers return `UNSUPPORTED`. `Session::advertised_models()` and
+session in place: `acp` updates its advertised model config option (accepting
+`provider` as validated selection metadata without sending it on the wire, rejecting
+`service_tier` with `UNSUPPORTED`, requiring an advertised thought-level option for
+`reasoning_effort`, and refusing during an active turn with `INVALID_INPUT`),
+`codex` stores a mid-session model selection and applies it on the next `turn/start`
+(refusing during an active turn with `INVALID_INPUT`), `pi-rpc` forwards `set_model`
+with an explicit `provider` (`INVALID_INPUT` when missing; applying
+`reasoning_effort` via `set_thinking_level` and rejecting `service_tier` with
+`UNSUPPORTED`), and other drivers return
+`UNSUPPORTED`. `Session::advertised_models()` and
 `Session::current_model()` read open-session model data independently of headless
 `list_models`, and `Session::id()`/`Session::capabilities()` expose the opaque
 `ses_…` handle and measured narrowed capabilities.
@@ -346,7 +351,7 @@ reports real observations from the job's PID list. On Unix, reclaim is
 process-group scoped: a descendant that calls `setsid()` leaves the supervised
 process group and is not observed or signalled by the group-scoped ladder.
 
-- `session.close().await` returns `ReclaimProof` (Native Shell `ReclaimProofView`). Inspect `reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()` instead of assuming cleanup succeeded. `Cleanup` is `Done`, `Failed`, `Skipped`, or `NotNeeded` (`not_needed` when a lazy driver never spawned a process, which still classifies as `Reclaimed`). `class()` returns `Reclaimed`, `Cancelled`, `Timeout`, `DescendantsAlive`, or `Unverified`. Native Shell `FrameView` adds `"plan"` (`seq`, payload-faithful `text` bounded only to the metadata byte limit) and structured `tool_call_update` fields (`status`, `isError`, `exitCode`, `diff`), `Session.id()`/`capabilities()` expose the opaque handle and measured narrowed capabilities, and disposed hub or session calls reject with `HANDLE_CLOSED`.
+- `session.close().await` returns `ReclaimProof` (Native Shell `ReclaimProofView`). Inspect `reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()` instead of assuming cleanup succeeded. `Cleanup` is `Done`, `Failed`, or `NotNeeded` (`not_needed` when a lazy driver never spawned a process, which still classifies as `Reclaimed`). `class()` returns `Reclaimed`, `Cancelled`, `Timeout`, `DescendantsAlive`, or `Unverified`. Native Shell `FrameView` adds `"plan"` (`seq`, payload-faithful `text` bounded only to the metadata byte limit) and structured `tool_call_update` fields (`status`, `isError`, `exitCode`, `diff`), `Session.id()`/`capabilities()` expose the opaque handle and measured narrowed capabilities, and disposed hub or session calls reject with `HANDLE_CLOSED`.
 - A synchronous `Drop` safety net on `ProcessTree` and `TreeGuard` sends `killpg(pgid, SIGKILL)` (or the platform equivalent) when a tree was not reclaimed. It covers early returns, panics, and JavaScript disposal paths, and it never replaces the explicit proof.
 - Every close, cancel, and timeout path evaluates the reclaim proof. If a turn fails and reclaim also fails, both are reported.
 

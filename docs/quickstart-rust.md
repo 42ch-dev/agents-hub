@@ -14,7 +14,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 The snippet below scans your `PATH` in pure Rust, opens the first verified runtime that admits `agentic`, sends one prompt, and closes the session with a reclaim proof.
 
-```rust
+```rust,no_run
 use std::time::Duration;
 use agents_hub::{AgentsHub, Discovered, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
 
@@ -89,21 +89,31 @@ Profile admission resolves the verified host binding for the requested profile, 
 
 Pass an explicit consent destination and a non-blank prompt to `PureReasoning::new`. Plain-text prompts are supported. Whitespace-only prompts return `INVALID_INPUT`, and blank destination fields return `CONSENT_MISSING`. Add `serde_json = "1"` to your dependencies for the `json!` macro.
 
-```rust
-use agents_hub::{Destination, PureReasoning, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
+```rust,no_run
+use agents_hub::{
+    AgentsHub, Destination, PureReasoning, RuntimeHandle, SessionOptions, SessionProfile,
+    TurnFrame, TurnRequest,
+};
 
-let destination = Destination::new("openai", "model-id", "responses", "https://api.example.com/v1");
-let task = PureReasoning::new(destination, "Return a short summary".to_owned(), serde_json::json!({
-    "type": "object",
-    "properties": { "summary": { "type": "string" } },
-    "required": ["summary"]
-}))?;
-let options = SessionOptions::new(cwd).with_profile(SessionProfile::PureReasoning);
-let session = hub.open_session(&runtime, options).await?;
-let mut frames = Vec::<TurnFrame>::new();
-let result = session.turn(TurnRequest::PureReasoning(task), &mut frames).await;
-let proof = session.close().await?;
-println!("stop={:?} reclaim={:?}", result?.stop, proof.class());
+async fn pure_reasoning_example(
+    hub: &AgentsHub,
+    runtime: &RuntimeHandle,
+    cwd: std::path::PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let destination = Destination::new("openai", "model-id", "responses", "https://api.example.com/v1");
+    let task = PureReasoning::new(destination, "Return a short summary".to_owned(), serde_json::json!({
+        "type": "object",
+        "properties": { "summary": { "type": "string" } },
+        "required": ["summary"]
+    }))?;
+    let options = SessionOptions::new(cwd).with_profile(SessionProfile::PureReasoning);
+    let session = hub.open_session(runtime, options).await?;
+    let mut frames = Vec::<TurnFrame>::new();
+    let result = session.turn(TurnRequest::PureReasoning(task), &mut frames).await;
+    let proof = session.close().await?;
+    println!("stop={:?} reclaim={:?}", result?.stop, proof.class());
+    Ok(())
+}
 ```
 
 `base_url` must be non-blank. Before the prompt is written, the 8-step prelude seal verifies zero tools, zero context, and an exact match between your `base_url` and the session's model base URL. A mismatch fails closed with zero prompt writes and zero frames. See [concepts and security](concepts-and-security.md) for the seal contract. `Destination::from_model_info` derives a destination from a catalog entry and requires `base_url` in `scheme://host` form. For caller-supplied pure-reasoning instructions, chain `.with_instructions(Some("Answer concisely".to_owned()))` on `PureReasoning` (mirrored by `TurnRequestView.instructions` in Native Shell): omitted or `None` sends an empty wire string. `agentic` turns reject instructions with `INVALID_INPUT`.
@@ -156,7 +166,7 @@ exact form `model catalog is <tier> (<reason>)` (for example,
 `"model catalog is session_advertised (no_recipe)"`). Non-`UNSUPPORTED` driver or
 CLI failures keep their deterministic refusal codes.
 
-`Session::set_model(selection)` switches an open session in place. The trait default returns `UNSUPPORTED`; `acp` updates its advertised model config option (accepting `provider` as validated selection metadata without sending it on the wire, rejecting `service_tier` with `UNSUPPORTED`, requiring an advertised thought-level option for `reasoning_effort`, and rejecting a switch during an active turn with `INVALID_INPUT`), `codex` stores a mid-session model selection and applies it on the next `turn/start` (rejecting a switch during an active turn with `INVALID_INPUT`), and `pi-rpc` forwards `set_model` with an explicit `provider` (`INVALID_INPUT` when missing; rejects `reasoning_effort`/`service_tier` with `UNSUPPORTED`). `Session::id()` returns an opaque `ses_…` handle, `Session::capabilities()` returns the measured narrowed `Capabilities`, and `Session::resume_token()` returns `Option<String>`. `Session::advertised_models()` and `current_model()` return kernel-sanitized `ModelInfo` values; `set_model` validates `model_id` through `safe_catalog_model_id`, so `/`-containing advertised model IDs such as `"alibaba/deepseek-v4-flash-0731"` or `"openai/gpt-5"` are accepted as exact model identifiers, and validates `provider`, `reasoning_effort`, and `service_tier` through `safe_catalog_name`. `ModelInfo` carries an optional additive `provider` field (`Option<String>`, with builder `.with_provider(Some(provider.to_owned()))`) naming the provider that advertises the model when the runtime reports one: `pi-rpc` populates it on `advertised_models()` and `current_model()`, catalog sanitization clears it to `None` when unsafe or `"host_managed"`, and callers can pass an advertised model's provider back to `set_model` with `ModelSelection::new(model.model_id).with_provider(model.provider)`.
+`Session::set_model(selection)` switches an open session in place. The trait default returns `UNSUPPORTED`; `acp` updates its advertised model config option (accepting `provider` as validated selection metadata without sending it on the wire, rejecting `service_tier` with `UNSUPPORTED`, requiring an advertised thought-level option for `reasoning_effort`, and rejecting a switch during an active turn with `INVALID_INPUT`), `codex` stores a mid-session model selection and applies it on the next `turn/start` (rejecting a switch during an active turn with `INVALID_INPUT`), and `pi-rpc` forwards `set_model` with an explicit `provider` (`INVALID_INPUT` when missing; applies `reasoning_effort` via `set_thinking_level` and rejects `service_tier` with `UNSUPPORTED`). `Session::id()` returns an opaque `ses_…` handle, `Session::capabilities()` returns the measured narrowed `Capabilities`, and `Session::resume_token()` returns `Option<String>`. `Session::advertised_models()` and `current_model()` return kernel-sanitized `ModelInfo` values; `set_model` validates `model_id` through `safe_catalog_model_id`, so `/`-containing advertised model IDs such as `"alibaba/deepseek-v4-flash-0731"` or `"openai/gpt-5"` are accepted as exact model identifiers, and validates `provider`, `reasoning_effort`, and `service_tier` through `safe_catalog_name`. `ModelInfo` carries an optional additive `provider` field (`Option<String>`, with builder `.with_provider(Some(provider.to_owned()))`) naming the provider that advertises the model when the runtime reports one: `pi-rpc` populates it on `advertised_models()` and `current_model()`, catalog sanitization clears it to `None` when unsafe or `"host_managed"`, and callers can pass an advertised model's provider back to `set_model` with `ModelSelection::new(model.model_id).with_provider(model.provider)`.
 
 A returned `ModelCatalog` contains:
 
@@ -170,26 +180,32 @@ Handle `UNSUPPORTED` catalog refusals and `catalog_tier` without blocking sessio
 1. For `CatalogTier::SessionAdvertised` (or message `model catalog is session_advertised (no_recipe)`), open an admitted session and query `session.advertised_models()` and `session.current_model()`.
 2. For manual overrides on an unbound catalog or read-only catalog, check `supports_model_selection()` / the binding row and pass `ModelSelection::new(model_id)` (omitting `provider` for the runtime default provider), or — when `supports_model_provider()` is true — add a typed real provider ID (not restricted to catalog entries, and never `"host_managed"`).
 
-```rust
-use agents_hub::{ModelSelection, Refusal, SessionOptions};
+```rust,no_run
+use agents_hub::{AgentsHub, ModelSelection, Refusal, RuntimeHandle, SessionOptions};
 
-let options = SessionOptions::new(hub.cwd())
-    .with_timeout(Some(std::time::Duration::from_secs(60)))
-    .with_model(Some(ModelSelection::new("my-model"))); // provider omitted -> runtime default
-let session = hub.open_session(&runtime, options).await?;
-let advertised = session.advertised_models().await.unwrap_or_default();
-let current = session.current_model().await.ok().flatten();
-println!("session models={} current={:?}", advertised.len(), current.map(|m| m.model_id));
-// Switch an open session in place (ACP or PiRPC; other drivers return UNSUPPORTED).
-session.set_model(ModelSelection::new("my-model")).await?;
-let _proof = session.close().await?;
+async fn model_selection_example(
+    hub: &AgentsHub,
+    runtime: &RuntimeHandle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let options = SessionOptions::new(hub.cwd())
+        .with_timeout(Some(std::time::Duration::from_secs(60)))
+        .with_model(Some(ModelSelection::new("my-model"))); // provider omitted -> runtime default
+    let session = hub.open_session(runtime, options).await?;
+    let advertised = session.advertised_models().await.unwrap_or_default();
+    let current = session.current_model().await.ok().flatten();
+    println!("session models={} current={:?}", advertised.len(), current.map(|m| m.model_id));
+    // Switch an open session in place (ACP, Codex or PiRPC; other drivers return UNSUPPORTED).
+    session.set_model(ModelSelection::new("my-model")).await?;
+    let _proof = session.close().await?;
 
-if let Err(error) = hub.list_models(&runtime).await {
-    if error.code == Refusal::Unsupported {
-        // error.message is "model catalog is <tier> (<reason>)"; fall back to
-        // session.advertised_models() or a supports_model_selection() override.
-        eprintln!("catalog tier refusal: {}", error.message);
+    if let Err(error) = hub.list_models(runtime).await {
+        if error.code == Refusal::Unsupported {
+            // error.message is "model catalog is <tier> (<reason>)"; fall back to
+            // session.advertised_models() or a supports_model_selection() override.
+            eprintln!("catalog tier refusal: {}", error.message);
+        }
     }
+    Ok(())
 }
 ```
 
@@ -197,18 +213,21 @@ if let Err(error) = hub.list_models(&runtime).await {
 
 `session.turn(&self, request, sink: &mut dyn FrameSink)` pushes ordered frames into any `FrameSink`. The trait requires `Send` but not `Sync` and is implemented for `()`, `Vec<TurnFrame>`, closures `FnMut(TurnFrame) -> Result<(), Refused> + Send`, `Mutex<Vec<TurnFrame>>`, and `Arc<Mutex<Vec<TurnFrame>>>`.
 
-```rust
-use agents_hub::{Refused, TurnFrame};
+```rust,no_run
+use agents_hub::{Refused, Session, TurnFrame, TurnRequest};
 
-let mut count = 0usize;
-let mut sink = |frame: TurnFrame| -> Result<(), Refused> {
-    count += 1;
+async fn frames_example(session: &dyn Session) -> Result<(), Box<dyn std::error::Error>> {
+    let mut count = 0usize;
+    let mut sink = |_frame: TurnFrame| -> Result<(), Refused> {
+        count += 1;
+        Ok(())
+    };
+    let outcome = session
+        .turn(TurnRequest::Agentic { prompt: "Summarize the repository".to_owned() }, &mut sink)
+        .await?;
+    println!("stop={:?} visited={count}", outcome.stop);
     Ok(())
-};
-let outcome = session
-    .turn(TurnRequest::Agentic { prompt: "Summarize the repository".to_owned() }, &mut sink)
-    .await?;
-println!("stop={:?} visited={count}", outcome.stop);
+}
 ```
 
 `TurnFrame` is `#[non_exhaustive]` with `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output, status, is_error, exit_code, diff }`, `Status { message }`, and `Plan { text }` variants. `status` is an optional `ToolCallStatus` (`Pending`, `Running`, `Completed`, `Failed`). Model text and tool payloads pass through faithfully.
@@ -217,7 +236,7 @@ println!("stop={:?} visited={count}", outcome.stop);
 
 ## Cancel and close sessions
 
-Call `session.cancel().await` to request cooperative cancellation of an active turn. Always call `session.close().await` on every exit path and inspect the returned `ReclaimProof` (`reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()`). `Cleanup` has `Done`, `Failed`, `Skipped`, and `NotNeeded`: a lazy driver that never spawned a process (such as an idle `claude`, `omp-rpc`, or `omp-structured-shot` structured-shot session) reports `NotNeeded`, and its proof classifies as `Reclaimed`.
+Call `session.cancel().await` to request cooperative cancellation of an active turn. Always call `session.close().await` on every exit path and inspect the returned `ReclaimProof` (`reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()`). `Cleanup` has `Done`, `Failed`, and `NotNeeded`: a lazy driver that never spawned a process (such as an idle `claude`, `omp-rpc`, or `omp-structured-shot` structured-shot session) reports `NotNeeded`, and its proof classifies as `Reclaimed`.
 
 As a fallback, the kernel's process-tree `Drop` guard sends `killpg(pgid, SIGKILL)` or the platform equivalent if a tree was never reclaimed. That fallback covers early `?` returns and panics, but it does not return a `ReclaimProof`, so do not rely on it as your normal close path.
 
@@ -225,29 +244,35 @@ As a fallback, the kernel's process-tree `Drop` guard sends `killpg(pgid, SIGKIL
 
 Use `.with_resume(Some(token))` and `.with_mcp_servers(servers)` on an `agentic` session to continue a runtime thread and attach MCP tools.
 
-```rust
+```rust,no_run
 use agents_hub::{McpServer, McpTransport, SessionOptions, SessionProfile, validate_mcp_server};
 
-let files = McpServer::new(
-    "files",
-    McpTransport::Stdio {
-        command: "mcp-server-files".to_owned(),
-        args: vec!["--read-only".to_owned()],
-        env_keys: vec!["MCP_WORKSPACE".to_owned()],
-    },
-);
-validate_mcp_server(&files)?;
+fn mcp_example(cwd: std::path::PathBuf) -> Result<SessionOptions, Box<dyn std::error::Error>> {
+    let files = McpServer::new(
+        "files",
+        McpTransport::Stdio {
+            command: "mcp-server-files".to_owned(),
+            args: vec!["--read-only".to_owned()],
+            env_keys: vec!["MCP_WORKSPACE".to_owned()],
+        },
+    );
+    validate_mcp_server(&files)?;
 
-let options = SessionOptions::new(cwd)
-    .with_profile(SessionProfile::Agentic)
-    .with_resume(Some("runtime-session-id".to_owned()))
-    .with_mcp_servers(vec![
-        files,
-        McpServer::new(
-            "docs",
-            McpTransport::Http { url: "http://127.0.0.1:8080/mcp".to_owned() },
-        ),
-    ]);
+    let options = SessionOptions::new(cwd)
+        .with_profile(SessionProfile::Agentic)
+        .with_resume(Some("runtime-session-id".to_owned()))
+        .with_mcp_servers(vec![
+            files,
+            McpServer::new(
+                "docs",
+                McpTransport::Http {
+                    url: "http://127.0.0.1:8080/mcp".to_owned(),
+                    header_env_keys: Vec::new(),
+                },
+            ),
+        ]);
+    Ok(options)
+}
 ```
 
 - `resume` takes 1 to 512 ASCII graphic bytes (`0x21..=0x7e`). It requires `support().resume == CapabilitySupport::Supported`, otherwise admission returns `UNSUPPORTED`. `acp`, `claude`, `codex`, `dsh`, and `pi-rpc` support resume, while `omp-rpc` and `omp-structured-shot` do not.
@@ -265,18 +290,23 @@ let options = SessionOptions::new(cwd)
 
 Register a custom ACP executable at runtime without editing `harnesses.json`.
 
-```rust
+```rust,no_run
 use agents_hub::discovery::ProbeEnv;
-use agents_hub::{AcpAgentSpec, ClientInfo};
+use agents_hub::{AcpAgentSpec, AgentsHub, ClientInfo, RuntimeHandle};
 
-let handle = hub
-    .register_acp_agent(
-        AcpAgentSpec::new("my-agent", "my-agent")
-            .with_argv(vec!["acp".to_owned()])
-            .with_client_info(Some(ClientInfo::new("my-app", "1.0.0"))),
-        &ProbeEnv::current(),
-    )
-    .await?;
+async fn register_acp_agent_example(
+    hub: &AgentsHub,
+) -> Result<RuntimeHandle, Box<dyn std::error::Error>> {
+    let handle = hub
+        .register_acp_agent(
+            AcpAgentSpec::new("my-agent", "my-agent")
+                .with_argv(vec!["acp".to_owned()])
+                .with_client_info(Some(ClientInfo::new("my-app", "1.0.0"))),
+            &ProbeEnv::current(),
+        )
+        .await?;
+    Ok(handle)
+}
 ```
 
 `AcpAgentSpec::new(id, program)` takes a bare program name resolved on the caller `PATH` by pure-Rust discovery or a trust-chain-verified absolute path. It builds one `agentic` profile binding with `Transport::Acp` and returns an opaque `RuntimeHandle`. The child inherits the caller process environment like other driver children.
