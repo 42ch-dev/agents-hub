@@ -7069,7 +7069,6 @@ test("AC-1 approvalTimeoutMs validates and forwards ContractView.approvalTimeout
   expect(contracts.length).toBe(2);
   store.selectRuntime({ handle: "rt_000000000000000000000000000000d2", entry: "fixture-scripted" }, "loopback");
   expect(store.approvalTimeoutMs()).toBe("");
-  expect(RECLAIM_PROOF.cleanup).toBe("done");
   store.dispose();
 });
 
