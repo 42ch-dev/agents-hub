@@ -66,10 +66,10 @@ Opening a session for a profile whose driver feature is disabled returns `UNSUPP
 
 `hub.discover_default()` is shorthand for `hub.discover(&ProbeEnv::current())`. Both scan the merged caller `PATH` in pure Rust with `PathEnrichment` and do not spawn a login shell. Heuristic `PathEnrichment` directories are appended after the caller's `PATH`; explicit `extra_dirs` are prepended before it. On Windows, bare command names resolve through case-insensitive `PATHEXT` extensions (`.exe` first), and `.cmd`/`.bat` programs are invoked through a validated batch path.
 
-- `DiscoveryOptions::new()` is the default pure-Rust scan. Use `.with_login_shell(true)` or `.with_extra_dirs(vec![...])` with `hub.discover_with_options(options).await`; `discover` and `discover_default` keep their existing behavior.
+- `DiscoveryOptions::new()` is the default pure-Rust scan. Use `.with_login_shell(true)` or `.with_extra_dirs(vec![...])` with `hub.discover_with_options(options).await`; `discover` and `discover_default` remain pure-Rust scans without extra directories or a login shell.
 - `PathEnrichment::detect(home, env)` adds home-managed tool directories, Nix profile directories (`~/.nix-profile/bin`, `~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`, `/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS `/etc/paths` plus sorted `/etc/paths.d/*` entries.
 - `ProbeEnv::current()` captures the process uid, `HOME`, `SHELL`, `PATH`, `USER`, `VOLTA_HOME`, `NVM_DIR`, `XDG_STATE_HOME`, `NIX_PROFILES`, `CARGO_HOME`, `PNPM_HOME`, `BUN_INSTALL`, `FNM_DIR`, `MISE_DATA_DIR`, and `ASDF_DATA_DIR`. Build a custom environment with `ProbeEnv::new(shell, home, uid, deadline, env)` and `with_*` builders.
-- `Discovery::builtin_manifest()` returns the embedded schema-v2 `Manifest`. Pass it with `ProbeEnv` and `hub.registry()` to `Discovery::run` for direct manifest scanning. Each `Entry` carries `id`, optional `display_name`, optional `command`, `aliases`, ordered `bindings`, and optional `catalog`; the former dead `probe` field is removed.
+- `Discovery::builtin_manifest()` returns the embedded schema-v2 `Manifest`. Pass it with `ProbeEnv` and `hub.registry()` to `Discovery::run` for direct manifest scanning. Each `Entry` carries `id`, optional `display_name`, optional `command`, `aliases`, ordered `bindings`, and optional `catalog`.
 - `Discovery::run_with_login_shell(&manifest, &env, hub.registry())` is the explicit login-shell opt-in. It runs the user shell under the real `HOME` and probes the caller shell (`zsh`, `bash`, or `fish`, with `/bin/sh` fallback).
 - `Discovered` variants in `report.candidates` are `Verified(RuntimeHandle)`, `NotInstalled`, `ProbeFailed(String)`, and `UntrustedFile(String)`. Only `Verified` values give you an opaque handle that `open_session` accepts. An unissued token returns `UNKNOWN_RUNTIME`.
 
@@ -139,27 +139,23 @@ Per-driver mapping (Codex sandbox pinning, Claude routing, drivers without permi
 ## Set timeouts and models
 
 - `SessionOptions.timeout` is the sole overall turn deadline for hub, Native Shell, and direct `Driver::open` calls. Use `.with_timeout(Some(Duration::from_secs(120)))`. Zero or unrepresentable durations return `INVALID_INPUT`. Any positive `Duration` is accepted with no fixed upper cap. Drivers keep separate protocol-step budgets for handshake, cancel, and close. `StructuredShotTask` has no per-task deadline field.
-- `SessionOptions.sandbox_policy` (`with_sandbox_policy`) takes `SandboxPolicy::{HostDefault, ReadOnly, WorkspaceWrite, FullAccess}`; `HostDefault` leaves host configuration untouched, and drivers map an explicit policy honestly onto native sandbox controls or refuse when they cannot enforce it. `SessionOptions.instructions` (`with_instructions`) and `SessionOptions.max_turns` (`with_max_turns`) are admitted only on `agentic` sessions. `SessionOptions.env` (`with_env`) overlays `(key, value)` environment variables on the inherited caller environment for the session and is admitted on any profile (admission does not restrict `env` to `agentic`; only `AllowAll`, `Interactive`, `instructions`, `max_turns`, `resume`, and `mcp_servers` are agentic-only), with values redacted from `Debug` output and never crossing back through views or refusals. `SessionOptions.approval_handler` (`with_approval_handler`) supplies the `Interactive` approval handler.
-`SessionOptions.model` is `Option<ModelSelection>`: build one with `ModelSelection::new(model_id)` and optional `with_provider`, `with_reasoning_effort`, `with_service_tier`; omitted fields use the runtime default. It is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. Admission requires `supports_model_selection()` (and `supports_model_provider()` for a provider override), with `safe_catalog_name` validation (`INVALID_INPUT` when unsafe) and `UNSUPPORTED` for unsupported overrides. The kernel does not require catalog membership: pass a real provider ID (`ProviderKind::Real`) when you have one, never `"host_managed"`, and omit `provider` for a `host_managed`-only or uncatalogued destination. Provider overrides are independent of `customizable` and `catalog_available`. Full model-selection and `set_model` rules are in [session profiles and support levels](concepts-and-security.md#session-profiles-and-support-levels).
+- `SessionOptions.sandbox_policy` (`with_sandbox_policy`) takes `SandboxPolicy::{HostDefault, ReadOnly, WorkspaceWrite, FullAccess}`; `HostDefault` leaves host configuration untouched, and drivers map an explicit policy honestly onto native sandbox controls or refuse when they cannot enforce it.
+- `SessionOptions.instructions` (`with_instructions`) and `SessionOptions.max_turns` (`with_max_turns`) are admitted only on `agentic` sessions.
+- `SessionOptions.env` (`with_env`) overlays `(key, value)` environment variables on the inherited caller environment for the session and is admitted on any profile (only `AllowAll`, `Interactive`, `instructions`, `max_turns`, `resume`, and `mcp_servers` are agentic-only). Values are redacted from `Debug` output and never cross back through views or refusals.
+- `SessionOptions.approval_handler` (`with_approval_handler`) supplies the `Interactive` approval handler.
+- `SessionOptions.model` is `Option<ModelSelection>`. Build one with `ModelSelection::new(model_id)` and optional `with_provider`, `with_reasoning_effort`, and `with_service_tier`; omitted fields use the runtime default.
+  - Admitted on `agentic` and `structured_shot`; returns `INVALID_INPUT` on `pure_reasoning`.
+  - Requires `supports_model_selection()` (and `supports_model_provider()` for a provider override), with `safe_catalog_name` validation (`INVALID_INPUT` when unsafe) and `UNSUPPORTED` for unsupported overrides.
+  - Catalog membership is not required: pass a real provider ID (`ProviderKind::Real`) when you have one, never `"host_managed"`, and omit `provider` for a `host_managed`-only or uncatalogued destination. Provider overrides are independent of `customizable` and `catalog_available`.
+  - Full model-selection and `set_model` rules are in [session profiles and support levels](concepts-and-security.md#session-profiles-and-support-levels).
 
 ## Read model catalogs and session models
 
-`hub.list_models(&runtime).await` reads the verified host catalog binding, never the
-active execution profile. `agents_hub::classify(&entry, &discovered, &hub)` yields an
-`Adaptation` with `catalog_tier` (`catalog`, `default_only`, `session_advertised`,
-`unavailable`), `catalog_reason`, `catalog_source`, and `catalog_available` (`true`
-only for `Catalog`); `default_only` catalogs such as `dsh` still resolve through
-`list_models` (`default_provider`/`default_model`). Refusals are `Refusal::Unsupported`
-with message `model catalog is <tier> (<reason>)`; on `session_advertised`, query
-`advertised_models()` / `current_model()`, and on an unbound catalog fall back to a
-manual `ModelSelection` when `supports_model_selection()` is true. The full catalog
-and recipe contract is in [supported harnesses](supported-harnesses.md#catalog-recipes-and-availability).
+`hub.list_models(&runtime).await` reads the verified host catalog binding, never the active execution profile.
 
-`Session::set_model(selection)` switches an open session in place (`acp`, `codex`,
-`pi-rpc`; other built-in drivers return `UNSUPPORTED`). `advertised_models()` and
-`current_model()` read open-session models independently of headless `list_models`;
-`ModelInfo.provider` is additive and sanitized. Per-driver `set_model` rules are in
-[session profiles and support levels](concepts-and-security.md#session-profiles-and-support-levels).
+- `agents_hub::classify(&entry, &discovered, &hub)` yields an `Adaptation` with `catalog_tier` (`catalog`, `default_only`, `session_advertised`, `unavailable`), `catalog_reason`, `catalog_source`, and `catalog_available` (`true` only for `Catalog`). `default_only` catalogs such as `dsh` resolve through `list_models` (`default_provider`/`default_model`).
+- Catalog refusals are `Refusal::Unsupported` with message `model catalog is <tier> (<reason>)`. On `session_advertised`, query `advertised_models()` / `current_model()`; on an unbound catalog, fall back to a manual `ModelSelection` when `supports_model_selection()` is true. See [supported harnesses](supported-harnesses.md#catalog-recipes-and-availability) for the full catalog and recipe contract.
+- `Session::set_model(selection)` switches an open session in place on `acp`, `codex`, and `pi-rpc` (other built-in drivers return `UNSUPPORTED`). `advertised_models()` and `current_model()` read open-session models independently of headless `list_models`; `ModelInfo.provider` is additive and sanitized. Per-driver `set_model` rules are in [session profiles and support levels](concepts-and-security.md#session-profiles-and-support-levels).
 
 ```rust,no_run
 use agents_hub::{AgentsHub, ModelSelection, Refusal, RuntimeHandle, SessionOptions};
@@ -211,9 +207,9 @@ async fn frames_example(session: &dyn Session) -> Result<(), Box<dyn std::error:
 }
 ```
 
-`TurnFrame` is `#[non_exhaustive]` with `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output, status, is_error, exit_code, diff }`, `Status { message }`, and `Plan { text }` variants. `status` is an optional `ToolCallStatus` (`Pending`, `Running`, `Completed`, `Failed`). Model text and tool payloads pass through faithfully.
-
-`TurnOutcome` carries `stop` (`EndTurn`, `MaxTurns`, or `Cancelled`) and optional `usage` (`input_tokens`, `output_tokens`, and optional `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `cost_usd`, `context_window_used`, `context_window_size`). Failed turns return `Err(Refused)` and never resolve with a refused stop variant. `Refused` carries `code`, `message`, optional `source`, and `prompt_dispatched` (`true` only when prompt bytes were already written or sent, `false` for preflight/admission/seal/spawn refusals; set or read with `with_prompt_dispatched`). Read `error.code.as_str()` for stable codes such as `HOST_AUTH_UNAVAILABLE`, `HANDLE_CLOSED`, `TIMEOUT`, `UNSUPPORTED`, `INVALID_INPUT`, and `PROTOCOL_ERROR`, plus the actionable upstream codes `RATE_LIMITED`, `QUOTA_EXCEEDED`, `MODEL_NOT_FOUND`, and `CONTEXT_OVERFLOW` classified from a bounded sanitized error summary. `Refusal::ALL` and `Refusal::parse` expose the full vocabulary.
+- **`TurnFrame`** is `#[non_exhaustive]` with `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output, status, is_error, exit_code, diff }`, `Status { message }`, and `Plan { text }` variants. `status` is an optional `ToolCallStatus` (`Pending`, `Running`, `Completed`, `Failed`). Model text and tool payloads pass through faithfully.
+- **`TurnOutcome`** carries `stop` (`EndTurn`, `MaxTurns`, or `Cancelled`) and optional `usage` (`input_tokens`, `output_tokens`, and optional `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `cost_usd`, `context_window_used`, `context_window_size`). Failed turns return `Err(Refused)` and never resolve with a refused stop variant.
+- **`Refused`** carries `code`, `message`, optional `source`, and `prompt_dispatched` (`true` only when prompt bytes were already written or sent; `false` for preflight, admission, seal, and spawn refusals; set or read with `with_prompt_dispatched`). Read `error.code.as_str()` for stable codes such as `HOST_AUTH_UNAVAILABLE`, `HANDLE_CLOSED`, `TIMEOUT`, `UNSUPPORTED`, `INVALID_INPUT`, and `PROTOCOL_ERROR`, plus actionable upstream codes `RATE_LIMITED`, `QUOTA_EXCEEDED`, `MODEL_NOT_FOUND`, and `CONTEXT_OVERFLOW` classified from a bounded sanitized error summary. `Refusal::ALL` and `Refusal::parse` expose the full vocabulary.
 
 ## Cancel and close sessions
 

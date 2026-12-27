@@ -169,84 +169,43 @@ with `UNSUPPORTED`. `PureReasoningSupport` reports both levels `Supported` for
 `StructuredShotSupport` reports `output_schema` as `Supported` for `claude`, `codex`,
 and `omp-structured-shot`, and `ProtocolUnsupported` for every other built-in driver.
 
-`ModelSelection` is also separate from core capabilities. `acp`, `claude`, `codex`,
-`dsh`, `omp-structured-shot`, and `pi-rpc` report `supports_model_selection() == true`,
-while `omp-rpc` reports `false`. A `Some` provider override additionally requires
-`supports_model_provider()`, which `acp`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`
-report. `ModelSelection` also carries optional `reasoning_effort` and `service_tier`
-overrides (`with_reasoning_effort`, `with_service_tier`): `supports_reasoning_effort()`
-is true for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`, while
-`supports_service_tier()` is true for `codex` only; unsupported overrides return
-`UNSUPPORTED`, and values failing `safe_catalog_name` return `INVALID_INPUT`. Both
-flags are exposed on `ProfileBindingAdaptation` and `ProfileBindingView` as
-`supports_reasoning_effort`/`supportsReasoningEffort` and
-`supports_service_tier`/`supportsServiceTier`. Admission requires the target
-binding's `supportsModelProvider` (Rust `supports_model_provider()`) and a
-`safe_catalog_name`-valid provider string; the kernel does not require that
-provider ID to appear in the host catalog, and the driver adjudicates the requested
-model/provider pair. Hosts and clients should pass a real provider ID
-(`ProviderInfo.kind == Real` / `ProviderView.kind == "real"`) when they have one.
-Admission rejects unsafe provider strings with `INVALID_INPUT` through
-`safe_catalog_name` (non-empty bounded ASCII token, no surrounding whitespace,
-path separators, `..`, `://`, or credential-like segments), and an unsafe name is
-never rewritten into an alias. `Session::set_model(selection)` switches an open
-session in place: `acp` updates its advertised model config option (accepting
-`provider` as validated selection metadata without sending it on the wire, rejecting
-`service_tier` with `UNSUPPORTED`, requiring an advertised thought-level option for
-`reasoning_effort`, and refusing during an active turn with `INVALID_INPUT`),
-`codex` stores a mid-session model selection and applies it on the next `turn/start`
-(refusing during an active turn with `INVALID_INPUT`), `pi-rpc` forwards `set_model`
-with an explicit `provider` (`INVALID_INPUT` when missing; applying
-`reasoning_effort` via `set_thinking_level` and rejecting `service_tier` with
-`UNSUPPORTED`), and other drivers return
-`UNSUPPORTED`. `Session::advertised_models()` and
-`Session::current_model()` read open-session model data independently of headless
-`list_models`, and `Session::id()`/`Session::capabilities()` expose the opaque
-`ses_…` handle and measured narrowed capabilities.
+**Model selection and overrides**
 
-Never fake a provider for `host_managed` destinations. A `host_managed` provider
-(`ProviderKind::HostManaged` / `"host_managed"`) is the host account's single managed
-destination (`ProviderInfo::host_managed` fixes its `id` to `"host_managed"`, sets
-`is_default: false` and `can_edit: false`, and the sanitizer never picks it as
-`defaultProvider`). Never pass `"host_managed"` as a `ModelSelection.provider`
-sentinel. Supply a real (`kind: "real"`) provider ID when you have one — for
-example from a loaded `catalog` or `default_only` catalog when
-`supports_model_provider()` is true. This eligibility is independent of
-`customizable` and `catalog_available`: read-only `catalog` catalogs
-(`customizable: false`, such as `codex`) and `default_only` catalogs
-(`catalog_available: false`, such as `dsh`) still supply `provider` when a real
-provider is selected. Omit `provider` when the loaded catalog is `host_managed`-only
-or marks that provider `host_managed`. With no catalog (including `catalog_tier`
-`session_advertised` or `unavailable`, or a catalog refusal), callers may still
-pass a known typed provider ID and let the kernel/driver adjudicate it — the
-reference Workbench forwards typed provider IDs, including unknown IDs, for that
-adjudication — or pass `modelId` alone with `provider` omitted (`None`) under
-`supportsModelSelection` (or omit `model` entirely) to use the runtime's default
-provider and model. `ModelCatalog.customizable` controls destination
-`api`/`base_url` customization and real-provider `can_edit`, not
-`supportsModelSelection` or `provider` admission.
+`ModelSelection` is separate from core capabilities and carries `model_id` plus optional `provider`, `reasoning_effort`, and `service_tier` overrides (`with_provider`, `with_reasoning_effort`, `with_service_tier`):
 
-In Rust, use profile-scoped `inspect_profile`, `inspect_profile_binding`,
-`capabilities_for`, `capability_support_for`, `supported_profiles`,
-`pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for`,
-`host_auth_status_for`, `host_auth_status_for_binding`, `list_models`, and `run_once`.
-In Native Shell, use `hub.inspectProfile(runtime, profile)` for one `ProfileBindingView`
-(including `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`),
-`hub.probeFor` for `ProbeView`, `hub.runOnce` for one-shot turn + guaranteed close
-(`RunOnceResultView`), and `hub.listModels(runtime)` for the host catalog. Both
-`AgentsHub::list_models` and `hub.listModels` resolve only the verified host catalog
-binding and never the active execution profile. When discovery has not bound an
-available catalog, `list_models` rejects with `UNSUPPORTED` and a tier/reason-only
-message `model catalog is <tier> (<reason>)` (with no `source` detail); consumers
-should branch on `Adaptation.catalog_tier` / `AdaptationView.catalogTier` and
-`catalog_reason` (`catalogReason` on `AdaptationView`) (or that refusal) rather than
-retrying blindly, and fall back to `session.advertised_models()`
-(`session.advertisedModels()` in Native Shell) for `session_advertised` tiers or to
-a `modelId`-only override when `supportsModelSelection` is true. `ModelCatalogView` also exposes
-`harnessId`, `defaultProvider`, `defaultModel`, and `droppedCount` (the sanitized
-count of providers and models removed at the kernel boundary — never dropped
-values). See [supported harnesses](supported-harnesses.md#catalog-recipes-and-availability)
-for tier classification and catalog schemas.
+- `supports_model_selection()` is `true` for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`; `omp-rpc` reports `false`.
+- `supports_model_provider()` is `true` for `acp`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`. A `Some(provider)` override requires it.
+- `supports_reasoning_effort()` is `true` for `acp`, `claude`, `codex`, `dsh`, `omp-structured-shot`, and `pi-rpc`. `supports_service_tier()` is `true` for `codex` only. Unsupported overrides return `UNSUPPORTED`; values failing `safe_catalog_name` return `INVALID_INPUT`.
+- Both flags are exposed on `ProfileBindingAdaptation` and `ProfileBindingView` as `supports_reasoning_effort` / `supportsReasoningEffort` and `supports_service_tier` / `supportsServiceTier`.
+- Provider admission requires the target binding's `supports_model_provider()` (`supportsModelProvider`) and a `safe_catalog_name`-valid string (non-empty bounded ASCII token; no surrounding whitespace, path separators, `..`, `://`, or credential-like segments). Unsafe names return `INVALID_INPUT` and are never rewritten into aliases.
+- Catalog membership is not required: the driver adjudicates the requested model/provider pair. Pass a real provider ID (`ProviderInfo.kind == Real` / `ProviderView.kind == "real"`) when you have one.
+
+**In-session model switching (`set_model`)**
+
+`Session::set_model(selection)` switches an open session in place:
+
+- **`acp`:** updates its advertised model config option, accepts `provider` as validated selection metadata without sending it on the wire, rejects `service_tier` with `UNSUPPORTED`, requires an advertised thought-level option for `reasoning_effort`, and refuses during an active turn with `INVALID_INPUT`.
+- **`codex`:** stores a mid-session model selection and applies it on the next `turn/start` (refusing during an active turn with `INVALID_INPUT`).
+- **`pi-rpc`:** forwards `set_model` with an explicit `provider` (`INVALID_INPUT` when missing), applies `reasoning_effort` via `set_thinking_level`, and rejects `service_tier` with `UNSUPPORTED`.
+- **Other built-in drivers:** return `UNSUPPORTED`.
+
+`Session::advertised_models()` and `Session::current_model()` read open-session model data independently of headless `list_models`. `Session::id()` and `Session::capabilities()` expose the opaque `ses_…` handle and measured narrowed capabilities.
+
+**`host_managed` destinations**
+
+- A `host_managed` provider (`ProviderKind::HostManaged` / `"host_managed"`) represents the host account's single managed destination. `ProviderInfo::host_managed` fixes its `id` to `"host_managed"`, sets `is_default: false` and `can_edit: false`, and the sanitizer never picks it as `defaultProvider`.
+- Never pass `"host_managed"` as a `ModelSelection.provider` sentinel or fake a provider ID for a `host_managed` destination.
+- Supply a real (`kind: "real"`) provider ID when available — for example from a loaded `catalog` or `default_only` catalog when `supports_model_provider()` is `true`. Eligibility is independent of `customizable` and `catalog_available`: read-only `catalog` catalogs (`customizable: false`, such as `codex`) and `default_only` catalogs (`catalog_available: false`, such as `dsh`) supply `provider` when a real provider is selected.
+- Omit `provider` when the loaded catalog is `host_managed`-only or marks that provider `host_managed`.
+- With no loaded catalog (`session_advertised`, `unavailable`, or a catalog refusal), callers may pass a known typed provider ID for kernel/driver adjudication (the reference Workbench forwards typed provider IDs, including unknown IDs), pass `modelId` alone with `provider` omitted (`None`) under `supportsModelSelection`, or omit `model` entirely to use the runtime default.
+- `ModelCatalog.customizable` governs destination `api`/`base_url` customization and real-provider `can_edit`, not `supportsModelSelection` or `provider` admission.
+
+**Profile and catalog queries**
+
+- **Rust:** use profile-scoped `inspect_profile`, `inspect_profile_binding`, `capabilities_for`, `capability_support_for`, `supported_profiles`, `pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for`, `host_auth_status_for`, `host_auth_status_for_binding`, `list_models`, and `run_once`.
+- **Native Shell:** use `hub.inspectProfile(runtime, profile)` for one `ProfileBindingView` (including `supportsModelSelection`, `supportsModelProvider`, and `hostAuth`), `hub.probeFor` for `ProbeView`, `hub.runOnce` for one-shot turn + guaranteed close (`RunOnceResultView`), and `hub.listModels(runtime)` for the host catalog.
+- **Host catalog binding:** `AgentsHub::list_models` and `hub.listModels` resolve only the verified host catalog binding, never the active execution profile. When discovery has not bound an available catalog, `list_models` rejects with `UNSUPPORTED` and message `model catalog is <tier> (<reason>)` (no `source` detail). Branch on `Adaptation.catalog_tier` / `AdaptationView.catalogTier` and `catalog_reason` / `catalogReason` (or that refusal) rather than retrying blindly: fall back to `session.advertised_models()` / `session.advertisedModels()` on `session_advertised`, or to a `modelId`-only override when `supportsModelSelection` is `true`.
+- **`ModelCatalogView`** also exposes `harnessId`, `defaultProvider`, `defaultModel`, and `droppedCount` (the sanitized count of providers and models removed at the kernel boundary, never dropped values). See [supported harnesses](supported-harnesses.md#catalog-recipes-and-availability) for tier classification and catalog schemas.
 
 ## Fail-closed PureReasoning
 
@@ -336,7 +295,13 @@ builds of a production driver therefore behave the same.
 
 - **Frame stream.** `Session::turn(&self, request, sink)` streams ordered `TurnFrame` values: `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output, status, is_error, exit_code, diff }`, `Status { message }`, and `Plan { text }`. `status` is an optional `ToolCallStatus` (`Pending`, `Running`, `Completed`, `Failed`); `is_error`, `exit_code`, and `diff` are optional structured details. `FrameSink` requires `Send` and is implemented for `()`, `Vec<TurnFrame>`, `FnMut(TurnFrame) -> Result<(), Refused> + Send`, `Mutex<Vec<TurnFrame>>`, and `Arc<Mutex<Vec<TurnFrame>>>`. Native Shell `session.turn(request, onFrame?, onApproval?)` takes optional frame and approval callbacks and delivers frames in order with a per-turn monotonic `seq`.
 - **Payload fidelity.** Model text, thought text, structured-shot data, tool names, and tool inputs and outputs pass through faithfully. The Native Shell mapper validates opaque metadata and tool-name character sets, but it does not rewrite model text or tool paths. A valid JSON escape, `api_key` text, or a large text payload is not converted into a failed status. Frames are never silently truncated or rewritten: one explicit per-turn memory guard (`MAX_BYTES_PER_TURN = 64 MiB`) returns a clear `PROTOCOL_ERROR` refusal when exceeded, and `Plan` text is bounded only to the 64 KiB metadata byte limit.
-- **Turn requests.** `TurnRequest` is `#[non_exhaustive]` with `Agentic { prompt }`, `Multimodal { content: Vec<ContentBlock> }`, `PureReasoning(PureReasoning)`, and `StructuredShot(StructuredShotTask)` variants; build plain or multimodal agentic requests with `TurnRequest::agentic(prompt)` or `TurnRequest::multimodal(blocks)`. `ContentBlock` is `Text { text }`, `ImageBase64 { media_type, data }`, `ImagePath { path }`, or `FileRef { path, mime_type }`. Build a StructuredShot request with `StructuredShotTask::new(prompt, output_schema)` and `with_prompt`, `with_output_schema`, or `with_instructions`. Native Shell `TurnRequestView` has optional `profile`, optional `consent`, required `prompt`, optional `outputSchema`, optional `instructions`, and optional `attachments` (`ContentBlockView[]`: `{ type: "text", text }`, `{ type: "image_base64", mediaType, data }`, `{ type: "image_path", path }`, `{ type: "file_ref", path, mimeType? }`). An omitted `profile` means the session's bound profile, and a conflicting profile returns `INVALID_INPUT`. `profile: "pure_reasoning"` requires `consent`, and `structured_shot` requires `outputSchema`. Non-empty `attachments` are accepted on `agentic` turns only and map to `TurnRequest::Multimodal`; non-agentic profiles return `INVALID_INPUT`. Optional `instructions` applies to `pure_reasoning` and `structured_shot` turns and is rejected with `INVALID_INPUT` on `agentic`: `omp-structured-shot` and `claude` pass it as the sealed `--system-prompt` argument for each ephemeral process, and `codex` starts an ephemeral per-turn thread with `developer_instructions`. Codex maps JSON-RPC `-32602` structured-schema rejections to `INVALID_INPUT`; portable schemas use the strict-object subset (`type: "object"`, `additionalProperties: false`, all properties in `required`, nullable `["<type>", "null"]`, no `oneOf` + `const`). Omitted `instructions` on `pure_reasoning` sends an empty wire string; the eight-step prelude seal is unchanged.
+- **Turn requests.**
+  - Rust `TurnRequest` is `#[non_exhaustive]` with `Agentic { prompt }`, `Multimodal { content: Vec<ContentBlock> }`, `PureReasoning(PureReasoning)`, and `StructuredShot(StructuredShotTask)` variants. Build plain or multimodal agentic requests with `TurnRequest::agentic(prompt)` or `TurnRequest::multimodal(blocks)`. `ContentBlock` is `Text { text }`, `ImageBase64 { media_type, data }`, `ImagePath { path }`, or `FileRef { path, mime_type }`.
+  - Build a StructuredShot request with `StructuredShotTask::new(prompt, output_schema)` and `with_prompt`, `with_output_schema`, or `with_instructions`.
+  - Native Shell `TurnRequestView` carries required `prompt` and optional `profile`, `consent`, `outputSchema`, `instructions`, and `attachments` (`ContentBlockView[]`: `{ type: "text", text }`, `{ type: "image_base64", mediaType, data }`, `{ type: "image_path", path }`, `{ type: "file_ref", path, mimeType? }`).
+  - Omitted `profile` means the session's bound profile; a conflicting profile returns `INVALID_INPUT`. `profile: "pure_reasoning"` requires `consent`, and `structured_shot` requires `outputSchema`. Non-empty `attachments` are accepted on `agentic` turns only (mapped to `TurnRequest::Multimodal`) and return `INVALID_INPUT` on non-agentic profiles.
+  - Optional `instructions` applies to `pure_reasoning` and `structured_shot` turns and returns `INVALID_INPUT` on `agentic`. On `structured_shot`, `omp-structured-shot` and `claude` pass it as the sealed `--system-prompt` argument for each ephemeral process, and `codex` starts an ephemeral per-turn thread with `developer_instructions`. On `pure_reasoning`, omitted `instructions` sends an empty wire string; the eight-step prelude seal is unchanged.
+  - Codex maps JSON-RPC `-32602` structured-schema rejections to `INVALID_INPUT`. Portable schemas use the strict-object subset: `type: "object"`, `additionalProperties: false`, all declared properties in `required`, nullable `["<type>", "null"]`, and no `oneOf` + `const`.
 - **Opaque boundary.** Native Shell exposes only the `AgentsHub` and `Session` classes plus opaque `RuntimeView { handle, entry }` values. Manifests and views reject fields such as `command`, `shell`, `path`, `exec`, `spawn`, `environ`, `credential`, and `pid`. Runtime tokens are lowercase 32-hex strings with an `rt_` prefix, minted by the kernel registry. An unissued handle returns `UNKNOWN_RUNTIME`.
 - **Refusals.** `Refusal` is a `SCREAMING_SNAKE_CASE` enum exposed as Native Shell `RefusalCode` (including `HANDLE_CLOSED`). `Refused { code, message, source, prompt_dispatched }` pairs a stable code with sanitized caller-facing detail and records whether prompt bytes had already been written or sent (`promptDispatched` on Native Shell `RefusalView`); preflight, admission, seal and spawn refusals are `false`. `Refusal` also carries actionable upstream codes `RATE_LIMITED`, `QUOTA_EXCEEDED`, `MODEL_NOT_FOUND`, and `CONTEXT_OVERFLOW`, classified from a bounded (`MAX_UPSTREAM_RAW_CHARS = 1024`) sanitized upstream error summary without echoing raw text. `Refusal::ALL`, `Refusal::as_str`, `Refusal::parse`, and `AgentsHub.refusalCodes()` expose the full vocabulary.
 - **Tolerant refusal parsing.** `AgentsHub.parseRefusal(error)` (and the module-level `parseRefusal`) reads `{ code, message, promptDispatched }` from a thrown value without throwing. It returns `null` for plain JavaScript `Error` objects, non-objects, missing or non-string `code` or `message` fields, and unknown refusal codes, and defaults `promptDispatched` to `false` when absent.
@@ -351,7 +316,8 @@ reports real observations from the job's PID list. On Unix, reclaim is
 process-group scoped: a descendant that calls `setsid()` leaves the supervised
 process group and is not observed or signalled by the group-scoped ladder.
 
-- `session.close().await` returns `ReclaimProof` (Native Shell `ReclaimProofView`). Inspect `reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()` instead of assuming cleanup succeeded. `Cleanup` is `Done`, `Failed`, or `NotNeeded` (`not_needed` when a lazy driver never spawned a process, which still classifies as `Reclaimed`). `class()` returns `Reclaimed`, `Cancelled`, `Timeout`, `DescendantsAlive`, or `Unverified`. Native Shell `FrameView` adds `"plan"` (`seq`, payload-faithful `text` bounded only to the metadata byte limit) and structured `tool_call_update` fields (`status`, `isError`, `exitCode`, `diff`), `Session.id()`/`capabilities()` expose the opaque handle and measured narrowed capabilities, and disposed hub or session calls reject with `HANDLE_CLOSED`.
+- `session.close().await` returns `ReclaimProof` (Native Shell `ReclaimProofView`). Inspect `reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()` instead of assuming cleanup succeeded. `Cleanup` is `Done`, `Failed`, or `NotNeeded` (`not_needed` when a lazy driver never spawned a process, which still classifies as `Reclaimed`). `class()` returns `Reclaimed`, `Cancelled`, `Timeout`, `DescendantsAlive`, or `Unverified`.
+- `Session.id()` and `Session.capabilities()` expose the opaque session handle and measured narrowed capabilities; disposed hub or session calls reject with `HANDLE_CLOSED`. Native Shell `FrameView` includes `"plan"` (`seq`, payload-faithful `text` bounded only to the metadata byte limit) and structured `tool_call_update` fields (`status`, `isError`, `exitCode`, `diff`).
 - A synchronous `Drop` safety net on `ProcessTree` and `TreeGuard` sends `killpg(pgid, SIGKILL)` (or the platform equivalent) when a tree was not reclaimed. It covers early returns, panics, and JavaScript disposal paths, and it never replaces the explicit proof.
 - Every close, cancel, and timeout path evaluates the reclaim proof. If a turn fails and reclaim also fails, both are reported.
 
@@ -361,8 +327,8 @@ signal to handle remaining descendants rather than a successful cleanup.
 ## Verification tiers and limitations
 
 Verification evidence is tiered in [supported harnesses](supported-harnesses.md#verification-tiers):
-live-verified this round (single host, single version `omp 19.8.14`), historical
-verification pending recheck, fixture-only, and unverified community ACP claims.
+live-verified (single host, single version `omp 19.8.14`), historical observations
+pending recheck, fixture-only, and unverified community ACP claims.
 Absent binaries, dry-run rows, and `unsupported` results never count as passes; CI
 does not execute real harness binaries. Dated installed-host records live in
 [CHANGELOG.md](../CHANGELOG.md). Platform, packaging, and known limitations are

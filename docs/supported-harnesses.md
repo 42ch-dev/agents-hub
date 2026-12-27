@@ -53,26 +53,9 @@ refuses extras with `UNSUPPORTED`.
 
 ### Discovery handles
 
-Discovery scans your merged `PATH` in pure Rust with cross-platform `PathEnrichment`.
-Heuristic directories are appended after the caller's `PATH` while explicit
-`extra_dirs` are prepended before it; heuristic candidates include Nix profile
-directories (`~/.nix-profile/bin`, `~/.local/state/nix/profile/bin`,
-`/etc/profiles/per-user/$USER/bin`, `/nix/var/nix/profiles/default/bin`,
-`/run/current-system/sw/bin`) and, on macOS, `/etc/paths` plus sorted
-`/etc/paths.d/*` entries. `DiscoveryOptions` (`login_shell`, `extra_dirs`) carries
-`::new()`, `with_login_shell(bool)` and `with_extra_dirs(Vec<PathBuf>)` for
-`AgentsHub::discover_with_options` (and `hub.discover_with_options(options)`);
-`Discovery::run_with_login_shell` is the explicit direct-manifest login-shell
-entry point. The default remains a pure-Rust scan with no extra directories, and
-a login-shell probe that runs the user shell under the real `HOME` is available
-only as an explicit opt-in. On Windows, bare command names resolve through
-case-insensitive `PATHEXT` extensions (`.exe` first; default `.COM;.EXE;.BAT;.CMD`),
-and `.cmd`/`.bat` programs are invoked through a validated batch path that rejects
-`cmd.exe` metacharacters and quoting hazards with `INVALID_INPUT` without echoing
-argv. Discovery verifies one executable
-trust chain per host and issues one opaque runtime handle per verified host. The
-handle carries the host's ordered profile bindings and resolved catalog binding.
-A verified handle proves discovery and trust, not capability or conformance.
+- **Pure-Rust `PATH` scan.** Discovery scans your merged `PATH` in pure Rust with cross-platform `PathEnrichment`. Heuristic directories are appended after the caller's `PATH`, while explicit `extra_dirs` are prepended before it; candidates include Nix profile directories (`~/.nix-profile/bin`, `~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`, `/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`) and, on macOS, `/etc/paths` plus sorted `/etc/paths.d/*` entries.
+- **Explicit overrides.** `DiscoveryOptions` (`login_shell`, `extra_dirs`) provides `::new()`, `with_login_shell(bool)`, and `with_extra_dirs(Vec<PathBuf>)` for `AgentsHub::discover_with_options` (and `hub.discover_with_options(options)`). `Discovery::run_with_login_shell` is the explicit direct-manifest login-shell entry point, running the user shell under the real `HOME`.
+- **Windows and trust verification.** On Windows, bare command names resolve through case-insensitive `PATHEXT` extensions (`.exe` first; default `.COM;.EXE;.BAT;.CMD`), and `.cmd`/`.bat` programs run through a validated batch path that rejects `cmd.exe` metacharacters and quoting hazards with `INVALID_INPUT` without echoing argv. Discovery verifies one executable trust chain per host and issues one opaque runtime handle carrying the host's ordered profile bindings and resolved catalog binding. A verified handle proves discovery and trust, not capability or conformance.
 
 ## Built-in harnesses
 
@@ -108,7 +91,7 @@ A verified handle proves discovery and trust, not capability or conformance.
 ### `omp` bindings and limits
 
 - The `omp` host declares three bindings: `acp` for `agentic`, `omp-rpc` over `rpc` for `pure_reasoning`, and `omp-headless` over `headless` for `structured_shot`. Its host catalog is `omp_rpc_available_models` on the `pure_reasoning` binding. Discovery verifies `omp` once and returns one runtime handle serving all three bindings.
-- `omp-structured-shot` admits only `structured_shot` and supports `--model` selection with a no-fallback overlay and multi-`agent_end` retry recovery. Its code-level `output_schema` support is `Supported`; no Experimental tier label remains after the `omp 19.8.14` live verification recorded under [Verification tiers](#verification-tiers).
+- `omp-structured-shot` admits only `structured_shot` and supports `--model` selection with a no-fallback overlay and multi-`agent_end` retry recovery. Its code-level `output_schema` support is `Supported`, backed by the single-host, single-version `omp 19.8.14` verification recorded under [Verification tiers](#verification-tiers).
 - Each `omp-structured-shot` turn spawns a fresh `omp --mode json` process. It uses the ambient host `HOME`, strict schema output, a private `0700` `TurnGuard` directory holding only `0600` `schema.json` and `0600` `overlay.yml` plus the probe `cwd`, and a no-fallback config overlay. Only an outer `result.details.status` of `"success"` with terminal `details.data` completes a turn. That data is returned verbatim.
 - Missing or non-terminal data, `aborted`, malformed status, `isError: true`, and exit `4` without a valid yield map to sanitized `PROTOCOL_ERROR` refusals. Exit `2` maps to `INVALID_INPUT`, and exits `1`, `3`, and `4` map to `PROTOCOL_ERROR`. The prompt goes only to stdin, and stderr is sanitized.
 - `omp --mode acp` completes a promptless ACP v1 `initialize` handshake with `loadSession` and HTTP and SSE MCP capabilities. ACP v1 has no stable model listing, so this binding exposes no model catalog.
@@ -333,7 +316,7 @@ support level. `omp-structured-shot` reports `output_schema` as `supported`.
 `StructuredShotTask { prompt, output_schema, instructions }` carries optional
 `instructions: Option<String>` (built with `with_instructions(Option<String>)`);
 `TurnRequestView.instructions` in Native Shell accepts `string | null` on both
-`pure_reasoning` and `structured_shot` turns and still returns `INVALID_INPUT` on
+`pure_reasoning` and `structured_shot` turns and returns `INVALID_INPUT` on
 `agentic` turns. Instructions are task-scoped and per-turn:
 
 - `omp-structured-shot` passes them as the sealed `--system-prompt` argument for
@@ -358,7 +341,7 @@ request must work across `omp-structured-shot`, `claude` and `codex`.
 
 ### Support levels and probe narrowing
 
-- **`supported`:** the driver implements the behavior over its runtime protocol today.
+- **`supported`:** the driver implements the behavior over its runtime protocol.
 - **`not_implemented`:** the runtime protocol offers a surface the driver does not implement yet.
 - **`protocol_unsupported`:** the runtime protocol cannot carry or prove the capability. This is a protocol limit rather than a bug.
 - **`unobserved`:** reported at runtime when a driver-declared `supported` capability was not confirmed by the handshake. It is not a failure. Hard probe failures stay `probe_failed` adaptations, and untrusted files stay `untrusted` adaptations.
@@ -447,31 +430,27 @@ final-yield framing, exit mapping, and timeout reclaim) without real harness
 binaries, credentials, or network calls. Live evidence is grouped separately from
 those fixture guarantees:
 
-### Live-verified this round (single host, single version)
+### Live-verified (single host, single version)
 
 `omp 19.8.14` was exercised on one local host across all three bindings:
 
-- **`acp`:** Tier-1/Tier-2 pass, but an empty private `HOME` still returns JSON-RPC
-  `-32603` with no structured unauthenticated error (upstream limitation, tracked
-  separately from auth classification).
+- **`acp`:** Tier-1/Tier-2 pass; an empty private `HOME` returns JSON-RPC `-32603`
+  with no structured unauthenticated error (upstream limitation, tracked separately
+  from auth classification).
 - **`omp-rpc`:** Tier-1, `list_models`, the 8-step PureReasoning seal, and Tier-2
-  pass. Cancellation observed at `26–41 ms`, above the `20 ms` host threshold; treat
-  that threshold as host-dependent.
+  pass. Cancellation observed at `26–41 ms`, above the `20 ms` host threshold
+  (host-dependent).
 - **`omp-structured-shot`:** multi-turn, retry, malformed/exception yield,
-  cancellation, timeout, and a `10-cycle` clean-reclaim soak all pass. This evidence
-  supports the Experimental-label removal recommendation; the label is removed
-  from the public docs, and its code-level `output_schema` support remains
-  `Supported`.
+  cancellation, timeout, and a `10-cycle` clean-reclaim soak all pass;
+  `output_schema` is `Supported`.
 
-**Boundary:** this is single-host, single-version (`omp 19.8.14`) evidence. It does
-not establish behavior on other hosts, other `omp` versions, or real provider
-accounts. All other drivers remain at the evidence tiers below.
+**Boundary:** single-host, single-version (`omp 19.8.14`) evidence. It does not
+establish behavior on other hosts, other `omp` versions, or real provider accounts.
 
 ### Historical verification pending recheck
 
-Dated installed-host observations exist from earlier rounds but were not re-run in
-this round: `codex`, `dsh`, `opencode`, `kimi`, and `pi`. Treat those results as
-historical until rechecked on the current release.
+Dated installed-host observations exist for `codex`, `dsh`, `opencode`, `kimi`, and
+`pi`. Treat those results as historical until rechecked against current releases.
 
 ### Fixture-only
 
@@ -488,12 +467,12 @@ uses `agent stdio`; `agy` uses `--process-per-session`; ACP peers differ in
 `loadSession`/resume and HTTP/SSE MCP advertisement, and ACP v1 has no stable model
 listing.
 
-Support labels are not verification tiers: **Supported** means implemented over the
-runtime protocol and fixture-tested; **Experimental** would mark a driver whose
-stability is not committed (no built-in driver carries it now); **Detection-only**
-means discovery/trust only and `pig` is not a built-in manifest entry. Absent
-binaries, dry-run rows, and `unsupported` results never count as passes. CI does not
-execute real harness binaries; dated installed-host evidence is recorded in
+Support labels are distinct from verification tiers: **Supported** means implemented
+over the runtime protocol and fixture-tested; **Experimental** marks a driver whose
+stability is not committed; **Detection-only** means discovery and trust only (`pig`
+is not a built-in manifest entry). Absent binaries, dry-run rows, and `unsupported`
+results never count as passes. CI executes deterministic fixture tests only and does
+not run real harness binaries; dated installed-host evidence is recorded in
 [CHANGELOG.md](../CHANGELOG.md).
 
 ## Custom ACP agents

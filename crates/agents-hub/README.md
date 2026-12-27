@@ -1,12 +1,20 @@
 # agents-hub
 
-`agents-hub` is the local harness kernel for Rust. It discovers verified coding-agent harnesses on your `PATH`, opens bounded headless sessions, streams ordered frames, and proves process-tree reclaim on close.
+<p>
+  <a href="https://crates.io/crates/agents-hub"><img alt="crates.io" src="https://img.shields.io/crates/v/agents-hub?label=crates.io&amp;color=c2410c"></a>
+  <a href="https://docs.rs/agents-hub"><img alt="docs.rs" src="https://img.shields.io/docsrs/agents-hub?label=docs.rs"></a>
+  <a href="https://github.com/42ch-dev/agents-hub/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/42ch-dev/agents-hub/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/42ch-dev/agents-hub/blob/main/docs/hosts-and-platforms.md#version-and-feature-facts"><img alt="MSRV" src="https://img.shields.io/crates/msrv/agents-hub?label=MSRV&amp;color=475569"></a>
+  <a href="https://github.com/42ch-dev/agents-hub/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-047857"></a>
+</p>
 
-Run `cargo add agents-hub` to install the crate with its default `all-drivers` feature set. You can also declare `agents-hub = "<version>"` with the version published on crates.io. The crate uses Rust edition 2024 and has MSRV `1.89`. For a slim kernel-only build, use `agents-hub = { version = "<version>", default-features = false }`.
+`agents-hub` is the capability-typed local harness kernel for Rust. It discovers verified coding-agent harnesses on your `PATH`, opens bounded headless sessions, streams ordered frames, and proves process-tree reclaim on close.
+
+Run `cargo add agents-hub` to install with default `all-drivers`, or declare `agents-hub = "<version>"` (using the published version on crates.io). For a slim kernel-only build, set `default-features = false`. Rust edition 2024, MSRV `1.89`.
 
 ## Minimal example
 
-This example discovers installed harnesses, opens the first runtime that admits an `agentic` profile, runs one turn, and closes the session with a reclaim proof. Add `tokio` with the `macros` and `rt-multi-thread` features to your binary.
+Add `tokio` with `macros` and `rt-multi-thread` to your binary:
 
 ```rust,no_run
 use std::time::Duration;
@@ -42,11 +50,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`. An empty `cwd` passed to `open_session` uses `hub.cwd()`. `hub.discover_default()` and `hub.discover(&env)` scan the merged caller `PATH` in pure Rust with `PathEnrichment` (heuristic directories appended after the caller `PATH`, explicit `extra_dirs` prepended; Nix profile directories and macOS `/etc/paths` + `/etc/paths.d/*` included); use `DiscoveryOptions` with `hub.discover_with_options(options)` for `login_shell` (runs the user shell under the real `HOME`) or `extra_dirs`. On Windows, bare commands resolve through case-insensitive `PATHEXT` extensions (`.exe` first), and `.cmd`/`.bat` programs are invoked through a validated batch path. The former dead `Entry.probe` field is removed. See the [Rust quickstart](https://github.com/42ch-dev/agents-hub/blob/main/docs/quickstart-rust.md) for a walkthrough that checks `supported_profiles` and handles turn refusals explicitly.
+`SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`. An empty `cwd` passed to `open_session` falls back to `hub.cwd()`. See the [Rust quickstart](https://github.com/42ch-dev/agents-hub/blob/main/docs/quickstart-rust.md) for a walkthrough that checks `supported_profiles` and handles turn refusals explicitly.
 
 ## Features
-
-`default` enables `all-drivers`. Use `default-features = false` to build only the kernel, then enable the drivers you need.
 
 | Feature | Driver |
 |---|---|
@@ -57,31 +63,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `omp-rpc` | `omp --mode rpc` PureReasoning. |
 | `omp-structured-shot` | `omp --mode json` StructuredShot over the `headless` transport. |
 | `pi-rpc` | Pi JSONL RPC. |
-| `all-drivers` | Enables all seven drivers above. |
+| `all-drivers` | Default. Enables all seven drivers above. |
 
-The embedded `harnesses.json` manifest uses schema version 2 and declares 26 hosts with 29 execution-profile bindings. Opening a profile whose driver feature is disabled returns `UNSUPPORTED`, and the refusal names the Cargo feature that supplies the driver.
+The embedded `harnesses.json` manifest (schema version 2) declares 26 hosts and 29 execution-profile bindings. Opening a profile whose driver feature is disabled returns `UNSUPPORTED` and names the required Cargo feature.
 
-## Session profiles and options
+## Contract highlights
 
-Sessions run under one of three profiles:
-
-- `agentic`: multi-turn tool sessions on `acp`, `claude`, `codex`, `dsh`, and `pi-rpc`. Requests use `TurnRequest::Agentic { prompt }`.
-- `pure_reasoning`: sealed single-turn reasoning on `omp-rpc`. Requests use `TurnRequest::PureReasoning(PureReasoning)` with an explicit consent `Destination` and output schema. A prelude seal checks the destination and session state before sending any prompt.
-- `structured_shot`: structured-output tasks on `claude`, `codex`, and `omp-structured-shot`. Requests use `TurnRequest::StructuredShot(StructuredShotTask::new(prompt, output_schema))`; task-scoped `.with_instructions(Some(...))` maps to each driver's sealed instruction surface, and portable schemas stay in the strict-object JSON Schema subset (`type: "object"`, `additionalProperties: false`, all properties `required`, nullable `["<type>", "null"]`, no `oneOf` + `const`).
-
-`SessionOptions` carries `profile`, `binding`, `permission_mode`, `approval_handler`, `sandbox_policy`, `instructions`, `max_turns`, `env`, `cwd`, `timeout`, `model`, `resume`, and `mcp_servers`; `timeout` is the sole turn deadline (positive `Duration`, no cap) and `model` follows the binding's model-selection/provider/effort/tier flags. `inspect_profile*`, `run_once`, multimodal turns, `resume_token`, `steer`, structured `ToolCallUpdate`, `Plan`, rich `usage`, `prompt_dispatched`, and `Cleanup::NotNeeded` follow the [session options](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#session-options-and-the-single-deadline) and [frames and opaque boundary](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#frames-payload-fidelity-and-the-opaque-boundary) contracts. Always await `session.close()` and inspect its `ReclaimProof`.
-
-## Model catalogs and session models
-
-`AgentsHub::list_models(runtime)` reads only the verified host catalog binding; `agents_hub::classify` exposes `catalog_tier`/`catalog_reason`/`catalog_source`/`catalog_available`, refusals use `model catalog is <tier> (<reason>)`, and `advertised_models()` / `current_model()` cover `session_advertised` tiers. See the [catalog contract](https://github.com/42ch-dev/agents-hub/blob/main/docs/supported-harnesses.md#catalog-recipes-and-availability).
-
-## Permission modes
-
-`PermissionMode` is closed to `DenyAll` (default), `AllowAll`, `Default`, and `Interactive`. `AllowAll` and `Interactive` require `permission_policy` on an `agentic` session (`acp`, `claude`, `codex`); `Interactive` routes to `ApprovalHandler::approve` (`with_approval_handler`) and is fail-closed on a missing handler, error, timeout, or `Cancel`. Non-agentic profiles return `INVALID_INPUT` for `AllowAll`, `Interactive`, `resume`, MCP servers, `instructions`, and `max_turns`. Per-driver mapping is in the [permission mode rules](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#permission-modes).
-
-## Security and credentials
-
-The kernel handles no provider secrets: driver children inherit the caller process environment unchanged (you own environment hygiene), and hosts authenticate themselves. Recognized auth failures return sanitized `HOST_AUTH_UNAVAILABLE`; `host_auth_status_for` / `host_auth_status_for_binding` report `HostAuthStatus`. See [credentials and process environment](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#credentials-and-process-environment).
+- **Discovery:** `hub.discover_default()` and `hub.discover(&env)` scan the merged caller `PATH` in pure Rust with `PathEnrichment` (appending heuristic directories, prepending explicit `extra_dirs`; Nix profiles and macOS `/etc/paths` + `/etc/paths.d/*` included). Use `DiscoveryOptions` with `hub.discover_with_options(options)` for opt-in `login_shell` probing (runs the user shell under the real `HOME`) or `extra_dirs`. On Windows, bare commands resolve through case-insensitive `PATHEXT` (`.exe` first) with validated `.cmd`/`.bat` invocation.
+- **Session profiles:**
+  - `agentic`: multi-turn tool sessions on `acp`, `claude`, `codex`, `dsh`, and `pi-rpc` (`TurnRequest::Agentic { prompt }`).
+  - `pure_reasoning`: sealed single-turn reasoning on `omp-rpc` (`TurnRequest::PureReasoning(PureReasoning)`) with an explicit consent `Destination`, output schema, and fail-closed prelude seal.
+  - `structured_shot`: structured-output tasks on `claude`, `codex`, and `omp-structured-shot` (`TurnRequest::StructuredShot(StructuredShotTask::new(prompt, output_schema))`); `.with_instructions(Some(...))` maps to each driver's sealed instruction surface, and portable schemas stay in strict-object JSON Schema (`type: "object"`, `additionalProperties: false`, all properties `required`, nullable `["<type>", "null"]`, no `oneOf` + `const`).
+- **Options & lifecycle:** `SessionOptions` carries `profile`, `binding`, `permission_mode`, `approval_handler`, `sandbox_policy`, `instructions`, `max_turns`, `env`, `cwd`, `timeout` (the sole turn deadline, positive `Duration`, no cap), `model`, `resume`, and `mcp_servers`. `inspect_profile*`, `run_once`, multimodal turns, `resume_token`, `steer`, structured `ToolCallUpdate`, `Plan`, rich `usage`, `prompt_dispatched`, and `Cleanup::NotNeeded` follow [session options](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#session-options-and-the-single-deadline) and [frames and opaque boundary](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#frames-payload-fidelity-and-the-opaque-boundary). Always await `session.close()` and inspect its `ReclaimProof`.
+- **Model catalogs:** `AgentsHub::list_models(runtime)` reads only the verified host catalog binding; `agents_hub::classify` exposes `catalog_tier` / `catalog_reason` / `catalog_source` / `catalog_available`, refusals report `model catalog is <tier> (<reason>)`, and `advertised_models()` / `current_model()` cover `session_advertised` tiers. See the [catalog contract](https://github.com/42ch-dev/agents-hub/blob/main/docs/supported-harnesses.md#catalog-recipes-and-availability).
+- **Permission modes:** `PermissionMode` is closed to `DenyAll` (default), `AllowAll`, `Default`, and `Interactive`. `AllowAll` and `Interactive` require `permission_policy` on an `agentic` session (`acp`, `claude`, `codex`); `Interactive` routes to `ApprovalHandler::approve` (`with_approval_handler`) and fails closed on missing handler, error, timeout, or `Cancel`. Non-agentic profiles return `INVALID_INPUT` for `AllowAll`, `Interactive`, `resume`, MCP servers, `instructions`, and `max_turns`. See [permission mode rules](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#permission-modes).
+- **Security:** Zero kernel credential handling. Driver children inherit the caller process environment unchanged; hosts authenticate themselves. Recognized auth failures return sanitized `HOST_AUTH_UNAVAILABLE`, and `host_auth_status_for` / `host_auth_status_for_binding` report `HostAuthStatus`. See [credentials and process environment](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#credentials-and-process-environment).
 
 ## Documentation
 
@@ -94,4 +90,4 @@ The kernel handles no provider secrets: driver children inherit the caller proce
 
 ## License
 
-Apache-2.0. See the repository [LICENSE](https://github.com/42ch-dev/agents-hub/blob/main/LICENSE) and [NOTICE](https://github.com/42ch-dev/agents-hub/blob/main/NOTICE).
+Apache-2.0 — see [LICENSE](https://github.com/42ch-dev/agents-hub/blob/main/LICENSE) and [NOTICE](https://github.com/42ch-dev/agents-hub/blob/main/NOTICE).

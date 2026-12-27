@@ -23,8 +23,9 @@ Each crate declares its own `rust-version`, and CI checks each manifest separate
 `agents-hub` enables `all-drivers` by default. Pass `default-features = false` for a
 kernel-only build and enable individual driver features as needed. `agents-hub-nshm`
 uses an empty default feature set and forwards `all-drivers` or individual driver
-features to `agents-hub`. No built-in driver carries an Experimental tier label;
-`omp-structured-shot` reports its code-level support levels normally.
+features to `agents-hub`. Every built-in driver reports its code-level support
+levels directly; see [driver capability support
+levels](supported-harnesses.md#driver-capability-support-levels).
 
 ## Rust and Native Shell hosts
 
@@ -63,27 +64,9 @@ macOS ARM64 runner (`[self-hosted, macOS, ARM64]`), Windows runs clippy, checks
 The Windows lane covers NTFS DACL executable trust, `PATHEXT`/`.cmd` discovery and
 Win32 Job Object supervision with PID-list reclaim observation.
 
-Discovery scans the merged caller `PATH` (or an explicit `ProbeEnv` `PATH` override)
-in pure Rust and applies cross-platform `PathEnrichment`: heuristic directories are
-appended after the caller's `PATH`, while explicit `extra_dirs` are prepended before
-it. Heuristic candidates include home-managed tool directories, `VOLTA_HOME` or
-`NVM_DIR` paths, Nix profile directories (`~/.nix-profile/bin`,
-`~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`,
-`/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS
-`/etc/paths` plus sorted `/etc/paths.d/*` entries. `DiscoveryOptions` (`login_shell`,
-`extra_dirs`) and `AgentsHub::discover_with_options` (NSHM `hub.discover(options?)`)
-carry explicit overrides. Login-shell probing through
-`Discovery::run_with_login_shell` is an explicit opt-in. It probes `zsh`, `bash`, and
-`fish` with `/bin/sh` fallback under the real `HOME` of the invoking user. Discovery
-runs no login shell by default and has no PowerShell or `cmd` probe. On Windows,
-bare command names resolve through case-insensitive `PATHEXT` extensions (`.exe`
-first; default `.COM;.EXE;.BAT;.CMD`), `.cmd`/`.bat` programs are invoked through a
-validated batch path that rejects `cmd.exe` metacharacters and quoting hazards with
-`INVALID_INPUT` without echoing argv, and executable trust validates the file's NTFS
-owner and DACL instead of Unix mode bits: the owner must be the current user,
-`SYSTEM`, `Administrators`, or `TrustedInstaller`, and write-capable ACEs may name
-only those trusted SIDs; one canonical file is verified without following shebang
-lines.
+- **Pure-Rust `PATH` scan and enrichment.** Discovery scans the merged caller `PATH` (or an explicit `ProbeEnv` `PATH` override) in pure Rust and applies cross-platform `PathEnrichment`: heuristic directories are appended after the caller's `PATH`, while explicit `extra_dirs` are prepended before it. Heuristic candidates include home-managed tool directories, `VOLTA_HOME` or `NVM_DIR` paths, Nix profile directories (`~/.nix-profile/bin`, `~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`, `/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS `/etc/paths` plus sorted `/etc/paths.d/*` entries.
+- **Explicit overrides and login-shell opt-in.** `DiscoveryOptions` (`login_shell`, `extra_dirs`) and `AgentsHub::discover_with_options` (NSHM `hub.discover(options?)`) carry explicit overrides. Login-shell probing through `Discovery::run_with_login_shell` is an explicit opt-in that probes `zsh`, `bash`, and `fish` with `/bin/sh` fallback under the real `HOME` of the invoking user. Discovery runs no login shell by default and has no PowerShell or `cmd` probe.
+- **Windows resolution and trust.** Bare command names resolve through case-insensitive `PATHEXT` extensions (`.exe` first; default `.COM;.EXE;.BAT;.CMD`), and `.cmd`/`.bat` programs run through a validated batch path that rejects `cmd.exe` metacharacters and quoting hazards with `INVALID_INPUT` without echoing argv. Executable trust validates NTFS owner and DACL instead of Unix mode bits: the owner must be the current user, `SYSTEM`, `Administrators`, or `TrustedInstaller`, and write-capable ACEs may name only those trusted SIDs; one canonical file is verified without following shebang lines.
 
 ### Optional Nix container-mode tooling
 
@@ -109,7 +92,7 @@ tests, MSRVs, rustdoc, Native Shell consumers, and docs on every Ubuntu Linux ru
 dedicated off-PR workflows cover macOS, Windows, and Nix. Driver behavior
 in the support matrix is backed by deterministic fixture tests, not by assuming every
 built-in host binary is installed; live evidence tiers, including the single-host,
-single-version `omp 19.8.14` round, are recorded in [supported
+single-version `omp 19.8.14` evidence, are recorded in [supported
 harnesses](supported-harnesses.md#verification-tiers). For two-tier host-auth
 classification and installed-host auth limits, see [Host-owned authentication and
 sanitized refusal](concepts-and-security.md#host-owned-authentication-and-sanitized-refusal).
@@ -123,92 +106,39 @@ PureReasoning, and StructuredShot sessions with streaming frames, refusal views,
 reclaim proofs. Its manifest enables `agents-hub-nshm` with `all-drivers` and includes
 the non-published `agents-hub-dev` crate for development Mock and fixture behavior.
 
-In **Real (default)** mode, the workbench forwards the effective `model` (catalog
-selection or manual override) to both `agentic` and `structured_shot` sessions when
-the matched `ProfileBindingView.supportsModelSelection` is `true`, and includes
-`provider` only when `supportsModelProvider` is `true`. Manual `modelId` override
-is decoupled from `ModelCatalogView.customizable`, `catalogAvailable`, and catalog
-refusals: it stays editable per `destinationFieldEditable("modelId")` (Real mode,
-`agentic`/`structured_shot`, no open/opening/closing session, and binding
-`supportsModelSelection`) even with no catalog (`catalogAvailable === false`), a
-read-only catalog, or an `UNSUPPORTED` catalog refusal. Manual `provider` override
-in the workbench additionally requires `supportsModelProvider` and, when a catalog
-is loaded, at least one surviving `kind === "real"` provider row — independent of
-`customizable`, `catalogAvailable`/`catalogTier`, and `catalogRefusal`. Read-only
-`catalog` catalogs (such as `codex`) and `default_only` catalogs (such as `dsh`)
-with real providers allow provider override, and so do absent,
-`session_advertised`/`unavailable`, or refused catalogs where no catalog is loaded;
-a loaded `host_managed`-only catalog does not. `effectiveProviderOverride` forwards
-any trimmed non-blank typed provider id other than `"host_managed"` — including
-unknown ids or `harnessId` when typed — without requiring catalog membership, and
-omits `provider` for `"host_managed"` or a `host_managed`-only catalog. Callers
-should pass a real provider id when they have one, never pass `"host_managed"`, and
-omit `provider` when the catalog is `host_managed`-only or marks that provider
-`host_managed`; kernel admission requires `supports_model_provider` and a
-`safe_catalog_name`-valid provider id rather than catalog membership, and the
-driver adjudicates the model/provider pair. `api` and `baseUrl` inputs still
-require `customizable && customize()`. It displays a
-binding selector when more than one binding owns the active profile, per-binding
-`hostAuth` badges, the `PermissionMode` selector (`none` / `denyAll` default /
-`default` / `allowAll` / `interactive`), HITL approval prompts, multimodal
-attachments, resume token + Resume, `SandboxPolicy`/`instructions`/`maxTurns`,
-mid-turn `steer()`, `Plan`/structured `tool_call_update`/rich `UsageView` rendering,
-sanitized discovery failure reasons, and `outcome.usage` summaries. Sessions pass an
-explicit `timeoutMs` of `30_000` and have no request-level deadline field.
-Inspection resolves a binding row via `bindingForProfile` for the profile: an
-explicitly selected binding is used only when it is among the profile's binding
-candidates (a non-null selected binding not among them resolves to no row), and
-the default binding candidate (the first `ready` candidate or the first candidate
-overall) applies only when no binding is selected. Inspection calls
-`hub.inspectProfileBinding(runtime, binding, profile)` with that binding when a
-row resolves and falls back to `hub.inspectProfile(runtime, profile)` only when
-no row resolves (the profile has no binding candidates, or a non-null selected
-binding is not among them) for
-capabilities, support levels, `supportsModelSelection`, `supportsModelProvider`,
-`supportsReasoningEffort`, `supportsServiceTier`, and `hostAuth`, and refreshes when
-the selected binding or profile changes. In Real `pure_reasoning` mode with a
-customizable catalog, Customize enables the `provider` and `modelId` overrides (Loopback
-stays locked); `agentic`/`structured_shot` provider override uses
-`effectiveProviderOverride`/`providerOverridePermitted` (independent of catalog tier
-and refusal, unknown ids and `harnessId` pass through, `"host_managed"` is omitted).
-The Provider & Models card does not fabricate an `UNSUPPORTED` refusal for skipped
-`session_advertised`/`unavailable` tiers (amber tier label; red only for a real
-`listModels` refusal), preserves observed `sessionAdvertisedModels`/`sessionCurrentModel`
-across session close (cleared only on host/runtime/mode switch or the Discovery-panel
-Refresh (`discover()`), not the Provider & Models catalog Refresh), and makes
-advertised models clickable: a click fills the `modelId` override and, when
-`model.provider` is non-blank, also syncs `override.provider` to its trimmed value;
-unless a turn is sending, an open `acp` session also calls
-`session.setModel({ modelId })`, and an open `pi-rpc` session also calls
-`session.setModel({ provider, modelId })` preferring the trimmed `model.provider`
-over the trimmed `effectiveConsent().provider` when that provider is non-blank and
-not `"host_managed"` (PiRPC requires an explicit provider; otherwise the click fills
-the override only). A successful `setModel` updates the observed current model and
-clears `turnRefusal`. The Console adds editable `outputSchema` (must be a JSON object)
-and optional `instructions` inputs (non-object or invalid schema JSON is refused
-before send with `console.invalidOutputSchema`), renders `FrameView::Plan` frames, shows
-`promptDispatched` on refusals, and keeps `close-session` clickable while a turn is
-sending. `closeSession()` resets `turnToken`/`sending`/`cancelling` only after
-`close()` succeeds (leaving them unchanged on a close refusal, and `cancelTurn()` is
-a no-op while `closing()`).
+### Real mode: model and provider overrides
 
-The Provider & Models card consumes `AdaptationView.catalogTier` (`catalog`,
-`default_only`, `session_advertised`, `unavailable`) and `catalogReason` for its
-localized tier and reason labels rather than treating every non-catalog host as a
-generic failure. `ModelCatalogView` supplies `providers` (`ProviderView` with `kind`
-`"real"` or `"host_managed"`, `displayName`, `isDefault`, and `canEdit`), `source`,
-`customizable`, `readonlyReason`, `harnessId`, `defaultProvider`, `defaultModel`,
-and `droppedCount` (sanitized omission count only). `host_managed` rows are shown
-explicitly as host-managed destinations and are never disguised as real providers
-or given `provider.id = harness_id`. `loadCatalog` calls `hub.listModels` for
-`catalogAvailable === true` and for `catalogTier === "default_only"` (such as `dsh`),
-rendering the loaded `defaultProvider`/`defaultModel` destination under amber
-`Default model only` status without an `UNSUPPORTED` banner; only other
-`catalogAvailable === false` tiers skip `listModels`. The source label uses
-customizable source copy for `customizable: true` catalogs and read-only source copy
-otherwise. After opening a session, the workbench loads
-`session.advertisedModels()` and `session.currentModel()` best-effort and the
-Inspector shows the catalog tier, default model, and session models when available.
+- Forwarded `model` applies to both `agentic` and `structured_shot` sessions when the matched `ProfileBindingView.supportsModelSelection` is `true`, and includes `provider` only when `supportsModelProvider` is `true`.
+- **Manual `modelId` override** stays editable in Real mode on `agentic` and `structured_shot` when no session is open, opening, or closing and the binding reports `supportsModelSelection` — decoupled from `ModelCatalogView.customizable`, `catalogAvailable`, and catalog refusals.
+- **Manual `provider` override** additionally requires `supportsModelProvider` and, when a catalog is loaded, at least one surviving `kind === "real"` provider row — independent of `customizable`, `catalogAvailable`/`catalogTier`, and catalog refusals. Read-only `catalog` catalogs (`codex`) and `default_only` catalogs (`dsh`) with real providers allow it, as do absent, `session_advertised`/`unavailable`, or refused catalogs where no catalog is loaded; a loaded `host_managed`-only catalog does not.
+- **Forwarded provider values:** any trimmed, non-blank typed provider ID other than `"host_managed"` is forwarded (including unknown IDs or `harnessId` when typed) without requiring catalog membership. Typing `"host_managed"` or using a `host_managed`-only catalog omits `provider`. Callers should supply a real provider ID when known, never `"host_managed"`, and omit `provider` for `host_managed`-only destinations. Kernel admission enforces `supports_model_provider` and `safe_catalog_name`, and the driver adjudicates the model/provider pair.
+- **`api` and `baseUrl` inputs** require a customizable catalog with Customize enabled.
+- **Real `pure_reasoning` mode:** with a customizable catalog, Customize enables the `provider` and `modelId` overrides (Loopback stays locked).
+
+### Binding selection and inspection
+
+- A binding selector appears when more than one binding owns the active profile.
+- Inspection resolves a row from the profile's binding candidates: an explicitly selected binding is used only when it is among those candidates (an explicit selection outside them resolves to no row); otherwise the default candidate is the first `ready` candidate, or the first candidate overall.
+- When a row resolves, the workbench calls `hub.inspectProfileBinding(runtime, binding, profile)`. It falls back to `hub.inspectProfile(runtime, profile)` only when no row resolves (the profile has no candidates, or an explicit selection is not among them).
+- Inspection reads capabilities, support levels, `supportsModelSelection`, `supportsModelProvider`, `supportsReasoningEffort`, `supportsServiceTier`, and `hostAuth`, refreshing whenever the selected binding or profile changes.
+
+### Provider & Models card and session models
+
+- Consumes `AdaptationView.catalogTier` (`catalog`, `default_only`, `session_advertised`, `unavailable`) and `catalogReason` for localized tier and reason labels rather than treating non-catalog hosts as generic failures.
+- Reads `ModelCatalogView` fields: `providers` (`ProviderView` with `kind` `"real"` or `"host_managed"`, `displayName`, `isDefault`, `canEdit`), `source`, `customizable`, `readonlyReason`, `harnessId`, `defaultProvider`, `defaultModel`, and `droppedCount` (sanitized omission count only). `host_managed` rows are shown explicitly as host-managed destinations and are never disguised as real providers or assigned `provider.id = harness_id`.
+- Calls `hub.listModels` for `catalogAvailable === true` and for `catalogTier === "default_only"` (such as `dsh`), rendering `defaultProvider`/`defaultModel` under amber `Default model only` status without an `UNSUPPORTED` banner. Other `catalogAvailable === false` tiers (`session_advertised`, `unavailable`) skip `listModels` and show an amber tier label (red only for a real `listModels` refusal).
+- Uses customizable source copy when `customizable: true` and read-only source copy otherwise.
+- Best-effort loads `session.advertisedModels()` and `session.currentModel()` after session open, and displays catalog tier, default model, and session models in the Inspector.
+- Preserves observed session-advertised and current models across session close; clears them only on host/runtime/mode switch or Discovery-panel Refresh (`discover()`), not Provider & Models catalog Refresh.
+- **Clickable advertised models:** clicking a model fills the `modelId` override and, when `model.provider` is non-blank, syncs `override.provider` to its trimmed value. Unless a turn is sending, an open `acp` session also calls `session.setModel({ modelId })`, and an open `pi-rpc` session calls `session.setModel({ provider, modelId })`, preferring the trimmed `model.provider` over the trimmed effective consent provider when that value is non-blank and not `"host_managed"` (PiRPC requires an explicit provider; otherwise the click fills the override only). A successful `setModel` updates the observed current model and clears `turnRefusal`.
+
+### Session controls and Console
+
+- Displays per-binding `hostAuth` badges, the `PermissionMode` selector (`none` / `denyAll` default / `default` / `allowAll` / `interactive`), HITL approval prompts, multimodal attachments, resume token + Resume, `SandboxPolicy`/`instructions`/`maxTurns`, mid-turn `steer()`, `Plan`/structured `tool_call_update`/rich `UsageView` rendering, sanitized discovery failure reasons, and `outcome.usage` summaries.
+- Passes an explicit `timeoutMs` of `30_000` with no request-level deadline field.
+- Provides editable `outputSchema` (must be a JSON object; non-object or invalid schema JSON is refused before send with `console.invalidOutputSchema`) and optional `instructions` inputs.
+- Renders `FrameView::Plan` frames, shows `promptDispatched` on refusals, and keeps `close-session` clickable while a turn is sending.
+- Resets `turnToken`/`sending`/`cancelling` only after `close()` succeeds (leaving them unchanged on a close refusal). Cancel is a no-op while closing.
 
 The workbench grants only `${dataDir}` filesystem writes plus the optional development
 environment variables `AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and
