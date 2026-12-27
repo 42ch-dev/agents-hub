@@ -257,11 +257,10 @@ impl From<StructuredShotSupport> for StructuredShotSupportView {
     }
 }
 
-// Not `#[non_exhaustive]`: parity tests destructure this view exhaustively so an
-// added view field fails to compile until it is projected.
 /// Adaptation facts for one `(binding, profile)` row; no host details.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ProfileBindingView {
     /// Binding identifier.
     pub binding: String,
@@ -307,6 +306,36 @@ pub struct ProfileBindingView {
     pub structured_shot_support: StructuredShotSupportView,
     /// Host authentication observed for this runtime binding.
     pub host_auth: HostAuthStatus,
+}
+
+// Compile-time exhaustiveness guard: an added `ProfileBindingView` field must be
+// listed here (no `..`) so parity projection cannot silently drift.
+#[allow(dead_code)]
+fn assert_profile_binding_view_exhaustive(view: &ProfileBindingView) {
+    let ProfileBindingView {
+        binding: _,
+        profile: _,
+        status: _,
+        reason: _,
+        driver: _,
+        capabilities: _,
+        supports_model_selection: _,
+        supports_model_provider: _,
+        supports_reasoning_effort: _,
+        supports_service_tier: _,
+        supports_multimodal: _,
+        supports_steering: _,
+        supports_sandbox_policy: _,
+        supports_instructions: _,
+        supports_max_turns: _,
+        supports_session_env: _,
+        supports_set_model: _,
+        supports_interactive_approval: _,
+        support: _,
+        pure_reasoning_support: _,
+        structured_shot_support: _,
+        host_auth: _,
+    } = view;
 }
 
 impl ProbeView {

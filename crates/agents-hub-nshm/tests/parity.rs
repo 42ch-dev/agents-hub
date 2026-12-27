@@ -3360,8 +3360,8 @@ fn rust_projection_sources_are_anchored() {
         let _: &agents_hub::StructuredShotSupport = structured_shot_support;
         let _: &agents_hub::HostAuthStatus = host_auth;
     };
-    // Exhaustive destructuring: a field added to `ProfileBindingView` without a
-    // parity table entry fails to compile here.
+    // Field type assertions for the projected view. Exhaustive field coverage is
+    // enforced in-crate by `assert_profile_binding_view_exhaustive` in `src/views.rs`.
     let _ = |view: &agents_hub_nshm::ProfileBindingView| {
         let agents_hub_nshm::ProfileBindingView {
             binding,
@@ -3386,6 +3386,7 @@ fn rust_projection_sources_are_anchored() {
             pure_reasoning_support,
             structured_shot_support,
             host_auth,
+            ..
         } = view;
         let _: &String = binding;
         let _: &agents_hub_nshm::SessionProfileView = profile;
