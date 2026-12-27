@@ -1261,12 +1261,13 @@ mod tests {
         assert_eq!(outcome.expect("turn outcome"), 7);
     }
 
-    struct HangingDriver {
+    struct TurnHangDriver {
         cancelled: Arc<std::sync::atomic::AtomicBool>,
+        cancel_error: Option<(Refusal, &'static str, bool)>,
     }
 
     #[async_trait]
-    impl DriverSession for HangingDriver {
+    impl DriverSession for TurnHangDriver {
         fn id(&self) -> SessionHandle {
             SessionHandle::mint()
         }
@@ -1289,40 +1290,12 @@ mod tests {
 
         async fn cancel(&self) -> Result<(), Refused> {
             self.cancelled.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn close(&self) -> Result<ReclaimProof, Refused> {
-            Err(Refusal::Unsupported.into())
-        }
-    }
-
-    struct CancelRefusingDriver;
-
-    #[async_trait]
-    impl DriverSession for CancelRefusingDriver {
-        fn id(&self) -> SessionHandle {
-            SessionHandle::mint()
-        }
-
-        fn capabilities(&self) -> Capabilities {
-            Capabilities::default()
-        }
-
-        async fn attest(&self) -> Result<Attestation, Refused> {
-            Err(Refusal::Unsupported.into())
-        }
-
-        async fn turn(
-            &self,
-            _request: TurnRequest,
-            _sink: &mut dyn FrameSink,
-        ) -> Result<TurnOutcome, Refused> {
-            std::future::pending().await
-        }
-
-        async fn cancel(&self) -> Result<(), Refused> {
-            Err(Refused::new(Refusal::Internal, "cancel refused").with_prompt_dispatched(true))
+            match self.cancel_error {
+                Some((code, message, dispatched)) => {
+                    Err(Refused::new(code, message).with_prompt_dispatched(dispatched))
+                }
+                None => Ok(()),
+            }
         }
 
         async fn close(&self) -> Result<ReclaimProof, Refused> {
@@ -1332,8 +1305,12 @@ mod tests {
 
     #[tokio::test]
     async fn turn_timeout_preserves_non_timeout_cancel_refusal() {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let error = stream_turn(
-            Arc::new(CancelRefusingDriver),
+            Arc::new(TurnHangDriver {
+                cancelled,
+                cancel_error: Some((Refusal::Internal, "cancel refused", true)),
+            }),
             TurnRequest::Agentic {
                 prompt: "hang".to_owned(),
             },
@@ -1360,8 +1337,9 @@ mod tests {
     #[tokio::test]
     async fn turn_timeout_cancels_and_refuses_interactive_turn() {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let driver = Arc::new(HangingDriver {
+        let driver = Arc::new(TurnHangDriver {
             cancelled: Arc::clone(&cancelled),
+            cancel_error: None,
         }) as Arc<dyn DriverSession>;
         let error = stream_turn(
             driver,
@@ -1464,30 +1442,52 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
-    async fn prepare_structured_shot_preserves_payload_canaries() {
-        let prompt = "\\ /Users/private/file api_key".to_owned();
-        let output_schema = json!({"data": "x".repeat(70 * 1024)});
-        let driver = Arc::new(GatedDriver {
+    fn gated_driver(support: CapabilitySupport) -> Arc<dyn DriverSession> {
+        Arc::new(GatedDriver {
             cancel_entered: Arc::new(Notify::new()),
             close_entered: Arc::new(Notify::new()),
             release_cancel: Arc::new(Notify::new()),
             release_close: Arc::new(Notify::new()),
-            pure_reasoning_support: PureReasoningSupport::all(
-                CapabilitySupport::ProtocolUnsupported,
-            ),
-        }) as Arc<dyn DriverSession>;
+            pure_reasoning_support: PureReasoningSupport::all(support),
+        }) as Arc<dyn DriverSession>
+    }
+
+    fn pure_request() -> TurnRequestView {
+        TurnRequestView {
+            profile: Some(SessionProfileView::PureReasoning),
+            consent: Some(crate::views::DestinationView {
+                provider: "test".to_owned(),
+                model_id: "test-model".to_owned(),
+                api: "test".to_owned(),
+                base_url: "https://test.invalid".to_owned(),
+            }),
+            prompt: "{}".to_owned(),
+            output_schema: None,
+            instructions: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    fn structured_request(prompt: &str, schema: serde_json::Value) -> TurnRequestView {
+        TurnRequestView {
+            profile: Some(SessionProfileView::StructuredShot),
+            consent: None,
+            prompt: prompt.to_owned(),
+            output_schema: Some(schema),
+            instructions: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_structured_shot_preserves_payload_canaries() {
+        let prompt = "\\ /Users/private/file api_key".to_owned();
+        let output_schema = json!({"data": "x".repeat(70 * 1024)});
+        let driver = gated_driver(CapabilitySupport::ProtocolUnsupported);
         let prepared = Session::prepare_turn(
             &driver,
             SessionProfileView::StructuredShot,
-            TurnRequestView {
-                profile: Some(SessionProfileView::StructuredShot),
-                consent: None,
-                prompt: prompt.clone(),
-                output_schema: Some(output_schema.clone()),
-                instructions: None,
-                attachments: Vec::new(),
-            },
+            structured_request(&prompt, output_schema.clone()),
         )
         .await
         .expect("structured shot request prepares");
@@ -1500,71 +1500,33 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_turn_uses_pure_reasoning_support_for_prelude_gate() {
-        let request = || TurnRequestView {
-            profile: Some(SessionProfileView::PureReasoning),
-            consent: Some(crate::views::DestinationView {
-                provider: "test".to_owned(),
-                model_id: "test-model".to_owned(),
-                api: "test".to_owned(),
-                base_url: "https://test.invalid".to_owned(),
-            }),
-            prompt: "{}".to_owned(),
-            output_schema: None,
-            instructions: None,
-            attachments: Vec::new(),
-        };
-        let driver = |support| {
-            Arc::new(GatedDriver {
-                cancel_entered: Arc::new(Notify::new()),
-                close_entered: Arc::new(Notify::new()),
-                release_cancel: Arc::new(Notify::new()),
-                release_close: Arc::new(Notify::new()),
-                pure_reasoning_support: support,
-            }) as Arc<dyn DriverSession>
-        };
-
-        let supported = driver(PureReasoningSupport::all(CapabilitySupport::Supported));
-        let prepared =
-            Session::prepare_turn(&supported, SessionProfileView::PureReasoning, request())
-                .await
-                .expect("supported PureReasoning session skips prelude attestation");
+        let supported = gated_driver(CapabilitySupport::Supported);
+        let prepared = Session::prepare_turn(
+            &supported,
+            SessionProfileView::PureReasoning,
+            pure_request(),
+        )
+        .await
+        .expect("supported PureReasoning session skips prelude attestation");
         assert!(matches!(prepared, TurnRequest::PureReasoning(_)));
 
-        let unsupported = driver(PureReasoningSupport::all(
-            CapabilitySupport::ProtocolUnsupported,
-        ));
-        let error =
-            Session::prepare_turn(&unsupported, SessionProfileView::PureReasoning, request())
-                .await
-                .expect_err("unsupported PureReasoning session must attest");
+        let unsupported = gated_driver(CapabilitySupport::ProtocolUnsupported);
+        let error = Session::prepare_turn(
+            &unsupported,
+            SessionProfileView::PureReasoning,
+            pure_request(),
+        )
+        .await
+        .expect_err("unsupported PureReasoning session must attest");
         assert_eq!(error.code(), Some("UNSUPPORTED"));
     }
 
     #[tokio::test]
     async fn prepare_turn_forwards_pure_and_structured_shot_instructions() {
-        let driver = || {
-            Arc::new(GatedDriver {
-                cancel_entered: Arc::new(Notify::new()),
-                close_entered: Arc::new(Notify::new()),
-                release_cancel: Arc::new(Notify::new()),
-                release_close: Arc::new(Notify::new()),
-                pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
-            }) as Arc<dyn DriverSession>
-        };
-        let pure = TurnRequestView {
-            profile: Some(SessionProfileView::PureReasoning),
-            consent: Some(crate::views::DestinationView {
-                provider: "test".to_owned(),
-                model_id: "test-model".to_owned(),
-                api: "test".to_owned(),
-                base_url: "https://test.invalid".to_owned(),
-            }),
-            prompt: "{}".to_owned(),
-            output_schema: None,
-            instructions: Some("caller @ instruction".to_owned()),
-            attachments: Vec::new(),
-        };
-        let prepared = Session::prepare_turn(&driver(), SessionProfileView::PureReasoning, pure)
+        let driver = gated_driver(CapabilitySupport::Supported);
+        let mut pure = pure_request();
+        pure.instructions = Some("caller @ instruction".to_owned());
+        let prepared = Session::prepare_turn(&driver, SessionProfileView::PureReasoning, pure)
             .await
             .expect("pure request with instructions prepares");
         let TurnRequest::PureReasoning(pure) = prepared else {
@@ -1572,16 +1534,10 @@ mod tests {
         };
         assert_eq!(pure.instructions.as_deref(), Some("caller @ instruction"));
 
-        let structured = TurnRequestView {
-            profile: Some(SessionProfileView::StructuredShot),
-            consent: None,
-            prompt: r#"{"task":true}"#.to_owned(),
-            output_schema: Some(json!({"type": "object"})),
-            instructions: Some("structured @ instruction".to_owned()),
-            attachments: Vec::new(),
-        };
+        let mut structured = structured_request(r#"{"task":true}"#, json!({"type": "object"}));
+        structured.instructions = Some("structured @ instruction".to_owned());
         let prepared =
-            Session::prepare_turn(&driver(), SessionProfileView::StructuredShot, structured)
+            Session::prepare_turn(&driver, SessionProfileView::StructuredShot, structured)
                 .await
                 .expect("structured-shot request with instructions prepares");
         let TurnRequest::StructuredShot(task) = prepared else {
@@ -1594,13 +1550,10 @@ mod tests {
 
         let agentic = TurnRequestView {
             profile: Some(SessionProfileView::Agentic),
-            consent: None,
-            prompt: "hello".to_owned(),
-            output_schema: None,
             instructions: Some("nope".to_owned()),
-            attachments: Vec::new(),
+            ..TurnRequestView::new("hello".to_owned())
         };
-        let error = Session::prepare_turn(&driver(), SessionProfileView::Agentic, agentic)
+        let error = Session::prepare_turn(&driver, SessionProfileView::Agentic, agentic)
             .await
             .expect_err("instructions are rejected for agentic turns");
         assert_eq!(error.code(), Some("INVALID_INPUT"));
@@ -1608,47 +1561,21 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_turn_rejects_attachments_on_non_agentic_profiles() {
-        let driver = || {
-            Arc::new(GatedDriver {
-                cancel_entered: Arc::new(Notify::new()),
-                close_entered: Arc::new(Notify::new()),
-                release_cancel: Arc::new(Notify::new()),
-                release_close: Arc::new(Notify::new()),
-                pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
-            }) as Arc<dyn DriverSession>
-        };
+        let driver = gated_driver(CapabilitySupport::Supported);
         let attachment = || crate::views::ContentBlockView::Text {
             text: "x".to_owned(),
         };
-        let pure = TurnRequestView {
-            profile: Some(SessionProfileView::PureReasoning),
-            consent: Some(crate::views::DestinationView {
-                provider: "test".to_owned(),
-                model_id: "test-model".to_owned(),
-                api: "test".to_owned(),
-                base_url: "https://test.invalid".to_owned(),
-            }),
-            prompt: "{}".to_owned(),
-            output_schema: None,
-            instructions: None,
-            attachments: vec![attachment()],
-        };
-        let error = Session::prepare_turn(&driver(), SessionProfileView::PureReasoning, pure)
+        let mut pure = pure_request();
+        pure.attachments = vec![attachment()];
+        let error = Session::prepare_turn(&driver, SessionProfileView::PureReasoning, pure)
             .await
             .expect_err("pure-reasoning turns reject attachments");
         assert_eq!(error.code(), Some("INVALID_INPUT"));
-        let structured = TurnRequestView {
-            profile: Some(SessionProfileView::StructuredShot),
-            consent: None,
-            prompt: r#"{"task":true}"#.to_owned(),
-            output_schema: Some(json!({"type": "object"})),
-            instructions: None,
-            attachments: vec![attachment()],
-        };
-        let error =
-            Session::prepare_turn(&driver(), SessionProfileView::StructuredShot, structured)
-                .await
-                .expect_err("structured-shot turns reject attachments");
+        let mut structured = structured_request(r#"{"task":true}"#, json!({"type": "object"}));
+        structured.attachments = vec![attachment()];
+        let error = Session::prepare_turn(&driver, SessionProfileView::StructuredShot, structured)
+            .await
+            .expect_err("structured-shot turns reject attachments");
         assert_eq!(error.code(), Some("INVALID_INPUT"));
     }
 }

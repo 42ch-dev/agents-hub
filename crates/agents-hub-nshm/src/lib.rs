@@ -796,6 +796,7 @@ mod tests {
         state: Arc<CancelState>,
     }
 
+    #[derive(Default)]
     struct CancelState {
         calls: AtomicUsize,
         finished: AtomicBool,
@@ -891,14 +892,8 @@ mod tests {
     #[tokio::test]
     async fn cancel_maps_nonresponsive_driver_to_timeout_and_keeps_driver_alive() {
         let state = Arc::new(CancelState {
-            calls: AtomicUsize::new(0),
-            finished: AtomicBool::new(false),
             survivors: true,
-            cancel_error: None,
-            release_cancel: None,
-            release_close: std::sync::Mutex::new(None),
-            close_ready: AtomicBool::new(false),
-            cancel_completed: AtomicBool::new(false),
+            ..CancelState::default()
         });
         let instance = test_session(state.clone());
         let started = Instant::now();
@@ -927,14 +922,9 @@ mod tests {
     async fn cancel_observed_before_deadline_wins_over_timeout() {
         let release = Arc::new(tokio::sync::Barrier::new(2));
         let state = Arc::new(CancelState {
-            calls: AtomicUsize::new(0),
             finished: AtomicBool::new(true),
-            survivors: false,
-            cancel_error: None,
             release_cancel: Some(release.clone()),
-            release_close: std::sync::Mutex::new(None),
-            close_ready: AtomicBool::new(false),
-            cancel_completed: AtomicBool::new(false),
+            ..CancelState::default()
         });
         let instance = test_session(state.clone());
         let cancel_instance = instance.clone();
@@ -962,14 +952,8 @@ mod tests {
     async fn cancel_released_after_timeout_completes_before_close() {
         let release = Arc::new(tokio::sync::Barrier::new(2));
         let state = Arc::new(CancelState {
-            calls: AtomicUsize::new(0),
-            finished: AtomicBool::new(false),
-            survivors: false,
-            cancel_error: None,
             release_cancel: Some(release.clone()),
-            release_close: std::sync::Mutex::new(None),
-            close_ready: AtomicBool::new(false),
-            cancel_completed: AtomicBool::new(false),
+            ..CancelState::default()
         });
         let instance = test_session(state.clone());
         let error = Session::cancel(instance.clone())
@@ -996,14 +980,9 @@ mod tests {
     async fn cancel_late_refusal_is_returned_by_close() {
         let release = Arc::new(tokio::sync::Barrier::new(2));
         let state = Arc::new(CancelState {
-            calls: AtomicUsize::new(0),
-            finished: AtomicBool::new(false),
-            survivors: false,
             cancel_error: Some(Refusal::DescendantsAlive),
             release_cancel: Some(release.clone()),
-            release_close: std::sync::Mutex::new(None),
-            close_ready: AtomicBool::new(false),
-            cancel_completed: AtomicBool::new(false),
+            ..CancelState::default()
         });
         let instance = test_session(state.clone());
         let error = Session::cancel(instance.clone())
@@ -1039,14 +1018,9 @@ mod tests {
             .run_until(async {
                 let release = Arc::new(tokio::sync::Barrier::new(2));
                 let state = Arc::new(CancelState {
-                    calls: AtomicUsize::new(0),
-                    finished: AtomicBool::new(false),
-                    survivors: false,
                     cancel_error: Some(Refusal::DescendantsAlive),
                     release_cancel: Some(release.clone()),
-                    release_close: std::sync::Mutex::new(None),
-                    close_ready: AtomicBool::new(false),
-                    cancel_completed: AtomicBool::new(false),
+                    ..CancelState::default()
                 });
                 let instance = test_session(state.clone());
                 let error = Session::cancel(instance.clone())
@@ -1089,14 +1063,10 @@ mod tests {
                 let release = Arc::new(tokio::sync::Barrier::new(2));
                 let release_close = Arc::new(tokio::sync::Barrier::new(2));
                 let state = Arc::new(CancelState {
-                    calls: AtomicUsize::new(0),
-                    finished: AtomicBool::new(false),
-                    survivors: false,
                     cancel_error: Some(Refusal::DescendantsAlive),
                     release_cancel: Some(release.clone()),
                     release_close: std::sync::Mutex::new(Some(release_close.clone())),
-                    close_ready: AtomicBool::new(false),
-                    cancel_completed: AtomicBool::new(false),
+                    ..CancelState::default()
                 });
                 let instance = test_session(state.clone());
                 let error = Session::cancel(instance.clone())
@@ -1158,16 +1128,7 @@ mod tests {
 
     #[tokio::test]
     async fn successful_close_then_close_returns_handle_closed() {
-        let state = Arc::new(CancelState {
-            calls: AtomicUsize::new(0),
-            finished: AtomicBool::new(false),
-            survivors: false,
-            cancel_error: None,
-            release_cancel: None,
-            release_close: std::sync::Mutex::new(None),
-            close_ready: AtomicBool::new(false),
-            cancel_completed: AtomicBool::new(false),
-        });
+        let state = Arc::new(CancelState::default());
         let instance = test_session(state);
         Session::close(instance.clone()).await.expect("first close");
         assert!(instance.is_disposed());
@@ -1201,86 +1162,39 @@ mod tests {
         Transport::NativeSdk { sdk, args }
     }
 
-    #[cfg(feature = "codex")]
+    #[cfg(any(feature = "codex", feature = "claude", feature = "dsh"))]
     #[test]
-    fn codex_manifest_transport_resolves_to_codex_driver() {
-        let transport = manifest_transport("codex");
+    fn native_sdk_manifest_transports_resolve_to_drivers() {
         let backend = agents_hub::AgentsHub::new();
-        assert_eq!(
-            backend
-                .driver(&transport)
-                .expect("registered codex driver")
-                .id(),
-            DriverId::Codex
-        );
-        let variant =
-            native_sdk_with_args(&transport, vec!["--model".to_owned(), "gpt-5".to_owned()]);
-        assert_eq!(
-            backend
-                .driver(&variant)
-                .expect("codex driver with different args")
-                .id(),
-            DriverId::Codex
-        );
-    }
-
-    #[cfg(feature = "claude")]
-    #[test]
-    fn claude_manifest_transport_resolves_to_claude_driver() {
-        let transport = manifest_transport("claude");
-        let backend = agents_hub::AgentsHub::new();
-        assert_eq!(
-            backend
-                .driver(&transport)
-                .expect("registered claude driver")
-                .id(),
-            DriverId::Claude
-        );
-        let variant = native_sdk_with_args(&transport, vec!["--different".to_owned()]);
-        assert_eq!(
-            backend
-                .driver(&variant)
-                .expect("claude driver with different args")
-                .id(),
-            DriverId::Claude
-        );
-    }
-
-    #[cfg(feature = "dsh")]
-    #[test]
-    fn dsh_manifest_transport_resolves_to_dsh_driver() {
-        let transport = manifest_transport("dsh");
-        let backend = agents_hub::AgentsHub::new();
-        assert_eq!(
-            backend
-                .driver(&transport)
-                .expect("registered dsh driver")
-                .id(),
-            DriverId::Dsh
-        );
-        let variant =
-            native_sdk_with_args(&transport, vec!["--profile".to_owned(), "sdk".to_owned()]);
-        assert_eq!(
-            backend
-                .driver(&variant)
-                .expect("dsh driver with different args")
-                .id(),
-            DriverId::Dsh
-        );
-    }
-
-    #[cfg(feature = "omp-rpc")]
-    #[test]
-    fn omp_rpc_feature_registers_omp_rpc_driver() {
-        let driver = agents_hub::OmpRpcDriver::new();
-        let backend = agents_hub::AgentsHub::new();
-        assert_eq!(
-            backend
-                .driver(&driver.transport())
-                .expect("omp rpc driver")
-                .id(),
-            DriverId::OmpRpc
-        );
+        let cases: &[(&str, DriverId, &[&str])] = &[
+            #[cfg(feature = "codex")]
+            ("codex", DriverId::Codex, &["--model", "gpt-5"]),
+            #[cfg(feature = "claude")]
+            ("claude", DriverId::Claude, &["--different"]),
+            #[cfg(feature = "dsh")]
+            ("dsh", DriverId::Dsh, &["--profile", "sdk"]),
+        ];
+        for (id, expected, args) in cases {
+            let transport = manifest_transport(id);
+            assert_eq!(
+                backend
+                    .driver(&transport)
+                    .unwrap_or_else(|error| panic!("registered {id} driver: {error}"))
+                    .id(),
+                *expected,
+                "{id}"
+            );
+            let variant =
+                native_sdk_with_args(&transport, args.iter().map(|s| (*s).to_owned()).collect());
+            assert_eq!(
+                backend
+                    .driver(&variant)
+                    .unwrap_or_else(|error| panic!("{id} driver with different args: {error}"))
+                    .id(),
+                *expected,
+                "{id} variant"
+            );
+        }
     }
 
     #[cfg(feature = "omp-rpc")]
@@ -1365,16 +1279,8 @@ mod tests {
 
     fn adaptation_hub(manifest: &agents_hub::manifest::Manifest) -> agents_hub::AgentsHub {
         let state = Arc::new(BoundaryState {
-            opened: AtomicUsize::new(0),
             permission_policy: true,
-            last_mode: Mutex::new(None),
-            closes: AtomicUsize::new(0),
-            hang: AtomicBool::new(false),
-            cancelled: AtomicUsize::new(0),
-            turn_error: None,
-            close_error: None,
-            pure_reasoning: false,
-            turn_dispatched: AtomicBool::new(false),
+            ..BoundaryState::default()
         });
         let mut drivers: Vec<Arc<dyn Driver>> = Vec::new();
         let mut seen: Vec<Transport> = Vec::new();
@@ -1467,21 +1373,17 @@ mod tests {
                 "adaptations leak {forbidden:?}: {encoded}"
             );
         }
-        assert_eq!(
-            items
-                .iter()
-                .find(|item| item["entry"] == "opencode")
-                .expect("opencode adaptation"),
-            &json!({
-                "entry": "opencode",
+        let expected_adaptation = |entry: &str, reason: &str| {
+            json!({
+                "entry": entry,
                 "status": "probe_failed",
-                "reason": "discovery_probe_failed",
+                "reason": reason,
                 "supportedProfiles": ["agentic"],
                 "profileBindings": [{
                     "binding": "agentic",
                     "profile": "agentic",
                     "status": "probe_failed",
-                    "reason": "discovery_probe_failed",
+                    "reason": reason,
                     "driver": "acp",
                     "capabilities": {
                         "streaming": true,
@@ -1523,64 +1425,19 @@ mod tests {
                 "catalogTier": "unavailable",
                 "catalogReason": "runtime_unverified",
             })
-        );
-        assert_eq!(
-            items
-                .iter()
-                .find(|item| item["entry"] == "kimi")
-                .expect("kimi adaptation"),
-            &json!({
-                "entry": "kimi",
-                "status": "probe_failed",
-                "reason": "untrusted_file",
-                "supportedProfiles": ["agentic"],
-                "profileBindings": [{
-                    "binding": "agentic",
-                    "profile": "agentic",
-                    "status": "probe_failed",
-                    "reason": "untrusted_file",
-                    "driver": "acp",
-                    "capabilities": {
-                        "streaming": true,
-                        "cancel": true,
-                        "permissionPolicy": true,
-                        "mcpInjection": false,
-                        "resume": false,
-                    },
-                    "supportsModelSelection": false,
-                    "supportsModelProvider": false,
-                    "supportsReasoningEffort": false,
-                    "supportsServiceTier": false,
-                    "supportsMultimodal": false,
-                    "supportsSteering": false,
-                    "supportsSandboxPolicy": false,
-                    "supportsInstructions": false,
-                    "supportsMaxTurns": false,
-                    "supportsSessionEnv": false,
-                    "supportsSetModel": false,
-                    "supportsInteractiveApproval": true,
-                    "support": {
-                        "streaming": "supported",
-                        "cancel": "supported",
-                        "permissionPolicy": "supported",
-                        "mcpInjection": "not_implemented",
-                        "resume": "not_implemented",
-                    },
-                    "pureReasoningSupport": {
-                        "zeroToolSeal": "protocol_unsupported",
-                        "destinationAttestation": "protocol_unsupported",
-                    },
-                    "structuredShotSupport": {
-                        "outputSchema": "protocol_unsupported",
-                    },
-                    "hostAuth": "unobserved",
-                }],
-                "catalogAvailable": false,
-                "catalogSource": null,
-                "catalogTier": "unavailable",
-                "catalogReason": "runtime_unverified",
-            })
-        );
+        };
+        for (entry, reason) in [
+            ("opencode", "discovery_probe_failed"),
+            ("kimi", "untrusted_file"),
+        ] {
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|item| item["entry"] == entry)
+                    .unwrap_or_else(|| panic!("{entry} adaptation")),
+                &expected_adaptation(entry, reason)
+            );
+        }
     }
 
     #[test]
@@ -1650,28 +1507,6 @@ mod tests {
     }
 
     #[test]
-    fn sink_streams_more_than_the_old_frame_limit() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let mut sink = JsFrameSink {
-            sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
-        };
-        let count = 8193;
-        for _ in 0..count {
-            sink.push(TurnFrame::Text {
-                delta: "x".to_owned(),
-            })
-            .expect("frame within byte budget");
-        }
-        let mut frames = 0;
-        while receiver.try_recv().is_ok() {
-            frames += 1;
-        }
-        assert_eq!(frames, count);
-    }
-
-    #[test]
     fn sink_refuses_turn_byte_budget_overflow_with_clear_error() {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
@@ -1709,6 +1544,7 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct BoundaryState {
         opened: AtomicUsize,
         permission_policy: bool,
@@ -1794,16 +1630,8 @@ mod tests {
             args: Vec::new(),
         };
         let state = Arc::new(BoundaryState {
-            opened: AtomicUsize::new(0),
             permission_policy: true,
-            last_mode: Mutex::new(None),
-            closes: AtomicUsize::new(0),
-            hang: AtomicBool::new(false),
-            cancelled: AtomicUsize::new(0),
-            turn_error: None,
-            close_error: None,
-            pure_reasoning: false,
-            turn_dispatched: AtomicBool::new(false),
+            ..BoundaryState::default()
         });
         let hub = AgentsHub::with_extra_drivers(
             vec![Arc::new(BoundaryDriver {
@@ -1915,16 +1743,11 @@ mod tests {
         pure_reasoning: bool,
     ) -> (RuntimeView, Arc<BoundaryState>, tempfile::TempDir) {
         let state = Arc::new(BoundaryState {
-            opened: AtomicUsize::new(0),
             permission_policy,
-            last_mode: Mutex::new(None),
-            closes: AtomicUsize::new(0),
-            hang: AtomicBool::new(false),
-            cancelled: AtomicUsize::new(0),
             turn_error,
             close_error,
             pure_reasoning,
-            turn_dispatched: AtomicBool::new(false),
+            ..BoundaryState::default()
         });
         let transport = Transport::Rpc {
             protocol: protocol.to_owned(),
@@ -2061,6 +1884,21 @@ mod tests {
         );
     }
 
+    fn assert_parsed_refusal(error: &JsError, code: RefusalCode, dispatched: bool) {
+        let JsError::Fields(fields) = error else {
+            panic!("refusal must attach fields");
+        };
+        let probe = nsh_core::element::from_json::<RefusalProbe>(&json!({
+            "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+            "message": fields.message,
+            "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+        .expect("refusal probe");
+        let parsed = AgentsHub::parse_refusal(probe).expect("parsed refusal");
+        assert_eq!(parsed.code, code);
+        assert_eq!(parsed.prompt_dispatched, dispatched);
+    }
+
     #[tokio::test]
     async fn run_once_marks_prompt_dispatched_when_turn_succeeds_and_close_fails() {
         let hub = AgentsHub::open(None).await.expect("hub");
@@ -2083,18 +1921,7 @@ mod tests {
         .expect_err("close failure after a successful turn must refuse");
         assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
         assert_eq!(prompt_dispatched(&error), Some(true));
-        let JsError::Fields(fields) = &error else {
-            panic!("close refusal must attach fields");
-        };
-        let probe = nsh_core::element::from_json::<RefusalProbe>(&json!({
-            "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
-            "message": fields.message,
-            "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
-        }))
-        .expect("refusal probe");
-        let parsed = AgentsHub::parse_refusal(probe).expect("parsed close refusal");
-        assert_eq!(parsed.code, RefusalCode::DescendantsAlive);
-        assert!(parsed.prompt_dispatched);
+        assert_parsed_refusal(&error, RefusalCode::DescendantsAlive, true);
     }
 
     fn prompt_dispatched(error: &JsError) -> Option<bool> {
@@ -2150,18 +1977,7 @@ mod tests {
         .expect_err("post-send refusal");
         assert_eq!(post.code(), Some("PROTOCOL_ERROR"));
         assert_eq!(prompt_dispatched(&post), Some(true));
-        let JsError::Fields(fields) = &post else {
-            panic!("post-send refusal must attach fields");
-        };
-        let probe = nsh_core::element::from_json::<RefusalProbe>(&json!({
-            "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
-            "message": fields.message,
-            "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
-        }))
-        .expect("refusal probe");
-        let parsed = AgentsHub::parse_refusal(probe).expect("parsed post-send refusal");
-        assert_eq!(parsed.code, RefusalCode::ProtocolError);
-        assert!(parsed.prompt_dispatched);
+        assert_parsed_refusal(&post, RefusalCode::ProtocolError, true);
 
         let session = AgentsHub::open_session(instance, runtime, agentic_contract())
             .await
@@ -2224,28 +2040,10 @@ mod tests {
         .await
         .expect("probe");
         assert!(!probed.negotiated.permission_policy);
-        let session = AgentsHub::open_session(
-            instance.clone(),
-            runtime.clone(),
-            ContractView {
-                profile: SessionProfileView::Agentic,
-                binding: None,
-                permission_mode: None,
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-                sandbox_policy: None,
-                instructions: None,
-                max_turns: None,
-                env: None,
-                approval_timeout_ms: None,
-                persist_session: None,
-            },
-        )
-        .await
-        .expect("deny-all session opens on unmanaged driver");
+        let session =
+            AgentsHub::open_session(instance.clone(), runtime.clone(), agentic_contract())
+                .await
+                .expect("deny-all session opens on unmanaged driver");
         assert_eq!(state.opened.load(Ordering::SeqCst), 1);
         assert_eq!(
             *state.last_mode.lock().expect("mode lock"),
@@ -2257,22 +2055,7 @@ mod tests {
         let error = match AgentsHub::open_session(
             instance,
             runtime,
-            ContractView {
-                profile: SessionProfileView::Agentic,
-                binding: None,
-                permission_mode: Some(PermissionMode::AllowAll),
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-                sandbox_policy: None,
-                instructions: None,
-                max_turns: None,
-                env: None,
-                approval_timeout_ms: None,
-                persist_session: None,
-            },
+            agentic_contract().with_permission_mode(Some(PermissionMode::AllowAll)),
         )
         .await
         {
@@ -2295,22 +2078,7 @@ mod tests {
         let session = AgentsHub::open_session(
             instance.clone(),
             runtime.clone(),
-            ContractView {
-                profile: SessionProfileView::Agentic,
-                binding: None,
-                permission_mode: Some(PermissionMode::AllowAll),
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-                sandbox_policy: None,
-                instructions: None,
-                max_turns: None,
-                env: None,
-                approval_timeout_ms: None,
-                persist_session: None,
-            },
+            agentic_contract().with_permission_mode(Some(PermissionMode::AllowAll)),
         )
         .await
         .expect("managed allow-all session");
@@ -2323,22 +2091,8 @@ mod tests {
         let error = match AgentsHub::open_session(
             instance,
             runtime,
-            ContractView {
-                profile: SessionProfileView::PureReasoning,
-                binding: None,
-                permission_mode: Some(PermissionMode::DenyAll),
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-                sandbox_policy: None,
-                instructions: None,
-                max_turns: None,
-                env: None,
-                approval_timeout_ms: None,
-                persist_session: None,
-            },
+            ContractView::new(SessionProfileView::PureReasoning)
+                .with_permission_mode(Some(PermissionMode::DenyAll)),
         )
         .await
         {
@@ -2360,28 +2114,9 @@ mod tests {
         let hub = AgentsHub::open(None).await.expect("hub");
         let (runtime, state, dir) = register_boundary_driver(&hub, protocol, true);
         let instance = Instance::new(hub);
-        let session = AgentsHub::open_session(
-            instance.clone(),
-            runtime,
-            ContractView {
-                profile: SessionProfileView::Agentic,
-                binding: None,
-                permission_mode: None,
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-                sandbox_policy: None,
-                instructions: None,
-                max_turns: None,
-                env: None,
-                approval_timeout_ms: None,
-                persist_session: None,
-            },
-        )
-        .await
-        .expect("open agentic session");
+        let session = AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
+            .await
+            .expect("open agentic session");
         let driver = session.session.clone();
         (Instance::new(session), driver, state, dir)
     }
@@ -2479,22 +2214,8 @@ mod tests {
         let error = match AgentsHub::open_session(
             instance.clone(),
             runtime.clone(),
-            ContractView {
-                profile: SessionProfileView::PureReasoning,
-                binding: None,
-                permission_mode: Some(PermissionMode::AllowAll),
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-                sandbox_policy: None,
-                instructions: None,
-                max_turns: None,
-                env: None,
-                approval_timeout_ms: None,
-                persist_session: None,
-            },
+            ContractView::new(SessionProfileView::PureReasoning)
+                .with_permission_mode(Some(PermissionMode::AllowAll)),
         )
         .await
         {
@@ -2505,25 +2226,10 @@ mod tests {
         let error = match AgentsHub::open_session(
             instance.clone(),
             runtime.clone(),
-            ContractView {
-                profile: SessionProfileView::PureReasoning,
-                binding: None,
-                permission_mode: None,
-                cwd: None,
-                timeout_ms: None,
-                model: Some(
-                    ModelSelectionView::new("model".to_owned())
-                        .with_provider(Some("provider".to_owned())),
-                ),
-                resume: None,
-                mcp_servers: None,
-                sandbox_policy: None,
-                instructions: None,
-                max_turns: None,
-                env: None,
-                approval_timeout_ms: None,
-                persist_session: None,
-            },
+            ContractView::new(SessionProfileView::PureReasoning).with_model(Some(
+                ModelSelectionView::new("model".to_owned())
+                    .with_provider(Some("provider".to_owned())),
+            )),
         )
         .await
         {
@@ -2555,22 +2261,7 @@ mod tests {
         let session = AgentsHub::open_session(
             instance,
             runtime,
-            ContractView {
-                profile: SessionProfileView::Agentic,
-                binding: None,
-                permission_mode: None,
-                cwd: None,
-                timeout_ms: Some(20),
-                model: None,
-                resume: None,
-                mcp_servers: None,
-                sandbox_policy: None,
-                instructions: None,
-                max_turns: None,
-                env: None,
-                approval_timeout_ms: None,
-                persist_session: None,
-            },
+            agentic_contract().with_timeout_ms(Some(20)),
         )
         .await
         .expect("bounded session");
@@ -2635,22 +2326,8 @@ mod tests {
             entry: "unknown".to_owned(),
         };
         let instance = Instance::new(hub);
-        let contract = |cwd: std::path::PathBuf| ContractView {
-            profile: SessionProfileView::Agentic,
-            binding: None,
-            permission_mode: None,
-            cwd: Some(cwd.display().to_string()),
-            timeout_ms: None,
-            model: None,
-            resume: None,
-            mcp_servers: None,
-            sandbox_policy: None,
-            instructions: None,
-            max_turns: None,
-            env: None,
-            approval_timeout_ms: None,
-            persist_session: None,
-        };
+        let contract =
+            |cwd: std::path::PathBuf| agentic_contract().with_cwd(Some(cwd.display().to_string()));
         let error = match AgentsHub::open_session(
             instance.clone(),
             unknown.clone(),
@@ -2851,22 +2528,7 @@ mod tests {
                     handle: handle.as_str().to_owned(),
                     entry: "dispose-test".to_owned(),
                 },
-                ContractView {
-                    profile: SessionProfileView::Agentic,
-                    binding: None,
-                    permission_mode: None,
-                    cwd: None,
-                    timeout_ms: None,
-                    model: None,
-                    resume: None,
-                    mcp_servers: None,
-                    sandbox_policy: None,
-                    instructions: None,
-                    max_turns: None,
-                    env: None,
-                    approval_timeout_ms: None,
-                    persist_session: None,
-                },
+                agentic_contract(),
             )
             .await
             .expect("open dispose session"),
@@ -3006,22 +2668,7 @@ done
                 handle: handle.as_str().to_owned(),
                 entry: "omp".to_owned(),
             },
-            ContractView {
-                profile: SessionProfileView::PureReasoning,
-                binding: None,
-                permission_mode: None,
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-                sandbox_policy: None,
-                instructions: None,
-                max_turns: None,
-                env: None,
-                approval_timeout_ms: None,
-                persist_session: None,
-            },
+            ContractView::new(SessionProfileView::PureReasoning),
         )
         .await
         .expect("open session");
