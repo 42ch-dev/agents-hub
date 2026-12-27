@@ -2,25 +2,23 @@
 
 mod common;
 
-use common::current_uid;
+use common::{Recorder, assert_clean_proof, current_uid, set_mode, write_executable, write_rc};
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    AcpDriver, AgentsHub, CapabilitySupport, CatalogSource, Driver, DriverId, FrameSink,
-    HostAuthStatus, ModelInfo, PermissionMode, ProviderInfo, PureReasoningSupport, Refusal,
-    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame,
-    TurnRequest,
+    AcpDriver, AgentsHub, CapabilitySupport, CatalogSource, Driver, DriverId, HostAuthStatus,
+    ModelInfo, PermissionMode, ProviderInfo, PureReasoningSupport, Refusal, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub_dev::OmpRpcCatalogDriver;
-use agents_hub_dev::supervise::{Cleanup, TreeExit};
+use agents_hub_dev::supervise::Cleanup;
 use tempfile::TempDir;
 
 fn write_wrapper(path: &Path) {
@@ -29,21 +27,7 @@ fn write_wrapper(path: &Path) {
     let script = format!(
         "#!/bin/sh\nif [ \"$1\" = \"--mode\" ] && [ \"$2\" = \"acp\" ]; then\n  exec '{acp}' \"$@\"\nfi\nexec '{omp}' \"$@\"\n"
     );
-    fs::write(path, script).expect("wrapper script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
-}
-
-fn write_shell_rc(home: &Path) {
-    let posix = "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n";
-    for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
-        fs::write(home.join(name), posix).expect("rc file");
-    }
-    fs::create_dir_all(home.join(".config/fish")).expect("fish config dir");
-    fs::write(
-        home.join(".config/fish/config.fish"),
-        "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
-    )
-    .expect("fish config");
+    write_executable(path, &script);
 }
 
 struct FixtureHost {
@@ -63,12 +47,12 @@ impl FixtureHost {
         let home = root.path().join("home");
         let bin = home.join("bin");
         fs::create_dir_all(&bin).expect("bin dir");
-        write_shell_rc(&home);
+        write_rc(&home);
         let wrapper = bin.join("multi-profile-host");
         write_wrapper(&wrapper);
         let alias = bin.join("multi-profile-host-alias");
         fs::copy(&wrapper, &alias).expect("alias copy");
-        fs::set_permissions(&alias, fs::Permissions::from_mode(0o755)).expect("alias mode");
+        set_mode(&alias, 0o755);
 
         let catalog_home = tempfile::tempdir().expect("catalog home");
         fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
@@ -124,24 +108,6 @@ impl FixtureHost {
             acp_driver,
             rpc_driver,
         }
-    }
-}
-
-#[derive(Default)]
-struct Collector {
-    frames: Mutex<Vec<TurnFrame>>,
-}
-
-impl FrameSink for Collector {
-    fn push(&mut self, frame: TurnFrame) -> Result<(), agents_hub::Refused> {
-        self.frames.lock().expect("frames lock").push(frame);
-        Ok(())
-    }
-}
-
-impl Collector {
-    fn take(&self) -> Vec<TurnFrame> {
-        std::mem::take(&mut *self.frames.lock().expect("frames lock"))
     }
 }
 
@@ -306,7 +272,7 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         .open_session(&host.handle, SessionOptions::new(&host.cwd))
         .await
         .expect("open agentic ACP session");
-    let mut sink = Collector::default();
+    let mut sink = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
@@ -325,11 +291,7 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         "expected ACP text frames: {frames:?}"
     );
     let proof = session.close().await.expect("close ACP session");
-    assert!(
-        matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
-        "{proof:?}"
-    );
-    assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
+    assert_clean_proof(&proof);
 
     let refusal = host
         .hub

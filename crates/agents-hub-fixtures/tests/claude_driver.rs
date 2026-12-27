@@ -5,8 +5,10 @@
 mod common;
 
 use common::{
-    ApprovalReply, Recorder, ScriptedApprovalHandler, assert_error_chain_redacted,
-    assert_no_group_members, current_uid, lock_env, wait_for_file,
+    ApprovalReply, HostEnv, Recorder, ScriptedApprovalHandler, assert_clean_proof,
+    assert_error_chain_redacted, assert_no_group_members, discover_verified, lock_env,
+    probe_env_for, prompt_lines_in, read_pids_in, setup_fixture_home, wait_for_file,
+    wait_for_json_file, wait_for_prompt_in,
 };
 
 use std::fs;
@@ -17,8 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agents_hub::ClaudeDriver;
-use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
-use agents_hub::manifest::Manifest;
+use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalRequest, Capabilities,
     CapabilitySupport, CapabilitySupportSet, ContentBlock, Destination, Driver, DriverId,
@@ -27,7 +28,6 @@ use agents_hub::{
     SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile, StopReason, ToolCallStatus,
     Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
-use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -48,36 +48,6 @@ fn private_mcp_config_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-struct HostEnv {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-}
-
-impl HostEnv {
-    fn set(vars: &[(&'static str, &str)]) -> Self {
-        let mut saved = Vec::with_capacity(vars.len());
-        for &(name, value) in vars {
-            saved.push((name, std::env::var_os(name)));
-            unsafe {
-                std::env::set_var(name, value);
-            }
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for HostEnv {
-    fn drop(&mut self) {
-        for (name, value) in self.saved.drain(..) {
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-    }
-}
-
 struct Fixture {
     _root: TempDir,
     home: PathBuf,
@@ -86,36 +56,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().expect("temporary fixture");
-        let home = root.path().join("home");
-        let bin = home.join("bin");
-        fs::create_dir_all(&bin).expect("fixture bin");
-        fs::write(
-            home.join(".zshrc"),
-            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
-        )
-        .expect("zshrc");
-        fs::write(
-            home.join(".bashrc"),
-            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
-        )
-        .expect("bashrc");
-        fs::write(home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n").expect("bash profile");
-        fs::write(home.join(".profile"), ". \"$HOME/.bashrc\"\n").expect("profile");
-        fs::create_dir_all(home.join(".config/fish")).expect("fish config");
-        fs::write(
-            home.join(".config/fish/config.fish"),
-            "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
-        )
-        .expect("fish config");
-        let executable = bin.join("claude");
-        if fs::hard_link(env!("CARGO_BIN_EXE_claude-fixture"), &executable).is_err() {
-            fs::copy(env!("CARGO_BIN_EXE_claude-fixture"), &executable)
-                .expect("copy fixture binary");
-        }
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-            .expect("fixture executable mode");
+        let (root, home) = setup_fixture_home("claude", env!("CARGO_BIN_EXE_claude-fixture"));
         Self {
             _root: root,
             home,
@@ -124,35 +65,16 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        let mut env = std::collections::HashMap::new();
-        env.insert(
-            "PATH".to_owned(),
-            format!("{}/bin:/usr/bin:/bin", self.home.display()),
-        );
-        ProbeEnv::new(
-            PathBuf::from("/bin/zsh"),
-            self.home.clone(),
-            current_uid(),
-            Duration::from_secs(5),
-            env,
-        )
+        probe_env_for(&self.home)
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
-        let manifest = Manifest::parse(
+        discover_verified(
             r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
+            &self.env(),
+            registry,
         )
-        .expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), registry).await;
-        report
-            .candidates
-            .into_iter()
-            .map(|(_, verdict)| match verdict {
-                Discovered::Verified(handle) => handle,
-                other => panic!("fixture discovery failed: {other:?}"),
-            })
-            .next()
-            .expect("verified fixture runtime")
+        .await
     }
 
     fn run_dir(&self, scenario: &str) -> PathBuf {
@@ -187,56 +109,15 @@ impl Fixture {
 }
 
 fn fixture_pids(dir: &Path) -> Vec<u32> {
-    fs::read_to_string(dir.join("fixture-pids"))
-        .expect("fixture pids")
-        .split_whitespace()
-        .filter_map(|value| value.parse().ok())
-        .collect()
+    read_pids_in(&dir.join("fixture-pids"))
 }
 
 fn prompt_lines(dir: &Path) -> Vec<String> {
-    fs::read_to_string(dir.join("fixture-prompts.log"))
-        .map(|content| {
-            content
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    prompt_lines_in(dir)
 }
 
 async fn wait_for_prompt(dir: &Path) {
-    for _ in 0..1000 {
-        if !prompt_lines(dir).is_empty() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("fixture never logged a prompt");
-}
-
-async fn wait_for_json_file(path: &Path) -> Value {
-    for _ in 0..1000 {
-        if let Ok(text) = fs::read_to_string(path)
-            && let Ok(value) = serde_json::from_str(&text)
-        {
-            return value;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("fixture never wrote complete JSON to {path:?}");
-}
-
-fn assert_clean_proof(proof: &ReclaimProof) {
-    assert!(
-        matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
-        "tree was not reclaimed: {proof:?}"
-    );
-    assert!(
-        matches!(proof.cleanup, Cleanup::Done { .. }),
-        "cleanup failed: {proof:?}"
-    );
+    wait_for_prompt_in(dir).await;
 }
 
 fn destination() -> Destination {
@@ -1719,20 +1600,12 @@ async fn structured_shot_passes_json_schema_and_emits_structured_output() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
-    let manifest = Manifest::parse(
+    let runtime = discover_verified(
         r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"main","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
+        &fixture.env(),
+        &registry,
     )
-    .expect("manifest");
-    let report = Discovery::run(&manifest, &fixture.env(), &registry).await;
-    let runtime = report
-        .candidates
-        .into_iter()
-        .map(|(_, verdict)| match verdict {
-            Discovered::Verified(handle) => handle,
-            other => panic!("discovery failed: {other:?}"),
-        })
-        .next()
-        .expect("verified runtime");
+    .await;
     let dir = fixture.run_dir("structured-shot");
     let schema = json!({
         "type": "object",
@@ -1789,20 +1662,12 @@ async fn structured_shot_applies_session_env() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
-    let manifest = Manifest::parse(
+    let runtime = discover_verified(
         r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"main","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
+        &fixture.env(),
+        &registry,
     )
-    .expect("manifest");
-    let report = Discovery::run(&manifest, &fixture.env(), &registry).await;
-    let runtime = report
-        .candidates
-        .into_iter()
-        .map(|(_, verdict)| match verdict {
-            Discovered::Verified(handle) => handle,
-            other => panic!("discovery failed: {other:?}"),
-        })
-        .next()
-        .expect("verified runtime");
+    .await;
     let dir = fixture.run_dir("structured-shot");
     let session = ClaudeDriver
         .open(
@@ -1917,20 +1782,12 @@ async fn structured_shot_instructions_and_prompt_dispatched_boundary() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
-    let manifest = Manifest::parse(
+    let runtime = discover_verified(
         r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"main","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
+        &fixture.env(),
+        &registry,
     )
-    .expect("manifest");
-    let report = Discovery::run(&manifest, &fixture.env(), &registry).await;
-    let runtime = report
-        .candidates
-        .into_iter()
-        .map(|(_, verdict)| match verdict {
-            Discovered::Verified(handle) => handle,
-            other => panic!("discovery failed: {other:?}"),
-        })
-        .next()
-        .expect("verified runtime");
+    .await;
     let schema = json!({"type": "object"});
     let dir = fixture.run_dir("structured-shot");
     let session = ClaudeDriver

@@ -4,12 +4,15 @@
 
 mod common;
 
-use common::{Recorder, assert_error_chain_redacted, current_uid, lock_env, wait_for_file};
+use common::{
+    HostEnv, Recorder, assert_clean_proof, assert_error_chain_redacted, current_uid,
+    discover_verified, group_members, lock_env, probe_env_for, read_json, read_pids_in,
+    setup_fixture_home, wait_for_file,
+};
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,39 +26,9 @@ use agents_hub::{
     TurnFrame, TurnRequest, Usage,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
-use agents_hub_dev::supervise::{Cleanup, ReclaimClass, TreeExit};
+use agents_hub_dev::supervise::{ReclaimClass, TreeExit};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-struct HostEnv {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-}
-
-impl HostEnv {
-    fn set(vars: &[(&'static str, &str)]) -> Self {
-        let mut saved = Vec::with_capacity(vars.len());
-        for &(name, value) in vars {
-            saved.push((name, std::env::var_os(name)));
-            unsafe {
-                std::env::set_var(name, value);
-            }
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for HostEnv {
-    fn drop(&mut self) {
-        for (name, value) in self.saved.drain(..) {
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-    }
-}
 
 const SECRET_ENV: [(&str, &str); 5] = [
     ("OPENAI_API_KEY", "sentinel-openai-key"),
@@ -73,36 +46,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().expect("temporary fixture");
-        let home = root.path().join("home");
-        let bin = home.join("bin");
-        fs::create_dir_all(&bin).expect("fixture bin");
-        fs::write(
-            home.join(".zshrc"),
-            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
-        )
-        .expect("zshrc");
-        fs::write(
-            home.join(".bashrc"),
-            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
-        )
-        .expect("bashrc");
-        fs::write(home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n").expect("bash profile");
-        fs::write(home.join(".profile"), ". \"$HOME/.bashrc\"\n").expect("profile");
-        fs::create_dir_all(home.join(".config/fish")).expect("fish config");
-        fs::write(
-            home.join(".config/fish/config.fish"),
-            "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
-        )
-        .expect("fish config");
-        let executable = bin.join("pi");
-        if fs::hard_link(env!("CARGO_BIN_EXE_pi-rpc-fixture"), &executable).is_err() {
-            fs::copy(env!("CARGO_BIN_EXE_pi-rpc-fixture"), &executable)
-                .expect("copy fixture binary");
-        }
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-            .expect("fixture executable mode");
+        let (root, home) = setup_fixture_home("pi", env!("CARGO_BIN_EXE_pi-rpc-fixture"));
         Self {
             _root: root,
             home,
@@ -111,35 +55,16 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        let mut env = HashMap::new();
-        env.insert(
-            "PATH".to_owned(),
-            format!("{}/bin:/usr/bin:/bin", self.home.display()),
-        );
-        ProbeEnv::new(
-            PathBuf::from("/bin/zsh"),
-            self.home.clone(),
-            current_uid(),
-            Duration::from_secs(5),
-            env,
-        )
+        probe_env_for(&self.home)
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
-        let manifest = Manifest::parse(
+        discover_verified(
             r#"{"version":2,"entries":[{"id":"pi","command":"pi","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"rpc":{"protocol":"pi-rpc"}}}],"catalog":{"binding":"agentic","source":"pi_rpc_available_models"}}]}"#,
+            &self.env(),
+            registry,
         )
-        .expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), registry).await;
-        report
-            .candidates
-            .into_iter()
-            .map(|(_, verdict)| match verdict {
-                Discovered::Verified(handle) => handle,
-                other => panic!("fixture discovery failed: {other:?}"),
-            })
-            .next()
-            .expect("verified fixture runtime")
+        .await
     }
 
     fn run_dir(&self, scenario: &str) -> PathBuf {
@@ -185,43 +110,8 @@ impl Fixture {
     }
 }
 
-fn group_members(pgid: u32) -> Vec<u32> {
-    let output = Command::new("/bin/ps")
-        .args(["-axo", "pgid=,stat=,pid="])
-        .output()
-        .expect("ps");
-    assert!(
-        output.status.success(),
-        "process enumeration failed: {output:?}"
-    );
-    let listing = String::from_utf8(output.stdout).expect("ps utf8");
-    let mut members = Vec::new();
-    for line in listing.lines().filter(|line| !line.trim().is_empty()) {
-        let mut fields = line.split_whitespace();
-        let group: u32 = fields
-            .next()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_else(|| panic!("invalid ps line: {line:?}"));
-        let stat = fields
-            .next()
-            .unwrap_or_else(|| panic!("invalid ps line: {line:?}"));
-        let pid: u32 = fields
-            .next()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_else(|| panic!("invalid ps line: {line:?}"));
-        if group == pgid && !stat.starts_with('Z') {
-            members.push(pid);
-        }
-    }
-    members
-}
-
 fn read_pids(dir: &Path) -> Vec<u32> {
-    fs::read_to_string(dir.join("fixture-pids"))
-        .expect("fixture pids")
-        .split_whitespace()
-        .map(|value| value.parse().expect("pid"))
-        .collect()
+    read_pids_in(&dir.join("fixture-pids"))
 }
 
 fn child_pids(dir: &Path) -> (u32, u32) {
@@ -267,28 +157,11 @@ fn temp_probe_dirs() -> Vec<PathBuf> {
 }
 
 fn read_args(dir: &Path) -> Vec<String> {
-    let value: Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("fixture-args.json")).expect("args"))
-            .expect("args json");
-    value
-        .as_array()
-        .expect("args array")
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect()
+    read_json(&dir.join("fixture-args.json"))
 }
 
 fn read_env(dir: &Path) -> HashMap<String, String> {
-    let value: Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("fixture-env.json")).expect("env"))
-            .expect("env json");
-    value
-        .as_object()
-        .expect("env object")
-        .iter()
-        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
-        .collect()
+    read_json(&dir.join("fixture-env.json"))
 }
 
 fn prompt_messages(dir: &Path) -> Vec<String> {
@@ -308,24 +181,6 @@ fn prompt_messages(dir: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn assert_clean_proof(proof: &agents_hub_dev::supervise::ReclaimProof) {
-    assert!(
-        matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
-        "tree was not reclaimed: {proof:?}"
-    );
-    assert!(
-        matches!(proof.cleanup, Cleanup::Done { .. }),
-        "cleanup failed: {proof:?}"
-    );
-    if let Some(pgid) = proof.pgid {
-        assert!(
-            group_members(pgid).is_empty(),
-            "process group {pgid} still has members: {:?}",
-            group_members(pgid)
-        );
-    }
 }
 
 async fn wait_for_frames(recorder: &Recorder, count: usize) {

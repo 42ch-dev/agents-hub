@@ -1,18 +1,18 @@
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
+mod common;
+
+use common::{Recorder, read_env_kv, write_executable};
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use agents_hub::discovery::Discovery;
 use agents_hub::{
-    Driver, FrameSink, OmpStructuredShotDriver, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionOptions, SessionProfile, StopReason, StructuredShotTask, TurnFrame,
-    TurnRequest, VerifiedRuntime,
+    Driver, OmpStructuredShotDriver, Refusal, RuntimeHandle, RuntimeRegistry, Session,
+    SessionOptions, SessionProfile, StopReason, StructuredShotTask, TurnRequest, VerifiedRuntime,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -65,9 +65,7 @@ impl Fixture {
         let bin = root.path().join("bin");
         fs::create_dir_all(&bin).expect("fixture bin");
         let executable = bin.join("omp");
-        fs::write(&executable, script).expect("write fixture executable");
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-            .expect("fixture executable mode");
+        write_executable(&executable, script);
 
         let manifest = Discovery::builtin_manifest().expect("builtin manifest");
         let entry = manifest
@@ -105,16 +103,6 @@ impl Fixture {
     }
 }
 
-#[derive(Default)]
-struct Recorder(Mutex<Vec<TurnFrame>>);
-
-impl FrameSink for Recorder {
-    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
-        self.0.lock().expect("recorder lock").push(frame);
-        Ok(())
-    }
-}
-
 fn request(_deadline: Option<Duration>) -> TurnRequest {
     TurnRequest::StructuredShot(StructuredShotTask::new(
         "deterministic prompt".to_owned(),
@@ -128,19 +116,8 @@ fn sidecar(executable: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-fn read_env(path: &Path) -> BTreeMap<String, String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
-        .lines()
-        .filter_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            Some((key.to_owned(), value.to_owned()))
-        })
-        .collect()
-}
-
 fn assert_host_auth_environment(path: &Path) {
-    let env = read_env(path);
+    let env = read_env_kv(path);
     for key in PRESERVED_ENV_KEYS {
         let expected = format!("/host/{key}-canary");
         assert_eq!(

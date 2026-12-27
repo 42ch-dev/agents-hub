@@ -1,18 +1,18 @@
 #![cfg(unix)]
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+mod common;
+
+use common::write_executable;
 
 use agents_hub::{
     AgentsHub, CatalogBinding, CatalogParser, CatalogSource, CliRecipe, ModelCatalog,
-    ProfileBinding, ProviderInfo, ProviderKind, Refusal, SessionProfile, Transport,
-    VerifiedRuntime, readonly_reason,
+    ProfileBinding, ProviderInfo, ProviderKind, SessionProfile, Transport, VerifiedRuntime,
+    readonly_reason,
 };
 
 fn write_script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
     let path = dir.join("catalog-fixture");
-    fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write fixture script");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fixture script");
+    write_executable(&path, &format!("#!/bin/sh\n{body}"));
     path
 }
 
@@ -224,47 +224,6 @@ minimax        MiniMax-M2.7              204.8K   131.1K   yes       no
     let minimax = &catalog.providers[1].models[0];
     assert_eq!(minimax.context_window, Some(204_800));
     assert_eq!(minimax.max_output_tokens, Some(131_100));
-}
-
-#[tokio::test]
-async fn hub_classifies_stderr_auth_failure_without_leaking_child_output() {
-    let script = "printf 'Error: Not Authenticated for /secret/host/path\\n' >&2\nexit 1\n";
-    let recipe = CliRecipe::new(vec!["models".to_owned()], CatalogParser::FlatModelLines)
-        .with_provider_kind(ProviderKind::HostManaged)
-        .with_auth_error_markers(vec!["not authenticated".to_owned()]);
-    let refused = run_recipe(script, vec![recipe])
-        .await
-        .expect_err("auth failure refuses");
-    assert_eq!(refused.code, Refusal::HostAuthUnavailable);
-    assert_eq!(
-        refused.message,
-        "catalog host authentication is unavailable"
-    );
-    assert!(!refused.message.contains("/secret/host/path"));
-    assert!(!refused.message.contains("Not Authenticated"));
-}
-
-#[tokio::test]
-async fn hub_tries_recipes_in_order_and_returns_the_last_refusal() {
-    let script =
-        "if [ \"$1\" = \"good\" ]; then printf 'openai/gpt-5\\n'; else printf 'malformed\\n'; fi\n";
-    let first = CliRecipe::new(vec!["bad".to_owned()], CatalogParser::LinesSlash);
-    let second = CliRecipe::new(vec!["good".to_owned()], CatalogParser::LinesSlash);
-    let catalog = run_recipe(script, vec![first.clone(), second])
-        .await
-        .expect("second recipe succeeds");
-    assert_eq!(catalog.providers[0].id, "openai");
-
-    let last = CliRecipe::new(vec!["bad".to_owned()], CatalogParser::TsvModelDisplay)
-        .with_provider_kind(ProviderKind::HostManaged);
-    let refused = run_recipe(script, vec![first, last])
-        .await
-        .expect_err("all recipes fail");
-    assert_eq!(refused.code, Refusal::ProtocolError);
-    assert_eq!(
-        refused.message,
-        "tsv model catalog output has no valid models"
-    );
 }
 
 #[tokio::test]

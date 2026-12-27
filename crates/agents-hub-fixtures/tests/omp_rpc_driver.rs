@@ -4,7 +4,11 @@
 
 mod common;
 
-use common::{Recorder, current_uid, group_members, lock_env};
+use common::{
+    HostEnv as SharedHostEnv, Recorder, assert_clean_proof, discover_verified, group_members,
+    install_fixture, lock_env, probe_env_for, prompt_lines_in, read_pids_in, wait_for_group_member,
+    write_rc,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -14,7 +18,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
-use agents_hub::manifest::Manifest;
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
     Driver, DriverId, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection,
@@ -31,37 +34,15 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 struct HostEnv<'a> {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _inner: SharedHostEnv,
     _env_lock: &'a MutexGuard<'static, ()>,
 }
 
 impl<'a> HostEnv<'a> {
     fn set(env_lock: &'a MutexGuard<'static, ()>, vars: &[(&'static str, &str)]) -> Self {
-        let mut saved = Vec::with_capacity(vars.len());
-        for &(name, value) in vars {
-            saved.push((name, std::env::var_os(name)));
-            // SAFETY: the ENV_LOCK guard is borrowed for the whole HostEnv lifetime.
-            unsafe {
-                std::env::set_var(name, value);
-            }
-        }
         Self {
-            saved,
+            _inner: SharedHostEnv::set(vars),
             _env_lock: env_lock,
-        }
-    }
-}
-
-impl Drop for HostEnv<'_> {
-    fn drop(&mut self) {
-        for (name, value) in self.saved.drain(..) {
-            // SAFETY: the ENV_LOCK guard in _env_lock stays held until after this drop.
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
         }
     }
 }
@@ -131,32 +112,9 @@ impl Fixture {
         let home = root.path().join("home");
         let bin = home.join("bin");
         fs::create_dir_all(&bin).expect("fixture bin");
-        fs::write(
-            home.join(".zshrc"),
-            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
-        )
-        .expect("zshrc");
-        fs::write(
-            home.join(".bashrc"),
-            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
-        )
-        .expect("bashrc");
-        fs::write(home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n").expect("bash profile");
-        fs::write(home.join(".profile"), ". \"$HOME/.bashrc\"\n").expect("profile");
-        fs::create_dir_all(home.join(".config/fish")).expect("fish config");
-        fs::write(
-            home.join(".config/fish/config.fish"),
-            "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
-        )
-        .expect("fish config");
+        write_rc(&home);
         if let Some(binary) = binary {
-            let executable = bin.join("omp");
-            if fs::hard_link(binary, &executable).is_err() {
-                fs::copy(binary, &executable).expect("copy fixture binary");
-            }
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-                .expect("fixture executable mode");
+            install_fixture(binary, &bin.join("omp"));
         }
         Self {
             _root: root,
@@ -173,35 +131,16 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        let mut env = HashMap::new();
-        env.insert(
-            "PATH".to_owned(),
-            format!("{}/bin:/usr/bin:/bin", self.home.display()),
-        );
-        ProbeEnv::new(
-            PathBuf::from("/bin/zsh"),
-            self.home.clone(),
-            current_uid(),
-            Duration::from_secs(5),
-            env,
-        )
+        probe_env_for(&self.home)
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
-        let manifest = Manifest::parse(
+        discover_verified(
             r#"{"version":2,"entries":[{"id":"omp","command":"omp","bindings":[{"id":"pure_reasoning","profiles":["pure_reasoning"],"transport":{"rpc":{"protocol":"omp-rpc"}}}],"catalog":{"binding":"pure_reasoning","source":"omp_rpc_available_models"}}]}"#,
+            &self.env(),
+            registry,
         )
-        .expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), registry).await;
-        report
-            .candidates
-            .into_iter()
-            .map(|(_, verdict)| match verdict {
-                Discovered::Verified(handle) => handle,
-                other => panic!("fixture discovery failed: {other:?}"),
-            })
-            .next()
-            .expect("verified fixture runtime")
+        .await
     }
 
     fn run_dir(&self, scenario: &str) -> PathBuf {
@@ -340,15 +279,7 @@ fn pure_request(prompt: &str, output_schema: Value) -> PureReasoning {
 }
 
 fn prompt_lines(dir: &Path) -> Vec<String> {
-    fs::read_to_string(private_run_dir(dir).join("fixture-prompts.log"))
-        .map(|content| {
-            content
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    prompt_lines_in(&private_run_dir(dir))
 }
 
 async fn wait_for_prompt(dir: &Path) {
@@ -362,39 +293,7 @@ async fn wait_for_prompt(dir: &Path) {
 }
 
 fn read_pids(dir: &Path) -> Vec<u32> {
-    fs::read_to_string(private_run_dir(dir).join("fixture-pids"))
-        .expect("fixture pids")
-        .split_whitespace()
-        .filter_map(|value| value.parse().ok())
-        .collect()
-}
-
-async fn wait_for_group_member(pgid: u32, member: u32) {
-    for _ in 0..1000 {
-        if group_members(pgid).contains(&member) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("fixture child {member} never joined group {pgid}");
-}
-
-fn assert_clean_proof(proof: &agents_hub_dev::supervise::ReclaimProof) {
-    assert!(
-        matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
-        "tree was not reclaimed: {proof:?}"
-    );
-    assert!(
-        matches!(proof.cleanup, Cleanup::Done { .. }),
-        "cleanup failed: {proof:?}"
-    );
-    if let Some(pgid) = proof.pgid {
-        assert!(
-            group_members(pgid).is_empty(),
-            "process group {pgid} still has members: {:?}",
-            group_members(pgid)
-        );
-    }
+    read_pids_in(&private_run_dir(dir).join("fixture-pids"))
 }
 
 #[test]
