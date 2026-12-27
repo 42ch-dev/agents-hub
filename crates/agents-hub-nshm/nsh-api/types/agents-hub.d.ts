@@ -157,12 +157,16 @@ export interface ContractView {
   permissionMode?: PermissionMode | null;
   /** Working directory override for this session. */
   cwd?: string | null;
-  /** One-turn wall-clock bound in milliseconds. */
+  /** One-turn wall-clock bound in milliseconds; interactive approval waits pause the bound while live, and non-`Timeout` cancel refusals during timeout enforcement are reported instead of `TIMEOUT`. */
   timeoutMs?: number | null;
+  /** Optional wall-clock bound in milliseconds for one interactive approval callback; independent of `timeout_ms` and absent means 300 seconds. */
+  approvalTimeoutMs?: number | null;
   /** Optional model override for an agentic or structured-shot session. */
   model?: ModelSelectionView | null;
   /** Optional token identifying a prior session to resume. */
   resume?: string | null;
+  /** Opts into a persistent driver session so `resumeToken()` can be reused; agentic sessions only. */
+  persistSession?: boolean | null;
   /** MCP servers requested for an agentic session. */
   mcpServers?: (McpServerView)[] | null;
   /** Sandbox policy requested for an agentic session; absent means host default. */
@@ -400,6 +404,22 @@ export interface ProfileBindingView {
   supportsReasoningEffort: boolean;
   /** Whether the binding driver accepts a per-session service tier override. */
   supportsServiceTier: boolean;
+  /** Whether the binding driver accepts multimodal content blocks; always `Some` when projected. */
+  supportsMultimodal?: boolean | null;
+  /** Whether the binding driver can steer an active turn mid-flight; always `Some` when projected. */
+  supportsSteering?: boolean | null;
+  /** Whether the binding driver enforces a non-default sandbox policy; always `Some` when projected. */
+  supportsSandboxPolicy?: boolean | null;
+  /** Whether the binding driver accepts per-session instructions; always `Some` when projected. */
+  supportsInstructions?: boolean | null;
+  /** Whether the binding driver enforces a per-session turn bound; always `Some` when projected. */
+  supportsMaxTurns?: boolean | null;
+  /** Whether the binding driver applies a session environment overlay; always `Some` when projected. */
+  supportsSessionEnv?: boolean | null;
+  /** Whether the binding driver can switch models on an open session; always `Some` when projected. */
+  supportsSetModel?: boolean | null;
+  /** Whether the binding driver routes interactive approval requests; always `Some` when projected. */
+  supportsInteractiveApproval?: boolean | null;
   /** Per-capability support levels for the binding driver. */
   support: CapabilitySupportView;
   /** PureReasoning-scoped seal and attestation support levels. */
@@ -467,6 +487,9 @@ export interface ReclaimProofView {
 /** Why the tree is being reclaimed. */
 export type ReclaimReason = "cancelled" | "timeout" | "shutdown";
 
+/** How a caller can recover from a refusal. */
+export type RecoveryClass = "retry" | "caller_action" | "external_action" | "permanent";
+
 /** A stable refusal code exposed as a string literal. */
 export type RefusalCode = "NOT_INSTALLED" | "PROBE_FAILED" | "HOST_AUTH_UNAVAILABLE" | "UNTRUSTED_FILE" | "UNKNOWN_RUNTIME" | "UNSUPPORTED" | "CAPABILITY_UNPROVEN" | "CONSENT_MISSING" | "PRELUDE_STATE_MISSING" | "SEAL_SYSTEM_PROMPT_NOT_EMPTY" | "SEAL_TOOLS_NOT_EMPTY" | "SEAL_HISTORY_NOT_EMPTY" | "PRELUDE_MODEL_UNREADABLE" | "PRELUDE_MODEL_LIST_NOT_PINNED" | "DESTINATION_CHANGED" | "UPSTREAM_CHANGED" | "SPAWN_FAILED" | "PROTOCOL_ERROR" | "TIMEOUT" | "CANCELLED" | "DESCENDANTS_ALIVE" | "RECLAIM_UNVERIFIED" | "INVALID_INPUT" | "HANDLE_CLOSED" | "INTERNAL" | "RATE_LIMITED" | "QUOTA_EXCEEDED" | "MODEL_NOT_FOUND" | "CONTEXT_OVERFLOW";
 
@@ -531,6 +554,9 @@ export type ToolCallStatusView = "pending" | "running" | "completed" | "failed";
 /** Fact 2: every descendant in the group. */
 export type TreeExit = "gone" | "zombies_only" | "alive" | "unverified";
 
+/** Concrete sanitized reason an executable failed trust validation. */
+export type TrustFailureReason = "unreadable" | "not_regular_file" | "not_executable" | "world_writable" | "foreign_owner" | "identity_unobservable" | "identity_changed" | "shebang_chain_too_deep" | "shebang_line_too_long" | "shebang_not_utf8" | "empty_shebang" | "shebang_not_absolute" | "dacl_unreadable" | "untrusted_dacl" | "untrusted_owner" | "unsupported_platform";
+
 /** Exactly one final turn outcome. */
 export interface TurnOutcomeView {
   /** Stable stop information. */
@@ -589,6 +615,12 @@ export declare class AgentsHub {
   static parseRuntime(token: string): RuntimeView | null;
   /** Returns a refusal view when the error carries a stable code. */
   static parseRefusal(error: unknown): RefusalView | null;
+  /** Reports whether a refusal-shaped value can be retried unchanged. */
+  static refusalRetryable(error: unknown): boolean;
+  /** Returns how a caller can recover from a refusal; non-refusals are permanent. */
+  static refusalRecoveryClass(error: unknown): RecoveryClass;
+  /** Returns the sanitized trust failure reason for an untrusted-file refusal. */
+  static refusalTrustReason(error: unknown): TrustFailureReason | null;
   /** Discovers verified runtime handles without exposing host details. */
   discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>;
   /** Registers a custom ACP agent and returns its opaque runtime view. A bare `program` is resolved by pure-Rust `PATH` discovery before trust checks. */

@@ -38,6 +38,9 @@ agents-hub.d.ts: AgentsHub.static open 0.4.0
 agents-hub.d.ts: AgentsHub.static parseRefusal 0.4.0
 agents-hub.d.ts: AgentsHub.static parseRuntime 0.4.0
 agents-hub.d.ts: AgentsHub.static refusalCodes 0.4.0
+agents-hub.d.ts: AgentsHub.static refusalRecoveryClass 0.5.1
+agents-hub.d.ts: AgentsHub.static refusalRetryable 0.5.1
+agents-hub.d.ts: AgentsHub.static refusalTrustReason 0.5.1
 agents-hub.d.ts: ApprovalDecisionView 0.5.0
 agents-hub.d.ts: ApprovalKindView 0.5.0
 agents-hub.d.ts: ApprovalOptionView 0.5.0
@@ -72,6 +75,7 @@ agents-hub.d.ts: ClientInfoView.name 0.4.0
 agents-hub.d.ts: ClientInfoView.version 0.4.0
 agents-hub.d.ts: ContentBlockView 0.5.0
 agents-hub.d.ts: ContractView 0.4.0
+agents-hub.d.ts: ContractView.approvalTimeoutMs 0.5.1
 agents-hub.d.ts: ContractView.binding 0.4.0
 agents-hub.d.ts: ContractView.cwd 0.4.0
 agents-hub.d.ts: ContractView.env 0.5.0
@@ -80,6 +84,7 @@ agents-hub.d.ts: ContractView.maxTurns 0.5.0
 agents-hub.d.ts: ContractView.mcpServers 0.4.0
 agents-hub.d.ts: ContractView.model 0.4.0
 agents-hub.d.ts: ContractView.permissionMode 0.4.0
+agents-hub.d.ts: ContractView.persistSession 0.5.1
 agents-hub.d.ts: ContractView.profile 0.4.0
 agents-hub.d.ts: ContractView.resume 0.4.0
 agents-hub.d.ts: ContractView.sandboxPolicy 0.5.0
@@ -167,10 +172,18 @@ agents-hub.d.ts: ProfileBindingView.reason 0.4.0
 agents-hub.d.ts: ProfileBindingView.status 0.4.0
 agents-hub.d.ts: ProfileBindingView.structuredShotSupport 0.4.0
 agents-hub.d.ts: ProfileBindingView.support 0.4.0
+agents-hub.d.ts: ProfileBindingView.supportsInstructions 0.5.1
+agents-hub.d.ts: ProfileBindingView.supportsInteractiveApproval 0.5.1
+agents-hub.d.ts: ProfileBindingView.supportsMaxTurns 0.5.1
 agents-hub.d.ts: ProfileBindingView.supportsModelProvider 0.4.0
 agents-hub.d.ts: ProfileBindingView.supportsModelSelection 0.4.0
+agents-hub.d.ts: ProfileBindingView.supportsMultimodal 0.5.1
 agents-hub.d.ts: ProfileBindingView.supportsReasoningEffort 0.4.0
+agents-hub.d.ts: ProfileBindingView.supportsSandboxPolicy 0.5.1
 agents-hub.d.ts: ProfileBindingView.supportsServiceTier 0.4.0
+agents-hub.d.ts: ProfileBindingView.supportsSessionEnv 0.5.1
+agents-hub.d.ts: ProfileBindingView.supportsSetModel 0.5.1
+agents-hub.d.ts: ProfileBindingView.supportsSteering 0.5.1
 agents-hub.d.ts: ProviderKind 0.4.0
 agents-hub.d.ts: ProviderView 0.4.0
 agents-hub.d.ts: ProviderView.baseUrl 0.4.0
@@ -195,6 +208,7 @@ agents-hub.d.ts: ReclaimProofView.reason 0.4.0
 agents-hub.d.ts: ReclaimProofView.survivors 0.4.0
 agents-hub.d.ts: ReclaimProofView.treeExit 0.4.0
 agents-hub.d.ts: ReclaimReason 0.4.0
+agents-hub.d.ts: RecoveryClass 0.5.1
 agents-hub.d.ts: RefusalCode 0.4.0
 agents-hub.d.ts: RefusalView 0.4.0
 agents-hub.d.ts: RefusalView.code 0.4.0
@@ -232,6 +246,7 @@ agents-hub.d.ts: StructuredShotSupportView 0.4.0
 agents-hub.d.ts: StructuredShotSupportView.outputSchema 0.4.0
 agents-hub.d.ts: ToolCallStatusView 0.5.0
 agents-hub.d.ts: TreeExit 0.4.0
+agents-hub.d.ts: TrustFailureReason 0.5.1
 agents-hub.d.ts: TurnOutcomeView 0.4.0
 agents-hub.d.ts: TurnOutcomeView.stop 0.4.0
 agents-hub.d.ts: TurnOutcomeView.usage 0.4.0
