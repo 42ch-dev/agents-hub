@@ -1186,6 +1186,8 @@ struct TurnStreamState {
     outcome: Option<Result<TurnOutcome, Refused>>,
     stopped: bool,
     consumer_closed: bool,
+    cancel_requested: bool,
+    steer_in_flight: usize,
 }
 
 struct TurnStreamQueue {
@@ -1206,6 +1208,8 @@ impl TurnStreamQueue {
                 outcome: None,
                 stopped: false,
                 consumer_closed: false,
+                cancel_requested: false,
+                steer_in_flight: 0,
             }),
             space: Condvar::new(),
             wake: tokio::sync::Notify::new(),
@@ -1221,6 +1225,11 @@ impl TurnStreamQueue {
             .lock()
             .map_err(|_| Refused::from(Refusal::Internal))?;
         while state.frames.len() >= self.capacity && !state.stopped && !state.consumer_closed {
+            if state.cancel_requested || state.steer_in_flight > 0 {
+                // Under backpressure a pending cancel or steer must reach the
+                // turn future, so drop this frame instead of parking the producer.
+                return Ok(());
+            }
             state = self
                 .space
                 .wait(state)
@@ -1233,6 +1242,32 @@ impl TurnStreamQueue {
         drop(state);
         self.wake.notify_one();
         Ok(())
+    }
+
+    fn request_cancel(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.cancel_requested = true;
+        }
+        self.space.notify_all();
+    }
+
+    fn clear_cancel(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.cancel_requested = false;
+        }
+    }
+
+    fn begin_steer(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.steer_in_flight += 1;
+        }
+        self.space.notify_all();
+    }
+
+    fn end_steer(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.steer_in_flight = state.steer_in_flight.saturating_sub(1);
+        }
     }
 
     fn pop(&self) -> Option<TurnFrame> {
@@ -1413,15 +1448,123 @@ impl<F: Future + Unpin> Future for SignalAfterFirstPoll<F> {
 type TurnStreamFuture =
     Pin<Box<dyn Future<Output = Result<TurnOutcome, Refused>> + Send + 'static>>;
 
+/// Queue-aware wrapper around the session a [`TurnStream`] drives.
+///
+/// `cancel` and `steer` release a producer parked on a full frame buffer so
+/// the turn future can observe the request. Generic over `T: ?Sized` so the
+/// [`Session::turn_stream`] default can wrap `Arc<dyn Session>` handles.
+struct StreamSession<T: ?Sized> {
+    inner: Arc<T>,
+    queue: Arc<TurnStreamQueue>,
+}
+
+#[async_trait]
+impl<T: Session + ?Sized + 'static> Session for StreamSession<T> {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.inner.as_any()
+    }
+
+    fn id(&self) -> SessionHandle {
+        self.inner.id()
+    }
+
+    fn capabilities(&self) -> super::Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn resume_token(&self) -> Option<String> {
+        self.inner.resume_token()
+    }
+
+    fn prompt_dispatched(&self) -> bool {
+        self.inner.prompt_dispatched()
+    }
+
+    async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
+        self.inner.advertised_models().await
+    }
+
+    async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
+        self.inner.current_model().await
+    }
+
+    async fn set_model(&self, selection: ModelSelection) -> Result<(), Refused> {
+        self.inner.set_model(selection).await
+    }
+
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        self.queue.entered.wait().await;
+        let mut steer = std::pin::pin!(self.inner.steer(prompt));
+        if let Some(result) = poll_once(steer.as_mut()).await {
+            return result;
+        }
+        self.queue.begin_steer();
+        let result = steer.await;
+        self.queue.end_steer();
+        result
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        self.inner.pure_reasoning_support()
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        self.inner.attest().await
+    }
+
+    async fn turn(
+        &self,
+        request: TurnRequest,
+        sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        self.inner.turn(request, sink).await
+    }
+
+    fn turn_stream(self: Arc<Self>, request: TurnRequest) -> TurnStream {
+        TurnStream::from_arc_generic(Arc::clone(&self.inner), request)
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        self.queue.entered.wait().await;
+        let mut cancel = std::pin::pin!(self.inner.cancel());
+        if let Some(result) = poll_once(cancel.as_mut()).await {
+            return result;
+        }
+        self.queue.request_cancel();
+        let result = cancel.await;
+        if result.is_err() {
+            self.queue.clear_cancel();
+        }
+        result
+    }
+
+    async fn close(&self) -> Result<super::supervise::ReclaimProof, Refused> {
+        self.inner.close().await
+    }
+}
+
+/// Polls `future` once so a session's cancel or steer path can record its
+/// request before the producer is released, returning the output if ready.
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Option<F::Output> {
+    std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+        Poll::Ready(output) => Poll::Ready(Some(output)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
 /// Pull-based async frame stream for one turn.
 ///
 /// Frames are delivered one at a time with [`TurnStream::next_frame`]. The turn
 /// future runs on its own producer thread and pauses before buffering more than
 /// [`TURN_STREAM_CAPACITY`] frames, so a slow consumer applies backpressure while
-/// `cancel` and `steer` still make progress. The stream owns an `Arc` session
-/// handle, so construction returns immediately and the producer never borrows
-/// the session across threads. Dropping the stream stops and joins the producer,
-/// dropping the in-flight turn future and its cancel-safe Drop Guards.
+/// `cancel` and `steer` still make progress. When the buffer is full, a pending
+/// `cancel` or `steer` releases the producer and frames that would exceed the
+/// capacity are discarded so the turn future can observe the request. The
+/// stream owns an `Arc` session handle, so construction returns immediately and
+/// the producer never borrows the session across threads. Dropping the stream
+/// stops and joins the producer, dropping the in-flight turn future and its
+/// cancel-safe Drop Guards.
 pub struct TurnStream {
     session: Arc<dyn Session>,
     queue: Arc<TurnStreamQueue>,
@@ -1448,10 +1591,21 @@ impl TurnStream {
     /// on its producer thread.
     #[must_use]
     pub fn from_arc(session: Arc<dyn Session>, request: TurnRequest) -> TurnStream {
+        TurnStream::from_arc_generic(session, request)
+    }
+
+    fn from_arc_generic<T: Session + ?Sized + 'static>(
+        session: Arc<T>,
+        request: TurnRequest,
+    ) -> TurnStream {
         let queue = Arc::new(TurnStreamQueue::new(TURN_STREAM_CAPACITY));
+        let wrapped: Arc<dyn Session> = Arc::new(StreamSession {
+            inner: session,
+            queue: Arc::clone(&queue),
+        });
         let sink_queue = Arc::clone(&queue);
         let entered = Arc::clone(&queue.entered);
-        let turn_session = Arc::clone(&session);
+        let turn_session = Arc::clone(&wrapped);
         let future = Box::pin(async move {
             let mut sink = StreamFrameSink { queue: sink_queue };
             let turn = turn_session.turn(request, &mut sink);
@@ -1462,7 +1616,7 @@ impl TurnStream {
             }
             .await
         });
-        TurnStream::start(session, queue, future)
+        TurnStream::start(wrapped, queue, future)
     }
 
     /// Returns the bounded frame buffer capacity.
@@ -1483,17 +1637,27 @@ impl TurnStream {
         self.session.as_ref()
     }
 
+    /// Returns a cloneable session handle whose `cancel` and `steer` release a
+    /// producer parked on a full frame buffer.
+    ///
+    /// Use this handle for external cancellation or steering while the
+    /// consumer is idle; a separately cloned raw session handle cannot signal
+    /// the stream's bounded queue.
+    #[must_use]
+    pub fn session_arc(&self) -> Arc<dyn Session> {
+        Arc::clone(&self.session)
+    }
+
     /// Requests cancellation of the active turn.
     ///
     /// Waits asynchronously for the turn future's first poll before delegating
     /// to the session, so cancellation before the first frame still targets an
-    /// active turn.
+    /// active turn. A full frame buffer does not block cancellation.
     ///
     /// # Errors
     ///
     /// Returns the session's deterministic cancellation refusal.
     pub async fn cancel(&self) -> Result<(), Refused> {
-        self.queue.entered.wait().await;
         self.session.cancel().await
     }
 
@@ -1501,13 +1665,15 @@ impl TurnStream {
     ///
     /// Waits asynchronously for the turn future's first poll before delegating
     /// to the session, so steering before the first frame still targets an
-    /// active turn.
+    /// active turn. While steering is in flight under a full frame buffer,
+    /// frames that would exceed the capacity are discarded so the turn future
+    /// can reach its steer point; normal bounded buffering resumes once the
+    /// session settles the steer.
     ///
     /// # Errors
     ///
     /// Returns the session's deterministic steering refusal.
     pub async fn steer(&self, prompt: String) -> Result<(), Refused> {
-        self.queue.entered.wait().await;
         self.session.steer(prompt).await
     }
 
@@ -3141,16 +3307,19 @@ pub trait Session: Send + Sync {
     ) -> Result<TurnOutcome, Refused>;
     /// Streams one turn through an async pull-based [`TurnStream`].
     ///
-    /// Additive convenience over [`Session::turn`]: frames are consumed with
+    /// Additive convenience over [`Session::turn`]: callable on a concrete
+    /// `Arc<Self>` handle and on `Arc<dyn Session>` trait objects. A
+    /// `Box<dyn Session>` converts with `Arc::from(boxed)` or by calling
+    /// `turn_stream` on the boxed handle directly. Frames are consumed with
     /// [`TurnStream::next_frame`] and the outcome with [`TurnStream::finish`].
     /// The stream owns an `Arc` handle so its producer thread never borrows the
     /// session across threads.
     #[must_use]
     fn turn_stream(self: Arc<Self>, request: TurnRequest) -> TurnStream
     where
-        Self: Sized + 'static,
+        Self: 'static,
     {
-        TurnStream::from_arc(self, request)
+        TurnStream::from_arc_generic(self, request)
     }
     /// Requests protocol-level cancellation and waits for the turn to settle.
     ///
@@ -3226,6 +3395,18 @@ impl<T: Session + ?Sized> Session for Box<T> {
 
     async fn close(&self) -> Result<super::supervise::ReclaimProof, Refused> {
         (**self).close().await
+    }
+}
+
+impl dyn Session {
+    /// Streams one turn through an async pull-based [`TurnStream`] from a boxed
+    /// trait-object session handle.
+    ///
+    /// Equivalent to `Arc::from(boxed).turn_stream(request)`.
+    #[must_use]
+    pub fn turn_stream(self: Box<Self>, request: TurnRequest) -> TurnStream {
+        let session: Arc<dyn Session> = Arc::from(self);
+        TurnStream::from_arc(session, request)
     }
 }
 

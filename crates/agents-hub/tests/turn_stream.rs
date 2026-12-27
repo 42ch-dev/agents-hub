@@ -60,6 +60,25 @@ impl MockSession {
         Self::with_options(total, false, false, true, None)
     }
 
+    fn burst_waiting(total: usize) -> Arc<Self> {
+        Self::with_options(total, true, false, false, None)
+    }
+
+    fn observe_signals(&self, sink: &mut dyn FrameSink) -> Result<bool, Refused> {
+        if self.cancel_requested.load(Ordering::SeqCst) {
+            self.turn_active.store(false, Ordering::SeqCst);
+            return Ok(true);
+        }
+        if self.steered.swap(false, Ordering::SeqCst) {
+            sink.push(TurnFrame::Text {
+                delta: "steered".to_owned(),
+            })?;
+            self.pushed.fetch_add(1, Ordering::SeqCst);
+            self.steer_delivered.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(false)
+    }
+
     fn waiting() -> Arc<Self> {
         Self::with_options(0, true, true, true, None)
     }
@@ -119,31 +138,41 @@ impl Session for MockSession {
             gate.notified().await;
         }
         if self.wait_for_signals {
-            if self.initial_frame {
+            for index in 0..self.total {
+                if self.observe_signals(sink)? {
+                    return Ok(TurnOutcome {
+                        stop: StopReason::Cancelled,
+                        usage: None,
+                    });
+                }
+                sink.push(TurnFrame::Text {
+                    delta: format!("frame-{index}"),
+                })?;
+                self.pushed.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.initial_frame && self.total == 0 {
                 sink.push(TurnFrame::Text {
                     delta: "ready".to_owned(),
                 })?;
                 self.pushed.fetch_add(1, Ordering::SeqCst);
             }
             loop {
-                if self.cancel_requested.load(Ordering::SeqCst) {
-                    self.turn_active.store(false, Ordering::SeqCst);
+                if self.observe_signals(sink)? {
                     return Ok(TurnOutcome {
                         stop: StopReason::Cancelled,
                         usage: None,
                     });
                 }
-                if self.steered.swap(false, Ordering::SeqCst) {
-                    sink.push(TurnFrame::Text {
-                        delta: "steered".to_owned(),
-                    })?;
-                    self.pushed.fetch_add(1, Ordering::SeqCst);
-                    self.steer_delivered.fetch_add(1, Ordering::SeqCst);
-                }
                 self.signal.notified().await;
             }
         }
         for index in 0..self.total {
+            if self.observe_signals(sink)? {
+                return Ok(TurnOutcome {
+                    stop: StopReason::Cancelled,
+                    usage: None,
+                });
+            }
             sink.push(TurnFrame::Text {
                 delta: format!("frame-{index}"),
             })?;
@@ -689,5 +718,94 @@ async fn turn_stream_external_cancel_with_idle_consumer_on_multi_thread_runtime(
     assert_eq!(
         stream.finish().await.expect("cancelled outcome").stop,
         StopReason::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn turn_stream_full_buffer_cancel_settles_sequentially_without_next_frame() {
+    let session = MockSession::burst(256);
+    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    tokio::time::timeout(Duration::from_secs(2), stream.cancel())
+        .await
+        .expect("full-buffer cancel must not deadlock")
+        .expect("cancel");
+    assert!(!session.turn_active.load(Ordering::SeqCst));
+    assert_eq!(stream.buffered_frames(), stream.capacity());
+    assert_eq!(
+        session.pushed.load(Ordering::SeqCst),
+        stream.capacity() + 1,
+        "only the frame blocked on the full buffer may be discarded"
+    );
+    assert_eq!(
+        stream.finish().await.expect("cancelled outcome").stop,
+        StopReason::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn turn_stream_full_buffer_steer_settles_sequentially_without_next_frame() {
+    let session = MockSession::burst_waiting(64);
+    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    tokio::time::timeout(Duration::from_secs(2), stream.steer("redirect".to_owned()))
+        .await
+        .expect("full-buffer steer must not deadlock")
+        .expect("steer");
+    assert_eq!(session.steer_delivered.load(Ordering::SeqCst), 1);
+    assert!(session.turn_active.load(Ordering::SeqCst));
+    assert_eq!(stream.buffered_frames(), stream.capacity());
+    tokio::time::timeout(Duration::from_secs(2), stream.cancel())
+        .await
+        .expect("cancel after steer")
+        .expect("cancel");
+    assert_eq!(
+        stream.finish().await.expect("cancelled outcome").stop,
+        StopReason::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn turn_stream_full_buffer_external_cancel_settles() {
+    let session = MockSession::burst(256);
+    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    let session_handle = stream.session_arc();
+    let cancel = tokio::spawn(async move { session_handle.cancel().await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        cancel.await.expect("cancel task").expect("cancel")
+    })
+    .await
+    .expect("external cancel under a full buffer must settle");
+    assert!(!session.turn_active.load(Ordering::SeqCst));
+    assert_eq!(stream.buffered_frames(), stream.capacity());
+    assert_eq!(
+        stream.finish().await.expect("cancelled outcome").stop,
+        StopReason::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn turn_stream_is_callable_on_trait_object_and_concrete_arc_handles() {
+    let concrete = MockSession::streaming(3);
+    let stream = concrete.turn_stream(agentic());
+    assert_eq!(
+        stream.finish().await.expect("concrete arc outcome").stop,
+        StopReason::EndTurn
+    );
+
+    let boxed: Box<dyn Session> = Box::new(MockSession::streaming(3));
+    let stream = boxed.turn_stream(agentic());
+    assert_eq!(
+        stream.finish().await.expect("boxed handle outcome").stop,
+        StopReason::EndTurn
+    );
+
+    let boxed: Box<dyn Session> = Box::new(MockSession::streaming(3));
+    let handle: Arc<dyn Session> = Arc::from(boxed);
+    let stream = handle.turn_stream(agentic());
+    assert_eq!(
+        stream.finish().await.expect("arc dyn outcome").stop,
+        StopReason::EndTurn
     );
 }
