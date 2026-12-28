@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -1359,34 +1359,6 @@ impl FrameSink for StreamFrameSink {
     }
 }
 
-struct ThreadWaker {
-    thread: std::thread::Thread,
-}
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.thread.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.thread.unpark();
-    }
-}
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let waker = Waker::from(Arc::new(ThreadWaker {
-        thread: std::thread::current(),
-    }));
-    let mut context = Context::from_waker(&waker);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => std::thread::park(),
-        }
-    }
-}
-
 async fn run_producer(
     mut future: TurnStreamFuture,
     queue: Arc<TurnStreamQueue>,
@@ -1423,39 +1395,50 @@ impl Drop for ProducerGuard {
     }
 }
 
+async fn drive_producer(queue: Arc<TurnStreamQueue>, future: TurnStreamFuture) {
+    let mut guard = ProducerGuard {
+        queue: Arc::clone(&queue),
+        done: false,
+    };
+    let outcome = run_producer(future, queue).await;
+    guard.done = true;
+    if let Some(result) = outcome {
+        guard.queue.set_outcome(result);
+    }
+}
+
 fn spawn_producer(
     queue: Arc<TurnStreamQueue>,
     future: TurnStreamFuture,
-) -> std::thread::JoinHandle<()> {
-    let runtime = tokio::runtime::Handle::try_current().ok();
-    let thread_queue = Arc::clone(&queue);
-    std::thread::Builder::new()
-        .name("agents-hub-turn-stream".to_owned())
-        .spawn(move || {
-            let mut guard = ProducerGuard {
-                queue: Arc::clone(&thread_queue),
-                done: false,
-            };
-            let outcome = match runtime {
-                Some(handle) => {
-                    let _entered = handle.enter();
-                    block_on(run_producer(future, thread_queue))
-                }
-                None => {
+) -> Option<tokio::task::JoinHandle<()>> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => Some(tokio::spawn(async move {
+            // FrameSink::push applies bounded backpressure by blocking, so the
+            // turn future runs on Tokio's blocking pool and never stalls a
+            // runtime worker thread.
+            let task_handle = handle.clone();
+            let blocking = handle.spawn_blocking(move || {
+                task_handle.block_on(drive_producer(queue, future));
+            });
+            let _ = blocking.await;
+        })),
+        Err(_) => {
+            // No Tokio runtime is current; keep a synchronous fallback on a
+            // detached thread that the queue stop signal can wake.
+            std::thread::Builder::new()
+                .name("agents-hub-turn-stream".to_owned())
+                .spawn(move || {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .expect("build turn stream runtime");
                     let _entered = runtime.enter();
-                    runtime.block_on(run_producer(future, thread_queue))
-                }
-            };
-            guard.done = true;
-            if let Some(result) = outcome {
-                guard.queue.set_outcome(result);
-            }
-        })
-        .expect("spawn turn stream producer")
+                    runtime.block_on(drive_producer(queue, future));
+                })
+                .expect("spawn turn stream producer");
+            None
+        }
+    }
 }
 
 struct SignalAfterFirstPoll<F> {
@@ -1585,21 +1568,23 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Option<F::Output> {
 /// Pull-based async frame stream for one turn.
 ///
 /// Frames are delivered one at a time with [`TurnStream::next_frame`]. The turn
-/// future runs on its own producer thread and pauses before buffering more than
-/// [`TURN_STREAM_CAPACITY`] frames, so a slow consumer applies backpressure while
-/// `cancel` and `steer` still make progress. When the buffer is full, a pending
-/// `cancel` releases the producer and abandons overflow frames of the
+/// future runs as a Tokio task (on Tokio's blocking pool so synchronous frame
+/// backpressure never stalls a runtime worker) and pauses before buffering more
+/// than [`TURN_STREAM_CAPACITY`] frames, so a slow consumer applies backpressure
+/// while `cancel` and `steer` still make progress. When the buffer is full, a
+/// pending `cancel` releases the producer and abandons overflow frames of the
 /// terminating turn so the turn future can observe the request; `steer` waits
 /// for capacity instead so no turn output frames are lost. The stream owns an
 /// `Arc` session handle, so construction returns immediately and
 /// the producer never borrows the session across threads. Dropping the stream
-/// stops and joins the producer, dropping the in-flight turn future and its
-/// cancel-safe Drop Guards.
+/// sends a non-blocking stop signal and aborts the task, so the worker drops
+/// the in-flight turn future and its cancel-safe Drop Guards without blocking
+/// the caller.
 pub struct TurnStream {
     session: Arc<dyn Session>,
     queue: Arc<TurnStreamQueue>,
     capacity: usize,
-    producer: Option<std::thread::JoinHandle<()>>,
+    producer: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TurnStream {
@@ -1608,7 +1593,7 @@ impl TurnStream {
         queue: Arc<TurnStreamQueue>,
         future: TurnStreamFuture,
     ) -> Self {
-        let producer = Some(spawn_producer(Arc::clone(&queue), future));
+        let producer = spawn_producer(Arc::clone(&queue), future);
         Self {
             session,
             queue,
@@ -1749,7 +1734,7 @@ impl Drop for TurnStream {
     fn drop(&mut self) {
         self.queue.stop();
         if let Some(producer) = self.producer.take() {
-            let _ = producer.join();
+            producer.abort();
         }
     }
 }
