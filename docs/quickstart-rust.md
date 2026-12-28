@@ -326,9 +326,9 @@ For the built-in host list and driver capability matrix, see [supported harnesse
 
 ## Minimal custom `Driver`
 
-Implement `Driver` (`crates/agents-hub/src/contracts.rs`) with the required `id`, `transport`, `declared`, `probe`, and `open` methods, then register it with `AgentsHub::with_drivers(vec![Arc::new(driver)], cwd)` or `hub.register_driver(Arc::new(driver))`. Call `open_bounded(self, options, raw)` inside `open` so shared admission and the single session timeout wrapper apply. The example adds `async-trait = "0.1"` to your crate.
+Implement `Driver` (`crates/agents-hub/src/contracts.rs`) with the required `id`, `transport`, `declared`, `probe`, and `open` methods, then register it with `AgentsHub::with_drivers(vec![Arc::new(driver)], cwd)` or `hub.register_driver(Arc::new(driver))`. Call `open_bounded(self, options, raw)` inside `open` so shared admission and the single session timeout wrapper apply.
 
-```rust,ignore
+```rust,no_run
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -337,46 +337,60 @@ use agents_hub::{
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile,
     Transport,
 };
-use async_trait::async_trait;
 
 struct EchoDriver;
 
-#[async_trait]
 impl Driver for EchoDriver {
     fn id(&self) -> DriverId { DriverId::Acp }
     fn transport(&self) -> Transport { Transport::Acp { args: Vec::new() } }
     fn declared(&self) -> Capabilities {
         Capabilities { streaming: true, cancel: true, ..Capabilities::default() }
     }
-    async fn probe(
-        &self,
-        runtime: &RuntimeHandle,
-        _registry: &RuntimeRegistry,
+    fn probe<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        runtime: &'life1 RuntimeHandle,
+        _registry: &'life2 RuntimeRegistry,
         profile: SessionProfile,
-    ) -> Result<ProbeReport, Refused> {
-        let support = self.support();
-        Ok(ProbeReport::new(
-            runtime.clone(),
-            DriverId::Acp,
-            profile,
-            support.to_capabilities(),
-            support,
-            self.supported_profiles(),
-            self.pure_reasoning_support(),
-            self.structured_shot_support(),
-            HostAuthStatus::Unobserved,
-            Duration::ZERO,
-        ))
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ProbeReport, Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let support = self.support();
+            Ok(ProbeReport::new(
+                runtime.clone(),
+                DriverId::Acp,
+                profile,
+                support.to_capabilities(),
+                support,
+                self.supported_profiles(),
+                self.pure_reasoning_support(),
+                self.structured_shot_support(),
+                HostAuthStatus::Unobserved,
+                Duration::ZERO,
+            ))
+        })
     }
-    async fn open(
-        &self,
-        _runtime: &RuntimeHandle,
-        _registry: &RuntimeRegistry,
+    fn open<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _runtime: &'life1 RuntimeHandle,
+        _registry: &'life2 RuntimeRegistry,
         options: SessionOptions,
-    ) -> Result<Box<dyn Session>, Refused> {
-        open_bounded(self, options, |_options| async {
-            Err(Refused::new(Refusal::HandleClosed, "raw open not implemented in this example"))
-        }).await
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<dyn Session>, Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            open_bounded(self, options, |_options| async {
+                Err(Refused::new(Refusal::HandleClosed, "raw open not implemented in this example"))
+            }).await
+        })
     }
 }
 
