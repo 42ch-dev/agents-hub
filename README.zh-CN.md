@@ -155,15 +155,17 @@ try {
 
 每个宿主绑定到 7 个驱动之一，并非所有驱动都支持全部能力，请勿假设 26 个宿主都具备所有特性：
 
-| 驱动 | streaming（流式输出） | cancel（取消） | HITL 审批（`permission_policy`） | steer（回合中纠偏） | resume（恢复） | multimodal（多模态） | structured_shot（结构化输出） | 模型目录（`listModels`） |
+| 驱动 | streaming（流式输出） | cancel（取消） | HITL 审批（`permission_policy`） | steer（回合中纠偏） | resume（恢复） | multimodal（多模态） | structured_shot（结构化输出） | 模型目录（`listModels`，宿主级） |
 |---|---|---|---|---|---|---|---|---|
-| `acp` | 是 | 是 | 是 | 否 | 是 | 是 | 否 | 否 |
+| `acp` | 是 | 是 | 是 | 否 | 是 | 是 | 否 | 取决于宿主 |
 | `claude` | 是 | 是 | 是 | 否 | 是 | 是 | 是 | 否 |
 | `codex` | 是 | 是 | 是 | 是 | 是 | 是 | 是 | 是 |
 | `dsh` | 是 | 是 | 否 | 是 | 是 | 是 | 否 | 是 |
 | `omp-rpc` | 是 | 是 | 否 | 否 | 否 | 否 | 否 | 是 |
-| `omp-structured-shot` | 是 | 是 | 否 | 否 | 否 | 否 | 是 | 否 |
+| `omp-structured-shot` | 是 | 是 | 否 | 否 | 否 | 否 | 是 | 取决于宿主 |
 | `pi-rpc` | 是 | 是 | 否 | 是 | 是 | 否 | 否 | 是 |
+
+`listModels` 读取已验证的宿主目录绑定，而非当前 profile：`acp` 宿主可声明 hub CLI 目录（如 `opencode`、`kimi`、`cursor-agent`、`qodercli`、`agy`），`omp` 宿主的目录可跨其绑定使用。
 
 `PureReasoning` 是高级模式，目前仅由 `omp-rpc`（`omp`）提供，并非默认的首次运行模式。
 

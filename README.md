@@ -155,15 +155,17 @@ Verification evidence is tracked separately from code-level capability support i
 
 Hosts bind to one of 7 drivers, and not every driver supports every capability, so do not assume all 26 hosts expose all features:
 
-| Driver | streaming | cancel | HITL approval (`permission_policy`) | steer | resume | multimodal | structured_shot | model catalog (`listModels`) |
+| Driver | streaming | cancel | HITL approval (`permission_policy`) | steer | resume | multimodal | structured_shot | model catalog (`listModels`, host-level) |
 |---|---|---|---|---|---|---|---|---|
-| `acp` | yes | yes | yes | no | yes | yes | no | no |
+| `acp` | yes | yes | yes | no | yes | yes | no | host-dependent |
 | `claude` | yes | yes | yes | no | yes | yes | yes | no |
 | `codex` | yes | yes | yes | yes | yes | yes | yes | yes |
 | `dsh` | yes | yes | no | yes | yes | yes | no | yes |
 | `omp-rpc` | yes | yes | no | no | no | no | no | yes |
-| `omp-structured-shot` | yes | yes | no | no | no | no | yes | no |
+| `omp-structured-shot` | yes | yes | no | no | no | no | yes | host-dependent |
 | `pi-rpc` | yes | yes | no | yes | yes | no | no | yes |
+
+`listModels` reads the verified host catalog binding, not the active profile: `acp` hosts can declare hub CLI catalogs (for example `opencode`, `kimi`, `cursor-agent`, `qodercli`, `agy`), and an `omp` host exposes its catalog across its bindings.
 
 `PureReasoning` is an advanced mode currently provided only by `omp-rpc` (`omp`); it is not a default first-run mode.
 
