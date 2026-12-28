@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - 2026-12-28
+
+### Documentation
+
+- Streaming quickstart, claude SDK support wording, troubleshooting and OSS community facade ([#113](https://github.com/42ch-dev/agents-hub/pull/113))
+
+### agents-hub
+
+- **agents-hub:** Cold-start ACP fix, async TurnStream, lookup/effort/trust ergonomics and conformance cleanup ([#111](https://github.com/42ch-dev/agents-hub/pull/111))
+
+### agents-hub-nshm
+
+- **nshm:** Project findRuntime, reasoningEffort and trustReason across NSHM boundary ([#112](https://github.com/42ch-dev/agents-hub/pull/112))
+
 ## [0.5.2] - 2026-12-28
 
 ### Dependencies
