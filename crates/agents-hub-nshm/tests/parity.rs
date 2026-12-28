@@ -2070,6 +2070,27 @@ const PAIRS: &[Pair] = &[
         ],
     ),
     Pair::dto(
+        "DiscoveryFailureView",
+        "DiscoveryFailureView",
+        &[
+            field!(
+                agents_hub_nshm::DiscoveryFailureView,
+                entry,
+                "entry: string"
+            ),
+            field!(
+                agents_hub_nshm::DiscoveryFailureView,
+                reason,
+                "reason: DiscoveryFailureReason"
+            ),
+            field!(
+                agents_hub_nshm::DiscoveryFailureView,
+                trust_reason,
+                "trustReason?: TrustFailureReason | null"
+            ),
+        ],
+    ),
+    Pair::dto(
         "ContractView",
         "ContractView",
         &[
@@ -2103,6 +2124,11 @@ const PAIRS: &[Pair] = &[
                 agents_hub_nshm::ContractView,
                 model,
                 "model?: ModelSelectionView | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
+                reasoning_effort,
+                "reasoningEffort?: string | null"
             ),
             field!(
                 agents_hub_nshm::ContractView,
@@ -2267,6 +2293,11 @@ const PAIRS: &[Pair] = &[
         "AgentsHub::discover_with_options",
         "AgentsHub::discover",
         "discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>",
+    ),
+    Pair::method(
+        "AgentsHub::find_runtime_with_options",
+        "AgentsHub::findRuntime",
+        "findRuntime(entry: string, options?: DiscoveryOptionsView | null): Promise<RuntimeView | null>",
     ),
     Pair::method(
         "AgentsHub::probe_for",
@@ -2605,11 +2636,7 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("TurnStream", "Rust-only additive async turn stream type"),
     (
         "AgentsHub::find_runtime",
-        "Rust-only additive direct runtime lookup by name; pending later NSHM migration",
-    ),
-    (
-        "AgentsHub::find_runtime_with_options",
-        "Rust-only additive direct runtime lookup with discovery options; pending later NSHM migration",
+        "Rust convenience wrapper over find_runtime_with_options; NSHM findRuntime(entry, options?) uses find_runtime_with_options",
     ),
 ];
 
@@ -2662,10 +2689,6 @@ const NSHM_ONLY: &[(&str, &str)] = &[
     (
         "DiscoveryFailureReason",
         "NSHM sanitized discovery failure reason category without kernel counterpart",
-    ),
-    (
-        "DiscoveryFailureView",
-        "NSHM sanitized discovery failure entry keyed by manifest entry id",
     ),
 ];
 
@@ -3212,6 +3235,11 @@ fn turn_frame_variant_name(frame: &agents_hub::TurnFrame) -> &'static str {
 
 #[test]
 fn rust_projection_sources_are_anchored() {
+    let _ = |view: &agents_hub_nshm::DiscoveryFailureView| {
+        let _: &String = &view.entry;
+        let _: &agents_hub_nshm::DiscoveryFailureReason = &view.reason;
+        let _: &Option<agents_hub_nshm::TrustFailureReason> = &view.trust_reason;
+    };
     // RuntimeHandle/VerifiedRuntime -> RuntimeView
     let _ = agents_hub::RuntimeHandle::as_str;
     let _: fn(&agents_hub::VerifiedRuntime) -> &str = |runtime| runtime.entry_id.as_str();
@@ -3669,6 +3697,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<u64> = &view.timeout_ms;
         let _: &Option<u64> = &view.approval_timeout_ms;
         let _: &Option<agents_hub_nshm::ModelSelectionView> = &view.model;
+        let _: &Option<String> = &view.reasoning_effort;
         let _: &Option<String> = &view.resume;
         let _: &Option<bool> = &view.persist_session;
         let _: &Option<Vec<agents_hub_nshm::McpServerView>> = &view.mcp_servers;

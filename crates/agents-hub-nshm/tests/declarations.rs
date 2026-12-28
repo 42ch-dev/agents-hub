@@ -70,6 +70,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
     for signature in [
         "static open(options?: OpenOptions | null): Promise<AgentsHub>",
         "discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>",
+        "findRuntime(entry: string, options?: DiscoveryOptionsView | null): Promise<RuntimeView | null>",
         "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
         "inspectProfileBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): ProfileBindingView",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
@@ -227,7 +228,11 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         ),
         (
             "DiscoveryFailureView",
-            &["entry: string;", "reason: DiscoveryFailureReason;"],
+            &[
+                "entry: string;",
+                "reason: DiscoveryFailureReason;",
+                "trustReason?: TrustFailureReason | null;",
+            ],
         ),
         ("EnvVarView", &["key: string;", "value: string;"]),
         ("SpellingView", &["spelling: string;", "entry: string;"]),
