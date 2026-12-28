@@ -4,6 +4,7 @@
     feature = "acp",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc"
 ))]
 use std::ffi::OsString;
@@ -60,6 +61,7 @@ pub(crate) fn validate_overlay(env: &[(String, String)]) -> Result<(), crate::Re
     feature = "acp",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc"
 ))]
 pub(crate) fn spawn_overlay(env: &[(String, String)]) -> Vec<(String, OsString)> {

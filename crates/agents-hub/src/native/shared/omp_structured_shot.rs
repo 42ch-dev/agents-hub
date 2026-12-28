@@ -791,6 +791,10 @@ impl Driver for OmpStructuredShotDriver {
         true
     }
 
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
     fn protocol_has_no_listing(&self) -> bool {
         true
     }
@@ -938,6 +942,7 @@ impl Driver for OmpStructuredShotDriver {
             extra_args: binding.transport.args().to_vec(),
             cwd,
             model: options.model,
+            env: crate::supervise::env::spawn_overlay(&options.env),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1005,6 +1010,7 @@ pub struct OmpStructuredShotSession {
     extra_args: Vec<String>,
     cwd: PathBuf,
     model: Option<ModelSelection>,
+    env: Vec<(String, OsString)>,
     closed: AtomicBool,
     active: AtomicBool,
     cancel_requested: AtomicBool,
@@ -1162,7 +1168,8 @@ impl OmpStructuredShotSession {
                 return Err(Refusal::Cancelled.into());
             }
             self.reclaim.reset();
-            let (spawned, stderr) = spawn_process(&self.program, &args, &self.cwd, &[]).await?;
+            let (spawned, stderr) =
+                spawn_process(&self.program, &args, &self.cwd, &self.env).await?;
             let (tree, stdio) = spawned.into_parts();
             let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
             let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
@@ -1607,6 +1614,7 @@ exec sleep 60
             extra_args: Vec::new(),
             cwd: root.to_path_buf(),
             model: None,
+            env: Vec::new(),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
