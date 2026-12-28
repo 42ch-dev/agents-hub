@@ -1,0 +1,75 @@
+name: Bug report
+description: Report a reproducible bug in agents-hub or agents-hub-nshm.
+title: "[bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Do not include credentials, API keys, tokens,
+        raw environment values, or private file paths. For security issues, use
+        GitHub Security Advisories instead of a public issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Describe the observed behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: Describe what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal steps or code that reproduce the issue.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: crate-version
+    attributes:
+      label: Crate and version
+      description: Which crate (agents-hub / agents-hub-nshm) and version are affected?
+      placeholder: agents-hub <version>
+    validations:
+      required: true
+  - type: input
+    id: os-arch
+    attributes:
+      label: OS and architecture
+      description: Host operating system and CPU architecture.
+      placeholder: e.g. Linux x86_64, macOS arm64, Windows x86_64
+    validations:
+      required: true
+  - type: input
+    id: driver-transport
+    attributes:
+      label: Driver and transport
+      description: Driver (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`) and transport (`acp`, `native_sdk`, `rpc`, `headless`), if applicable.
+      placeholder: e.g. acp / acp, agentic profile
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs and refusal codes
+      description: Paste only sanitized refusal codes (for example HOST_AUTH_UNAVAILABLE, UNTRUSTED_FILE, PROBE_FAILED) and sanitized error output. Remove secrets, tokens, raw environment values, and private paths.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Confirmation
+      options:
+        - label: This report contains no secrets, credentials, tokens, raw environment values, or private file paths.
+          required: true

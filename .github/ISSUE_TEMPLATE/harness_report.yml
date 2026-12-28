@@ -1,0 +1,88 @@
+name: Harness report
+description: Report real-world behavior of an Agent CLI harness with agents-hub.
+title: "[harness]: "
+labels:
+  - harness-report
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing real-world harness evidence. Do not include credentials,
+        API keys, tokens, raw environment values, unredacted stderr, or private
+        file paths.
+  - type: input
+    id: harness-name-version
+    attributes:
+      label: Harness name and version
+      description: Name of the Agent CLI harness and its version.
+      placeholder: e.g. my-cli 1.2.3
+    validations:
+      required: true
+  - type: input
+    id: harness-version-output
+    attributes:
+      label: Command `--version` output
+      description: Exact first line of the command's `--version` output.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport/binding
+      description: Transport kind used by the host binding.
+      options:
+        - acp
+        - native_sdk
+        - rpc
+        - headless
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Session profile
+      description: Execution profile exercised.
+      options:
+        - agentic
+        - pure_reasoning
+        - structured_shot
+    validations:
+      required: true
+  - type: input
+    id: host-os-arch
+    attributes:
+      label: Host OS and architecture
+      description: Operating system and CPU architecture where the harness ran.
+      placeholder: e.g. Linux x86_64, macOS arm64, Windows x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: worked
+    attributes:
+      label: What worked
+      description: Describe discovery, probe, open, turn, resume, MCP, cancellation, or reclaim behaviors that worked.
+    validations:
+      required: true
+  - type: textarea
+    id: failed
+    attributes:
+      label: What failed
+      description: Describe failures with sanitized refusal codes (for example HOST_AUTH_UNAVAILABLE, PROBE_FAILED, UNTRUSTED_FILE) and sanitized messages. Never include raw environment values or secrets.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: minimal-repro
+    attributes:
+      label: Minimal reproduction
+      description: Shortest steps, command, or Rust/NSH snippet that reproduces the observed behavior.
+    validations:
+      required: true
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Confirmation
+      options:
+        - label: This report contains no secrets, credentials, tokens, raw environment values, or private file paths.
+          required: true
