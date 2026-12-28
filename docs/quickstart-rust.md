@@ -71,7 +71,8 @@ Opening a session for a profile whose driver feature is disabled returns `UNSUPP
 - `ProbeEnv::current()` captures the process uid, `HOME`, `SHELL`, `PATH`, `USER`, `VOLTA_HOME`, `NVM_DIR`, `XDG_STATE_HOME`, `NIX_PROFILES`, `CARGO_HOME`, `PNPM_HOME`, `BUN_INSTALL`, `FNM_DIR`, `MISE_DATA_DIR`, and `ASDF_DATA_DIR`. Build a custom environment with `ProbeEnv::new(shell, home, uid, deadline, env)` and `with_*` builders.
 - `Discovery::builtin_manifest()` returns the embedded schema-v2 `Manifest`. Pass it with `ProbeEnv` and `hub.registry()` to `Discovery::run` for direct manifest scanning. Each `Entry` carries `id`, optional `display_name`, optional `command`, `aliases`, ordered `bindings`, and optional `catalog`.
 - `Discovery::run_with_login_shell(&manifest, &env, hub.registry())` is the explicit login-shell opt-in. It runs the user shell under the real `HOME` and probes the caller shell (`zsh`, `bash`, or `fish`, with `/bin/sh` fallback).
-- `Discovered` variants in `report.candidates` are `Verified(RuntimeHandle)`, `NotInstalled`, `ProbeFailed(String)`, and `UntrustedFile(String)`. Only `Verified` values give you an opaque handle that `open_session` accepts. An unissued token returns `UNKNOWN_RUNTIME`.
+- `Discovered` variants in `report.candidates` are `Verified(RuntimeHandle)`, `NotInstalled`, `ProbeFailed(String)`, and `UntrustedFile(String)`. Only `Verified` values give you an opaque handle that `open_session` accepts. An unissued token returns `UNKNOWN_RUNTIME`. `verdict.trust_failure_reason()` returns `Option<TrustFailureReason>` for `UntrustedFile` and `None` otherwise.
+- `hub.find_runtime("omp").await?` resolves a canonical entry id or alias (trimmed, case-insensitive) to `Option<RuntimeHandle>`; `hub.find_runtime_with_options(id, DiscoveryOptions)` accepts explicit discovery options. It returns `None` for unknown, not-installed, probe-failed, or untrusted entries, and returns a verified handle for a registered extra runtime.
 
 Before opening a session, you can inspect `hub.supported_profiles(&runtime)?`, call `hub.inspect_profile(&runtime, profile)?` or `hub.inspect_profile_binding(&runtime, binding_id, profile)?` for one unified binding row (including `supports_model_selection`, `supports_model_provider`, `supports_reasoning_effort`, `supports_service_tier`, and `host_auth`), or run `hub.probe_for(&runtime, profile).await?` or `hub.probe_for_binding(&runtime, binding_id, profile).await?` to complete a handshake without sending a model prompt. For a one-shot turn that always closes the session, use `hub.run_once(&runtime, options, request, &mut sink).await?` to receive `(TurnOutcome, ReclaimProof)`. An empty `cwd` in `SessionOptions` resolves to `hub.cwd()`. A missing or non-directory `cwd` returns `INVALID_INPUT`.
 
@@ -141,7 +142,8 @@ Per-driver mapping (Codex sandbox pinning, Claude routing, drivers without permi
 - `SessionOptions.timeout` is the sole overall turn deadline for hub, Native Shell, and direct `Driver::open` calls. Use `.with_timeout(Some(Duration::from_secs(120)))`. Zero or unrepresentable durations return `INVALID_INPUT`. Any positive `Duration` is accepted with no fixed upper cap. Drivers keep separate protocol-step budgets for handshake, cancel, and close. `StructuredShotTask` has no per-task deadline field.
 - `SessionOptions.sandbox_policy` (`with_sandbox_policy`) takes `SandboxPolicy::{HostDefault, ReadOnly, WorkspaceWrite, FullAccess}`; `HostDefault` leaves host configuration untouched, and drivers map an explicit policy honestly onto native sandbox controls or refuse when they cannot enforce it.
 - `SessionOptions.instructions` (`with_instructions`) and `SessionOptions.max_turns` (`with_max_turns`) are admitted only on `agentic` sessions.
-- `SessionOptions.env` (`with_env`) overlays `(key, value)` environment variables on the inherited caller environment for the session and is admitted on any profile (only `AllowAll`, `Interactive`, `instructions`, `max_turns`, `resume`, and `mcp_servers` are agentic-only). Values are redacted from `Debug` output and never cross back through views or refusals.
+- `SessionOptions.env` (`with_env`) overlays `(key, value)` environment variables on the inherited caller environment for the session and is admitted on any profile (only `AllowAll`, `Interactive`, `instructions`, `max_turns`, `resume`, and `mcp_servers` are agentic-only). Values are redacted from `Debug` output and never cross back through views or refusals. Each driver that applies an overlay reports `supports_session_env() == true`; `omp-structured-shot` applies `SessionOptions.env` to every fresh `omp --mode json` process it spawns.
+- `SessionOptions.reasoning_effort` (`with_reasoning_effort(Some("high".to_owned()))`) overrides reasoning effort without selecting a model. It is valid only on `agentic` and `structured_shot` sessions, requires `supports_reasoning_effort()`, must satisfy `safe_catalog_name` (`INVALID_INPUT` otherwise; `UNSUPPORTED` when the driver lacks support), and is rejected with `INVALID_INPUT` if both `SessionOptions.reasoning_effort` and `model.reasoning_effort` are set.
 - `SessionOptions.approval_handler` (`with_approval_handler`) supplies the `Interactive` approval handler.
 - `SessionOptions.model` is `Option<ModelSelection>`. Build one with `ModelSelection::new(model_id)` and optional `with_provider`, `with_reasoning_effort`, and `with_service_tier`; omitted fields use the runtime default.
   - Admitted on `agentic` and `structured_shot`; returns `INVALID_INPUT` on `pure_reasoning`.
@@ -209,13 +211,43 @@ async fn frames_example(session: &dyn Session) -> Result<(), Box<dyn std::error:
 
 - **`TurnFrame`** is `#[non_exhaustive]` with `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output, status, is_error, exit_code, diff }`, `Status { message }`, and `Plan { text }` variants. `status` is an optional `ToolCallStatus` (`Pending`, `Running`, `Completed`, `Failed`). Model text and tool payloads pass through faithfully.
 - **`TurnOutcome`** carries `stop` (`EndTurn`, `MaxTurns`, or `Cancelled`) and optional `usage` (`input_tokens`, `output_tokens`, and optional `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `cost_usd`, `context_window_used`, `context_window_size`). Failed turns return `Err(Refused)` and never resolve with a refused stop variant.
-- **`Refused`** carries `code`, `message`, optional `source`, and `prompt_dispatched` (`true` only when prompt bytes were already written or sent; `false` for preflight, admission, seal, and spawn refusals; set or read with `with_prompt_dispatched`). Read `error.code.as_str()` for stable codes such as `HOST_AUTH_UNAVAILABLE`, `HANDLE_CLOSED`, `TIMEOUT`, `UNSUPPORTED`, `INVALID_INPUT`, and `PROTOCOL_ERROR`, plus actionable upstream codes `RATE_LIMITED`, `QUOTA_EXCEEDED`, `MODEL_NOT_FOUND`, and `CONTEXT_OVERFLOW` classified from a bounded sanitized error summary. `Refusal::ALL` and `Refusal::parse` expose the full vocabulary.
+- **`Refused`** carries `code`, `message`, optional `source`, and `prompt_dispatched` (`true` only when prompt bytes were already written or sent; `false` for preflight, admission, seal, and spawn refusals; set or read with `with_prompt_dispatched`). Read `error.code.as_str()` for stable codes such as `HOST_AUTH_UNAVAILABLE`, `HANDLE_CLOSED`, `TIMEOUT`, `UNSUPPORTED`, `INVALID_INPUT`, and `PROTOCOL_ERROR`, plus actionable upstream codes `RATE_LIMITED`, `QUOTA_EXCEEDED`, `MODEL_NOT_FOUND`, and `CONTEXT_OVERFLOW` classified from a bounded sanitized error summary. `Refusal::ALL` and `Refusal::parse` expose the full vocabulary; `error.code.recovery_class()` returns `RecoveryClass::{Retry, CallerAction, ExternalAction, Permanent}` and `error.code.is_retryable()` is `true` only for `RecoveryClass::Retry`. Native Shell exposes `AgentsHub.refusalRecoveryClass(error)`, `AgentsHub.refusalRetryable(error)`, and `AgentsHub.refusalTrustReason(error)`. See the [refusal cheat sheet](concepts-and-security.md#refusal-code-cheat-sheet).
+
+### Stream a turn with `TurnStream`
+
+`Session::turn_stream` and `TurnStream::from_arc` start one turn on a detached producer and return a pull-based async stream. The stream owns an `Arc` session handle; it buffers at most `TURN_STREAM_CAPACITY` (16) frames and applies backpressure to the producer while the buffer is full.
+
+```rust,no_run
+use std::sync::Arc;
+use agents_hub::{AgentsHub, RuntimeHandle, Session, SessionOptions, TurnRequest};
+
+async fn stream_example(hub: &AgentsHub, runtime: &RuntimeHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let session: Arc<dyn Session> = Arc::from(hub.open_session(runtime, SessionOptions::new(hub.cwd())).await?);
+    let mut stream = Arc::clone(&session).turn_stream(TurnRequest::agentic("Summarize the repository"));
+    let control = stream.session_arc();
+    while let Some(frame) = stream.next_frame().await? {
+        println!("frame={frame:?}");
+    }
+    let outcome = stream.finish().await?;
+    drop(control);
+    let proof = session.close().await?;
+    println!("stop={:?} reclaim={:?}", outcome.stop, proof.class());
+    Ok(())
+}
+```
+
+- `next_frame()` returns `Ok(Some(frame))` in order, `Ok(None)` after a successful completion, or the turn refusal after any buffered frames are delivered. `finish(self)` drives the turn to completion, discards unconsumed frames, and returns `TurnOutcome`.
+- `capacity()` and `buffered_frames()` report the bounded queue; `session_arc()` returns the queue-aware cloneable handle so external `cancel()` and `steer()` can signal the stream.
+- `cancel()` and `steer()` wait for the turn's first poll so they target an active turn. A full buffer does not block `cancel`; `steer` waits for capacity so no frames are lost.
+- `TurnStream` owns an `Arc` session. Dropping it sends a non-blocking stop signal and aborts the stored blocking task without joining a worker thread. Without a current Tokio runtime, a dedicated thread drives the same producer until the stop signal ends it.
 
 ## Cancel and close sessions
 
 Call `session.cancel().await` to request cooperative cancellation of an active turn. Always call `session.close().await` on every exit path and inspect the returned `ReclaimProof` (`reason`, `leader_exit`, `tree_exit`, `abort`, `cleanup`, and `class()`). `Cleanup` has `Done`, `Failed`, and `NotNeeded`: a lazy driver that never spawned a process (such as an idle `claude`, `omp-rpc`, or `omp-structured-shot` structured-shot session) reports `NotNeeded`, and its proof classifies as `Reclaimed`.
 
 As a fallback, the kernel's process-tree `Drop` guard sends `killpg(pgid, SIGKILL)` or the platform equivalent if a tree was never reclaimed. That fallback covers early `?` returns and panics, but it does not return a `ReclaimProof`, so do not rely on it as your normal close path.
+
+`AgentsHub::close_all().await` closes every session opened through that hub and returns an aggregated `ReclaimProof` (an empty set is a clean `Cleanup::NotNeeded` proof; multiple proofs report conservative tree state). Sessions already closed or dropped are skipped. If one close fails, every remaining session is still attempted, the first refusal is returned, and the failed sessions stay tracked so a later `close_all()` can retry them.
 
 ## Resume sessions and attach MCP servers
 
@@ -291,3 +323,160 @@ async fn register_acp_agent_example(
 Driver children inherit your process environment unchanged, so control variables before launch. The kernel never reads credential files or logs secrets; recognized authentication failures return sanitized `HOST_AUTH_UNAVAILABLE`, and `host_auth_status_for` / `host_auth_status_for_binding` report `HostAuthStatus`. Read [credentials and process environment](concepts-and-security.md#credentials-and-process-environment) for the full policy and auth classification tiers.
 
 For the built-in host list and driver capability matrix, see [supported harnesses](supported-harnesses.md) and [hosts and platforms](hosts-and-platforms.md).
+
+## Minimal custom `Driver`
+
+Implement `Driver` (`crates/agents-hub/src/contracts.rs`) with the required `id`, `transport`, `declared`, `probe`, and `open` methods, then register it with `AgentsHub::with_drivers(vec![Arc::new(driver)], cwd)` or `hub.register_driver(Arc::new(driver))`. Call `open_bounded(self, options, raw)` inside `open` so shared admission and the single session timeout wrapper apply. The example adds `async-trait = "0.1"` to your crate.
+
+```rust,ignore
+use std::sync::Arc;
+use std::time::Duration;
+
+use agents_hub::{
+    open_bounded, AgentsHub, Capabilities, Driver, DriverId, HostAuthStatus, ProbeReport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile,
+    Transport,
+};
+use async_trait::async_trait;
+
+struct EchoDriver;
+
+#[async_trait]
+impl Driver for EchoDriver {
+    fn id(&self) -> DriverId { DriverId::Acp }
+    fn transport(&self) -> Transport { Transport::Acp { args: Vec::new() } }
+    fn declared(&self) -> Capabilities {
+        Capabilities { streaming: true, cancel: true, ..Capabilities::default() }
+    }
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        let support = self.support();
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            DriverId::Acp,
+            profile,
+            support.to_capabilities(),
+            support,
+            self.supported_profiles(),
+            self.pure_reasoning_support(),
+            self.structured_shot_support(),
+            HostAuthStatus::Unobserved,
+            Duration::ZERO,
+        ))
+    }
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        open_bounded(self, options, |_options| async {
+            Err(Refused::new(Refusal::HandleClosed, "raw open not implemented in this example"))
+        }).await
+    }
+}
+
+fn main() {
+    let _hub = AgentsHub::with_drivers(vec![Arc::new(EchoDriver)], std::env::temp_dir());
+}
+```
+
+The raw closure returns a refusal to stay minimal; a real driver returns its live `Box<dyn Session>` and implements `Session::{id, capabilities, attest, turn, cancel, close}`, pushing each `TurnFrame` through `FrameSink::push`. `open_bounded` runs shared option admission and applies `SessionOptions.timeout` once for direct `Driver::open` calls; the hub omits its own wrapper when it invoked the driver.
+
+## Minimal ACP test double (`mock-acp`)
+
+`register_acp_agent` verifies the executable and spawns it as an ACP stdio peer. A tiny newline-delimited JSON-RPC mock lets you test discovery, probe, and a turn without a real harness binary. Save it as `mock-acp`, make it executable (`chmod 755 mock-acp`), and place it on `PATH` (or pass its trust-verified absolute path).
+
+```js
+#!/usr/bin/env node
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    const request = JSON.parse(line);
+    if (request.id === undefined) continue;
+    const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n");
+    if (request.method === "initialize") {
+      reply({ protocolVersion: 1, agentCapabilities: {} });
+    } else if (request.method === "session/new") {
+      reply({ sessionId: "mock-session" });
+    } else if (request.method === "session/prompt") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "mock-session",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } },
+        },
+      }) + "\n");
+      reply({ stopReason: "end_turn" });
+    } else {
+      reply({});
+    }
+  }
+});
+```
+
+Then register and use it:
+
+```rust,no_run
+use agents_hub::discovery::ProbeEnv;
+use agents_hub::{AcpAgentSpec, AgentsHub, Session, SessionOptions, TurnRequest};
+
+async fn mock_acp_example(hub: &AgentsHub) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = hub
+        .register_acp_agent(AcpAgentSpec::new("mock-agent", "mock-acp"), &ProbeEnv::current())
+        .await?;
+    let session = hub.open_session(&runtime, SessionOptions::new(hub.cwd())).await?;
+    let mut frames = Vec::<agents_hub::TurnFrame>::new();
+    session.turn(TurnRequest::agentic("Hello"), &mut frames).await?;
+    let _proof = session.close().await?;
+    Ok(())
+}
+```
+
+`initialize` advertises no optional capabilities, so the session narrows to streaming and cancel (`resume`, MCP injection, and permission routing stay unsupported). `session/update` with `sessionUpdate: "agent_message_chunk"` and `content: { type: "text", text }` maps to `TurnFrame::Text { delta }`.
+
+## Troubleshooting
+
+### `UNTRUSTED_FILE` and `TrustFailureReason`
+
+Discovery returns `Discovered::UntrustedFile(reason)` and issues no handle when executable trust verification fails. `Discovered::trust_failure_reason()` maps the detail back to `Option<TrustFailureReason>`; Native Shell reports the same literal on `DiscoveryFailureView.trustReason` (filled for `untrustedReasons`, `null` for `probeFailedReasons`) and on a thrown `UNTRUSTED_FILE` refusal's `trustReason`.
+
+| `TrustFailureReason` | Meaning | Diagnosis and fix |
+|---|---|---|
+| `unreadable` | File metadata or bytes could not be read. | Check the resolved path and permissions; run as a user that can stat and read the file. |
+| `not_regular_file` | The path is not a regular file. | Point the entry at the real executable, not a directory, socket, or device. |
+| `not_executable` | No execute bit is set. | `chmod +x <path>` for your account. |
+| `world_writable` | Mode has the world-write bit (`0o002`). | Remove world write (`chmod o-w <path>`); a user-private group (`0o020`) is not world-writable. |
+| `foreign_owner` | Unix owner is neither root nor the calling user. | Install or `chown` the executable to your user (or root); reinstall via your package manager. |
+| `identity_unobservable` | File identity could not be observed after canonicalization. | Check the filesystem supports inode/size/mtime metadata; reinstall on a local filesystem. |
+| `identity_changed` | File identity changed between trust verification and launch revalidation. | Re-run discovery after upgrading the harness; avoid replacing binaries during launch. |
+| `shebang_chain_too_deep` | A shebang interpreter chain exceeds four files. | Point the launcher at a direct interpreter or fewer wrapper scripts. |
+| `shebang_line_too_long` | A shebang line exceeds 4096 bytes. | Shorten the interpreter line or invoke the interpreter directly. |
+| `shebang_not_utf8` | The shebang line is not valid UTF-8. | Fix the script header encoding. |
+| `empty_shebang` | A shebang line has no interpreter. | Add an interpreter path or remove the empty shebang. |
+| `shebang_not_absolute` | The shebang interpreter path is not absolute. | Use an absolute path such as `#!/bin/sh` or `#!/usr/bin/env node`. |
+| `dacl_unreadable` | Windows security descriptor or DACL could not be read. | Run with an account that can read the file's security descriptor. |
+| `untrusted_dacl` | Windows DACL grants write access to an untrusted trustee. | Remove write ACEs for trustees outside you, `SYSTEM`, `Administrators`, and `TrustedInstaller`; reinstall via a trusted installer. |
+| `untrusted_owner` | Windows file owner is not a trusted owner. | Take ownership (`takeown /F <path>`) or reinstall; trusted owners are you, `SYSTEM`, `Administrators`, and `TrustedInstaller`. |
+| `unsupported_platform` | This platform cannot evaluate executable trust. | Run on Unix or Windows, or use a platform that implements trust checks. |
+
+### `PROBE_FAILED` cold-start
+
+`PROBE_FAILED` means the runtime probe could not complete a clean handshake (`is_retryable() == true`, `RecoveryClass::Retry`).
+
+- The current ACP line derives the total handshake budget from every stage budget plus a reclaim cleanup margin (`STARTUP_BUDGET + INITIALIZE_BUDGET + SESSION_BUDGET + HANDSHAKE_CLEANUP_MARGIN`), so a slow first `initialize` no longer starves `session/new` below its own stage budget.
+- Retry once after a cold start: a first launch can be slower than warm startup. Do not loop blindly; inspect `probe_for` versus `open_session` refusal details to see which stage failed.
+- If persistent, check host login/authentication (the host owns credentials), verify the standalone binary starts from the same `PATH` and environment you launch with, and compare `probe_for(&runtime, profile)` with `open_session(&runtime, options)`.
+
+See the [refusal code cheat sheet](concepts-and-security.md#refusal-code-cheat-sheet) for all 29 codes and their recovery classes.

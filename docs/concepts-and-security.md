@@ -253,10 +253,11 @@ Native Shell `ContractView` has `profile`, `binding`, `permissionMode`, `cwd`,
 - **Single turn deadline.** `SessionOptions.timeout` (Native Shell `timeoutMs`) is the only whole-turn deadline. Shared admission and the session timeout wrapper enforce it once for hub calls and direct `Driver::open` calls. Zero or unrepresentable timeouts return `INVALID_INPUT`. Any positive `Duration` is accepted with no fixed upper cap, and Native Shell `timeoutMs` must be positive and representable.
 - **StructuredShot timeout.** `StructuredShotTask` and `TurnRequestView` have no per-task deadline field. A `structured_shot` turn uses the session timeout when set and runs without a deadline when unset. Drivers keep only protocol-step budgets for handshake, cancellation, reclaim, and close.
 - **Validated open.** `Driver::open` is the public validated open entry. Custom `Driver` implementations call `open_bounded(driver, options, raw)` from inside their `open` implementation to run shared admission and apply the session timeout wrapper.
-- **Model override.** `ModelSelection` (built with `ModelSelection::new(model_id)` plus `with_provider`, `with_reasoning_effort`, and `with_service_tier`) is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()`, and a `Some(provider)` requires `supports_model_provider()`; optional `reasoning_effort`/`service_tier` require `supports_reasoning_effort()`/`supports_service_tier()`. An unsafe value fails `safe_catalog_name` and returns `INVALID_INPUT`, and an unsupported model, provider, effort or tier override returns `UNSUPPORTED` before spawn. Provider overrides do not require a catalog or a customizable catalog: pass a real provider ID when known, never pass `"host_managed"`, and omit `provider` for a `host_managed`-only catalog or when using the runtime default provider (or omit `model` for the runtime default).
+- **Model override.** `ModelSelection` (built with `ModelSelection::new(model_id)` plus `with_provider`, `with_reasoning_effort`, and `with_service_tier`) is admitted on `agentic` and `structured_shot` and returns `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()`, and a `Some(provider)` requires `supports_model_provider()`; optional `reasoning_effort`/`service_tier` require `supports_reasoning_effort()`/`supports_service_tier()`. An unsafe value fails `safe_catalog_name` and returns `INVALID_INPUT`, and an unsupported model, provider, effort or tier override returns `UNSUPPORTED` before spawn. Provider overrides do not require a catalog or a customizable catalog: pass a real provider ID when known, never pass `"host_managed"`, and…
+- **Model-free reasoning effort.** `SessionOptions.reasoning_effort` (`SessionOptions::with_reasoning_effort(Some(effort))`; Native Shell `ContractView.reasoningEffort`) overrides reasoning effort without selecting a model. It is admitted only on `agentic` and `structured_shot` (`INVALID_INPUT` on `pure_reasoning`), requires `supports_reasoning_effort()` (`UNSUPPORTED` otherwise), and must satisfy `safe_catalog_name` (`INVALID_INPUT` otherwise). Setting both `SessionOptions.reasoning_effort` and `model.reasoning_effort` is rejected with `INVALID_INPUT`.
 - **Sandbox policy.** `SessionOptions.sandbox_policy` (Native Shell `ContractView.sandboxPolicy`, `SandboxPolicyView` values `host_default`, `read_only`, `workspace_write`, `full_access`) defaults to `HostDefault`, which leaves the host configuration untouched. Drivers map an explicit policy honestly onto native sandbox controls or refuse when they cannot enforce it; Codex maps `ReadOnly`, `WorkspaceWrite`, and `FullAccess` to its read-only, workspace-write, and danger-full-access sandboxes.
 - **Agentic instructions and turn bound.** `SessionOptions.instructions` (Native Shell `ContractView.instructions`) and `SessionOptions.max_turns` (Native Shell `ContractView.maxTurns`, a positive integer) are admitted only on `agentic` sessions and return `INVALID_INPUT` on non-agentic profiles. Turn-level `TurnRequestView.instructions` stays reserved for `pure_reasoning` and `structured_shot`.
-- **Environment overlay.** `SessionOptions.env` (Native Shell `ContractView.env`, `EnvVarView { key, value }`) overlays additional `(key, value)` environment variables on the inherited caller environment for the session and is admitted on any profile (admission does not restrict `env` to `agentic`; only `AllowAll`, `Interactive`, `instructions`, `max_turns`, `resume`, and `mcp_servers` are agentic-only); values are redacted from `Debug` output and never cross back through views or refusals. `McpServerView` and `McpTransport::Http`/`Sse` also accept `headerEnvKeys`/`header_env_keys` naming hub-process environment variables sent as HTTP headers at spawn (`_` becomes `-`), carrying names only.
+- **Environment overlay.** `SessionOptions.env` (Native Shell `ContractView.env`, `EnvVarView { key, value }`) overlays additional `(key, value)` environment variables on the inherited caller environment for the session and is admitted on any profile (admission does not restrict `env` to `agentic`; only `AllowAll`, `Interactive`, `instructions`, `max_turns`, `resume`, and `mcp_servers` are agentic-only); values are redacted from `Debug` output and never cross back through views or refusals. A driver accepts an overlay only when `supports_session_env()` is `true` (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`); `omp-structured-shot` applies `SessionOptions.env` to every fresh `omp --mode json` process it spawns. Native Shell exposes this as `ProfileBindingView.supportsSessionEnv`. `McpServerView` and `McpTransport::Http`/`Sse` also accept `headerEnvKeys`/`header_env_keys` naming hub-process environment variables sent as HTTP headers at spawn (`_` becomes `-`), carrying names only.
 - **Failure channel and outcomes.** A turn that exceeds its bound is cancelled and reclaimed, then returns `TIMEOUT`. Failures arrive as `Result::Err(Refused)` in Rust and as a rejected Promise carrying `error.code` and `error.message` in Native Shell. Successful turns return `TurnOutcome { stop, usage }` with `StopReason` values `EndTurn`, `MaxTurns`, or `Cancelled` and optional `Usage { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, context_window_used, context_window_size }`. Native Shell `TurnOutcomeView` exposes `stop.reason` and optional `usage` (`UsageView` with `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`, `costUsd`, `contextWindowUsed`, `contextWindowSize`).
 
 For the Codex catalog recipe, `codex_model_list` calls `modelProvider/list` after
@@ -268,7 +269,7 @@ providers. A `-32601` response falls back once to `config/read`, using
 
 - **Pure-Rust `PATH` scan.** `Discovery::run`, `hub.discover(&env)`, and `hub.discover_default()` scan the merged caller `PATH` (or `ProbeEnv.env["PATH"]` when you supply one) without spawning a shell. Heuristic `PathEnrichment` directories are appended after the caller's `PATH`, while explicit `extra_dirs` are prepended before it. Candidates include `/usr/local/bin` and `/usr/local/sbin` on Linux and macOS, home-managed tool directories, `VOLTA_HOME` or `NVM_DIR` paths, Nix profile directories (`~/.nix-profile/bin`, `~/.local/state/nix/profile/bin`, `/etc/profiles/per-user/$USER/bin`, `/nix/var/nix/profiles/default/bin`, `/run/current-system/sw/bin`), and on macOS `/etc/paths` plus sorted `/etc/paths.d/*` entries. On Windows, bare command names are resolved through case-insensitive `PATHEXT` extensions (`.exe` first; default `.COM;.EXE;.BAT;.CMD`), and `.cmd`/`.bat` candidates are invoked through a validated batch path that rejects `cmd.exe` metacharacters and quoting hazards with `INVALID_INPUT` without echoing argv. `DiscoveryOptions` (`login_shell`, `extra_dirs`) and `AgentsHub::discover_with_options` (NSHM `hub.discover({ loginShell?, extraDirs? })`) carry explicit overrides; `ProbeEnv::current()` captures process identity, `HOME`, `SHELL`, and discovery variables.
 - **Login-shell opt-in.** `Discovery::run_with_login_shell(&manifest, &env, hub.registry())` probes `zsh`, `bash`, and `fish` with `/bin/sh` fallback under the real `HOME` of the invoking user. It quotes paths and uses fish `set -gx PATH` syntax. It does not probe PowerShell or `cmd`.
-- **Executable trust.** Before issuing a runtime handle, discovery verifies each candidate's canonical identity, owner and permission trust, and bounded shebang chain. Chains allow at most four files and 4096-byte shebang lines, trim `\r` from CRLF lines, and require an absolute interpreter path. World-writable mode `0o002` files are rejected, while a user-private-group `0o020` file is not treated as world-writable. On Windows, trust validates the candidate's NTFS owner and DACL instead: the owner must be the current user, `SYSTEM`, `Administrators`, or `TrustedInstaller`, and write-capable ACEs may name only those trusted SIDs; one canonical file is verified without following shebang lines. Trust is revalidated before launch. Failures return `UNTRUSTED_FILE` and appear in the `untrusted` bucket.
+- **Executable trust.** Before issuing a runtime handle, discovery verifies each candidate's canonical identity, owner and permission trust, and bounded shebang chain. Chains allow at most four files and 4096-byte shebang lines, trim `\r` from CRLF lines, and require an absolute interpreter path. World-writable mode `0o002` files are rejected, while a user-private-group `0o020` file is not treated as world-writable. On Windows, trust validates the candidate's NTFS owner and DACL instead: the owner must be the current user, `SYSTEM`, `Administrators`, or `TrustedInstaller`, and write-capable ACEs may name only those trusted SIDs; one canonical file is verified without following shebang lines. Trust is revalidated before launch. Failures return `UNTRUSTED_FILE` and appear in the `untrusted` bucket; `Discovered::trust_failure_reason()` returns `Option<TrustFailureReason>`. Native Shell `DiscoveryFailureView.trustReason` is filled for `untrustedReasons` (all 16 literals) and `null` for `probeFailedReasons`. See the [16-reason troubleshooting table](quickstart-rust.md#troubleshooting) for user-facing diagnosis and fix copy.
 - **Sealed launch arguments.** Each driver owns its sealed arguments and composes launch arguments once as `sealed_args ++ binding_extra_args`. Admission rejects a binding extra that names a sealed option in `--flag value` or `--flag=value` form with `INVALID_INPUT`. A driver without passthrough support refuses extras with `UNSUPPORTED`. This protects seals such as `pi-rpc` `--mode rpc --no-session`, DSH `--profile sdk`, and the headless `omp` flags.
 
 ### Production and development boundaries
@@ -290,6 +291,79 @@ reclaim implementation rather than a copy. The workbench's
 `apps/workbench/scripts/loopback-server.ts` helper
 binds `127.0.0.1` only and is not linked into any published crate. Debug and release
 builds of a production driver therefore behave the same.
+
+## Refusal code cheat sheet
+
+`Refusal::ALL` exposes 29 codes in wire order. `Refusal::recovery_class()` returns one of four `RecoveryClass` values (`retry`, `caller_action`, `external_action`, `permanent`) and `Refusal::is_retryable()` is `true` only for `retry`. Native Shell exposes the same classification through `AgentsHub.refusalRecoveryClass(error)`, `AgentsHub.refusalRetryable(error)`, and `AgentsHub.refusalTrustReason(error)`; non-refusal inputs are non-retryable and `permanent`.
+
+**`promptDispatched` has two phases.** Preflight refusals happen before any prompt bytes are written or sent (`promptDispatched == false`): discovery, admission, seal, spawn, and pre-send validation. Turn refusals happen after dispatch (`promptDispatched == true`); side effects may already have happened, so do not blindly retry a turn refusal until you know which side effects occurred. A code whose class is `retry` can still surface with either value depending on when it occurs.
+
+| # | Code | `RecoveryClass` | `is_retryable` | Phase / `promptDispatched` semantics |
+|---|---|---|---|---|
+| 1 | `NOT_INSTALLED` | `ExternalAction` | false | Preflight (`false`): runtime executable is not installed. |
+| 2 | `PROBE_FAILED` | `Retry` | true | Preflight (`false`): probe handshake failed; retry after cold start. |
+| 3 | `HOST_AUTH_UNAVAILABLE` | `ExternalAction` | false | Preflight (`false`) on probe/open; host must authenticate. |
+| 4 | `UNTRUSTED_FILE` | `ExternalAction` | false | Preflight (`false`): executable failed trust checks. |
+| 5 | `UNKNOWN_RUNTIME` | `Permanent` | false | Preflight (`false`): unissued/unknown runtime handle. |
+| 6 | `UNSUPPORTED` | `Permanent` | false | Preflight (`false`): profile/capability/feature not supported. |
+| 7 | `CAPABILITY_UNPROVEN` | `Permanent` | false | Preflight (`false`): required capability not proven. |
+| 8 | `CONSENT_MISSING` | `CallerAction` | false | Preflight (`false`): consent destination incomplete. |
+| 9 | `PRELUDE_STATE_MISSING` | `CallerAction` | false | Preflight (`false`): seal step 1, session state missing. |
+| 10 | `SEAL_SYSTEM_PROMPT_NOT_EMPTY` | `CallerAction` | false | Preflight (`false`): seal step 2, system prompt non-empty. |
+| 11 | `SEAL_TOOLS_NOT_EMPTY` | `CallerAction` | false | Preflight (`false`): seal step 3, tool surface non-empty. |
+| 12 | `SEAL_HISTORY_NOT_EMPTY` | `CallerAction` | false | Preflight (`false`): seal step 4, history non-empty. |
+| 13 | `PRELUDE_MODEL_UNREADABLE` | `Retry` | true | Preflight (`false`): seal step 5, model unreadable. |
+| 14 | `PRELUDE_MODEL_LIST_NOT_PINNED` | `CallerAction` | false | Preflight (`false`): seal step 6, model list not pinned. |
+| 15 | `DESTINATION_CHANGED` | `CallerAction` | false | Preflight (`false`): seal step 7, provider/model mismatch. |
+| 16 | `UPSTREAM_CHANGED` | `CallerAction` | false | Preflight (`false`): seal step 8, API/base URL mismatch. |
+| 17 | `SPAWN_FAILED` | `Retry` | true | Preflight (`false`): runtime process failed to start. |
+| 18 | `PROTOCOL_ERROR` | `Retry` | true | Preflight (`false`) or Turn (`true` after prompt write/send): harness protocol failure or turn frame guard exceeded. |
+| 19 | `TIMEOUT` | `Retry` | true | Preflight (`false`) or Turn (`true`): deadline elapsed; retry may repeat side effects when `promptDispatched`. |
+| 20 | `CANCELLED` | `Retry` | true | Preflight (`false`) or Turn (`true`): cooperative or timeout cancel settled the operation. |
+| 21 | `DESCENDANTS_ALIVE` | `Retry` | true | Close/reclaim (`false` unless turn dispatched): descendants survived reclaim. |
+| 22 | `RECLAIM_UNVERIFIED` | `Retry` | true | Close/reclaim (`false` unless turn dispatched): reclaim could not be proven. |
+| 23 | `INVALID_INPUT` | `CallerAction` | false | Preflight (`false`): caller options/request/contract invalid. |
+| 24 | `HANDLE_CLOSED` | `Permanent` | false | Preflight (`false`): session/hub handle already closed. |
+| 25 | `INTERNAL` | `Retry` | true | Preflight (`false`) or Turn (`true`): internal kernel error; may be transient. |
+| 26 | `RATE_LIMITED` | `Retry` | true | Usually Turn (`true`); can be preflight (`false`) from a pre-send upstream error. Wait/backoff when retried. |
+| 27 | `QUOTA_EXCEEDED` | `ExternalAction` | false | Usually Turn (`true`); quota must reset or be raised. |
+| 28 | `MODEL_NOT_FOUND` | `CallerAction` | false | Usually Turn (`true`); select a model available at the destination. |
+| 29 | `CONTEXT_OVERFLOW` | `CallerAction` | false | Usually Turn (`true`); shrink history/prompt before retrying. |
+
+## Portable `structured_shot` schema and `FrameView` privacy
+
+`StructuredShotTask::new(prompt, output_schema)` accepts a JSON Schema value. Keep schemas inside the portable strict-object subset accepted by `claude`, `codex`, and `omp-structured-shot`:
+
+- top-level `type: "object"` and `additionalProperties: false`;
+- every declared property listed in `required`;
+- nullable fields as `["<type>", "null"]`, not union or keyword tricks;
+- no `oneOf` + `const` discriminator idioms.
+
+Example portable schema:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["answer", "note"],
+  "properties": {
+    "answer": { "type": "integer" },
+    "note": { "type": ["string", "null"] }
+  }
+}
+```
+
+Codex maps a JSON-RPC `-32602` (`InvalidParams`) structured-schema rejection to `INVALID_INPUT`. There are no per-keyword schema dialect capability flags, so other keywords or discriminator patterns may be rejected by a host.
+
+Native Shell `FrameView` variants are `text { seq, delta }`, `thought { seq, delta }`, `tool_call { seq, id, name, input }`, `tool_call_update { seq, id, output, status?, isError?, exitCode?, diff? }`, `status { seq, message }`, and `plan { seq, text }`. `seq` is monotonic per turn. Rust `TurnFrame` carries the same payloads without `seq`.
+
+Frames are payload-faithful and not semantically redacted by the boundary. Before display, telemetry, or persistence, filter or redact as your threat model requires:
+
+- `thought` frames contain model reasoning deltas; omit or redact them when reasoning must not be retained or exported.
+- `plan` frames contain bounded plan/status text that can include internal step descriptions and file/tool names.
+- `tool_call` / `tool_call_update` metadata (tool names, structured input, output, exit codes, diffs) can include filesystem paths, command lines, and credentials captured from output; redact before storing or sending off-box.
+- `status` messages are the fixed vocabulary `starting`, `running`, `cancelling`, `completed`, `failed` and are safe to log as state transitions.
 
 ## Frames, payload fidelity and the opaque boundary
 
