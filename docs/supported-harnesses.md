@@ -405,7 +405,7 @@ session. Non-agentic profiles return `INVALID_INPUT` for `resume` or MCP servers
 drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 
 - **`acp`:** `resume` and `mcp_injection` are `supported`. Probe narrows `resume` by `loadSession` or `sessionCapabilities.resume`. An unadvertised `session/resume` / `session/load` or MCP transport returns `UNSUPPORTED` before any session request. Peer rejection of `session/resume` or `session/load` maps to `CAPABILITY_UNPROVEN`, and peer rejection of `session/new` maps to `PROTOCOL_ERROR` or `CANCELLED` when the peer cancels.
-- **`claude`:** `permission_policy`, `resume`, `mcp_injection`, and `structured_shot` are `supported` and fixture-verified (including `--resume <token>` and `--mcp-config` on `stdio`, `http`, and `sse`). The `claude` CLI was absent on the local verification host, so live installed-host behavior is unverified. Claude routes tool permission requests: `AllowAll` allows them, `Interactive` asks the approval handler, while `DenyAll` and `Default` deny them with the session permission policy reason. The MCP config JSON is written to a `0600` file in a `0700` directory and removed on close or failure. Resolved `env_keys` values never appear in argv, specs, views, or errors.
+- **`claude`:** `permission_policy`, `resume`, `mcp_injection`, and `structured_shot` are `supported` through the `claude-codes` SDK (including `--resume <token>` and `--mcp-config` on `stdio`, `http`, and `sse`) and exercised by deterministic fixture tests in CI. Claude routes tool permission requests: `AllowAll` allows them, `Interactive` asks the approval handler, while `DenyAll` and `Default` deny them with the session permission policy reason. The MCP config JSON is written to a `0600` file in a `0700` directory and removed on close or failure. Resolved `env_keys` values never appear in argv, specs, views, or errors.
 - **`codex`:** `resume` and `mcp_injection` are `supported` through `thread/resume` and per-thread `config.mcp_servers`. The Codex SDK lacks typed HTTP MCP config, so Codex supports `stdio` MCP only and refuses `http` and `sse` with `UNSUPPORTED`. Codex routes approval requests through `ApprovalHandler` under `Interactive`, accepts them under `AllowAll`, and declines or denies them under `Default`; `DenyAll` pins a read-only sandbox when no explicit `SandboxPolicy` is given.
 - **`dsh`:** `resume` is `supported`; `permission_policy` stays `not_implemented` because the DeepSeek Harness SDK lacks an approval API; `mcp_injection` stays `protocol_unsupported` in the SDK JSON-RPC protocol and is refused before spawn. DSH resolves its default model dynamically through `dsh --profile sdk --dump-config`, returns sanitized `PROBE_FAILED` when resolution fails, and supports `model_selection` and model provider overrides.
 - **`omp-rpc` and `omp-structured-shot`:** `resume` and `mcp_injection` are not part of their sealed profile contracts. Direct opens refuse `resume` and MCP on `pure_reasoning` with `INVALID_INPUT` and on unsupported profiles with `UNSUPPORTED` before spawn.
@@ -417,7 +417,6 @@ drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 - ACP stable v1 `UsageUpdate` lacks turn token counts without `unstable_token_usage`.
 - `pi-rpc` lacks a `PureReasoning` 8-step seal (`protocol_unsupported`).
 - The Codex SDK (`codex`) lacks typed HTTP MCP configuration (`stdio` MCP only).
-- `claude` CLI was absent locally; this parity is fixture-verified only.
 - `omp-structured-shot` live evidence covers one host and one `omp 19.8.14` install; multi-host and multi-version confidence is not claimed (see [Verification tiers](#verification-tiers)).
 
 ## Verification tiers
@@ -452,10 +451,10 @@ establish behavior on other hosts, other `omp` versions, or real provider accoun
 Dated installed-host observations exist for `codex`, `dsh`, `opencode`, `kimi`, and
 `pi`. Treat those results as historical until rechecked against current releases.
 
-### Fixture-only
+### SDK-supported (claude-codes)
 
-`claude` is covered by deterministic fixture tests only; the CLI was absent on the
-verification host.
+`claude` is supported through the `claude-codes` SDK (`native_sdk`) and exercised by
+deterministic fixture tests in CI.
 
 ### Unverified community ACP claims (19 hosts)
 

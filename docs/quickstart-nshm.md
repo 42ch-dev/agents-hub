@@ -1,6 +1,6 @@
 # Quickstart: Native Shell (`agents-hub-nshm`)
 
-This guide shows you how to run an agentic turn from a Native Shell app and then use discovery, inspection, permission modes, model selection, MCP servers, and custom ACP agents. The TypeScript boundary exposes only the `AgentsHub` and `Session` classes. The crate targets Native Shell 0.11 and `nsh-core` 0.11.0.
+This guide shows you how to run an agentic turn from a Native Shell app and then use discovery, inspection, permission modes, model selection, MCP servers, and custom ACP agents. The TypeScript boundary exposes only the `AgentsHub` and `Session` classes. The crate targets Native Shell 0.11 and `nsh-core` 0.11.1.
 
 ## Run your first agentic turn
 

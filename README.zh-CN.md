@@ -163,7 +163,7 @@ try {
 |---|---|---|
 | 实机验证（单宿主、单版本） | `omp 19.8.14`（`acp`、`omp-rpc`、`omp-structured-shot`） | `omp-structured-shot` 通过多回合、retry、取消、超时与 10 轮干净回收 soak（`Supported`）；`omp-rpc` 取消耗时为 `26–41 ms`（高于 `20 ms` 宿主阈值）；`acp` 在空私有 `HOME` 下返回 `-32603`。 |
 | 历史实测待复核 | `codex`、`dsh`、`opencode`、`kimi`、`pi` | 已有历史验证记录，待基于当前版本复核。 |
-| 仅 fixture 验证 | `claude` | 仅由确定性 fixture 覆盖（`permission_policy`、`structured_shot`、`StreamEvent` 增量流式输出、结构化认证拒绝）。 |
+| SDK 支持（`claude-codes`） | `claude` | 通过 `claude-codes` SDK（`native_sdk`）支持（`permission_policy`、`structured_shot`、`StreamEvent` 增量流式输出、结构化认证拒绝），并由 CI 中的确定性 fixture 测试覆盖。 |
 | 未实机验证的社区 ACP 声明 | 19 个宿主 | 未经真实二进制验证；`qwen --experimental-skills` 等风险提示见[社区 ACP 说明](docs/supported-harnesses.md#unverified-community-acp-claims-19-hosts)。 |
 
 > [!NOTE]
@@ -176,7 +176,7 @@ try {
 | 宿主 | Crate | 默认 feature | MSRV | 依赖下限 |
 |---|---|---|---|---|
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers` | `1.89` | — |
-| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.0` |
+| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.1` |
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|

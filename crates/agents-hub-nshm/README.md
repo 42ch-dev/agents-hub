@@ -10,7 +10,7 @@
 
 `agents-hub-nshm` is the opaque Native Shell 0.11 boundary over the `agents-hub` kernel. It exposes only `AgentsHub` and `Session` to TypeScript so host commands, executable paths, process IDs, and environment values stay inside the kernel.
 
-Requires `nsh-core` `0.11.0`, Rust edition 2024, and MSRV `1.97`. Its default feature set is `[]`, so enable `all-drivers` or specific driver features in `nsh.json`. The dependency key in `nsh.json` is `"agents-hub-nshm"`, while TypeScript imports the registered module `"agents-hub"`. Replace `"<version>"` with the published version on crates.io.
+Requires `nsh-core` `0.11.1`, Rust edition 2024, and MSRV `1.97`. Its default feature set is `[]`, so enable `all-drivers` or specific driver features in `nsh.json`. The dependency key in `nsh.json` is `"agents-hub-nshm"`, while TypeScript imports the registered module `"agents-hub"`. Replace `"<version>"` with the published version on crates.io.
 
 ## Minimal example
 

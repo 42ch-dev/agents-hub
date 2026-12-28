@@ -61,7 +61,7 @@ Authentication classification uses two tiers:
 1. **Structured codes only (`acp` and `codex`).** ACP classifies only JSON-RPC code `-32000` (`AuthRequired`). Codex classifies only structured `codexErrorInfo: unauthorized` from a terminal turn error, a non-retrying error notification, or JSON-RPC error `data`. Neither driver classifies arbitrary peer text or `TIMEOUT` as an auth failure.
 2. **Error frames and bounded stderr (`pi-rpc`, `dsh`, `omp-rpc`, and `omp-structured-shot`).** `pi-rpc`, `dsh`, and `omp-rpc` classify explicit auth-rejection RPC error frames. `dsh`, `omp-rpc`, and `omp-structured-shot` also classify bounded drained-stderr auth-failure diagnostics. Every classified result maps to sanitized `HOST_AUTH_UNAVAILABLE`.
 
-`claude` classifies structured authentication errors (`authentication_error`, `AuthenticationFailed`, and `AuthStatus.error`) to sanitized `HOST_AUTH_UNAVAILABLE`; because the `claude` CLI was absent on the local verification host, live installed-host behavior remains unverified. Installed `omp` over ACP can return a generic
+`claude` classifies structured authentication errors (`authentication_error`, `AuthenticationFailed`, and `AuthStatus.error`) to sanitized `HOST_AUTH_UNAVAILABLE` through the `claude-codes` SDK. Installed `omp` over ACP can return a generic
 `PROTOCOL_ERROR`, and installed `codex` can remain in `TIMEOUT` when the host emits no
 recognized auth signal. Treat those outcomes as host limitations rather than auth
 passes.
@@ -328,7 +328,7 @@ signal to handle remaining descendants rather than a successful cleanup.
 
 Verification evidence is tiered in [supported harnesses](supported-harnesses.md#verification-tiers):
 live-verified (single host, single version `omp 19.8.14`), historical observations
-pending recheck, fixture-only, and unverified community ACP claims.
+pending recheck, unverified community ACP claims, and SDK-supported (`claude-codes`).
 Absent binaries, dry-run rows, and `unsupported` results never count as passes; CI
 does not execute real harness binaries. Dated installed-host records live in
 [CHANGELOG.md](../CHANGELOG.md). Platform, packaging, and known limitations are

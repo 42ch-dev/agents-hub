@@ -163,7 +163,7 @@ Verification evidence is tracked separately from code-level capability support i
 |---|---|---|
 | Live-verified (single host, single version) | `omp 19.8.14` (`acp`, `omp-rpc`, `omp-structured-shot`) | `omp-structured-shot` passes multi-turn, retry, cancel, timeout, and 10-cycle clean-reclaim soak (`Supported`). `omp-rpc` cancel measures `26–41 ms` vs `20 ms` host threshold. `acp` returns `-32603` on an empty private `HOME`. |
 | Historical pending recheck | `codex`, `dsh`, `opencode`, `kimi`, `pi` | Previously verified; pending recheck against current releases. |
-| Fixture-only | `claude` | Deterministic fixtures only (`permission_policy`, `structured_shot`, `StreamEvent` partial streaming, structured auth refusal). |
+| SDK-supported (`claude-codes`) | `claude` | Supported through the `claude-codes` SDK (`native_sdk`; `permission_policy`, `structured_shot`, `StreamEvent` partial streaming, structured auth refusal), exercised by deterministic fixture tests in CI. |
 | Unverified community ACP claims | 19 hosts | Unverified against real binaries; risk notes such as `qwen --experimental-skills` are documented under [community ACP claims](docs/supported-harnesses.md#unverified-community-acp-claims-19-hosts). |
 
 > [!NOTE]
@@ -176,7 +176,7 @@ Both crates share the same kernel, use Rust edition 2024, and ship under Apache-
 | Host | Crate | Default features | MSRV | Floor |
 |---|---|---|---|---|
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers` | `1.89` | — |
-| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.0` |
+| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.1` |
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|

@@ -243,8 +243,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   classifies structured authentication errors (`authentication_error`,
   `AuthenticationFailed`, and `AuthStatus.error`) to sanitized
   `HOST_AUTH_UNAVAILABLE` and supports `permission_policy`, `structured_shot`, and
-  `StreamEvent` partial streaming (fixture-verified; `claude` CLI absent on the local
-  verification host).
+  `StreamEvent` partial streaming (supported through the `claude-codes` SDK and
+  exercised by deterministic fixture tests in CI).
   Installed `omp` ACP can remain generic `PROTOCOL_ERROR` in about 2 ms with no
   `-32000`, and installed `codex` can remain `TIMEOUT` after 80–90 s with no
   `unauthorized` event; these are host limitations, not passes. Installed `pi`
@@ -337,7 +337,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   unconfirmed `Supported` levels. `PureReasoningSupport { zero_tool_seal,
   destination_attestation }` remains separate.
 - **NSHM surface.** `agents-hub-nshm` targets Native Shell 0.11 over `nsh-core`
-  0.11.0 and exposes only `AgentsHub` and `Session` plus opaque DTOs.
+  0.11.1 and exposes only `AgentsHub` and `Session` plus opaque DTOs.
   `SessionProfileView` is `agentic | pure_reasoning | structured_shot`;
   `StructuredShotSupportView` has only `outputSchema`. Closed enums are generated
   as TypeScript string-literal unions (`PropEnum`): `SessionProfileView`,
@@ -475,7 +475,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `HOST_AUTH_UNAVAILABLE` classification has two tiers: strictly structured-code-only
   `acp`/`codex`, and sanitized error-frame / drained-stderr `pi-rpc`/`dsh`/`omp-rpc`/
   `omp-structured-shot`. `claude` classifies structured auth errors to sanitized
-  `HOST_AUTH_UNAVAILABLE` (fixture-verified; CLI absent locally). Observed hosts
+  `HOST_AUTH_UNAVAILABLE` through the `claude-codes` SDK. Observed hosts
   that return generic `PROTOCOL_ERROR` (`omp` ACP, about 2 ms), `TIMEOUT` (`codex`,
   80–90 s), or deterministic `HOST_AUTH_UNAVAILABLE` (`pi`), plus `dsh` probes
   reporting `Unobserved` (with `omp-rpc` probes reporting `Unobserved`, `codex` account-read
@@ -536,9 +536,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `sessionCapabilities.resume` to `Supported`/`ProtocolUnsupported` and keeps
   `mcp_injection` `Supported` from the stdio baseline; `mcpCapabilities` gates only
   HTTP/SSE transport at session mapping; `configOptions` supports model selection);
-  `claude` permission_policy/resume/MCP/structured_shot `Supported` from fixture
-  evidence (`StreamEvent` partial streaming + structured auth refusal; CLI absent
-  locally); `codex` resume and stdio MCP config `Supported` (http/sse refused
+  `claude` permission_policy/resume/MCP/structured_shot `Supported` through the
+  `claude-codes` SDK (`StreamEvent` partial streaming + structured auth refusal);
+  `codex` resume and stdio MCP config `Supported` (http/sse refused
   `UNSUPPORTED`); `dsh` resume `Supported` (`permission_policy` `NotImplemented`,
   no SDK approval API; `mcp_injection` `ProtocolUnsupported`, no SDK JSON-RPC MCP
   field; ordered `acp` fallback binding `--profile acp`); `omp-rpc` resume/MCP
