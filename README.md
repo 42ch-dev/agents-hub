@@ -17,17 +17,25 @@
 
 <p align="center"><strong>English</strong> &middot; <a href="README.zh-CN.md">中文</a></p>
 
-Integrating headless coding-agent CLIs directly means juggling fragile process spawning, inconsistent framing, and orphaned child trees. `agents-hub` gives Rust and Native Shell applications one capability-typed local kernel that discovers verified harnesses, streams bounded sessions over typed profiles, and proves process-tree reclaim on close.
+Building on headless coding-agent CLIs usually means maintaining fragile subprocess glue, mismatched streaming protocols, and leaked child processes. `agents-hub` gives Rust and Native Shell apps one local kernel to discover agents, run supervised sessions, stream output, and prove cleanup on close.
 
-## At a glance
+## What you get
 
-| Area | Contract |
-|---|---|
-| Discovery & capabilities | Pure-Rust `PATH` discovery with verified opaque runtime handles, optional opt-in login-shell probe (real `HOME`), custom ACP agent registration, and sanitized failure reasons (`probeFailedReasons`, `untrustedReasons`). Probes handshakes without sending a model prompt and tracks per-binding host authentication status (`host_auth_status_for_binding`). |
-| Profiles & models | Ordered multi-binding host routing (`SessionOptions.binding` / `ContractView.binding`) across `agentic`, `pure_reasoning` (consent destination + 8-step fail-closed prelude seal), and `structured_shot` (optional `instructions` on `omp-structured-shot`, `claude`, and `codex`). Includes `inspect_profile*`, `probe_for*`, one-shot `run_once` / `runOnce`, tiered model catalogs (`catalog`, `default_only`, `session_advertised`, `unavailable`), real (`kind: "real"`) vs `host_managed` providers, selection with optional `reasoning_effort` / `service_tier`, and open-session `advertised_models` / `current_model` / `set_model`. |
-| Streaming & approvals | Ordered `text`, `thought`, `tool_call`, `tool_call_update` (optional `status`, `isError`, `exitCode`, `diff`), `status`, and `plan` frames with faithful payload passthrough and a 64 MiB per-turn guard returning `PROTOCOL_ERROR`. Supports interactive HITL approvals (`PermissionMode::Interactive`, `ApprovalHandler` / `onApproval`), multimodal `ContentBlock` / `attachments` (`text`, `image_base64`, `image_path`, `file_ref`), mid-turn `steer()`, `resumeToken()` / `resume`, `SandboxPolicy`, agentic `instructions` / `maxTurns` / `env`, MCP injection (`McpServerView` tagged union), rich `UsageView` fields, and `FrameSink` for closures, `()`, `Vec<TurnFrame>`, and `Mutex` / `Arc<Mutex<Vec<TurnFrame>>>` (no `Sync` required). |
-| Supervision & reclaim | Single overall turn deadline (`SessionOptions.timeout` / `timeoutMs`), cooperative cancellation, supervised process-tree reclaim with a `ReclaimProof` (`Cleanup::NotNeeded` / `"not_needed"`), and forced `Drop` cleanup for unreclaimed trees. |
-| Errors & lifecycle | Single failure channel (`Result::Err(Refused)` or rejected Promise) with `prompt_dispatched` / `promptDispatched` and actionable codes (`RATE_LIMITED`, `QUOTA_EXCEEDED`, `MODEL_NOT_FOUND`, `CONTEXT_OVERFLOW`, `HOST_AUTH_UNAVAILABLE`, `UNSUPPORTED`, `PROTOCOL_ERROR`, `HANDLE_CLOSED`). NSHM closes enums as `PropEnum` unions, exposes `Session.id()` / `capabilities()`, and validates only opaque metadata at the boundary. |
+- **One interface for 26 local agents** — discover installed CLIs automatically and switch between 7 drivers without rewriting protocol glue.
+- **Three focused session modes** — run multi-turn coding tasks, sealed single-turn reasoning, or strict structured-output jobs through the same handle.
+- **Live streaming & human approvals** — stream text, tool calls, and plans in real time, steer mid-turn, attach files/images, and pause on risky actions for approval.
+- **Zero secrets in the kernel** — agents reuse their own logins and inherited environment; recognized auth failures return clean, sanitized errors.
+- **Bounded runs & proven cleanup** — enforce one turn timeout, cancel cleanly, and get a process-tree reclaim proof every time a session closes.
+
+Looking for exact types, capability matrices, or permission mappings? See [concepts and security](docs/concepts-and-security.md) and [supported harnesses](docs/supported-harnesses.md).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/concept-dark.jpg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/concept-light.jpg">
+    <img alt="WITHOUT agents-hub vs WITH agents-hub: turning tangled multi-CLI glue, fragile PATH/auth, blind permissions, and orphan processes into one typed session across 26 hosts, zero kernel secrets, fail-closed approvals, and proven tree reclaim" src="docs/assets/concept-light.jpg" width="100%">
+  </picture>
+</p>
 
 ## Quickstart
 

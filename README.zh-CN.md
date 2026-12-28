@@ -17,17 +17,25 @@
 
 <p align="center"><a href="README.md">English</a> &middot; <strong>中文</strong></p>
 
-直接接入无头编码 agent CLI 通常需要自行处理进程拉起、不一致的流式协议和残留子进程树。`agents-hub` 为 Rust 与 Native Shell 应用提供统一的能力类型化本地内核：发现经过信任校验的 harness，按类型化 profile 运行有界的流式会话，并在关闭时证明进程树已完成回收。
+把本地编码 Agent CLI 接进自己的应用，通常意味着要维护一堆脆弱的子进程脚本、各不相同的流式协议和杀不干净的残留进程。`agents-hub` 为 Rust 和 Native Shell 应用提供统一的本地内核：自动发现可用工具、托管会话、流式输出，并在关闭时证明进程树已彻底回收。
 
-## 核心能力
+## 核心特性
 
-| 领域 | 契约说明 |
-|---|---|
-| 发现与能力 | 纯 Rust 扫描 `PATH` 并签发不透明运行时句柄，支持显式开启的登录 shell 探测（真实 `HOME`）、自定义 ACP agent 注册，以及脱敏失败原因（`probeFailedReasons`、`untrustedReasons`）。无需发送模型提示词即可完成握手探测，并通过 `host_auth_status_for_binding` 按绑定跟踪主机认证状态。 |
-| Profile 与模型 | 支持有序多绑定宿主路由（`SessionOptions.binding` / `ContractView.binding`），覆盖 `agentic`、`pure_reasoning`（授权目标 + 8 步 fail-closed 前置检查）和 `structured_shot`（`omp-structured-shot`、`claude` 与 `codex` 支持可选 `instructions`）。提供 `inspect_profile*`、`probe_for*`、一次性 `run_once` / `runOnce`、分级模型目录（`catalog`、`default_only`、`session_advertised`、`unavailable`）、真实（`kind: "real"`）与 `host_managed` provider 区分、模型选择及可选 `reasoning_effort` / `service_tier`，以及会话内 `advertised_models` / `current_model` / `set_model`。 |
-| 流式输出与审批 | 按顺序输出 `text`、`thought`、`tool_call`、`tool_call_update`（可选 `status`、`isError`、`exitCode`、`diff`）、`status` 与 `plan` 帧，载荷原样透传，每 turn 显式 64 MiB 帧内存上限超限时返回 `PROTOCOL_ERROR`。支持交互式 HITL 审批（`PermissionMode::Interactive`、`ApprovalHandler` / `onApproval`）、多模态 `ContentBlock` / `attachments`（`text`、`image_base64`、`image_path`、`file_ref`）、回合中 `steer()`、`resumeToken()` / `resume`、`SandboxPolicy`、agentic `instructions` / `maxTurns` / `env`、MCP 注入（带 tag 的 `McpServerView` 联合）、富 `UsageView` 字段；`FrameSink` 覆盖闭包、`()`、`Vec<TurnFrame>` 与 `Mutex` / `Arc<Mutex<Vec<TurnFrame>>>`（不要求 `Sync`）。 |
-| 监督与回收 | 单一整体 turn 超时限制（`SessionOptions.timeout` / `timeoutMs`）、协作式取消、带 `ReclaimProof` 的进程树监督回收（含 `Cleanup::NotNeeded` / `"not_needed"`），以及针对未回收进程树的同步 `Drop` 强制清理。 |
-| 错误与生命周期 | 单一失败通道（Rust 返回 `Result::Err(Refused)`，Native Shell 拒绝 Promise），携带 `prompt_dispatched` / `promptDispatched` 与可操作拒绝码（`RATE_LIMITED`、`QUOTA_EXCEEDED`、`MODEL_NOT_FOUND`、`CONTEXT_OVERFLOW`、`HOST_AUTH_UNAVAILABLE`、`UNSUPPORTED`、`PROTOCOL_ERROR`、`HANDLE_CLOSED`）。NSHM 将闭合枚举导出为 `PropEnum` 联合，暴露 `Session.id()` / `capabilities()`，并在边界只校验不透明元数据。 |
+- **一套接口接入 26 个本地 Agent** — 自动扫描并验证本机已安装的 CLI，覆盖 7 个驱动，告别各写一套协议胶水。
+- **三种清晰的会话模式** — 用同一个句柄跑多轮编码协作、零工具纯推理，或严格 JSON 结构化输出任务。
+- **实时流式与人工审批** — 实时接收文本、工具调用和执行计划，支持回合中插话纠偏、图片/文件附件，高危操作可暂停交由人工审批。
+- **内核不碰 API 密钥** — 直接复用工具自身的登录态与调用方环境，认证失败只返回脱敏错误，不泄露子进程敏感输出。
+- **有界执行与回收证明** — 单一超时、干净取消，每次关闭会话都给出进程树回收证明，防止孤儿进程在后台空跑。
+
+需要查阅完整类型、能力矩阵与权限映射？见[概念与安全](docs/concepts-and-security.md)与[支持的 harness](docs/supported-harnesses.md)。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/concept-dark.jpg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/concept-light.jpg">
+    <img alt="WITHOUT agents-hub 与 WITH agents-hub 对比图：将杂乱的多 CLI 协议胶水、脆弱的 PATH 与登录态、盲目权限和孤儿进程，收束为覆盖 26 个宿主的统一类型化会话、内核零密钥、默认拒绝与人工审批以及进程树回收证明" src="docs/assets/concept-light.jpg" width="100%">
+  </picture>
+</p>
 
 ## 快速开始
 
