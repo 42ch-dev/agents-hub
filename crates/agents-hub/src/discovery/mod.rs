@@ -13,7 +13,7 @@ pub use probe::{BatchProbe, ProbeEnv, ProbeFailure, ProbeShell, ShellAnswer};
 
 use crate::manifest::{Entry, Manifest};
 use crate::supervise::Supervisor;
-use crate::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
+use crate::{RuntimeHandle, RuntimeRegistry, TrustFailureReason, VerifiedRuntime};
 
 /// The verdict for one manifest command or alias.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +27,17 @@ pub enum Discovered {
     ProbeFailed(String),
     /// A reported file failed the executable trust rules.
     UntrustedFile(String),
+}
+
+impl Discovered {
+    /// Returns the concrete trust failure reason carried by an untrusted file verdict.
+    #[must_use]
+    pub fn trust_failure_reason(&self) -> Option<TrustFailureReason> {
+        let Self::UntrustedFile(detail) = self else {
+            return None;
+        };
+        TrustFailureReason::from_literal(detail)
+    }
 }
 
 /// Discovery batches and per-command results from one discovery run.
@@ -526,8 +537,15 @@ fn report_from_answers(
             Discovered::Verified(handle.clone())
         } else {
             let paths = &reported[&command];
+            let mut untrusted_reason = None;
             let verified = paths.iter().find_map(|path| {
-                let (canonical, _) = probe::trusted_file(path, env.uid).ok()?;
+                let canonical = match probe::trusted_file(path, env.uid) {
+                    Ok((canonical, _)) => canonical,
+                    Err(reason) => {
+                        untrusted_reason.get_or_insert(reason);
+                        return None;
+                    }
+                };
                 VerifiedRuntime::verify(
                     entry_id.clone(),
                     entry.bindings.clone(),
@@ -537,13 +555,11 @@ fn report_from_answers(
                 .ok()
             });
             match verified {
-                None => Discovered::UntrustedFile(format!(
-                    "{} is not a trusted executable",
-                    paths
-                        .first()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "file".to_owned())
-                )),
+                None => Discovered::UntrustedFile(
+                    untrusted_reason
+                        .map_or("verification_failed", |reason| reason.as_str())
+                        .to_owned(),
+                ),
                 Some(runtime) => {
                     let handle = registry.issue(runtime);
                     runtimes.insert(entry_id, handle.clone());

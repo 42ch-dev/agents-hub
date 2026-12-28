@@ -278,10 +278,10 @@ pub(crate) async fn probe(
                 answers.push(run_batch(shell, false, &env.shell, commands, env, supervisor).await);
                 return answers;
             }
-            Err(detail) => answers.push(ShellAnswer::Failed(ProbeFailure {
+            Err(reason) => answers.push(ShellAnswer::Failed(ProbeFailure {
                 shell,
                 detail: format!(
-                    "shell is not a trusted executable: {detail}; using /bin/sh fallback"
+                    "shell is not a trusted executable: {reason}; using /bin/sh fallback"
                 ),
             })),
         },
@@ -629,8 +629,11 @@ pub(super) fn quote(value: &str) -> String {
 }
 
 /// Applies the runtime-probe file rules and bounded shebang chain validation.
-pub(crate) fn trusted_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
-    crate::handles::trusted_file_chain(path, uid).map_err(|reason| reason.to_string())
+pub(crate) fn trusted_file(
+    path: &Path,
+    uid: u32,
+) -> Result<(PathBuf, FileId), crate::TrustFailureReason> {
+    crate::handles::trusted_file_chain(path, uid)
 }
 
 #[cfg(test)]
@@ -663,6 +666,7 @@ mod tests {
         assert!(
             trusted_file(root, current_uid())
                 .expect_err("directory")
+                .to_string()
                 .contains("not a regular file")
         );
 
@@ -672,6 +676,7 @@ mod tests {
         assert!(
             trusted_file(&executable, current_uid())
                 .expect_err("non-executable")
+                .to_string()
                 .contains("not executable")
         );
         for mode in [0o755, 0o775] {
@@ -683,6 +688,7 @@ mod tests {
             assert!(
                 trusted_file(&executable, current_uid() + 1)
                     .expect_err("wrong owner")
+                    .to_string()
                     .contains("foreign owner")
             );
         }
@@ -691,6 +697,7 @@ mod tests {
             assert!(
                 trusted_file(&executable, current_uid())
                     .expect_err("world-writable file")
+                    .to_string()
                     .contains("world writable")
             );
         }
@@ -735,6 +742,7 @@ mod tests {
             assert!(
                 trusted_file(&executable, other)
                     .expect_err("unequal nonroot owner")
+                    .to_string()
                     .contains("foreign owner")
             );
         }
@@ -758,6 +766,7 @@ mod tests {
         assert!(
             trusted_file(&empty_first, current_uid())
                 .expect_err("empty first line")
+                .to_string()
                 .contains("empty shebang")
         );
         let non_utf8_body = root.join("non-utf8-body");
@@ -788,7 +797,10 @@ mod tests {
         }
         let error = trusted_file(&root.join("interpreter-0"), current_uid())
             .expect_err("five-file shebang chain");
-        assert!(error.contains("chain exceeds four files"), "{error}");
+        assert!(
+            error.to_string().contains("chain exceeds four files"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]

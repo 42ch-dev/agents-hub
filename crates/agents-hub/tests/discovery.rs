@@ -9,7 +9,7 @@ use agents_hub::discovery::{
     Discovered, Discovery, DiscoveryOptions, PathEnrichment, ProbeEnv, ProbeShell, ShellAnswer,
 };
 use agents_hub::manifest::Manifest;
-use agents_hub::{CatalogSource, RuntimeRegistry, SessionProfile, Transport};
+use agents_hub::{CatalogSource, RuntimeRegistry, SessionProfile, Transport, TrustFailureReason};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -119,6 +119,52 @@ async fn alias_false_positive_and_missing_candidate_are_not_installed() {
             .iter()
             .all(|(_, verdict)| *verdict != Discovered::ProbeFailed("".to_owned()))
     );
+}
+
+#[test]
+fn untrusted_verdict_round_trips_all_trust_failure_reasons_without_paths() {
+    let variants = [
+        TrustFailureReason::Unreadable,
+        TrustFailureReason::NotRegularFile,
+        TrustFailureReason::NotExecutable,
+        TrustFailureReason::WorldWritable,
+        TrustFailureReason::ForeignOwner,
+        TrustFailureReason::IdentityUnobservable,
+        TrustFailureReason::IdentityChanged,
+        TrustFailureReason::ShebangChainTooDeep,
+        TrustFailureReason::ShebangLineTooLong,
+        TrustFailureReason::ShebangNotUtf8,
+        TrustFailureReason::EmptyShebang,
+        TrustFailureReason::ShebangNotAbsolute,
+        TrustFailureReason::DaclUnreadable,
+        TrustFailureReason::UntrustedDacl,
+        TrustFailureReason::UntrustedOwner,
+        TrustFailureReason::UnsupportedPlatform,
+    ];
+    assert_eq!(variants.len(), 16);
+    for reason in variants {
+        let literal = reason.as_str();
+        assert!(
+            !literal.contains('/') && !literal.contains('\\'),
+            "{literal}"
+        );
+        let verdict = Discovered::UntrustedFile(literal.to_owned());
+        assert_eq!(verdict.trust_failure_reason(), Some(reason));
+    }
+    assert_eq!(
+        Discovered::UntrustedFile("unknown_reason".to_owned()).trust_failure_reason(),
+        None
+    );
+    assert_eq!(
+        Discovered::UntrustedFile("/tmp/secret is not a trusted executable".to_owned())
+            .trust_failure_reason(),
+        None
+    );
+    assert_eq!(
+        Discovered::UntrustedFile("untrusted".to_owned()).trust_failure_reason(),
+        None
+    );
+    assert_eq!(Discovered::NotInstalled.trust_failure_reason(), None);
 }
 
 #[tokio::test]
@@ -431,6 +477,25 @@ async fn untrusted_and_non_executable_files_are_rejected() {
         ),
         "{report:#?}"
     );
+    assert_eq!(
+        answer(&report, "ke-world-writable").trust_failure_reason(),
+        Some(TrustFailureReason::WorldWritable)
+    );
+    assert!(
+        matches!(
+            answer(&report, "ke-non-executable-wrapper").trust_failure_reason(),
+            Some(TrustFailureReason::Unreadable)
+        ),
+        "{report:#?}"
+    );
+    for (_, verdict) in &report.candidates {
+        if let Discovered::UntrustedFile(detail) = verdict {
+            assert!(
+                !detail.contains(&fixture.home.display().to_string()),
+                "untrusted detail leaked fixture path: {detail}"
+            );
+        }
+    }
     // Command lookup differs by platform/shell (e.g. zsh on Linux may still
     // classify the file as untrusted rather than not installed); either is
     // acceptable, but it must never be verified or fail the probe.
@@ -690,8 +755,14 @@ async fn lookup_resolves_canonical_alias_and_rejects_untrusted_missing_and_unkno
         classification.verified_runtime(" ke-lookup "),
         Some(&handle)
     );
-    assert_eq!(report.verified(&manifest, "KE-LOOKUP-ALIAS"), Some(handle.clone()));
-    assert_eq!(classification.verified_runtime("ke-lookup-alias"), Some(&handle));
+    assert_eq!(
+        report.verified(&manifest, "KE-LOOKUP-ALIAS"),
+        Some(handle.clone())
+    );
+    assert_eq!(
+        classification.verified_runtime("ke-lookup-alias"),
+        Some(&handle)
+    );
     assert_eq!(report.verified(&manifest, "ke-lookup-missing"), None);
     assert_eq!(classification.verified_runtime("ke-lookup-missing"), None);
     assert_eq!(report.verified(&manifest, "ke-lookup-untrusted"), None);
