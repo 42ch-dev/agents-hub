@@ -296,13 +296,13 @@ builds of a production driver therefore behave the same.
 
 `Refusal::ALL` exposes 29 codes in wire order. `Refusal::recovery_class()` returns one of four `RecoveryClass` values (`retry`, `caller_action`, `external_action`, `permanent`) and `Refusal::is_retryable()` is `true` only for `retry`. Native Shell exposes the same classification through `AgentsHub.refusalRecoveryClass(error)`, `AgentsHub.refusalRetryable(error)`, and `AgentsHub.refusalTrustReason(error)`; non-refusal inputs are non-retryable and `permanent`.
 
-**`promptDispatched` has two phases.** Preflight refusals happen before any prompt bytes are written or sent (`promptDispatched == false`): discovery, admission, seal, spawn, and pre-send validation. Turn refusals happen after dispatch (`promptDispatched == true`); side effects may already have happened, so do not blindly retry a turn refusal until you know which side effects occurred. A code whose class is `retry` can still surface with either value depending on when it occurs.
+**`promptDispatched` has two phases.** Preflight refusals happen before any prompt bytes are written or sent (`promptDispatched == false`): discovery, admission, seal, spawn, and pre-send validation. Turn refusals happen after dispatch (`promptDispatched == true`); side effects may already have happened, so do not blindly retry a turn refusal until you know which side effects occurred. The phase is not derivable from the refusal code alone: read `promptDispatched` from the actual refusal value at the call site. A code can surface with either value depending on when it occurs (some driver-created inner refusals are stamped at the turn boundary, while other call sites vary).
 
 | # | Code | `RecoveryClass` | `is_retryable` | Phase / `promptDispatched` semantics |
 |---|---|---|---|---|
 | 1 | `NOT_INSTALLED` | `ExternalAction` | false | Preflight (`false`): runtime executable is not installed. |
 | 2 | `PROBE_FAILED` | `Retry` | true | Preflight (`false`): probe handshake failed; retry after cold start. |
-| 3 | `HOST_AUTH_UNAVAILABLE` | `ExternalAction` | false | Preflight (`false`) on probe/open; host must authenticate. |
+| 3 | `HOST_AUTH_UNAVAILABLE` | `ExternalAction` | false | Preflight (`false`) on probe/open, or Turn (`true`) when a driver classifies an auth failure after prompt dispatch. Host must authenticate. |
 | 4 | `UNTRUSTED_FILE` | `ExternalAction` | false | Preflight (`false`): executable failed trust checks. |
 | 5 | `UNKNOWN_RUNTIME` | `Permanent` | false | Preflight (`false`): unissued/unknown runtime handle. |
 | 6 | `UNSUPPORTED` | `Permanent` | false | Preflight (`false`): profile/capability/feature not supported. |
@@ -322,8 +322,8 @@ builds of a production driver therefore behave the same.
 | 20 | `CANCELLED` | `Retry` | true | Preflight (`false`) or Turn (`true`): cooperative or timeout cancel settled the operation. |
 | 21 | `DESCENDANTS_ALIVE` | `Retry` | true | Close/reclaim (`false` unless turn dispatched): descendants survived reclaim. |
 | 22 | `RECLAIM_UNVERIFIED` | `Retry` | true | Close/reclaim (`false` unless turn dispatched): reclaim could not be proven. |
-| 23 | `INVALID_INPUT` | `CallerAction` | false | Preflight (`false`): caller options/request/contract invalid. |
-| 24 | `HANDLE_CLOSED` | `Permanent` | false | Preflight (`false`): session/hub handle already closed. |
+| 23 | `INVALID_INPUT` | `CallerAction` | false | Preflight (`false`) for invalid options/request/contract, or Turn (`true`) when returned after dispatch (e.g. cancel cleanup). |
+| 24 | `HANDLE_CLOSED` | `Permanent` | false | Preflight (`false`) for an already-closed handle, or Turn (`true`) when closed during an active turn or cancel. |
 | 25 | `INTERNAL` | `Retry` | true | Preflight (`false`) or Turn (`true`): internal kernel error; may be transient. |
 | 26 | `RATE_LIMITED` | `Retry` | true | Usually Turn (`true`); can be preflight (`false`) from a pre-send upstream error. Wait/backoff when retried. |
 | 27 | `QUOTA_EXCEEDED` | `ExternalAction` | false | Usually Turn (`true`); quota must reset or be raised. |

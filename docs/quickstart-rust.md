@@ -72,7 +72,7 @@ Opening a session for a profile whose driver feature is disabled returns `UNSUPP
 - `Discovery::builtin_manifest()` returns the embedded schema-v2 `Manifest`. Pass it with `ProbeEnv` and `hub.registry()` to `Discovery::run` for direct manifest scanning. Each `Entry` carries `id`, optional `display_name`, optional `command`, `aliases`, ordered `bindings`, and optional `catalog`.
 - `Discovery::run_with_login_shell(&manifest, &env, hub.registry())` is the explicit login-shell opt-in. It runs the user shell under the real `HOME` and probes the caller shell (`zsh`, `bash`, or `fish`, with `/bin/sh` fallback).
 - `Discovered` variants in `report.candidates` are `Verified(RuntimeHandle)`, `NotInstalled`, `ProbeFailed(String)`, and `UntrustedFile(String)`. Only `Verified` values give you an opaque handle that `open_session` accepts. An unissued token returns `UNKNOWN_RUNTIME`. `verdict.trust_failure_reason()` returns `Option<TrustFailureReason>` for `UntrustedFile` and `None` otherwise.
-- `hub.find_runtime("omp").await?` resolves a canonical entry id or alias (trimmed, case-insensitive) to `Option<RuntimeHandle>`; `hub.find_runtime_with_options(id, DiscoveryOptions)` accepts explicit discovery options. It returns `None` for unknown, not-installed, probe-failed, or untrusted entries, and returns a verified handle for a registered extra runtime.
+- `hub.find_runtime("omp").await?` resolves a canonical entry id or alias (trimmed, case-insensitive) to `Option<RuntimeHandle>`; `hub.find_runtime_with_options(id, DiscoveryOptions)` accepts explicit discovery options. It returns `None` for unknown, not-installed, probe-failed, or untrusted entries. It resolves only manifest entries; custom ACP agents registered via `register_acp_agent` are returned directly by that call and are not merged into discovery.
 
 Before opening a session, you can inspect `hub.supported_profiles(&runtime)?`, call `hub.inspect_profile(&runtime, profile)?` or `hub.inspect_profile_binding(&runtime, binding_id, profile)?` for one unified binding row (including `supports_model_selection`, `supports_model_provider`, `supports_reasoning_effort`, `supports_service_tier`, and `host_auth`), or run `hub.probe_for(&runtime, profile).await?` or `hub.probe_for_binding(&runtime, binding_id, profile).await?` to complete a handshake without sending a model prompt. For a one-shot turn that always closes the session, use `hub.run_once(&runtime, options, request, &mut sink).await?` to receive `(TurnOutcome, ReclaimProof)`. An empty `cwd` in `SessionOptions` resolves to `hub.cwd()`. A missing or non-directory `cwd` returns `INVALID_INPUT`.
 
@@ -462,7 +462,7 @@ async fn mock_acp_example(hub: &AgentsHub) -> Result<(), Box<dyn std::error::Err
 }
 ```
 
-`initialize` advertises no optional capabilities, so the session narrows to streaming and cancel (`resume`, MCP injection, and permission routing stay unsupported). `session/update` with `sessionUpdate: "agent_message_chunk"` and `content: { type: "text", text }` maps to `TurnFrame::Text { delta }`.
+ACP v1 stdio keeps `streaming`, `cancel`, `permission_policy`, and `mcp_injection` (stdio) `Supported` even when `initialize` advertises no optional `agentCapabilities`. An empty `agentCapabilities: {}` narrows only `resume` to `protocol_unsupported`; HTTP/SSE MCP transport selection stays gated on advertised `mcpCapabilities`. `session/update` with `sessionUpdate: "agent_message_chunk"` and `content: { type: "text", text }` maps to `TurnFrame::Text { delta }`.
 
 ## Troubleshooting
 

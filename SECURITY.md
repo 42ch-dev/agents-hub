@@ -35,10 +35,14 @@ authoritative policy source. In summary:
   require declared `permission_policy` support and refuse `UNSUPPORTED` before
   spawn otherwise. Codex sets `ApprovalsReviewer::User` and pins a read-only
   sandbox under `DenyAll` when no explicit sandbox policy is given.
-- **Opaque NSHM boundary.** Runtimes and sessions are opaque handles/views; raw
-  paths, environment values, secrets, and unsanitized peer data do not cross the
-  boundary. `ModelCatalog::sanitized` filters unsafe catalog values and reports
-  only a dropped count, never dropped names or values.
+- **Opaque NSHM boundary.** Runtimes and sessions are opaque handles/views;
+  executable paths, environment values, and sanitized refusals/catalog values
+  stay inside or are sanitized before crossing the boundary.
+  `ModelCatalog::sanitized` filters unsafe catalog values and reports only a
+  dropped count, never dropped names or values. Frames and tool payloads (`text`,
+  `thought`, `plan`, tool inputs/outputs/diff) are payload-faithful and NOT
+  semantically redacted, so callers must redact before display, telemetry,
+  persistence, or off-box transmission.
 - **Reclaim proofs.** Closing a session returns a `ReclaimProof` (and
   `AgentsHub::close_all` returns an aggregated proof with first-refusal
   semantics). Timed-out turns are cancelled and reclaimed before the `TIMEOUT`
