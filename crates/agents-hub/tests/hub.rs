@@ -1470,6 +1470,52 @@ async fn discover_default_uses_the_current_process_probe_env() {
 }
 
 #[tokio::test]
+async fn find_runtime_resolves_installed_alias_and_ignores_unknown() {
+    let fixture = tempfile::tempdir().expect("fixture dir");
+    let bin = fixture.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    let executable = bin.join("codex");
+    std::fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("codex fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("codex permissions");
+    }
+    let cwd = tempfile::tempdir().expect("cwd");
+    let manifest = agents_hub::manifest::Manifest::parse(
+        r#"{"version":2,"entries":[{"id":"codex","command":"codex","aliases":["codex-alias"],"bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
+    )
+    .expect("manifest");
+    let hub = AgentsHub::with_drivers(Vec::new(), cwd.path()).with_manifest(manifest);
+    let extra = vec![bin];
+    let found = hub
+        .find_runtime_with_options(
+            "CODEX",
+            agents_hub::discovery::DiscoveryOptions::new().with_extra_dirs(extra.clone()),
+        )
+        .await
+        .expect("find runtime")
+        .expect("verified codex");
+    assert!(hub.registry().resolve(&found).is_ok());
+    let via_alias = hub
+        .find_runtime_with_options(
+            " codex-alias ",
+            agents_hub::discovery::DiscoveryOptions::new().with_extra_dirs(extra),
+        )
+        .await
+        .expect("find runtime");
+    let via_alias = via_alias.expect("alias resolves");
+    assert_eq!(hub.registry().resolve(&via_alias).expect("alias runtime").entry_id, "codex");
+    assert_eq!(hub.registry().resolve(&found).expect("canonical runtime").entry_id, "codex");
+    let unknown = hub
+        .find_runtime("ke-never-a-manifest-entry")
+        .await
+        .expect("find runtime");
+    assert!(unknown.is_none());
+}
+
+#[tokio::test]
 async fn structured_shot_refuses_before_spawn_without_support() {
     let refused = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
     let error = refused

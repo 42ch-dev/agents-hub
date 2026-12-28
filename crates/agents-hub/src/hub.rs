@@ -217,6 +217,30 @@ impl AgentsHub {
         Ok(report.classify(&manifest))
     }
 
+    /// Resolves a canonical entry id or alias to a verified runtime handle using default options.
+    ///
+    /// # Errors
+    /// Returns `INTERNAL` when the built-in manifest is invalid.
+    pub async fn find_runtime(&self, entry_id: &str) -> Result<Option<RuntimeHandle>, Refused> {
+        self.find_runtime_with_options(entry_id, DiscoveryOptions::default())
+            .await
+    }
+
+    /// Resolves a canonical entry id or alias to a verified runtime handle with explicit options.
+    ///
+    /// # Errors
+    /// Returns `INTERNAL` when the built-in manifest is invalid.
+    pub async fn find_runtime_with_options(
+        &self,
+        entry_id: &str,
+        options: DiscoveryOptions,
+    ) -> Result<Option<RuntimeHandle>, Refused> {
+        let manifest = self.manifest()?;
+        let env = ProbeEnv::current();
+        let report = Discovery::run_with_options(&manifest, &env, &self.registry, &options).await;
+        Ok(report.verified(&manifest, entry_id))
+    }
+
     /// Registers a custom ACP agent subprocess after validation and trust checks.
     ///
     /// # Errors

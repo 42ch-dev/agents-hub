@@ -661,6 +661,45 @@ async fn discovery_report_classify_and_hub_discover_classified_bucket_entries() 
     );
 }
 
+#[tokio::test]
+async fn lookup_resolves_canonical_alias_and_rejects_untrusted_missing_and_unknown() {
+    let fixture = Fixture::new();
+    fixture.executable("ke-lookup-canonical", "exit 0");
+    let writable = fixture.executable("ke-lookup-untrusted", "exit 0");
+    set_mode(&writable, 0o777);
+    let manifest = Manifest::parse(
+        r#"{"version":2,"entries":[
+            {"id":"ke-lookup","command":"ke-lookup-canonical","aliases":["ke-lookup-alias"],"bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]},
+            {"id":"ke-lookup-missing","command":"ke-lookup-missing","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]},
+            {"id":"ke-lookup-untrusted","command":"ke-lookup-untrusted","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}
+        ]}"#,
+    )
+    .expect("lookup manifest");
+    let mut env = fixture.env("/bin/zsh");
+    env.env = HashMap::from([(
+        "PATH".to_owned(),
+        fixture.bin.to_string_lossy().into_owned(),
+    )]);
+    let report = Discovery::run(&manifest, &env, &RuntimeRegistry::new()).await;
+    let classification = report.classify(&manifest);
+
+    let handle = report
+        .verified(&manifest, "ke-lookup")
+        .expect("canonical id resolves");
+    assert_eq!(
+        classification.verified_runtime(" ke-lookup "),
+        Some(&handle)
+    );
+    assert_eq!(report.verified(&manifest, "KE-LOOKUP-ALIAS"), Some(handle.clone()));
+    assert_eq!(classification.verified_runtime("ke-lookup-alias"), Some(&handle));
+    assert_eq!(report.verified(&manifest, "ke-lookup-missing"), None);
+    assert_eq!(classification.verified_runtime("ke-lookup-missing"), None);
+    assert_eq!(report.verified(&manifest, "ke-lookup-untrusted"), None);
+    assert_eq!(classification.verified_runtime("ke-lookup-untrusted"), None);
+    assert_eq!(report.verified(&manifest, "ke-unknown"), None);
+    assert_eq!(classification.verified_runtime("ke-unknown"), None);
+}
+
 #[test]
 fn builtin_manifest_has_no_null_transports() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");

@@ -53,6 +53,13 @@ impl DiscoveryReport {
     #[must_use]
     pub fn classify(&self, manifest: &Manifest) -> DiscoveryClassification {
         let verdicts = crate::adaptation::collapse_verdicts(manifest, &self.candidates);
+        let mut alias_to_id = BTreeMap::new();
+        for entry in &manifest.entries {
+            alias_to_id.insert(entry.id.trim().to_lowercase(), entry.id.clone());
+            for name in entry.command.iter().chain(&entry.aliases) {
+                alias_to_id.insert(name.trim().to_lowercase(), entry.id.clone());
+            }
+        }
         let mut entries = Vec::with_capacity(manifest.entries.len());
         let mut verified = Vec::new();
         let mut seen_handles = BTreeSet::new();
@@ -82,7 +89,22 @@ impl DiscoveryReport {
             not_installed,
             probe_failed,
             untrusted,
+            alias_to_id,
         }
+    }
+
+    /// Resolves a canonical manifest entry id or alias and returns its verified runtime handle.
+    #[must_use]
+    pub fn verified(&self, manifest: &Manifest, entry_id: &str) -> Option<RuntimeHandle> {
+        let wanted = entry_id.trim().to_lowercase();
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id.trim().to_lowercase() == wanted)
+            .or_else(|| manifest.normalize(entry_id))?;
+        self.classify(manifest)
+            .verified_runtime(&entry.id)
+            .cloned()
     }
 }
 
@@ -100,6 +122,25 @@ pub struct DiscoveryClassification {
     pub probe_failed: Vec<String>,
     /// Canonical manifest entry ids whose executable failed trust checks.
     pub untrusted: Vec<String>,
+    alias_to_id: BTreeMap<String, String>,
+}
+
+impl DiscoveryClassification {
+    /// Returns the verified runtime handle for a canonical entry id or alias, trimmed and case-insensitive.
+    #[must_use]
+    pub fn verified_runtime(&self, entry_id: &str) -> Option<&RuntimeHandle> {
+        let wanted = entry_id.trim().to_lowercase();
+        let id = self.alias_to_id.get(&wanted)?;
+        self.entries.iter().find_map(|(entry, discovered)| {
+            if entry != id {
+                return None;
+            }
+            match discovered {
+                Discovered::Verified(handle) => Some(handle),
+                _ => None,
+            }
+        })
+    }
 }
 
 /// Options that control how one discovery run resolves runtimes.
