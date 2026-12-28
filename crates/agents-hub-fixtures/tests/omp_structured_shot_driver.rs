@@ -629,6 +629,38 @@ async fn catalog_strategy_reuses_omp_rpc_or_reports_protocol_has_no_listing() {
 }
 
 #[tokio::test]
+async fn reasoning_effort_without_model_passes_thinking_flag() {
+    let fixture = Fixture::new();
+    let caller = fixture.caller("success");
+    let mut options =
+        SessionOptions::new(caller.clone()).with_profile(SessionProfile::StructuredShot);
+    options.reasoning_effort = Some("high".to_owned());
+    let session = fixture
+        .hub
+        .open_session(&fixture.runtime, options)
+        .await
+        .expect("open structured-shot session with model-free reasoning effort");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(request(PROMPT, output_schema(), None), &mut recorder)
+        .await
+        .expect("model-free effort turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let proof = session.close().await.expect("close");
+    let args = read_args(&caller);
+    let position = args
+        .iter()
+        .position(|arg| arg == "--thinking")
+        .expect("--thinking flag passed without a model");
+    assert_eq!(args.get(position + 1).map(String::as_str), Some("high"));
+    assert!(
+        !args.iter().any(|arg| arg == "--model"),
+        "no --model flag without a model"
+    );
+    assert_clean_proof(&proof);
+}
+
+#[tokio::test]
 async fn reasoning_effort_passes_thinking_flag_and_service_tier_refuses() {
     let fixture = Fixture::new();
     let driver = OmpStructuredShotDriver::new();

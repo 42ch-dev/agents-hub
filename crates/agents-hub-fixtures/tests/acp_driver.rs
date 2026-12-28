@@ -3771,6 +3771,44 @@ async fn prompt_error_classifies_rate_limit_redacts_detail_and_keeps_exact_dispa
 }
 
 #[tokio::test]
+async fn reasoning_effort_without_model_uses_thought_level_config_option() {
+    let harness = Harness::new("caps model-config thought-config").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect("open with model-free reasoning effort");
+    let requests = harness.read_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["method"], "session/new");
+    assert_eq!(requests[1]["method"], "session/set_config_option");
+    assert_eq!(requests[1]["params"]["configId"], "thought-sel");
+    assert_eq!(requests[1]["params"]["value"], "high");
+    session.close().await.expect("close");
+
+    harness.set_plan("caps");
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .err()
+        .expect("undeclared thought level config option must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+}
+
+#[tokio::test]
 async fn reasoning_effort_accepts_off_none_low_at_open_and_set_model() {
     let harness = Harness::new("caps model-config thought-config").await;
     for effort in ["off", "none", "low"] {

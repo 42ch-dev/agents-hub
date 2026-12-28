@@ -1218,6 +1218,7 @@ fn session_options_v2_defaults_and_builder() {
     assert_eq!(options.cwd, PathBuf::from("/tmp/fixture"));
     assert_eq!(options.timeout, None);
     assert_eq!(options.model, None);
+    assert_eq!(options.reasoning_effort, None);
     assert_eq!(options.resume, None);
     assert!(!options.persist_session);
     assert!(options.mcp_servers.is_empty());
@@ -1241,8 +1242,138 @@ fn session_options_v2_defaults_and_builder() {
         ModelSelection::new("model".to_owned()).with_provider(Some("provider".to_owned()));
     let options = SessionOptions::new("/tmp/other")
         .with_timeout(Some(Duration::from_millis(50)))
-        .with_model(Some(selection.clone()));
+        .with_model(Some(selection.clone()))
+        .with_reasoning_effort(Some("high".to_owned()));
     assert_eq!(options.model, Some(selection));
+    assert_eq!(options.reasoning_effort.as_deref(), Some("high"));
+    let debug = format!("{options:?}");
+    assert!(debug.contains("reasoning_effort: Some(\"high\")"));
+    assert_eq!(options.with_reasoning_effort(None).reasoning_effort, None);
+}
+
+#[test]
+fn model_selection_model_id_stays_a_string_with_reasoning_effort() {
+    let selection = ModelSelection::new("model-1").with_reasoning_effort(Some("high".to_owned()));
+    let model_id: &str = selection.model_id.as_str();
+    assert_eq!(model_id, "model-1");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_bounded_admits_model_free_reasoning_effort_and_refuses_invalid_cases() {
+    use agents_hub::open_bounded;
+
+    struct EffortDriver {
+        effort: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for EffortDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Acp { args: Vec::new() }
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supports_model_selection(&self) -> bool {
+            true
+        }
+
+        fn supports_reasoning_effort(&self) -> bool {
+            self.effort
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    async fn raw(_options: SessionOptions) -> Result<Box<dyn Session>, Refused> {
+        Err(Refused::new(Refusal::HandleClosed, "raw reached"))
+    }
+
+    let capable = EffortDriver { effort: true };
+    let unsupported = EffortDriver { effort: false };
+
+    let admitted = open_bounded(
+        &capable,
+        SessionOptions::new("/tmp/fixture").with_reasoning_effort(Some("high".to_owned())),
+        raw,
+    )
+    .await
+    .err()
+    .expect("raw stub refuses after admission");
+    assert_eq!(admitted.message, "raw reached");
+
+    let unsupported_error = open_bounded(
+        &unsupported,
+        SessionOptions::new("/tmp/fixture").with_reasoning_effort(Some("high".to_owned())),
+        raw,
+    )
+    .await
+    .err()
+    .expect("unsupported driver must refuse");
+    assert_eq!(unsupported_error.code, Refusal::Unsupported);
+
+    let conflict = open_bounded(
+        &capable,
+        SessionOptions::new("/tmp/fixture")
+            .with_reasoning_effort(Some("high".to_owned()))
+            .with_model(Some(
+                ModelSelection::new("model-1").with_reasoning_effort(Some("low".to_owned())),
+            )),
+        raw,
+    )
+    .await
+    .err()
+    .expect("simultaneous effort must refuse");
+    assert_eq!(conflict.code, Refusal::InvalidInput);
+
+    let pure = open_bounded(
+        &capable,
+        SessionOptions::new("/tmp/fixture")
+            .with_profile(SessionProfile::PureReasoning)
+            .with_reasoning_effort(Some("high".to_owned())),
+        raw,
+    )
+    .await
+    .err()
+    .expect("pure_reasoning must refuse reasoning_effort");
+    assert_eq!(pure.code, Refusal::InvalidInput);
+
+    let invalid = open_bounded(
+        &capable,
+        SessionOptions::new("/tmp/fixture").with_reasoning_effort(Some("bad effort".to_owned())),
+        raw,
+    )
+    .await
+    .err()
+    .expect("invalid catalog name must refuse");
+    assert_eq!(invalid.code, Refusal::InvalidInput);
 }
 
 fn mcp_stdio(command: &str, args: Vec<String>, env_keys: Vec<String>) -> McpServer {
@@ -1769,7 +1900,7 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
                 protocol: "omp-headless".to_owned(),
                 args: Vec::new(),
             },
-            (false, false, false, false, false, false, false),
+            (false, false, false, true, false, false, false),
         ),
     ];
     for (

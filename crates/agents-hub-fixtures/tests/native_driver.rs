@@ -2886,6 +2886,35 @@ async fn codex_reasoning_effort_and_service_tier_round_trip_to_wire() {
 }
 
 #[tokio::test]
+async fn codex_reasoning_effort_without_model_reaches_turn_start() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect("open codex session with model-free effort");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(TurnRequest::agentic("effort"), &mut recorder)
+        .await
+        .expect("effort turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let turn = params_witness(&fixture.home.join("requests.turn-start"));
+    assert_eq!(turn["effort"], "high");
+    assert!(turn.get("model").is_none() || turn["model"].is_null());
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn codex_model_mismatch_is_capability_unproven() {
     let _lock = lock_env();
     for plan in ["model-mismatch", "provider-mismatch"] {
@@ -4303,6 +4332,61 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
 }
 
 #[tokio::test]
+async fn dsh_driver_sends_model_free_reasoning_effort() {
+    let _lock = lock_env();
+    let _env = EnvGuard::set(&[
+        ("DEEPSEEK_API_KEY", "test-deepseek-key"),
+        ("STEPFUN_CN_API_KEY", "test-stepfun-key"),
+        ("OPENAI_API_KEY", "test-openai-key"),
+    ]);
+    let root = tempfile::tempdir().expect("temp root");
+    let exe = copy_fixture_bin(root.path(), "dsh", env!("CARGO_BIN_EXE_dsh-fixture"));
+    let registry = RuntimeRegistry::new();
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "dsh".to_owned(),
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Dsh,
+                args: Vec::new(),
+            },
+        )],
+        None,
+        &exe,
+    )
+    .expect("verified dsh fixture");
+    let handle = registry.issue(verified);
+    let dir = root.path().join("effort-no-model");
+    fs::create_dir_all(&dir).expect("effort dir");
+    fs::write(dir.join("fixture-scenario"), "positive").expect("scenario");
+    let session = DshDriver::new()
+        .open(
+            &handle,
+            &registry,
+            SessionOptions::new(&dir).with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect("open dsh session with model-free reasoning effort");
+    let mut recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("effort turn");
+    let init: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-init.json")).expect("fixture init"),
+    )
+    .expect("init json");
+    assert_eq!(init["reasoningEffort"], "high");
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn dsh_driver_sends_reasoning_effort_and_refuses_service_tier() {
     let _lock = lock_env();
     let _env = EnvGuard::set(&[
@@ -4377,6 +4461,68 @@ async fn dsh_driver_sends_reasoning_effort_and_refuses_service_tier() {
         .err()
         .expect("service tier must refuse");
     assert_eq!(error.code, Refusal::Unsupported);
+}
+
+#[tokio::test]
+async fn claude_driver_passes_model_free_effort_without_model_flag() {
+    let _lock = lock_env();
+    let root = tempfile::tempdir().expect("temp root");
+    let exe = copy_fixture_bin(root.path(), "claude", env!("CARGO_BIN_EXE_claude-fixture"));
+    let registry = RuntimeRegistry::new();
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "claude".to_owned(),
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Claude,
+                args: Vec::new(),
+            },
+        )],
+        None,
+        &exe,
+    )
+    .expect("verified claude fixture");
+    let handle = registry.issue(verified);
+    let run_dir = root.path().join("run-no-model");
+    fs::create_dir_all(&run_dir).expect("run dir");
+    fs::write(run_dir.join("fixture-scenario"), "positive").expect("scenario");
+    let session = ClaudeDriver
+        .open(
+            &handle,
+            &registry,
+            SessionOptions::new(&run_dir).with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect("open claude session with model-free effort");
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("effort turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let args: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(run_dir.join("fixture-args.json")).expect("fixture args"),
+    )
+    .expect("args json");
+    let args: Vec<&str> = args
+        .as_array()
+        .expect("args array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let idx = args
+        .iter()
+        .position(|arg| *arg == "--effort")
+        .expect("--effort flag passed without a model");
+    assert_eq!(args.get(idx + 1).copied(), Some("high"));
+    assert!(!args.contains(&"--model"), "no model flag without a model");
+    session.close().await.expect("close claude session");
 }
 
 #[tokio::test]

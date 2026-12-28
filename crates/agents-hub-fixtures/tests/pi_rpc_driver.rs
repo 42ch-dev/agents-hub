@@ -1931,6 +1931,47 @@ async fn steer_delivers_mid_turn_and_refuses_without_active_turn_on_pi_rpc() {
 }
 
 #[tokio::test]
+async fn reasoning_effort_without_model_sets_thinking_level_at_open() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let driver = PiRpcDriver::new();
+    let dir = fixture.run_dir("effort-no-model");
+    let session = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect("open pi session with model-free effort");
+    let commands = fs::read_to_string(dir.join("fixture-commands.log")).expect("commands log");
+    assert!(
+        commands.contains("\"type\":\"set_thinking_level\""),
+        "missing thinking level without a model: {commands}"
+    );
+    assert!(
+        commands.contains("\"level\":\"high\""),
+        "missing effort high without a model: {commands}"
+    );
+    let args: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args"),
+    )
+    .expect("args json");
+    assert!(
+        !args
+            .as_array()
+            .expect("args array")
+            .iter()
+            .any(|arg| arg == "--model"),
+        "no --model flag without a model"
+    );
+    session.close().await.expect("close effort session");
+}
+
+#[tokio::test]
 async fn reasoning_effort_accepts_off_none_low_at_open_and_set_model() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();

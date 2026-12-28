@@ -1230,6 +1230,11 @@ impl AcpDriver {
         let cwd = options.cwd.clone();
         let resume = options.resume;
         let model = options.model;
+        let reasoning_effort = options.reasoning_effort.clone().or_else(|| {
+            model
+                .as_ref()
+                .and_then(|selection| selection.reasoning_effort.clone())
+        });
         let requested_mcp = options.mcp_servers;
         let session_env = options.env;
         let notify_shared = shared.clone();
@@ -1436,31 +1441,31 @@ impl AcpDriver {
                             let _ = ready_tx.send(Err(error));
                             return Ok(());
                         }
-                        if let Some(effort) = &selection.reasoning_effort {
-                            let Some(thought_option) =
-                                find_thought_level_config_option(config_options.as_deref())
-                            else {
-                                let _ = ready_tx.send(Err(refused(
-                                    Refusal::Unsupported,
-                                    "ACP session does not advertise a thought level config option",
-                                )));
-                                return Ok(());
-                            };
-                            let thought_option_id = thought_option.id.clone();
-                            if let Err(error) = apply_session_config_option(
-                                &connection,
-                                &task_trace,
-                                &deadlines,
-                                &session_id,
-                                &mut config_options,
-                                thought_option_id,
-                                effort,
-                            )
-                            .await
-                            {
-                                let _ = ready_tx.send(Err(error));
-                                return Ok(());
-                            }
+                    }
+                    if let Some(effort) = &reasoning_effort {
+                        let Some(thought_option) =
+                            find_thought_level_config_option(config_options.as_deref())
+                        else {
+                            let _ = ready_tx.send(Err(refused(
+                                Refusal::Unsupported,
+                                "ACP session does not advertise a thought level config option",
+                            )));
+                            return Ok(());
+                        };
+                        let thought_option_id = thought_option.id.clone();
+                        if let Err(error) = apply_session_config_option(
+                            &connection,
+                            &task_trace,
+                            &deadlines,
+                            &session_id,
+                            &mut config_options,
+                            thought_option_id,
+                            effort,
+                        )
+                        .await
+                        {
+                            let _ = ready_tx.send(Err(error));
+                            return Ok(());
                         }
                     }
                     let (advertised, current) =

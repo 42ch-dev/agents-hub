@@ -2089,6 +2089,8 @@ pub struct SessionOptions {
     pub timeout: Option<Duration>,
     /// Optional model and provider override for an agentic or structured-shot session.
     pub model: Option<ModelSelection>,
+    /// Optional reasoning effort override without a model selection.
+    pub reasoning_effort: Option<String>,
     /// Optional token identifying a prior session to resume.
     pub resume: Option<String>,
     /// Opts into a persistent Pi-RPC session so `resume_token()` closes the loop.
@@ -2120,6 +2122,7 @@ impl SessionOptions {
             cwd: cwd.into(),
             timeout: None,
             model: None,
+            reasoning_effort: None,
             resume: None,
             persist_session: false,
             mcp_servers: Vec::new(),
@@ -2206,6 +2209,13 @@ impl SessionOptions {
         self
     }
 
+    /// Replaces the optional reasoning effort override.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
+        self.reasoning_effort = reasoning_effort;
+        self
+    }
+
     /// Replaces the resume token requested for the session.
     #[must_use]
     pub fn with_resume(mut self, resume: Option<String>) -> Self {
@@ -2244,6 +2254,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("cwd", &self.cwd)
             .field("timeout", &self.timeout)
             .field("model", &self.model)
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("persist_session", &self.persist_session)
             .finish()
     }
@@ -2274,6 +2285,37 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
     }
     if options.profile == SessionProfile::PureReasoning && options.model.is_some() {
         return Err(Refusal::InvalidInput.into());
+    }
+    if let Some(effort) = options.reasoning_effort.as_deref() {
+        if options
+            .model
+            .as_ref()
+            .and_then(|model| model.reasoning_effort.as_deref())
+            .is_some()
+        {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "reasoning_effort cannot be set on both SessionOptions and ModelSelection",
+            ));
+        }
+        if options.profile == SessionProfile::PureReasoning {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "reasoning_effort is only valid for agentic and structured_shot profiles",
+            ));
+        }
+        if !driver.supports_reasoning_effort() {
+            return Err(Refused::new(
+                Refusal::Unsupported,
+                "driver does not accept a reasoning effort override",
+            ));
+        }
+        if !crate::catalog::safe_catalog_name(effort) {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "reasoning_effort must be an exact catalog name",
+            ));
+        }
     }
     if options.timeout.is_some_and(|timeout| {
         timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none()
@@ -3755,6 +3797,73 @@ mod tests {
                 .code,
             Refusal::InvalidInput
         );
+    }
+
+    #[test]
+    fn session_option_reasoning_effort_requires_capability_safe_value_and_no_conflict() {
+        let base = ProfileStub::default();
+        let standalone = SessionOptions::new(".").with_reasoning_effort(Some("high".to_owned()));
+        assert_eq!(
+            validate_admission(&base, &standalone)
+                .expect_err("unsupported driver rejects option reasoning effort")
+                .code,
+            Refusal::Unsupported
+        );
+        let capable = ProfileStub {
+            reasoning_effort: true,
+            ..base
+        };
+        assert!(validate_admission(&capable, &standalone).is_ok());
+
+        let structured = ProfileStub {
+            reasoning_effort: true,
+            structured_shot: StructuredShotSupport::all(CapabilitySupport::Supported),
+            ..base
+        };
+        let shot = SessionOptions::new(".")
+            .with_profile(SessionProfile::StructuredShot)
+            .with_reasoning_effort(Some("high".to_owned()));
+        assert!(validate_admission(&structured, &shot).is_ok());
+
+        let pure = ProfileStub {
+            reasoning_effort: true,
+            pure_reasoning: PureReasoningSupport::all(CapabilitySupport::Supported),
+            ..base
+        };
+        let pure_effort = SessionOptions::new(".")
+            .with_profile(SessionProfile::PureReasoning)
+            .with_reasoning_effort(Some("high".to_owned()));
+        assert_eq!(
+            validate_admission(&pure, &pure_effort)
+                .expect_err("PureReasoning rejects reasoning effort")
+                .code,
+            Refusal::InvalidInput
+        );
+
+        let conflict = SessionOptions::new(".")
+            .with_reasoning_effort(Some("high".to_owned()))
+            .with_model(Some(
+                ModelSelection::new("model-1").with_reasoning_effort(Some("low".to_owned())),
+            ));
+        assert_eq!(
+            validate_admission(&capable, &conflict)
+                .expect_err("simultaneous reasoning effort must refuse")
+                .code,
+            Refusal::InvalidInput
+        );
+
+        let invalid = SessionOptions::new(".").with_reasoning_effort(Some("bad effort".to_owned()));
+        assert_eq!(
+            validate_admission(&capable, &invalid)
+                .expect_err("invalid option reasoning effort")
+                .code,
+            Refusal::InvalidInput
+        );
+
+        let model_only = SessionOptions::new(".").with_model(Some(
+            ModelSelection::new("model-1").with_reasoning_effort(Some("high".to_owned())),
+        ));
+        assert!(validate_admission(&capable, &model_only).is_ok());
     }
 
     #[test]

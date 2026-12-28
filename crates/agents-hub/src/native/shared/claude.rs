@@ -753,9 +753,14 @@ impl Driver for ClaudeDriver {
             None => None,
         };
         let effort = options
-            .model
-            .as_ref()
-            .and_then(|selection| selection.reasoning_effort.as_deref())
+            .reasoning_effort
+            .as_deref()
+            .or_else(|| {
+                options
+                    .model
+                    .as_ref()
+                    .and_then(|selection| selection.reasoning_effort.as_deref())
+            })
             .map(validate_effort)
             .transpose()?;
         let (client, tree, mcp_config_guard) = match options.profile {
