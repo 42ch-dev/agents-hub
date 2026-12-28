@@ -288,6 +288,35 @@ impl DevAgentsHub {
         Ok(view)
     }
 
+    /// Resolves a built-in or development-only runtime by canonical id or alias.
+    ///
+    /// A missing latency helper is never returned as a runtime.
+    pub async fn find_runtime(
+        this: Instance<Self>,
+        entry: String,
+        options: Option<DiscoveryOptionsView>,
+    ) -> Result<Option<RuntimeView>, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let (hub, missing_latency) =
+            this.with(|value| (value.hub.clone(), value.missing_latency.clone()));
+        if let Some(missing) = missing_latency
+            && (missing.id.eq_ignore_ascii_case(entry.trim())
+                || missing
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| command.trim().eq_ignore_ascii_case(&entry))
+                || missing
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.trim().eq_ignore_ascii_case(&entry)))
+        {
+            return Ok(None);
+        }
+        AgentsHub::find_runtime(hub, entry, options).await
+    }
+
     /// Registers a custom ACP agent and returns its opaque runtime view.
     pub async fn register_acp_agent(
         this: Instance<Self>,

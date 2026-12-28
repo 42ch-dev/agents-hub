@@ -824,10 +824,21 @@ async fn discover_reports_sanitized_untrusted_reasons_without_host_paths() {
         .find(|failure| failure.entry == "hermes")
         .expect("hermes untrusted reason");
     assert_eq!(failure.reason, DiscoveryFailureReason::UntrustedExecutable);
+    assert_eq!(
+        failure.trust_reason,
+        Some(agents_hub_nshm::TrustFailureReason::WorldWritable)
+    );
     assert_eq!(discovery.untrusted_reasons.len(), discovery.untrusted.len());
     assert_eq!(
         discovery.probe_failed_reasons.len(),
         discovery.probe_failed.len()
+    );
+    assert!(
+        discovery
+            .probe_failed_reasons
+            .iter()
+            .all(|failure| failure.trust_reason.is_none()),
+        "probe failures must not carry a trust reason"
     );
     let json = nsh_core::element::to_json(&discovery).expect("serialize discovery view");
     let encoded = json.to_string();
@@ -844,6 +855,10 @@ async fn discover_reports_sanitized_untrusted_reasons_without_host_paths() {
         encoded.contains("\"reason\":\"untrusted_executable\""),
         "missing sanitized reason category: {encoded}"
     );
+    assert!(
+        encoded.contains("\"trustReason\":\"world_writable\""),
+        "missing fine-grained trust reason: {encoded}"
+    );
     for failure in discovery
         .untrusted_reasons
         .iter()
@@ -854,4 +869,209 @@ async fn discover_reports_sanitized_untrusted_reasons_without_host_paths() {
             .to_string();
         assert!(!wire.contains('/'), "reason leaked a path: {wire}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn find_runtime_resolves_canonical_alias_and_returns_none_for_unknown_uninstalled_untrusted()
+{
+    use agents_hub_nshm::DiscoveryOptionsView;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for name in ["codex", "claude"] {
+        let script = dir.path().join(name);
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write fixture script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture script");
+    }
+    let untrusted = dir.path().join("hermes");
+    std::fs::write(&untrusted, "#!/bin/sh\nexit 0\n").expect("write untrusted script");
+    std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o777))
+        .expect("chmod untrusted script");
+    let instance = Instance::new(AgentsHub::with_extra_runtimes(
+        Vec::new(),
+        dir.path(),
+        Vec::new(),
+    ));
+    let options =
+        DiscoveryOptionsView::new().with_extra_dirs(vec![dir.path().display().to_string()]);
+
+    let canonical =
+        AgentsHub::find_runtime(instance.clone(), "codex".to_owned(), Some(options.clone()))
+            .await
+            .expect("find canonical")
+            .expect("codex runtime");
+    assert_eq!(canonical.entry, "codex");
+    assert!(
+        canonical.handle.starts_with("rt_"),
+        "unexpected handle {}",
+        canonical.handle
+    );
+    assert!(
+        !canonical.handle.contains('/'),
+        "handle leaked a path: {}",
+        canonical.handle
+    );
+    let wire = nsh_core::element::to_json(&canonical)
+        .expect("serialize runtime")
+        .to_string();
+    let host = dir.path().display().to_string();
+    assert!(
+        !wire.contains(&host),
+        "runtime view leaked host path: {wire}"
+    );
+
+    let via_alias = AgentsHub::find_runtime(
+        instance.clone(),
+        "claude-code".to_owned(),
+        Some(options.clone()),
+    )
+    .await
+    .expect("find alias")
+    .expect("claude runtime via alias");
+    assert_eq!(via_alias.entry, "claude");
+
+    let unknown = AgentsHub::find_runtime(
+        instance.clone(),
+        "never-a-manifest-entry-xyz".to_owned(),
+        Some(options.clone()),
+    )
+    .await
+    .expect("find unknown");
+    assert!(unknown.is_none());
+
+    let discovery = AgentsHub::discover(instance.clone(), Some(options.clone()))
+        .await
+        .expect("discover options");
+    let prime_discovered = discovery
+        .runtimes
+        .iter()
+        .any(|runtime| runtime.entry == "prime-agent");
+    let prime_runtime = AgentsHub::find_runtime(
+        instance.clone(),
+        "prime-agent".to_owned(),
+        Some(options.clone()),
+    )
+    .await
+    .expect("find prime-agent");
+    match prime_runtime {
+        Some(runtime) => {
+            assert!(
+                prime_discovered,
+                "find_runtime returned prime-agent that discover omitted"
+            );
+            assert_eq!(runtime.entry, "prime-agent");
+        }
+        None => assert!(
+            !prime_discovered,
+            "discover returned prime-agent that find_runtime omitted"
+        ),
+    }
+
+    let untrusted = AgentsHub::find_runtime(instance, "hermes".to_owned(), Some(options))
+        .await
+        .expect("find untrusted");
+    assert!(untrusted.is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn find_runtime_resolves_verified_extra_runtime_and_rejects_invalidated_file() {
+    use agents_hub_nshm::RuntimeView;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("find-extra-runtime");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write fixture script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fixture script");
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        ModelDriver.transport(),
+    )];
+    let entry = Entry::new(
+        "fixture-find-extra".to_owned(),
+        None,
+        Some("find-extra-runtime".to_owned()),
+        vec!["fixture-extra-alias".to_owned()],
+        bindings.clone(),
+        None,
+    );
+    let runtime = VerifiedRuntime::verify("fixture-find-extra".to_owned(), bindings, None, &script)
+        .expect("verify fixture runtime");
+    let expected_handle = runtime.handle.as_str().to_owned();
+    let hub = AgentsHub::with_extra_runtimes(
+        vec![Arc::new(ModelDriver) as Arc<dyn Driver>],
+        dir.path(),
+        vec![ExtraRuntime::new(entry, runtime)],
+    );
+    let instance = Instance::new(hub);
+
+    for query in [
+        "fixture-find-extra",
+        "  FIXTURE-EXTRA-ALIAS  ",
+        "find-extra-runtime",
+    ] {
+        let found = AgentsHub::find_runtime(instance.clone(), query.to_owned(), None)
+            .await
+            .expect("find extra runtime")
+            .unwrap_or_else(|| panic!("missing extra runtime {query}"));
+        assert_eq!(
+            found,
+            RuntimeView {
+                handle: expected_handle.clone(),
+                entry: "fixture-find-extra".to_owned(),
+            }
+        );
+    }
+
+    let missing = AgentsHub::find_runtime(instance.clone(), "missing-extra".to_owned(), None)
+        .await
+        .expect("find missing extra");
+    assert!(missing.is_none());
+
+    std::fs::remove_file(&script).expect("remove fixture script");
+    let invalidated = AgentsHub::find_runtime(instance, "fixture-find-extra".to_owned(), None)
+        .await
+        .expect("find invalidated extra");
+    assert!(invalidated.is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dev_agents_hub_find_runtime_delegates_and_never_returns_missing_latency() {
+    use agents_hub_dev::DevAgentsHub;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host = dir.path().join("host");
+    std::fs::write(&host, b"host").expect("write host");
+    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).expect("chmod host");
+    let hub = Instance::new(
+        DevAgentsHub::open_with_host_executable(None, host, None)
+            .await
+            .expect("open dev hub"),
+    );
+
+    let scripted = DevAgentsHub::find_runtime(hub.clone(), "fixture-scripted".to_owned(), None)
+        .await
+        .expect("find scripted")
+        .expect("scripted runtime");
+    assert_eq!(scripted.entry, "fixture-scripted");
+    assert!(scripted.handle.starts_with("rt_"));
+
+    let missing =
+        DevAgentsHub::find_runtime(hub.clone(), "fixture-latency-process".to_owned(), None)
+            .await
+            .expect("find missing latency");
+    assert!(missing.is_none());
+
+    let unknown = DevAgentsHub::find_runtime(hub.clone(), "never-a-runtime".to_owned(), None)
+        .await
+        .expect("find unknown");
+    assert!(unknown.is_none());
+
+    DevAgentsHub::close(hub).await.expect("close dev hub");
 }
