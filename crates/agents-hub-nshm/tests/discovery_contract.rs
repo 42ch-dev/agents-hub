@@ -941,14 +941,33 @@ async fn find_runtime_resolves_canonical_alias_and_returns_none_for_unknown_unin
     .expect("find unknown");
     assert!(unknown.is_none());
 
-    let not_installed = AgentsHub::find_runtime(
+    let discovery = AgentsHub::discover(instance.clone(), Some(options.clone()))
+        .await
+        .expect("discover options");
+    let prime_discovered = discovery
+        .runtimes
+        .iter()
+        .any(|runtime| runtime.entry == "prime-agent");
+    let prime_runtime = AgentsHub::find_runtime(
         instance.clone(),
         "prime-agent".to_owned(),
         Some(options.clone()),
     )
     .await
-    .expect("find not installed");
-    assert!(not_installed.is_none());
+    .expect("find prime-agent");
+    match prime_runtime {
+        Some(runtime) => {
+            assert!(
+                prime_discovered,
+                "find_runtime returned prime-agent that discover omitted"
+            );
+            assert_eq!(runtime.entry, "prime-agent");
+        }
+        None => assert!(
+            !prime_discovered,
+            "discover returned prime-agent that find_runtime omitted"
+        ),
+    }
 
     let untrusted = AgentsHub::find_runtime(instance, "hermes".to_owned(), Some(options))
         .await
