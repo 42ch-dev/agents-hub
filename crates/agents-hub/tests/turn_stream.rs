@@ -430,6 +430,23 @@ async fn turn_stream_select_early_drop_on_multi_thread_runs_drop_guard() {
     assert_select_early_drop_completes(MockSession::delayed()).await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn turn_stream_full_buffer_early_drop_on_current_thread_runs_drop_guard() {
+    let session = MockSession::burst(256);
+    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    tokio::time::timeout(Duration::from_secs(2), async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(stream);
+    })
+    .await
+    .expect("full-buffer Drop on current_thread must not hang the async worker");
+    tokio::time::timeout(Duration::from_secs(2), tokio::task::yield_now())
+        .await
+        .expect("worker must remain responsive after TurnStream Drop");
+    wait_for_turn_dropped(&session).await;
+}
+
 #[tokio::test]
 async fn turn_stream_bounds_synchronous_frame_burst_to_capacity() {
     let session = MockSession::burst(256);

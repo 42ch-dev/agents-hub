@@ -52,10 +52,15 @@ const SEALED_ARGS: &[&str] = &[];
 const SEALED_OPTIONS: &[&str] = &[];
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
 // Cold Node/Bun CLIs can spend over 5s after the first byte before answering initialize.
-// Keep enough of the total handshake budget for session/new and reclaim cleanup.
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
 const SESSION_BUDGET: Duration = Duration::from_secs(30);
-const HANDSHAKE_BUDGET: Duration = Duration::from_secs(45);
+// Total handshake bound covers every stage plus reclaim cleanup margin so a slow
+// initialize never starves session/new below its own stage budget.
+const HANDSHAKE_CLEANUP_MARGIN: Duration = Duration::from_secs(5);
+const HANDSHAKE_BUDGET: Duration = STARTUP_BUDGET
+    .saturating_add(INITIALIZE_BUDGET)
+    .saturating_add(SESSION_BUDGET)
+    .saturating_add(HANDSHAKE_CLEANUP_MARGIN);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const TURN_CHANNEL_CAPACITY: usize = 64;
 // Handshake EOF can arrive before the OS exposes the child's exit status.
@@ -2386,6 +2391,27 @@ mod tests {
             deadlines.started + HANDSHAKE_BUDGET
         );
         assert!(deadlines.total_deadline() < now + HANDSHAKE_BUDGET);
+    }
+
+    #[test]
+    fn slow_initialize_does_not_starve_session_new_budget() {
+        assert!(
+            HANDSHAKE_BUDGET
+                >= STARTUP_BUDGET + INITIALIZE_BUDGET + SESSION_BUDGET + HANDSHAKE_CLEANUP_MARGIN
+        );
+        let now = Instant::now();
+        let mut deadlines = Deadlines::new();
+        deadlines.started = now
+            .checked_sub(STARTUP_BUDGET + INITIALIZE_BUDGET)
+            .expect("past instant");
+        assert_eq!(
+            deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+            SESSION_BUDGET
+        );
+        assert_eq!(
+            deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+            INITIALIZE_BUDGET
+        );
     }
 
     #[test]

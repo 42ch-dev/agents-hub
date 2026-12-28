@@ -38,8 +38,9 @@ const ADMITTED_HARNESSES: [(&str, &[&str]); 3] = [
 ];
 
 const DISCOVERY_DEADLINE: Duration = Duration::from_secs(5);
-/// Per-command bound around discovery + handshake; the driver adds 10s/30s/30s stage bounds.
-const TOOL_BUDGET: Duration = Duration::from_secs(40);
+/// Per-command bound around discovery + handshake; the driver adds 10s/30s/30s stage
+/// bounds plus a 5s cleanup margin.
+const TOOL_BUDGET: Duration = Duration::from_secs(85);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {

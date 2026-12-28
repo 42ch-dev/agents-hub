@@ -1412,16 +1412,16 @@ fn spawn_producer(
     future: TurnStreamFuture,
 ) -> Option<tokio::task::JoinHandle<()>> {
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) => Some(tokio::spawn(async move {
+        Ok(handle) => {
             // FrameSink::push applies bounded backpressure by blocking, so the
             // turn future runs on Tokio's blocking pool and never stalls a
-            // runtime worker thread.
+            // runtime worker thread. The blocking task handle is returned
+            // directly so Drop aborts the task that owns `future`.
             let task_handle = handle.clone();
-            let blocking = handle.spawn_blocking(move || {
+            Some(handle.spawn_blocking(move || {
                 task_handle.block_on(drive_producer(queue, future));
-            });
-            let _ = blocking.await;
-        })),
+            }))
+        }
         Err(_) => {
             // No Tokio runtime is current; keep a synchronous fallback on a
             // detached thread that the queue stop signal can wake.
@@ -1568,18 +1568,23 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Option<F::Output> {
 /// Pull-based async frame stream for one turn.
 ///
 /// Frames are delivered one at a time with [`TurnStream::next_frame`]. The turn
-/// future runs as a Tokio task (on Tokio's blocking pool so synchronous frame
-/// backpressure never stalls a runtime worker) and pauses before buffering more
-/// than [`TURN_STREAM_CAPACITY`] frames, so a slow consumer applies backpressure
-/// while `cancel` and `steer` still make progress. When the buffer is full, a
-/// pending `cancel` releases the producer and abandons overflow frames of the
-/// terminating turn so the turn future can observe the request; `steer` waits
-/// for capacity instead so no turn output frames are lost. The stream owns an
-/// `Arc` session handle, so construction returns immediately and
-/// the producer never borrows the session across threads. Dropping the stream
-/// sends a non-blocking stop signal and aborts the task, so the worker drops
-/// the in-flight turn future and its cancel-safe Drop Guards without blocking
-/// the caller.
+/// future runs on Tokio's blocking pool via `Handle::spawn_blocking` plus
+/// `Handle::block_on` because the public synchronous [`FrameSink::push`]
+/// contract applies bounded backpressure by blocking; a parked push must never
+/// stall a runtime worker thread (including a `current_thread` runtime). The
+/// producer pauses before buffering more than [`TURN_STREAM_CAPACITY`] frames,
+/// so a slow consumer applies backpressure while `cancel` and `steer` still
+/// make progress. When the buffer is full, a pending `cancel` releases the
+/// producer and abandons overflow frames of the terminating turn so the turn
+/// future can observe the request; `steer` waits for capacity instead so no
+/// turn output frames are lost. The stream owns an `Arc` session handle, so
+/// construction returns immediately and the producer never borrows the session
+/// across threads. Dropping the stream sends a non-blocking stop signal (which
+/// wakes a parked push and the producer select) and aborts the stored blocking
+/// task handle, so the worker drops the in-flight turn future and its
+/// cancel-safe Drop Guards without blocking the caller. Without a current Tokio
+/// runtime, a dedicated thread drives the same producer future and the stop
+/// signal ends it.
 pub struct TurnStream {
     session: Arc<dyn Session>,
     queue: Arc<TurnStreamQueue>,
@@ -1603,7 +1608,7 @@ impl TurnStream {
     }
 
     /// Creates a stream that owns an `Arc` session handle and drives one turn
-    /// on its producer thread.
+    /// on its producer task.
     #[must_use]
     pub fn from_arc(session: Arc<dyn Session>, request: TurnRequest) -> TurnStream {
         TurnStream::from_arc_generic(session, request)
@@ -3371,7 +3376,7 @@ pub trait Session: Send + Sync {
     /// `Box<dyn Session>` converts with `Arc::from(boxed)` or by calling
     /// `turn_stream` on the boxed handle directly. Frames are consumed with
     /// [`TurnStream::next_frame`] and the outcome with [`TurnStream::finish`].
-    /// The stream owns an `Arc` handle so its producer thread never borrows the
+    /// The stream owns an `Arc` handle so its producer never borrows the
     /// session across threads.
     #[must_use]
     fn turn_stream(self: Arc<Self>, request: TurnRequest) -> TurnStream

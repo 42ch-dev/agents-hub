@@ -555,7 +555,8 @@ fn report_from_answers(
             match verified {
                 None => Discovered::UntrustedFile(
                     untrusted_reason
-                        .map_or("verification_failed", |reason| reason.as_str())
+                        .unwrap_or(TrustFailureReason::IdentityChanged)
+                        .as_str()
                         .to_owned(),
                 ),
                 Some(runtime) => {
@@ -589,6 +590,52 @@ fn failed_report(manifest: &Manifest, failure: ProbeFailure) -> DiscoveryReport 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn verification_failed_fallback_round_trips_to_concrete_trust_reason() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temporary directory");
+        let executable = root.path().join("ke-discovery-fallback");
+        std::fs::write(&executable, b"exit 0\n").expect("write executable");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("set mode");
+        let manifest = Manifest::new(
+            2,
+            vec![Entry::new(
+                "ke-fallback".to_owned(),
+                None,
+                Some("ke-discovery-fallback".to_owned()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )],
+        );
+        let env = ProbeEnv::new(
+            PathBuf::from("/bin/sh"),
+            root.path().to_path_buf(),
+            ProbeEnv::current().uid,
+            Duration::from_secs(1),
+            std::collections::HashMap::new(),
+        );
+        let answers = vec![ShellAnswer::Clean(BatchProbe::new(
+            ProbeShell::Sh,
+            false,
+            Duration::ZERO,
+            vec![("ke-discovery-fallback".to_owned(), executable)],
+        ))];
+        let report = report_from_answers(&manifest, &env, &RuntimeRegistry::new(), answers);
+        let verdict = &report.candidates[0].1;
+        assert_eq!(
+            verdict,
+            &Discovered::UntrustedFile(TrustFailureReason::IdentityChanged.as_str().to_owned())
+        );
+        assert_eq!(
+            verdict.trust_failure_reason(),
+            Some(TrustFailureReason::IdentityChanged)
+        );
+    }
 
     #[test]
     fn parse_pathext_defaults_to_exe_first_and_honors_case_insensitive_env() {

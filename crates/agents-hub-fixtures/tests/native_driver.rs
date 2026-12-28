@@ -4941,6 +4941,49 @@ async fn codex_reasoning_effort_off_none_low_and_mid_session_set_model() {
 }
 
 #[tokio::test]
+async fn codex_set_model_effort_overrides_session_reasoning_effort() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect("open codex session with session-level effort");
+    let mut recorder = Recorder::default();
+    session
+        .turn(TurnRequest::agentic("before"), &mut recorder)
+        .await
+        .expect("turn before switch");
+    assert_eq!(
+        params_witness(&fixture.home.join("requests.turn-start"))["effort"],
+        "high"
+    );
+    session
+        .set_model(
+            ModelSelection::new("requested-model".to_owned())
+                .with_reasoning_effort(Some("low".to_owned())),
+        )
+        .await
+        .expect("set_model with explicit effort");
+    session
+        .turn(TurnRequest::agentic("after"), &mut recorder)
+        .await
+        .expect("turn after switch");
+    let turn = params_witness(&fixture.home.join("requests.turn-start"));
+    assert_eq!(turn["model"], "requested-model");
+    assert_eq!(turn["effort"], "low");
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn dropped_turn_after_prompt_dispatch_closes_handle_and_reclaims_tree() {
     let _lock = lock_env();
     let fixture = Fixture::new("hang");

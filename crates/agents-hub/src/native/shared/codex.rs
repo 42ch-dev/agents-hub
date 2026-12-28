@@ -1392,14 +1392,10 @@ impl Session for CodexSession {
                     model: model_selection
                         .as_ref()
                         .map(|selection| selection.model_id.clone()),
-                    effort: self
-                        .reasoning_effort
-                        .clone()
-                        .or_else(|| {
-                            model_selection
-                                .as_ref()
-                                .and_then(|selection| selection.reasoning_effort.clone())
-                        })
+                    effort: model_selection
+                        .as_ref()
+                        .and_then(|selection| selection.reasoning_effort.clone())
+                        .or_else(|| self.reasoning_effort.clone())
                         .map(codex_codes::ReasoningEffort),
                     service_tier: model_selection
                         .as_ref()
