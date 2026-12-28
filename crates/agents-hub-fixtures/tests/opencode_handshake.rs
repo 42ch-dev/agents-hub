@@ -241,7 +241,7 @@ async fn partial_initialize_frame_times_out_at_initialize_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(10),
+        elapsed >= Duration::from_millis(29_900) && elapsed < Duration::from_secs(36),
         "initialize timeout elapsed {elapsed:?}"
     );
     assert!(

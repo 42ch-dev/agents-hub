@@ -308,6 +308,17 @@ async fn wait_for_paused(session: &MockSession) {
     .expect("turn did not reach pause point");
 }
 
+async fn wait_for_turn_dropped(session: &MockSession) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !session.turn_dropped.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("dropping the stream must drop the in-flight turn future");
+    assert!(!session.turn_active.load(Ordering::SeqCst));
+}
+
 #[tokio::test]
 async fn turn_stream_delivers_frames_in_order_and_finishes_with_outcome() {
     let session = MockSession::streaming(3);
@@ -382,11 +393,58 @@ async fn turn_stream_applies_bounded_backpressure_and_drops_turn_future() {
     );
     assert!(stream.buffered_frames() <= stream.capacity());
     drop(stream);
-    assert!(
-        session.turn_dropped.load(Ordering::SeqCst),
-        "dropping the stream must drop the in-flight turn future"
-    );
-    assert!(!session.turn_active.load(Ordering::SeqCst));
+    wait_for_turn_dropped(&session).await;
+}
+
+async fn assert_select_early_drop_completes(session: Arc<MockSession>) {
+    let mut stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_active(&session).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            frame = stream.next_frame() => {
+                panic!("stream produced an unexpected frame: {frame:?}");
+            }
+            () = async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            } => {
+                drop(stream);
+            }
+        }
+    })
+    .await
+    .expect("early Drop inside tokio::select! must not hang the async worker");
+    // The runtime must stay usable for independent tasks right after Drop.
+    tokio::time::timeout(Duration::from_secs(2), tokio::task::yield_now())
+        .await
+        .expect("worker must remain responsive after TurnStream Drop");
+    wait_for_turn_dropped(&session).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn turn_stream_select_early_drop_on_current_thread_runs_drop_guard() {
+    assert_select_early_drop_completes(MockSession::delayed()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_stream_select_early_drop_on_multi_thread_runs_drop_guard() {
+    assert_select_early_drop_completes(MockSession::delayed()).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn turn_stream_full_buffer_early_drop_on_current_thread_runs_drop_guard() {
+    let session = MockSession::burst(256);
+    let stream = TurnStream::from_arc(Arc::clone(&session) as Arc<dyn Session>, agentic());
+    wait_for_buffered(&stream, stream.capacity()).await;
+    tokio::time::timeout(Duration::from_secs(2), async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(stream);
+    })
+    .await
+    .expect("full-buffer Drop on current_thread must not hang the async worker");
+    tokio::time::timeout(Duration::from_secs(2), tokio::task::yield_now())
+        .await
+        .expect("worker must remain responsive after TurnStream Drop");
+    wait_for_turn_dropped(&session).await;
 }
 
 #[tokio::test]

@@ -51,9 +51,16 @@ use crate::acp_agent::ClientInfo;
 const SEALED_ARGS: &[&str] = &[];
 const SEALED_OPTIONS: &[&str] = &[];
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
-const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
+// Cold Node/Bun CLIs can spend over 5s after the first byte before answering initialize.
+const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
 const SESSION_BUDGET: Duration = Duration::from_secs(30);
-const HANDSHAKE_BUDGET: Duration = Duration::from_secs(45);
+// Total handshake bound covers every stage plus reclaim cleanup margin so a slow
+// initialize never starves session/new below its own stage budget.
+const HANDSHAKE_CLEANUP_MARGIN: Duration = Duration::from_secs(5);
+const HANDSHAKE_BUDGET: Duration = STARTUP_BUDGET
+    .saturating_add(INITIALIZE_BUDGET)
+    .saturating_add(SESSION_BUDGET)
+    .saturating_add(HANDSHAKE_CLEANUP_MARGIN);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const TURN_CHANNEL_CAPACITY: usize = 64;
 // Handshake EOF can arrive before the OS exposes the child's exit status.
@@ -1228,6 +1235,11 @@ impl AcpDriver {
         let cwd = options.cwd.clone();
         let resume = options.resume;
         let model = options.model;
+        let reasoning_effort = options.reasoning_effort.clone().or_else(|| {
+            model
+                .as_ref()
+                .and_then(|selection| selection.reasoning_effort.clone())
+        });
         let requested_mcp = options.mcp_servers;
         let session_env = options.env;
         let notify_shared = shared.clone();
@@ -1434,31 +1446,31 @@ impl AcpDriver {
                             let _ = ready_tx.send(Err(error));
                             return Ok(());
                         }
-                        if let Some(effort) = &selection.reasoning_effort {
-                            let Some(thought_option) =
-                                find_thought_level_config_option(config_options.as_deref())
-                            else {
-                                let _ = ready_tx.send(Err(refused(
-                                    Refusal::Unsupported,
-                                    "ACP session does not advertise a thought level config option",
-                                )));
-                                return Ok(());
-                            };
-                            let thought_option_id = thought_option.id.clone();
-                            if let Err(error) = apply_session_config_option(
-                                &connection,
-                                &task_trace,
-                                &deadlines,
-                                &session_id,
-                                &mut config_options,
-                                thought_option_id,
-                                effort,
-                            )
-                            .await
-                            {
-                                let _ = ready_tx.send(Err(error));
-                                return Ok(());
-                            }
+                    }
+                    if let Some(effort) = &reasoning_effort {
+                        let Some(thought_option) =
+                            find_thought_level_config_option(config_options.as_deref())
+                        else {
+                            let _ = ready_tx.send(Err(refused(
+                                Refusal::Unsupported,
+                                "ACP session does not advertise a thought level config option",
+                            )));
+                            return Ok(());
+                        };
+                        let thought_option_id = thought_option.id.clone();
+                        if let Err(error) = apply_session_config_option(
+                            &connection,
+                            &task_trace,
+                            &deadlines,
+                            &session_id,
+                            &mut config_options,
+                            thought_option_id,
+                            effort,
+                        )
+                        .await
+                        {
+                            let _ = ready_tx.send(Err(error));
+                            return Ok(());
                         }
                     }
                     let (advertised, current) =
@@ -2379,6 +2391,27 @@ mod tests {
             deadlines.started + HANDSHAKE_BUDGET
         );
         assert!(deadlines.total_deadline() < now + HANDSHAKE_BUDGET);
+    }
+
+    #[test]
+    fn slow_initialize_does_not_starve_session_new_budget() {
+        assert!(
+            HANDSHAKE_BUDGET
+                >= STARTUP_BUDGET + INITIALIZE_BUDGET + SESSION_BUDGET + HANDSHAKE_CLEANUP_MARGIN
+        );
+        let now = Instant::now();
+        let mut deadlines = Deadlines::new();
+        deadlines.started = now
+            .checked_sub(STARTUP_BUDGET + INITIALIZE_BUDGET)
+            .expect("past instant");
+        assert_eq!(
+            deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+            SESSION_BUDGET
+        );
+        assert_eq!(
+            deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+            INITIALIZE_BUDGET
+        );
     }
 
     #[test]

@@ -2603,6 +2603,14 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust-only bounded TurnStream backpressure capacity constant",
     ),
     ("TurnStream", "Rust-only additive async turn stream type"),
+    (
+        "AgentsHub::find_runtime",
+        "Rust-only additive direct runtime lookup by name; pending later NSHM migration",
+    ),
+    (
+        "AgentsHub::find_runtime_with_options",
+        "Rust-only additive direct runtime lookup with discovery options; pending later NSHM migration",
+    ),
 ];
 
 const NSHM_ONLY: &[(&str, &str)] = &[

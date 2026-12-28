@@ -97,8 +97,8 @@ async fn run_inner(
             status = RealStatus::Unsupported;
         }
     } else {
-        let budget = request.timeout;
-        let outcome = tokio::time::timeout(budget, async {
+        let outer_deadline = Instant::now() + request.timeout;
+        let outcome = tokio::time::timeout_at(outer_deadline.into(), async {
             match injected {
                 Some((env, cwd)) => {
                     run_tier1_with_env(
@@ -108,7 +108,7 @@ async fn run_inner(
                         &mut reclaim,
                         env,
                         cwd,
-                        budget,
+                        outer_deadline,
                     )
                     .await
                 }
@@ -118,7 +118,7 @@ async fn run_inner(
                         requested_binding.as_deref(),
                         &mut checks,
                         &mut reclaim,
-                        budget,
+                        outer_deadline,
                     )
                     .await
                 }
@@ -228,7 +228,7 @@ async fn run_tier1(
     binding_request: Option<&str>,
     checks: &mut Vec<RealCheckResult>,
     reclaim: &mut Option<ReclaimProofReport>,
-    budget: Duration,
+    outer_deadline: Instant,
 ) -> Result<RealStatus, Refusal> {
     let temp = TempDir::new().map_err(|_| Refusal::Internal)?;
     let home = temp.path().join("home");
@@ -253,7 +253,7 @@ async fn run_tier1(
         reclaim,
         env,
         temp.path().to_path_buf(),
-        budget,
+        outer_deadline,
     )
     .await
 }
@@ -266,7 +266,7 @@ async fn run_tier1_with_env(
     reclaim: &mut Option<ReclaimProofReport>,
     env: ProbeEnv,
     cwd: PathBuf,
-    probe_budget: Duration,
+    outer_deadline: Instant,
 ) -> Result<RealStatus, Refusal> {
     let manifest = Discovery::builtin_manifest().map_err(|_| Refusal::InvalidInput)?;
     let selected = manifest.normalize(entry).ok_or(Refusal::InvalidInput)?;
@@ -358,6 +358,7 @@ async fn run_tier1_with_env(
         });
     };
 
+    let probe_budget = inner_probe_budget(outer_deadline, Instant::now());
     let probe = match tokio::time::timeout(
         probe_budget,
         driver.probe_binding(&runtime, &registry, profile, Some(&binding.id)),
@@ -537,6 +538,18 @@ async fn run_tier1_with_env(
         }
     };
     Ok(status)
+}
+
+// Keep the nested probe timeout strictly below the remaining outer request
+// deadline at the probe call site so a slow handshake reports its own
+// structured probe TIMEOUT instead of being dropped by the outer timeout.
+fn inner_probe_budget(outer_deadline: Instant, now: Instant) -> Duration {
+    let remaining = outer_deadline.saturating_duration_since(now);
+    let reserve = (remaining / 5).max(Duration::from_millis(1));
+    remaining
+        .checked_sub(reserve)
+        .filter(|budget| !budget.is_zero())
+        .unwrap_or_else(|| remaining / 2)
 }
 
 fn explicit_no_credential_auth_refusal(message: &str) -> bool {
@@ -2655,6 +2668,46 @@ mod tests {
                 .expect("structured shot turn request"),
             TurnRequest::StructuredShot(_)
         ));
+    }
+
+    #[test]
+    fn nested_probe_budget_is_strictly_below_request_budget() {
+        let base = Instant::now();
+        for outer in [
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            Duration::from_millis(1),
+            Duration::from_nanos(2),
+            Duration::from_nanos(1),
+        ] {
+            let inner = inner_probe_budget(base + outer, base);
+            assert!(inner < outer, "inner={inner:?} outer={outer:?}");
+            assert!(
+                !inner.is_zero() || outer <= Duration::from_nanos(1),
+                "inner={inner:?} outer={outer:?}"
+            );
+        }
+        assert_eq!(
+            inner_probe_budget(base + Duration::from_secs(30), base),
+            Duration::from_secs(24)
+        );
+        assert_eq!(
+            inner_probe_budget(base + Duration::from_secs(5), base),
+            Duration::from_secs(4)
+        );
+    }
+
+    #[test]
+    fn nested_probe_budget_tracks_remaining_outer_deadline_after_pre_probe_work() {
+        let base = Instant::now();
+        let outer_deadline = base + Duration::from_secs(5);
+        // Pre-probe work exceeds the 20% reserve; the inner timeout must still
+        // finish strictly before the absolute outer deadline.
+        let probe_start = base + Duration::from_millis(1500);
+        let inner = inner_probe_budget(outer_deadline, probe_start);
+        assert_eq!(inner, Duration::from_millis(2800));
+        assert!(probe_start + inner < outer_deadline);
     }
 
     #[tokio::test]

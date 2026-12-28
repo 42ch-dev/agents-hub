@@ -501,6 +501,7 @@ impl Driver for CodexDriver {
             sandbox_policy: options.sandbox_policy,
             cwd: options.cwd.clone(),
             model: AsyncMutex::new(options.model.clone()),
+            reasoning_effort: options.reasoning_effort.clone(),
             mcp_config: thread_config,
             handle: SessionHandle::mint(),
             capabilities,
@@ -1049,6 +1050,7 @@ pub struct CodexSession {
     sandbox_policy: SandboxPolicy,
     cwd: PathBuf,
     model: AsyncMutex<Option<ModelSelection>>,
+    reasoning_effort: Option<String>,
     mcp_config: Option<serde_json::Value>,
     handle: SessionHandle,
     capabilities: Capabilities,
@@ -1393,6 +1395,7 @@ impl Session for CodexSession {
                     effort: model_selection
                         .as_ref()
                         .and_then(|selection| selection.reasoning_effort.clone())
+                        .or_else(|| self.reasoning_effort.clone())
                         .map(codex_codes::ReasoningEffort),
                     service_tier: model_selection
                         .as_ref()
@@ -3446,6 +3449,7 @@ mod tests {
             sandbox_policy: SandboxPolicy::HostDefault,
             cwd: PathBuf::new(),
             model: AsyncMutex::new(None),
+            reasoning_effort: None,
             mcp_config: None,
             handle: SessionHandle::mint(),
             capabilities: CodexDriver.declared(),

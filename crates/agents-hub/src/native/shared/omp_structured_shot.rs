@@ -187,9 +187,14 @@ fn validate_model_selection(model: &ModelSelection) -> Result<(), Refused> {
             "omp headless model_id is invalid",
         ));
     }
-    if let Some(effort) = &model.reasoning_effort
-        && (!crate::catalog::safe_catalog_name(effort) || effort.starts_with('-'))
-    {
+    if let Some(effort) = &model.reasoning_effort {
+        validate_effort(effort)?;
+    }
+    Ok(())
+}
+
+fn validate_effort(effort: &str) -> Result<(), Refused> {
+    if !crate::catalog::safe_catalog_name(effort) || effort.starts_with('-') {
         return Err(refused(
             Refusal::InvalidInput,
             "omp headless reasoning_effort is invalid",
@@ -791,6 +796,10 @@ impl Driver for OmpStructuredShotDriver {
         true
     }
 
+    fn supports_session_env(&self) -> bool {
+        true
+    }
+
     fn protocol_has_no_listing(&self) -> bool {
         true
     }
@@ -928,6 +937,15 @@ impl Driver for OmpStructuredShotDriver {
         if let Some(model) = &options.model {
             validate_model_selection(model)?;
         }
+        if let Some(effort) = &options.reasoning_effort {
+            validate_effort(effort)?;
+        }
+        let reasoning_effort = options.reasoning_effort.clone().or_else(|| {
+            options
+                .model
+                .as_ref()
+                .and_then(|model| model.reasoning_effort.clone())
+        });
         Ok(Box::new(OmpStructuredShotSession {
             handle: SessionHandle::mint(),
             capabilities: support_levels()
@@ -938,6 +956,8 @@ impl Driver for OmpStructuredShotDriver {
             extra_args: binding.transport.args().to_vec(),
             cwd,
             model: options.model,
+            reasoning_effort,
+            env: crate::supervise::env::spawn_overlay(&options.env),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1005,6 +1025,8 @@ pub struct OmpStructuredShotSession {
     extra_args: Vec<String>,
     cwd: PathBuf,
     model: Option<ModelSelection>,
+    reasoning_effort: Option<String>,
+    env: Vec<(String, OsString)>,
     closed: AtomicBool,
     active: AtomicBool,
     cancel_requested: AtomicBool,
@@ -1138,11 +1160,7 @@ impl OmpStructuredShotSession {
             args.push(OsString::from("--model"));
             args.push(OsString::from(format_model_arg(model)));
         }
-        if let Some(effort) = self
-            .model
-            .as_ref()
-            .and_then(|model| model.reasoning_effort.as_deref())
-        {
+        if let Some(effort) = self.reasoning_effort.as_deref() {
             args.push(OsString::from("--thinking"));
             args.push(OsString::from(effort));
         }
@@ -1162,7 +1180,8 @@ impl OmpStructuredShotSession {
                 return Err(Refusal::Cancelled.into());
             }
             self.reclaim.reset();
-            let (spawned, stderr) = spawn_process(&self.program, &args, &self.cwd, &[]).await?;
+            let (spawned, stderr) =
+                spawn_process(&self.program, &args, &self.cwd, &self.env).await?;
             let (tree, stdio) = spawned.into_parts();
             let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
             let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
@@ -1607,6 +1626,8 @@ exec sleep 60
             extra_args: Vec::new(),
             cwd: root.to_path_buf(),
             model: None,
+            reasoning_effort: None,
+            env: Vec::new(),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),

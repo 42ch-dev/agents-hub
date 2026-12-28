@@ -116,6 +116,28 @@ impl TrustFailureReason {
             Self::UnsupportedPlatform => "unsupported_platform",
         }
     }
+
+    pub(crate) fn from_literal(literal: &str) -> Option<Self> {
+        match literal {
+            "unreadable" => Some(Self::Unreadable),
+            "not_regular_file" => Some(Self::NotRegularFile),
+            "not_executable" => Some(Self::NotExecutable),
+            "world_writable" => Some(Self::WorldWritable),
+            "foreign_owner" => Some(Self::ForeignOwner),
+            "identity_unobservable" => Some(Self::IdentityUnobservable),
+            "identity_changed" => Some(Self::IdentityChanged),
+            "shebang_chain_too_deep" => Some(Self::ShebangChainTooDeep),
+            "shebang_line_too_long" => Some(Self::ShebangLineTooLong),
+            "shebang_not_utf8" => Some(Self::ShebangNotUtf8),
+            "empty_shebang" => Some(Self::EmptyShebang),
+            "shebang_not_absolute" => Some(Self::ShebangNotAbsolute),
+            "dacl_unreadable" => Some(Self::DaclUnreadable),
+            "untrusted_dacl" => Some(Self::UntrustedDacl),
+            "untrusted_owner" => Some(Self::UntrustedOwner),
+            "unsupported_platform" => Some(Self::UnsupportedPlatform),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for TrustFailureReason {

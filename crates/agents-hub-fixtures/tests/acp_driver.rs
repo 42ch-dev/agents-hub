@@ -573,6 +573,48 @@ async fn oversized_stdout_line_is_refused() {
 }
 
 #[tokio::test]
+async fn slow_cold_start_initialize_past_legacy_five_second_bound_succeeds() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let script = root.path().join("slow-cold-start-acp-peer");
+    // Bounded 6s real delay: any byte clears the 10s first-byte bound, then the
+    // old 5s initialize bound would fail before the response line is completed.
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+IFS= read -r line
+id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"id":"\([^"]*\)".*/"\1"/p; s/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,' "$id"
+sleep 6
+printf '"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
+sleep 1
+"#,
+    )
+    .expect("write slow cold-start peer");
+    set_mode(&script, 0o755);
+    let bindings = vec![ProfileBinding::new(
+        "acp".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::Acp { args: Vec::new() },
+    )];
+    let verified = VerifiedRuntime::verify("slow-cold-start".to_owned(), bindings, None, &script)
+        .expect("verify slow peer");
+    let hub = AgentsHub::new().with_cwd(root.path());
+    let handle = hub.registry().issue(verified);
+    let started = Instant::now();
+    let report = hub
+        .probe_for(&handle, SessionProfile::Agentic)
+        .await
+        .expect("slow cold initialize must succeed within the new budget");
+    assert_eq!(report.driver, DriverId::Acp);
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "slow initialize path was not exercised: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn padded_stdout_line_below_bound_succeeds() {
     let harness = Harness::new("padded-init 1000000").await;
     let started = Instant::now();
@@ -3725,6 +3767,44 @@ async fn prompt_error_classifies_rate_limit_redacts_detail_and_keeps_exact_dispa
         .expect_err("rejected session/new must refuse before dispatch");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert!(!error.prompt_dispatched);
+}
+
+#[tokio::test]
+async fn reasoning_effort_without_model_uses_thought_level_config_option() {
+    let harness = Harness::new("caps model-config thought-config").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .expect("open with model-free reasoning effort");
+    let requests = harness.read_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["method"], "session/new");
+    assert_eq!(requests[1]["method"], "session/set_config_option");
+    assert_eq!(requests[1]["params"]["configId"], "thought-sel");
+    assert_eq!(requests[1]["params"]["value"], "high");
+    session.close().await.expect("close");
+
+    harness.set_plan("caps");
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_reasoning_effort(Some("high".to_owned())),
+        )
+        .await
+        .err()
+        .expect("undeclared thought level config option must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
 }
 
 #[tokio::test]

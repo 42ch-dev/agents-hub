@@ -706,11 +706,12 @@ impl Driver for PiRpcDriver {
         let session = new_session(stdin, process, self.timeouts, persistent);
         let startup = async {
             session.handshake(options.model.as_ref()).await?;
-            if let Some(effort) = options
-                .model
-                .as_ref()
-                .and_then(|selection| selection.reasoning_effort.as_deref())
-            {
+            if let Some(effort) = options.reasoning_effort.as_deref().or_else(|| {
+                options
+                    .model
+                    .as_ref()
+                    .and_then(|selection| selection.reasoning_effort.as_deref())
+            }) {
                 session.set_thinking_level(effort).await?;
             }
             Ok::<(), Refused>(())

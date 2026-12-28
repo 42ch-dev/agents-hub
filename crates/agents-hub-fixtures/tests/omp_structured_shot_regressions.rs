@@ -30,6 +30,8 @@ cat >/dev/null
 printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"agent_end"}'
 "#;
 const ENV_CHILD_TEST: &str = "probe_and_turn_environment_child";
+const SESSION_ENV_KEY: &str = "OMP_SHOT_SESSION_ENV_CANARY";
+const SESSION_ENV_VALUE: &str = "structured-shot-env-canary-value";
 const HOST_HOME: &str = "/host/home-canary";
 const PRESERVED_ENV_KEYS: &[&str] = &[
     "XDG_CONFIG_HOME",
@@ -198,6 +200,56 @@ fn probe_and_turn_environment_child() {
         .build()
         .expect("environment child runtime")
         .block_on(assert_environment_inherited_unchanged());
+}
+
+#[tokio::test]
+async fn session_env_overlay_reaches_every_turn_child_and_stays_redacted() {
+    let fixture = Fixture::new(ENV_SCRIPT);
+    let options = SessionOptions::new(fixture.caller.clone())
+        .with_profile(SessionProfile::StructuredShot)
+        .with_env(vec![(
+            SESSION_ENV_KEY.to_owned(),
+            SESSION_ENV_VALUE.to_owned(),
+        )]);
+    assert!(!format!("{options:?}").contains(SESSION_ENV_VALUE));
+    let session = OmpStructuredShotDriver::new()
+        .open(&fixture.runtime, &fixture.registry, options)
+        .await
+        .expect("open StructuredShot session with session env");
+    let turn_env = sidecar(&fixture.executable, ".turn-env");
+    for turn in 1..=2 {
+        let _ = fs::remove_file(&turn_env);
+        let mut recorder = Recorder::default();
+        let outcome = session
+            .turn(request(None), &mut recorder)
+            .await
+            .expect("session env turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        let env = read_env_kv(&turn_env);
+        assert_eq!(
+            env.get(SESSION_ENV_KEY).map(String::as_str),
+            Some(SESSION_ENV_VALUE),
+            "turn {turn} child missing session env overlay"
+        );
+    }
+    session.close().await.expect("close session env session");
+
+    let error = OmpStructuredShotDriver::new()
+        .open(
+            &fixture.runtime,
+            &fixture.registry,
+            SessionOptions::new(fixture.caller.clone())
+                .with_profile(SessionProfile::StructuredShot)
+                .with_env(vec![(
+                    SESSION_ENV_KEY.to_owned(),
+                    format!("{SESSION_ENV_VALUE}\0"),
+                )]),
+        )
+        .await
+        .err()
+        .expect("invalid env overlay must be refused");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!format!("{error:?}").contains(SESSION_ENV_VALUE));
 }
 
 #[tokio::test]

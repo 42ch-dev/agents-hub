@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -1359,34 +1359,6 @@ impl FrameSink for StreamFrameSink {
     }
 }
 
-struct ThreadWaker {
-    thread: std::thread::Thread,
-}
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.thread.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.thread.unpark();
-    }
-}
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let waker = Waker::from(Arc::new(ThreadWaker {
-        thread: std::thread::current(),
-    }));
-    let mut context = Context::from_waker(&waker);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => std::thread::park(),
-        }
-    }
-}
-
 async fn run_producer(
     mut future: TurnStreamFuture,
     queue: Arc<TurnStreamQueue>,
@@ -1423,39 +1395,50 @@ impl Drop for ProducerGuard {
     }
 }
 
+async fn drive_producer(queue: Arc<TurnStreamQueue>, future: TurnStreamFuture) {
+    let mut guard = ProducerGuard {
+        queue: Arc::clone(&queue),
+        done: false,
+    };
+    let outcome = run_producer(future, queue).await;
+    guard.done = true;
+    if let Some(result) = outcome {
+        guard.queue.set_outcome(result);
+    }
+}
+
 fn spawn_producer(
     queue: Arc<TurnStreamQueue>,
     future: TurnStreamFuture,
-) -> std::thread::JoinHandle<()> {
-    let runtime = tokio::runtime::Handle::try_current().ok();
-    let thread_queue = Arc::clone(&queue);
-    std::thread::Builder::new()
-        .name("agents-hub-turn-stream".to_owned())
-        .spawn(move || {
-            let mut guard = ProducerGuard {
-                queue: Arc::clone(&thread_queue),
-                done: false,
-            };
-            let outcome = match runtime {
-                Some(handle) => {
-                    let _entered = handle.enter();
-                    block_on(run_producer(future, thread_queue))
-                }
-                None => {
+) -> Option<tokio::task::JoinHandle<()>> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            // FrameSink::push applies bounded backpressure by blocking, so the
+            // turn future runs on Tokio's blocking pool and never stalls a
+            // runtime worker thread. The blocking task handle is returned
+            // directly so Drop aborts the task that owns `future`.
+            let task_handle = handle.clone();
+            Some(handle.spawn_blocking(move || {
+                task_handle.block_on(drive_producer(queue, future));
+            }))
+        }
+        Err(_) => {
+            // No Tokio runtime is current; keep a synchronous fallback on a
+            // detached thread that the queue stop signal can wake.
+            std::thread::Builder::new()
+                .name("agents-hub-turn-stream".to_owned())
+                .spawn(move || {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .expect("build turn stream runtime");
                     let _entered = runtime.enter();
-                    runtime.block_on(run_producer(future, thread_queue))
-                }
-            };
-            guard.done = true;
-            if let Some(result) = outcome {
-                guard.queue.set_outcome(result);
-            }
-        })
-        .expect("spawn turn stream producer")
+                    runtime.block_on(drive_producer(queue, future));
+                })
+                .expect("spawn turn stream producer");
+            None
+        }
+    }
 }
 
 struct SignalAfterFirstPoll<F> {
@@ -1585,21 +1568,28 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Option<F::Output> {
 /// Pull-based async frame stream for one turn.
 ///
 /// Frames are delivered one at a time with [`TurnStream::next_frame`]. The turn
-/// future runs on its own producer thread and pauses before buffering more than
-/// [`TURN_STREAM_CAPACITY`] frames, so a slow consumer applies backpressure while
-/// `cancel` and `steer` still make progress. When the buffer is full, a pending
-/// `cancel` releases the producer and abandons overflow frames of the
-/// terminating turn so the turn future can observe the request; `steer` waits
-/// for capacity instead so no turn output frames are lost. The stream owns an
-/// `Arc` session handle, so construction returns immediately and
-/// the producer never borrows the session across threads. Dropping the stream
-/// stops and joins the producer, dropping the in-flight turn future and its
-/// cancel-safe Drop Guards.
+/// future runs on Tokio's blocking pool via `Handle::spawn_blocking` plus
+/// `Handle::block_on` because the public synchronous [`FrameSink::push`]
+/// contract applies bounded backpressure by blocking; a parked push must never
+/// stall a runtime worker thread (including a `current_thread` runtime). The
+/// producer pauses before buffering more than [`TURN_STREAM_CAPACITY`] frames,
+/// so a slow consumer applies backpressure while `cancel` and `steer` still
+/// make progress. When the buffer is full, a pending `cancel` releases the
+/// producer and abandons overflow frames of the terminating turn so the turn
+/// future can observe the request; `steer` waits for capacity instead so no
+/// turn output frames are lost. The stream owns an `Arc` session handle, so
+/// construction returns immediately and the producer never borrows the session
+/// across threads. Dropping the stream sends a non-blocking stop signal (which
+/// wakes a parked push and the producer select) and aborts the stored blocking
+/// task handle, so the worker drops the in-flight turn future and its
+/// cancel-safe Drop Guards without blocking the caller. Without a current Tokio
+/// runtime, a dedicated thread drives the same producer future and the stop
+/// signal ends it.
 pub struct TurnStream {
     session: Arc<dyn Session>,
     queue: Arc<TurnStreamQueue>,
     capacity: usize,
-    producer: Option<std::thread::JoinHandle<()>>,
+    producer: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TurnStream {
@@ -1608,7 +1598,7 @@ impl TurnStream {
         queue: Arc<TurnStreamQueue>,
         future: TurnStreamFuture,
     ) -> Self {
-        let producer = Some(spawn_producer(Arc::clone(&queue), future));
+        let producer = spawn_producer(Arc::clone(&queue), future);
         Self {
             session,
             queue,
@@ -1618,7 +1608,7 @@ impl TurnStream {
     }
 
     /// Creates a stream that owns an `Arc` session handle and drives one turn
-    /// on its producer thread.
+    /// on its producer task.
     #[must_use]
     pub fn from_arc(session: Arc<dyn Session>, request: TurnRequest) -> TurnStream {
         TurnStream::from_arc_generic(session, request)
@@ -1749,7 +1739,7 @@ impl Drop for TurnStream {
     fn drop(&mut self) {
         self.queue.stop();
         if let Some(producer) = self.producer.take() {
-            let _ = producer.join();
+            producer.abort();
         }
     }
 }
@@ -2104,6 +2094,8 @@ pub struct SessionOptions {
     pub timeout: Option<Duration>,
     /// Optional model and provider override for an agentic or structured-shot session.
     pub model: Option<ModelSelection>,
+    /// Optional reasoning effort override without a model selection.
+    pub reasoning_effort: Option<String>,
     /// Optional token identifying a prior session to resume.
     pub resume: Option<String>,
     /// Opts into a persistent Pi-RPC session so `resume_token()` closes the loop.
@@ -2135,6 +2127,7 @@ impl SessionOptions {
             cwd: cwd.into(),
             timeout: None,
             model: None,
+            reasoning_effort: None,
             resume: None,
             persist_session: false,
             mcp_servers: Vec::new(),
@@ -2221,6 +2214,13 @@ impl SessionOptions {
         self
     }
 
+    /// Replaces the optional reasoning effort override.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
+        self.reasoning_effort = reasoning_effort;
+        self
+    }
+
     /// Replaces the resume token requested for the session.
     #[must_use]
     pub fn with_resume(mut self, resume: Option<String>) -> Self {
@@ -2259,6 +2259,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("cwd", &self.cwd)
             .field("timeout", &self.timeout)
             .field("model", &self.model)
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("persist_session", &self.persist_session)
             .finish()
     }
@@ -2289,6 +2290,37 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
     }
     if options.profile == SessionProfile::PureReasoning && options.model.is_some() {
         return Err(Refusal::InvalidInput.into());
+    }
+    if let Some(effort) = options.reasoning_effort.as_deref() {
+        if options
+            .model
+            .as_ref()
+            .and_then(|model| model.reasoning_effort.as_deref())
+            .is_some()
+        {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "reasoning_effort cannot be set on both SessionOptions and ModelSelection",
+            ));
+        }
+        if options.profile == SessionProfile::PureReasoning {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "reasoning_effort is only valid for agentic and structured_shot profiles",
+            ));
+        }
+        if !driver.supports_reasoning_effort() {
+            return Err(Refused::new(
+                Refusal::Unsupported,
+                "driver does not accept a reasoning effort override",
+            ));
+        }
+        if !crate::catalog::safe_catalog_name(effort) {
+            return Err(Refused::new(
+                Refusal::InvalidInput,
+                "reasoning_effort must be an exact catalog name",
+            ));
+        }
     }
     if options.timeout.is_some_and(|timeout| {
         timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none()
@@ -3344,7 +3376,7 @@ pub trait Session: Send + Sync {
     /// `Box<dyn Session>` converts with `Arc::from(boxed)` or by calling
     /// `turn_stream` on the boxed handle directly. Frames are consumed with
     /// [`TurnStream::next_frame`] and the outcome with [`TurnStream::finish`].
-    /// The stream owns an `Arc` handle so its producer thread never borrows the
+    /// The stream owns an `Arc` handle so its producer never borrows the
     /// session across threads.
     #[must_use]
     fn turn_stream(self: Arc<Self>, request: TurnRequest) -> TurnStream
@@ -3770,6 +3802,73 @@ mod tests {
                 .code,
             Refusal::InvalidInput
         );
+    }
+
+    #[test]
+    fn session_option_reasoning_effort_requires_capability_safe_value_and_no_conflict() {
+        let base = ProfileStub::default();
+        let standalone = SessionOptions::new(".").with_reasoning_effort(Some("high".to_owned()));
+        assert_eq!(
+            validate_admission(&base, &standalone)
+                .expect_err("unsupported driver rejects option reasoning effort")
+                .code,
+            Refusal::Unsupported
+        );
+        let capable = ProfileStub {
+            reasoning_effort: true,
+            ..base
+        };
+        assert!(validate_admission(&capable, &standalone).is_ok());
+
+        let structured = ProfileStub {
+            reasoning_effort: true,
+            structured_shot: StructuredShotSupport::all(CapabilitySupport::Supported),
+            ..base
+        };
+        let shot = SessionOptions::new(".")
+            .with_profile(SessionProfile::StructuredShot)
+            .with_reasoning_effort(Some("high".to_owned()));
+        assert!(validate_admission(&structured, &shot).is_ok());
+
+        let pure = ProfileStub {
+            reasoning_effort: true,
+            pure_reasoning: PureReasoningSupport::all(CapabilitySupport::Supported),
+            ..base
+        };
+        let pure_effort = SessionOptions::new(".")
+            .with_profile(SessionProfile::PureReasoning)
+            .with_reasoning_effort(Some("high".to_owned()));
+        assert_eq!(
+            validate_admission(&pure, &pure_effort)
+                .expect_err("PureReasoning rejects reasoning effort")
+                .code,
+            Refusal::InvalidInput
+        );
+
+        let conflict = SessionOptions::new(".")
+            .with_reasoning_effort(Some("high".to_owned()))
+            .with_model(Some(
+                ModelSelection::new("model-1").with_reasoning_effort(Some("low".to_owned())),
+            ));
+        assert_eq!(
+            validate_admission(&capable, &conflict)
+                .expect_err("simultaneous reasoning effort must refuse")
+                .code,
+            Refusal::InvalidInput
+        );
+
+        let invalid = SessionOptions::new(".").with_reasoning_effort(Some("bad effort".to_owned()));
+        assert_eq!(
+            validate_admission(&capable, &invalid)
+                .expect_err("invalid option reasoning effort")
+                .code,
+            Refusal::InvalidInput
+        );
+
+        let model_only = SessionOptions::new(".").with_model(Some(
+            ModelSelection::new("model-1").with_reasoning_effort(Some("high".to_owned())),
+        ));
+        assert!(validate_admission(&capable, &model_only).is_ok());
     }
 
     #[test]

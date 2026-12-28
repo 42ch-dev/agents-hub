@@ -1345,10 +1345,12 @@ impl DshDriver {
         };
         let (resolved_provider, resolved_model) =
             resolve_model(&verified, options.model.as_ref()).await?;
-        let reasoning_effort = options
-            .model
-            .as_ref()
-            .and_then(|selection| selection.reasoning_effort.as_deref());
+        let reasoning_effort = options.reasoning_effort.as_deref().or_else(|| {
+            options
+                .model
+                .as_ref()
+                .and_then(|selection| selection.reasoning_effort.as_deref())
+        });
         let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
         let connected = spawn_connected(
             &verified,
