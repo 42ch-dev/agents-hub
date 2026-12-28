@@ -51,7 +51,9 @@ use crate::acp_agent::ClientInfo;
 const SEALED_ARGS: &[&str] = &[];
 const SEALED_OPTIONS: &[&str] = &[];
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
-const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
+// Cold Node/Bun CLIs can spend over 5s after the first byte before answering initialize.
+// Keep enough of the total handshake budget for session/new and reclaim cleanup.
+const INITIALIZE_BUDGET: Duration = Duration::from_secs(30);
 const SESSION_BUDGET: Duration = Duration::from_secs(30);
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(45);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
