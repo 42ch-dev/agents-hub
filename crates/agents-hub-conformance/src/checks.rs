@@ -3651,11 +3651,9 @@ async fn contract_set_model(
                 ],
             ))
         }
-        _ => Ok((
-            CheckStatus::Skip {
-                reason: "driver has no set_model path".to_owned(),
-            },
-            vec![format!("fixture={fixture}")],
+        other => Err(contract_error(
+            Refusal::ProtocolError,
+            format!("fixture={fixture} has no set_model contract path for {other:?}"),
         )),
     }
 }
@@ -3905,8 +3903,30 @@ async fn contract_rich_usage(
                 && usage.context_window_used == Some(120)
                 && usage.context_window_size == Some(200_000)
         }
-        FixtureKind::OmpRpc => usage.input_tokens == 7 && usage.output_tokens == 13,
-        FixtureKind::PiRpc => usage.input_tokens == 10 && usage.output_tokens == 20,
+        FixtureKind::OmpRpc => {
+            usage == Usage {
+                input_tokens: 7,
+                output_tokens: 13,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost_usd: None,
+                context_window_used: None,
+                context_window_size: None,
+            }
+        }
+        FixtureKind::PiRpc => {
+            usage == Usage {
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost_usd: None,
+                context_window_used: None,
+                context_window_size: None,
+            }
+        }
         _ => false,
     };
     if !matches {

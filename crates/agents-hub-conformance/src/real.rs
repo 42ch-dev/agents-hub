@@ -266,8 +266,9 @@ async fn run_tier1_with_env(
     reclaim: &mut Option<ReclaimProofReport>,
     env: ProbeEnv,
     cwd: PathBuf,
-    probe_budget: Duration,
+    request_budget: Duration,
 ) -> Result<RealStatus, Refusal> {
+    let probe_budget = inner_probe_budget(request_budget);
     let manifest = Discovery::builtin_manifest().map_err(|_| Refusal::InvalidInput)?;
     let selected = manifest.normalize(entry).ok_or(Refusal::InvalidInput)?;
     install_host_binary(
@@ -537,6 +538,17 @@ async fn run_tier1_with_env(
         }
     };
     Ok(status)
+}
+
+// Keep the nested probe timeout strictly below the outer request deadline so a
+// slow handshake reports its own structured probe TIMEOUT instead of being
+// dropped by the outer timeout.
+fn inner_probe_budget(request_budget: Duration) -> Duration {
+    let reserve = (request_budget / 5).max(Duration::from_millis(1));
+    request_budget
+        .checked_sub(reserve)
+        .filter(|budget| !budget.is_zero())
+        .unwrap_or_else(|| request_budget / 2)
 }
 
 fn explicit_no_credential_auth_refusal(message: &str) -> bool {
@@ -2655,6 +2667,33 @@ mod tests {
                 .expect("structured shot turn request"),
             TurnRequest::StructuredShot(_)
         ));
+    }
+
+    #[test]
+    fn nested_probe_budget_is_strictly_below_request_budget() {
+        for outer in [
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            Duration::from_millis(1),
+            Duration::from_nanos(2),
+            Duration::from_nanos(1),
+        ] {
+            let inner = inner_probe_budget(outer);
+            assert!(inner < outer, "inner={inner:?} outer={outer:?}");
+            assert!(
+                !inner.is_zero() || outer <= Duration::from_nanos(1),
+                "inner={inner:?} outer={outer:?}"
+            );
+        }
+        assert_eq!(
+            inner_probe_budget(Duration::from_secs(30)),
+            Duration::from_secs(24)
+        );
+        assert_eq!(
+            inner_probe_budget(Duration::from_secs(5)),
+            Duration::from_secs(4)
+        );
     }
 
     #[tokio::test]
