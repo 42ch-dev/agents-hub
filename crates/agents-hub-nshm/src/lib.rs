@@ -352,6 +352,70 @@ impl AgentsHub {
         Ok(view)
     }
 
+    /// Resolves a canonical entry id or alias to a verified runtime without exposing host details.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` when the hub is disposed or a refusal when the manifest is invalid.
+    pub async fn find_runtime(
+        this: Instance<Self>,
+        entry: String,
+        options: Option<DiscoveryOptionsView>,
+    ) -> Result<Option<RuntimeView>, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let (hub, extra_runtimes) =
+            this.with(|value| (value.hub.clone(), value.extra_runtimes.clone()));
+        let options: agents_hub::DiscoveryOptions =
+            options.map_or_else(agents_hub::DiscoveryOptions::new, Into::into);
+        let requested = entry.trim().to_owned();
+        let lookup_hub = hub.clone();
+        let lookup_entry = requested.clone();
+        let handle = nsh_core::element::background(async move {
+            lookup_hub
+                .find_runtime_with_options(&lookup_entry, options)
+                .await
+        })
+        .await
+        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+        .map_err(refusal_to_js_error)?;
+        if let Some(handle) = handle {
+            let entry = hub
+                .registry()
+                .resolve(&handle)
+                .map_err(refusal_to_js_error)?
+                .entry_id
+                .clone();
+            return Ok(Some(RuntimeView {
+                handle: handle.as_str().to_owned(),
+                entry,
+            }));
+        }
+        let extra = extra_runtimes.into_iter().find(|extra| {
+            extra.entry.id.trim().eq_ignore_ascii_case(&requested)
+                || extra
+                    .entry
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| command.trim().eq_ignore_ascii_case(&requested))
+                || extra
+                    .entry
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.trim().eq_ignore_ascii_case(&requested))
+        });
+        let Some(extra) = extra else {
+            return Ok(None);
+        };
+        if hub.registry().revalidate(&extra.handle).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(RuntimeView {
+            handle: extra.handle.as_str().to_owned(),
+            entry: extra.entry.id.clone(),
+        }))
+    }
+
     /// Registers a custom ACP agent and returns its opaque runtime view.
     ///
     /// A bare `program` is resolved by pure-Rust `PATH` discovery before trust checks.

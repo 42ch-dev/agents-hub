@@ -1693,6 +1693,10 @@ async fn disposed_hub_methods_throw_parseable_handle_closed() {
     .await
     .expect_err("disposed register");
     assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+    let error = AgentsHub::find_runtime(hub.clone(), "codex".to_owned(), None)
+        .await
+        .expect_err("disposed find runtime");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
     let error =
         AgentsHub::inspect_profile(hub.clone(), runtime.clone(), SessionProfileView::Agentic)
             .expect_err("disposed inspect");
