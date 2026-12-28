@@ -22,7 +22,7 @@
 ## 核心特性
 
 - **一套接口接入 26 个本地 Agent** — 自动扫描并验证本机已安装的 CLI，覆盖 7 个驱动，告别各写一套协议胶水。
-- **三种清晰的会话模式** — 用同一个句柄跑多轮编码协作、零工具纯推理，或严格 JSON 结构化输出任务。
+- **聚焦的会话模式** — 用同一个句柄跑多轮编码协作或严格 JSON 结构化输出任务；密封单回合的 `PureReasoning` 模式属于高级模式，目前仅由 `omp` 提供，并非默认的首次运行模式。
 - **实时流式与人工审批** — 实时接收文本、工具调用和执行计划，支持回合中插话纠偏、图片/文件附件，高危操作可暂停交由人工审批。
 - **内核不碰 API 密钥** — 直接复用工具自身的登录态与调用方环境，认证失败只返回脱敏错误，不泄露子进程敏感输出。
 - **有界执行与回收证明** — 单一超时、干净取消，每次关闭会话都给出进程树回收证明，防止孤儿进程在后台空跑。
@@ -49,51 +49,33 @@ agents-hub = "<version>"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-以下示例用纯 Rust 扫描 `PATH`，打开第一个支持 `agentic` 的已验证运行时，将一条提示词的输出写入 `Vec<TurnFrame>` sink，并在关闭时输出回收证明。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。
+以下示例按 id（`"omp"`）查找已验证运行时，通过 `TurnStream` 实时接收并打印文本帧，在关闭时输出回收证明。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。包含人工审批的完整交互示例见 [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs)。
 
 ```rust,no_run
+use std::sync::Arc;
 use std::time::Duration;
-
-use agents_hub::{AgentsHub, Discovered, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
+use agents_hub::{AgentsHub, Session, SessionOptions, TurnFrame, TurnRequest};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cwd = std::env::current_dir()?;
-    let hub = AgentsHub::new();
-    let report = hub.discover_default().await?;
-
-    for (_, verdict) in report.candidates {
-        let Discovered::Verified(runtime) = verdict else {
-            continue;
-        };
-        if !hub.supported_profiles(&runtime)?.contains(&SessionProfile::Agentic) {
-            continue;
-        }
-        let options = SessionOptions::new(cwd.clone()).with_timeout(Some(Duration::from_secs(60)));
-        let session = match hub.open_session(&runtime, options).await {
-            Ok(session) => session,
-            Err(error) => {
-                eprintln!("open refused: {} ({})", error.code.as_str(), error.message);
-                continue;
-            }
-        };
-        let mut frames = Vec::<TurnFrame>::new();
-        match session
-            .turn(TurnRequest::Agentic { prompt: "Reply with OK".to_owned() }, &mut frames)
-            .await
-        {
-            Ok(outcome) => println!("stop={:?} frames={}", outcome.stop, frames.len()),
-            Err(error) => eprintln!("turn refused: {}", error.code.as_str()),
-        }
-        let proof = session.close().await?;
-        println!("reclaim={:?}", proof.class());
-        break;
+    let hub = AgentsHub::new().with_cwd(std::env::current_dir()?);
+    let Some(runtime) = hub.find_runtime("omp").await? else { return Ok(()); };
+    let options = SessionOptions::new(hub.cwd()).with_timeout(Some(Duration::from_secs(60)));
+    let session: Arc<dyn Session> = Arc::from(hub.open_session(&runtime, options).await?);
+    let mut stream = Arc::clone(&session).turn_stream(TurnRequest::agentic("Reply with OK".to_owned()));
+    while let Some(frame) = stream.next_frame().await? {
+        if let TurnFrame::Text { delta } = frame { print!("{delta}"); }
     }
+    let outcome = stream.finish().await?;
+    let proof = session.close().await?;
+    println!("\nstop={:?} reclaim={:?}", outcome.stop, proof.class());
     Ok(())
 }
 ```
 
 ### Native Shell
+
+[Native Shell](https://github.com/longbridge/nsh) 是一个原生桌面/应用外壳，内嵌 JavaScript/TypeScript 界面与 Rust 模块。`agents-hub-nshm` 将内核封装为 Rust 模块，通过不透明的 `AgentsHub` / `Session` 边界暴露给 TypeScript 调用方。
 
 在 `nsh.json` 中声明 `agents-hub-nshm` 并启用所需驱动 feature（默认值为 `[]`）。将 `<version>` 替换为 crates.io 上的版本，在 TypeScript 中导入已注册的模块名 `"agents-hub"`。
 
@@ -163,11 +145,29 @@ try {
 |---|---|---|
 | 实机验证（单宿主、单版本） | `omp 19.8.14`（`acp`、`omp-rpc`、`omp-structured-shot`） | `omp-structured-shot` 通过多回合、retry、取消、超时与 10 轮干净回收 soak（`Supported`）；`omp-rpc` 取消耗时为 `26–41 ms`（高于 `20 ms` 宿主阈值）；`acp` 在空私有 `HOME` 下返回 `-32603`。 |
 | 历史实测待复核 | `codex`、`dsh`、`opencode`、`kimi`、`pi` | 已有历史验证记录，待基于当前版本复核。 |
-| 仅 fixture 验证 | `claude` | 仅由确定性 fixture 覆盖（`permission_policy`、`structured_shot`、`StreamEvent` 增量流式输出、结构化认证拒绝）。 |
+| SDK 支持（`claude-codes`） | `claude` | 通过 `claude-codes` SDK（`native_sdk`）支持（`permission_policy`、`structured_shot`、`StreamEvent` 增量流式输出、结构化认证拒绝），并由 CI 中的确定性 fixture 测试覆盖。 |
 | 未实机验证的社区 ACP 声明 | 19 个宿主 | 未经真实二进制验证；`qwen --experimental-skills` 等风险提示见[社区 ACP 说明](docs/supported-harnesses.md#unverified-community-acp-claims-19-hosts)。 |
 
 > [!NOTE]
 > CI 仅执行确定性 fixture 测试，不运行真实 harness 二进制。
+
+### 驱动 × 核心能力
+
+每个宿主绑定到 7 个驱动之一，并非所有驱动都支持全部能力，请勿假设 26 个宿主都具备所有特性：
+
+| 驱动 | streaming（流式输出） | cancel（取消） | HITL 审批（`permission_policy`） | steer（回合中纠偏） | resume（恢复） | multimodal（多模态） | structured_shot（结构化输出） | 模型目录（`listModels`，宿主级） |
+|---|---|---|---|---|---|---|---|---|
+| `acp` | 是 | 是 | 是 | 否 | 是 | 是 | 否 | 取决于宿主 |
+| `claude` | 是 | 是 | 是 | 否 | 是 | 是 | 是 | 否 |
+| `codex` | 是 | 是 | 是 | 是 | 是 | 是 | 是 | 是 |
+| `dsh` | 是 | 是 | 否 | 是 | 是 | 是 | 否 | 是 |
+| `omp-rpc` | 是 | 是 | 否 | 否 | 否 | 否 | 否 | 是 |
+| `omp-structured-shot` | 是 | 是 | 否 | 否 | 否 | 否 | 是 | 取决于宿主 |
+| `pi-rpc` | 是 | 是 | 否 | 是 | 是 | 否 | 否 | 是 |
+
+`listModels` 读取已验证的宿主目录绑定，而非当前 profile：`acp` 宿主可声明 hub CLI 目录（如 `opencode`、`kimi`、`cursor-agent`、`qodercli`、`agy`），`omp` 宿主的目录可跨其绑定使用。
+
+`PureReasoning` 是高级模式，目前仅由 `omp-rpc`（`omp`）提供，并非默认的首次运行模式。
 
 ## 双宿主与 feature
 
@@ -176,7 +176,7 @@ try {
 | 宿主 | Crate | 默认 feature | MSRV | 依赖下限 |
 |---|---|---|---|---|
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers` | `1.89` | — |
-| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.0` |
+| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.1` |
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|

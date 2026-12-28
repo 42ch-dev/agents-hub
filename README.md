@@ -22,7 +22,7 @@ Building on headless coding-agent CLIs usually means maintaining fragile subproc
 ## What you get
 
 - **One interface for 26 local agents** — discover installed CLIs automatically and switch between 7 drivers without rewriting protocol glue.
-- **Three focused session modes** — run multi-turn coding tasks, sealed single-turn reasoning, or strict structured-output jobs through the same handle.
+- **Focused session modes** — run multi-turn coding tasks or strict structured-output jobs through the same handle; the sealed single-turn `PureReasoning` mode is advanced and currently provided only by `omp`, not a default first-run mode.
 - **Live streaming & human approvals** — stream text, tool calls, and plans in real time, steer mid-turn, attach files/images, and pause on risky actions for approval.
 - **Zero secrets in the kernel** — agents reuse their own logins and inherited environment; recognized auth failures return clean, sanitized errors.
 - **Bounded runs & proven cleanup** — enforce one turn timeout, cancel cleanly, and get a process-tree reclaim proof every time a session closes.
@@ -49,51 +49,33 @@ agents-hub = "<version>"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-This snippet scans `PATH` in pure Rust, opens the first verified runtime that supports `agentic`, runs one prompt into a `Vec<TurnFrame>` sink, and closes with a reclaim proof. `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`.
+This snippet looks up a verified runtime by id (`"omp"`), streams a live turn through `TurnStream`, prints text frames as they arrive, and closes with a reclaim proof. `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`. For a full interactive example with human approval, see [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs).
 
 ```rust,no_run
+use std::sync::Arc;
 use std::time::Duration;
-
-use agents_hub::{AgentsHub, Discovered, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
+use agents_hub::{AgentsHub, Session, SessionOptions, TurnFrame, TurnRequest};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cwd = std::env::current_dir()?;
-    let hub = AgentsHub::new();
-    let report = hub.discover_default().await?;
-
-    for (_, verdict) in report.candidates {
-        let Discovered::Verified(runtime) = verdict else {
-            continue;
-        };
-        if !hub.supported_profiles(&runtime)?.contains(&SessionProfile::Agentic) {
-            continue;
-        }
-        let options = SessionOptions::new(cwd.clone()).with_timeout(Some(Duration::from_secs(60)));
-        let session = match hub.open_session(&runtime, options).await {
-            Ok(session) => session,
-            Err(error) => {
-                eprintln!("open refused: {} ({})", error.code.as_str(), error.message);
-                continue;
-            }
-        };
-        let mut frames = Vec::<TurnFrame>::new();
-        match session
-            .turn(TurnRequest::Agentic { prompt: "Reply with OK".to_owned() }, &mut frames)
-            .await
-        {
-            Ok(outcome) => println!("stop={:?} frames={}", outcome.stop, frames.len()),
-            Err(error) => eprintln!("turn refused: {}", error.code.as_str()),
-        }
-        let proof = session.close().await?;
-        println!("reclaim={:?}", proof.class());
-        break;
+    let hub = AgentsHub::new().with_cwd(std::env::current_dir()?);
+    let Some(runtime) = hub.find_runtime("omp").await? else { return Ok(()); };
+    let options = SessionOptions::new(hub.cwd()).with_timeout(Some(Duration::from_secs(60)));
+    let session: Arc<dyn Session> = Arc::from(hub.open_session(&runtime, options).await?);
+    let mut stream = Arc::clone(&session).turn_stream(TurnRequest::agentic("Reply with OK".to_owned()));
+    while let Some(frame) = stream.next_frame().await? {
+        if let TurnFrame::Text { delta } = frame { print!("{delta}"); }
     }
+    let outcome = stream.finish().await?;
+    let proof = session.close().await?;
+    println!("\nstop={:?} reclaim={:?}", outcome.stop, proof.class());
     Ok(())
 }
 ```
 
 ### Native Shell
+
+[Native Shell](https://github.com/longbridge/nsh) is a native desktop/app shell that embeds JavaScript/TypeScript UI and Rust modules. `agents-hub-nshm` packages the kernel as a Rust module behind an opaque `AgentsHub` / `Session` boundary for TypeScript callers.
 
 Declare `agents-hub-nshm` in `nsh.json` with the driver features you need (default is `[]`). Replace `<version>` with the version on crates.io, and import the registered module name `"agents-hub"` from TypeScript.
 
@@ -163,11 +145,29 @@ Verification evidence is tracked separately from code-level capability support i
 |---|---|---|
 | Live-verified (single host, single version) | `omp 19.8.14` (`acp`, `omp-rpc`, `omp-structured-shot`) | `omp-structured-shot` passes multi-turn, retry, cancel, timeout, and 10-cycle clean-reclaim soak (`Supported`). `omp-rpc` cancel measures `26–41 ms` vs `20 ms` host threshold. `acp` returns `-32603` on an empty private `HOME`. |
 | Historical pending recheck | `codex`, `dsh`, `opencode`, `kimi`, `pi` | Previously verified; pending recheck against current releases. |
-| Fixture-only | `claude` | Deterministic fixtures only (`permission_policy`, `structured_shot`, `StreamEvent` partial streaming, structured auth refusal). |
+| SDK-supported (`claude-codes`) | `claude` | Supported through the `claude-codes` SDK (`native_sdk`; `permission_policy`, `structured_shot`, `StreamEvent` partial streaming, structured auth refusal), exercised by deterministic fixture tests in CI. |
 | Unverified community ACP claims | 19 hosts | Unverified against real binaries; risk notes such as `qwen --experimental-skills` are documented under [community ACP claims](docs/supported-harnesses.md#unverified-community-acp-claims-19-hosts). |
 
 > [!NOTE]
 > CI executes deterministic fixture tests only and does not run real harness binaries.
+
+### Driver × core capabilities
+
+Hosts bind to one of 7 drivers, and not every driver supports every capability, so do not assume all 26 hosts expose all features:
+
+| Driver | streaming | cancel | HITL approval (`permission_policy`) | steer | resume | multimodal | structured_shot | model catalog (`listModels`, host-level) |
+|---|---|---|---|---|---|---|---|---|
+| `acp` | yes | yes | yes | no | yes | yes | no | host-dependent |
+| `claude` | yes | yes | yes | no | yes | yes | yes | no |
+| `codex` | yes | yes | yes | yes | yes | yes | yes | yes |
+| `dsh` | yes | yes | no | yes | yes | yes | no | yes |
+| `omp-rpc` | yes | yes | no | no | no | no | no | yes |
+| `omp-structured-shot` | yes | yes | no | no | no | no | yes | host-dependent |
+| `pi-rpc` | yes | yes | no | yes | yes | no | no | yes |
+
+`listModels` reads the verified host catalog binding, not the active profile: `acp` hosts can declare hub CLI catalogs (for example `opencode`, `kimi`, `cursor-agent`, `qodercli`, `agy`), and an `omp` host exposes its catalog across its bindings.
+
+`PureReasoning` is an advanced mode currently provided only by `omp-rpc` (`omp`); it is not a default first-run mode.
 
 ## Dual hosts and features
 
@@ -176,7 +176,7 @@ Both crates share the same kernel, use Rust edition 2024, and ship under Apache-
 | Host | Crate | Default features | MSRV | Floor |
 |---|---|---|---|---|
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers` | `1.89` | — |
-| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.0` |
+| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.1` |
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|

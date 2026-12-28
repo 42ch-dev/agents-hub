@@ -1,6 +1,6 @@
 # Quickstart: Native Shell (`agents-hub-nshm`)
 
-This guide shows you how to run an agentic turn from a Native Shell app and then use discovery, inspection, permission modes, model selection, MCP servers, and custom ACP agents. The TypeScript boundary exposes only the `AgentsHub` and `Session` classes. The crate targets Native Shell 0.11 and `nsh-core` 0.11.0.
+This guide shows you how to run an agentic turn from a Native Shell app and then use discovery, inspection, permission modes, model selection, MCP servers, and custom ACP agents. The TypeScript boundary exposes only the `AgentsHub` and `Session` classes. The crate targets Native Shell 0.11 and `nsh-core` 0.11.1.
 
 ## Run your first agentic turn
 
@@ -64,11 +64,12 @@ Opening a profile whose driver feature is disabled rejects with `UNSUPPORTED` an
 
 Use these methods to inspect a host before you open a session:
 
+- `await hub.findRuntime(entry, options?)` resolves a canonical id or alias to `RuntimeView | null` (with optional `DiscoveryOptionsView`). It returns `null` for unknown, not-installed, untrusted, or probe-failed entries, resolves verified extra runtimes, and never exposes host paths. A disposed hub rejects with `HANDLE_CLOSED`.
 - `await hub.discover(options?)` accepts optional `DiscoveryOptionsView` (`{ loginShell?: boolean; extraDirs?: string[] }`; omitted keeps the pure-Rust scan) and returns `DiscoveryView`:
   - `runtimes` (opaque `{ handle, entry }` values), `notInstalled`, `probeFailed`, `untrusted`, `adaptations`, and `spellings`. Executable paths never cross the boundary.
-  - `probeFailedReasons` and `untrustedReasons` (`DiscoveryFailureView { entry, reason }`, where `DiscoveryFailureReason` is `untrusted_executable`, `probe_batches_failed`, `probe_timeout`, `probe_exited`, `probe_output_limit`, `probe_spawn_failed`, or `probe_failed`).
+  - `probeFailedReasons` and `untrustedReasons` (`DiscoveryFailureView { entry, reason, trustReason? }`, where `DiscoveryFailureReason` is `untrusted_executable`, `probe_batches_failed`, `probe_timeout`, `probe_exited`, `probe_output_limit`, `probe_spawn_failed`, or `probe_failed`). `trustReason` carries the sanitized `TrustFailureReason` for `untrustedReasons` and is `null` for `probeFailedReasons`.
   - Each `AdaptationView` row in `adaptations` includes `catalogAvailable`, `catalogSource`, `catalogTier`, and `catalogReason`.
-- `hub.inspectProfile(runtime, profile)` is synchronous and returns `ProfileBindingView`; `hub.inspectProfileBinding(runtime, binding, profile)` selects one named binding. Read `capabilities`, `support`, `pureReasoningSupport`, `structuredShotSupport`, `supportsModelSelection`, `supportsModelProvider`, `supportsReasoningEffort`, `supportsServiceTier`, and `hostAuth`.
+- `hub.inspectProfile(runtime, profile)` is synchronous and returns `ProfileBindingView`; `hub.inspectProfileBinding(runtime, binding, profile)` selects one named binding. Read `capabilities`, `support`, `pureReasoningSupport`, `structuredShotSupport`, `supportsModelSelection`, `supportsModelProvider`, `supportsReasoningEffort`, `supportsServiceTier`, `supportsSessionEnv`, and `hostAuth`.
 - `await hub.probeFor(runtime, profile)` and `await hub.probeForBinding(runtime, binding, profile)` perform the driver handshake without sending a prompt and return `ProbeView` (`driver`, `profile`, `negotiated`, `support`, `hostAuth`, `handshakeMs`, and related capability fields).
 - `await hub.runOnce(runtime, contract, request, onFrame?, onApproval?)` opens a session, runs one turn streaming validated frames (payload-faithful; no semantic redaction) with optional interactive approvals, and always closes the session, returning `RunOnceResultView` (`{ outcome, proof }`).
 - `await hub.listModels(runtime)` returns the host-level `ModelCatalogView` (`providers`, `source`, `customizable`, `readonlyReason`, `harnessId`, `defaultProvider`, `defaultModel`, `droppedCount`) independently of the active profile.
@@ -82,7 +83,7 @@ Use optional `ContractView.binding` when a host declares more than one binding f
 
 ## Choose a profile and turn request
 
-- **`ContractView`** requires `profile` (`"agentic"`, `"pure_reasoning"`, or `"structured_shot"`) and accepts optional `binding`, `permissionMode`, `cwd`, `timeoutMs`, `model`, `resume`, `mcpServers`, `sandboxPolicy` (`SandboxPolicyView`: `"host_default" | "read_only" | "workspace_write" | "full_access"`, omitted by default), `instructions` (`agentic`), `maxTurns` (positive integer, `agentic`), and `env` (`EnvVarView { key, value }`).
+- **`ContractView`** requires `profile` (`"agentic"`, `"pure_reasoning"`, or `"structured_shot"`) and accepts optional `binding`, `permissionMode`, `cwd`, `timeoutMs`, `model`, `reasoningEffort`, `resume`, `mcpServers`, `sandboxPolicy` (`SandboxPolicyView`: `"host_default" | "read_only" | "workspace_write" | "full_access"`, omitted by default), `instructions` (`agentic`), `maxTurns` (positive integer, `agentic`), and `env` (`EnvVarView { key, value }`).
 - **`TurnRequestView`** requires `prompt` and accepts optional `profile`, `consent` (`{ provider, modelId, api, baseUrl }`), `outputSchema`, `instructions` (`string | null` on `pure_reasoning` and `structured_shot`), and `attachments` (`ContentBlockView[]` on `agentic`).
 
 - On `agentic` sessions, pass `{ prompt }` or `{ prompt, attachments }`. Attachments accept `{ type: "text", text }`, `{ type: "image_base64", mediaType, data }`, `{ type: "image_path", path }`, and `{ type: "file_ref", path, mimeType? }`; a non-empty list becomes `TurnRequest::Multimodal` with the prompt prepended as a text block. Supplying `consent`, `outputSchema`, or `instructions` throws `INVALID_INPUT`, and non-agentic profiles reject non-empty `attachments` with `INVALID_INPUT`.
@@ -112,6 +113,7 @@ Per-driver mapping (Codex sandbox pinning, Claude routing, drivers without permi
 
 - **`timeoutMs`** in `ContractView` sets the only overall turn deadline. It must be positive and representable as `u64`; zero or unrepresentable values throw `INVALID_INPUT`, and there is no fixed upper cap. Omit `timeoutMs` to run without an overall deadline. Drivers enforce separate protocol-step budgets for handshake, cancel, and close.
 - **`model`** in `ContractView` has the shape `{ modelId, provider?, reasoningEffort?, serviceTier? }`. It is admitted on `agentic` and `structured_shot` and throws `INVALID_INPUT` on `pure_reasoning`.
+- **`reasoningEffort`** on `ContractView` overrides reasoning effort without a model selection. It is admitted only on `agentic` and `structured_shot` (throws `INVALID_INPUT` on `pure_reasoning`), requires `supportsReasoningEffort` (`UNSUPPORTED` otherwise), must pass `safe_catalog_name` (`INVALID_INPUT` otherwise), and is mutually exclusive with `model.reasoningEffort` (`INVALID_INPUT` if both are set).
   - Admission requires `supportsModelSelection` on the binding row, `supportsModelProvider` for a provider override, and `safe_catalog_name`-valid values (`INVALID_INPUT` when unsafe, `UNSUPPORTED` when the driver lacks a flag).
   - Catalog membership is not required: pass a real provider ID (`kind === "real"`) when you have one, never `"host_managed"`, and omit `provider` for a `host_managed`-only or uncatalogued destination. Provider overrides are independent of `customizable` and `catalogAvailable`. Full rules live in [session profiles and support levels](concepts-and-security.md#session-profiles-and-support-levels).
 - **`structured_shot` instructions and schema:** `TurnRequestView.instructions` is optional and task-scoped: `omp-structured-shot` and `claude` pass it as the sealed `--system-prompt` argument for each ephemeral process, and `codex` starts an ephemeral per-turn thread with `developer_instructions`. Codex maps a JSON-RPC `-32602` (`InvalidParams`) structured-schema rejection to `INVALID_INPUT`. Keep `outputSchema` inside the portable strict-object JSON Schema subset accepted by all three drivers: `type: "object"`, `additionalProperties: false`, every declared property listed in `required`, nullable fields expressed as `["<type>", "null"]`, and no `oneOf` + `const` discriminator idioms. There are no per-keyword schema dialect capability flags.
@@ -165,7 +167,7 @@ field never qualifies; there is no separate `exactDestination` boolean.
 
 - **`session.turn(request, onFrame?, onApproval?)`** streams `FrameView` values FIFO with monotonic `seq` and resolves with `TurnOutcomeView` (`{ stop: { reason }, usage? }`).
 - **Frames** include `text`, `thought`, `tool_call`, `tool_call_update` (optional `status`, `isError`, `exitCode`, `diff`), `status`, and `plan` (payload-faithful text bounded only to the metadata limit). One explicit per-turn 64 MiB memory guard returns `PROTOCOL_ERROR` instead of truncating frames; model and tool payloads pass through faithfully.
-- **Refusals:** a failed turn rejects with `{ code, message }` and never resolves `"refused"`. `AgentsHub.parseRefusal(error)` returns `{ code, message, promptDispatched } | null` without throwing; `promptDispatched` is `true` only after prompt bytes were sent. Closed enums (`RefusalCode`, `Cleanup`, `PermissionMode`, `SandboxPolicyView`, ...) are `PropEnum` unions. See [frames, payload fidelity and the opaque boundary](concepts-and-security.md#frames-payload-fidelity-and-the-opaque-boundary).
+- **Refusals:** a failed turn rejects with `{ code, message }` and never resolves `"refused"`. `AgentsHub.parseRefusal(error)` returns `{ code, message, promptDispatched } | null` without throwing; `promptDispatched` is `true` only after prompt bytes were sent. `AgentsHub.refusalRetryable(error)` returns whether the code's class is `retry` (non-refusals are `false`), `AgentsHub.refusalRecoveryClass(error)` returns `RecoveryClass` (`"retry" | "caller_action" | "external_action" | "permanent"`, non-refusals are `"permanent"`), and `AgentsHub.refusalTrustReason(error)` returns a `TrustFailureReason | null` only for an `UNTRUSTED_FILE` refusal. Closed enums (`RefusalCode`, `Cleanup`, `PermissionMode`, `SandboxPolicyView`, ...) are `PropEnum` unions. See [frames, payload fidelity and the opaque boundary](concepts-and-security.md#frames-payload-fidelity-and-the-opaque-boundary) and the [refusal code cheat sheet](concepts-and-security.md#refusal-code-cheat-sheet).
 
 ## Cancel and close sessions
 
@@ -211,9 +213,53 @@ const custom: RuntimeView = await hub.registerAcpAgent({
 
 `AcpAgentSpecView` requires `id` and `program`, accepts optional `argv` (defaults to an empty list) and optional `clientInfo`. `program` is a bare name resolved on the caller `PATH` by pure-Rust discovery or a trust-verified absolute path. The `id` must not collide with a built-in manifest entry or spelling. The method resolves and verifies the executable and returns an opaque `RuntimeView`.
 
+For a deterministic test double, put an executable `mock-acp` script on `PATH` that answers newline-delimited ACP JSON-RPC (`initialize`, `session/new`, `session/prompt`) and emits a `session/update` with `update.sessionUpdate: "agent_message_chunk"` and `content: { type: "text", text }`. The script used in the [Rust quickstart](quickstart-rust.md#minimal-acp-test-double-mock-acp) works unchanged; `session/new` returns `{ sessionId }`, and `session/prompt` returns `{ stopReason: "end_turn" }` after streaming the update. Then register and open it:
+
+```ts
+const runtime = await hub.registerAcpAgent({ id: "mock-agent", program: "mock-acp" });
+const session = await hub.openSession(runtime, { profile: "agentic", timeoutMs: 60_000 });
+try {
+  let text = "";
+  const outcome = await session.turn({ prompt: "Hello" }, (frame) => {
+    if (frame.kind === "text") text += frame.delta;
+  });
+  console.log(text, outcome.stop.reason);
+} finally {
+  await session.close();
+}
+```
+
+## Multiple NSHM modules in one Native Shell app
+
+An app that uses `agents-hub-nshm` alongside another business NSHM module on the same `nsh-core 0.11.x` line declares both in one `nsh.json`; Native Shell builds them into one Mach-O binary. Keep the `agents-hub-nshm` dependency key and pin both to the same `nsh-core 0.11.1` line through their published versions.
+
+```json
+{
+  "dependencies": {
+    "business-module-nshm": {
+      "version": "<version>",
+      "features": []
+    },
+    "agents-hub-nshm": {
+      "version": "<version>",
+      "features": ["all-drivers"]
+    }
+  }
+}
+```
+
+Each module registers its own native module name (`agents-hub-nshm` registers `"agents-hub"`), so import each from TypeScript under its own specifier. `agents-hub-nshm` requires `nsh-core 0.11.1`; keep `business-module-nshm` on the same `0.11.x` line so Native Shell links one compatible `nsh-core` into the single Mach-O binary. Replace every `"<version>"` with the published crate version.
+
 ## Security and environment
 
 Native driver children inherit the caller process environment unchanged, unfiltered by the `nsh.json` JavaScript `process.env` allowlist. The kernel never exposes credential values or reads credential files; recognized authentication failures reject with sanitized `HOST_AUTH_UNAVAILABLE` and a constant per-host message. Read [credentials and process environment](concepts-and-security.md#credentials-and-process-environment) for the authoritative policy and auth classification tiers.
+
+## Troubleshooting
+
+- **`UNTRUSTED_FILE`:** read `DiscoveryFailureView.trustReason` on the `untrustedReasons` row, or `AgentsHub.refusalTrustReason(error)` on a thrown `UNTRUSTED_FILE` refusal. It is one of the 16 `TrustFailureReason` literals; the diagnosis and fix table lives in the [Rust quickstart troubleshooting section](quickstart-rust.md#troubleshooting).
+- **`PROBE_FAILED`:** the handshake failed and the code is retryable (`AgentsHub.refusalRetryable(error) === true`, `RecoveryClass: "retry"`). Retry once after cold start; the current ACP handshake budget derives from all stage budgets plus cleanup margin, so a slow first `initialize` no longer starves `session/new`. If persistent, check host login/auth, standalone binary startup, and compare `probeFor` with `openSession` refusal details.
+- **`HANDLE_CLOSED`:** the hub or session was disposed; re-open with `AgentsHub.open` and do not reuse a closed `Session`.
+- **`supportsSessionEnv`:** read it on `ProfileBindingView` to know whether a driver accepts `ContractView.env`; `omp-structured-shot` enables it for each fresh `omp --mode json` process.
 
 ## Verify locally and test
 

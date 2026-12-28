@@ -92,7 +92,7 @@ refuses extras with `UNSUPPORTED`.
 
 - The `omp` host declares three bindings: `acp` for `agentic`, `omp-rpc` over `rpc` for `pure_reasoning`, and `omp-headless` over `headless` for `structured_shot`. Its host catalog is `omp_rpc_available_models` on the `pure_reasoning` binding. Discovery verifies `omp` once and returns one runtime handle serving all three bindings.
 - `omp-structured-shot` admits only `structured_shot` and supports `--model` selection with a no-fallback overlay and multi-`agent_end` retry recovery. Its code-level `output_schema` support is `Supported`, backed by the single-host, single-version `omp 19.8.14` verification recorded under [Verification tiers](#verification-tiers).
-- Each `omp-structured-shot` turn spawns a fresh `omp --mode json` process. It uses the ambient host `HOME`, strict schema output, a private `0700` `TurnGuard` directory holding only `0600` `schema.json` and `0600` `overlay.yml` plus the probe `cwd`, and a no-fallback config overlay. Only an outer `result.details.status` of `"success"` with terminal `details.data` completes a turn. That data is returned verbatim.
+- Each `omp-structured-shot` turn spawns a fresh `omp --mode json` process. It uses the ambient host `HOME`, strict schema output, a private `0700` `TurnGuard` directory holding only `0600` `schema.json` and `0600` `overlay.yml` plus the probe `cwd`, and a no-fallback config overlay. Only an outer `result.details.status` of `"success"` with terminal `details.data` completes a turn. That data is returned verbatim. It reports `supports_session_env() == true` and applies `SessionOptions.env` (`ContractView.env`) as an overlay on the inherited caller environment for each fresh process; values are redacted from `Debug` and never cross views or refusals.
 - Missing or non-terminal data, `aborted`, malformed status, `isError: true`, and exit `4` without a valid yield map to sanitized `PROTOCOL_ERROR` refusals. Exit `2` maps to `INVALID_INPUT`, and exits `1`, `3`, and `4` map to `PROTOCOL_ERROR`. The prompt goes only to stdin, and stderr is sanitized.
 - `omp --mode acp` completes a promptless ACP v1 `initialize` handshake with `loadSession` and HTTP and SSE MCP capabilities. ACP v1 has no stable model listing, so this binding exposes no model catalog.
 - `omp --mode acp` persists session artifacts under `<HOME>/.omp` even with `--no-session`. It ignores `-p`, `-c`, `-r`, and `--model`. `--session-dir` moves only the JSONL file, while logs and databases stay under `<HOME>/.omp`.
@@ -405,7 +405,7 @@ session. Non-agentic profiles return `INVALID_INPUT` for `resume` or MCP servers
 drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 
 - **`acp`:** `resume` and `mcp_injection` are `supported`. Probe narrows `resume` by `loadSession` or `sessionCapabilities.resume`. An unadvertised `session/resume` / `session/load` or MCP transport returns `UNSUPPORTED` before any session request. Peer rejection of `session/resume` or `session/load` maps to `CAPABILITY_UNPROVEN`, and peer rejection of `session/new` maps to `PROTOCOL_ERROR` or `CANCELLED` when the peer cancels.
-- **`claude`:** `permission_policy`, `resume`, `mcp_injection`, and `structured_shot` are `supported` and fixture-verified (including `--resume <token>` and `--mcp-config` on `stdio`, `http`, and `sse`). The `claude` CLI was absent on the local verification host, so live installed-host behavior is unverified. Claude routes tool permission requests: `AllowAll` allows them, `Interactive` asks the approval handler, while `DenyAll` and `Default` deny them with the session permission policy reason. The MCP config JSON is written to a `0600` file in a `0700` directory and removed on close or failure. Resolved `env_keys` values never appear in argv, specs, views, or errors.
+- **`claude`:** `permission_policy`, `resume`, `mcp_injection`, and `structured_shot` are `supported` through the `claude-codes` SDK (including `--resume <token>` and `--mcp-config` on `stdio`, `http`, and `sse`) and exercised by deterministic fixture tests in CI. Claude routes tool permission requests: `AllowAll` allows them, `Interactive` asks the approval handler, while `DenyAll` and `Default` deny them with the session permission policy reason. The MCP config JSON is written to a `0600` file in a `0700` directory and removed on close or failure. Resolved `env_keys` values never appear in argv, specs, views, or errors.
 - **`codex`:** `resume` and `mcp_injection` are `supported` through `thread/resume` and per-thread `config.mcp_servers`. The Codex SDK lacks typed HTTP MCP config, so Codex supports `stdio` MCP only and refuses `http` and `sse` with `UNSUPPORTED`. Codex routes approval requests through `ApprovalHandler` under `Interactive`, accepts them under `AllowAll`, and declines or denies them under `Default`; `DenyAll` pins a read-only sandbox when no explicit `SandboxPolicy` is given.
 - **`dsh`:** `resume` is `supported`; `permission_policy` stays `not_implemented` because the DeepSeek Harness SDK lacks an approval API; `mcp_injection` stays `protocol_unsupported` in the SDK JSON-RPC protocol and is refused before spawn. DSH resolves its default model dynamically through `dsh --profile sdk --dump-config`, returns sanitized `PROBE_FAILED` when resolution fails, and supports `model_selection` and model provider overrides.
 - **`omp-rpc` and `omp-structured-shot`:** `resume` and `mcp_injection` are not part of their sealed profile contracts. Direct opens refuse `resume` and MCP on `pure_reasoning` with `INVALID_INPUT` and on unsupported profiles with `UNSUPPORTED` before spawn.
@@ -417,7 +417,6 @@ drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 - ACP stable v1 `UsageUpdate` lacks turn token counts without `unstable_token_usage`.
 - `pi-rpc` lacks a `PureReasoning` 8-step seal (`protocol_unsupported`).
 - The Codex SDK (`codex`) lacks typed HTTP MCP configuration (`stdio` MCP only).
-- `claude` CLI was absent locally; this parity is fixture-verified only.
 - `omp-structured-shot` live evidence covers one host and one `omp 19.8.14` install; multi-host and multi-version confidence is not claimed (see [Verification tiers](#verification-tiers)).
 
 ## Verification tiers
@@ -452,10 +451,10 @@ establish behavior on other hosts, other `omp` versions, or real provider accoun
 Dated installed-host observations exist for `codex`, `dsh`, `opencode`, `kimi`, and
 `pi`. Treat those results as historical until rechecked against current releases.
 
-### Fixture-only
+### SDK-supported (claude-codes)
 
-`claude` is covered by deterministic fixture tests only; the CLI was absent on the
-verification host.
+`claude` is supported through the `claude-codes` SDK (`native_sdk`) and exercised by
+deterministic fixture tests in CI.
 
 ### Unverified community ACP claims (19 hosts)
 
@@ -481,6 +480,8 @@ Register a custom ACP agent explicitly instead of editing the built-in manifest:
 
 - **Rust.** Call `AgentsHub::register_acp_agent(AcpAgentSpec, &ProbeEnv)`. It validates `id`, `program` (a bare name resolved on `PATH` by pure-Rust discovery or a trust-verified absolute path), NUL-free argv, and optional `client_info`, verifies executable trust, and returns an opaque `RuntimeHandle`. The runtime wraps one `ProfileBinding { id: "acp", profiles: [Agentic], transport: Acp { args: spec.argv } }` with no catalog binding. Build the spec with `AcpAgentSpec::new(id, program).with_argv(...).with_client_info(...)`.
 - **Native Shell.** Call `AgentsHub.registerAcpAgent(spec)` with `AcpAgentSpecView { id, program, argv?, clientInfo? }` to receive an opaque `RuntimeView`.
+
+For deterministic tests, pair `register_acp_agent` / `registerAcpAgent` with a tiny stdio ACP JSON-RPC mock script (`initialize`, `session/new`, `session/prompt`, and a `session/update` `agent_message_chunk` update). Full examples live in the [Rust quickstart](quickstart-rust.md#minimal-acp-test-double-mock-acp) and [Native Shell quickstart](quickstart-nshm.md#register-a-custom-acp-agent).
 
 Custom ACP children inherit your caller environment like every other driver child.
 See the [Rust quickstart](quickstart-rust.md) and [Native Shell
