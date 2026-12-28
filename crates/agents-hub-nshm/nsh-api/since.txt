@@ -24,6 +24,7 @@ agents-hub.d.ts: AgentsHub.[Symbol.dispose 0.4.0
 agents-hub.d.ts: AgentsHub.close 0.4.0
 agents-hub.d.ts: AgentsHub.discover 0.4.0
 agents-hub.d.ts: AgentsHub.dispose 0.4.0
+agents-hub.d.ts: AgentsHub.findRuntime 0.5.3
 agents-hub.d.ts: AgentsHub.inspectProfile 0.4.0
 agents-hub.d.ts: AgentsHub.inspectProfileBinding 0.4.0
 agents-hub.d.ts: AgentsHub.listModels 0.4.0
@@ -86,6 +87,7 @@ agents-hub.d.ts: ContractView.model 0.4.0
 agents-hub.d.ts: ContractView.permissionMode 0.4.0
 agents-hub.d.ts: ContractView.persistSession 0.5.1
 agents-hub.d.ts: ContractView.profile 0.4.0
+agents-hub.d.ts: ContractView.reasoningEffort 0.5.3
 agents-hub.d.ts: ContractView.resume 0.4.0
 agents-hub.d.ts: ContractView.sandboxPolicy 0.5.0
 agents-hub.d.ts: ContractView.timeoutMs 0.4.0
@@ -98,6 +100,7 @@ agents-hub.d.ts: DiscoveryFailureReason 0.5.0
 agents-hub.d.ts: DiscoveryFailureView 0.5.0
 agents-hub.d.ts: DiscoveryFailureView.entry 0.5.0
 agents-hub.d.ts: DiscoveryFailureView.reason 0.5.0
+agents-hub.d.ts: DiscoveryFailureView.trustReason 0.5.3
 agents-hub.d.ts: DiscoveryOptionsView 0.4.0
 agents-hub.d.ts: DiscoveryOptionsView.extraDirs 0.4.0
 agents-hub.d.ts: DiscoveryOptionsView.loginShell 0.4.0

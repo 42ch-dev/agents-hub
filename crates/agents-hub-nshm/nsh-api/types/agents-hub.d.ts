@@ -163,6 +163,8 @@ export interface ContractView {
   approvalTimeoutMs?: number | null;
   /** Optional model override for an agentic or structured-shot session. */
   model?: ModelSelectionView | null;
+  /** Optional reasoning effort override without a model selection; mutually exclusive with `model.reasoning_effort`. */
+  reasoningEffort?: string | null;
   /** Optional token identifying a prior session to resume. */
   resume?: string | null;
   /** Opts into a persistent driver session so `resumeToken()` can be reused; agentic sessions only. */
@@ -200,6 +202,8 @@ export interface DiscoveryFailureView {
   entry: string;
   /** Stable sanitized failure reason category. */
   reason: DiscoveryFailureReason;
+  /** Fine-grained sanitized trust failure reason for untrusted entries; absent for probe failures. */
+  trustReason?: TrustFailureReason | null;
 }
 
 /** Options controlling how discovery resolves runtimes. */
@@ -623,6 +627,8 @@ export declare class AgentsHub {
   static refusalTrustReason(error: unknown): TrustFailureReason | null;
   /** Discovers verified runtime handles without exposing host details. */
   discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>;
+  /** Resolves a canonical entry id or alias to a verified runtime without exposing host details. */
+  findRuntime(entry: string, options?: DiscoveryOptionsView | null): Promise<RuntimeView | null>;
   /** Registers a custom ACP agent and returns its opaque runtime view. A bare `program` is resolved by pure-Rust `PATH` discovery before trust checks. */
   registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>;
   /** Returns one unified inspection row for the binding owning `profile`. */
