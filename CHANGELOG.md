@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-28
+
+### Dependencies
+
+- **deps:** Upgrade NSH to 0.11.1 ([#108](https://github.com/42ch-dev/agents-hub/pull/108))
+
+### Documentation
+
+- **readme:** Simplify above-the-fold features and add concept diagram ([#109](https://github.com/42ch-dev/agents-hub/pull/109))
+
 ## [0.5.1] - 2026-12-27
 
 ### Documentation
