@@ -1474,7 +1474,13 @@ async fn find_runtime_resolves_installed_alias_and_ignores_unknown() {
     let fixture = tempfile::tempdir().expect("fixture dir");
     let bin = fixture.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
+    #[cfg(windows)]
+    let executable = bin.join("codex.exe");
+    #[cfg(not(windows))]
     let executable = bin.join("codex");
+    #[cfg(windows)]
+    std::fs::write(&executable, b"stub").expect("codex fixture");
+    #[cfg(not(windows))]
     std::fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("codex fixture");
     #[cfg(unix)]
     {
