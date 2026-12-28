@@ -328,6 +328,8 @@ For the built-in host list and driver capability matrix, see [supported harnesse
 
 Implement `Driver` (`crates/agents-hub/src/contracts.rs`) with the required `id`, `transport`, `declared`, `probe`, and `open` methods, then register it with `AgentsHub::with_drivers(vec![Arc::new(driver)], cwd)` or `hub.register_driver(Arc::new(driver))`. Call `open_bounded(self, options, raw)` inside `open` so shared admission and the single session timeout wrapper apply.
 
+`Driver` is annotated with `#[async_trait]`; in your own crate add `async-trait = "0.1"` and write `async fn` methods. This snippet spells out the boxed-future signatures so it compiles without an extra doc-check dependency.
+
 ```rust,no_run
 use std::sync::Arc;
 use std::time::Duration;
@@ -337,6 +339,8 @@ use agents_hub::{
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile,
     Transport,
 };
+
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 struct EchoDriver;
 
@@ -351,7 +355,7 @@ impl Driver for EchoDriver {
         runtime: &'life1 RuntimeHandle,
         _registry: &'life2 RuntimeRegistry,
         profile: SessionProfile,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ProbeReport, Refused>> + Send + 'async_trait>>
+    ) -> BoxFuture<'async_trait, Result<ProbeReport, Refused>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -379,7 +383,7 @@ impl Driver for EchoDriver {
         _runtime: &'life1 RuntimeHandle,
         _registry: &'life2 RuntimeRegistry,
         options: SessionOptions,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<dyn Session>, Refused>> + Send + 'async_trait>>
+    ) -> BoxFuture<'async_trait, Result<Box<dyn Session>, Refused>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
