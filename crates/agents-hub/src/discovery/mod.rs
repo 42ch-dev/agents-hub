@@ -113,9 +113,7 @@ impl DiscoveryReport {
             .iter()
             .find(|entry| entry.id.trim().to_lowercase() == wanted)
             .or_else(|| manifest.normalize(entry_id))?;
-        self.classify(manifest)
-            .verified_runtime(&entry.id)
-            .cloned()
+        self.classify(manifest).verified_runtime(&entry.id).cloned()
     }
 }
 

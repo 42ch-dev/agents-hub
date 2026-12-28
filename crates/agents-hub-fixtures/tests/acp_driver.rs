@@ -597,9 +597,8 @@ sleep 1
         vec![SessionProfile::Agentic],
         Transport::Acp { args: Vec::new() },
     )];
-    let verified =
-        VerifiedRuntime::verify("slow-cold-start".to_owned(), bindings, None, &script)
-            .expect("verify slow peer");
+    let verified = VerifiedRuntime::verify("slow-cold-start".to_owned(), bindings, None, &script)
+        .expect("verify slow peer");
     let hub = AgentsHub::new().with_cwd(root.path());
     let handle = hub.registry().issue(verified);
     let started = Instant::now();

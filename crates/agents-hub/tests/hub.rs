@@ -1506,8 +1506,20 @@ async fn find_runtime_resolves_installed_alias_and_ignores_unknown() {
         .await
         .expect("find runtime");
     let via_alias = via_alias.expect("alias resolves");
-    assert_eq!(hub.registry().resolve(&via_alias).expect("alias runtime").entry_id, "codex");
-    assert_eq!(hub.registry().resolve(&found).expect("canonical runtime").entry_id, "codex");
+    assert_eq!(
+        hub.registry()
+            .resolve(&via_alias)
+            .expect("alias runtime")
+            .entry_id,
+        "codex"
+    );
+    assert_eq!(
+        hub.registry()
+            .resolve(&found)
+            .expect("canonical runtime")
+            .entry_id,
+        "codex"
+    );
     let unknown = hub
         .find_runtime("ke-never-a-manifest-entry")
         .await
