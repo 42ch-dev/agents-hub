@@ -49,7 +49,7 @@ agents-hub = "<version>"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-以下示例按 id（`"omp"`）查找已验证运行时，通过 `TurnStream` 实时接收并打印文本帧，在关闭时输出回收证明。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。包含人工审批的完整交互示例见 [`crates/agents-hub/examples/stream_and_approve.rs`](crates/agents-hub/examples/stream_and_approve.rs)。
+以下示例按 id（`"omp"`）查找已验证运行时，通过 `TurnStream` 实时接收并打印文本帧，在关闭时输出回收证明。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。包含人工审批的完整交互示例见 [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs)。
 
 ```rust,no_run
 use std::sync::Arc;

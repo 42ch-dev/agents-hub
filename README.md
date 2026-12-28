@@ -49,7 +49,7 @@ agents-hub = "<version>"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-This snippet looks up a verified runtime by id (`"omp"`), streams a live turn through `TurnStream`, prints text frames as they arrive, and closes with a reclaim proof. `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`. For a full interactive example with human approval, see [`crates/agents-hub/examples/stream_and_approve.rs`](crates/agents-hub/examples/stream_and_approve.rs).
+This snippet looks up a verified runtime by id (`"omp"`), streams a live turn through `TurnStream`, prints text frames as they arrive, and closes with a reclaim proof. `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`. For a full interactive example with human approval, see [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs).
 
 ```rust,no_run
 use std::sync::Arc;
