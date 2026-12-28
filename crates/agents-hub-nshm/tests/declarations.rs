@@ -419,6 +419,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "timeoutMs?: number | null;",
                 "approvalTimeoutMs?: number | null;",
                 "model?: ModelSelectionView | null;",
+                "reasoningEffort?: string | null;",
                 "resume?: string | null;",
                 "persistSession?: boolean | null;",
                 "mcpServers?: (McpServerView)[] | null;",

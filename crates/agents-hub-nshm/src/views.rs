@@ -1291,6 +1291,8 @@ pub struct ContractView {
     pub approval_timeout_ms: Option<u64>,
     /// Optional model override for an agentic or structured-shot session.
     pub model: Option<ModelSelectionView>,
+    /// Optional reasoning effort override without a model selection; mutually exclusive with `model.reasoning_effort`.
+    pub reasoning_effort: Option<String>,
     /// Optional token identifying a prior session to resume.
     pub resume: Option<String>,
     /// Opts into a persistent driver session so `resumeToken()` can be reused; agentic sessions only.
@@ -1319,6 +1321,7 @@ impl ContractView {
             timeout_ms: None,
             approval_timeout_ms: None,
             model: None,
+            reasoning_effort: None,
             resume: None,
             persist_session: None,
             mcp_servers: None,
@@ -1375,6 +1378,13 @@ impl ContractView {
     #[must_use]
     pub fn with_model(mut self, model: Option<ModelSelectionView>) -> Self {
         self.model = model;
+        self
+    }
+
+    /// Replaces the optional model-free reasoning effort override.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
+        self.reasoning_effort = reasoning_effort;
         self
     }
 

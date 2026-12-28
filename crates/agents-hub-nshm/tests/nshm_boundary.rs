@@ -2757,6 +2757,7 @@ mod acp_frame_boundary {
         max_turns: Option<u32>,
         env: Vec<(String, String)>,
         model: Option<agents_hub::ModelSelection>,
+        reasoning_effort: Option<String>,
         resume: Option<String>,
         persist_session: bool,
         mcp_servers: Vec<agents_hub::McpServer>,
@@ -2851,6 +2852,7 @@ mod acp_frame_boundary {
                 max_turns: options.max_turns,
                 env: options.env.clone(),
                 model: options.model.clone(),
+                reasoning_effort: options.reasoning_effort.clone(),
                 resume: options.resume.clone(),
                 persist_session: options.persist_session,
                 mcp_servers: options.mcp_servers.clone(),
@@ -3401,6 +3403,52 @@ mod acp_frame_boundary {
             "kernel options debug leaked env value"
         );
         Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn open_session_forwards_model_free_reasoning_effort() {
+        let parsed: ContractView = nsh_core::element::from_json(&json!({
+            "profile": "agentic",
+            "reasoningEffort": "high"
+        }))
+        .expect("model-free reasoning effort parses");
+        assert_eq!(parsed.reasoning_effort.as_deref(), Some("high"));
+        let (instance, runtime, _directory, capture) = frame_hub_with(Vec::new(), None).await;
+        let contract = ContractView::new(SessionProfileView::Agentic)
+            .with_reasoning_effort(Some("high".to_owned()));
+        let session = AgentsHub::open_session(instance.clone(), runtime, contract)
+            .await
+            .expect("open session with model-free reasoning effort");
+        let session = Instance::new(session);
+        let options = capture
+            .options
+            .lock()
+            .expect("options")
+            .take()
+            .expect("captured options");
+        assert_eq!(options.reasoning_effort.as_deref(), Some("high"));
+        assert!(options.model.is_none(), "model must stay unset");
+        Session::close(session).await.expect("close session");
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn open_session_refuses_conflicting_reasoning_effort() {
+        use agents_hub_nshm::ModelSelectionView;
+
+        let (instance, runtime, _directory, _capture) = frame_hub_with(Vec::new(), None).await;
+        let contract = ContractView::new(SessionProfileView::Agentic)
+            .with_reasoning_effort(Some("high".to_owned()))
+            .with_model(Some(
+                ModelSelectionView::new("model-1".to_owned())
+                    .with_reasoning_effort(Some("low".to_owned())),
+            ));
+        let error = match AgentsHub::open_session(instance.clone(), runtime, contract).await {
+            Ok(_) => panic!("conflicting reasoning effort must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
         AgentsHub::close(instance).await.expect("close hub");
     }
 

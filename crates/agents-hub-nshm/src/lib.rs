@@ -763,6 +763,7 @@ async fn open_core_session(
         .map(|servers| servers.into_iter().map(Into::into).collect())
         .unwrap_or_default();
     let model = contract.model.map(Into::into);
+    let reasoning_effort = contract.reasoning_effort;
     let binding = contract.binding;
     let sandbox_policy = contract
         .sandbox_policy
@@ -786,6 +787,7 @@ async fn open_core_session(
                 .with_env(env)
                 .with_timeout(kernel_timeout)
                 .with_model(model)
+                .with_reasoning_effort(reasoning_effort)
                 .with_resume(resume)
                 .with_persist_session(persist_session)
                 .with_mcp_servers(mcp_servers)
@@ -1857,6 +1859,7 @@ mod tests {
             cwd: None,
             timeout_ms: None,
             model: None,
+            reasoning_effort: None,
             resume: None,
             mcp_servers: None,
             sandbox_policy: None,
