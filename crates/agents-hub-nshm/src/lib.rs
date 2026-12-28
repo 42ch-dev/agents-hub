@@ -307,29 +307,23 @@ impl AgentsHub {
             if runtime_entries.contains(&entry.id) {
                 continue;
             }
-            match discovered {
-                Discovered::UntrustedFile(detail) => {
+            match &discovered {
+                Discovered::UntrustedFile(_) => {
                     view.untrusted.push(entry.id.clone());
-                    view.untrusted_reasons.push(DiscoveryFailureView {
-                        entry: entry.id.clone(),
-                        reason: crate::views::untrusted_failure_reason(&detail),
-                    });
+                    view.untrusted_reasons
+                        .push(crate::views::discovery_failure_view(&entry.id, &discovered));
                 }
-                Discovered::ProbeFailed(detail) => {
+                Discovered::ProbeFailed(_) => {
                     view.probe_failed.push(entry.id.clone());
-                    view.probe_failed_reasons.push(DiscoveryFailureView {
-                        entry: entry.id.clone(),
-                        reason: crate::views::probe_failed_reason(&detail),
-                    });
+                    view.probe_failed_reasons
+                        .push(crate::views::discovery_failure_view(&entry.id, &discovered));
                 }
                 Discovered::NotInstalled => view.not_installed.push(entry.id.clone()),
                 Discovered::Verified(_) => {}
                 _ => {
                     view.probe_failed.push(entry.id.clone());
-                    view.probe_failed_reasons.push(DiscoveryFailureView {
-                        entry: entry.id.clone(),
-                        reason: DiscoveryFailureReason::ProbeFailed,
-                    });
+                    view.probe_failed_reasons
+                        .push(crate::views::discovery_failure_view(&entry.id, &discovered));
                 }
             }
         }

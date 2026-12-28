@@ -824,10 +824,21 @@ async fn discover_reports_sanitized_untrusted_reasons_without_host_paths() {
         .find(|failure| failure.entry == "hermes")
         .expect("hermes untrusted reason");
     assert_eq!(failure.reason, DiscoveryFailureReason::UntrustedExecutable);
+    assert_eq!(
+        failure.trust_reason,
+        Some(agents_hub_nshm::TrustFailureReason::WorldWritable)
+    );
     assert_eq!(discovery.untrusted_reasons.len(), discovery.untrusted.len());
     assert_eq!(
         discovery.probe_failed_reasons.len(),
         discovery.probe_failed.len()
+    );
+    assert!(
+        discovery
+            .probe_failed_reasons
+            .iter()
+            .all(|failure| failure.trust_reason.is_none()),
+        "probe failures must not carry a trust reason"
     );
     let json = nsh_core::element::to_json(&discovery).expect("serialize discovery view");
     let encoded = json.to_string();
@@ -844,6 +855,10 @@ async fn discover_reports_sanitized_untrusted_reasons_without_host_paths() {
         encoded.contains("\"reason\":\"untrusted_executable\""),
         "missing sanitized reason category: {encoded}"
     );
+    assert!(
+        encoded.contains("\"trustReason\":\"world_writable\""),
+        "missing fine-grained trust reason: {encoded}"
+    );
     for failure in discovery
         .untrusted_reasons
         .iter()
@@ -858,7 +873,8 @@ async fn discover_reports_sanitized_untrusted_reasons_without_host_paths() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn find_runtime_resolves_canonical_alias_and_returns_none_for_unknown_uninstalled_untrusted() {
+async fn find_runtime_resolves_canonical_alias_and_returns_none_for_unknown_uninstalled_untrusted()
+{
     use agents_hub_nshm::DiscoveryOptionsView;
     use std::os::unix::fs::PermissionsExt;
 
@@ -881,18 +897,30 @@ async fn find_runtime_resolves_canonical_alias_and_returns_none_for_unknown_unin
     let options =
         DiscoveryOptionsView::new().with_extra_dirs(vec![dir.path().display().to_string()]);
 
-    let canonical = AgentsHub::find_runtime(instance.clone(), "codex".to_owned(), Some(options.clone()))
-        .await
-        .expect("find canonical")
-        .expect("codex runtime");
+    let canonical =
+        AgentsHub::find_runtime(instance.clone(), "codex".to_owned(), Some(options.clone()))
+            .await
+            .expect("find canonical")
+            .expect("codex runtime");
     assert_eq!(canonical.entry, "codex");
-    assert!(canonical.handle.starts_with("rt_"), "unexpected handle {}", canonical.handle);
-    assert!(!canonical.handle.contains('/'), "handle leaked a path: {}", canonical.handle);
+    assert!(
+        canonical.handle.starts_with("rt_"),
+        "unexpected handle {}",
+        canonical.handle
+    );
+    assert!(
+        !canonical.handle.contains('/'),
+        "handle leaked a path: {}",
+        canonical.handle
+    );
     let wire = nsh_core::element::to_json(&canonical)
         .expect("serialize runtime")
         .to_string();
     let host = dir.path().display().to_string();
-    assert!(!wire.contains(&host), "runtime view leaked host path: {wire}");
+    assert!(
+        !wire.contains(&host),
+        "runtime view leaked host path: {wire}"
+    );
 
     let via_alias = AgentsHub::find_runtime(
         instance.clone(),
@@ -1001,8 +1029,7 @@ async fn dev_agents_hub_find_runtime_delegates_and_never_returns_missing_latency
     let dir = tempfile::tempdir().expect("tempdir");
     let host = dir.path().join("host");
     std::fs::write(&host, b"host").expect("write host");
-    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod host");
+    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).expect("chmod host");
     let hub = Instance::new(
         DevAgentsHub::open_with_host_executable(None, host, None)
             .await
@@ -1016,13 +1043,10 @@ async fn dev_agents_hub_find_runtime_delegates_and_never_returns_missing_latency
     assert_eq!(scripted.entry, "fixture-scripted");
     assert!(scripted.handle.starts_with("rt_"));
 
-    let missing = DevAgentsHub::find_runtime(
-        hub.clone(),
-        "fixture-latency-process".to_owned(),
-        None,
-    )
-    .await
-    .expect("find missing latency");
+    let missing =
+        DevAgentsHub::find_runtime(hub.clone(), "fixture-latency-process".to_owned(), None)
+            .await
+            .expect("find missing latency");
     assert!(missing.is_none());
 
     let unknown = DevAgentsHub::find_runtime(hub.clone(), "never-a-runtime".to_owned(), None)

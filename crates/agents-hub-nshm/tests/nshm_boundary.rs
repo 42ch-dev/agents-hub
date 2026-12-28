@@ -747,11 +747,30 @@ fn discovery_failure_reasons_serialize_as_stable_categories() {
         }))
         .expect("failure view");
         assert_eq!(view.reason, reason);
+        assert_eq!(view.trust_reason, None);
         assert_eq!(
             to_json(&view),
-            serde_json::json!({"entry": "tool", "reason": wire})
+            serde_json::json!({"entry": "tool", "reason": wire, "trustReason": null})
         );
     }
+    use agents_hub_nshm::TrustFailureReason;
+    let parsed: DiscoveryFailureView = nsh_core::element::from_json(&serde_json::json!({
+        "entry": "tool",
+        "reason": "untrusted_executable",
+        "trustReason": "world_writable"
+    }))
+    .expect("failure view with trust reason");
+    assert_eq!(parsed.trust_reason, Some(TrustFailureReason::WorldWritable));
+    let built = parsed.with_trust_reason(Some(TrustFailureReason::EmptyShebang));
+    assert_eq!(built.trust_reason, Some(TrustFailureReason::EmptyShebang));
+    assert_eq!(
+        to_json(&built),
+        serde_json::json!({
+            "entry": "tool",
+            "reason": "untrusted_executable",
+            "trustReason": "empty_shebang"
+        })
+    );
 }
 
 #[tokio::test]

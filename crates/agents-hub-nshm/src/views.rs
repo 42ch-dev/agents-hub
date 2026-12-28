@@ -1,5 +1,6 @@
 //! Opaque runtime, capability, discovery and refusal views for Native Shell.
 
+use agents_hub::discovery::Discovered as CoreDiscovered;
 use agents_hub::{
     AbortObservation as CoreAbortObservation, AcpAgentSpec, Adaptation,
     AdaptationReason as CoreAdaptationReason, AdaptationStatus as CoreAdaptationStatus,
@@ -657,6 +658,17 @@ pub struct DiscoveryFailureView {
     pub entry: String,
     /// Stable sanitized failure reason category.
     pub reason: DiscoveryFailureReason,
+    /// Fine-grained sanitized trust failure reason for untrusted entries; absent for probe failures.
+    pub trust_reason: Option<TrustFailureReason>,
+}
+
+impl DiscoveryFailureView {
+    /// Replaces the optional fine-grained trust failure reason.
+    #[must_use]
+    pub fn with_trust_reason(mut self, trust_reason: Option<TrustFailureReason>) -> Self {
+        self.trust_reason = trust_reason;
+        self
+    }
 }
 
 /// Maps a kernel untrusted-file detail string to a stable category without echoing it.
@@ -683,6 +695,33 @@ pub(crate) fn probe_failed_reason(detail: &str) -> DiscoveryFailureReason {
         DiscoveryFailureReason::ProbeSpawnFailed
     } else {
         DiscoveryFailureReason::ProbeFailed
+    }
+}
+
+/// Projects one kernel discovery verdict into a sanitized failure view without echoing details.
+#[must_use]
+pub(crate) fn discovery_failure_view(
+    entry: &str,
+    discovered: &CoreDiscovered,
+) -> DiscoveryFailureView {
+    match discovered {
+        CoreDiscovered::UntrustedFile(detail) => DiscoveryFailureView {
+            entry: entry.to_owned(),
+            reason: untrusted_failure_reason(detail),
+            trust_reason: discovered
+                .trust_failure_reason()
+                .and_then(|reason| TrustFailureReason::parse(reason.as_str())),
+        },
+        CoreDiscovered::ProbeFailed(detail) => DiscoveryFailureView {
+            entry: entry.to_owned(),
+            reason: probe_failed_reason(detail),
+            trust_reason: None,
+        },
+        _ => DiscoveryFailureView {
+            entry: entry.to_owned(),
+            reason: DiscoveryFailureReason::ProbeFailed,
+            trust_reason: None,
+        },
     }
 }
 
@@ -2839,6 +2878,60 @@ mod tests {
         ] {
             assert_eq!(probe_failed_reason(detail), expected, "{detail}");
         }
+    }
+
+    #[test]
+    fn discovery_failure_view_maps_all_sixteen_trust_reasons_path_free() {
+        for literal in [
+            "unreadable",
+            "not_regular_file",
+            "not_executable",
+            "world_writable",
+            "foreign_owner",
+            "identity_unobservable",
+            "identity_changed",
+            "shebang_chain_too_deep",
+            "shebang_line_too_long",
+            "shebang_not_utf8",
+            "empty_shebang",
+            "shebang_not_absolute",
+            "dacl_unreadable",
+            "untrusted_dacl",
+            "untrusted_owner",
+            "unsupported_platform",
+        ] {
+            let expected = TrustFailureReason::parse(literal).expect("known trust reason");
+            let view =
+                discovery_failure_view("tool", &CoreDiscovered::UntrustedFile(literal.to_owned()));
+            assert_eq!(view.reason, DiscoveryFailureReason::UntrustedExecutable);
+            assert_eq!(view.trust_reason, Some(expected), "{literal}");
+            let wire = nsh_core::element::to_json(&view)
+                .expect("serialize failure")
+                .to_string();
+            assert!(
+                wire.contains(&format!("\"trustReason\":\"{literal}\"")),
+                "missing trust reason literal {literal}: {wire}"
+            );
+            assert!(!wire.contains('/'), "reason leaked a path: {wire}");
+        }
+        let probe = discovery_failure_view(
+            "tool",
+            &CoreDiscovered::ProbeFailed("/private/bin/tool timed out".to_owned()),
+        );
+        assert_eq!(probe.reason, DiscoveryFailureReason::ProbeTimeout);
+        assert_eq!(probe.trust_reason, None);
+        let leaked_detail = discovery_failure_view(
+            "tool",
+            &CoreDiscovered::UntrustedFile("/private/bin/tool".to_owned()),
+        );
+        assert_eq!(
+            leaked_detail.reason,
+            DiscoveryFailureReason::UntrustedExecutable
+        );
+        assert_eq!(leaked_detail.trust_reason, None);
+        let fallback = discovery_failure_view("tool", &CoreDiscovered::NotInstalled);
+        assert_eq!(fallback.reason, DiscoveryFailureReason::ProbeFailed);
+        assert_eq!(fallback.trust_reason, None);
     }
 
     #[test]
