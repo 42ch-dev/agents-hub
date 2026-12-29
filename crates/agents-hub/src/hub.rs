@@ -378,6 +378,9 @@ impl AgentsHub {
                 entries: vec![Entry {
                     id: spec.id.clone(),
                     display_name: None,
+                    homepage: None,
+                    login_hint: None,
+                    install_hint: None,
                     command: Some(spec.program.clone()),
                     aliases: Vec::new(),
                     bindings: bindings.clone(),
@@ -2382,6 +2385,9 @@ mod tests {
         let entry = Entry {
             id: "omp".to_owned(),
             display_name: None,
+            homepage: None,
+            login_hint: None,
+            install_hint: None,
             command: Some("omp".to_owned()),
             aliases: Vec::new(),
             bindings: vec![ProfileBinding {

@@ -31,6 +31,15 @@ pub struct Entry {
     /// Human-readable name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Official project homepage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    /// Short hint for authenticating the harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+    /// Short hint for installing the harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
     /// Executable name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -540,6 +549,9 @@ impl Entry {
         Self {
             id,
             display_name,
+            homepage: None,
+            login_hint: None,
+            install_hint: None,
             command,
             aliases,
             bindings,
@@ -558,6 +570,27 @@ impl Entry {
     #[must_use]
     pub fn with_display_name(mut self, display_name: Option<String>) -> Self {
         self.display_name = display_name;
+        self
+    }
+
+    /// Replaces the official project homepage.
+    #[must_use]
+    pub fn with_homepage(mut self, homepage: Option<String>) -> Self {
+        self.homepage = homepage;
+        self
+    }
+
+    /// Replaces the authentication hint.
+    #[must_use]
+    pub fn with_login_hint(mut self, login_hint: Option<String>) -> Self {
+        self.login_hint = login_hint;
+        self
+    }
+
+    /// Replaces the installation hint.
+    #[must_use]
+    pub fn with_install_hint(mut self, install_hint: Option<String>) -> Self {
+        self.install_hint = install_hint;
         self
     }
 
@@ -611,6 +644,15 @@ impl Entry {
                 .display_name
                 .clone()
                 .or_else(|| self.display_name.clone()),
+            homepage: override_.homepage.clone().or_else(|| self.homepage.clone()),
+            login_hint: override_
+                .login_hint
+                .clone()
+                .or_else(|| self.login_hint.clone()),
+            install_hint: override_
+                .install_hint
+                .clone()
+                .or_else(|| self.install_hint.clone()),
             command: override_.command.clone().or_else(|| self.command.clone()),
             aliases: if override_.aliases.is_empty() {
                 self.aliases.clone()

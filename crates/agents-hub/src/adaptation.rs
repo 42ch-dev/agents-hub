@@ -615,6 +615,9 @@ mod tests {
             entries: vec![Entry {
                 id: "tool".to_owned(),
                 display_name: None,
+                homepage: None,
+                login_hint: None,
+                install_hint: None,
                 command: Some("tool".to_owned()),
                 aliases: vec!["tool-alias".to_owned()],
                 bindings: vec![ProfileBinding {
@@ -727,6 +730,9 @@ mod tests {
         Entry {
             id: "omp".to_owned(),
             display_name: None,
+            homepage: None,
+            login_hint: None,
+            install_hint: None,
             command: Some("omp".to_owned()),
             aliases: Vec::new(),
             bindings: vec![
@@ -942,6 +948,9 @@ mod tests {
         Entry {
             id: "host".to_owned(),
             display_name: None,
+            homepage: None,
+            login_hint: None,
+            install_hint: None,
             command: Some("host".to_owned()),
             aliases: Vec::new(),
             bindings: vec![ProfileBinding {
