@@ -91,7 +91,7 @@ refuses extras with `UNSUPPORTED`.
 ### `omp` bindings and limits
 
 - The `omp` host declares three bindings: `acp` for `agentic`, `omp-rpc` over `rpc` for `pure_reasoning`, and `omp-headless` over `headless` for `structured_shot`. Its host catalog is `omp_rpc_available_models` on the `pure_reasoning` binding. Discovery verifies `omp` once and returns one runtime handle serving all three bindings.
-- `omp-structured-shot` admits only `structured_shot` and supports `--model` selection with a no-fallback overlay and multi-`agent_end` retry recovery. Its code-level `output_schema` support is `Supported`, backed by the single-host, single-version `omp 19.8.14` verification recorded under [Verification tiers](#verification-tiers).
+- `omp-structured-shot` admits only `structured_shot` and supports `--model` selection with a no-fallback overlay and multi-`agent_end` retry recovery. Its code-level `output_schema` support is `Supported`, backed by the dated `2026-12-29` single-local-host evidence across the installed mainstream CLIs (`omp 19.8.15` `structured_shot` Tier-1 pass plus the dedicated real-`omp` scripted loopback matrix pass) recorded under [Verification tiers](#verification-tiers).
 - Each `omp-structured-shot` turn spawns a fresh `omp --mode json` process. It uses the ambient host `HOME`, strict schema output, a private `0700` `TurnGuard` directory holding only `0600` `schema.json` and `0600` `overlay.yml` plus the probe `cwd`, and a no-fallback config overlay. Only an outer `result.details.status` of `"success"` with terminal `details.data` completes a turn. That data is returned verbatim. It reports `supports_session_env() == true` and applies `SessionOptions.env` (`ContractView.env`) as an overlay on the inherited caller environment for each fresh process; values are redacted from `Debug` and never cross views or refusals.
 - Missing or non-terminal data, `aborted`, malformed status, `isError: true`, and exit `4` without a valid yield map to sanitized `PROTOCOL_ERROR` refusals. Exit `2` maps to `INVALID_INPUT`, and exits `1`, `3`, and `4` map to `PROTOCOL_ERROR`. The prompt goes only to stdin, and stderr is sanitized.
 - `omp --mode acp` completes a promptless ACP v1 `initialize` handshake with `loadSession` and HTTP and SSE MCP capabilities. ACP v1 has no stable model listing, so this binding exposes no model catalog.
@@ -417,7 +417,7 @@ drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 - ACP stable v1 `UsageUpdate` lacks turn token counts without `unstable_token_usage`.
 - `pi-rpc` lacks a `PureReasoning` 8-step seal (`protocol_unsupported`).
 - The Codex SDK (`codex`) lacks typed HTTP MCP configuration (`stdio` MCP only).
-- `omp-structured-shot` live evidence covers one host and one `omp 19.8.14` install; multi-host and multi-version confidence is not claimed (see [Verification tiers](#verification-tiers)).
+- `omp-structured-shot` live evidence is dated `2026-12-29` on one local host (`omp 19.8.15` `structured_shot` Tier-1 pass plus the dedicated real-`omp` scripted loopback matrix pass); multi-host and multi-version confidence is not claimed (see [Verification tiers](#verification-tiers)).
 
 ## Verification tiers
 
@@ -435,7 +435,16 @@ Nine installed non-`claude` hosts were exercised on one local macOS `26.6.2` arm
 on `2026-12-29`. Every installed host passed discovery/trust and Tier-1, returned a
 `list_models` catalog with zero dropped entries and no leaked values, and reclaimed
 cleanly (`survivors=0`). Conformance Tier-2 is implemented only for `omp`, `codex`, and
-`opencode`; the other hosts are Tier-2 N/A rather than failed.
+`opencode`; the other hosts are Tier-2 N/A rather than failed. Across all 26 manifest
+hosts the tiers add up as:
+
+- **3 Live-verified Tier-2:** `codex`, `opencode`, `omp`
+- **6 Live-verified Tier-1 + `list_models`:** `kimi`, `pi`, `dsh`, `cursor-agent`,
+  `qodercli`, `agy`
+- **1 SDK-supported (`claude-codes`):** `claude`
+- **16 Unverified community ACP claims:** `hermes`, `devin`, `grok`, `qwen`,
+  `copilot`, `amp`, `kiro-cli`, `kilo`, `vibe-acp`, `codebuddy`, `goose`, `gemini`,
+  `mastracode`, `muse`, `command-code`, `prime-agent`
 
 | Host | Version | Bindings | Tier-1 | Tier-2 | `list_models` | Reclaim |
 |---|---|---|---|---|---|---|
@@ -485,11 +494,11 @@ deterministic fixture tests in CI.
 ### Unverified community ACP claims (16 hosts)
 
 16 community-maintained ACP hosts are manifest declarations with no dated live
-verification on the verification host (examples include `hermes`, `devin`, `grok`,
-`qwen`, `copilot`, `goose`, `gemini`, `kiro-cli`, `kilo`, and `vibe-acp`). Risk
-notes: `qwen --experimental-skills` relies on an upstream experimental flag; `grok`
-uses `agent stdio`; `agy` uses `--process-per-session`; ACP peers differ in
-`loadSession`/resume and HTTP/SSE MCP advertisement, and ACP v1 has no stable model
+verification on the verification host: `hermes`, `devin`, `grok`, `qwen`, `copilot`,
+`amp`, `kiro-cli`, `kilo`, `vibe-acp`, `codebuddy`, `goose`, `gemini`, `mastracode`,
+`muse`, `command-code`, and `prime-agent`. Risk notes: `qwen --experimental-skills`
+relies on an upstream experimental flag; `grok` uses `agent stdio`; ACP peers differ
+in `loadSession`/resume and HTTP/SSE MCP advertisement, and ACP v1 has no stable model
 listing.
 
 Support labels are distinct from verification tiers: **Supported** means implemented

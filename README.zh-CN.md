@@ -171,9 +171,10 @@ try {
 
 | 层级 | 宿主 | 状态 |
 |---|---|---|
-| 实机验证（单一本地宿主，2026-12-29） | `codex 0.180.0`、`opencode 2.6.6`、`kimi 2.7.2`、`pi 1.10.0`、`dsh 0.4.0-rc.1`（两个绑定）、`cursor-agent 2026.11.22-e9042b2`、`qodercli 1.1.103`、`agy 1.6.5`、`omp 19.8.15`（三个绑定） | 所列宿主与绑定的发现/信任、Tier-1、`list_models` 与干净回收均通过；Tier-2 在 `codex`、`opencode` 与 `omp`（`acp`）上通过，其余宿主在一致性套件中为 Tier-2 N/A。 |
-| SDK 支持（`claude-codes`） | `claude` | 通过 `claude-codes` SDK（`native_sdk`）支持（`permission_policy`、`structured_shot`、`StreamEvent` 增量流式输出、结构化认证拒绝），并由 CI 中的确定性 fixture 测试覆盖。 |
-| 未实机验证的社区 ACP 声明 | 16 个宿主 | 未经真实二进制验证；`qwen --experimental-skills` 等风险提示见[社区 ACP 说明](docs/supported-harnesses.md#unverified-community-acp-claims-16-hosts)。 |
+| 实机验证 Tier-2（单一本地宿主，2026-12-29） | 3 个宿主：`codex 0.180.0`、`opencode 2.6.6`、`omp 19.8.15`（全部绑定） | `codex`、`opencode` 与 `omp`（`acp`）的发现/信任、Tier-1、`list_models`、干净回收与一致性 Tier-2 均通过。 |
+| 实机验证 Tier-1 + `list_models`（单一本地宿主，2026-12-29） | 6 个宿主：`kimi 2.7.2`、`pi 1.10.0`、`dsh 0.4.0-rc.1`（两个绑定）、`cursor-agent 2026.11.22-e9042b2`、`qodercli 1.1.103`、`agy 1.6.5` | 发现/信任、Tier-1、`list_models` 与干净回收均通过；Tier-2 在一致性套件中为 N/A。 |
+| SDK 支持（`claude-codes`） | 1 个宿主：`claude` | 通过 `claude-codes` SDK（`native_sdk`）支持（`permission_policy`、`structured_shot`、`StreamEvent` 增量流式输出、结构化认证拒绝），并由 CI 中的确定性 fixture 测试覆盖。 |
+| 未实机验证的社区 ACP 声明 | 16 个宿主：`hermes`、`devin`、`grok`、`qwen`、`copilot`、`amp`、`kiro-cli`、`kilo`、`vibe-acp`、`codebuddy`、`goose`、`gemini`、`mastracode`、`muse`、`command-code`、`prime-agent` | 未经真实二进制验证；`qwen --experimental-skills` 等风险提示见[社区 ACP 说明](docs/supported-harnesses.md#unverified-community-acp-claims-16-hosts)。 |
 
 > [!NOTE]
 > CI 仅执行确定性 fixture 测试，不运行真实 harness 二进制。

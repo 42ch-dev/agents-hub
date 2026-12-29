@@ -400,12 +400,14 @@ signal to handle remaining descendants rather than a successful cleanup.
 
 ## Verification tiers and limitations
 
-Verification evidence is tiered in [supported harnesses](supported-harnesses.md#verification-tiers):
-live-verified on one local host on `2026-12-29` for the installed mainstream CLIs
-(`codex`, `opencode`, `kimi`, `pi`, `dsh` on both bindings, `cursor-agent`,
-`qodercli`, `agy`, and `omp` on all three bindings), SDK-supported (`claude-codes`)
-for `claude`. The remaining 16 hosts are unverified community ACP claims. The live
-evidence covers discovery/trust, Tier-1, `list_models`, and clean reclaim for every
+Verification evidence is tiered in [supported harnesses](supported-harnesses.md#verification-tiers)
+for all 26 manifest hosts: **3 Live-verified Tier-2** (`codex`, `opencode`, `omp`),
+**6 Live-verified Tier-1 + `list_models`** (`kimi`, `pi`, `dsh`, `cursor-agent`,
+`qodercli`, `agy`), **1 SDK-supported (`claude-codes`)** (`claude`), and
+**16 Unverified community ACP claims** (`hermes`, `devin`, `grok`, `qwen`, `copilot`,
+`amp`, `kiro-cli`, `kilo`, `vibe-acp`, `codebuddy`, `goose`, `gemini`, `mastracode`,
+`muse`, `command-code`, `prime-agent`). The dated `2026-12-29` live evidence is single local
+host; it covers discovery/trust, Tier-1, `list_models`, and clean reclaim for every
 listed host and binding; conformance Tier-2 is implemented only for `omp`, `codex`,
 and `opencode`. Absent binaries, dry-run rows, and `unsupported` results never count
 as passes; CI does not execute real harness binaries. Dated installed-host records

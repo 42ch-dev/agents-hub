@@ -171,9 +171,10 @@ Verification evidence is tracked separately from code-level capability support i
 
 | Tier | Hosts | Status |
 |---|---|---|
-| Live-verified (single local host, 2026-12-29) | `codex 0.180.0`, `opencode 2.6.6`, `kimi 2.7.2`, `pi 1.10.0`, `dsh 0.4.0-rc.1` (both bindings), `cursor-agent 2026.11.22-e9042b2`, `qodercli 1.1.103`, `agy 1.6.5`, `omp 19.8.15` (all three bindings) | Discovery/trust, Tier-1, `list_models`, and clean reclaim pass for every listed host and binding. Tier-2 passes for `codex`, `opencode`, and `omp` (`acp`); other hosts are Tier-2 N/A in the conformance suite. |
-| SDK-supported (`claude-codes`) | `claude` | Supported through the `claude-codes` SDK (`native_sdk`; `permission_policy`, `structured_shot`, `StreamEvent` partial streaming, structured auth refusal), exercised by deterministic fixture tests in CI. |
-| Unverified community ACP claims | 16 hosts | Unverified against real binaries; risk notes such as `qwen --experimental-skills` are documented under [community ACP claims](docs/supported-harnesses.md#unverified-community-acp-claims-16-hosts). |
+| Live-verified Tier-2 (single local host, 2026-12-29) | 3 hosts: `codex 0.180.0`, `opencode 2.6.6`, `omp 19.8.15` (all bindings) | Discovery/trust, Tier-1, `list_models`, clean reclaim, and conformance Tier-2 pass for `codex`, `opencode`, and `omp` (`acp`). |
+| Live-verified Tier-1 + `list_models` (single local host, 2026-12-29) | 6 hosts: `kimi 2.7.2`, `pi 1.10.0`, `dsh 0.4.0-rc.1` (both bindings), `cursor-agent 2026.11.22-e9042b2`, `qodercli 1.1.103`, `agy 1.6.5` | Discovery/trust, Tier-1, `list_models`, and clean reclaim pass; Tier-2 is N/A in the conformance suite. |
+| SDK-supported (`claude-codes`) | 1 host: `claude` | Supported through the `claude-codes` SDK (`native_sdk`; `permission_policy`, `structured_shot`, `StreamEvent` partial streaming, structured auth refusal), exercised by deterministic fixture tests in CI. |
+| Unverified community ACP claims | 16 hosts: `hermes`, `devin`, `grok`, `qwen`, `copilot`, `amp`, `kiro-cli`, `kilo`, `vibe-acp`, `codebuddy`, `goose`, `gemini`, `mastracode`, `muse`, `command-code`, `prime-agent` | Unverified against real binaries; risk notes such as `qwen --experimental-skills` are documented under [community ACP claims](docs/supported-harnesses.md#unverified-community-acp-claims-16-hosts). |
 
 > [!NOTE]
 > CI executes deterministic fixture tests only and does not run real harness binaries.
