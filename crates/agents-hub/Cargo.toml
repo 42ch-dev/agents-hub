@@ -28,6 +28,7 @@ tokio-util = { version = "0.7", features = ["compat"], optional = true }
 claude-codes = { version = "2.1.357", default-features = false, features = ["async-client"], optional = true }
 codex-codes = { version = "0.169", default-features = false, features = ["async-client"], optional = true }
 deepseek-harness-sdk = { version = "0.2.6", default-features = false, optional = true }
+tracing = { version = "0.1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
@@ -46,6 +47,7 @@ omp-rpc = []
 omp-structured-shot = []
 pi-rpc = []
 all-drivers = ["acp", "claude", "codex", "dsh", "omp-rpc", "omp-structured-shot", "pi-rpc"]
+tracing = ["dep:tracing"]
 
 [dev-dependencies]
 tempfile.workspace = true

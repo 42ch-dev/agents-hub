@@ -182,8 +182,24 @@ impl AgentsHub {
     /// # Errors
     /// Returns `INTERNAL` when the built-in manifest is invalid.
     pub async fn discover(&self, env: &ProbeEnv) -> Result<DiscoveryReport, Refused> {
-        let manifest = self.manifest()?;
-        Ok(Discovery::run(&manifest, env, &self.registry).await)
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
+        let result = match self.manifest() {
+            Ok(manifest) => Ok(Discovery::run(&manifest, env, &self.registry).await),
+            Err(error) => Err(error),
+        };
+        #[cfg(feature = "tracing")]
+        crate::trace_events::emit(
+            "discover",
+            None,
+            None,
+            None,
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            None,
+        );
+        result
     }
 
     /// Runs discovery with the current process `ProbeEnv::current()`.
@@ -202,9 +218,27 @@ impl AgentsHub {
         &self,
         options: DiscoveryOptions,
     ) -> Result<DiscoveryReport, Refused> {
-        let manifest = self.manifest()?;
-        let env = ProbeEnv::current();
-        Ok(Discovery::run_with_options(&manifest, &env, &self.registry, &options).await)
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
+        let result = match self.manifest() {
+            Ok(manifest) => {
+                let env = ProbeEnv::current();
+                Ok(Discovery::run_with_options(&manifest, &env, &self.registry, &options).await)
+            }
+            Err(error) => Err(error),
+        };
+        #[cfg(feature = "tracing")]
+        crate::trace_events::emit(
+            "discover",
+            None,
+            None,
+            None,
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            None,
+        );
+        result
     }
 
     /// Runs discovery and returns merged, deduplicated classification buckets.
@@ -215,9 +249,27 @@ impl AgentsHub {
         &self,
         env: &ProbeEnv,
     ) -> Result<DiscoveryClassification, Refused> {
-        let manifest = self.manifest()?;
-        let report = Discovery::run(&manifest, env, &self.registry).await;
-        Ok(report.classify(&manifest))
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
+        let result = match self.manifest() {
+            Ok(manifest) => {
+                let report = Discovery::run(&manifest, env, &self.registry).await;
+                Ok(report.classify(&manifest))
+            }
+            Err(error) => Err(error),
+        };
+        #[cfg(feature = "tracing")]
+        crate::trace_events::emit(
+            "discover",
+            None,
+            None,
+            None,
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            None,
+        );
+        result
     }
 
     /// Resolves a canonical entry id or alias to a verified runtime handle using default options.
@@ -238,10 +290,37 @@ impl AgentsHub {
         entry_id: &str,
         options: DiscoveryOptions,
     ) -> Result<Option<RuntimeHandle>, Refused> {
-        let manifest = self.manifest()?;
-        let env = ProbeEnv::current();
-        let report = Discovery::run_with_options(&manifest, &env, &self.registry, &options).await;
-        Ok(report.verified(&manifest, entry_id))
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
+        let result = match self.manifest() {
+            Ok(manifest) => {
+                let env = ProbeEnv::current();
+                let report =
+                    Discovery::run_with_options(&manifest, &env, &self.registry, &options).await;
+                Ok(report.verified(&manifest, entry_id))
+            }
+            Err(error) => Err(error),
+        };
+        #[cfg(feature = "tracing")]
+        crate::trace_events::emit(
+            "discover",
+            Some(entry_id),
+            None,
+            None,
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            None,
+        );
+        result
+    }
+
+    #[cfg(feature = "tracing")]
+    fn entry_id_for(&self, runtime: &RuntimeHandle) -> Option<String> {
+        self.registry
+            .resolve(runtime)
+            .ok()
+            .map(|verified| verified.entry_id.clone())
     }
 
     /// Registers a custom ACP agent subprocess after validation and trust checks.
@@ -513,7 +592,20 @@ impl AgentsHub {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let (binding, driver) = self.resolve_profile_binding(runtime, profile, None)?;
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
         let result = driver.probe(runtime, &self.registry, profile).await;
+        #[cfg(feature = "tracing")]
+        crate::trace_events::emit(
+            "probe",
+            self.entry_id_for(runtime).as_deref(),
+            Some(&binding.id),
+            Some(profile),
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            None,
+        );
         match &result {
             Ok(report) => self.record_host_auth(runtime, &binding.id, report.host_auth),
             Err(error) if error.code == Refusal::HostAuthUnavailable => {
@@ -536,9 +628,22 @@ impl AgentsHub {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let (binding, driver) = self.resolve_profile_binding(runtime, profile, Some(binding_id))?;
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
         let result = driver
             .probe_binding(runtime, &self.registry, profile, Some(&binding.id))
             .await;
+        #[cfg(feature = "tracing")]
+        crate::trace_events::emit(
+            "probe",
+            self.entry_id_for(runtime).as_deref(),
+            Some(&binding.id),
+            Some(profile),
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            None,
+        );
         match &result {
             Ok(report) => self.record_host_auth(runtime, &binding.id, report.host_auth),
             Err(error) if error.code == Refusal::HostAuthUnavailable => {
@@ -827,30 +932,122 @@ impl AgentsHub {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let mut options = options;
+        let profile = options.profile;
+        let requested_binding = options.binding.clone();
         if options.cwd.as_os_str().is_empty() {
             options.cwd = self.cwd.clone();
         }
-        let cwd = canonical_cwd(&options.cwd)?;
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
+        #[cfg(feature = "tracing")]
+        let entry_id = self.entry_id_for(runtime);
+        let cwd = match canonical_cwd(&options.cwd) {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                #[cfg(feature = "tracing")]
+                crate::trace_events::emit(
+                    "open",
+                    entry_id.as_deref(),
+                    requested_binding.as_deref(),
+                    Some(profile),
+                    error.stage(),
+                    started.elapsed(),
+                    Some(&error.code),
+                    None,
+                );
+                return Err(error);
+            }
+        };
         let (binding, driver) =
-            self.resolve_profile_binding(runtime, options.profile, options.binding.as_deref())?;
+            match self.resolve_profile_binding(runtime, profile, requested_binding.as_deref()) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    #[cfg(feature = "tracing")]
+                    crate::trace_events::emit(
+                        "open",
+                        entry_id.as_deref(),
+                        requested_binding.as_deref(),
+                        Some(profile),
+                        error.stage(),
+                        started.elapsed(),
+                        Some(&error.code),
+                        None,
+                    );
+                    return Err(error);
+                }
+            };
         options.cwd = cwd;
         let binding_id = binding.id;
-        let timeout = crate::contracts::admit(&*driver, &options)?;
-        let session = crate::contracts::hub_open(async {
+        let timeout = match crate::contracts::admit(&*driver, &options) {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                #[cfg(feature = "tracing")]
+                crate::trace_events::emit(
+                    "open",
+                    entry_id.as_deref(),
+                    Some(&binding_id),
+                    Some(profile),
+                    error.stage(),
+                    started.elapsed(),
+                    Some(&error.code),
+                    None,
+                );
+                return Err(error);
+            }
+        };
+        let session = match crate::contracts::hub_open(async {
             driver
                 .open_unbounded(runtime, &self.registry, options)
                 .await
         })
         .await
-        .inspect_err(|error| {
-            self.record_open_auth_failure(runtime, &binding_id, error);
-        })?;
+        {
+            Ok(session) => session,
+            Err(error) => {
+                self.record_open_auth_failure(runtime, &binding_id, &error);
+                #[cfg(feature = "tracing")]
+                crate::trace_events::emit(
+                    "open",
+                    entry_id.as_deref(),
+                    Some(&binding_id),
+                    Some(profile),
+                    error.stage(),
+                    started.elapsed(),
+                    Some(&error.code),
+                    None,
+                );
+                return Err(error);
+            }
+        };
+        #[cfg(feature = "tracing")]
+        crate::trace_events::emit(
+            "open",
+            entry_id.as_deref(),
+            Some(&binding_id),
+            Some(profile),
+            None,
+            started.elapsed(),
+            None,
+            None,
+        );
         let inner: Arc<dyn Session> = Arc::from(session);
         let session_id = inner.id().as_str().to_owned();
         let weak = Arc::downgrade(&inner);
         let bounded = BoundedSession::new_shared(inner, timeout)
-            .with_auth(Arc::clone(&self.host_auth), runtime.clone(), binding_id)
+            .with_auth(
+                Arc::clone(&self.host_auth),
+                runtime.clone(),
+                binding_id.clone(),
+            )
             .with_tracker(Arc::clone(&self.sessions), session_id.clone());
+        #[cfg(feature = "tracing")]
+        let bounded = bounded.with_trace(crate::trace_events::SessionTrace {
+            entry_id,
+            binding: binding_id,
+            profile,
+        });
+        #[cfg(not(feature = "tracing"))]
+        let _ = &binding_id;
         self.sessions
             .lock()
             .expect("session tracker poisoned")
@@ -868,6 +1065,8 @@ impl AgentsHub {
     /// # Errors
     /// Returns the first deterministic close refusal from any active session.
     pub async fn close_all(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
         let tracked: Vec<(String, Weak<dyn Session>)> = {
             let mut sessions = self.sessions.lock().expect("session tracker poisoned");
             std::mem::take(&mut *sessions).into_iter().collect()
@@ -900,7 +1099,19 @@ impl AgentsHub {
         if let Some(error) = first_error {
             return Err(error);
         }
-        Ok(crate::supervise::aggregate_reclaim_proofs(&proofs))
+        let proof = crate::supervise::aggregate_reclaim_proofs(&proofs);
+        #[cfg(feature = "tracing")]
+        crate::trace_events::emit(
+            "close",
+            None,
+            None,
+            None,
+            None,
+            started.elapsed(),
+            None,
+            Some(proof.class()),
+        );
+        Ok(proof)
     }
 
     /// Opens a session, runs one turn, and always closes the session.
@@ -977,6 +1188,8 @@ pub(crate) struct BoundedSession {
     admission: tokio::sync::Mutex<()>,
     auth: Option<AuthRecorder>,
     tracker: Option<(SessionTracker, String)>,
+    #[cfg(feature = "tracing")]
+    trace: Option<crate::trace_events::SessionTrace>,
 }
 
 impl BoundedSession {
@@ -991,6 +1204,37 @@ impl BoundedSession {
             admission: tokio::sync::Mutex::new(()),
             auth: None,
             tracker: None,
+            #[cfg(feature = "tracing")]
+            trace: None,
+        }
+    }
+
+    #[cfg(feature = "tracing")]
+    pub(crate) fn with_trace(mut self, trace: crate::trace_events::SessionTrace) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    #[cfg(feature = "tracing")]
+    fn emit_trace(
+        &self,
+        operation: &'static str,
+        stage: Option<FailureStage>,
+        duration: Duration,
+        refusal: Option<&Refusal>,
+        reclaim: Option<crate::supervise::ReclaimClass>,
+    ) {
+        if let Some(trace) = &self.trace {
+            crate::trace_events::emit(
+                operation,
+                trace.entry_id.as_deref(),
+                Some(&trace.binding),
+                Some(trace.profile),
+                stage,
+                duration,
+                refusal,
+                reclaim,
+            );
         }
     }
 
@@ -1098,6 +1342,65 @@ impl Session for BoundedSession {
         request: TurnRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
+        let result = self.turn_inner(request, sink).await;
+        #[cfg(feature = "tracing")]
+        self.emit_trace(
+            "turn",
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            None,
+        );
+        result
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
+        let result = self.inner.cancel().await;
+        #[cfg(feature = "tracing")]
+        self.emit_trace(
+            "cancel",
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            None,
+        );
+        result
+    }
+
+    async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
+        let result = self.inner.close().await;
+        if result.is_ok()
+            && let Some((tracker, id)) = &self.tracker
+        {
+            tracker.lock().expect("session tracker poisoned").remove(id);
+        }
+        #[cfg(feature = "tracing")]
+        self.emit_trace(
+            "close",
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            result
+                .as_ref()
+                .ok()
+                .map(crate::supervise::ReclaimProof::class),
+        );
+        result
+    }
+}
+
+impl BoundedSession {
+    async fn turn_inner(
+        &self,
+        request: TurnRequest,
+        sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
         let deadline = self
             .timeout
             .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
@@ -1178,35 +1481,17 @@ impl Session for BoundedSession {
                         match cancel_result {
                             Err(error) if error.code != Refusal::Timeout => {
                                 let dispatched = error.prompt_dispatched || prompt_dispatched;
-                                return Err(error.with_prompt_dispatched(dispatched));
+                                Err(error.with_prompt_dispatched(dispatched))
                             }
-                            _ => {
-                                return Err(Refused::from(Refusal::Timeout)
-                                    .with_prompt_dispatched(prompt_dispatched));
-                            }
+                            _ => Err(Refused::from(Refusal::Timeout)
+                                .with_prompt_dispatched(prompt_dispatched)),
                         }
                     }
-                    Err(_) => {
-                        return Err(Refused::from(Refusal::Timeout)
-                            .with_prompt_dispatched(self.inner.prompt_dispatched()));
-                    }
+                    Err(_) => Err(Refused::from(Refusal::Timeout)
+                        .with_prompt_dispatched(self.inner.prompt_dispatched())),
                 }
             }
         }
-    }
-
-    async fn cancel(&self) -> Result<(), Refused> {
-        self.inner.cancel().await
-    }
-
-    async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
-        let result = self.inner.close().await;
-        if result.is_ok()
-            && let Some((tracker, id)) = &self.tracker
-        {
-            tracker.lock().expect("session tracker poisoned").remove(id);
-        }
-        result
     }
 }
 

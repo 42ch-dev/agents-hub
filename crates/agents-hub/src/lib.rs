@@ -39,6 +39,8 @@ mod hub;
 pub mod manifest;
 mod refusal;
 pub(crate) mod supervise;
+#[cfg(feature = "tracing")]
+mod trace_events;
 
 pub use acp_agent::{AcpAgentSpec, ClientInfo, validate_mcp_server};
 pub use adaptation::{
