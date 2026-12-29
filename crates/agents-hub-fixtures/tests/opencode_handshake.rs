@@ -22,6 +22,7 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{Agent, ByteStreams, Client, on_receive_notification};
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
+use agents_hub::{AcpDriver, AcpTimeouts};
 use agents_hub::{
     CatalogBinding, Driver, PermissionMode, ProfileBinding, Refusal, RuntimeHandle,
     RuntimeRegistry, SessionOptions, SessionProfile, VerifiedRuntime,
