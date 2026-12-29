@@ -1394,7 +1394,7 @@ async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
         "timeout-ready",
     )
     .expect("scenario");
-    let budget = Duration::from_millis(1200);
+    let budget = Duration::from_millis(3000);
     let started = Instant::now();
     let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .with_catalog_timeout(budget)
@@ -1411,7 +1411,14 @@ async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
         elapsed < budget + Duration::from_secs(1),
         "stalled handshake waited beyond the configured {budget:?} catalog budget: {elapsed:?}"
     );
-    let pid: u32 = fs::read_to_string(catalog_home.path().join("fixture-pids"))
+    let pid_path = catalog_home.path().join("fixture-pids");
+    for _ in 0..100 {
+        if pid_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid: u32 = fs::read_to_string(&pid_path)
         .expect("fixture pid")
         .trim()
         .parse()
