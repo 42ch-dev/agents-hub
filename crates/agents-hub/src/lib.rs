@@ -34,6 +34,7 @@ mod contracts;
 #[path = "discovery/mod.rs"]
 mod discovery_impl;
 mod driver_io;
+mod ergonomics;
 mod handles;
 mod hub;
 pub mod manifest;
@@ -71,6 +72,10 @@ pub mod discovery {
 pub use discovery::{
     BatchProbe, Discovered, Discovery, DiscoveryClassification, DiscoveryOptions, DiscoveryReport,
     PathEnrichment, ProbeEnv, ProbeFailure, ProbeShell, ShellAnswer,
+};
+pub use ergonomics::{
+    DoctorEntry, DoctorOptions, DoctorReport, RuntimeStatus, RuntimeSummary,
+    validate_portable_output_schema,
 };
 pub use handles::{
     FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TrustFailureReason, VerifiedBinding,

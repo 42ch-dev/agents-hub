@@ -81,7 +81,7 @@ impl AdaptationReason {
 }
 
 /// The adaptation verdict for one `(binding, profile)` row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProfileBindingAdaptation {
     /// Binding identifier.
@@ -144,7 +144,7 @@ pub struct ProfileBindingAdaptation {
 }
 
 /// The adaptation verdict for one manifest entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Adaptation {
     /// Manifest entry identifier.
