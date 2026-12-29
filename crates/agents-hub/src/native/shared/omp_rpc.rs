@@ -2455,8 +2455,9 @@ mod tests {
         MAX_REASSEMBLED_BYTES, OmpRpcSession, ReclaimProof, ReclaimReason, TreeExit, decode_base64,
         ensure_reclaimed, failed_response_error, with_reclaim_verdict,
     };
-    use crate::{Refusal, RuntimeRegistry, Session, SessionHandle};
+    use crate::{Refusal, Refused, RuntimeRegistry, Session, SessionHandle};
     use serde_json::json;
+    use std::error::Error;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tokio::sync::{Mutex, Notify};
@@ -2632,11 +2633,7 @@ mod tests {
         let launch = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
         let retained = with_reclaim_verdict(launch, ensure_reclaimed(failed_proof()));
         assert_eq!(retained.code, Refusal::ReclaimUnverified);
-        let source = retained
-            .source
-            .as_ref()
-            .and_then(|source| source.downcast_ref::<super::Refused>())
-            .expect("original launch refusal");
+        let source = chained_refusal(&retained);
         assert_eq!(source.code, Refusal::ProtocolError);
     }
 
@@ -2647,11 +2644,7 @@ mod tests {
             super::refused(Refusal::PreludeStateMissing, "fixture attestation failed");
         let retained = super::attestation_failure(attestation_error, proof);
         assert_eq!(retained.code, Refusal::ReclaimUnverified);
-        let source = retained
-            .source
-            .as_ref()
-            .and_then(|source| source.downcast_ref::<super::Refused>())
-            .expect("original attestation error");
+        let source = chained_refusal(&retained);
         assert_eq!(source.code, Refusal::PreludeStateMissing);
         let proof = ReclaimProof {
             tree_exit: TreeExit::Alive {

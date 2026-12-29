@@ -86,7 +86,7 @@ pub use manifest::{CatalogBinding, CatalogParser, CliRecipe, ProfileBinding};
 pub use refusal::{DiagnosticContext, FailureStage, RecoveryClass, Refusal, Refused};
 pub use supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,
-    TreeExit,
+    TreeExit, enable_child_subreaper,
 };
 
 #[cfg(feature = "acp")]

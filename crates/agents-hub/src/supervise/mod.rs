@@ -4,6 +4,7 @@ pub(crate) mod env;
 mod lifecycle;
 mod proof;
 mod reclaim;
+pub use reclaim::enable_child_subreaper;
 mod request;
 mod spawn;
 mod tree;

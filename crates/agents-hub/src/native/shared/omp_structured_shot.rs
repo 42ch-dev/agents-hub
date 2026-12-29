@@ -1470,6 +1470,7 @@ impl Session for OmpStructuredShotSession {
 mod tests {
     use super::*;
     use crate::hub::BoundedSession;
+    use std::error::Error;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     use std::task::Poll;
@@ -2674,13 +2675,19 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             .await
             .expect_err("failed reclaim must win over auth stderr");
         assert_eq!(error.code, Refusal::ReclaimUnverified);
-        let source = error
-            .source
-            .as_ref()
-            .and_then(|source| source.downcast_ref::<Refused>())
+        let mut current: &(dyn std::error::Error + 'static) = error
+            .source()
             .expect("primary auth refusal must remain the reclaim source");
+        let source = loop {
+            if let Some(refused) = current.downcast_ref::<Refused>() {
+                break refused;
+            }
+            current = current
+                .source()
+                .expect("primary auth refusal must remain reachable in the source chain");
+        };
         assert_eq!(source.code, Refusal::HostAuthUnavailable);
-        assert!(source.source.is_none());
+        assert!(!source.has_cause());
         assert_eq!(
             source.message,
             "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
