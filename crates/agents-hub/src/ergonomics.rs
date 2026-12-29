@@ -680,7 +680,27 @@ impl Drop for CloseGuard {
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = session.close().await;
+                #[cfg(feature = "tracing")]
+                let started = crate::trace_events::timer();
+                let failure = match session.close().await {
+                    Ok(proof) => reclaim_failure(&proof).map(|error| (error, Some(proof.class()))),
+                    Err(error) => Some((error.with_default_stage(FailureStage::Reclaim), None)),
+                };
+                #[cfg(feature = "tracing")]
+                if let Some((error, class)) = failure {
+                    crate::trace_events::emit(
+                        "close",
+                        None,
+                        None,
+                        None,
+                        error.stage(),
+                        started.elapsed(),
+                        Some(&error.code),
+                        class,
+                    );
+                }
+                #[cfg(not(feature = "tracing"))]
+                let _ = failure;
             });
         }
     }
@@ -758,24 +778,41 @@ fn display_pointer(pointer: &str) -> &str {
 
 fn reject_forbidden_keywords(value: &Value, pointer: &str) -> Result<(), Refused> {
     let Some(object) = value.as_object() else {
+        if let Some(entries) = value.as_array() {
+            for (index, entry) in entries.iter().enumerate() {
+                reject_forbidden_keywords(entry, &join_pointer(pointer, &index.to_string()))?;
+            }
+        }
         return Ok(());
     };
-    for key in object.keys() {
+    for (key, child) in object {
+        let child_pointer = join_pointer(pointer, key);
+        if key == "properties" {
+            if let Some(properties) = child.as_object() {
+                for (name, schema) in properties {
+                    reject_forbidden_keywords(schema, &join_pointer(&child_pointer, name))?;
+                }
+            } else {
+                reject_forbidden_keywords(child, &child_pointer)?;
+            }
+            continue;
+        }
         if FORBIDDEN_KEYWORDS.contains(&key.as_str()) {
             return Err(invalid_input(format!(
-                "portable output schema does not allow `{key}` at {}",
-                join_pointer(pointer, key)
+                "portable output schema does not allow `{key}` at {child_pointer}"
             )));
         }
-    }
-    if let Some(Value::Object(properties)) = object.get("properties") {
-        let properties_pointer = join_pointer(pointer, "properties");
-        for (name, schema) in properties {
-            reject_forbidden_keywords(schema, &join_pointer(&properties_pointer, name))?;
+        if matches!(
+            key.as_str(),
+            "$defs" | "definitions" | "patternProperties" | "dependentSchemas"
+        ) && let Some(schemas) = child.as_object()
+        {
+            for (name, schema) in schemas {
+                reject_forbidden_keywords(schema, &join_pointer(&child_pointer, name))?;
+            }
+            continue;
         }
-    }
-    if let Some(items) = object.get("items") {
-        reject_forbidden_keywords(items, &join_pointer(pointer, "items"))?;
+        reject_forbidden_keywords(child, &child_pointer)?;
     }
     Ok(())
 }

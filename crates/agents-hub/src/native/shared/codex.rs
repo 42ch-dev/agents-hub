@@ -2565,7 +2565,9 @@ fn classify_account_read(
         Err(codex_codes::Error::JsonRpc { code: -32601, .. }) => {
             return Ok(HostAuthStatus::Unobserved);
         }
-        Err(error) => return Err(sdk_error(error)),
+        Err(error) => {
+            return Err(sdk_error(error).with_default_stage(FailureStage::AuthCheck));
+        }
     };
     // Read only presence and the OpenAI-auth requirement; never retain identity fields.
     let status = classify_account_state(response.account.is_some(), response.requires_openai_auth);
@@ -3299,6 +3301,8 @@ mod tests {
         }))
         .expect_err("generic account/read failure");
         assert_eq!(failure.code, Refusal::ProtocolError);
+        assert_eq!(failure.stage(), Some(crate::FailureStage::AuthCheck));
+        assert_eq!(failure.protocol_code(), Some(-32603));
         assert!(
             failure.source.is_none()
                 || failure.diagnostic().is_some()

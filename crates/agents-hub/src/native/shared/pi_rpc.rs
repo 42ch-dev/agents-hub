@@ -1067,7 +1067,9 @@ async fn send_prompt(
     dispatched.store(true, Ordering::Release);
     if let Err(error) = write_command(stdin, &Value::Object(fields), timeouts.command).await {
         let error = process.classify(error).await;
-        return Err(error.with_prompt_dispatched(true));
+        return Err(error
+            .with_prompt_dispatched(true)
+            .with_default_stage(FailureStage::PromptDispatch));
     }
     let result = async {
         let ack_deadline = Instant::now() + timeouts.command;
@@ -1134,7 +1136,8 @@ async fn send_prompt(
                         {
                             Ok(())
                         } else {
-                            Err(pi_error(&frame, "pi RPC steer was rejected"))
+                            Err(pi_error(&frame, "pi RPC steer was rejected")
+                                .with_default_stage(FailureStage::PromptDispatch))
                         };
                         if let Some(waiter) = pending_steer.lock().await.remove(steer_id) {
                             let _ = waiter.send(result);
@@ -1315,7 +1318,11 @@ async fn send_prompt(
     .await;
     match result {
         Ok(outcome) => Ok(outcome),
-        Err(error) => Err(process.classify(error).await.with_prompt_dispatched(true)),
+        Err(error) => Err(process
+            .classify(error)
+            .await
+            .with_prompt_dispatched(true)
+            .with_default_stage(FailureStage::PromptDispatch)),
     }
 }
 
@@ -2012,9 +2019,9 @@ impl Session for PiRpcSession {
             write_command(&self.stdin, &Value::Object(fields), self.timeouts.command).await
         {
             self.pending_steer.lock().await.remove(&id);
-            return Err(error);
+            return Err(error.with_default_stage(FailureStage::PromptDispatch));
         }
-        match tokio::time::timeout(self.timeouts.command, receiver).await {
+        let result = match tokio::time::timeout(self.timeouts.command, receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Refused::new(
                 Refusal::InvalidInput,
@@ -2024,7 +2031,8 @@ impl Session for PiRpcSession {
                 self.pending_steer.lock().await.remove(&id);
                 Err(Refused::from(Refusal::Timeout))
             }
-        }
+        };
+        result.map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
@@ -2891,6 +2899,125 @@ done
         let proof = session.close().await.expect("close");
         assert_clean_proof(&proof);
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_prompt_and_steer_errors_carry_prompt_dispatch_stage() {
+        use std::process::Stdio;
+
+        struct NullSink;
+        impl FrameSink for NullSink {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        async fn scripted_process(
+            frames: Vec<serde_json::Value>,
+        ) -> (
+            tokio::process::Child,
+            AsyncMutex<Option<ChildStdin>>,
+            Process,
+        ) {
+            let mut child = tokio::process::Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("cat fixture");
+            let stdin = AsyncMutex::new(Some(child.stdin.take().expect("cat stdin")));
+            let (sender, receiver) = mpsc::channel(8);
+            for frame in frames {
+                sender
+                    .send(FrameEvent::Frame(
+                        frame.as_object().expect("frame object").clone(),
+                    ))
+                    .await
+                    .expect("preload frame");
+            }
+            let process = Process {
+                tree: None,
+                frames: receiver,
+                reader: tokio::spawn(async {}),
+                stderr: Arc::new(StdMutex::new(StderrTail::default())),
+                stderr_task: None,
+                stdout_eof: Arc::new(AtomicBool::new(true)),
+            };
+            (child, stdin, process)
+        }
+
+        let (_child, stdin, mut process) = scripted_process(vec![serde_json::json!({
+            "type": "error",
+            "code": -32077,
+            "message": "peer text"
+        })])
+        .await;
+        let pending_abort = AsyncMutex::new(Vec::new());
+        let pending_steer = AsyncMutex::new(HashMap::new());
+        let dispatched = AtomicBool::new(false);
+        let error = send_prompt(
+            &stdin,
+            &mut process,
+            &pending_abort,
+            &pending_steer,
+            "prompt-1",
+            "hello",
+            &mut NullSink,
+            Timeouts::default(),
+            &dispatched,
+        )
+        .await
+        .expect_err("prompt error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        assert_eq!(error.protocol_code(), Some(-32077));
+        assert!(error.prompt_dispatched);
+
+        let (_child, stdin, mut process) = scripted_process(vec![
+            serde_json::json!({
+                "type": "response",
+                "id": "prompt-1",
+                "command": "prompt",
+                "success": true,
+                "data": {"disposition": "started"}
+            }),
+            serde_json::json!({
+                "type": "response",
+                "id": "steer-1",
+                "command": "steer",
+                "success": false,
+                "code": -32088,
+                "error": "rejected"
+            }),
+            serde_json::json!({"type": "agent_settled", "aborted": false}),
+        ])
+        .await;
+        let (sender, receiver) = oneshot::channel();
+        let pending_steer = AsyncMutex::new(HashMap::from([("steer-1".to_owned(), sender)]));
+        let pending_abort = AsyncMutex::new(Vec::new());
+        let dispatched = AtomicBool::new(false);
+        send_prompt(
+            &stdin,
+            &mut process,
+            &pending_abort,
+            &pending_steer,
+            "prompt-1",
+            "hello",
+            &mut NullSink,
+            Timeouts::default(),
+            &dispatched,
+        )
+        .await
+        .expect("prompt with rejected steer settles");
+        let error = receiver
+            .await
+            .expect("steer reply")
+            .expect_err("steer error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        assert_eq!(error.protocol_code(), Some(-32088));
+    }
+
     #[test]
     fn diagnostic_pi_rpc_wiring_carries_stage_and_protocol_code() {
         let frame = serde_json::json!({"type": "error", "code": -32077, "message": "peer text"});

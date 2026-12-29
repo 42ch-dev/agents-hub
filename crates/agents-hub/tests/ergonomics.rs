@@ -546,15 +546,60 @@ mod fixtures {
         )
         .await;
         assert!(timed_out.is_err(), "turn must remain pending");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while closed.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        wait_for_close(&closed).await;
         assert_eq!(
             closed.load(Ordering::SeqCst),
             1,
             "cancelled stream_once must still attempt session close"
         );
+    }
+
+    #[tokio::test]
+    async fn stream_once_cancellation_inspects_close_proof_and_handles_failures() {
+        let survivors = ReclaimProof::new(
+            Some(77),
+            ReclaimReason::Cancelled,
+            LeaderExit::Exited,
+            TreeExit::Alive { survivors: vec![] },
+            AbortObservation::Requested,
+            Cleanup::Done {
+                escalated_to_kill: true,
+            },
+        );
+        let (hub, runtime, closed) =
+            runtime_for_with_closed(StreamTurn::Pending, StreamClose::Proof(survivors));
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(50),
+            hub.stream_once(&runtime, SessionOptions::new(hub.cwd()), request(), |_| {
+                Ok(())
+            }),
+        )
+        .await;
+        assert!(timed_out.is_err(), "turn must remain pending");
+        wait_for_close(&closed).await;
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+        let (hub, runtime, closed) = runtime_for_with_closed(
+            StreamTurn::Pending,
+            StreamClose::Fail(Refusal::ReclaimUnverified),
+        );
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(50),
+            hub.stream_once(&runtime, SessionOptions::new(hub.cwd()), request(), |_| {
+                Ok(())
+            }),
+        )
+        .await;
+        assert!(timed_out.is_err(), "turn must remain pending");
+        wait_for_close(&closed).await;
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+
+    async fn wait_for_close(closed: &Arc<AtomicUsize>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while closed.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]
@@ -700,6 +745,56 @@ fn portable_output_schema_accepts_strict_object_subset() {
         "properties": {"value": {"type": ["null", "boolean"]}}
     });
     validate_portable_output_schema(&nullable_first).expect("nullable pair order");
+}
+
+#[test]
+fn portable_output_schema_rejects_forbidden_keywords_under_schema_containers() {
+    use agents_hub::{Refusal, validate_portable_output_schema};
+
+    let base = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["value"],
+        "properties": {"value": {"type": "string"}}
+    });
+    for keyword in ["$ref", "oneOf", "anyOf", "allOf", "const"] {
+        for (container, pointer) in [
+            ("$defs", format!("/$defs/x/{keyword}")),
+            ("definitions", format!("/definitions/x/{keyword}")),
+        ] {
+            let mut schema = base.clone();
+            schema[container] = json!({"x": {keyword: "value"}});
+            let error = validate_portable_output_schema(&schema).expect_err(keyword);
+            assert_eq!(error.code, Refusal::InvalidInput, "{container}/{keyword}");
+            assert!(
+                error.message.contains(&pointer),
+                "expected pointer {pointer}: {}",
+                error.message
+            );
+        }
+        let mut schema = base.clone();
+        schema["additionalProperties"] = json!({keyword: "value"});
+        let error = validate_portable_output_schema(&schema).expect_err(keyword);
+        assert_eq!(
+            error.code,
+            Refusal::InvalidInput,
+            "additionalProperties {keyword}"
+        );
+        assert!(
+            error
+                .message
+                .contains(&format!("/additionalProperties/{keyword}")),
+            "{}",
+            error.message
+        );
+    }
+
+    let mut with_keyword_property = base.clone();
+    with_keyword_property["$defs"] = json!({"oneOf": {"type": "string"}});
+    with_keyword_property["properties"]["oneOf"] = json!({"type": "string"});
+    with_keyword_property["required"] = json!(["value", "oneOf"]);
+    validate_portable_output_schema(&with_keyword_property)
+        .expect("$defs names and property names remain data, not keywords");
 }
 
 #[test]

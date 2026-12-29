@@ -91,6 +91,14 @@ fn protocol_error(message: impl Into<String>) -> Refused {
     refused(Refusal::ProtocolError, message)
 }
 
+fn prompt_dispatch_stage(error: Refused) -> Refused {
+    if matches!(error.stage(), None | Some(FailureStage::Stream)) {
+        error.with_stage(FailureStage::PromptDispatch)
+    } else {
+        error
+    }
+}
+
 fn is_auth_failure(text: &str) -> bool {
     let bounded = text
         .char_indices()
@@ -1654,7 +1662,10 @@ async fn deliver_steers(
         let result = async {
             let params =
                 serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?;
-            let value = client.request("session/prompt", params, true).await?;
+            let value = client
+                .request("session/prompt", params, true)
+                .await
+                .map_err(prompt_dispatch_stage)?;
             let receipt: SessionPromptResult = serde_json::from_value(value)
                 .map_err(|_| protocol_error("session prompt receipt is invalid"))?;
             if receipt.message_id.is_empty() {
@@ -1662,7 +1673,8 @@ async fn deliver_steers(
             }
             Ok(())
         }
-        .await;
+        .await
+        .map_err(prompt_dispatch_stage);
         let _ = request.reply.send(result);
     }
 }
@@ -1680,12 +1692,13 @@ async fn run_turn(
         session_id: session_id.clone(),
         content_blocks,
     };
-    let params = serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?;
+    let params = serde_json::to_value(params)
+        .map_err(|error| prompt_dispatch_stage(sdk_error(DshError::Json(error))))?;
     dispatched.store(true, Ordering::Release);
     let value = client
         .request("session/prompt", params, true)
         .await
-        .map_err(|error| error.with_prompt_dispatched(true))?;
+        .map_err(|error| prompt_dispatch_stage(error.with_prompt_dispatched(true)))?;
     let result = async {
         let receipt: SessionPromptResult = serde_json::from_value(value)
             .map_err(|_| protocol_error("session prompt receipt is invalid"))?;
@@ -1752,7 +1765,11 @@ async fn run_turn(
         }
     }
     .await;
-    result.map_err(|error| error.with_prompt_dispatched(true))
+    result.map_err(|error| {
+        error
+            .with_prompt_dispatched(true)
+            .with_default_stage(FailureStage::Stream)
+    })
 }
 
 /// A resident supervised DeepSeek Harness session.
@@ -1842,11 +1859,18 @@ impl DshSession {
                 .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
             result = async {
                 if !self.initialized.load(Ordering::Acquire) {
-                    client.initialize(&self.cwd).await?;
+                    client
+                        .initialize(&self.cwd)
+                        .await
+                        .map_err(|error| {
+                            error.with_default_stage(FailureStage::Initialize)
+                        })?;
                     self.initialized.store(true, Ordering::Release);
                 }
                 if self.resume_pending.load(Ordering::Acquire) {
-                    client.resume_session().await?;
+                    client.resume_session().await.map_err(|error| {
+                        error.with_default_stage(FailureStage::SessionNew)
+                    })?;
                     self.resume_pending.store(false, Ordering::Release);
                 }
                 run_turn(
@@ -2010,14 +2034,15 @@ impl Session for DshSession {
             reply: sender,
         });
         self.steer_notify.notify_one();
-        match tokio::time::timeout(CANCEL_WAIT_BUDGET, receiver).await {
+        let result = match tokio::time::timeout(CANCEL_WAIT_BUDGET, receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Refused::new(
                 Refusal::InvalidInput,
                 "DSH turn ended before steer was delivered",
             )),
             Err(_) => Err(Refusal::Timeout.into()),
-        }
+        };
+        result.map_err(prompt_dispatch_stage)
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
@@ -3275,6 +3300,61 @@ for line in sys.stdin:
         ensure_reclaimed(&proof).expect("clean reclaim");
         drop(child);
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_turn_and_steer_errors_carry_prompt_dispatch_stage() {
+        let (mut client, tx, _child) = notification_test_client(4).await;
+        tx.send(Incoming::Frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32042, "message": "peer text"}
+        })))
+        .await
+        .expect("send prompt error");
+        let pending = AsyncMutex::new(Vec::new());
+        let notify = Notify::new();
+        let dispatched = AtomicBool::new(false);
+        let mut sink = Vec::new();
+        let error = run_turn(
+            &mut client,
+            vec![ContentBlock::Text {
+                text: "hello".to_owned(),
+            }],
+            &mut sink,
+            &dispatched,
+            &pending,
+            &notify,
+        )
+        .await
+        .expect_err("prompt error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        assert_eq!(error.protocol_code(), Some(-32042));
+        assert!(error.prompt_dispatched);
+
+        let (mut client, tx, _child) = notification_test_client(4).await;
+        tx.send(Incoming::Frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32043, "message": "peer text"}
+        })))
+        .await
+        .expect("send steer error");
+        let (sender, receiver) = oneshot::channel();
+        let pending = AsyncMutex::new(vec![SteerRequest {
+            prompt: "steer".to_owned(),
+            reply: sender,
+        }]);
+        deliver_steers(&mut client, "test-session", &pending).await;
+        let error = receiver
+            .await
+            .expect("steer reply")
+            .expect_err("steer error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        assert_eq!(error.protocol_code(), Some(-32043));
+    }
+
     #[test]
     fn diagnostic_dsh_wiring_carries_stage_and_protocol_code() {
         let refusal = super::sdk_error(DshError::JsonRpc {
