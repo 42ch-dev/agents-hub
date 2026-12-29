@@ -24,6 +24,7 @@ struct StubDriver {
     multimodal: bool,
     steering: bool,
     projection_flags: bool,
+    persist_session: bool,
 }
 
 impl Default for StubDriver {
@@ -46,6 +47,7 @@ impl Default for StubDriver {
             multimodal: false,
             steering: false,
             projection_flags: false,
+            persist_session: false,
         }
     }
 }
@@ -125,6 +127,10 @@ impl Driver for StubDriver {
 
     fn supports_set_model(&self) -> bool {
         self.projection_flags
+    }
+
+    fn supports_persist_session(&self) -> bool {
+        self.persist_session
     }
 
     async fn probe(
@@ -636,6 +642,7 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
                 ..Capabilities::default()
             },
             projection_flags: true,
+            persist_session: true,
             ..StubDriver::default()
         })],
         std::env::temp_dir(),
@@ -648,6 +655,7 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
     let row = &adaptation.profile_bindings[0];
     assert!(row.supports_sandbox_policy);
     assert!(row.supports_instructions);
+    assert!(row.supports_persist_session);
     assert!(row.supports_max_turns);
     assert!(row.supports_session_env);
     assert!(row.supports_set_model);
@@ -667,6 +675,7 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
         &denied_hub,
     );
     assert!(!denied.profile_bindings[0].supports_interactive_approval);
+    assert!(!denied.profile_bindings[0].supports_persist_session);
 
     let legacy = ProfileBindingAdaptation::new(
         "agentic".to_owned(),
@@ -687,6 +696,7 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
     );
     assert!(!legacy.supports_sandbox_policy);
     assert!(!legacy.supports_instructions);
+    assert!(!legacy.supports_persist_session);
     assert!(!legacy.supports_max_turns);
     assert!(!legacy.supports_session_env);
     assert!(!legacy.supports_set_model);
@@ -694,14 +704,54 @@ fn classify_projects_full_capability_matrix_and_new_defaults_to_false() {
     let built = legacy
         .with_supports_sandbox_policy(true)
         .with_supports_instructions(true)
+        .with_supports_persist_session(true)
         .with_supports_max_turns(true)
         .with_supports_session_env(true)
         .with_supports_set_model(true)
         .with_supports_interactive_approval(true);
     assert!(built.supports_sandbox_policy);
     assert!(built.supports_instructions);
+    assert!(built.supports_persist_session);
     assert!(built.supports_max_turns);
     assert!(built.supports_session_env);
     assert!(built.supports_set_model);
     assert!(built.supports_interactive_approval);
+}
+
+#[test]
+fn classify_adaptation_reflects_persist_session_support() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    let opencode = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "opencode")
+        .expect("opencode manifest entry")
+        .clone();
+    let transport = Transport::Acp {
+        args: vec!["--persist".to_owned()],
+    };
+    let supported = AgentsHub::with_drivers(
+        vec![Arc::new(StubDriver {
+            transport: transport.clone(),
+            persist_session: true,
+            ..StubDriver::default()
+        })],
+        std::env::temp_dir(),
+    );
+    let unsupported = AgentsHub::with_drivers(
+        vec![Arc::new(StubDriver {
+            transport,
+            ..StubDriver::default()
+        })],
+        std::env::temp_dir(),
+    );
+    let verified = Discovered::Verified(RuntimeHandle::mint());
+    assert!(
+        classify(&opencode, &verified, &supported).profile_bindings[0].supports_persist_session
+    );
+    assert!(
+        !classify(&opencode, &verified, &unsupported).profile_bindings[0].supports_persist_session
+    );
+    let empty = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
+    assert!(!classify(&opencode, &verified, &empty).profile_bindings[0].supports_persist_session);
 }

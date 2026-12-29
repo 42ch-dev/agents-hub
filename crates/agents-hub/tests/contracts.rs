@@ -1977,6 +1977,66 @@ fn driver_full_capability_matrix_matches_declared_permission_policy() {
 }
 
 #[test]
+fn builtin_driver_persist_session_support_is_audited() {
+    let hub = AgentsHub::new();
+    let cases = [
+        (Transport::Acp { args: Vec::new() }, false),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            false,
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            false,
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            false,
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            false,
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            true,
+        ),
+        (
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+            false,
+        ),
+    ];
+    for (transport, expected) in cases {
+        let driver = hub
+            .driver(&transport)
+            .expect("built-in driver is registered");
+        assert_eq!(
+            driver.supports_persist_session(),
+            expected,
+            "persist_session {transport:?}"
+        );
+    }
+}
+
+#[test]
 #[allow(deprecated)]
 fn turn_frame_status_variant_remains_constructible_and_round_trips() {
     let frame = TurnFrame::Status {

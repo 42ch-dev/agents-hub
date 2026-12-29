@@ -2996,6 +2996,7 @@ async fn multi_binding_selection_fallback_and_auth_isolation() {
 struct RunOnceTestDriver {
     transport: Transport,
     supports_provider: bool,
+    supports_persist_session: bool,
     turn_error: Option<Refusal>,
     close_error: Option<Refusal>,
     closed: Arc<AtomicUsize>,
@@ -3022,6 +3023,10 @@ impl Driver for RunOnceTestDriver {
 
     fn supports_model_provider(&self) -> bool {
         self.supports_provider
+    }
+
+    fn supports_persist_session(&self) -> bool {
+        self.supports_persist_session
     }
 
     async fn probe(
@@ -3104,6 +3109,74 @@ impl Session for RunOnceTestSession {
     }
 }
 
+#[tokio::test]
+async fn open_session_persist_session_requires_driver_support() {
+    let transport = Transport::Rpc {
+        protocol: "persist-admission".to_owned(),
+        args: Vec::new(),
+    };
+    let bindings = vec![binding(
+        "agentic",
+        &[SessionProfile::Agentic],
+        transport.clone(),
+    )];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let unsupported_hub = AgentsHub::with_drivers(
+        vec![Arc::new(RunOnceTestDriver {
+            transport: transport.clone(),
+            supports_provider: false,
+            supports_persist_session: false,
+            turn_error: None,
+            close_error: None,
+            closed: Arc::new(AtomicUsize::new(0)),
+            seen_cwd: Arc::new(Mutex::new(None)),
+        })],
+        dir.path(),
+    );
+    let unsupported_runtime = issued_runtime(&unsupported_hub, bindings.clone(), None);
+    let error = unsupported_hub
+        .open_session(
+            &unsupported_runtime,
+            SessionOptions::new(dir.path()).with_persist_session(true),
+        )
+        .await
+        .err()
+        .expect("unsupported driver refuses persist_session");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(!error.message.contains("persist-admission"));
+
+    let supported_hub = AgentsHub::with_drivers(
+        vec![Arc::new(RunOnceTestDriver {
+            transport,
+            supports_provider: false,
+            supports_persist_session: true,
+            turn_error: None,
+            close_error: None,
+            closed: Arc::new(AtomicUsize::new(0)),
+            seen_cwd: Arc::new(Mutex::new(None)),
+        })],
+        dir.path(),
+    );
+    let supported_runtime = issued_runtime(&supported_hub, bindings, None);
+    let session = supported_hub
+        .open_session(
+            &supported_runtime,
+            SessionOptions::new(dir.path()).with_persist_session(true),
+        )
+        .await
+        .expect("supported driver admits persist_session");
+    session.close().await.expect("close session");
+
+    let row = supported_hub
+        .inspect_profile(&supported_runtime, SessionProfile::Agentic)
+        .expect("adaptation row");
+    assert!(row.supports_persist_session);
+    let row = unsupported_hub
+        .inspect_profile(&unsupported_runtime, SessionProfile::Agentic)
+        .expect("adaptation row");
+    assert!(!row.supports_persist_session);
+}
+
 #[test]
 fn inspect_profile_and_binding_reflect_fallback_and_provider_support() {
     let primary_transport = Transport::Rpc {
@@ -3132,6 +3205,7 @@ fn inspect_profile_and_binding_reflect_fallback_and_provider_support() {
         vec![Arc::new(RunOnceTestDriver {
             transport: secondary_transport,
             supports_provider: true,
+            supports_persist_session: false,
             turn_error: None,
             close_error: None,
             closed: Arc::new(AtomicUsize::new(0)),
@@ -3206,6 +3280,7 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
         vec![Arc::new(RunOnceTestDriver {
             transport: transport.clone(),
             supports_provider: false,
+            supports_persist_session: false,
             turn_error: None,
             close_error: None,
             closed: Arc::clone(&closed),
@@ -3238,6 +3313,7 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
         vec![Arc::new(RunOnceTestDriver {
             transport: transport.clone(),
             supports_provider: false,
+            supports_persist_session: false,
             turn_error: Some(Refusal::ProtocolError),
             close_error: Some(Refusal::DescendantsAlive),
             closed: Arc::clone(&closed),
@@ -3272,6 +3348,7 @@ async fn run_once_always_closes_and_inherits_hub_cwd() {
         vec![Arc::new(RunOnceTestDriver {
             transport,
             supports_provider: false,
+            supports_persist_session: false,
             turn_error: None,
             close_error: Some(Refusal::DescendantsAlive),
             closed: Arc::clone(&closed),

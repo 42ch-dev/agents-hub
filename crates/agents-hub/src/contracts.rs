@@ -2433,6 +2433,12 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
             "driver does not apply session environment overlays",
         ));
     }
+    if options.persist_session && !driver.supports_persist_session() {
+        return Err(Refused::new(
+            Refusal::Unsupported,
+            "driver does not support persistent sessions",
+        ));
+    }
     if let Some(model) = &options.model {
         if !driver.supports_model_selection() {
             return Err(Refusal::Unsupported.into());
@@ -3212,6 +3218,10 @@ pub trait Driver: Send + Sync {
     fn supports_instructions(&self) -> bool {
         false
     }
+    /// Returns whether the driver honors [`SessionOptions::persist_session`].
+    fn supports_persist_session(&self) -> bool {
+        false
+    }
     /// Returns whether the driver enforces [`SessionOptions::max_turns`] natively.
     fn supports_max_turns(&self) -> bool {
         false
@@ -3678,6 +3688,7 @@ mod tests {
         model_provider: bool,
         reasoning_effort: bool,
         service_tier: bool,
+        persist_session: bool,
     }
 
     impl Default for ProfileStub {
@@ -3694,6 +3705,7 @@ mod tests {
                 model_provider: false,
                 reasoning_effort: false,
                 service_tier: false,
+                persist_session: false,
             }
         }
     }
@@ -3736,6 +3748,10 @@ mod tests {
             self.service_tier
         }
 
+        fn supports_persist_session(&self) -> bool {
+            self.persist_session
+        }
+
         async fn probe(
             &self,
             _runtime: &RuntimeHandle,
@@ -3753,6 +3769,32 @@ mod tests {
         ) -> Result<Box<dyn Session>, Refused> {
             Err(Refusal::Unsupported.into())
         }
+    }
+
+    #[test]
+    fn validate_admission_persist_session_requires_driver_support() {
+        let base = ProfileStub::default();
+        let persistent = SessionOptions::new(".").with_persist_session(true);
+        assert_eq!(
+            validate_admission(&base, &persistent)
+                .expect_err("unsupported driver refuses persist_session")
+                .code,
+            Refusal::Unsupported
+        );
+        let capable = ProfileStub {
+            persist_session: true,
+            ..base
+        };
+        assert!(validate_admission(&capable, &persistent).is_ok());
+        let non_agentic = SessionOptions::new(".")
+            .with_profile(SessionProfile::PureReasoning)
+            .with_persist_session(true);
+        assert_eq!(
+            validate_admission(&base, &non_agentic)
+                .expect_err("non-Agentic persist_session stays INVALID_INPUT")
+                .code,
+            Refusal::InvalidInput
+        );
     }
 
     #[test]

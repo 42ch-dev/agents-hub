@@ -585,6 +585,10 @@ impl Driver for PiRpcDriver {
         true
     }
 
+    fn supports_persist_session(&self) -> bool {
+        true
+    }
+
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         matches!(source, CatalogSource::PiRpcAvailableModels)
     }
