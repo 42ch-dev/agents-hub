@@ -959,8 +959,8 @@ mod unix {
         #[cfg(not(target_os = "linux"))]
         #[test]
         fn subreaper_is_noop_off_linux() {
-            assert!(crate::enable_child_subreaper().is_ok());
-            assert!(crate::enable_child_subreaper().is_ok());
+            assert!(super::super::enable_child_subreaper().is_ok());
+            assert!(super::super::enable_child_subreaper().is_ok());
         }
 
         #[test]

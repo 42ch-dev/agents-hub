@@ -103,7 +103,7 @@ mod native;
 
 #[cfg(feature = "acp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "acp")))]
-pub use acp::{AcpDriver, AcpSession};
+pub use acp::{AcpDriver, AcpSession, AcpTimeouts};
 #[cfg(feature = "claude")]
 #[cfg_attr(docsrs, doc(cfg(feature = "claude")))]
 pub use native::{ClaudeDriver, ClaudeSession};

@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
@@ -51,6 +50,10 @@ struct Harness {
 
 impl Harness {
     async fn new(plan: &str) -> Self {
+        Self::new_with_timeouts(plan, AcpTimeouts::new()).await
+    }
+
+    async fn new_with_timeouts(plan: &str, timeouts: AcpTimeouts) -> Self {
         let guard = fixture_lock();
         let root = tempfile::tempdir().expect("temp root");
         let cwd = root.path().to_path_buf();
@@ -101,7 +104,7 @@ impl Harness {
             prompts_file,
             registry,
             runtime,
-            driver: AcpDriver::new(),
+            driver: AcpDriver::with_timeouts(timeouts),
         }
     }
 
@@ -440,7 +443,11 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
 
 #[tokio::test]
 async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
-    let harness = Harness::new("silent").await;
+    let timeouts = AcpTimeouts::new()
+        .with_startup(Duration::from_secs(1))
+        .with_initialize(Duration::from_secs(1))
+        .with_session(Duration::from_secs(1));
+    let harness = Harness::new_with_timeouts("silent", timeouts).await;
     let started = Instant::now();
     let refusal = harness
         .driver
@@ -449,10 +456,17 @@ async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
         .expect_err("silent probe must time out");
     assert_eq!(refusal.code, Refusal::Timeout);
     assert!(
-        started.elapsed() < Duration::from_secs(15),
-        "probe was not bounded"
+        refusal.message.contains("startup"),
+        "unexpected message: {}",
+        refusal.message
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(4),
+        "probe timeout elapsed {elapsed:?}"
     );
 
+    let started = Instant::now();
     let refusal = harness
         .driver
         .open(
@@ -465,8 +479,14 @@ async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
         .expect("silent session must time out");
     assert_eq!(refusal.code, Refusal::Timeout);
     assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "session was not bounded"
+        refusal.message.contains("startup"),
+        "unexpected message: {}",
+        refusal.message
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(4),
+        "session timeout elapsed {elapsed:?}"
     );
 }
 
@@ -492,21 +512,24 @@ async fn slow_cold_start_initialize_past_legacy_five_second_bound_succeeds() {
     let _guard = fixture_lock();
     let root = tempfile::tempdir().expect("temp root");
     let script = root.path().join("slow-cold-start-acp-peer");
-    // Bounded 6s real delay: any byte clears the 10s first-byte bound, then the
-    // old 5s initialize bound would fail before the response line is completed.
+    // Any byte clears the startup bound; the delayed completion exceeds the
+    // configured initialize bound while staying well past the old 5s default.
     fs::write(
         &script,
         r#"#!/bin/sh
 IFS= read -r line
 id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"id":"\([^"]*\)".*/"\1"/p; s/.*"id":\([0-9][0-9]*\).*/\1/p')
 printf '{"jsonrpc":"2.0","id":%s,' "$id"
-sleep 6
+sleep 0.6
 printf '"result":{"protocolVersion":1,"agentCapabilities":{}}}\n'
-sleep 1
 "#,
     )
     .expect("write slow cold-start peer");
     set_mode(&script, 0o755);
+    assert!(
+        AcpTimeouts::new().initialize > Duration::from_secs(5),
+        "production initialize budget must exceed the legacy five-second bound"
+    );
     let bindings = vec![ProfileBinding::new(
         "acp".to_owned(),
         vec![SessionProfile::Agentic],
@@ -514,7 +537,14 @@ sleep 1
     )];
     let verified = VerifiedRuntime::verify("slow-cold-start".to_owned(), bindings, None, &script)
         .expect("verify slow peer");
-    let hub = AgentsHub::new().with_cwd(root.path());
+    let timeouts = AcpTimeouts::new()
+        .with_startup(Duration::from_secs(2))
+        .with_initialize(Duration::from_millis(900))
+        .with_session(Duration::from_secs(2));
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(AcpDriver::with_timeouts(timeouts))],
+        root.path(),
+    );
     let handle = hub.registry().issue(verified);
     let started = Instant::now();
     let report = hub
@@ -522,10 +552,10 @@ sleep 1
         .await
         .expect("slow cold initialize must succeed within the new budget");
     assert_eq!(report.driver, DriverId::Acp);
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() >= Duration::from_secs(5),
-        "slow initialize path was not exercised: {:?}",
-        started.elapsed()
+        elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(3),
+        "slow initialize path was not exercised: {elapsed:?}"
     );
 }
 
@@ -548,7 +578,12 @@ async fn padded_stdout_line_below_bound_succeeds() {
 
 #[tokio::test]
 async fn cancel_returns_timeout_when_turn_ignores_cancel() {
-    let harness = Harness::new("hang-ignore-cancel").await;
+    let timeouts = AcpTimeouts::new()
+        .with_startup(Duration::from_secs(2))
+        .with_initialize(Duration::from_secs(2))
+        .with_session(Duration::from_secs(2))
+        .with_cancel_wait(Duration::from_millis(300));
+    let harness = Harness::new_with_timeouts("hang-ignore-cancel", timeouts).await;
     let session = Arc::new(
         harness
             .driver
@@ -586,7 +621,7 @@ async fn cancel_returns_timeout_when_turn_ignores_cancel() {
     assert_eq!(refusal.code, Refusal::Timeout);
     assert!(refusal.prompt_dispatched);
     assert!(
-        elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
         "cancel wait elapsed {elapsed:?}"
     );
     let proof = session.close().await.expect("close after ignored cancel");

@@ -1925,7 +1925,19 @@ mod tests {
         }
 
         fn supported_profiles(&self) -> Vec<SessionProfile> {
-            vec![SessionProfile::Agentic]
+            vec![
+                SessionProfile::Agentic,
+                SessionProfile::PureReasoning,
+                SessionProfile::StructuredShot,
+            ]
+        }
+
+        fn pure_reasoning_support(&self) -> PureReasoningSupport {
+            PureReasoningSupport::all(CapabilitySupport::Supported)
+        }
+
+        fn structured_shot_support(&self) -> StructuredShotSupport {
+            StructuredShotSupport::all(CapabilitySupport::Supported)
         }
 
         async fn probe(
@@ -2172,14 +2184,21 @@ mod tests {
 
     #[tokio::test]
     async fn auth_dependent_turn_success_records_host_auth_across_drivers() {
-        for (id, transport) in [
-            (DriverId::Acp, Transport::Acp { args: Vec::new() }),
+        for (id, transport, profile, binding) in [
+            (
+                DriverId::Acp,
+                Transport::Acp { args: Vec::new() },
+                SessionProfile::Agentic,
+                "agentic",
+            ),
             (
                 DriverId::Claude,
                 Transport::NativeSdk {
                     sdk: Sdk::Claude,
                     args: Vec::new(),
                 },
+                SessionProfile::Agentic,
+                "agentic",
             ),
             (
                 DriverId::Codex,
@@ -2187,6 +2206,8 @@ mod tests {
                     sdk: Sdk::Codex,
                     args: Vec::new(),
                 },
+                SessionProfile::Agentic,
+                "agentic",
             ),
             (
                 DriverId::Dsh,
@@ -2194,6 +2215,8 @@ mod tests {
                     sdk: Sdk::Dsh,
                     args: Vec::new(),
                 },
+                SessionProfile::Agentic,
+                "agentic",
             ),
             (
                 DriverId::OmpRpc,
@@ -2201,6 +2224,8 @@ mod tests {
                     protocol: "omp-rpc".to_owned(),
                     args: Vec::new(),
                 },
+                SessionProfile::Agentic,
+                "agentic",
             ),
             (
                 DriverId::OmpStructuredShot,
@@ -2208,6 +2233,8 @@ mod tests {
                     protocol: "omp-headless".to_owned(),
                     args: Vec::new(),
                 },
+                SessionProfile::Agentic,
+                "agentic",
             ),
             (
                 DriverId::PiRpc,
@@ -2215,6 +2242,26 @@ mod tests {
                     protocol: "pi-rpc".to_owned(),
                     args: Vec::new(),
                 },
+                SessionProfile::Agentic,
+                "agentic",
+            ),
+            (
+                DriverId::OmpRpc,
+                Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+                SessionProfile::PureReasoning,
+                "pure_reasoning",
+            ),
+            (
+                DriverId::OmpStructuredShot,
+                Transport::Headless {
+                    protocol: "omp-headless".to_owned(),
+                    args: Vec::new(),
+                },
+                SessionProfile::StructuredShot,
+                "structured_shot",
             ),
         ] {
             let hub = AgentsHub::with_drivers(
@@ -2227,8 +2274,8 @@ mod tests {
             let verified = VerifiedRuntime::verify(
                 "host".to_owned(),
                 vec![ProfileBinding::new(
-                    "agentic".to_owned(),
-                    vec![SessionProfile::Agentic],
+                    binding.to_owned(),
+                    vec![profile],
                     transport,
                 )],
                 None,
@@ -2239,32 +2286,48 @@ mod tests {
             let session = hub
                 .open_session(
                     &runtime,
-                    SessionOptions::new(std::env::temp_dir()).with_profile(SessionProfile::Agentic),
+                    SessionOptions::new(std::env::temp_dir()).with_profile(profile),
                 )
                 .await
                 .expect("open ready session");
             assert_eq!(
-                hub.host_auth_status_for(&runtime, SessionProfile::Agentic)
+                hub.host_auth_status_for(&runtime, profile)
                     .expect("initial auth state"),
                 HostAuthStatus::Unobserved,
-                "{id:?}"
+                "{id:?} {profile:?}"
             );
             let mut sink = Vec::new();
+            let request = match profile {
+                SessionProfile::Agentic => TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                SessionProfile::PureReasoning => TurnRequest::PureReasoning(
+                    crate::PureReasoning::new(
+                        crate::Destination::new(
+                            "fixture".to_owned(),
+                            "fixture-model".to_owned(),
+                            "fixture-api".to_owned(),
+                            "https://fixture.invalid".to_owned(),
+                        ),
+                        "hello".to_owned(),
+                        serde_json::json!({"type": "object"}),
+                    )
+                    .expect("pure reasoning request"),
+                ),
+                SessionProfile::StructuredShot => TurnRequest::StructuredShot(
+                    crate::StructuredShotTask::new("hello", serde_json::json!({"type": "object"})),
+                ),
+            };
             let outcome = session
-                .turn(
-                    TurnRequest::Agentic {
-                        prompt: "hello".to_owned(),
-                    },
-                    &mut sink,
-                )
+                .turn(request, &mut sink)
                 .await
                 .expect("successful ready turn");
-            assert_eq!(outcome.stop, StopReason::EndTurn, "{id:?}");
+            assert_eq!(outcome.stop, StopReason::EndTurn, "{id:?} {profile:?}");
             assert_eq!(
-                hub.host_auth_status_for(&runtime, SessionProfile::Agentic)
+                hub.host_auth_status_for(&runtime, profile)
                     .expect("ready auth state"),
                 HostAuthStatus::Ready,
-                "{id:?}"
+                "{id:?} {profile:?}"
             );
         }
     }

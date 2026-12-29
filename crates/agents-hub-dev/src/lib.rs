@@ -301,20 +301,21 @@ impl DevAgentsHub {
         }
         let (hub, missing_latency) =
             this.with(|value| (value.hub.clone(), value.missing_latency.clone()));
+        let entry = entry.trim();
         if let Some(missing) = missing_latency
-            && (missing.id.eq_ignore_ascii_case(entry.trim())
+            && (missing.id.eq_ignore_ascii_case(entry)
                 || missing
                     .command
                     .as_deref()
-                    .is_some_and(|command| command.trim().eq_ignore_ascii_case(&entry))
+                    .is_some_and(|command| command.trim().eq_ignore_ascii_case(entry))
                 || missing
                     .aliases
                     .iter()
-                    .any(|alias| alias.trim().eq_ignore_ascii_case(&entry)))
+                    .any(|alias| alias.trim().eq_ignore_ascii_case(entry)))
         {
             return Ok(None);
         }
-        AgentsHub::find_runtime(hub, entry, options).await
+        AgentsHub::find_runtime(hub, entry.to_owned(), options).await
     }
 
     /// Registers a custom ACP agent and returns its opaque runtime view.
@@ -623,5 +624,56 @@ mod tests {
         let classes: Vec<_> = set.exports_of(ExportKind::Class).collect();
         assert!(classes.contains(&"DevAgentsHub"));
         assert!(classes.contains(&"DevSession"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn find_runtime_normalizes_padded_id_command_and_alias() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let script = root.path().join("padded-extra");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        let bindings = vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            LatencyDriver::new().transport(),
+        )];
+        let entry = Entry::new(
+            "blocked-latency".to_owned(),
+            None,
+            Some("blocked-command".to_owned()),
+            vec!["blocked-alias".to_owned()],
+            bindings.clone(),
+            None,
+        );
+        let runtime =
+            VerifiedRuntime::verify("blocked-latency".to_owned(), bindings, None, &script)
+                .expect("verify extra runtime");
+        let hub = AgentsHub::with_extra_runtimes(
+            vec![Arc::new(LatencyDriver::new())],
+            root.path(),
+            vec![agents_hub_nshm::ExtraRuntime::new(entry.clone(), runtime)],
+        );
+        let dev = Instance::new(DevAgentsHub {
+            hub: Instance::new(hub),
+            missing_latency: Some(entry),
+            scripted_handle: String::new(),
+        });
+        for query in [
+            "  blocked-latency  ",
+            "  BLOCKED-COMMAND  ",
+            "  blocked-alias  ",
+        ] {
+            let found = DevAgentsHub::find_runtime(dev.clone(), query.to_owned(), None)
+                .await
+                .expect("find runtime");
+            assert!(
+                found.is_none(),
+                "padded missing latency helper must never resolve for {query:?}"
+            );
+        }
     }
 }

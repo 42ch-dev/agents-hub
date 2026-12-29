@@ -57,6 +57,7 @@ const SESSION_BUDGET: Duration = Duration::from_secs(30);
 // Total handshake bound covers every stage plus reclaim cleanup margin so a slow
 // initialize never starves session/new below its own stage budget.
 const HANDSHAKE_CLEANUP_MARGIN: Duration = Duration::from_secs(5);
+#[cfg(test)]
 const HANDSHAKE_BUDGET: Duration = STARTUP_BUDGET
     .saturating_add(INITIALIZE_BUDGET)
     .saturating_add(SESSION_BUDGET)
@@ -68,27 +69,110 @@ const EXIT_OBSERVATION_BUDGET: Duration = Duration::from_millis(500);
 const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
 const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "ACP host authentication is unavailable; log in with the ACP host or configure credentials in the ACP host's own configuration or the caller environment";
 
+/// Explicit ACP protocol-step deadline budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AcpTimeouts {
+    /// Bound from spawn to the first stdout byte.
+    pub startup: Duration,
+    /// Bound for the initialize response after the first byte.
+    pub initialize: Duration,
+    /// Bound for session/new, session/load and session/resume.
+    pub session: Duration,
+    /// Bound for a cancelled turn to settle.
+    pub cancel_wait: Duration,
+}
+
+impl Default for AcpTimeouts {
+    fn default() -> Self {
+        Self {
+            startup: STARTUP_BUDGET,
+            initialize: INITIALIZE_BUDGET,
+            session: SESSION_BUDGET,
+            cancel_wait: CANCEL_WAIT_BUDGET,
+        }
+    }
+}
+
+impl AcpTimeouts {
+    /// Creates the production ACP deadline budgets.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the first-byte startup budget.
+    #[must_use]
+    pub fn with_startup(mut self, startup: Duration) -> Self {
+        self.startup = startup;
+        self
+    }
+
+    /// Replaces the initialize response budget.
+    #[must_use]
+    pub fn with_initialize(mut self, initialize: Duration) -> Self {
+        self.initialize = initialize;
+        self
+    }
+
+    /// Replaces the session request budget.
+    #[must_use]
+    pub fn with_session(mut self, session: Duration) -> Self {
+        self.session = session;
+        self
+    }
+
+    /// Replaces the cancel wait budget.
+    #[must_use]
+    pub fn with_cancel_wait(mut self, cancel_wait: Duration) -> Self {
+        self.cancel_wait = cancel_wait;
+        self
+    }
+
+    fn handshake_budget(&self) -> Duration {
+        self.startup
+            .saturating_add(self.initialize)
+            .saturating_add(self.session)
+            .saturating_add(HANDSHAKE_CLEANUP_MARGIN)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Deadlines {
     started: Instant,
     latency_started: Instant,
+    timeouts: AcpTimeouts,
 }
 
 impl Deadlines {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_timeouts(AcpTimeouts::default())
+    }
+
+    fn with_timeouts(timeouts: AcpTimeouts) -> Self {
         let started = Instant::now();
         Self {
             started,
             latency_started: started,
+            timeouts,
         }
     }
 
     fn startup_deadline(&self) -> Instant {
-        self.started + STARTUP_BUDGET
+        self.started + self.timeouts.startup
     }
 
     fn total_deadline(&self) -> Instant {
-        self.started + HANDSHAKE_BUDGET
+        self.started + self.timeouts.handshake_budget()
+    }
+
+    fn initialize_budget(&self) -> Duration {
+        self.timeouts.initialize
+    }
+
+    fn session_budget(&self) -> Duration {
+        self.timeouts.session
     }
 
     fn mark_handshake_start(&mut self) {
@@ -616,7 +700,7 @@ async fn apply_session_config_option(
 ) -> Result<(), Refused> {
     let request = SetSessionConfigOptionRequest::new(session_id.clone(), option_id.clone(), value);
     let response = tokio::time::timeout(
-        deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+        deadlines.remaining(HandshakeStage::SessionNew, deadlines.session_budget()),
         connection.send_request(request).block_task(),
     )
     .await
@@ -1200,6 +1284,7 @@ fn initialize_request(client_info: Option<&ClientInfo>) -> InitializeRequest {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AcpDriver {
     supervisor: Supervisor,
+    timeouts: AcpTimeouts,
 }
 
 impl AcpDriver {
@@ -1208,6 +1293,16 @@ impl AcpDriver {
     pub fn new() -> Self {
         Self {
             supervisor: Supervisor::new(),
+            timeouts: AcpTimeouts::default(),
+        }
+    }
+
+    /// Creates an ACP driver with explicit deadline budgets.
+    #[must_use]
+    pub fn with_timeouts(timeouts: AcpTimeouts) -> Self {
+        Self {
+            supervisor: Supervisor::new(),
+            timeouts,
         }
     }
 
@@ -1222,7 +1317,7 @@ impl AcpDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
-        let deadlines = Deadlines::new();
+        let deadlines = Deadlines::with_timeouts(self.timeouts);
         let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
             &self.supervisor,
@@ -1327,7 +1422,12 @@ impl AcpDriver {
                 .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
                     let init = match await_initialize_response(
                         &task_trace,
-                        || deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+                        || {
+                            deadlines.remaining(
+                                HandshakeStage::Initialize,
+                                deadlines.initialize_budget(),
+                            )
+                        },
                         connection
                             .send_request(initialize_request(client_info.as_ref()))
                             .block_task(),
@@ -1402,7 +1502,10 @@ impl AcpDriver {
                                 .mcp_servers(mcp_servers)
                                 .system_prompt(system_prompt.clone());
                             match tokio::time::timeout(
-                                deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                                deadlines.remaining(
+                                    HandshakeStage::SessionNew,
+                                    deadlines.session_budget(),
+                                ),
                                 connection.send_request(request).block_task(),
                             )
                             .await
@@ -1428,7 +1531,10 @@ impl AcpDriver {
                                 .mcp_servers(mcp_servers)
                                 .system_prompt(system_prompt.clone());
                             let load_result = tokio::time::timeout(
-                                deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                                deadlines.remaining(
+                                    HandshakeStage::SessionNew,
+                                    deadlines.session_budget(),
+                                ),
                                 connection.send_request(request).block_task(),
                             )
                             .await;
@@ -1453,7 +1559,8 @@ impl AcpDriver {
                             .mcp_servers(mcp_servers)
                             .system_prompt(system_prompt.clone());
                         match tokio::time::timeout(
-                            deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                            deadlines
+                                .remaining(HandshakeStage::SessionNew, deadlines.session_budget()),
                             connection.send_request(request).block_task(),
                         )
                         .await
@@ -1563,6 +1670,7 @@ impl AcpDriver {
                 connection_task: Mutex::new(Some(join)),
 
                 runtime: runtime_handle,
+                timeouts: self.timeouts,
                 closed: AtomicBool::new(false),
                 close_proof: Mutex::new(None),
                 prompt_dispatched: Arc::new(AtomicBool::new(false)),
@@ -1659,7 +1767,7 @@ impl Driver for AcpDriver {
         profile: SessionProfile,
         binding_id: Option<&str>,
     ) -> Result<ProbeReport, Refused> {
-        let mut deadlines = Deadlines::new();
+        let mut deadlines = Deadlines::with_timeouts(self.timeouts);
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
             &self.supervisor,
@@ -1706,7 +1814,12 @@ impl Driver for AcpDriver {
                 .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
                     let outcome = match await_initialize_response(
                         &task_trace,
-                        || deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+                        || {
+                            deadlines.remaining(
+                                HandshakeStage::Initialize,
+                                deadlines.initialize_budget(),
+                            )
+                        },
                         connection
                             .send_request(initialize_request(client_info.as_ref()))
                             .block_task(),
@@ -1807,6 +1920,7 @@ pub struct AcpSession {
     connection_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 
     runtime: RuntimeHandle,
+    timeouts: AcpTimeouts,
     closed: AtomicBool,
     close_proof: Mutex<Option<ReclaimProof>>,
     prompt_dispatched: Arc<AtomicBool>,
@@ -1843,7 +1957,7 @@ impl AcpSession {
         let request =
             SetSessionConfigOptionRequest::new(self.session_id.clone(), option_id.clone(), value);
         let response = tokio::time::timeout(
-            SESSION_BUDGET,
+            self.timeouts.session,
             self.connection.send_request(request).block_task(),
         )
         .await
@@ -2229,9 +2343,12 @@ impl Session for AcpSession {
                     .with_prompt_dispatched(*active.borrow())
             })?;
         if *active.borrow()
-            && tokio::time::timeout(CANCEL_WAIT_BUDGET, active.wait_for(|active| !*active))
-                .await
-                .is_err()
+            && tokio::time::timeout(
+                self.timeouts.cancel_wait,
+                active.wait_for(|active| !*active),
+            )
+            .await
+            .is_err()
         {
             return Err(Refused::from(Refusal::Timeout)
                 .with_stage(FailureStage::Cancel)
@@ -2479,6 +2596,32 @@ mod tests {
             deadlines.started + HANDSHAKE_BUDGET
         );
         assert!(deadlines.total_deadline() < now + HANDSHAKE_BUDGET);
+    }
+
+    #[test]
+    fn default_timeouts_exceed_legacy_initialize_bound() {
+        let defaults = AcpTimeouts::default();
+        assert!(defaults.initialize > Duration::from_secs(5));
+        assert_eq!(defaults.handshake_budget(), HANDSHAKE_BUDGET);
+    }
+
+    #[test]
+    fn custom_timeouts_scale_stage_and_total_deadlines() {
+        let timeouts = AcpTimeouts::default()
+            .with_startup(Duration::from_millis(200))
+            .with_initialize(Duration::from_millis(300))
+            .with_session(Duration::from_millis(400));
+        let deadlines = Deadlines::with_timeouts(timeouts);
+        assert_eq!(
+            deadlines.startup_deadline(),
+            deadlines.started + Duration::from_millis(200)
+        );
+        assert_eq!(
+            deadlines.total_deadline(),
+            deadlines.started + timeouts.handshake_budget()
+        );
+        assert_eq!(deadlines.initialize_budget(), Duration::from_millis(300));
+        assert_eq!(deadlines.session_budget(), Duration::from_millis(400));
     }
 
     #[test]
@@ -2731,6 +2874,7 @@ mod tests {
             process: Mutex::new(None),
             connection_task: Mutex::new(None),
             runtime: RuntimeHandle::mint(),
+            timeouts: AcpTimeouts::default(),
             closed: AtomicBool::new(false),
             close_proof: Mutex::new(None),
             prompt_dispatched: Arc::new(AtomicBool::new(false)),
