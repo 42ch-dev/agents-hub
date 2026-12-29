@@ -104,12 +104,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut verified = Vec::new();
             let mut chosen = None;
             for (name, verdict) in report.candidates {
-                let Discovered::Verified(handle) = verdict else { continue };
+                let Discovered::Verified(handle) = verdict else {
+                    continue;
+                };
                 verified.push(name.clone());
                 if chosen.is_some() {
                     continue;
                 }
-                if hub.supported_profiles(&handle)?.contains(&SessionProfile::Agentic)
+                if hub
+                    .supported_profiles(&handle)?
+                    .contains(&SessionProfile::Agentic)
                     && hub
                         .capabilities_for(&handle, SessionProfile::Agentic)?
                         .permission_policy
@@ -119,7 +123,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let Some((name, handle)) = chosen else {
                 if verified.is_empty() {
-                    println!("no verified runtime found; install a supported CLI or try the mock-acp test double: docs/quickstart-rust.md#minimal-acp-test-double-mock-acp");
+                    println!(
+                        "no verified runtime found; install a supported CLI or try the mock-acp test double: docs/quickstart-rust.md#minimal-acp-test-double-mock-acp"
+                    );
                 } else {
                     println!(
                         "no verified agentic runtime supports approval prompts (verified: {})",
@@ -164,7 +170,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(close_error) => {
             return Err(std::io::Error::other(match outcome {
                 Ok(_) => format!("close failed: {close_error}"),
-                Err(turn_error) => format!("turn failed: {turn_error}; close failed: {close_error}"),
+                Err(turn_error) => {
+                    format!("turn failed: {turn_error}; close failed: {close_error}")
+                }
             })
             .into());
         }
