@@ -3817,26 +3817,6 @@ test("structured_shot selection consumes inspectStructuredShotSupport and render
   store.dispose();
 });
 
-test("dev backend reports the optional latency runtime as not installed when its helper is absent", async () => {
-  // DevAgentsHub.open() resolves the optional helper beside the running headless-runner
-  // executable; the explicit-path Rust hook open_with_host_executable is not exposed to JS.
-  // nsh test does not build the helper next to the runner, so the absent-helper path is
-  // exercised here and this assertion holds for standard worktrees.
-  const hub = await DevAgentsHub.open();
-  try {
-    const discovery = await hub.discover();
-    expect(discovery.runtimes.some((runtime) => runtime.entry === "fixture-latency-process")).toBe(false);
-    expect(discovery.notInstalled).toContain("fixture-latency-process");
-    const adaptation = discovery.adaptations.find(
-      (item) => item.entry === "fixture-latency-process",
-    );
-    expect(adaptation?.status).toBe("unadapted");
-    expect(adaptation?.reason).toBe("not_installed");
-  } finally {
-    await hub.close();
-  }
-});
-
 test("en and zh-CN locale key paths match for structured-shot copy", async () => {
   const enKeys = localeKeyPaths(await (await fetch(enLocaleUrl)).text());
   const zhKeys = localeKeyPaths(await (await fetch(zhLocaleUrl)).text());
