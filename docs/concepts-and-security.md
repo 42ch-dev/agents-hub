@@ -408,7 +408,7 @@ for all 26 manifest hosts: **3 Live-verified Tier-2** (`codex`, `opencode`, `omp
 `amp`, `kiro-cli`, `kilo`, `vibe-acp`, `codebuddy`, `goose`, `gemini`, `mastracode`,
 `muse`, `command-code`, `prime-agent`). The dated `2026-12-29` live evidence is single local
 host; it covers discovery/trust, Tier-1, `list_models`, and clean reclaim for the nine
-installed non-`claude` hosts and their 11 tested host/binding runs; `claude` remains
+installed non-`claude` hosts and their 12 tested host/binding runs; `claude` remains
 SDK-supported via `claude-codes` and the 16 community ACP claims remain unverified;
 conformance Tier-2 is implemented only for `omp`, `codex`, and `opencode`. Absent
 binaries, dry-run rows, and `unsupported` results never count
