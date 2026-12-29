@@ -3628,6 +3628,16 @@ async fn rich_frames_and_usage_map_from_acp_updates() {
         }
         _ => unreachable!("matched failed tool update"),
     }
+    assert!(
+        frames.iter().any(|frame| matches!(
+            frame,
+            TurnFrame::Usage { usage }
+                if usage.to_usage().context_window_used == Some(1200)
+                    && usage.to_usage().context_window_size == Some(8192)
+                    && usage.to_usage().cost_usd == Some(0.25)
+        )),
+        "live usage frame emitted mid-turn: {frames:?}"
+    );
     let usage = outcome.usage.expect("usage update recorded");
     assert_eq!(usage.input_tokens, 0);
     assert_eq!(usage.output_tokens, 0);

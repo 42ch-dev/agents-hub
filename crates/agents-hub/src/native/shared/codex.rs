@@ -21,7 +21,7 @@ use crate::{
     PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, SandboxPolicy, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, ToolCallStatus,
-    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
+    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, UsageFrame, readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
@@ -1839,7 +1839,11 @@ async fn stream_turn(
             }
             ServerMessage::Notification(notification) => {
                 if let Notification::ThreadTokenUsageUpdated(update) = &notification {
-                    usage = Some(codex_usage(update));
+                    let reported = codex_usage(update);
+                    sink.push(TurnFrame::Usage {
+                        usage: UsageFrame::from(reported),
+                    })?;
+                    usage = Some(reported);
                 }
                 if let Notification::Error(error) = &notification
                     && let Some(refusal) = error_notification_refusal(error)

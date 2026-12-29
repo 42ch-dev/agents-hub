@@ -3129,6 +3129,9 @@ async fn streaming_message_update_deltas_and_usage_are_reported_without_duplicat
             TurnFrame::Text {
                 delta: "lo".to_owned(),
             },
+            TurnFrame::Usage {
+                usage: agents_hub::Usage::new(7, 13).into(),
+            },
         ]
     );
     assert_clean_proof(&session.close().await.expect("close"));

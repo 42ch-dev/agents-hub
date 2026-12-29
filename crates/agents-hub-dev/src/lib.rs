@@ -32,7 +32,7 @@ mod omp_rpc;
 pub mod supervise;
 
 mod refusal {
-    pub use agents_hub::{Refusal, Refused};
+    pub use agents_hub::{FailureStage, Refusal, Refused};
 }
 
 pub use codex::CodexCatalogDriver;

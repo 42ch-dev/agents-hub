@@ -23,7 +23,7 @@ use crate::{
     HostAuthStatus, ModelInfo, ModelSelection, PermissionMode, ProbeReport, PureReasoningSupport,
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage,
+    Usage, UsageFrame,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -977,7 +977,9 @@ fn map_notification(
             .usage
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(usage);
-        return None;
+        return Some(TurnFrame::Usage {
+            usage: UsageFrame::from(usage),
+        });
     }
     if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
         let (advertised, current) = parse_model_config_options(Some(&update.config_options));
@@ -2312,8 +2314,8 @@ mod tests {
         ));
 
         // Stable ACP v1 `usage_update` carries context-window fill/size rather
-        // than turn input/output tokens, so it records context usage without
-        // emitting a frame or misreporting input/output tokens.
+        // than turn input/output tokens, so it records context usage and emits
+        // a live Usage frame without misreporting input/output tokens.
         let usage: SessionNotification = serde_json::from_value(serde_json::json!({
             "sessionId": "sess_1",
             "update": {
@@ -2325,7 +2327,13 @@ mod tests {
         }))
         .expect("usage_update deserializes");
         assert!(matches!(usage.update, SessionUpdate::UsageUpdate(_)));
-        assert!(map_notification(&usage, &shared).is_none());
+        let frame = map_notification(&usage, &shared).expect("usage frame emitted");
+        let TurnFrame::Usage { usage: reported } = frame else {
+            panic!("expected Usage frame");
+        };
+        assert_eq!(reported.to_usage().context_window_used, Some(1200));
+        assert_eq!(reported.to_usage().context_window_size, Some(8192));
+        assert_eq!(reported.to_usage().cost_usd, Some(0.25));
         let recorded = shared
             .usage
             .lock()

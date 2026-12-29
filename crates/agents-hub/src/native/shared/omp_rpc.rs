@@ -23,7 +23,7 @@ use crate::{
     Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ProbeReport, PureReasoning,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage, VerifiedRuntime,
+    Usage, UsageFrame, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -1200,7 +1200,7 @@ impl Process {
         &mut self,
         frame: &Map<String, Value>,
         consent: &Destination,
-    ) -> Result<(), Refused> {
+    ) -> Result<bool, Refused> {
         match frame.get("type").and_then(Value::as_str) {
             Some("retry_fallback_applied") => {
                 self.inbox_failure = Some(Refusal::ProtocolError);
@@ -1208,10 +1208,10 @@ impl Process {
             }
             Some("message_end") => {
                 let Some(message) = frame.get("message").and_then(Value::as_object) else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if message.get("role").and_then(Value::as_str) != Some("assistant") {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let provider = message.get("provider").and_then(Value::as_str);
                 let model = message.get("model").and_then(Value::as_str);
@@ -1244,10 +1244,11 @@ impl Process {
                 self.matched_assistant = true;
                 if let Some(usage) = message.get("usage").and_then(parse_usage) {
                     add_usage(&mut self.turn_usage, usage);
+                    return Ok(true);
                 }
-                Ok(())
+                Ok(false)
             }
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
@@ -1333,7 +1334,15 @@ impl Process {
                     return Err(protocol_error("omp RPC process closed its stdout"));
                 }
             };
-            self.observe(&frame, consent)?;
+            let usage_updated = self.observe(&frame, consent)?;
+            if usage_updated
+                && let Some(sink) = sink.as_deref_mut()
+                && let Some(usage) = self.turn_usage
+            {
+                sink.push(TurnFrame::Usage {
+                    usage: UsageFrame::from(usage),
+                })?;
+            }
             match frame.get("type").and_then(Value::as_str) {
                 Some("response") | Some("prompt_result") | Some("ready") => {
                     return Ok((frame, streamed_text));

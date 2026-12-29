@@ -12,7 +12,7 @@ use agents_hub::{
     ProbeReport, ProviderInfo, PureReasoning, ReclaimProof, RecoveryClass, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionHandle, SessionOptions,
     SessionProfile, SessionSeal, StructuredShotTask, ToolCallStatus, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, Usage, readonly_reason, validate_mcp_server,
+    TurnOutcome, TurnRequest, Usage, UsageFrame, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -652,6 +652,49 @@ fn usage_optional_fields_round_trip_and_defaults_are_empty() {
         .expect("parse old usage");
     assert_eq!(old, Usage::new(1, 2));
     assert_eq!(Usage::default(), Usage::new(0, 0));
+}
+
+#[test]
+fn turn_frame_and_usage_frame_are_eq_and_round_trip() {
+    fn assert_eq_traits<T: PartialEq + Eq>() {}
+    assert_eq_traits::<TurnFrame>();
+    assert_eq_traits::<UsageFrame>();
+
+    let usage = Usage {
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_tokens: Some(40),
+        cache_write_tokens: Some(10),
+        reasoning_tokens: Some(5),
+        cost_usd: Some(0.25),
+        context_window_used: Some(120),
+        context_window_size: Some(200_000),
+    };
+    let frame = TurnFrame::Usage {
+        usage: UsageFrame::from(usage),
+    };
+    let encoded = serde_json::to_value(&frame).expect("serialize usage frame");
+    assert_eq!(encoded["kind"], "usage");
+    assert_eq!(
+        serde_json::from_value::<TurnFrame>(encoded.clone()).expect("parse usage frame"),
+        frame
+    );
+    assert_eq!(frame, frame.clone());
+    let TurnFrame::Usage { usage: parsed } = frame else {
+        unreachable!("constructed Usage frame");
+    };
+    assert_eq!(parsed.to_usage(), usage);
+    assert_eq!(Usage::from(parsed), usage);
+
+    let other_cost = Usage {
+        cost_usd: Some(0.5),
+        ..usage
+    };
+    assert_ne!(
+        UsageFrame::from(usage),
+        UsageFrame::from(other_cost),
+        "cost must participate in equality"
+    );
 }
 
 struct DummyApprovalHandler;

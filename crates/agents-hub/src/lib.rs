@@ -58,7 +58,7 @@ pub use contracts::{
     ProbeReport, ProviderInfo, ProviderKind, PureReasoning, SandboxPolicy, Sdk, Session,
     SessionOptions, SessionProfile, SessionSeal, StopReason, StructuredShotTask,
     TURN_STREAM_CAPACITY, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    TurnStream, Usage, open_bounded, readonly_reason,
+    TurnStream, Usage, UsageFrame, open_bounded, readonly_reason,
 };
 /// Documented discovery contract; implementation details stay crate-private.
 pub mod discovery {

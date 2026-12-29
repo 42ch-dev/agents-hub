@@ -1032,7 +1032,57 @@ pub enum TurnFrame {
         /// Plan text as reported by the harness.
         text: String,
     },
+    /// Updated usage reported mid-turn by the harness.
+    Usage {
+        /// Snapshot of the usage reported so far.
+        usage: UsageFrame,
+    },
 }
+
+/// `Eq`-safe representation of [`Usage`] for use inside [`TurnFrame`].
+///
+/// `Usage` carries a floating-point `cost_usd`, which cannot derive `Eq`.
+/// Equality compares the IEEE-754 bit pattern of the cost, so `UsageFrame`
+/// remains `Eq` while preserving the exact reported value.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UsageFrame(Usage);
+
+impl UsageFrame {
+    /// Returns the wrapped usage snapshot.
+    #[must_use]
+    pub const fn to_usage(&self) -> Usage {
+        self.0
+    }
+}
+
+impl From<Usage> for UsageFrame {
+    fn from(usage: Usage) -> Self {
+        Self(usage)
+    }
+}
+
+impl From<UsageFrame> for Usage {
+    fn from(frame: UsageFrame) -> Self {
+        frame.0
+    }
+}
+
+impl PartialEq for UsageFrame {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (&self.0, &other.0);
+        a.input_tokens == b.input_tokens
+            && a.output_tokens == b.output_tokens
+            && a.cache_read_tokens == b.cache_read_tokens
+            && a.cache_write_tokens == b.cache_write_tokens
+            && a.reasoning_tokens == b.reasoning_tokens
+            && a.cost_usd.map(f64::to_bits) == b.cost_usd.map(f64::to_bits)
+            && a.context_window_used == b.context_window_used
+            && a.context_window_size == b.context_window_size
+    }
+}
+
+impl Eq for UsageFrame {}
 
 /// The reason a turn stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

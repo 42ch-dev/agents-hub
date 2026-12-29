@@ -26,7 +26,7 @@ use crate::{
     HostAuthStatus, McpServer, McpTransport, PermissionMode, ProbeReport, PureReasoningSupport,
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, ToolCallStatus, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, Usage,
+    TurnOutcome, TurnRequest, Usage, UsageFrame,
 };
 use async_trait::async_trait;
 use claude_codes::io::{
@@ -163,7 +163,7 @@ fn mcp_tool_result_frame(result: &claude_codes::McpToolResultBlock) -> TurnFrame
     }
 }
 
-fn apply_result_usage(state: &mut Option<Usage>, result: &claude_codes::io::ResultMessage) {
+fn apply_result_usage(state: &mut Option<Usage>, result: &claude_codes::io::ResultMessage) -> bool {
     let had_usage = state.is_some();
     let mut usage = state.take().unwrap_or_else(|| Usage::new(0, 0));
     let mut reported_any = had_usage;
@@ -209,6 +209,7 @@ fn apply_result_usage(state: &mut Option<Usage>, result: &claude_codes::io::Resu
     if reported_any {
         *state = Some(usage);
     }
+    reported_any
 }
 
 fn claude_mcp_config(
@@ -968,7 +969,7 @@ fn process_output(
                 return Err(host_auth_unavailable());
             }
             if let Some(reported) = &message.message.usage {
-                state.usage = Some(Usage {
+                let usage = Usage {
                     input_tokens: u64::from(reported.input_tokens),
                     output_tokens: u64::from(reported.output_tokens),
                     cache_read_tokens: (reported.cache_read_input_tokens > 0)
@@ -979,7 +980,11 @@ fn process_output(
                     cost_usd: None,
                     context_window_used: None,
                     context_window_size: None,
-                });
+                };
+                state.usage = Some(usage);
+                sink.push(TurnFrame::Usage {
+                    usage: UsageFrame::from(usage),
+                })?;
             }
             for block in &message.message.content {
                 match block {
@@ -1075,7 +1080,13 @@ fn process_output(
             }
         }
         ClaudeOutput::Result(result) => {
-            apply_result_usage(&mut state.usage, &result);
+            if apply_result_usage(&mut state.usage, &result)
+                && let Some(usage) = state.usage
+            {
+                sink.push(TurnFrame::Usage {
+                    usage: UsageFrame::from(usage),
+                })?;
+            }
             if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
                 if state.is_structured_shot {
                     let Some(value) = result.structured_output else {

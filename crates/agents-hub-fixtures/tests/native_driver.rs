@@ -4747,6 +4747,14 @@ async fn codex_rich_frames_and_usage_map_from_notifications() {
         TurnFrame::ToolCallUpdate { diff: Some(diff), .. }
             if diff == "--- a\n+++ b\n+line"
     )));
+    assert!(
+        frames.iter().any(|frame| matches!(
+            frame,
+            TurnFrame::Usage { usage } if usage.to_usage().input_tokens == 100
+                && usage.to_usage().context_window_size == Some(200_000)
+        )),
+        "live usage frame emitted mid-turn: {frames:?}"
+    );
     assert_eq!(
         outcome.usage,
         Some(agents_hub::Usage {

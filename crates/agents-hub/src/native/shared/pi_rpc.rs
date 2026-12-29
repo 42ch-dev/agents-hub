@@ -27,7 +27,7 @@ use crate::{
     ContentBlock, Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo,
     ModelSelection, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
+    StopReason, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, UsageFrame,
     VerifiedRuntime,
 };
 use async_trait::async_trait;
@@ -1166,19 +1166,33 @@ async fn send_prompt(
                     {
                         saw_message_end_usage = true;
                         add_usage(&mut turn_usage, usage);
+                        if let Some(total) = turn_usage {
+                            sink.push(TurnFrame::Usage {
+                                usage: UsageFrame::from(total),
+                            })
+                            .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
+                        }
                     }
                 }
                 "agent_end" => {
                     if !saw_message_end_usage
                         && let Some(messages) = frame.get("messages").and_then(Value::as_array)
                     {
+                        let mut updated = false;
                         for message in messages {
                             if let Some(object) = message.as_object()
                                 && object.get("role").and_then(Value::as_str) == Some("assistant")
                                 && let Some(usage) = object.get("usage").and_then(parse_usage)
                             {
                                 add_usage(&mut turn_usage, usage);
+                                updated = true;
                             }
+                        }
+                        if updated && let Some(total) = turn_usage {
+                            sink.push(TurnFrame::Usage {
+                                usage: UsageFrame::from(total),
+                            })
+                            .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
                         }
                     }
                 }
