@@ -225,18 +225,33 @@ async fn stream_example(hub: &AgentsHub, runtime: &RuntimeHandle) -> Result<(), 
     let session: Arc<dyn Session> = Arc::from(hub.open_session(runtime, SessionOptions::new(hub.cwd())).await?);
     let mut stream = Arc::clone(&session).turn_stream(TurnRequest::agentic("Summarize the repository"));
     let control = stream.session_arc();
-    while let Some(frame) = stream.next_frame().await? {
-        println!("frame={frame:?}");
-    }
-    let outcome = stream.finish().await?;
+    let outcome = async move {
+        while let Some(frame) = stream.next_frame().await? {
+            println!("frame={frame:?}");
+        }
+        stream.finish().await
+    }.await;
     drop(control);
-    let proof = session.close().await?;
-    println!("stop={:?} reclaim={:?}", outcome.stop, proof.class());
+    let proof = match session.close().await {
+        Ok(proof) => proof,
+        Err(close_error) => {
+            return Err(std::io::Error::other(match outcome {
+                Ok(_) => format!("close failed: {close_error}"),
+                Err(turn_error) => format!("turn failed: {turn_error}; close failed: {close_error}"),
+            }).into());
+        }
+    };
+    println!(
+        "reclaim={:?} reason={:?} leader={:?} tree={:?} abort={:?} cleanup={:?}",
+        proof.class(), proof.reason, proof.leader_exit, proof.tree_exit, proof.abort, proof.cleanup
+    );
+    let outcome = outcome?;
+    println!("stop={:?}", outcome.stop);
     Ok(())
 }
 ```
 
-- `next_frame()` returns `Ok(Some(frame))` in order, `Ok(None)` after a successful completion, or the turn refusal after any buffered frames are delivered. `finish(self)` drives the turn to completion, discards unconsumed frames, and returns `TurnOutcome`.
+The snippet captures the turn result, always awaits `session.close()`, inspects every `ReclaimProof` field plus `class()`, and reports turn and close refusals together before returning. `next_frame()` returns `Ok(Some(frame))` in order, `Ok(None)` after a successful completion, or the turn refusal after any buffered frames are delivered. `finish(self)` drives the turn to completion, discards unconsumed frames, and returns `TurnOutcome`.
 - `capacity()` and `buffered_frames()` report the bounded queue; `session_arc()` returns the queue-aware cloneable handle so external `cancel()` and `steer()` can signal the stream.
 - `cancel()` and `steer()` wait for the turn's first poll so they target an active turn. A full buffer does not block `cancel`; `steer` waits for capacity so no frames are lost.
 - `TurnStream` owns an `Arc` session. Dropping it sends a non-blocking stop signal and aborts the stored blocking task without joining a worker thread. Without a current Tokio runtime, a dedicated thread drives the same producer until the stop signal ends it.

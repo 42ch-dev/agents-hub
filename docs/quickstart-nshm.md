@@ -140,12 +140,20 @@ const session = await hub.openSession(runtime, { profile: "agentic", timeoutMs: 
 try {
   const advertised = await session.advertisedModels().catch(() => []);
   const current = await session.currentModel().catch(() => null);
-  await session.setModel({ modelId: "my-model", provider: "openai" });
-  console.log(models?.defaultModel ?? null, advertised.length, current?.modelId, await session.currentModel());
+  const switched = await session
+    .setModel({ modelId: "my-model", provider: "openai" })
+    .then(() => true, (error) => {
+      const refusal = AgentsHub.parseRefusal(error);
+      if (refusal?.code === "UNSUPPORTED") return false; // only acp, pi-rpc, and codex support setModel
+      throw error;
+    });
+  console.log(models?.defaultModel ?? null, advertised.length, current?.modelId, switched, await session.currentModel());
 } finally {
   await session.close();
 }
 ```
+
+`session.setModel(...)` switches an open session in place on `acp`, `pi-rpc`, and `codex`; other drivers and sessions without an advertised model option reject with `UNSUPPORTED`, which the example handles instead of throwing so it also works when the earlier snippet selected `omp`.
 
 ## NSHM lifecycle
 
