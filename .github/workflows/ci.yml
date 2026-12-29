@@ -350,6 +350,7 @@ jobs:
             ${{ runner.temp }}/agents-hub-test-diagnostics
             ${{ runner.temp }}/agents-hub-test-diagnostics-doctests
             ${{ runner.temp }}/agents-hub-test-diagnostics-conformance
+            ${{ runner.temp }}/agents-hub-test-diagnostics-conformance-nodefault
           retention-days: 7
       # Per-test timings, also from a red run.
       - name: Upload nextest report

@@ -691,7 +691,7 @@ struct ReclaimState {
 struct ReclaimShared {
     state: Mutex<ReclaimState>,
     notify: Notify,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     barrier: Mutex<Option<Arc<Notify>>>,
 }
 
@@ -700,12 +700,12 @@ impl ReclaimShared {
         Arc::new(Self {
             state: Mutex::new(ReclaimState::default()),
             notify: Notify::new(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             barrier: Mutex::new(None),
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_barrier(&self, barrier: Arc<Notify>) {
         *self
             .barrier
@@ -713,7 +713,7 @@ impl ReclaimShared {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn barrier(&self) -> Option<Arc<Notify>> {
         self.barrier
             .lock()
@@ -721,7 +721,7 @@ impl ReclaimShared {
             .clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn is_inflight(&self) -> bool {
         self.lock().inflight
     }
@@ -1122,12 +1122,12 @@ impl OmpStructuredShotSession {
             process.take()
         };
         let shared = Arc::clone(&self.reclaim);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let barrier = self.reclaim.barrier();
         // Reclaim runs in a detached task so cancelling a caller can never
         // leave the claim inflight without a proof.
         tokio::spawn(async move {
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             if let Some(barrier) = barrier {
                 barrier.notified().await;
             }

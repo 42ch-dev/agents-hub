@@ -1352,7 +1352,7 @@ struct ReclaimState {
 struct ReclaimShared {
     state: StdMutex<ReclaimState>,
     notify: Notify,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     barrier: StdMutex<Option<Arc<Notify>>>,
 }
 
@@ -1364,12 +1364,12 @@ impl ReclaimShared {
                 started: false,
             }),
             notify: Notify::new(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             barrier: StdMutex::new(None),
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_barrier(&self, barrier: Arc<Notify>) {
         *self
             .barrier
@@ -1377,7 +1377,7 @@ impl ReclaimShared {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn barrier(&self) -> Option<Arc<Notify>> {
         self.barrier
             .lock()
@@ -1393,7 +1393,7 @@ impl ReclaimShared {
                 started: true,
             }),
             notify: Notify::new(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             barrier: StdMutex::new(None),
         })
     }
@@ -1536,10 +1536,10 @@ impl ClaudeSession {
     fn start_tree_reclaim(&self, tree: TreeGuard, reason: ReclaimReason, abort: AbortObservation) {
         self.reclaim.begin();
         let shared = Arc::clone(&self.reclaim);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let barrier = self.reclaim.barrier();
         tokio::spawn(async move {
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             if let Some(barrier) = barrier {
                 barrier.notified().await;
             }

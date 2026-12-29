@@ -1824,7 +1824,7 @@ struct ReclaimState {
 struct ReclaimShared {
     state: Mutex<ReclaimState>,
     notify: Notify,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     barrier: Mutex<Option<Arc<Notify>>>,
 }
 
@@ -1836,12 +1836,12 @@ impl ReclaimShared {
                 started: false,
             }),
             notify: Notify::new(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             barrier: Mutex::new(None),
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_barrier(&self, barrier: Arc<Notify>) {
         *self
             .barrier
@@ -1849,7 +1849,7 @@ impl ReclaimShared {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn barrier(&self) -> Option<Arc<Notify>> {
         self.barrier
             .lock()
@@ -1865,7 +1865,7 @@ impl ReclaimShared {
                 started: true,
             }),
             notify: Notify::new(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             barrier: Mutex::new(None),
         })
     }
@@ -1971,10 +1971,10 @@ impl OmpRpcSession {
     ) {
         self.reclaim.begin();
         let shared = Arc::clone(&self.reclaim);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let barrier = self.reclaim.barrier();
         tokio::spawn(async move {
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             if let Some(barrier) = barrier {
                 barrier.notified().await;
             }
@@ -2354,24 +2354,20 @@ impl Session for OmpRpcSession {
         }
         if !self.reclaim.started() {
             let process = self.process.lock().await.take();
+            let (reason, abort) = if active {
+                (ReclaimReason::Cancelled, AbortObservation::Requested)
+            } else {
+                (ReclaimReason::Shutdown, AbortObservation::NotRequested)
+            };
             if let Some(process) = process {
-                let (reason, abort) = if active {
-                    (ReclaimReason::Cancelled, AbortObservation::Requested)
-                } else {
-                    (ReclaimReason::Shutdown, AbortObservation::NotRequested)
-                };
                 self.start_process_reclaim(process, reason, abort);
             } else {
                 self.reclaim.complete(ReclaimProof {
                     pgid: None,
-                    reason: ReclaimReason::Shutdown,
+                    reason,
                     leader_exit: LeaderExit::NotObserved,
                     tree_exit: TreeExit::Gone,
-                    abort: if active {
-                        AbortObservation::Requested
-                    } else {
-                        AbortObservation::NotRequested
-                    },
+                    abort,
                     cleanup: Cleanup::NotNeeded,
                 });
             }
@@ -2534,6 +2530,20 @@ mod tests {
         assert_eq!(session.close().await.expect("second no-spawn close"), proof);
         assert_eq!(proof.class(), crate::ReclaimClass::Reclaimed);
         assert_eq!(session.reclaim_proof().await, Some(proof));
+    }
+
+    #[tokio::test]
+    async fn active_close_without_process_synthesizes_cancelled_requested_proof() {
+        let mut session = session_with_proof(failed_proof());
+        session.reclaim = super::ReclaimShared::new();
+        session.closed.store(false, super::Ordering::Release);
+        session.active.store(true, super::Ordering::Release);
+        let proof = session.close().await.expect("active no-process close");
+        assert_eq!(proof.pgid, None);
+        assert_eq!(proof.reason, ReclaimReason::Cancelled);
+        assert_eq!(proof.abort, AbortObservation::Requested);
+        assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+        assert_eq!(proof.tree_exit, TreeExit::Gone);
     }
 
     #[test]
