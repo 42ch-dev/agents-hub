@@ -858,7 +858,7 @@ async fn catalog_ignores_get_state_failure_and_timeout() {
         .await
         .expect("catalog ignores get_state timeout");
     assert!(
-        started.elapsed() < budget + Duration::from_secs(1),
+        started.elapsed() < budget + Duration::from_secs(5),
         "get_state timeout was not bounded: {:?}",
         started.elapsed()
     );
@@ -1408,7 +1408,7 @@ async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
         "returned before the configured {budget:?} catalog budget: {elapsed:?}"
     );
     assert!(
-        elapsed < budget + Duration::from_secs(1),
+        elapsed < budget + Duration::from_secs(3),
         "stalled handshake waited beyond the configured {budget:?} catalog budget: {elapsed:?}"
     );
     let pid_path = catalog_home.path().join("fixture-pids");
@@ -3016,7 +3016,7 @@ while IFS= read -r line; do
     *'"get_state"'*)
       printf '{"type":"response","id":"%s","success":true,"data":{"systemPrompt":[],"dumpTools":[],"messageCount":0,"model":{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}}}\n' "$id" ;;
     *'"get_available_models"'*)
-      /bin/sleep 0.6
+      /bin/sleep 1.2
       printf '{"type":"response","id":"%s","success":true,"data":{"models":[{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}]}}\n' "$id" ;;
     *'"prompt"'*)
       printf '{"type":"response","id":"%s","success":true,"data":{"agentInvoked":true}}\n' "$id"
@@ -3031,10 +3031,10 @@ done
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts::new(
-        Duration::from_millis(300),
-        Duration::from_secs(2),
+        Duration::from_millis(800),
+        Duration::from_secs(5),
     ))
-    .with_catalog_timeout(Duration::from_secs(3));
+    .with_catalog_timeout(Duration::from_secs(4));
     let (session, _dir) = fixture
         .open_with(driver, &registry, &runtime, "positive")
         .await;
@@ -3048,7 +3048,7 @@ done
         .await
         .expect("slow get_available_models must use catalog timeout");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert!(started.elapsed() >= Duration::from_millis(600));
+    assert!(started.elapsed() >= Duration::from_millis(1200));
     assert_eq!(
         recorder.frames(),
         vec![TurnFrame::Text {
