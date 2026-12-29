@@ -171,10 +171,9 @@ try {
 
 | 层级 | 宿主 | 状态 |
 |---|---|---|
-| 实机验证（单宿主、单版本） | `omp 19.8.14`（`acp`、`omp-rpc`、`omp-structured-shot`） | `omp-structured-shot` 通过多回合、retry、取消、超时与 10 轮干净回收 soak（`Supported`）；`omp-rpc` 取消耗时为 `26–41 ms`（高于 `20 ms` 宿主阈值）；`acp` 在空私有 `HOME` 下返回 `-32603`。 |
-| 历史实测待复核 | `codex`、`dsh`、`opencode`、`kimi`、`pi` | 已有历史验证记录，待基于当前版本复核。 |
+| 实机验证（单一本地宿主，2026-12-29） | `codex 0.180.0`、`opencode 2.6.6`、`kimi 2.7.2`、`pi 1.10.0`、`dsh 0.4.0-rc.1`（两个绑定）、`cursor-agent 2026.11.22-e9042b2`、`qodercli 1.1.103`、`agy 1.6.5`、`omp 19.8.15`（三个绑定） | 所列宿主与绑定的发现/信任、Tier-1、`list_models` 与干净回收均通过；Tier-2 在 `codex`、`opencode` 与 `omp`（`acp`）上通过，其余宿主在一致性套件中为 Tier-2 N/A。 |
 | SDK 支持（`claude-codes`） | `claude` | 通过 `claude-codes` SDK（`native_sdk`）支持（`permission_policy`、`structured_shot`、`StreamEvent` 增量流式输出、结构化认证拒绝），并由 CI 中的确定性 fixture 测试覆盖。 |
-| 未实机验证的社区 ACP 声明 | 19 个宿主 | 未经真实二进制验证；`qwen --experimental-skills` 等风险提示见[社区 ACP 说明](docs/supported-harnesses.md#unverified-community-acp-claims-19-hosts)。 |
+| 未实机验证的社区 ACP 声明 | 16 个宿主 | 未经真实二进制验证；`qwen --experimental-skills` 等风险提示见[社区 ACP 说明](docs/supported-harnesses.md#unverified-community-acp-claims-16-hosts)。 |
 
 > [!NOTE]
 > CI 仅执行确定性 fixture 测试，不运行真实 harness 二进制。

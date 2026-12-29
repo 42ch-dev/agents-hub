@@ -401,9 +401,13 @@ signal to handle remaining descendants rather than a successful cleanup.
 ## Verification tiers and limitations
 
 Verification evidence is tiered in [supported harnesses](supported-harnesses.md#verification-tiers):
-live-verified (single host, single version `omp 19.8.14`), historical observations
-pending recheck, unverified community ACP claims, and SDK-supported (`claude-codes`).
-Absent binaries, dry-run rows, and `unsupported` results never count as passes; CI
-does not execute real harness binaries. Dated installed-host records live in
-[CHANGELOG.md](../CHANGELOG.md). Platform, packaging, and known limitations are
+live-verified on one local host on `2026-12-29` for the installed mainstream CLIs
+(`codex`, `opencode`, `kimi`, `pi`, `dsh` on both bindings, `cursor-agent`,
+`qodercli`, `agy`, and `omp` on all three bindings), SDK-supported (`claude-codes`)
+for `claude`. The remaining 16 hosts are unverified community ACP claims. The live
+evidence covers discovery/trust, Tier-1, `list_models`, and clean reclaim for every
+listed host and binding; conformance Tier-2 is implemented only for `omp`, `codex`,
+and `opencode`. Absent binaries, dry-run rows, and `unsupported` results never count
+as passes; CI does not execute real harness binaries. Dated installed-host records
+live in [CHANGELOG.md](../CHANGELOG.md). Platform, packaging, and known limitations are
 maintained in [hosts and platforms](hosts-and-platforms.md#known-limitations-and-roadmap).

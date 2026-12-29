@@ -91,9 +91,9 @@ Dated installed-host and workspace verification records are kept in
 tests, MSRVs, rustdoc, Native Shell consumers, and docs on every Ubuntu Linux run; the
 dedicated off-PR workflows cover macOS, Windows, and Nix. Driver behavior
 in the support matrix is backed by deterministic fixture tests, not by assuming every
-built-in host binary is installed; live evidence tiers, including the single-host,
-single-version `omp 19.8.14` evidence, are recorded in [supported
-harnesses](supported-harnesses.md#verification-tiers). For two-tier host-auth
+built-in host binary is installed; live evidence tiers, including the dated
+`2026-12-29` single-local-host evidence for the installed mainstream CLIs, are recorded
+in [supported harnesses](supported-harnesses.md#verification-tiers). For two-tier host-auth
 classification and installed-host auth limits, see [Host-owned authentication and
 sanitized refusal](concepts-and-security.md#host-owned-authentication-and-sanitized-refusal).
 

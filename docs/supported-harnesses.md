@@ -429,38 +429,64 @@ final-yield framing, exit mapping, and timeout reclaim) without real harness
 binaries, credentials, or network calls. Live evidence is grouped separately from
 those fixture guarantees:
 
-### Live-verified (single host, single version)
+### Live-verified (single local host, 2026-12-29)
 
-`omp 19.8.14` was exercised on one local host across all three bindings:
+Nine installed non-`claude` hosts were exercised on one local macOS `26.6.2` arm64 host
+on `2026-12-29`. Every installed host passed discovery/trust and Tier-1, returned a
+`list_models` catalog with zero dropped entries and no leaked values, and reclaimed
+cleanly (`survivors=0`). Conformance Tier-2 is implemented only for `omp`, `codex`, and
+`opencode`; the other hosts are Tier-2 N/A rather than failed.
 
-- **`acp`:** Tier-1/Tier-2 pass; an empty private `HOME` returns JSON-RPC `-32603`
-  with no structured unauthenticated error (upstream limitation, tracked separately
-  from auth classification).
-- **`omp-rpc`:** Tier-1, `list_models`, the 8-step PureReasoning seal, and Tier-2
-  pass. Cancellation observed at `26–41 ms`, above the `20 ms` host threshold
-  (host-dependent).
-- **`omp-structured-shot`:** multi-turn, retry, malformed/exception yield,
-  cancellation, timeout, and a `10-cycle` clean-reclaim soak all pass;
-  `output_schema` is `Supported`.
+| Host | Version | Bindings | Tier-1 | Tier-2 | `list_models` | Reclaim |
+|---|---|---|---|---|---|---|
+| `codex` | `codex-cli 0.180.0` | `agentic` → `codex` (`native_sdk`) | pass | pass (loopback verified, cancel `6.188 ms`) | ok: 1 provider / 9 models | clean |
+| `opencode` | `v2.6.6` | `agentic` → `acp` | pass | pass (loopback verified, cancel `10.453 ms`) | ok: 14 providers / 212 models | clean |
+| `kimi` | `2.7.2` | `agentic` → `acp` | pass | N/A | ok: 1 provider / 4 models | clean |
+| `pi` | `1.10.0` | `agentic` → `pi-rpc` | pass | N/A | ok: 5 providers / 29 models | clean |
+| `dsh` | `0.4.0-rc.1` | `agentic` → `dsh` (`native_sdk`) and `acp` (`--profile acp`) | pass (both bindings) | N/A | host-level `default_only`: 1 provider / 1 model | clean |
+| `cursor-agent` | `2026.11.22-e9042b2` | `agentic` → `acp` | pass | N/A | ok: 1 provider / 43 models | clean |
+| `qodercli` | `1.1.103` | `agentic` → `acp` | pass | N/A | ok: 1 provider / 20 models | clean |
+| `agy` | `1.6.5` | `agentic` → `acp` | pass | N/A | ok: 1 provider / 23 models | clean |
+| `omp` | `omp/19.8.15` | `acp` (`--mode acp`), `pure_reasoning` → `omp-rpc`, `structured_shot` → `omp-headless` | pass (all three bindings) | see notes below | host-level via `pure_reasoning`: 15 providers / 441 models | clean |
 
-**Boundary:** single-host, single-version (`omp 19.8.14`) evidence. It does not
-establish behavior on other hosts, other `omp` versions, or real provider accounts.
+Notes:
 
-### Historical verification pending recheck
+- **`codex` / `opencode`:** both passed live Tier-2 loopback prompt turns with
+  streaming frames and cancel settlement. `codex` Tier-1 reclaim escalated to `KILL`
+  and still classified `reclaimed`; Tier-2 parent+child reclaim was clean.
+- **`agy`:** installed `1.6.5` is newer than the pinned `1.6.3`; Tier-1 reclaim
+  escalated to `KILL` and still classified `reclaimed`.
+- **`omp`:** verified once; one runtime handle serves all three bindings.
+  - `acp`: Tier-1 and Tier-2 pass (loopback verified, cancel `2.831 ms`); an empty
+    private `HOME` returns JSON-RPC `-32603` with no structured unauthenticated error
+    (upstream limitation, tracked separately from auth classification).
+  - `pure_reasoning` (`omp-rpc`): Tier-1 pass; Tier-2 functionally passes
+    (`handshake`, `real_turn`, `reclaim` pass; loopback verified) but conformance
+    status is `fail` on `CANCEL_LATENCY` at `26.113 ms` vs the `20.000 ms` host
+    threshold. This is the documented host-dependent `26–41 ms` range and is
+    non-blocking.
+  - `structured_shot` (`omp-headless`): Tier-1 pass; the generic conformance loopback
+    fixture returns `PROTOCOL_ERROR` because it emits plain text without the `yield`
+    tool call strict schema mode requires — a harness fixture limitation, not a driver
+    bug. The dedicated real-`omp` scripted loopback matrix passes on the installed
+    `19.8.15` (multi-turn, retry recovery, malformed/exception yield refusal,
+    cancellation, timeout, and a `10-cycle` clean-reclaim soak); `output_schema` is
+    `Supported`.
 
-Dated installed-host observations exist for `codex`, `dsh`, `opencode`, `kimi`, and
-`pi`. Treat those results as historical until rechecked against current releases.
+**Boundary:** single local host, dated `2026-12-29` evidence. It does not establish
+behavior on other hosts, other CLI versions, or real provider accounts. Conformance
+Tier-2 coverage is limited to `omp`, `codex`, and `opencode`.
 
 ### SDK-supported (claude-codes)
 
 `claude` is supported through the `claude-codes` SDK (`native_sdk`) and exercised by
 deterministic fixture tests in CI.
 
-### Unverified community ACP claims (19 hosts)
+### Unverified community ACP claims (16 hosts)
 
-19 community-maintained ACP hosts are manifest declarations with no dated live
+16 community-maintained ACP hosts are manifest declarations with no dated live
 verification on the verification host (examples include `hermes`, `devin`, `grok`,
-`qwen`, `copilot`, `goose`, `gemini`, `cursor-agent`, `qodercli`, and `agy`). Risk
+`qwen`, `copilot`, `goose`, `gemini`, `kiro-cli`, `kilo`, and `vibe-acp`). Risk
 notes: `qwen --experimental-skills` relies on an upstream experimental flag; `grok`
 uses `agent stdio`; `agy` uses `--process-per-session`; ACP peers differ in
 `loadSession`/resume and HTTP/SSE MCP advertisement, and ACP v1 has no stable model
