@@ -680,7 +680,6 @@ fn internal_tier2_flag_rejects_external_root_without_writing_config() {
             "--timeout-ms",
             "5000",
         ])
-        .env("AGENTS_HUB_CONFORMANCE_TIER2_CHILD", "1")
         .output()
         .expect("run internal tier2 binary");
     assert!(!output.status.success());

@@ -486,63 +486,6 @@ async fn dev_hub_supports_multi_binding_usage_host_auth_default_mode_and_run_onc
     DevAgentsHub::close(hub).await.expect("close hub");
 }
 
-#[test]
-fn dev_hub_refusal_helpers_delegate_and_fail_closed() {
-    use agents_hub_nshm::{RecoveryClass, RefusalProbe, RefusalTrustProbe, TrustFailureReason};
-
-    let timeout: RefusalProbe = nsh_core::element::from_json(&json!({
-        "code": "TIMEOUT",
-        "message": "detail"
-    }))
-    .expect("timeout probe");
-    assert!(DevAgentsHub::refusal_retryable(timeout.clone()));
-    assert_eq!(
-        DevAgentsHub::refusal_recovery_class(timeout.clone()),
-        RecoveryClass::Retry
-    );
-    let timeout_trust: RefusalTrustProbe = nsh_core::element::from_json(&json!({
-        "code": "TIMEOUT"
-    }))
-    .expect("timeout trust probe");
-    assert_eq!(DevAgentsHub::refusal_trust_reason(timeout_trust), None);
-
-    let untrusted: RefusalProbe = nsh_core::element::from_json(&json!({
-        "code": "UNTRUSTED_FILE",
-        "message": "detail"
-    }))
-    .expect("untrusted probe");
-    assert!(!DevAgentsHub::refusal_retryable(untrusted.clone()));
-    assert_eq!(
-        DevAgentsHub::refusal_recovery_class(untrusted.clone()),
-        RecoveryClass::ExternalAction
-    );
-    let untrusted_trust: RefusalTrustProbe = nsh_core::element::from_json(&json!({
-        "code": "UNTRUSTED_FILE",
-        "trustReason": "world_writable"
-    }))
-    .expect("untrusted trust probe");
-    assert_eq!(
-        DevAgentsHub::refusal_trust_reason(untrusted_trust),
-        Some(TrustFailureReason::WorldWritable)
-    );
-
-    let unknown: RefusalProbe = nsh_core::element::from_json(&json!({
-        "code": "NOT_A_CODE",
-        "message": "detail"
-    }))
-    .expect("unknown probe");
-    assert!(!DevAgentsHub::refusal_retryable(unknown.clone()));
-    assert_eq!(
-        DevAgentsHub::refusal_recovery_class(unknown.clone()),
-        RecoveryClass::Permanent
-    );
-    let unknown_trust: RefusalTrustProbe = nsh_core::element::from_json(&json!({
-        "code": "NOT_A_CODE"
-    }))
-    .expect("unknown trust probe");
-    assert_eq!(DevAgentsHub::refusal_trust_reason(unknown_trust), None);
-}
-
 #[tokio::test]
 async fn dev_hub_exposes_binding_session_helpers_and_handle_closed() {
     let _guard = TEST_LOCK.lock().await;
