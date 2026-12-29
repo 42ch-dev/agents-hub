@@ -1251,6 +1251,110 @@ fn session_options_v2_defaults_and_builder() {
     assert_eq!(options.with_reasoning_effort(None).reasoning_effort, None);
 }
 
+#[tokio::test]
+async fn open_bounded_admits_valid_options_and_refuses_invalid_cases_before_raw() {
+    use agents_hub::open_bounded;
+
+    struct EffortDriver {
+        effort: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for EffortDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Acp { args: Vec::new() }
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supports_reasoning_effort(&self) -> bool {
+            self.effort
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    async fn raw(_options: SessionOptions) -> Result<Box<dyn Session>, Refused> {
+        Err(Refused::new(Refusal::HandleClosed, "raw reached"))
+    }
+
+    let capable = EffortDriver { effort: true };
+
+    let admitted = open_bounded(
+        &capable,
+        SessionOptions::new("/tmp/fixture").with_reasoning_effort(Some("high".to_owned())),
+        raw,
+    )
+    .await
+    .err()
+    .expect("raw stub refuses after admission");
+    assert_eq!(admitted.message, "raw reached");
+
+    let cases = [
+        (
+            false,
+            SessionOptions::new("/tmp/fixture").with_reasoning_effort(Some("high".to_owned())),
+            Refusal::Unsupported,
+        ),
+        (
+            true,
+            SessionOptions::new("/tmp/fixture")
+                .with_reasoning_effort(Some("high".to_owned()))
+                .with_model(Some(
+                    ModelSelection::new("model-1").with_reasoning_effort(Some("low".to_owned())),
+                )),
+            Refusal::InvalidInput,
+        ),
+        (
+            true,
+            SessionOptions::new("/tmp/fixture")
+                .with_profile(SessionProfile::PureReasoning)
+                .with_reasoning_effort(Some("high".to_owned())),
+            Refusal::InvalidInput,
+        ),
+        (
+            true,
+            SessionOptions::new("/tmp/fixture")
+                .with_reasoning_effort(Some("bad effort".to_owned())),
+            Refusal::InvalidInput,
+        ),
+    ];
+    for (effort, options, expected) in cases {
+        let driver = EffortDriver { effort };
+        let refused = open_bounded(&driver, options, raw)
+            .await
+            .err()
+            .expect("open_bounded must refuse before raw");
+        assert_eq!(refused.code, expected);
+    }
+}
+
 fn mcp_stdio(command: &str, args: Vec<String>, env_keys: Vec<String>) -> McpServer {
     McpServer::new(
         "fixture".to_owned(),
