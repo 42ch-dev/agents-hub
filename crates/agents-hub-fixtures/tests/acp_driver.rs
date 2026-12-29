@@ -18,11 +18,12 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    AcpAgentSpec, AcpSession, AgentsHub, ApprovalDecision, ApprovalKind, Capabilities,
-    CapabilitySupport, CatalogSource, ClientInfo, ContentBlock, Driver, DriverId, FrameSink,
-    HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode, ProfileBinding,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions,
-    SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    AcpAgentSpec, AcpDriver, AcpSession, AcpTimeouts, AgentsHub, ApprovalDecision, ApprovalKind,
+    Capabilities, CapabilitySupport, CatalogSource, ClientInfo, ContentBlock, Driver, DriverId,
+    FrameSink, HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode,
+    ProfileBinding, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
+    SessionOptions, SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest,
+    VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
