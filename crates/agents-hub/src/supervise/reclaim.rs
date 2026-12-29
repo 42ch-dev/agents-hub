@@ -5,6 +5,40 @@ use super::Survivor;
 use super::tree::TreeJob;
 use super::{Cleanup, LeaderExit, ReclaimProof, ReclaimRequest, TreeExit};
 
+/// Enables Linux child-subreaper mode for the calling process so orphaned
+/// descendants are reparented to this process instead of init.
+///
+/// Opt-in only: never called implicitly by the hub or any driver. Non-Linux
+/// platforms return `Ok(())` without touching process state.
+#[cfg(target_os = "linux")]
+pub fn enable_child_subreaper() -> Result<(), crate::Refused> {
+    use std::ffi::c_int;
+
+    const PR_SET_CHILD_SUBREAPER: c_int = 36;
+
+    unsafe extern "C" {
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+
+    // SAFETY: PR_SET_CHILD_SUBREAPER takes integer arguments and dereferences no pointers.
+    let result = unsafe { prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    Err(crate::Refused::new(
+        crate::Refusal::Internal,
+        format!("child subreaper could not be enabled: {error}"),
+    )
+    .with_stage(crate::FailureStage::Reclaim))
+}
+
+/// Non-Linux no-op for [`enable_child_subreaper`].
+#[cfg(not(target_os = "linux"))]
+pub fn enable_child_subreaper() -> Result<(), crate::Refused> {
+    Ok(())
+}
+
 pub(crate) fn kill_now(id: crate::supervise::TreeId) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -96,15 +130,16 @@ mod unix {
     async fn observe_group(pgid: u32, leader_pid: u32, leader_exited: bool) -> GroupState {
         // `/proc` reads and `proc_pidinfo` calls are blocking syscalls; keep them
         // off Tokio worker threads so polling never stalls unrelated tasks.
-        let entries = match tokio::task::spawn_blocking(move || enumerate_group(pgid)).await {
-            Ok(Ok(entries)) => entries,
-            Ok(Err(error)) => return GroupState::Unverified(error),
-            Err(error) => {
-                return GroupState::Unverified(format!(
-                    "process-group enumeration task failed: {error}"
-                ));
-            }
-        };
+        let entries =
+            match tokio::task::spawn_blocking(move || enumerate_group(pgid, leader_pid)).await {
+                Ok(Ok(entries)) => entries,
+                Ok(Err(error)) => return GroupState::Unverified(error),
+                Err(error) => {
+                    return GroupState::Unverified(format!(
+                        "process-group enumeration task failed: {error}"
+                    ));
+                }
+            };
         let live: Vec<Survivor> = entries
             .iter()
             .filter(|entry| !entry.zombie)
@@ -489,6 +524,59 @@ mod unix {
         })
     }
 
+    #[cfg(test)]
+    fn parse_proc_stat(pid: u32, stat: &[u8], pgid: u32) -> Result<Option<ProcEntry>, String> {
+        let parsed = parse_proc_stat_raw(pid, stat)?;
+        if parsed.pgrp != i64::from(pgid) {
+            return Ok(None);
+        }
+        Ok(Some(parsed.into_entry()?))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn descends_from_leader(
+        pid: u32,
+        leader_pid: u32,
+        parents: &std::collections::BTreeMap<u32, u32>,
+    ) -> bool {
+        let mut current = pid;
+        let mut remaining = parents.len();
+        while let Some(&ppid) = parents.get(&current) {
+            if ppid == leader_pid {
+                return true;
+            }
+            if ppid == 0 || ppid == current || remaining == 0 {
+                return false;
+            }
+            current = ppid;
+            remaining -= 1;
+        }
+        false
+    }
+
+    /// Selects process-group members plus any process whose PPID chain reaches
+    /// the leader, then validates state for the selected tree members.
+    #[cfg(any(target_os = "linux", test))]
+    fn select_tree_entries(
+        pgid: u32,
+        leader_pid: u32,
+        parsed: Vec<ParsedProc>,
+    ) -> Result<Vec<ProcEntry>, String> {
+        let parents: std::collections::BTreeMap<u32, u32> =
+            parsed.iter().map(|entry| (entry.pid, entry.ppid)).collect();
+        let target_pgrp = i64::from(pgid);
+        let mut entries = Vec::new();
+        for proc_entry in parsed {
+            let in_ancestry = proc_entry.pid == leader_pid
+                || descends_from_leader(proc_entry.pid, leader_pid, &parents);
+            if proc_entry.pgrp != target_pgrp && !in_ancestry {
+                continue;
+            }
+            entries.push(proc_entry.into_entry()?);
+        }
+        Ok(entries)
+    }
+
     #[cfg(target_os = "macos")]
     mod macos {
         use std::ffi::c_void;
@@ -711,7 +799,10 @@ mod unix {
     mod linux {
         use super::{ProcEntry, parse_proc_stat_raw, select_tree_entries};
 
-        pub(super) fn enumerate_group(pgid: u32) -> Result<Vec<ProcEntry>, String> {
+        pub(super) fn enumerate_group(
+            pgid: u32,
+            leader_pid: u32,
+        ) -> Result<Vec<ProcEntry>, String> {
             let proc_dir = std::fs::read_dir("/proc")
                 .map_err(|error| format!("cannot read /proc: {error}"))?;
             let mut parsed = Vec::new();

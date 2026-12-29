@@ -2617,6 +2617,20 @@ mod tests {
         assert_eq!(proof.tree_exit, TreeExit::Gone);
     }
 
+    fn chained_refusal(error: &Refused) -> &Refused {
+        let mut current: &(dyn std::error::Error + 'static) = error
+            .source()
+            .expect("refusal must preserve its original cause in the source chain");
+        loop {
+            if let Some(refused) = current.downcast_ref::<Refused>() {
+                return refused;
+            }
+            current = current
+                .source()
+                .expect("chained cause must remain reachable");
+        }
+    }
+
     #[test]
     fn turn_reclaim_verdict_preserves_original_launch_refusal() {
         let launch = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
