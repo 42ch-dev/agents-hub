@@ -49,17 +49,30 @@ agents-hub = "<version>"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-以下示例按 id（`"omp"`）查找已验证运行时，通过 `TurnStream` 实时接收并打印文本帧，无论成功还是失败都会显式关闭会话，并在传播回合或关闭错误前检查回收证明。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。包含人工审批的完整交互示例见 [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs)。
+以下示例自动发现首个支持 `SessionProfile::Agentic` 的已验证运行时，通过 `TurnStream` 实时接收并打印文本帧，无论成功还是失败都会显式关闭会话，并在传播回合或关闭错误前检查回收证明。如需按 id 或别名指定已安装的 Agent，可改用 `hub.find_runtime("codex")`；零 CLI 快速试跑可使用 30 行的 `mock-acp` 测试替身（见[最小 ACP 测试替身](docs/quickstart-rust.md#minimal-acp-test-double-mock-acp)）。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。包含人工审批的完整交互示例见 [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs)。
 
 ```rust,no_run
 use std::sync::Arc;
 use std::time::Duration;
-use agents_hub::{AgentsHub, Session, SessionOptions, TurnFrame, TurnRequest};
+use agents_hub::{AgentsHub, Discovered, Session, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hub = AgentsHub::new().with_cwd(std::env::current_dir()?);
-    let Some(runtime) = hub.find_runtime("omp").await? else { return Ok(()); };
+    let report = hub.discover_default().await?;
+    let mut runtime = None;
+    for (_, verdict) in report.candidates {
+        if let Discovered::Verified(handle) = verdict {
+            if hub.supported_profiles(&handle)?.contains(&SessionProfile::Agentic) {
+                runtime = Some(handle);
+                break;
+            }
+        }
+    }
+    let Some(runtime) = runtime else {
+        eprintln!("No verified agentic runtime found. Install a supported CLI or try the mock-acp test double: docs/quickstart-rust.md#minimal-acp-test-double-mock-acp");
+        return Ok(());
+    };
     let options = SessionOptions::new(hub.cwd()).with_timeout(Some(Duration::from_secs(60)));
     let session: Arc<dyn Session> = Arc::from(hub.open_session(&runtime, options).await?);
     let mut stream = Arc::clone(&session).turn_stream(TurnRequest::agentic("Reply with OK".to_owned()));

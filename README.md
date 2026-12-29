@@ -49,17 +49,30 @@ agents-hub = "<version>"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-This snippet looks up a verified runtime by id (`"omp"`), streams a live turn through `TurnStream`, prints text frames as they arrive, closes the session on both success and error paths, and inspects the reclaim proof before propagating any turn or close error. `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`. For a full interactive example with human approval, see [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs).
+This snippet auto-discovers the first verified runtime that supports `SessionProfile::Agentic`, streams a live turn through `TurnStream`, prints text frames as they arrive, closes the session on both success and error paths, and inspects the reclaim proof before propagating any turn or close error. To pick a specific installed agent by id or alias instead, use `hub.find_runtime("codex")`; for a zero-CLI quick try, run the 30-line `mock-acp` test double (see [minimal ACP test double](docs/quickstart-rust.md#minimal-acp-test-double-mock-acp)). `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`. For a full interactive example with human approval, see [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs).
 
 ```rust,no_run
 use std::sync::Arc;
 use std::time::Duration;
-use agents_hub::{AgentsHub, Session, SessionOptions, TurnFrame, TurnRequest};
+use agents_hub::{AgentsHub, Discovered, Session, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hub = AgentsHub::new().with_cwd(std::env::current_dir()?);
-    let Some(runtime) = hub.find_runtime("omp").await? else { return Ok(()); };
+    let report = hub.discover_default().await?;
+    let mut runtime = None;
+    for (_, verdict) in report.candidates {
+        if let Discovered::Verified(handle) = verdict {
+            if hub.supported_profiles(&handle)?.contains(&SessionProfile::Agentic) {
+                runtime = Some(handle);
+                break;
+            }
+        }
+    }
+    let Some(runtime) = runtime else {
+        eprintln!("No verified agentic runtime found. Install a supported CLI or try the mock-acp test double: docs/quickstart-rust.md#minimal-acp-test-double-mock-acp");
+        return Ok(());
+    };
     let options = SessionOptions::new(hub.cwd()).with_timeout(Some(Duration::from_secs(60)));
     let session: Arc<dyn Session> = Arc::from(hub.open_session(&runtime, options).await?);
     let mut stream = Arc::clone(&session).turn_stream(TurnRequest::agentic("Reply with OK".to_owned()));
