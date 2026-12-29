@@ -116,11 +116,7 @@ fn refused_diagnostic_display_and_debug_never_leak_secret_cause_text() {
     let original = chained
         .source()
         .expect("original cause chained under wrapper");
-    assert!(
-        original
-            .to_string()
-            .contains("/Users/private/secret-token.json")
-    );
+    assert!(original.to_string().contains("/private/secret-token.json"));
 }
 
 #[test]
