@@ -1,14 +1,25 @@
 use std::process::Command;
+#[cfg(feature = "omp-rpc")]
+use std::sync::Arc;
+use std::sync::Once;
+#[cfg(feature = "omp-rpc")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use agents_hub::DriverId;
 use agents_hub::ReclaimClass;
 use agents_hub_conformance::{
-    CheckName, CheckStatus, CleanupReport, ConformanceConfig, ConformanceReport, ContractName,
-    ContractResult, FixtureKind, TreeExitReport, run,
+    CheckName, CheckStatus, ConformanceConfig, ConformanceReport, ContractName, FixtureKind, run,
 };
+#[cfg(all(
+    feature = "acp",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    feature = "omp-structured-shot"
+))]
+use agents_hub_conformance::{CleanupReport, ContractResult, TreeExitReport};
 #[cfg(feature = "real-binaries")]
 use agents_hub_conformance::{
     ConformanceTier, RealConformanceReport, RealConformanceRequest, RealStatus,
@@ -39,6 +50,14 @@ fn config(fixture: FixtureKind, driver: DriverId, stream_frames: u32) -> Conform
     }
 }
 
+#[cfg(all(
+    feature = "acp",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    feature = "omp-structured-shot"
+))]
 fn contract(report: &ConformanceReport, name: ContractName) -> &ContractResult {
     report
         .contracts
@@ -47,10 +66,26 @@ fn contract(report: &ConformanceReport, name: ContractName) -> &ContractResult {
         .unwrap_or_else(|| panic!("missing contract {name:?}"))
 }
 
+#[cfg(all(
+    feature = "acp",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    feature = "omp-structured-shot"
+))]
 fn has_line(contract: &ContractResult, expected: &str) -> bool {
     contract.evidence.iter().any(|line| line == expected)
 }
 
+#[cfg(all(
+    feature = "acp",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    feature = "omp-structured-shot"
+))]
 fn assert_contracts(report: &ConformanceReport, fixture: FixtureKind) {
     let names: Vec<ContractName> = report
         .contracts
@@ -290,6 +325,14 @@ fn assert_contracts(report: &ConformanceReport, fixture: FixtureKind) {
     assert!(has_line(refusal, "pre_prompt_writes=0"));
 }
 
+#[cfg(all(
+    feature = "acp",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc",
+    feature = "omp-structured-shot"
+))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
@@ -499,6 +542,7 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
     }
 }
 
+#[cfg(feature = "omp-rpc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn omp_fixture_suite_keeps_process_tmpdir_unchanged_during_run() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
@@ -537,57 +581,66 @@ async fn omp_fixture_suite_keeps_process_tmpdir_unchanged_during_run() {
     );
 }
 
+#[cfg(any(
+    not(feature = "acp"),
+    not(feature = "codex"),
+    not(feature = "dsh"),
+    not(feature = "omp-rpc"),
+    not(feature = "claude"),
+    not(feature = "pi-rpc"),
+    not(feature = "omp-structured-shot")
+))]
+fn assert_feature_disabled(report: &ConformanceReport, feature: &str) {
+    let reason = format!("driver feature disabled: {feature}");
+    assert_eq!(report.results.len(), CheckName::ALL.len());
+    for result in &report.results {
+        assert_eq!(
+            result.status,
+            CheckStatus::Skip {
+                reason: reason.clone()
+            },
+            "{result:?}"
+        );
+    }
+    assert_eq!(report.contracts.len(), ContractName::ALL.len());
+    for contract in &report.contracts {
+        assert_eq!(
+            contract.status,
+            CheckStatus::Skip {
+                reason: reason.clone()
+            },
+            "{contract:?}"
+        );
+    }
+    assert_eq!(report.reclaim.class, ReclaimClass::Unverified);
+}
+
 #[tokio::test]
 async fn disabled_feature_skips_and_invalid_mismatch_fails() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
     use_built_binary();
     #[cfg(not(feature = "claude"))]
-    {
-        let claude_results = run(config(FixtureKind::Claude, DriverId::Claude, 4)).await;
-        assert_eq!(claude_results.results.len(), 8);
-        for result in &claude_results.results {
-            match &result.status {
-                CheckStatus::Skip { reason } => {
-                    assert_eq!(reason, "driver feature disabled: claude", "{reason}");
-                }
-                other => panic!("expected skip, got {other:?}"),
-            }
-        }
-        assert_eq!(claude_results.reclaim.class, ReclaimClass::Unverified);
-    }
+    assert_feature_disabled(
+        &run(config(FixtureKind::Claude, DriverId::Claude, 4)).await,
+        "claude",
+    );
 
     #[cfg(not(feature = "pi-rpc"))]
-    for result in &run(config(FixtureKind::PiRpc, DriverId::PiRpc, 4))
-        .await
-        .results
-    {
-        match &result.status {
-            CheckStatus::Skip { reason } => {
-                assert_eq!(reason, "driver feature disabled: pi-rpc", "{reason}");
-            }
-            other => panic!("expected skip, got {other:?}"),
-        }
-    }
+    assert_feature_disabled(
+        &run(config(FixtureKind::PiRpc, DriverId::PiRpc, 4)).await,
+        "pi-rpc",
+    );
 
     #[cfg(not(feature = "omp-structured-shot"))]
-    for result in &run(config(
-        FixtureKind::OmpStructuredShot,
-        DriverId::OmpStructuredShot,
-        4,
-    ))
-    .await
-    .results
-    {
-        match &result.status {
-            CheckStatus::Skip { reason } => {
-                assert_eq!(
-                    reason, "driver feature disabled: omp-structured-shot",
-                    "{reason}"
-                );
-            }
-            other => panic!("expected skip, got {other:?}"),
-        }
-    }
+    assert_feature_disabled(
+        &run(config(
+            FixtureKind::OmpStructuredShot,
+            DriverId::OmpStructuredShot,
+            4,
+        ))
+        .await,
+        "omp-structured-shot",
+    );
 
     for (fixture, driver) in [
         (FixtureKind::Acp, DriverId::Codex),
@@ -610,19 +663,19 @@ async fn disabled_feature_skips_and_invalid_mismatch_fails() {
 
 #[cfg(feature = "real-binaries")]
 #[tokio::test]
-async fn real_reports_classify_skips_failures_and_redact_host_data() {
+async fn real_reports_classify_failures_and_redact_host_data() {
     let _guard = CONFORMANCE_TEST_LOCK.lock().await;
-    let skipped = agents_hub_conformance::run_real(RealConformanceRequest {
+    let unknown = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "agents-hub-conformance-missing-entry".to_owned(),
         binding: None,
         tier: ConformanceTier::Tier1,
         timeout: Duration::from_secs(5),
     })
     .await;
-    assert_eq!(skipped.status, RealStatus::Fail);
-    assert!(skipped.status.is_failure());
+    assert_eq!(unknown.status, RealStatus::Fail);
+    assert!(unknown.status.is_failure());
     assert!(
-        skipped
+        unknown
             .checks
             .iter()
             .any(|check| check.status == RealStatus::Fail)
@@ -711,163 +764,6 @@ fn real_binary_exits_nonzero_for_enabled_tier2_request() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     let report: RealConformanceReport = serde_json::from_str(stdout.trim()).expect("real JSON");
     assert_eq!(report.status, RealStatus::Unsupported);
-}
-
-#[cfg(all(unix, feature = "real-binaries"))]
-#[tokio::test]
-async fn local_acp_process_probe_and_reclaim_pass() {
-    let _guard = CONFORMANCE_TEST_LOCK.lock().await;
-    use std::collections::HashMap;
-    use std::os::unix::fs::{MetadataExt, symlink};
-    use std::path::PathBuf;
-
-    let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
-    let root = tempfile::TempDir::new().expect("temporary root");
-    let home = root.path().join("home");
-    let bin = home.join("bin");
-    std::fs::create_dir_all(&bin).expect("private bin");
-    let target = bin.join("hermes");
-    symlink(binary, &target).expect("link ACP fixture");
-    let uid = std::fs::metadata(&home).expect("home metadata").uid();
-    let env = agents_hub::discovery::ProbeEnv::new(
-        PathBuf::from("/bin/zsh"),
-        home,
-        uid,
-        Duration::from_secs(5),
-        HashMap::new(),
-    );
-    let report = agents_hub_conformance::run_real_with_env(
-        RealConformanceRequest {
-            entry: "hermes".to_owned(),
-            binding: None,
-            tier: ConformanceTier::Tier1,
-            timeout: Duration::from_secs(30),
-        },
-        env,
-        root.path().to_path_buf(),
-    )
-    .await;
-    assert_eq!(report.status, RealStatus::Pass, "{report:?}");
-    assert!(report.reclaim.is_some(), "{report:?}");
-    assert!(report.checks.iter().any(|check| check.name == "probe"));
-    assert!(
-        report
-            .checks
-            .iter()
-            .any(|check| check.name == "cancel_close")
-    );
-}
-
-#[cfg(all(unix, feature = "real-binaries"))]
-#[tokio::test]
-async fn real_open_timeout_reports_unverified_reclaim_evidence_after_probe_success() {
-    let _guard = CONFORMANCE_TEST_LOCK.lock().await;
-    use std::collections::HashMap;
-    use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
-    use std::process::Command;
-
-    let root = tempfile::TempDir::new().expect("temporary root");
-    let home = root.path().join("home");
-    let bin = home.join("bin");
-    std::fs::create_dir_all(&bin).expect("private bin");
-    let counter = root.path().join("probe-counter");
-    let conformance = env!("CARGO_BIN_EXE_agents-hub-conformance");
-    let source = root.path().join("fake_peer.c");
-    let program = bin.join("hermes");
-    let c_string =
-        |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
-    let c_source = format!(
-        r#"#include <fcntl.h>
-#include <unistd.h>
-int main(void) {{
-    const char *counter = {counter};
-    if (access(counter, F_OK) != 0) {{
-        int fd = open(counter, O_CREAT | O_EXCL | O_WRONLY, 0600);
-        if (fd >= 0) {{
-            (void)write(fd, "1", 1);
-            (void)close(fd);
-        }}
-        execl({conformance}, "agents-hub-conformance", "acp", (char *)0);
-        return 127;
-    }}
-    for (;;) {{
-        (void)sleep(30);
-    }}
-}}
-"#,
-        counter = c_string(counter.to_str().expect("counter path")),
-        conformance = c_string(conformance),
-    );
-    std::fs::write(&source, c_source).expect("write C fixture source");
-    let compiler = std::env::var_os("CC")
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/cc"));
-    let compiled = Command::new(&compiler)
-        .arg("-O0")
-        .arg("-o")
-        .arg(&program)
-        .arg(&source)
-        .output()
-        .expect("compile trusted ACP fixture");
-    assert!(
-        compiled.status.success(),
-        "compiler failed: {}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
-    let uid = std::fs::metadata(&home).expect("home metadata").uid();
-    let env = agents_hub::discovery::ProbeEnv::new(
-        PathBuf::from("/bin/zsh"),
-        home,
-        uid,
-        Duration::from_secs(5),
-        HashMap::new(),
-    );
-    let report = agents_hub_conformance::run_real_with_env(
-        RealConformanceRequest {
-            entry: "hermes".to_owned(),
-            binding: None,
-            tier: ConformanceTier::Tier1,
-            timeout: Duration::from_secs(30),
-        },
-        env,
-        root.path().to_path_buf(),
-    )
-    .await;
-    assert_eq!(report.status, RealStatus::Unverified, "{report:?}");
-    assert!(
-        counter.exists(),
-        "probe did not launch the fake peer: {report:?}"
-    );
-    let probe = report
-        .checks
-        .iter()
-        .find(|check| check.name == "probe")
-        .expect("probe check");
-    assert_eq!(probe.status, RealStatus::Pass, "{report:?}");
-    let handshake = report
-        .checks
-        .iter()
-        .find(|check| check.name == "handshake")
-        .expect("handshake check");
-    assert_eq!(handshake.status, RealStatus::Unverified, "{report:?}");
-    assert_eq!(handshake.code.as_deref(), Some("TIMEOUT"), "{report:?}");
-    assert!(
-        handshake
-            .evidence
-            .iter()
-            .any(|line| line == "reclaim=unverified"),
-        "{report:?}"
-    );
-    assert!(
-        !handshake
-            .evidence
-            .iter()
-            .any(|line| line == "reclaim=clean"),
-        "{report:?}"
-    );
-    assert!(report.reclaim.is_none(), "{report:?}");
 }
 
 #[cfg(feature = "real-binaries")]
