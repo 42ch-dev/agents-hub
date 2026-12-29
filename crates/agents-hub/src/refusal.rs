@@ -641,6 +641,20 @@ impl Refused {
         self.set_codes(exit_code, Some(protocol_code).or(existing_protocol))
     }
 
+    /// Reattaches observed exit and protocol codes without changing the refusal code or message.
+    #[must_use]
+    pub(crate) fn with_observed_codes(self, observed: &Self) -> Self {
+        let (exit_code, protocol_code) = observed.codes();
+        let mut refusal = self;
+        if let Some(protocol_code) = protocol_code {
+            refusal = refusal.with_protocol_code(protocol_code);
+        }
+        if let Some(exit_code) = exit_code {
+            refusal = refusal.with_exit_code(exit_code);
+        }
+        refusal
+    }
+
     fn codes(&self) -> (Option<i32>, Option<i64>) {
         existing_codes(
             self.source
@@ -1408,6 +1422,13 @@ mod tests {
         assert_eq!(staged.stage(), Some(FailureStage::Initialize));
         assert_eq!(staged.protocol_code(), Some(-32000));
         assert_eq!(staged.exit_code(), Some(9));
+        let replacement = Refused::from(Refusal::HostAuthUnavailable)
+            .with_stage(FailureStage::AuthCheck)
+            .with_observed_codes(&staged);
+        assert_eq!(replacement.code, Refusal::HostAuthUnavailable);
+        assert_eq!(replacement.stage(), Some(FailureStage::AuthCheck));
+        assert_eq!(replacement.protocol_code(), Some(-32000));
+        assert_eq!(replacement.exit_code(), Some(9));
     }
 
     #[test]

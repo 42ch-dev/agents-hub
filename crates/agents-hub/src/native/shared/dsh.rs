@@ -833,12 +833,9 @@ impl Client {
             stderr_is_auth_failure(&tail)
         };
         if auth_failure {
-            let auth = host_auth_unavailable(DriverId::Dsh)
-                .with_prompt_dispatched(error.prompt_dispatched);
-            match error.protocol_code() {
-                Some(code) => auth.with_protocol_code(code),
-                None => auth,
-            }
+            host_auth_unavailable(DriverId::Dsh)
+                .with_prompt_dispatched(error.prompt_dispatched)
+                .with_observed_codes(&error)
         } else {
             error
         }
@@ -1064,7 +1061,8 @@ fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
                 return Err(refused(
                     Refusal::ProtocolError,
                     "DSH runtime has no adapter registered for the loopback provider",
-                ));
+                )
+                .with_protocol_code(-32603));
             }
             {
                 let refusal = upstream_refusal(
@@ -2016,13 +2014,10 @@ impl Session for DshSession {
                 Ok(_) => Err(Refused::from(Refusal::InvalidInput)
                     .with_stage(FailureStage::Cancel)
                     .with_prompt_dispatched(prompt_dispatched)),
-                Err(error) => Err(Refused {
-                    code: error.code,
-                    message: error.message.clone(),
-                    source: None,
-                    prompt_dispatched: error.prompt_dispatched,
-                }
-                .with_stage(FailureStage::Cancel)),
+                Err(error) => Err(refused(error.code, error.message.clone())
+                    .with_prompt_dispatched(error.prompt_dispatched)
+                    .with_observed_codes(error)
+                    .with_stage(FailureStage::Cancel)),
             };
             *self.cancel_complete.lock().await = Some(cancel_result);
         } else {
@@ -2085,13 +2080,10 @@ impl Session for DshSession {
                 .as_ref()
                 .map(|result| match result {
                     Ok(()) => Ok(()),
-                    Err(error) => Err(Refused {
-                        code: error.code,
-                        message: error.message.clone(),
-                        source: None,
-                        prompt_dispatched: error.prompt_dispatched,
-                    }
-                    .with_stage(FailureStage::Cancel)),
+                    Err(error) => Err(refused(error.code, error.message.clone())
+                        .with_prompt_dispatched(error.prompt_dispatched)
+                        .with_observed_codes(error)
+                        .with_stage(FailureStage::Cancel)),
                 });
             if let Some(result) = stored {
                 return result;
@@ -3409,6 +3401,27 @@ for line in sys.stdin:
             .expect_err("resume timeout must refuse");
         assert_eq!(error.code, Refusal::Timeout);
         assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+    }
+
+    #[test]
+    fn loopback_response_preserves_protocol_code() {
+        let response = JsonRpcResponse {
+            id: JsonRpcId::Number(1),
+            outcome: deepseek_harness_sdk::JsonRpcResponseOutcome::Error {
+                error: deepseek_harness_sdk::JsonRpcErrorBody {
+                    code: Some(-32603),
+                    message: "no adapter registered for provider \"loopback\"".to_owned(),
+                    data: None,
+                },
+            },
+        };
+        let error = response_value(response).expect_err("loopback response must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(
+            error.message,
+            "DSH runtime has no adapter registered for the loopback provider"
+        );
+        assert_eq!(error.protocol_code(), Some(-32603));
     }
 
     #[cfg(unix)]

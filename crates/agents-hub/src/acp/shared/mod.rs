@@ -721,15 +721,15 @@ async fn apply_session_config_option(
 }
 
 fn refine_process_exit_refusal(
-    refusal: &mut Refused,
+    refusal: Refused,
     status: std::process::ExitStatus,
     startup_timed_out: bool,
-) {
-    if refusal.code == Refusal::HostAuthUnavailable {
-        return;
-    }
+) -> Refused {
+    let observed_exit = refusal.exit_code();
+    let observed_protocol = refusal.protocol_code();
+    let exit_code = status.code().or(observed_exit);
     let stage = refusal.stage().unwrap_or(FailureStage::Startup);
-    let refined = if !status.success() {
+    let refined = if refusal.code != Refusal::HostAuthUnavailable && !status.success() {
         Some(refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully").with_stage(stage))
     } else if refusal.code == Refusal::Timeout && !startup_timed_out {
         Some(
@@ -742,12 +742,17 @@ fn refine_process_exit_refusal(
     } else {
         None
     };
-    if let Some(mut refined) = refined {
-        if let Some(exit_code) = status.code() {
-            refined = refined.with_exit_code(exit_code);
-        }
-        *refusal = refined;
+    let mut refusal = match refined {
+        Some(refined) => refined,
+        None => refusal,
+    };
+    if let Some(code) = exit_code {
+        refusal = refusal.with_exit_code(code);
     }
+    if let Some(code) = observed_protocol {
+        refusal = refusal.with_protocol_code(code);
+    }
+    refusal
 }
 
 fn acp_content_blocks(
@@ -1687,10 +1692,13 @@ impl AcpDriver {
                 close_proof: Mutex::new(None),
                 prompt_dispatched: Arc::new(AtomicBool::new(false)),
             }),
-            Err(mut refusal) => {
-                if let Some(status) = observe_leader_exit(&mut tree, &deadlines).await {
-                    refine_process_exit_refusal(&mut refusal, status, trace.startup_timed_out());
-                }
+            Err(refusal) => {
+                let refusal = match observe_leader_exit(&mut tree, &deadlines).await {
+                    Some(status) => {
+                        refine_process_exit_refusal(refusal, status, trace.startup_timed_out())
+                    }
+                    None => refusal,
+                };
 
                 join.abort();
                 let proof = tree.reclaim(deadlines.shutdown_request()).await;
@@ -1849,12 +1857,18 @@ impl Driver for AcpDriver {
                 .await;
             let _ = result;
         });
-        let mut handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
-        if let Err(refusal) = &mut handshake
-            && let Some(status) = observe_leader_exit(&mut tree, &deadlines).await
-        {
-            refine_process_exit_refusal(refusal, status, trace.startup_timed_out());
-        }
+        let handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
+        let handshake = match handshake {
+            Ok(value) => Ok(value),
+            Err(refusal) => match observe_leader_exit(&mut tree, &deadlines).await {
+                Some(status) => Err(refine_process_exit_refusal(
+                    refusal,
+                    status,
+                    trace.startup_timed_out(),
+                )),
+                None => Err(refusal),
+            },
+        };
         join.abort();
         let proof = tree.reclaim(deadlines.shutdown_request()).await;
         let handshake = match handshake {
@@ -2516,24 +2530,36 @@ mod tests {
     #[test]
     fn process_exit_does_not_overwrite_explicit_auth_refusal() {
         for code in [0, 7] {
-            let mut refusal = refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE);
-            refine_process_exit_refusal(&mut refusal, exit_status(code), false);
+            let refusal = refined(
+                refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE)
+                    .with_protocol_code(-32000),
+                code,
+            );
             assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
             assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+            assert_eq!(refusal.exit_code(), Some(code));
+            assert_eq!(refusal.protocol_code(), Some(-32000));
         }
+    }
+
+    fn refined(refusal: Refused, code: i32) -> Refused {
+        refine_process_exit_refusal(refusal, exit_status(code), false)
     }
 
     #[test]
     fn process_exit_refusal_keeps_exit_code_and_existing_stage() {
-        let mut failed =
-            refused(Refusal::Timeout, "timed out").with_stage(FailureStage::Initialize);
-        refine_process_exit_refusal(&mut failed, exit_status(7), false);
+        let failed = refined(
+            refused(Refusal::Timeout, "timed out").with_stage(FailureStage::Initialize),
+            7,
+        );
         assert_eq!(failed.code, Refusal::ProbeFailed);
         assert_eq!(failed.stage(), Some(FailureStage::Initialize));
         assert_eq!(failed.exit_code(), Some(7));
 
-        let mut closed = refused(Refusal::Timeout, "timed out").with_stage(FailureStage::Startup);
-        refine_process_exit_refusal(&mut closed, exit_status(0), false);
+        let closed = refined(
+            refused(Refusal::Timeout, "timed out").with_stage(FailureStage::Startup),
+            0,
+        );
         assert_eq!(closed.code, Refusal::ProtocolError);
         assert_eq!(closed.stage(), Some(FailureStage::Startup));
         assert_eq!(closed.exit_code(), Some(0));

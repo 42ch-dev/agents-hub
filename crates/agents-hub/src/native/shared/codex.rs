@@ -1504,12 +1504,10 @@ impl Session for CodexSession {
                 drop(client_guard);
                 self.release_client_if_requested();
                 if self.cancel_requested.load(Ordering::Acquire) {
-                    *lock_std(&self.cancel_outcome) = Some(Err(Refused {
-                        code: refusal.code,
-                        message: refusal.message.clone(),
-                        source: None,
-                        prompt_dispatched: refusal.prompt_dispatched,
-                    }));
+                    *lock_std(&self.cancel_outcome) =
+                        Some(Err(Refused::new(refusal.code, refusal.message.clone())
+                            .with_prompt_dispatched(refusal.prompt_dispatched)
+                            .with_observed_codes(&refusal)));
                     self.cancel_done.notify_one();
                 }
                 drop_guard.disarm();
@@ -1538,13 +1536,10 @@ impl Session for CodexSession {
                     .await
                 {
                     Ok(_) => Ok(()),
-                    Err(error) => Err(Refused {
-                        code: error.code,
-                        message: error.message.clone(),
-                        source: None,
-                        prompt_dispatched,
-                    }
-                    .with_stage(FailureStage::Cancel)),
+                    Err(error) => Err(Refused::new(error.code, error.message.clone())
+                        .with_prompt_dispatched(prompt_dispatched)
+                        .with_observed_codes(&error)
+                        .with_stage(FailureStage::Cancel)),
                 };
                 *lock_std(&self.cancel_outcome) = Some(cancel_result);
                 self.cancel_done.notify_one();
@@ -1639,13 +1634,10 @@ impl Session for CodexSession {
                     .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
             } else {
                 result.as_ref().map(|_| ()).map_err(|error| {
-                    Refused {
-                        code: error.code,
-                        message: error.message.clone(),
-                        source: None,
-                        prompt_dispatched: error.prompt_dispatched,
-                    }
-                    .with_stage(FailureStage::Cancel)
+                    Refused::new(error.code, error.message.clone())
+                        .with_prompt_dispatched(error.prompt_dispatched)
+                        .with_observed_codes(error)
+                        .with_stage(FailureStage::Cancel)
                 })
             };
             *lock_std(&self.cancel_outcome) = Some(cancel_result);

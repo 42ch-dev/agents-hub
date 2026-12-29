@@ -366,12 +366,9 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
         if matches!(error.code, Refusal::ProtocolError | Refusal::ProbeFailed)
             && summary.as_deref() == Some("auth_error")
         {
-            let auth = host_auth_unavailable(DriverId::OmpStructuredShot)
-                .with_prompt_dispatched(error.prompt_dispatched);
-            return match error.protocol_code() {
-                Some(code) => auth.with_protocol_code(code),
-                None => auth,
-            };
+            return host_auth_unavailable(DriverId::OmpStructuredShot)
+                .with_prompt_dispatched(error.prompt_dispatched)
+                .with_observed_codes(&error);
         }
         if error.code == Refusal::ProtocolError
             && let Some(marker) = summary.as_deref().and_then(|reason| match reason {
@@ -389,7 +386,8 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
                 "omp headless request failed",
                 marker,
             )
-            .with_prompt_dispatched(error.prompt_dispatched);
+            .with_prompt_dispatched(error.prompt_dispatched)
+            .with_observed_codes(&error);
         }
         error.message = match summary {
             Some(reason) => format!(
@@ -1289,13 +1287,17 @@ impl OmpStructuredShotSession {
             barrier.release.notified().await;
         }
         let result = if self.cancel_requested.load(Ordering::Acquire) {
-            let prompt_dispatched = match &result {
-                Ok(_) => true,
-                Err(error) => error.prompt_dispatched,
+            let (prompt_dispatched, observed) = match &result {
+                Ok(_) => (true, None),
+                Err(error) => (error.prompt_dispatched, Some(error)),
             };
-            Err(Refused::from(Refusal::Cancelled)
+            let mut cancelled = Refused::from(Refusal::Cancelled)
                 .with_stage(FailureStage::Cancel)
-                .with_prompt_dispatched(prompt_dispatched))
+                .with_prompt_dispatched(prompt_dispatched);
+            if let Some(error) = observed {
+                cancelled = cancelled.with_observed_codes(error);
+            }
+            Err(cancelled)
         } else {
             result
         };
@@ -2565,11 +2567,15 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             Refused {
                 prompt_dispatched: true,
                 ..refused(Refusal::ProtocolError, "primary")
-            },
+            }
+            .with_exit_code(1)
+            .with_protocol_code(-32091),
             &tail,
         );
         assert_eq!(error.code, Refusal::RateLimited);
         assert!(error.prompt_dispatched);
+        assert_eq!(error.exit_code(), Some(1));
+        assert_eq!(error.protocol_code(), Some(-32091));
     }
 
     #[test]
@@ -3139,10 +3145,13 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let mut auth_stderr = StderrTail::default();
         auth_stderr.push(b"401 Unauthorized: API_KEY=secret\n");
         let auth = super::append_stderr_diagnostic(
-            super::refused(Refusal::ProtocolError, "primary").with_protocol_code(-32092),
+            super::refused(Refusal::ProtocolError, "primary")
+                .with_protocol_code(-32092)
+                .with_exit_code(1),
             &auth_stderr,
         );
         assert_eq!(auth.code, Refusal::HostAuthUnavailable);
         assert_eq!(auth.protocol_code(), Some(-32092));
+        assert_eq!(auth.exit_code(), Some(1));
     }
 }

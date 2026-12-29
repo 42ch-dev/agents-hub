@@ -501,16 +501,12 @@ const MISSING_DEFAULT_MODEL_MESSAGE: &str =
 
 fn map_catalog_error(error: Refused, pre_ready: bool, stderr: &StderrTail) -> Refused {
     let mapped = if error.code == Refusal::ProtocolError && stderr.is_auth_failure() {
-        let auth = host_auth_unavailable(DriverId::OmpRpc);
-        match error.protocol_code() {
-            Some(code) => auth.with_protocol_code(code),
-            None => auth,
-        }
+        host_auth_unavailable(DriverId::OmpRpc).with_observed_codes(&error)
     } else if pre_ready
         && error.code == Refusal::ProtocolError
         && stderr.contains_missing_default_model()
     {
-        refused(Refusal::ProbeFailed, MISSING_DEFAULT_MODEL_MESSAGE)
+        refused(Refusal::ProbeFailed, MISSING_DEFAULT_MODEL_MESSAGE).with_observed_codes(&error)
     } else {
         error
     };
@@ -2313,13 +2309,11 @@ impl Session for OmpRpcSession {
         };
         let process = self.process.lock().await.take();
         let Some(process) = process else {
-            *self.cancel_complete.lock().await = Some(Err(Refused {
-                code: error.code,
-                message: error.message.clone(),
-                source: None,
-                prompt_dispatched: error.prompt_dispatched,
-            }
-            .with_stage(FailureStage::Cancel)));
+            *self.cancel_complete.lock().await =
+                Some(Err(Refused::new(error.code, error.message.clone())
+                    .with_prompt_dispatched(error.prompt_dispatched)
+                    .with_observed_codes(&error)
+                    .with_stage(FailureStage::Cancel)));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
             drop_guard.armed = false;
@@ -2340,13 +2334,10 @@ impl Session for OmpRpcSession {
             }
             .with_stage(FailureStage::Reclaim)),
             Ok(()) if cancelled => Ok(()),
-            Ok(()) => Err(Refused {
-                code: error.code,
-                message: error.message.clone(),
-                source: None,
-                prompt_dispatched: error.prompt_dispatched,
-            }
-            .with_stage(FailureStage::Cancel)),
+            Ok(()) => Err(Refused::new(error.code, error.message.clone())
+                .with_prompt_dispatched(error.prompt_dispatched)
+                .with_observed_codes(&error)
+                .with_stage(FailureStage::Cancel)),
         };
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
@@ -2377,13 +2368,10 @@ impl Session for OmpRpcSession {
                 .as_ref()
                 .map(|result| match result {
                     Ok(()) => Ok(()),
-                    Err(error) => Err(Refused {
-                        code: error.code,
-                        message: error.message.clone(),
-                        source: None,
-                        prompt_dispatched: error.prompt_dispatched,
-                    }
-                    .with_stage(FailureStage::Cancel)),
+                    Err(error) => Err(Refused::new(error.code, error.message.clone())
+                        .with_prompt_dispatched(error.prompt_dispatched)
+                        .with_observed_codes(error)
+                        .with_stage(FailureStage::Cancel)),
                 });
             if let Some(result) = stored {
                 return result;
@@ -2987,12 +2975,14 @@ mod tests {
         auth.push(b"401 Unauthorized: API_KEY=secret /private/path\n");
         let error = super::map_catalog_error(
             super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout")
-                .with_protocol_code(-32089),
+                .with_protocol_code(-32089)
+                .with_exit_code(5),
             true,
             &auth,
         );
         assert_eq!(error.code, Refusal::HostAuthUnavailable);
         assert_eq!(error.protocol_code(), Some(-32089));
+        assert_eq!(error.exit_code(), Some(5));
         assert_eq!(
             error.message,
             "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"

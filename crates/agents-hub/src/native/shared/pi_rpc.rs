@@ -828,12 +828,9 @@ impl Process {
             stderr_is_auth_failure(&tail)
         };
         if auth_failure {
-            let auth = host_auth_unavailable(DriverId::PiRpc)
-                .with_prompt_dispatched(error.prompt_dispatched);
-            return match error.protocol_code() {
-                Some(code) => auth.with_protocol_code(code),
-                None => auth,
-            };
+            return host_auth_unavailable(DriverId::PiRpc)
+                .with_prompt_dispatched(error.prompt_dispatched)
+                .with_observed_codes(&error);
         }
         error
     }
@@ -1598,11 +1595,11 @@ impl PiRpcSession {
 
     async fn available_models_raw(&self) -> Result<Vec<ProviderInfo>, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         let id = self.next_id("models");
         let mut guard = self.process.lock().await;
@@ -1739,7 +1736,8 @@ impl PiRpcSession {
     /// Returns `INVALID_INPUT` for invalid tokens, `CANCELLED` if the peer
     /// reports `cancelled: true`, or a protocol/auth refusal on failure.
     pub async fn switch_session(&self, session_path: &str) -> Result<(), Refused> {
-        validate_resume(session_path)?;
+        validate_resume(session_path)
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         if self.closed.load(Ordering::Acquire) {
             return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::SessionNew));
         }
@@ -1834,13 +1832,11 @@ impl PiRpcSession {
         let _ = self.stdin.lock().await.take();
         let process = self.process.lock().await.take();
         let Some(process) = process else {
-            *self.cancel_complete.lock().await = Some(Err(Refused {
-                code: error.code,
-                message: error.message.clone(),
-                source: None,
-                prompt_dispatched: error.prompt_dispatched,
-            }
-            .with_stage(FailureStage::Cancel)));
+            *self.cancel_complete.lock().await =
+                Some(Err(refused(error.code, error.message.clone())
+                    .with_prompt_dispatched(error.prompt_dispatched)
+                    .with_observed_codes(error)
+                    .with_stage(FailureStage::Cancel)));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
             return;
@@ -1857,13 +1853,10 @@ impl PiRpcSession {
         let cancel_result = match reclaim {
             Err(reclaim) => Err(reclaim.with_prompt_dispatched(error.prompt_dispatched)),
             Ok(()) if cancelled => Ok(()),
-            Ok(()) => Err(Refused {
-                code: error.code,
-                message: error.message.clone(),
-                source: None,
-                prompt_dispatched: error.prompt_dispatched,
-            }
-            .with_stage(FailureStage::Cancel)),
+            Ok(()) => Err(refused(error.code, error.message.clone())
+                .with_prompt_dispatched(error.prompt_dispatched)
+                .with_observed_codes(error)
+                .with_stage(FailureStage::Cancel)),
         };
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
@@ -3007,6 +3000,27 @@ done
             .expect_err("missing process must refuse switch");
         assert_eq!(error.code, Refusal::ProtocolError);
         assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+
+        let session = test_session();
+        session.closed.store(true, Ordering::Release);
+        let error = session
+            .available_models()
+            .await
+            .expect_err("closed session must refuse models");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        assert_eq!(error.exit_code(), None);
+        assert_eq!(error.protocol_code(), None);
+
+        let session = test_session();
+        let error = session
+            .switch_session("")
+            .await
+            .expect_err("empty resume token must refuse switch");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+        assert_eq!(error.exit_code(), None);
+        assert_eq!(error.protocol_code(), None);
     }
 
     #[cfg(unix)]

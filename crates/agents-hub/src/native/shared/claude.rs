@@ -1977,8 +1977,9 @@ impl Session for ClaudeSession {
                     Ok(()) => error.code,
                     Err(reclaim) => reclaim.code,
                 };
-                let cancel_result =
-                    Err(Refused::from(cancel_code).with_prompt_dispatched(error.prompt_dispatched));
+                let cancel_result = Err(Refused::from(cancel_code)
+                    .with_prompt_dispatched(error.prompt_dispatched)
+                    .with_observed_codes(&error));
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
@@ -2010,13 +2011,10 @@ impl Session for ClaudeSession {
                 let guard = self.cancel_complete.lock().await;
                 guard.as_ref().map(|result| match result {
                     Ok(()) => Ok(()),
-                    Err(error) => Err(Refused {
-                        code: error.code,
-                        message: error.message.clone(),
-                        source: None,
-                        prompt_dispatched: error.prompt_dispatched,
-                    }
-                    .with_stage(FailureStage::Cancel)),
+                    Err(error) => Err(Refused::new(error.code, error.message.clone())
+                        .with_prompt_dispatched(error.prompt_dispatched)
+                        .with_observed_codes(error)
+                        .with_stage(FailureStage::Cancel)),
                 })
             };
             if let Some(result) = stored {
