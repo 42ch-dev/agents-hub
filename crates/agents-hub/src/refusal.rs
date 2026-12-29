@@ -642,6 +642,16 @@ impl Refused {
     }
 
     /// Reattaches observed exit and protocol codes without changing the refusal code or message.
+    #[cfg(any(
+        feature = "acp",
+        feature = "claude",
+        feature = "codex",
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        feature = "pi-rpc",
+        test
+    ))]
     #[must_use]
     pub(crate) fn with_observed_codes(self, observed: &Self) -> Self {
         let (exit_code, protocol_code) = observed.codes();
