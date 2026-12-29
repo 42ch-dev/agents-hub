@@ -1124,6 +1124,7 @@ impl FrameSink for JsFrameSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::FRAME_OVERHEAD_BYTES;
     use crate::views::{Cleanup as CleanupView, ReclaimClass, TreeExit as TreeExitView};
     use agents_hub::{
         AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
@@ -1232,6 +1233,33 @@ mod tests {
                 },
             ))
         }
+    }
+
+    #[test]
+    fn sink_refuses_empty_delta_flood_before_unbounded_queue_growth() {
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
+        };
+        let limit = MAX_BYTES_PER_TURN / FRAME_OVERHEAD_BYTES;
+        for _ in 0..limit {
+            sink.push(TurnFrame::Text {
+                delta: String::new(),
+            })
+            .expect("empty delta within budget");
+        }
+        let error = sink
+            .push(TurnFrame::Text {
+                delta: String::new(),
+            })
+            .expect_err("empty-delta flood must exceed turn frame budget");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(
+            error.message,
+            format!("turn frame budget of {MAX_BYTES_PER_TURN} bytes exceeded")
+        );
     }
 
     #[tokio::test]

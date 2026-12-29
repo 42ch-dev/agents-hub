@@ -13,6 +13,9 @@ pub(crate) const MAX_TOOL_NAME_BYTES: usize = 128;
 /// Explicit per-turn frame memory guard. Exceeding it returns a clear
 /// `PROTOCOL_ERROR` refusal; frames are never truncated or rewritten.
 pub(crate) const MAX_BYTES_PER_TURN: usize = 64 * 1024 * 1024;
+/// Fixed per-frame memory cost charged for every variant so empty payloads
+/// still count against the per-turn queue budget.
+pub(crate) const FRAME_OVERHEAD_BYTES: usize = 64;
 
 /// One ordered, allowlisted event delivered for a turn.
 #[derive(Debug, Clone, PartialEq)]
@@ -92,7 +95,7 @@ impl FrameView {
 
     /// Approximate memory cost charged against the per-turn event budget.
     pub(crate) fn budget_bytes(&self) -> usize {
-        match self {
+        let payload = match self {
             Self::Text { delta, .. } | Self::Thought { delta, .. } => delta.len(),
             Self::ToolCall {
                 id, name, input, ..
@@ -117,7 +120,8 @@ impl FrameView {
                 .saturating_add(diff.as_ref().map_or(0, String::len)),
             Self::Status { .. } => 8,
             Self::Plan { text, .. } => text.len(),
-        }
+        };
+        payload.saturating_add(FRAME_OVERHEAD_BYTES)
     }
 }
 
@@ -830,7 +834,33 @@ mod tests {
             text: "abc".to_owned(),
         };
         assert_eq!(plan.seq(), 7);
-        assert_eq!(plan.budget_bytes(), 3);
+        assert_eq!(plan.budget_bytes(), 3 + FRAME_OVERHEAD_BYTES);
+    }
+
+    #[test]
+    fn empty_frame_payloads_still_charge_frame_overhead() {
+        let empty = [
+            FrameView::Text {
+                seq: 1,
+                delta: String::new(),
+            },
+            FrameView::Thought {
+                seq: 2,
+                delta: String::new(),
+            },
+            FrameView::Plan {
+                seq: 3,
+                text: String::new(),
+            },
+        ];
+        for frame in empty {
+            assert_eq!(frame.budget_bytes(), FRAME_OVERHEAD_BYTES);
+        }
+        let status = FrameView::Status {
+            seq: 4,
+            message: StatusMessage::Running,
+        };
+        assert_eq!(status.budget_bytes(), 8 + FRAME_OVERHEAD_BYTES);
     }
 
     #[test]
