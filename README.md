@@ -49,17 +49,30 @@ agents-hub = "<version>"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-This snippet looks up a verified runtime by id (`"omp"`), streams a live turn through `TurnStream`, prints text frames as they arrive, closes the session on both success and error paths, and inspects the reclaim proof before propagating any turn or close error. `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`. For a full interactive example with human approval, see [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs).
+This snippet auto-discovers the first verified runtime that supports `SessionProfile::Agentic`, streams a live turn through `TurnStream`, prints text frames as they arrive, closes the session on both success and error paths, and inspects the reclaim proof before propagating any turn or close error. To pick a specific installed agent by id or alias instead, use `hub.find_runtime("codex")`; for a zero-CLI quick try, run the 30-line `mock-acp` test double (see [minimal ACP test double](docs/quickstart-rust.md#minimal-acp-test-double-mock-acp)). `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`. For a full interactive example with human approval, see [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs).
 
 ```rust,no_run
 use std::sync::Arc;
 use std::time::Duration;
-use agents_hub::{AgentsHub, Session, SessionOptions, TurnFrame, TurnRequest};
+use agents_hub::{AgentsHub, Discovered, Session, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hub = AgentsHub::new().with_cwd(std::env::current_dir()?);
-    let Some(runtime) = hub.find_runtime("omp").await? else { return Ok(()); };
+    let report = hub.discover_default().await?;
+    let mut runtime = None;
+    for (_, verdict) in report.candidates {
+        if let Discovered::Verified(handle) = verdict {
+            if hub.supported_profiles(&handle)?.contains(&SessionProfile::Agentic) {
+                runtime = Some(handle);
+                break;
+            }
+        }
+    }
+    let Some(runtime) = runtime else {
+        eprintln!("No verified agentic runtime found. Install a supported CLI or try the mock-acp test double: docs/quickstart-rust.md#minimal-acp-test-double-mock-acp");
+        return Ok(());
+    };
     let options = SessionOptions::new(hub.cwd()).with_timeout(Some(Duration::from_secs(60)));
     let session: Arc<dyn Session> = Arc::from(hub.open_session(&runtime, options).await?);
     let mut stream = Arc::clone(&session).turn_stream(TurnRequest::agentic("Reply with OK".to_owned()));
@@ -158,10 +171,10 @@ Verification evidence is tracked separately from code-level capability support i
 
 | Tier | Hosts | Status |
 |---|---|---|
-| Live-verified (single host, single version) | `omp 19.8.14` (`acp`, `omp-rpc`, `omp-structured-shot`) | `omp-structured-shot` passes multi-turn, retry, cancel, timeout, and 10-cycle clean-reclaim soak (`Supported`). `omp-rpc` cancel measures `26–41 ms` vs `20 ms` host threshold. `acp` returns `-32603` on an empty private `HOME`. |
-| Historical pending recheck | `codex`, `dsh`, `opencode`, `kimi`, `pi` | Previously verified; pending recheck against current releases. |
-| SDK-supported (`claude-codes`) | `claude` | Supported through the `claude-codes` SDK (`native_sdk`; `permission_policy`, `structured_shot`, `StreamEvent` partial streaming, structured auth refusal), exercised by deterministic fixture tests in CI. |
-| Unverified community ACP claims | 19 hosts | Unverified against real binaries; risk notes such as `qwen --experimental-skills` are documented under [community ACP claims](docs/supported-harnesses.md#unverified-community-acp-claims-19-hosts). |
+| Live-verified Tier-2 (single local host, 2026-12-29) | 3 hosts: `codex 0.180.0`, `opencode 2.6.6`, `omp 19.8.15` (all bindings) | Discovery/trust, Tier-1, `list_models`, clean reclaim, and conformance Tier-2 pass for `codex`, `opencode`, and `omp` (`acp`). |
+| Live-verified Tier-1 + `list_models` (single local host, 2026-12-29) | 6 hosts: `kimi 2.7.2`, `pi 1.10.0`, `dsh 0.4.0-rc.1` (both bindings), `cursor-agent 2026.11.22-e9042b2`, `qodercli 1.1.103`, `agy 1.6.5` | Discovery/trust, Tier-1, `list_models`, and clean reclaim pass; Tier-2 is N/A in the conformance suite. |
+| SDK-supported (`claude-codes`) | 1 host: `claude` | Supported through the `claude-codes` SDK (`native_sdk`; `permission_policy`, `structured_shot`, `StreamEvent` partial streaming, structured auth refusal), exercised by deterministic fixture tests in CI. |
+| Unverified community ACP claims | 16 hosts: `hermes`, `devin`, `grok`, `qwen`, `copilot`, `amp`, `kiro-cli`, `kilo`, `vibe-acp`, `codebuddy`, `goose`, `gemini`, `mastracode`, `muse`, `command-code`, `prime-agent` | Unverified against real binaries; risk notes such as `qwen --experimental-skills` are documented under [community ACP claims](docs/supported-harnesses.md#unverified-community-acp-claims-16-hosts). |
 
 > [!NOTE]
 > CI executes deterministic fixture tests only and does not run real harness binaries.

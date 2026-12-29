@@ -1,7 +1,7 @@
 //! Opaque Native Shell (nsh) module boundary for `agents-hub`.
 //!
 //! The crate exposes only the `AgentsHub` and `Session` classes to Native Shell
-//! 0.10 consumers: discovery, capabilities, probe, model catalogs, session
+//! 0.11 consumers: discovery, capabilities, probe, model catalogs, session
 //! streaming, cancel, refusal parsing and reclaim proofs. Host details (commands,
 //! paths, environment, process ids and credentials) stay in the kernel.
 //!
