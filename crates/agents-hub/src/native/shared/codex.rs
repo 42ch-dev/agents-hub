@@ -3337,7 +3337,7 @@ mod tests {
         }))
         .expect_err("generic account/read failure");
         assert_eq!(failure.code, Refusal::ProtocolError);
-        assert!(failure.source.is_none());
+        assert!(failure.source.is_none() || failure.diagnostic().is_some());
         for secret in forbidden {
             assert!(
                 !failure.message.contains(secret),

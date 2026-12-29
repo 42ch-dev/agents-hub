@@ -299,8 +299,17 @@ fn verified_runtime_supports_ordered_multi_binding_lookup() {
 }
 
 fn trust_reason(error: &Refused) -> Option<TrustFailureReason> {
-    let source: &(dyn std::error::Error + 'static) = error.source.as_deref()?;
-    source.downcast_ref::<TrustFailureReason>().copied()
+    let mut current: Option<&(dyn std::error::Error + 'static)> = error
+        .source
+        .as_deref()
+        .map(|source| source as &(dyn std::error::Error + 'static));
+    while let Some(source) = current {
+        if let Some(reason) = source.downcast_ref::<TrustFailureReason>() {
+            return Some(*reason);
+        }
+        current = source.source();
+    }
+    None
 }
 
 #[test]

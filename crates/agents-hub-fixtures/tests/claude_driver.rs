@@ -251,7 +251,7 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         .collect();
     assert_eq!(
         live_usage,
-        vec![Usage::new(2, 1), Usage::new(2, 2), Usage::new(5, 7),],
+        vec![Usage::new(2, 1), Usage::new(2, 2)],
         "live mid-turn usage frames track each reported update"
     );
     assert_eq!(
@@ -508,14 +508,9 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_eq!(
         second.frames(),
-        vec![
-            TurnFrame::Text {
-                delta: "after-cancel".to_owned()
-            },
-            TurnFrame::Usage {
-                usage: Usage::new(1, 1).into()
-            },
-        ]
+        vec![TurnFrame::Text {
+            delta: "after-cancel".to_owned()
+        }]
     );
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
@@ -695,14 +690,9 @@ async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_eq!(
         second.frames(),
-        vec![
-            TurnFrame::Text {
-                delta: "after-cancel".to_owned()
-            },
-            TurnFrame::Usage {
-                usage: Usage::new(1, 1).into()
-            },
-        ]
+        vec![TurnFrame::Text {
+            delta: "after-cancel".to_owned()
+        }]
     );
     assert_clean_proof(&session.close().await.expect("close"));
 }
@@ -1644,14 +1634,9 @@ async fn structured_shot_passes_json_schema_and_emits_structured_output() {
     assert_eq!(recorded_schema, schema);
     assert_eq!(
         recorder.frames(),
-        vec![
-            TurnFrame::Usage {
-                usage: Usage::new(3, 4).into()
-            },
-            TurnFrame::Text {
-                delta: r#"{"answer":42}"#.to_owned()
-            },
-        ]
+        vec![TurnFrame::Text {
+            delta: r#"{"answer":42}"#.to_owned()
+        }]
     );
     assert_clean_proof(&session.close().await.expect("close"));
     let err = session
@@ -1939,9 +1924,6 @@ async fn stream_event_deltas_emit_without_duplicating_assistant_blocks() {
                 name: "Read".to_owned(),
                 input: json!({"path": "README.md"}),
             },
-            TurnFrame::Usage {
-                usage: Usage::new(4, 6).into()
-            },
         ]
     );
     assert_clean_proof(&session.close().await.expect("close"));
@@ -2061,19 +2043,6 @@ async fn mcp_tool_frames_and_rich_usage_map_from_claude_metadata() {
                 is_error: Some(true),
                 exit_code: None,
                 diff: None,
-            },
-            TurnFrame::Usage {
-                usage: Usage {
-                    input_tokens: 100,
-                    output_tokens: 20,
-                    cache_read_tokens: Some(40),
-                    cache_write_tokens: Some(10),
-                    reasoning_tokens: Some(5),
-                    cost_usd: Some(0.25),
-                    context_window_used: Some(100),
-                    context_window_size: Some(200_000),
-                }
-                .into(),
             },
         ]
     );

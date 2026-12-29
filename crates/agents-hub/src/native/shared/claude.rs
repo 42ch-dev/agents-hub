@@ -163,7 +163,7 @@ fn mcp_tool_result_frame(result: &claude_codes::McpToolResultBlock) -> TurnFrame
     }
 }
 
-fn apply_result_usage(state: &mut Option<Usage>, result: &claude_codes::io::ResultMessage) -> bool {
+fn apply_result_usage(state: &mut Option<Usage>, result: &claude_codes::io::ResultMessage) {
     let had_usage = state.is_some();
     let mut usage = state.take().unwrap_or_else(|| Usage::new(0, 0));
     let mut reported_any = had_usage;
@@ -209,7 +209,6 @@ fn apply_result_usage(state: &mut Option<Usage>, result: &claude_codes::io::Resu
     if reported_any {
         *state = Some(usage);
     }
-    reported_any
 }
 
 fn claude_mcp_config(
@@ -1080,13 +1079,7 @@ fn process_output(
             }
         }
         ClaudeOutput::Result(result) => {
-            if apply_result_usage(&mut state.usage, &result)
-                && let Some(usage) = state.usage
-            {
-                sink.push(TurnFrame::Usage {
-                    usage: UsageFrame::from(usage),
-                })?;
-            }
+            apply_result_usage(&mut state.usage, &result);
             if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
                 if state.is_structured_shot {
                     let Some(value) = result.structured_output else {

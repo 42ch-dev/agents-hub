@@ -71,8 +71,8 @@ fn diagnostic_context_serializes_and_displays_only_sanitized_fields() {
 #[test]
 fn refused_diagnostic_display_and_debug_never_leak_secret_cause_text() {
     let forbidden = [
-        "/Users/private/secret-token.json",
-        "API_KEY=sk-live-secret",
+        "/private/secret-token.json",
+        "API_KEY=fixture-value",
         "--argv-secret",
         "raw stderr sentinel",
         "peer text sentinel",
