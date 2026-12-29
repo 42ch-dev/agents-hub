@@ -554,8 +554,64 @@ mod fixtures {
         );
     }
 
+    #[cfg(feature = "tracing")]
+    #[derive(Default)]
+    struct TraceCapture {
+        lines: Mutex<Vec<String>>,
+    }
+
+    #[cfg(feature = "tracing")]
+    struct FieldLines<'a>(&'a mut Vec<String>);
+
+    #[cfg(feature = "tracing")]
+    impl tracing::field::Visit for FieldLines<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    #[cfg(feature = "tracing")]
+    impl tracing::Subscriber for TraceCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Vec::new();
+            event.record(&mut FieldLines(&mut fields));
+            let mut lines = self.lines.lock().expect("trace lock");
+            lines.push(format!("event:{}", event.metadata().name()));
+            lines.extend(fields);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
     #[tokio::test]
     async fn stream_once_cancellation_inspects_close_proof_and_handles_failures() {
+        #[cfg(feature = "tracing")]
+        let capture = Arc::new(TraceCapture::default());
+        #[cfg(feature = "tracing")]
+        {
+            static INSTALLED: std::sync::Once = std::sync::Once::new();
+            INSTALLED.call_once(|| {
+                let _ = tracing::subscriber::set_global_default(Arc::clone(&capture));
+            });
+        }
         let survivors = ReclaimProof::new(
             Some(77),
             ReclaimReason::Cancelled,
@@ -578,6 +634,32 @@ mod fixtures {
         assert!(timed_out.is_err(), "turn must remain pending");
         wait_for_close(&closed).await;
         assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+        #[cfg(feature = "tracing")]
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let inspected = {
+                    let lines = capture.lines.lock().expect("trace lock");
+                    lines.windows(9).any(|window| {
+                        window[0].starts_with("event:")
+                            && window[1] == "operation=close"
+                            && window[2] == "entry_id=none"
+                            && window[5] == "stage=reclaim"
+                            && window[7] == "refusal_code=DESCENDANTS_ALIVE"
+                            && window[8] == "reclaim_class=cancelled"
+                    })
+                };
+                if inspected {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "cancelled close did not emit a sanitized proof failure event"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
 
         let (hub, runtime, closed) = runtime_for_with_closed(
             StreamTurn::Pending,

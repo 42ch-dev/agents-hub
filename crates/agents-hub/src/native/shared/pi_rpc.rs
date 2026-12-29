@@ -1071,9 +1071,9 @@ async fn send_prompt(
             .with_prompt_dispatched(true)
             .with_default_stage(FailureStage::PromptDispatch));
     }
+    let mut accepted = false;
     let result = async {
         let ack_deadline = Instant::now() + timeouts.command;
-        let mut accepted = false;
         let mut turn_usage: Option<Usage> = None;
         let mut saw_message_end_usage = false;
         let mut last_tool_output: HashMap<String, String> = HashMap::new();
@@ -1318,11 +1318,18 @@ async fn send_prompt(
     .await;
     match result {
         Ok(outcome) => Ok(outcome),
-        Err(error) => Err(process
-            .classify(error)
-            .await
-            .with_prompt_dispatched(true)
-            .with_default_stage(FailureStage::PromptDispatch)),
+        Err(error) => {
+            let stage = if accepted {
+                FailureStage::Stream
+            } else {
+                FailureStage::PromptDispatch
+            };
+            Err(process
+                .classify(error)
+                .await
+                .with_prompt_dispatched(true)
+                .with_default_stage(stage))
+        }
     }
 }
 
@@ -2000,13 +2007,15 @@ impl Session for PiRpcSession {
 
     async fn steer(&self, prompt: String) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         if !self.active.load(Ordering::Acquire) {
-            return Err(Refused::new(
-                Refusal::InvalidInput,
-                "no active turn to steer",
-            ));
+            return Err(
+                Refused::new(Refusal::InvalidInput, "no active turn to steer")
+                    .with_stage(FailureStage::PromptDispatch),
+            );
         }
         let id = self.next_id("steer");
         let (sender, receiver) = oneshot::channel();
@@ -2901,7 +2910,7 @@ done
     }
     #[cfg(unix)]
     #[tokio::test]
-    async fn send_prompt_and_steer_errors_carry_prompt_dispatch_stage() {
+    async fn send_prompt_and_steer_errors_carry_dispatch_or_stream_stage() {
         use std::process::Stdio;
 
         struct NullSink;
@@ -2982,6 +2991,42 @@ done
                 "data": {"disposition": "started"}
             }),
             serde_json::json!({
+                "type": "error",
+                "code": -32079,
+                "message": "stream failed"
+            }),
+        ])
+        .await;
+        let pending_abort = AsyncMutex::new(Vec::new());
+        let pending_steer = AsyncMutex::new(HashMap::new());
+        let dispatched = AtomicBool::new(false);
+        let error = send_prompt(
+            &stdin,
+            &mut process,
+            &pending_abort,
+            &pending_steer,
+            "prompt-1",
+            "hello",
+            &mut NullSink,
+            Timeouts::default(),
+            &dispatched,
+        )
+        .await
+        .expect_err("post-accept stream error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::Stream));
+        assert_eq!(error.protocol_code(), Some(-32079));
+        assert!(error.prompt_dispatched);
+
+        let (_child, stdin, mut process) = scripted_process(vec![
+            serde_json::json!({
+                "type": "response",
+                "id": "prompt-1",
+                "command": "prompt",
+                "success": true,
+                "data": {"disposition": "started"}
+            }),
+            serde_json::json!({
                 "type": "response",
                 "id": "steer-1",
                 "command": "steer",
@@ -3016,6 +3061,25 @@ done
         assert_eq!(error.code, Refusal::ProtocolError);
         assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
         assert_eq!(error.protocol_code(), Some(-32088));
+    }
+
+    #[tokio::test]
+    async fn steer_early_errors_carry_prompt_dispatch_stage() {
+        let session = test_session();
+        let error = session
+            .steer("hello".to_owned())
+            .await
+            .expect_err("inactive turn must refuse steer");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+
+        session.closed.store(true, Ordering::Release);
+        let error = session
+            .steer("hello".to_owned())
+            .await
+            .expect_err("closed session must refuse steer");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
     }
 
     #[test]
