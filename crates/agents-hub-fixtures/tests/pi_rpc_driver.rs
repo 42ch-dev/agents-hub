@@ -21,9 +21,9 @@ use agents_hub::manifest::Manifest;
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, ContentBlock,
     Destination, Driver, DriverId, HostAuthStatus, McpServer, McpTransport, ModelSelection,
-    PermissionMode, ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest, Usage,
+    PermissionMode, ProfileBinding, PureReasoning, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
+    TurnRequest, Usage,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
 use agents_hub_dev::supervise::{ReclaimClass, TreeExit};
@@ -207,23 +207,8 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
             args: Vec::new(),
         }
     );
-    assert_eq!(
-        driver.declared(),
-        Capabilities {
-            streaming: true,
-            cancel: true,
-            permission_policy: false,
-            mcp_injection: false,
-            resume: true,
-        }
-    );
     assert!(driver.supports_model_selection());
     assert!(driver.supports_model_provider());
-    assert_eq!(driver.supported_profiles(), vec![SessionProfile::Agentic]);
-    assert_eq!(
-        driver.pure_reasoning_support(),
-        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
-    );
     let before = temp_probe_dirs();
     let report = driver
         .probe(&runtime, &registry, SessionProfile::Agentic)

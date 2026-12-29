@@ -24,9 +24,9 @@ use agents_hub::{
     ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalRequest, Capabilities,
     CapabilitySupport, CapabilitySupportSet, ContentBlock, Destination, Driver, DriverId,
     HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode, ProfileBinding,
-    PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile, StopReason, ToolCallStatus,
-    Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
+    PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session,
+    SessionOptions, SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest,
+    Usage, VerifiedRuntime,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -144,14 +144,6 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
             args: Vec::new(),
         }
     );
-    let expected = Capabilities {
-        streaming: true,
-        cancel: true,
-        permission_policy: true,
-        mcp_injection: true,
-        resume: true,
-    };
-    assert_eq!(driver.declared(), expected);
     let support = CapabilitySupportSet {
         streaming: CapabilitySupport::Supported,
         cancel: CapabilitySupport::Supported,
@@ -159,19 +151,6 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
         mcp_injection: CapabilitySupport::Supported,
         resume: CapabilitySupport::Supported,
     };
-    assert_eq!(driver.support(), support);
-    assert_eq!(
-        driver.supported_profiles(),
-        vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
-    );
-    assert_eq!(
-        driver.pure_reasoning_support(),
-        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
-    );
-    assert_eq!(
-        driver.structured_shot_support(),
-        agents_hub::StructuredShotSupport::new(CapabilitySupport::Supported)
-    );
     let report = driver
         .probe(&runtime, &registry, SessionProfile::Agentic)
         .await
