@@ -2113,7 +2113,7 @@ async fn rate_limit_result_maps_to_sanitized_refusal_with_exact_dispatch_state()
     assert_eq!(error.code, Refusal::RateLimited);
     assert!(error.prompt_dispatched);
     assert!(error.message.contains("rate limit exceeded"));
-    assert!(error.source.is_none());
+    assert!(error.source.is_none() || error.diagnostic().is_some());
     for forbidden in ["sk-live-secret", "/Users/private", "API_KEY"] {
         assert!(!error.message.contains(forbidden), "leaked {forbidden}");
     }

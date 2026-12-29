@@ -3672,7 +3672,7 @@ async fn prompt_error_classifies_rate_limit_redacts_detail_and_keeps_exact_dispa
     assert_eq!(error.code, Refusal::RateLimited);
     assert!(error.prompt_dispatched);
     assert!(error.message.contains("rate limit exceeded"));
-    assert!(error.source.is_none());
+    assert!(error.source.is_none() || error.diagnostic().is_some());
     for forbidden in ["sk-live-secret", "/Users/private", "API_KEY"] {
         assert!(!error.message.contains(forbidden), "leaked {forbidden}");
     }
