@@ -608,12 +608,12 @@ async fn dump_dsh_default_model_with_budget(
     )
     .await;
 
-    let reason = if outcome.is_err() {
-        ReclaimReason::Timeout
+    let (reason, abort) = if outcome.is_err() {
+        (ReclaimReason::Timeout, AbortObservation::Requested)
     } else {
-        ReclaimReason::Shutdown
+        (ReclaimReason::Shutdown, AbortObservation::NotRequested)
     };
-    let proof = reclaim_tree(tree, reason).await;
+    let proof = reclaim_tree(tree, reason, abort).await;
     flush_stderr_task(stderr_task.into_inner()).await;
     drop(attempt_dir);
     ensure_reclaimed(&proof)?;
@@ -1112,10 +1112,14 @@ async fn spawn_connected(
     })
 }
 
-async fn reclaim_tree(tree: ProcessTree, reason: ReclaimReason) -> ReclaimProof {
+async fn reclaim_tree(
+    tree: ProcessTree,
+    reason: ReclaimReason,
+    abort: AbortObservation,
+) -> ReclaimProof {
     tree.reclaim(ReclaimRequest {
         reason,
-        abort: AbortObservation::NotRequested,
+        abort,
         budget: RECLAIM_BUDGET,
     })
     .await
@@ -1126,6 +1130,13 @@ fn reclaim_reason(error: &Refused) -> ReclaimReason {
         Refusal::Timeout => ReclaimReason::Timeout,
         Refusal::Cancelled => ReclaimReason::Cancelled,
         _ => ReclaimReason::Shutdown,
+    }
+}
+
+fn reclaim_abort(error: &Refused) -> AbortObservation {
+    match error.code {
+        Refusal::Timeout | Refusal::Cancelled => AbortObservation::Requested,
+        _ => AbortObservation::NotRequested,
     }
 }
 
@@ -1251,7 +1262,12 @@ impl Driver for DshDriver {
         .await?;
         let Connected { mut client, tree } = connected;
         let result = client.initialize(&cwd).await;
-        let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+        let proof = reclaim_tree(
+            tree,
+            ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        )
+        .await;
         client.stop_stderr().await;
         drop(client);
         let reclaim = ensure_reclaimed(&proof);
@@ -1375,7 +1391,7 @@ impl DshDriver {
             .await;
             if let Err(error) = result {
                 client.stop_stderr().await;
-                let proof = reclaim_tree(tree, reclaim_reason(&error)).await;
+                let proof = reclaim_tree(tree, reclaim_reason(&error), reclaim_abort(&error)).await;
                 drop(client);
                 return match ensure_reclaimed(proof) {
                     Ok(()) => Err(error),
@@ -1868,8 +1884,13 @@ impl Session for DshSession {
         if let Some(reason) = close_reason {
             self.closed.store(true, Ordering::Release);
             self.closed_tx.send_replace(true);
+            let abort = if matches!(reason, ReclaimReason::Cancelled | ReclaimReason::Timeout) {
+                AbortObservation::Requested
+            } else {
+                AbortObservation::NotRequested
+            };
             if let Some(tree) = self.tree.lock().await.take() {
-                let proof = reclaim_tree(tree, reason).await;
+                let proof = reclaim_tree(tree, reason, abort).await;
                 self.client.lock().await.stop_stderr().await;
                 *self.close_proof.lock().await = Some(proof.clone());
                 let reclaim = ensure_reclaimed(&proof);
@@ -1986,6 +2007,8 @@ impl Session for DshSession {
         if let Some(proof) = self.close_proof.lock().await.clone() {
             return ensure_reclaimed(&proof).map(|()| proof);
         }
+        let active = self.active_turn.load(Ordering::Acquire)
+            || self.cancel_requested.load(Ordering::Acquire);
         self.closed.store(true, Ordering::Release);
         self.closed_tx.send_replace(true);
         let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
@@ -1998,7 +2021,12 @@ impl Session for DshSession {
         let Some(tree) = tree else {
             return Err(Refusal::ReclaimUnverified.into());
         };
-        let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+        let (reason, abort) = if active {
+            (ReclaimReason::Cancelled, AbortObservation::Requested)
+        } else {
+            (ReclaimReason::Shutdown, AbortObservation::NotRequested)
+        };
+        let proof = reclaim_tree(tree, reason, abort).await;
         self.client.lock().await.stop_stderr().await;
         *self.close_proof.lock().await = Some(proof.clone());
         let reclaim = ensure_reclaimed(&proof);
@@ -2732,6 +2760,76 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn active_close_records_cancelled_reason_and_requested_abort() {
+        let mut child = tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("client pipes");
+        let stderr_task = tokio::spawn(drain_stderr_tail(
+            child.stderr.take().expect("client stderr"),
+            Arc::new(std::sync::Mutex::new(StderrTail::default())),
+        ));
+        let client = Client::new(
+            child.stdout.take().expect("client stdout"),
+            child.stdin.take().expect("client stdin"),
+            stderr_task,
+            Arc::new(std::sync::Mutex::new(StderrTail::default())),
+            client_timeouts(Timeouts::default()),
+            mint_session_id().expect("session id"),
+            "loopback",
+            "loopback-model",
+            None,
+        );
+        let sleep_args = [OsString::from("30")];
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: Path::new("/bin/sleep"),
+                args: &sleep_args,
+                cwd: Path::new("/"),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Piped,
+            })
+            .await
+            .expect("spawn session tree");
+        let (tree, stdio) = spawned.into_parts();
+        drop(stdio);
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let session = DshSession {
+            client: AsyncMutex::new(client),
+            tree: AsyncMutex::new(Some(tree)),
+            cwd: PathBuf::new(),
+            session_id: "test-session".to_owned(),
+            initialized: AtomicBool::new(true),
+            resume_pending: AtomicBool::new(false),
+            handle: SessionHandle::mint(),
+            capabilities: Capabilities::default(),
+            prompt_dispatched: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            turning: AsyncMutex::new(()),
+            closed_tx,
+            closed_rx,
+            close_proof: AsyncMutex::new(None),
+            active_turn: AtomicBool::new(true),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            pending_steer: AsyncMutex::new(Vec::new()),
+            steer_notify: Notify::new(),
+        };
+        let proof = session.close().await.expect("active close reclaims");
+        assert!(proof.pgid.is_some());
+        assert_eq!(proof.reason, ReclaimReason::Cancelled);
+        assert_eq!(proof.abort, AbortObservation::Requested);
+        ensure_reclaimed(&proof).expect("clean reclaim");
+        drop(child);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn turn_marks_prompt_dispatched_when_reclaim_fails_after_successful_turn() {
         let dir = tempfile::tempdir().expect("temp dir");
         let verified = verified_script(dir.path(), "dsh-cancelled-turn", CANCELLED_TURN_SCRIPT);
@@ -2759,7 +2857,12 @@ for line in sys.stdin:
                 &mut frames,
             )
             .await;
-        let proof = reclaim_tree(original, ReclaimReason::Shutdown).await;
+        let proof = reclaim_tree(
+            original,
+            ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        )
+        .await;
         ensure_reclaimed(&proof).expect("reclaim original session tree");
         let error = result.expect_err("failed reclaim after successful turn must refuse");
         assert_eq!(error.code, Refusal::ReclaimUnverified);
