@@ -158,33 +158,36 @@ fn catalog_credential_word_or_prefix(segment: &str) -> bool {
     catalog_credential_prefixed(segment) || catalog_credential_word(segment)
 }
 
-fn catalog_percent_encoded_safe(value: &str) -> bool {
+fn catalog_percent_decode(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
-            let Some(high) = bytes
+            let high = bytes
                 .get(index + 1)
-                .and_then(|byte| (*byte as char).to_digit(16))
-            else {
-                return false;
-            };
-            let Some(low) = bytes
+                .and_then(|byte| (*byte as char).to_digit(16))?;
+            let low = bytes
                 .get(index + 2)
-                .and_then(|byte| (*byte as char).to_digit(16))
-            else {
-                return false;
-            };
-            let decoded = (high * 16 + low) as u8;
-            if matches!(decoded, 0 | b'.' | b'/' | b'\\') || decoded.is_ascii_control() {
-                return false;
+                .and_then(|byte| (*byte as char).to_digit(16))?;
+            let byte = (high * 16 + low) as u8;
+            if matches!(byte, 0 | b'.' | b'/' | b'\\') || byte.is_ascii_control() {
+                return None;
             }
+            decoded.push(byte);
             index += 3;
         } else {
+            decoded.push(bytes[index]);
             index += 1;
         }
     }
-    true
+    String::from_utf8(decoded).ok()
+}
+
+fn catalog_segment_credential_like(segment: &str) -> bool {
+    catalog_userinfo_like(segment)
+        || segment.split([':', '@']).any(catalog_credential_prefixed)
+        || catalog_long_unbroken_alnum(segment)
 }
 
 fn catalog_strict_long_unbroken_alnum(segment: &str) -> bool {
@@ -488,9 +491,12 @@ pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
             return false;
         };
         if !path.is_empty() {
-            if path.starts_with('/') || !catalog_percent_encoded_safe(path) {
+            if path.starts_with('/') {
                 return false;
             }
+            let Some(decoded_path) = catalog_percent_decode(path) else {
+                return false;
+            };
             let mut segments = path.split('/').peekable();
             while let Some(segment) = segments.next() {
                 if segment == "." || segment == ".." {
@@ -524,9 +530,12 @@ pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
                 }) {
                     return false;
                 }
-                if segment.split([':', '@']).any(catalog_credential_prefixed)
-                    || catalog_long_unbroken_alnum(segment)
-                {
+                if catalog_segment_credential_like(segment) {
+                    return false;
+                }
+            }
+            for segment in decoded_path.split('/') {
+                if segment == "." || segment == ".." || catalog_segment_credential_like(segment) {
                     return false;
                 }
             }
@@ -1025,6 +1034,54 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn catalog_base_url_rejects_percent_encoded_credentials_and_accepts_legal_urls() {
+        let encoded_long = format!("https://gateway.example/{}", "%61".repeat(48));
+        for value in [
+            "https://gateway.example/%73k-proj-abcdef",
+            "https://gateway.example/%73k-ant-abcdef",
+            "https://gateway.example/%67hp_abcdef",
+            "https://gateway.example/v1/%41%4b%49%41QWERTYUIOP",
+            "https://gateway.example/v1/%65yJabcdefghijklmnop",
+            encoded_long.as_str(),
+            "https://gateway.example/%75ser%3Ap%61ss@host/v1",
+            "https://gateway.example/%2E%2E/v1",
+            "https://gateway.example/v1%2",
+            "https://gateway.example/v1/%",
+        ] {
+            assert!(
+                !safe_catalog_base_url(value),
+                "base url should reject percent-encoded credential: {value}"
+            );
+        }
+        for value in [
+            "https://gateway.example/v1/%66iles",
+            "https://gateway.example/v1/projects/p/models/gemini%3Astream",
+        ] {
+            assert!(
+                safe_catalog_base_url(value),
+                "base url should accept legal percent-encoded path: {value}"
+            );
+        }
+
+        let rejected = sanitize_model(crate::ModelInfo::new(
+            "model".to_owned(),
+            None,
+            Some("https://gateway.example/%73k-proj-abcdef".to_owned()),
+        ))
+        .expect("safe model id survives");
+        assert!(rejected.base_url.is_none());
+        let accepted = sanitize_model(crate::ModelInfo::new(
+            "model".to_owned(),
+            None,
+            Some("https://gateway.example/v1/%66iles".to_owned()),
+        ))
+        .expect("safe model id survives");
+        assert_eq!(
+            accepted.base_url.as_deref(),
+            Some("https://gateway.example/v1/%66iles")
+        );
+    }
     #[test]
     fn catalog_sanitizer_keeps_models_with_invalid_optional_fields() {
         use crate::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo};

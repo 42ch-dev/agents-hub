@@ -346,7 +346,7 @@ impl OmpRpcDriver {
             cancel_notify: Arc::new(Notify::new()),
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
-            close_proof: AsyncMutex::new(None),
+            reclaim: ReclaimShared::new(),
             extra_args: binding.transport.args().to_vec(),
             env: crate::supervise::env::spawn_overlay(&options.env),
         }))
@@ -723,7 +723,7 @@ async fn read_catalog(
             let proof = reclaim_process(
                 process,
                 reclaim_reason_for(&error),
-                AbortObservation::NotRequested,
+                reclaim_abort_for(&error),
             )
             .await;
             let reclaim = ensure_reclaimed(proof);
@@ -1794,6 +1794,121 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
     }
 }
 
+fn reclaim_abort_for(error: &Refused) -> AbortObservation {
+    match error.code {
+        Refusal::Cancelled | Refusal::Timeout => AbortObservation::Requested,
+        _ => AbortObservation::NotRequested,
+    }
+}
+
+/// An active close owns the reclaim cause: a timeout stays a timeout, any
+/// other interrupted turn failure records an operator-requested cancellation.
+fn turn_reclaim_observation(error: &Refused, closed: bool) -> (ReclaimReason, AbortObservation) {
+    if closed {
+        let reason = if error.code == Refusal::Timeout {
+            ReclaimReason::Timeout
+        } else {
+            ReclaimReason::Cancelled
+        };
+        return (reason, AbortObservation::Requested);
+    }
+    (reclaim_reason_for(error), reclaim_abort_for(error))
+}
+
+struct ReclaimState {
+    proof: Option<ReclaimProof>,
+    started: bool,
+}
+
+/// Shared, cancel-safe reclaim state for one session.
+struct ReclaimShared {
+    state: Mutex<ReclaimState>,
+    notify: Notify,
+    #[cfg(all(test, unix))]
+    barrier: Mutex<Option<Arc<Notify>>>,
+}
+
+impl ReclaimShared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ReclaimState {
+                proof: None,
+                started: false,
+            }),
+            notify: Notify::new(),
+            #[cfg(all(test, unix))]
+            barrier: Mutex::new(None),
+        })
+    }
+
+    #[cfg(all(test, unix))]
+    fn set_barrier(&self, barrier: Arc<Notify>) {
+        *self
+            .barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
+    }
+
+    #[cfg(all(test, unix))]
+    fn barrier(&self) -> Option<Arc<Notify>> {
+        self.barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn with_proof(proof: ReclaimProof) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ReclaimState {
+                proof: Some(proof),
+                started: true,
+            }),
+            notify: Notify::new(),
+            #[cfg(all(test, unix))]
+            barrier: Mutex::new(None),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReclaimState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn proof(&self) -> Option<ReclaimProof> {
+        self.lock().proof.clone()
+    }
+
+    fn started(&self) -> bool {
+        self.lock().started
+    }
+
+    fn begin(&self) {
+        self.lock().started = true;
+    }
+
+    fn complete(&self, proof: ReclaimProof) {
+        let mut state = self.lock();
+        state.proof = Some(proof);
+        state.started = true;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) -> ReclaimProof {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _enabled = notified.as_mut().enable();
+            if let Some(proof) = self.proof() {
+                return proof;
+            }
+            notified.await;
+        }
+    }
+}
+
 fn create_run_dir() -> Result<PathBuf, Refused> {
     crate::driver_io::create_private_temp_dir("omp-run").map_err(|_| {
         refused(
@@ -1819,7 +1934,7 @@ pub struct OmpRpcSession {
     cancel_notify: Arc<Notify>,
     turning: AsyncMutex<()>,
     process: AsyncMutex<Option<Process>>,
-    close_proof: AsyncMutex<Option<ReclaimProof>>,
+    reclaim: Arc<ReclaimShared>,
     extra_args: Vec<String>,
     env: Vec<(String, OsString)>,
 }
@@ -1845,7 +1960,40 @@ impl Drop for TurnDropGuard<'_> {
 impl OmpRpcSession {
     /// Returns the last reclaim proof once the process tree was reclaimed.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
-        self.close_proof.lock().await.clone()
+        self.reclaim.proof()
+    }
+
+    fn start_process_reclaim(
+        &self,
+        process: Process,
+        reason: ReclaimReason,
+        abort: AbortObservation,
+    ) {
+        self.reclaim.begin();
+        let shared = Arc::clone(&self.reclaim);
+        #[cfg(all(test, unix))]
+        let barrier = self.reclaim.barrier();
+        tokio::spawn(async move {
+            #[cfg(all(test, unix))]
+            if let Some(barrier) = barrier {
+                barrier.notified().await;
+            }
+            let proof = reclaim_process(process, reason, abort).await;
+            shared.complete(proof);
+        });
+    }
+
+    async fn reclaim_and_cache(
+        &self,
+        process: Process,
+        reason: ReclaimReason,
+        abort: AbortObservation,
+    ) -> ReclaimProof {
+        if let Some(proof) = self.reclaim.proof() {
+            return proof;
+        }
+        self.start_process_reclaim(process, reason, abort);
+        self.reclaim.wait().await
     }
 
     async fn create_process(&self, consent: &Destination) -> Result<Process, Refused> {
@@ -2047,15 +2195,14 @@ impl Session for OmpRpcSession {
             Ok(attestation) => Ok(attestation),
             Err(error) => {
                 if let Some(process) = self.process.lock().await.take() {
-                    let proof = reclaim_process(
-                        process,
-                        reclaim_reason_for(&error),
-                        AbortObservation::NotRequested,
-                    )
-                    .await;
+                    let proof = self
+                        .reclaim_and_cache(
+                            process,
+                            reclaim_reason_for(&error),
+                            reclaim_abort_for(&error),
+                        )
+                        .await;
                     self.closed.store(true, Ordering::Release);
-                    let retained = proof.clone();
-                    *self.close_proof.lock().await = Some(retained);
                     return Err(attestation_failure(error, proof));
                 }
                 Err(error)
@@ -2114,18 +2261,8 @@ impl Session for OmpRpcSession {
             return Err(error);
         };
         let closed = self.closed.load(Ordering::Acquire);
-        let reason = if closed {
-            ReclaimReason::Shutdown
-        } else {
-            reclaim_reason_for(&error)
-        };
-        let abort = if error.code == Refusal::Cancelled || closed {
-            AbortObservation::Requested
-        } else {
-            AbortObservation::NotRequested
-        };
-        let proof = reclaim_process(process, reason, abort).await;
-        *self.close_proof.lock().await = Some(proof.clone());
+        let (reason, abort) = turn_reclaim_observation(&error, closed);
+        let proof = self.reclaim_and_cache(process, reason, abort).await;
         self.closed.store(true, Ordering::Release);
         let cancelled = error.code == Refusal::Cancelled;
         let reclaim = ensure_reclaimed(proof);
@@ -2200,40 +2337,42 @@ impl Session for OmpRpcSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        if let Some(proof) = self.close_proof.lock().await.clone() {
+        if let Some(proof) = self.reclaim.proof() {
             ensure_reclaimed(proof.clone())?;
             return Ok(proof);
         }
+        let active = self.active.load(Ordering::Acquire);
         self.closed.store(true, Ordering::Release);
         self.cancel_requested.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
         let _turning = tokio::time::timeout(Duration::from_secs(5), self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
-        if let Some(proof) = self.close_proof.lock().await.clone() {
+        if let Some(proof) = self.reclaim.proof() {
             ensure_reclaimed(proof.clone())?;
             return Ok(proof);
         }
-        let process = self.process.lock().await.take();
-        let proof = match process {
-            Some(process) => {
-                reclaim_process(
-                    process,
-                    ReclaimReason::Shutdown,
-                    AbortObservation::NotRequested,
-                )
-                .await
+        if !self.reclaim.started() {
+            let process = self.process.lock().await.take();
+            let (reason, abort) = if active {
+                (ReclaimReason::Cancelled, AbortObservation::Requested)
+            } else {
+                (ReclaimReason::Shutdown, AbortObservation::NotRequested)
+            };
+            if let Some(process) = process {
+                self.start_process_reclaim(process, reason, abort);
+            } else {
+                self.reclaim.complete(ReclaimProof {
+                    pgid: None,
+                    reason,
+                    leader_exit: LeaderExit::NotObserved,
+                    tree_exit: TreeExit::Gone,
+                    abort,
+                    cleanup: Cleanup::NotNeeded,
+                });
             }
-            None => ReclaimProof {
-                pgid: None,
-                reason: ReclaimReason::Shutdown,
-                leader_exit: LeaderExit::NotObserved,
-                tree_exit: TreeExit::Gone,
-                abort: AbortObservation::NotRequested,
-                cleanup: Cleanup::NotNeeded,
-            },
-        };
-        *self.close_proof.lock().await = Some(proof.clone());
+        }
+        let proof = self.reclaim.wait().await;
         ensure_reclaimed(proof.clone())?;
         Ok(proof)
     }
@@ -2267,7 +2406,7 @@ mod tests {
             cancel_notify: Arc::new(Notify::new()),
             turning: Mutex::new(()),
             process: Mutex::new(None),
-            close_proof: Mutex::new(Some(proof)),
+            reclaim: super::ReclaimShared::with_proof(proof),
             extra_args: Vec::new(),
             env: Vec::new(),
         }
@@ -2384,13 +2523,27 @@ mod tests {
             abort: AbortObservation::NotRequested,
             cleanup: Cleanup::NotNeeded,
         };
-        let session = session_with_proof(proof.clone());
-        *session.close_proof.lock().await = None;
+        let mut session = session_with_proof(proof.clone());
+        session.reclaim = super::ReclaimShared::new();
         session.closed.store(false, super::Ordering::Release);
         assert_eq!(session.close().await.expect("first no-spawn close"), proof);
         assert_eq!(session.close().await.expect("second no-spawn close"), proof);
         assert_eq!(proof.class(), crate::ReclaimClass::Reclaimed);
         assert_eq!(session.reclaim_proof().await, Some(proof));
+    }
+
+    #[tokio::test]
+    async fn active_close_without_process_synthesizes_cancelled_requested_proof() {
+        let mut session = session_with_proof(failed_proof());
+        session.reclaim = super::ReclaimShared::new();
+        session.closed.store(false, super::Ordering::Release);
+        session.active.store(true, super::Ordering::Release);
+        let proof = session.close().await.expect("active no-process close");
+        assert_eq!(proof.pgid, None);
+        assert_eq!(proof.reason, ReclaimReason::Cancelled);
+        assert_eq!(proof.abort, AbortObservation::Requested);
+        assert_eq!(proof.cleanup, Cleanup::NotNeeded);
+        assert_eq!(proof.tree_exit, TreeExit::Gone);
     }
 
     #[test]
@@ -3240,6 +3393,250 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn cancelled_close_retry_converges_to_real_proof() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("fixture root");
+        let program = root.path().join("omp");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").expect("write fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture mode");
+        let program = std::fs::canonicalize(&program).expect("canonical fixture");
+        let verified = super::VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![crate::SessionProfile::PureReasoning],
+                transport: crate::Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &program,
+        )
+        .expect("verified fixture");
+        let consent = crate::Destination {
+            provider: "fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "https://fixture.invalid".to_owned(),
+        };
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, root.path(), &consent, &[], &[])
+                .await
+                .expect("spawn fixture");
+        let session = OmpRpcSession {
+            handle: SessionHandle::mint(),
+            capabilities: super::declared_capabilities(),
+            timeouts: super::Timeouts::default(),
+            runtime: crate::RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            cancel_complete: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_notify: Arc::new(Notify::new()),
+            turning: Mutex::new(()),
+            process: Mutex::new(Some(process)),
+            reclaim: super::ReclaimShared::new(),
+            extra_args: Vec::new(),
+            env: Vec::new(),
+        };
+        let barrier = Arc::new(Notify::new());
+        session.reclaim.set_barrier(Arc::clone(&barrier));
+        let mut close = Box::pin(session.close());
+        std::future::poll_fn(|cx| {
+            assert!(
+                matches!(close.as_mut().poll(cx), std::task::Poll::Pending),
+                "close must wait for the real reclaim"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(close);
+        assert!(session.reclaim.started());
+        assert_eq!(session.reclaim.proof(), None);
+        barrier.notify_one();
+        let proof = tokio::time::timeout(std::time::Duration::from_secs(8), session.close())
+            .await
+            .expect("retry close must settle")
+            .expect("retry close must return the real proof");
+        assert!(proof.pgid.is_some());
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+        assert_eq!(proof.reason, ReclaimReason::Shutdown);
+        assert_eq!(proof.abort, AbortObservation::NotRequested);
+        super::ensure_reclaimed(proof).expect("clean reclaim");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn active_close_records_cancelled_reason_and_requested_abort() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("fixture root");
+        let program = root.path().join("omp");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").expect("write fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture mode");
+        let program = std::fs::canonicalize(&program).expect("canonical fixture");
+        let verified = super::VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![crate::SessionProfile::PureReasoning],
+                transport: crate::Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &program,
+        )
+        .expect("verified fixture");
+        let consent = crate::Destination {
+            provider: "fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "https://fixture.invalid".to_owned(),
+        };
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, root.path(), &consent, &[], &[])
+                .await
+                .expect("spawn fixture");
+        let session = OmpRpcSession {
+            handle: SessionHandle::mint(),
+            capabilities: super::declared_capabilities(),
+            timeouts: super::Timeouts::default(),
+            runtime: crate::RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(true),
+            cancel_complete: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_notify: Arc::new(Notify::new()),
+            turning: Mutex::new(()),
+            process: Mutex::new(Some(process)),
+            reclaim: super::ReclaimShared::new(),
+            extra_args: Vec::new(),
+            env: Vec::new(),
+        };
+        let proof = session.close().await.expect("active close");
+        assert_eq!(proof.reason, ReclaimReason::Cancelled);
+        assert_eq!(proof.abort, AbortObservation::Requested);
+        super::ensure_reclaimed(proof).expect("clean reclaim");
+    }
+
+    #[test]
+    fn closed_turn_failure_records_timeout_or_cancelled_reason_and_requested_abort() {
+        let timeout = super::refused(Refusal::Timeout, "omp RPC timed out");
+        assert_eq!(
+            super::turn_reclaim_observation(&timeout, true),
+            (ReclaimReason::Timeout, AbortObservation::Requested)
+        );
+        let interrupted = super::refused(Refusal::Cancelled, "omp RPC cancelled");
+        assert_eq!(
+            super::turn_reclaim_observation(&interrupted, true),
+            (ReclaimReason::Cancelled, AbortObservation::Requested)
+        );
+        let broken = super::refused(Refusal::ProtocolError, "omp RPC protocol broke");
+        assert_eq!(
+            super::turn_reclaim_observation(&broken, true),
+            (ReclaimReason::Cancelled, AbortObservation::Requested)
+        );
+        assert_eq!(
+            super::turn_reclaim_observation(&broken, false),
+            (ReclaimReason::Shutdown, AbortObservation::NotRequested)
+        );
+        assert_eq!(
+            super::turn_reclaim_observation(&timeout, false),
+            (ReclaimReason::Timeout, AbortObservation::Requested)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_interrupting_turn_records_cancelled_reason_and_requested_abort() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("fixture root");
+        let program = root.path().join("omp");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").expect("write fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture mode");
+        let program = std::fs::canonicalize(&program).expect("canonical fixture");
+        let verified = super::VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![crate::SessionProfile::PureReasoning],
+                transport: crate::Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &program,
+        )
+        .expect("verified fixture");
+        let consent = crate::Destination {
+            provider: "fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "https://fixture.invalid".to_owned(),
+        };
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, root.path(), &consent, &[], &[])
+                .await
+                .expect("spawn fixture");
+        let session = OmpRpcSession {
+            handle: SessionHandle::mint(),
+            capabilities: super::declared_capabilities(),
+            timeouts: super::Timeouts::default(),
+            runtime: crate::RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            cancel_complete: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_notify: Arc::new(Notify::new()),
+            turning: Mutex::new(()),
+            process: Mutex::new(Some(process)),
+            reclaim: super::ReclaimShared::new(),
+            extra_args: Vec::new(),
+            env: Vec::new(),
+        };
+        let pure = crate::PureReasoning::new(
+            consent,
+            "close-during-turn".to_owned(),
+            json!({"type": "object"}),
+        )
+        .expect("pure request");
+        let mut sink = DiscardSink;
+        let turn = session.turn(crate::TurnRequest::PureReasoning(pure), &mut sink);
+        tokio::pin!(turn);
+        tokio::select! {
+            result = &mut turn => panic!("hanging turn must stay pending: {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+        let (turn_result, proof) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(&mut turn, session.close())
+        })
+        .await
+        .expect("turn and close must settle");
+        let proof = proof.expect("close proof");
+        let error = turn_result.expect_err("close must interrupt the turn");
+        assert_eq!(error.code, Refusal::Cancelled);
+        assert_eq!(proof.reason, ReclaimReason::Cancelled);
+        assert_eq!(proof.abort, AbortObservation::Requested);
+        super::ensure_reclaimed(proof).expect("clean reclaim");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn dropping_turn_future_closes_session_and_reclaims() {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::Ordering;
@@ -3289,7 +3686,7 @@ mod tests {
             cancel_notify: Arc::new(Notify::new()),
             turning: Mutex::new(()),
             process: Mutex::new(Some(process)),
-            close_proof: Mutex::new(None),
+            reclaim: super::ReclaimShared::new(),
             extra_args: Vec::new(),
             env: Vec::new(),
         };

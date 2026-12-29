@@ -49,7 +49,7 @@ agents-hub = "<version>"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-以下示例按 id（`"omp"`）查找已验证运行时，通过 `TurnStream` 实时接收并打印文本帧，在关闭时输出回收证明。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。包含人工审批的完整交互示例见 [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs)。
+以下示例按 id（`"omp"`）查找已验证运行时，通过 `TurnStream` 实时接收并打印文本帧，无论成功还是失败都会显式关闭会话，并在传播回合或关闭错误前检查回收证明。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。包含人工审批的完整交互示例见 [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs)。
 
 ```rust,no_run
 use std::sync::Arc;
@@ -63,12 +63,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = SessionOptions::new(hub.cwd()).with_timeout(Some(Duration::from_secs(60)));
     let session: Arc<dyn Session> = Arc::from(hub.open_session(&runtime, options).await?);
     let mut stream = Arc::clone(&session).turn_stream(TurnRequest::agentic("Reply with OK".to_owned()));
-    while let Some(frame) = stream.next_frame().await? {
-        if let TurnFrame::Text { delta } = frame { print!("{delta}"); }
-    }
-    let outcome = stream.finish().await?;
-    let proof = session.close().await?;
-    println!("\nstop={:?} reclaim={:?}", outcome.stop, proof.class());
+    let outcome = async move {
+        while let Some(frame) = stream.next_frame().await? {
+            if let TurnFrame::Text { delta } = frame { print!("{delta}"); }
+        }
+        stream.finish().await
+    }.await;
+    let proof = match session.close().await {
+        Ok(proof) => proof,
+        Err(close_error) => {
+            return Err(std::io::Error::other(match outcome {
+                Ok(_) => format!("close failed: {close_error}"),
+                Err(turn_error) => format!("turn failed: {turn_error}; close failed: {close_error}"),
+            }).into());
+        }
+    };
+    println!(
+        "\nreclaim={:?} reason={:?} leader={:?} tree={:?} abort={:?} cleanup={:?}",
+        proof.class(), proof.reason, proof.leader_exit, proof.tree_exit, proof.abort, proof.cleanup
+    );
+    let outcome = outcome?;
+    println!("stop={:?}", outcome.stop);
     Ok(())
 }
 ```

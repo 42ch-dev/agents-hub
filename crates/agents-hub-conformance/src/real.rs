@@ -47,7 +47,9 @@ pub(super) async fn run(request: RealConformanceRequest) -> RealConformanceRepor
     run_inner(request, None).await
 }
 
-pub(super) async fn run_with_env(
+// Only in-crate tests inject a discovery environment; production runs use `run`.
+#[cfg(test)]
+async fn run_with_env(
     request: RealConformanceRequest,
     env: ProbeEnv,
     cwd: PathBuf,
@@ -2540,6 +2542,31 @@ mod tests {
         }
     }
 
+    #[cfg(all(unix, feature = "acp"))]
+    fn conformance_binary() -> PathBuf {
+        if let Some(path) = std::env::var_os("AGENTS_HUB_CONFORMANCE_BIN")
+            .or_else(|| std::env::var_os("CARGO_BIN_EXE_agents-hub-conformance"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+        {
+            return path;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().skip(1).take(6) {
+                let candidate = ancestor.join("agents-hub-conformance");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        let workspace_candidate =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/agents-hub-conformance");
+        if workspace_candidate.is_file() {
+            return workspace_candidate;
+        }
+        panic!("agents-hub-conformance fixture binary not found");
+    }
+
     #[test]
     fn binding_selection_preserves_defaults_and_selects_omp_and_dsh_bindings() {
         let manifest = Discovery::builtin_manifest().expect("manifest");
@@ -2688,26 +2715,245 @@ mod tests {
                 "inner={inner:?} outer={outer:?}"
             );
         }
-        assert_eq!(
-            inner_probe_budget(base + Duration::from_secs(30), base),
-            Duration::from_secs(24)
-        );
-        assert_eq!(
-            inner_probe_budget(base + Duration::from_secs(5), base),
-            Duration::from_secs(4)
-        );
     }
 
     #[test]
     fn nested_probe_budget_tracks_remaining_outer_deadline_after_pre_probe_work() {
         let base = Instant::now();
         let outer_deadline = base + Duration::from_secs(5);
-        // Pre-probe work exceeds the 20% reserve; the inner timeout must still
-        // finish strictly before the absolute outer deadline.
+        // Pre-probe work consumes part of the outer deadline; the inner timeout
+        // must still finish strictly before the absolute outer deadline.
         let probe_start = base + Duration::from_millis(1500);
+        let remaining = outer_deadline.saturating_duration_since(probe_start);
         let inner = inner_probe_budget(outer_deadline, probe_start);
-        assert_eq!(inner, Duration::from_millis(2800));
+        assert!(!inner.is_zero());
+        assert!(inner < remaining, "inner={inner:?} remaining={remaining:?}");
         assert!(probe_start + inner < outer_deadline);
+    }
+
+    #[cfg(all(unix, feature = "acp"))]
+    #[tokio::test]
+    async fn skipped_missing_binary_reports_not_installed_without_failure() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::TempDir::new().expect("temporary root");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).expect("private home");
+        let uid = fs::metadata(&home).expect("home metadata").uid();
+        let env = ProbeEnv::new(
+            PathBuf::from("/bin/sh"),
+            home,
+            uid,
+            Duration::from_secs(5),
+            HashMap::from([("PATH".to_owned(), String::new())]),
+        );
+        let report = run_with_env(
+            request("hermes", ConformanceTier::Tier1),
+            env,
+            root.path().to_path_buf(),
+        )
+        .await;
+        assert_eq!(
+            report.status,
+            RealStatus::SkippedMissingBinary,
+            "{report:?}"
+        );
+        assert!(!report.status.is_failure());
+        let probe = report
+            .checks
+            .iter()
+            .find(|check| check.name == "probe")
+            .expect("probe check");
+        assert_eq!(probe.status, RealStatus::SkippedMissingBinary, "{probe:?}");
+        assert_eq!(probe.code.as_deref(), Some("NOT_INSTALLED"));
+        assert!(
+            probe.evidence.iter().any(|line| line == "binary=absent"),
+            "{probe:?}"
+        );
+    }
+
+    #[cfg(all(unix, feature = "acp"))]
+    #[tokio::test]
+    async fn hanging_probe_reports_structured_timeout_before_outer_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::TempDir::new().expect("temporary root");
+        let home = root.path().join("home");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).expect("private bin");
+        let executable = bin.join("hermes");
+        fs::write(&executable, "#!/bin/sh\nsleep 30\n").expect("hanging fixture");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("fixture mode");
+        let env = ProbeEnv::new(
+            PathBuf::from("/bin/sh"),
+            home,
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::from([("PATH".to_owned(), String::new())]),
+        );
+        let mut req = request("hermes", ConformanceTier::Tier1);
+        req.timeout = Duration::from_secs(2);
+        let report = run_with_env(req, env, root.path().to_path_buf()).await;
+        assert_eq!(report.status, RealStatus::Unverified, "{report:?}");
+        let probe = report
+            .checks
+            .iter()
+            .find(|check| check.name == "probe")
+            .expect("probe check");
+        assert_eq!(probe.status, RealStatus::Unverified, "{report:?}");
+        assert_eq!(probe.code.as_deref(), Some("TIMEOUT"), "{report:?}");
+        assert!(
+            probe
+                .evidence
+                .iter()
+                .any(|line| line == "handshake=timeout"),
+            "{report:?}"
+        );
+        assert!(
+            !report.checks.iter().any(|check| check.name == "deadline"),
+            "outer deadline fired before the probe timeout: {report:?}"
+        );
+    }
+
+    #[cfg(all(unix, feature = "acp"))]
+    #[tokio::test]
+    async fn local_acp_process_probe_and_reclaim_pass() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let binary = conformance_binary();
+        let root = tempfile::TempDir::new().expect("temporary root");
+        let home = root.path().join("home");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).expect("private bin");
+        let target = bin.join("hermes");
+        symlink(binary, &target).expect("link ACP fixture");
+        let uid = fs::metadata(&home).expect("home metadata").uid();
+        let env = ProbeEnv::new(
+            PathBuf::from("/bin/sh"),
+            home,
+            uid,
+            Duration::from_secs(5),
+            HashMap::new(),
+        );
+        let report = run_with_env(
+            request("hermes", ConformanceTier::Tier1),
+            env,
+            root.path().to_path_buf(),
+        )
+        .await;
+        assert_eq!(report.status, RealStatus::Pass, "{report:?}");
+        assert!(report.reclaim.is_some(), "{report:?}");
+        assert!(report.checks.iter().any(|check| check.name == "probe"));
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.name == "cancel_close")
+        );
+    }
+
+    #[cfg(all(unix, feature = "acp"))]
+    #[tokio::test]
+    async fn real_open_timeout_reports_unverified_reclaim_evidence_after_probe_success() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command;
+
+        let root = tempfile::TempDir::new().expect("temporary root");
+        let home = root.path().join("home");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).expect("private bin");
+        let counter = root.path().join("probe-counter");
+        let conformance = conformance_binary();
+        let source = root.path().join("fake_peer.c");
+        let program = bin.join("hermes");
+        let c_string =
+            |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+        let c_source = format!(
+            r#"#include <fcntl.h>
+#include <unistd.h>
+int main(void) {{
+    const char *counter = {counter};
+    if (access(counter, F_OK) != 0) {{
+        int fd = open(counter, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd >= 0) {{
+            (void)write(fd, "1", 1);
+            (void)close(fd);
+        }}
+        execl({conformance}, "agents-hub-conformance", "acp", (char *)0);
+        return 127;
+    }}
+    for (;;) {{
+        (void)sleep(30);
+    }}
+}}
+"#,
+            counter = c_string(counter.to_str().expect("counter path")),
+            conformance = c_string(conformance.to_str().expect("conformance path")),
+        );
+        fs::write(&source, c_source).expect("write C fixture source");
+        let compiler = std::env::var_os("CC")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("/usr/bin/cc"));
+        let compiled = Command::new(&compiler)
+            .arg("-O0")
+            .arg("-o")
+            .arg(&program)
+            .arg(&source)
+            .output()
+            .expect("compile trusted ACP fixture");
+        assert!(
+            compiled.status.success(),
+            "compiler failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let uid = fs::metadata(&home).expect("home metadata").uid();
+        let env = ProbeEnv::new(
+            PathBuf::from("/bin/sh"),
+            home,
+            uid,
+            Duration::from_secs(5),
+            HashMap::new(),
+        );
+        let report = run_with_env(
+            request("hermes", ConformanceTier::Tier1),
+            env,
+            root.path().to_path_buf(),
+        )
+        .await;
+        assert_eq!(report.status, RealStatus::Unverified, "{report:?}");
+        assert!(
+            counter.exists(),
+            "probe did not launch the fake peer: {report:?}"
+        );
+        let probe = report
+            .checks
+            .iter()
+            .find(|check| check.name == "probe")
+            .expect("probe check");
+        assert_eq!(probe.status, RealStatus::Pass, "{report:?}");
+        let handshake = report
+            .checks
+            .iter()
+            .find(|check| check.name == "handshake")
+            .expect("handshake check");
+        assert_eq!(handshake.status, RealStatus::Unverified, "{report:?}");
+        assert_eq!(handshake.code.as_deref(), Some("TIMEOUT"), "{report:?}");
+        assert!(
+            handshake
+                .evidence
+                .iter()
+                .any(|line| line == "reclaim=unverified"),
+            "{report:?}"
+        );
+        assert!(
+            !handshake
+                .evidence
+                .iter()
+                .any(|line| line == "reclaim=clean"),
+            "{report:?}"
+        );
+        assert!(report.reclaim.is_none(), "{report:?}");
     }
 
     #[tokio::test]

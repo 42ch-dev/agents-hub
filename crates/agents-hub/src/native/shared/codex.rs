@@ -1025,10 +1025,15 @@ async fn reclaim_handshake_failure(
     cause: Refused,
     before_drop: impl FnOnce(),
 ) -> Refused {
+    let (reason, abort) = match cause.code {
+        Refusal::Timeout => (ReclaimReason::Timeout, AbortObservation::Requested),
+        Refusal::Cancelled => (ReclaimReason::Cancelled, AbortObservation::Requested),
+        _ => (ReclaimReason::Shutdown, AbortObservation::NotRequested),
+    };
     let proof = tree
         .reclaim(ReclaimRequest {
-            reason: ReclaimReason::Shutdown,
-            abort: AbortObservation::NotRequested,
+            reason,
+            abort,
             budget: RECLAIM_BUDGET,
         })
         .await;
@@ -1215,7 +1220,11 @@ impl CodexSession {
         }
     }
 
-    async fn reclaim_tree(&self) -> Result<ReclaimProof, Refused> {
+    async fn reclaim_tree(
+        &self,
+        reason: ReclaimReason,
+        abort: AbortObservation,
+    ) -> Result<ReclaimProof, Refused> {
         if let Some(proof) = self.close_proof.lock().await.clone() {
             self.release_client_now();
             return Ok(proof);
@@ -1226,8 +1235,8 @@ impl CodexSession {
         };
         let proof = tree
             .reclaim(ReclaimRequest {
-                reason: ReclaimReason::Shutdown,
-                abort: AbortObservation::NotRequested,
+                reason,
+                abort,
                 budget: RECLAIM_BUDGET,
             })
             .await;
@@ -1470,7 +1479,10 @@ impl Session for CodexSession {
                 }
                 drop(client_guard);
                 self.closed.store(true, Ordering::Release);
-                let cancel_result = match self.reclaim_tree().await {
+                let cancel_result = match self
+                    .reclaim_tree(ReclaimReason::Cancelled, AbortObservation::Requested)
+                    .await
+                {
                     Ok(_) => Ok(()),
                     Err(error) => Err(Refused {
                         code: error.code,
@@ -1645,6 +1657,9 @@ impl Session for CodexSession {
             ensure_reclaimed(&proof)?;
             return Ok(proof);
         }
+        let active = lock_std(&self.active_turn).is_some()
+            || self.startup.load(Ordering::Acquire)
+            || self.cancel_requested.load(Ordering::Acquire);
         self.closed.store(true, Ordering::Release);
         self.close_notify.notify_waiters();
         self.close_notify.notify_one();
@@ -1661,7 +1676,12 @@ impl Session for CodexSession {
         *lock_std(&self.active_turn) = None;
         *lock_std(&self.cancel_outcome) = Some(Ok(()));
         self.cancel_done.notify_one();
-        let proof = self.reclaim_tree().await?;
+        let (reason, abort) = if active {
+            (ReclaimReason::Cancelled, AbortObservation::Requested)
+        } else {
+            (ReclaimReason::Shutdown, AbortObservation::NotRequested)
+        };
+        let proof = self.reclaim_tree(reason, abort).await?;
         ensure_reclaimed(&proof)?;
         Ok(proof)
     }
@@ -3535,7 +3555,10 @@ mod tests {
         drop(child);
         let mut session = test_session(Some(tree), None);
         session.client = AsyncMutex::new(Some(fixture_client().await));
-        let proof = session.reclaim_tree().await.expect("reclaim tree");
+        let proof = session
+            .reclaim_tree(ReclaimReason::Shutdown, AbortObservation::NotRequested)
+            .await
+            .expect("reclaim tree");
         assert!(ensure_reclaimed(proof).is_ok());
         assert!(session.client.lock().await.is_none());
     }
@@ -3581,6 +3604,30 @@ mod tests {
             .await
             .expect("repeat close must release the client");
         assert!(session.client.lock().await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn active_close_records_cancelled_reason_and_requested_abort() {
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let spawned = Supervisor::new()
+            .spawn_command(command)
+            .await
+            .expect("spawn sleep tree");
+        let (child, tree) = spawned.hand_over();
+        drop(child);
+        let session = test_session(Some(tree), None);
+        session.closed.store(true, Ordering::Release);
+        session.startup.store(true, Ordering::Release);
+        let proof = session.close().await.expect("active close reclaims");
+        assert_eq!(proof.reason, ReclaimReason::Cancelled);
+        assert_eq!(proof.abort, AbortObservation::Requested);
+        assert!(ensure_reclaimed(&proof).is_ok());
     }
 
     #[cfg(unix)]

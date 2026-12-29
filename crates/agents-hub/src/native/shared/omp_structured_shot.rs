@@ -691,6 +691,8 @@ struct ReclaimState {
 struct ReclaimShared {
     state: Mutex<ReclaimState>,
     notify: Notify,
+    #[cfg(all(test, unix))]
+    barrier: Mutex<Option<Arc<Notify>>>,
 }
 
 impl ReclaimShared {
@@ -698,7 +700,30 @@ impl ReclaimShared {
         Arc::new(Self {
             state: Mutex::new(ReclaimState::default()),
             notify: Notify::new(),
+            #[cfg(all(test, unix))]
+            barrier: Mutex::new(None),
         })
+    }
+
+    #[cfg(all(test, unix))]
+    fn set_barrier(&self, barrier: Arc<Notify>) {
+        *self
+            .barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(barrier);
+    }
+
+    #[cfg(all(test, unix))]
+    fn barrier(&self) -> Option<Arc<Notify>> {
+        self.barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(all(test, unix))]
+    fn is_inflight(&self) -> bool {
+        self.lock().inflight
     }
 
     fn lock(&self) -> MutexGuard<'_, ReclaimState> {
@@ -735,6 +760,8 @@ impl ReclaimShared {
     async fn wait(&self) -> ReclaimProof {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _enabled = notified.as_mut().enable();
             if let Some(proof) = self.proof() {
                 return proof;
             }
@@ -1086,30 +1113,45 @@ impl OmpStructuredShotSession {
         if let Some(proof) = self.reclaim.proof() {
             return proof;
         }
-        if !self.reclaim.claim() {
-            return self.reclaim.wait().await;
-        }
-        let tree = self.process.lock().await.take();
-        let proof = match tree {
-            Some(tree) => {
-                tree.reclaim(ReclaimRequest {
-                    reason,
-                    abort,
-                    budget: RECLAIM_BUDGET,
-                })
-                .await
+        let tree = {
+            let mut process = self.process.lock().await;
+            if !self.reclaim.claim() {
+                drop(process);
+                return self.reclaim.wait().await;
             }
-            None => ReclaimProof {
-                pgid: None,
-                reason,
-                leader_exit: LeaderExit::NotObserved,
-                tree_exit: TreeExit::Gone,
-                abort,
-                cleanup: Cleanup::NotNeeded,
-            },
+            process.take()
         };
-        self.reclaim.complete(proof.clone());
-        proof
+        let shared = Arc::clone(&self.reclaim);
+        #[cfg(all(test, unix))]
+        let barrier = self.reclaim.barrier();
+        // Reclaim runs in a detached task so cancelling a caller can never
+        // leave the claim inflight without a proof.
+        tokio::spawn(async move {
+            #[cfg(all(test, unix))]
+            if let Some(barrier) = barrier {
+                barrier.notified().await;
+            }
+            let proof = match tree {
+                Some(tree) => {
+                    tree.reclaim(ReclaimRequest {
+                        reason,
+                        abort,
+                        budget: RECLAIM_BUDGET,
+                    })
+                    .await
+                }
+                None => ReclaimProof {
+                    pgid: None,
+                    reason,
+                    leader_exit: LeaderExit::NotObserved,
+                    tree_exit: TreeExit::Gone,
+                    abort,
+                    cleanup: Cleanup::NotNeeded,
+                },
+            };
+            shared.complete(proof);
+        });
+        self.reclaim.wait().await
     }
 
     async fn execute(&self, stdio: TreeStdio, prompt: &str) -> Result<String, Refused> {
@@ -1220,7 +1262,9 @@ impl OmpStructuredShotSession {
             Err(error) => reclaim_reason_for(error),
             Ok(_) => ReclaimReason::Shutdown,
         };
-        let abort = if self.cancel_requested.load(Ordering::Acquire) {
+        let abort = if self.cancel_requested.load(Ordering::Acquire)
+            || matches!(reason, ReclaimReason::Cancelled | ReclaimReason::Timeout)
+        {
             AbortObservation::Requested
         } else {
             AbortObservation::NotRequested
@@ -1364,12 +1408,19 @@ impl Session for OmpStructuredShotSession {
             }
         }
         self.cancel_notify.notify_one();
-        let abort = if self.cancel_requested.load(Ordering::Acquire) {
+        let active =
+            self.active.load(Ordering::Acquire) || self.cancel_requested.load(Ordering::Acquire);
+        let abort = if active {
             AbortObservation::Requested
         } else {
             AbortObservation::NotRequested
         };
-        let proof = self.reclaim(ReclaimReason::Shutdown, abort).await;
+        let reason = if active {
+            ReclaimReason::Cancelled
+        } else {
+            ReclaimReason::Shutdown
+        };
+        let proof = self.reclaim(reason, abort).await;
         let _turning = tokio::time::timeout(CANCEL_JOIN_BUDGET, self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
@@ -2779,6 +2830,41 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         assert_clean_proof(&proof);
         assert!(group_members(pgid).is_empty());
         teardown.armed = false;
+    }
+
+    #[tokio::test]
+    async fn cancelled_reclaim_then_close_converges_to_real_proof() {
+        let mut hung = hung_turn().await;
+        let barrier = Arc::new(Notify::new());
+        hung.session.reclaim.set_barrier(Arc::clone(&barrier));
+        let mut close = Box::pin(hung.session.close());
+        std::future::poll_fn(|cx| {
+            assert!(
+                matches!(close.as_mut().poll(cx), Poll::Pending),
+                "close must wait for the real reclaim"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(close);
+        assert!(hung.session.reclaim.is_inflight());
+        assert_eq!(hung.session.reclaim.proof(), None);
+        barrier.notify_one();
+        let proof = tokio::time::timeout(WAIT_BUDGET, hung.session.close())
+            .await
+            .expect("retry close must not hang")
+            .expect("retry close must return the real proof");
+        assert_eq!(proof.pgid, Some(hung.pgid));
+        assert_clean_proof(&proof);
+        assert!(group_members(hung.pgid).is_empty());
+        assert_eq!(proof.abort, AbortObservation::Requested);
+        let outcome = tokio::time::timeout(WAIT_BUDGET, hung.turn)
+            .await
+            .expect("turn join")
+            .expect("turn task")
+            .expect("cancelled turn outcome");
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+        hung.teardown.armed = false;
     }
 
     #[tokio::test]

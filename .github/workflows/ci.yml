@@ -326,6 +326,15 @@ jobs:
         run: |
           set -euo pipefail
           bash tooling/ci/test-supervisor.sh cargo test --locked -p agents-hub-conformance --all-features
+      # Same run with every driver feature off, so the disabled-feature skip
+      # branch in the report is exercised rather than only compiled out.
+      - name: Conformance no-default-features tests
+        if: always() && !cancelled() && steps.build-tests.outcome == 'success' && matrix.leg == 'shard-1'
+        env:
+          CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/agents-hub-test-diagnostics-conformance-nodefault
+        run: |
+          set -euo pipefail
+          bash tooling/ci/test-supervisor.sh cargo test --locked -p agents-hub-conformance --no-default-features --test conformance
 
       # Runs after a failure or cancellation, when the supervisor's diagnostics
       # directory holds the useful evidence. `runner.temp` is RUNNER_TEMP, the
@@ -341,6 +350,7 @@ jobs:
             ${{ runner.temp }}/agents-hub-test-diagnostics
             ${{ runner.temp }}/agents-hub-test-diagnostics-doctests
             ${{ runner.temp }}/agents-hub-test-diagnostics-conformance
+            ${{ runner.temp }}/agents-hub-test-diagnostics-conformance-nodefault
           retention-days: 7
       # Per-test timings, also from a red run.
       - name: Upload nextest report
