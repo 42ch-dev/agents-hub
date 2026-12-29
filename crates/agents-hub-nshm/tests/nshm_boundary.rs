@@ -2554,6 +2554,10 @@ mod acp_frame_boundary {
             true
         }
 
+        fn supports_persist_session(&self) -> bool {
+            true
+        }
+
         async fn probe(
             &self,
             _runtime: &RuntimeHandle,

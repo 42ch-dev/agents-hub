@@ -2638,6 +2638,18 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "AgentsHub::find_runtime",
         "Rust convenience wrapper over find_runtime_with_options; NSHM findRuntime(entry, options?) uses find_runtime_with_options",
     ),
+    (
+        "FailureStage",
+        "Track 1 Rust-kernel diagnostic stage enum; Track 2 projects NSHM-facing diagnostics onto PAIRS",
+    ),
+    (
+        "DiagnosticContext",
+        "Track 1 Rust-kernel diagnostic context; Track 2 projects NSHM-facing diagnostics onto PAIRS",
+    ),
+    (
+        "UsageFrame",
+        "Track 1 Rust-kernel usage frame; Track 2 projects NSHM-facing usage frames onto PAIRS",
+    ),
 ];
 
 const NSHM_ONLY: &[(&str, &str)] = &[
@@ -3928,6 +3940,7 @@ fn profile_binding_projection_covers_every_kernel_field() {
             "supports_model_provider",
             "supports_model_selection",
             "supports_multimodal",
+            "supports_persist_session",
             "supports_reasoning_effort",
             "supports_sandbox_policy",
             "supports_service_tier",
