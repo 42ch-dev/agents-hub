@@ -3,6 +3,7 @@
 use std::borrow::Borrow;
 
 use super::{Cleanup, ReclaimProof, TreeExit};
+use crate::refusal::FailureStage;
 use crate::{Refusal, Refused};
 
 pub(crate) fn ensure_reclaimed(proof: impl Borrow<ReclaimProof>) -> Result<(), Refused> {
@@ -10,8 +11,10 @@ pub(crate) fn ensure_reclaimed(proof: impl Borrow<ReclaimProof>) -> Result<(), R
     match (&proof.tree_exit, &proof.cleanup) {
         (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
         (TreeExit::Gone, Cleanup::NotNeeded) if proof.pgid.is_none() => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
-        _ => Err(Refusal::ReclaimUnverified.into()),
+        (TreeExit::Alive { .. }, _) => {
+            Err(Refused::from(Refusal::DescendantsAlive).with_stage(FailureStage::Reclaim))
+        }
+        _ => Err(Refused::from(Refusal::ReclaimUnverified).with_stage(FailureStage::Reclaim)),
     }
 }
 

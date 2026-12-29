@@ -11,7 +11,7 @@ use super::spawn;
 #[cfg(windows)]
 use super::win32_job::{Win32Job, prepare_suspended, resume_process};
 use super::{ReclaimProof, ReclaimRequest};
-use crate::refusal::{Refusal, Refused};
+use crate::refusal::{FailureStage, Refusal, Refused};
 
 /// Identity of a spawned process tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,7 @@ impl TreeJob {
                     Refusal::SpawnFailed,
                     format!("failed to create job object: {error}"),
                 )
+                .with_stage(FailureStage::Spawn)
             })
     }
 
@@ -61,18 +62,20 @@ impl TreeJob {
     /// inheritance.
     #[cfg(windows)]
     fn assign(&self, child: &Child) -> Result<(), Refused> {
-        let job = self
-            .job
-            .as_ref()
-            .ok_or_else(|| Refused::new(Refusal::SpawnFailed, "job object was not created"))?;
-        let handle = child
-            .raw_handle()
-            .ok_or_else(|| Refused::new(Refusal::SpawnFailed, "spawned process has no handle"))?;
+        let job = self.job.as_ref().ok_or_else(|| {
+            Refused::new(Refusal::SpawnFailed, "job object was not created")
+                .with_stage(FailureStage::Spawn)
+        })?;
+        let handle = child.raw_handle().ok_or_else(|| {
+            Refused::new(Refusal::SpawnFailed, "spawned process has no handle")
+                .with_stage(FailureStage::Spawn)
+        })?;
         job.assign(handle).map_err(|error| {
             Refused::new(
                 Refusal::SpawnFailed,
                 format!("failed to assign process to job object: {error}"),
             )
+            .with_stage(FailureStage::Spawn)
         })
     }
 
@@ -247,14 +250,18 @@ impl Supervisor {
                     message: "spawn_with_stderr requires piped stderr".to_owned(),
                     source: None,
                     prompt_dispatched: false,
-                });
+                }
+                .with_stage(FailureStage::Spawn));
             }
             let (mut child, id, job) = Self::spawn_child(spec, isolated).await?;
-            let stderr = child.stderr.take().ok_or_else(|| Refused {
-                code: Refusal::SpawnFailed,
-                message: "spawned process has no stderr pipe".to_owned(),
-                source: None,
-                prompt_dispatched: false,
+            let stderr = child.stderr.take().ok_or_else(|| {
+                Refused {
+                    code: Refusal::SpawnFailed,
+                    message: "spawned process has no stderr pipe".to_owned(),
+                    source: None,
+                    prompt_dispatched: false,
+                }
+                .with_stage(FailureStage::Spawn)
             })?;
             Ok((
                 SpawnedTree {
@@ -300,13 +307,18 @@ impl Supervisor {
         let job = TreeJob::create()?;
         let child = tokio::process::Command::from(command)
             .spawn()
-            .map_err(|error| Refused {
-                code: Refusal::SpawnFailed,
-                message: format!("failed to spawn process: {error}"),
-                source: Some(Box::new(error)),
-                prompt_dispatched: false,
+            .map_err(|error| {
+                Refused {
+                    code: Refusal::SpawnFailed,
+                    message: format!("failed to spawn process: {error}"),
+                    source: Some(Box::new(error)),
+                    prompt_dispatched: false,
+                }
+                .with_stage(FailureStage::Spawn)
             })?;
-        let pid = child.id().ok_or(Refusal::SpawnFailed)?;
+        let pid = child
+            .id()
+            .ok_or_else(|| Refused::from(Refusal::SpawnFailed).with_stage(FailureStage::Spawn))?;
         #[cfg(windows)]
         {
             if let Err(error) = job.assign(&child) {
@@ -343,13 +355,18 @@ impl Supervisor {
         #[cfg(windows)]
         prepare_suspended(command.as_std_mut());
         let job = TreeJob::create()?;
-        let child = command.spawn().map_err(|error| Refused {
-            code: Refusal::SpawnFailed,
-            message: format!("failed to spawn process: {error}"),
-            source: Some(Box::new(error)),
-            prompt_dispatched: false,
+        let child = command.spawn().map_err(|error| {
+            Refused {
+                code: Refusal::SpawnFailed,
+                message: format!("failed to spawn process: {error}"),
+                source: Some(Box::new(error)),
+                prompt_dispatched: false,
+            }
+            .with_stage(FailureStage::Spawn)
         })?;
-        let pid = child.id().ok_or(Refusal::SpawnFailed)?;
+        let pid = child
+            .id()
+            .ok_or_else(|| Refused::from(Refusal::SpawnFailed).with_stage(FailureStage::Spawn))?;
         #[cfg(windows)]
         {
             if let Err(error) = job.assign(&child) {

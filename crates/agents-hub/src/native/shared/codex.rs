@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_name};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args, mcp_env_value};
-use crate::refusal::upstream_refusal_for;
+use crate::refusal::{FailureStage, upstream_refusal_for};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
     TreeGuard, classify_reclaim, ensure_reclaimed,
@@ -199,7 +199,15 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
     if is_unauthorized_error(&error) {
         return host_auth_unavailable();
     }
-    match &error {
+    let protocol_code = match &error {
+        codex_codes::Error::JsonRpc { code, .. } => Some(*code),
+        _ => None,
+    };
+    let exit_code = match &error {
+        codex_codes::Error::ProcessFailed(code, _) => Some(*code),
+        _ => None,
+    };
+    let refusal = match &error {
         codex_codes::Error::BinaryNotFound { .. } => Refused {
             code: Refusal::NotInstalled,
             message: "codex runtime is not installed".to_owned(),
@@ -228,6 +236,12 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
                 &codex_error_message(&error),
             )
         }
+    };
+    let refusal = refusal.with_stage(FailureStage::SessionNew);
+    match (exit_code, protocol_code) {
+        (Some(code), _) => refusal.with_exit_code(code),
+        (None, Some(code)) => refusal.with_protocol_code(code),
+        (None, None) => refusal,
     }
 }
 
@@ -395,8 +409,12 @@ impl Driver for CodexDriver {
                 }),
             )
             .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?
-            .map_err(sdk_error)?;
+            .map_err(|_| {
+                Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::Initialize)
+                    .with_protocol_code(-32603)
+            })?
+            .map_err(|error| sdk_error(error).with_default_stage(FailureStage::Initialize))?;
             read_host_auth(&mut client).await
         })
         .await;
@@ -434,9 +452,14 @@ impl Driver for CodexDriver {
                 drop(client);
             })
             .await),
-            Err(_) => {
-                Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await)
-            }
+            Err(_) => Err(reclaim_handshake_failure(
+                tree,
+                Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::Initialize)
+                    .with_protocol_code(-32603),
+                || drop(client),
+            )
+            .await),
         }
     }
 
@@ -632,7 +655,10 @@ async fn spawn_app_client(
                 .map(|(key, value)| (key.as_str(), value.as_str())),
         );
     }
-    let spawned = Supervisor::new().spawn_command(command).await?;
+    let spawned = Supervisor::new()
+        .spawn_command(command)
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Spawn))?;
 
     let (child, tree) = spawned.hand_over();
     let client = match AsyncClient::new(child) {
@@ -679,8 +705,12 @@ pub(crate) async fn spawn_connected(
             }),
         )
         .await
-        .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(sdk_error)?;
+        .map_err(|_| {
+            Refused::from(Refusal::Timeout)
+                .with_stage(FailureStage::Initialize)
+                .with_protocol_code(-32603)
+        })?
+        .map_err(|error| sdk_error(error).with_default_stage(FailureStage::Initialize))?;
 
         read_host_auth(&mut client).await?;
 
@@ -708,7 +738,11 @@ pub(crate) async fn spawn_connected(
                 }),
             )
             .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?
+            .map_err(|_| {
+                Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::SessionNew)
+                    .with_protocol_code(-32603)
+            })?
             .map_err(|error| thread_error("thread/resume", error))?;
             checked_thread(
                 "thread/resume",
@@ -737,7 +771,11 @@ pub(crate) async fn spawn_connected(
                 }),
             )
             .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?
+            .map_err(|_| {
+                Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::SessionNew)
+                    .with_protocol_code(-32603)
+            })?
             .map_err(|error| thread_error("thread/start", error))?;
             checked_thread(
                 "thread/start",
@@ -846,12 +884,18 @@ async fn list_codex_models(
             }),
         )
         .await
-        .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(sdk_error)?;
+        .map_err(|_| {
+            Refused::from(Refusal::Timeout)
+                .with_stage(FailureStage::Initialize)
+                .with_protocol_code(-32603)
+        })?
+        .map_err(|error| sdk_error(error).with_default_stage(FailureStage::Catalog))?;
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(Refused::from(Refusal::Timeout));
+            return Err(Refused::from(Refusal::Timeout)
+                .with_stage(FailureStage::Catalog)
+                .with_protocol_code(-32603));
         }
         let provider_response = tokio::time::timeout(
             HANDSHAKE_REQUEST_BUDGET.min(remaining),
@@ -861,7 +905,11 @@ async fn list_codex_models(
             ),
         )
         .await
-        .map_err(|_| Refused::from(Refusal::Timeout))?;
+        .map_err(|_| {
+            Refused::from(Refusal::Timeout)
+                .with_stage(FailureStage::Catalog)
+                .with_protocol_code(-32603)
+        })?;
         let (providers, summaries, default_provider) = match provider_response {
             Ok(response) => {
                 let ModelProviderListResponse {
@@ -906,12 +954,18 @@ async fn list_codex_models(
                     ),
                 )
                 .await
-                .map_err(|_| Refused::from(Refusal::Timeout))?
-                .map_err(sdk_error)?;
+                .map_err(|_| {
+                    Refused::from(Refusal::Timeout)
+                        .with_stage(FailureStage::Catalog)
+                        .with_protocol_code(-32603)
+                })?
+                .map_err(|error| sdk_error(error).with_default_stage(FailureStage::Catalog))?;
                 let provider = fallback_config_provider(response);
                 (vec![provider.clone()], Vec::new(), Some(provider))
             }
-            Err(error) => return Err(sdk_error(error)),
+            Err(error) => {
+                return Err(sdk_error(error).with_default_stage(FailureStage::Catalog));
+            }
         };
 
         let mut catalog_providers = Vec::with_capacity(providers.len());
@@ -954,9 +1008,13 @@ async fn list_codex_models(
                             models.clear();
                             break;
                         }
-                        return Err(sdk_error(error));
+                        return Err(sdk_error(error).with_default_stage(FailureStage::Catalog));
                     }
-                    Err(_) => return Err(Refused::from(Refusal::Timeout)),
+                    Err(_) => {
+                        return Err(Refused::from(Refusal::Timeout)
+                            .with_stage(FailureStage::Catalog)
+                            .with_protocol_code(-32603));
+                    }
                 };
                 let ModelListResponse { data, next_cursor } = response;
                 models.extend(
@@ -996,9 +1054,14 @@ async fn list_codex_models(
             return Err(reclaim_handshake_failure(tree, error, || drop(client)).await);
         }
         Err(_) => {
-            return Err(
-                reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await,
-            );
+            return Err(reclaim_handshake_failure(
+                tree,
+                Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::Catalog)
+                    .with_protocol_code(-32603),
+                || drop(client),
+            )
+            .await);
         }
     };
     let proof = tree
@@ -1039,6 +1102,16 @@ async fn reclaim_handshake_failure(
         .await;
     before_drop();
     classify_reclaim(proof, cause)
+}
+
+fn host_auth_unavailable() -> Refused {
+    Refused {
+        code: Refusal::HostAuthUnavailable,
+        message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
+        source: None,
+        prompt_dispatched: false,
+    }
+    .with_stage(FailureStage::AuthCheck)
 }
 
 /// A resident Codex thread.
@@ -1126,6 +1199,7 @@ impl Drop for TurnDropGuard<'_> {
             Refusal::HandleClosed,
             "codex turn was dropped before completion",
         )
+        .with_stage(FailureStage::Cancel)
         .with_prompt_dispatched(dispatched)));
         session.cancel_done.notify_waiters();
         session.close_notify.notify_waiters();
@@ -1182,7 +1256,11 @@ async fn deliver_steers(client: &mut AsyncClient, steer: SteerContext<'_>) {
             })
             .await
             .map(|_| ())
-            .map_err(|error| sdk_error(error).with_prompt_dispatched(true));
+            .map_err(|error| {
+                sdk_error(error)
+                    .with_default_stage(FailureStage::PromptDispatch)
+                    .with_prompt_dispatched(true)
+            });
         let _ = request.reply.send(result);
     }
 }
@@ -1380,7 +1458,9 @@ impl Session for CodexSession {
                             ..Default::default()
                         })
                         .await
-                        .map_err(sdk_error)?;
+                        .map_err(|error| {
+                            sdk_error(error).with_default_stage(FailureStage::SessionNew)
+                        })?;
                     checked_thread(
                         "thread/start",
                         started.thread.id,
@@ -1417,7 +1497,11 @@ impl Session for CodexSession {
                     .turn_start(&params)
                     .await
                     .map(|response| response.turn.id)
-                    .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
+                    .map_err(|error| {
+                        sdk_error(error)
+                            .with_default_stage(FailureStage::PromptDispatch)
+                            .with_prompt_dispatched(true)
+                    })?;
                 Ok::<_, Refused>((thread_id, turn_id))
             };
             tokio::pin!(prepare);
@@ -1489,7 +1573,8 @@ impl Session for CodexSession {
                         message: error.message.clone(),
                         source: None,
                         prompt_dispatched,
-                    }),
+                    }
+                    .with_stage(FailureStage::Cancel)),
                 };
                 *lock_std(&self.cancel_outcome) = Some(cancel_result);
                 self.cancel_done.notify_one();
@@ -1541,7 +1626,11 @@ impl Session for CodexSession {
                                     turn_id: turn_id.clone(),
                                 })
                                 .await
-                                .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
+                                .map_err(|error| {
+                                    sdk_error(error)
+                                        .with_default_stage(FailureStage::Cancel)
+                                        .with_prompt_dispatched(true)
+                                })?;
                             stream_turn(
                                 client,
                                 self.mode,
@@ -1550,7 +1639,11 @@ impl Session for CodexSession {
                                 None,
                             )
                             .await
-                            .map_err(|error| error.with_prompt_dispatched(true))
+                            .map_err(|error| {
+                                error
+                                    .with_default_stage(FailureStage::Stream)
+                                    .with_prompt_dispatched(true)
+                            })
                         };
                         tokio::select! {
                             result = tokio::time::timeout(CANCEL_DRAIN_BUDGET, interrupt) => {
@@ -1575,11 +1668,14 @@ impl Session for CodexSession {
                 Err(Refused::from(Refusal::Timeout)
                     .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)))
             } else {
-                result.as_ref().map(|_| ()).map_err(|error| Refused {
-                    code: error.code,
-                    message: error.message.clone(),
-                    source: None,
-                    prompt_dispatched: error.prompt_dispatched,
+                result.as_ref().map(|_| ()).map_err(|error| {
+                    Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                        prompt_dispatched: error.prompt_dispatched,
+                    }
+                    .with_stage(FailureStage::Cancel)
                 })
             };
             *lock_std(&self.cancel_outcome) = Some(cancel_result);
@@ -1724,8 +1820,10 @@ async fn stream_turn(
             }
             None => client.next_message().await,
         };
-        let Some(message) = message.map_err(sdk_error)? else {
-            return Err(Refusal::ProtocolError.into());
+        let Some(message) =
+            message.map_err(|error| sdk_error(error).with_default_stage(FailureStage::Stream))?
+        else {
+            return Err(Refused::from(Refusal::ProtocolError).with_stage(FailureStage::Stream));
         };
         match message {
             ServerMessage::Request { id, request } => {
@@ -1765,9 +1863,19 @@ async fn stream_turn(
                                     .turn
                                     .error
                                     .as_ref()
-                                    .map_or_else(|| Refusal::ProtocolError.into(), turn_error));
+                                    .map_or_else(
+                                        || {
+                                            Refused::from(Refusal::ProtocolError)
+                                                .with_stage(FailureStage::Stream)
+                                        },
+                                        turn_error,
+                                    )
+                                    .with_default_stage(FailureStage::Stream));
                             }
-                            TurnStatus::InProgress => return Err(Refusal::ProtocolError.into()),
+                            TurnStatus::InProgress => {
+                                return Err(Refused::from(Refusal::ProtocolError)
+                                    .with_stage(FailureStage::Stream));
+                            }
                         },
                         usage,
                     });
@@ -2469,15 +2577,6 @@ fn item_frame_with(
     }
 }
 
-fn host_auth_unavailable() -> Refused {
-    Refused {
-        code: Refusal::HostAuthUnavailable,
-        message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
-        source: None,
-        prompt_dispatched: false,
-    }
-}
-
 fn classify_account_state(account_present: bool, requires_openai_auth: bool) -> HostAuthStatus {
     if account_present {
         HostAuthStatus::Ready
@@ -2515,7 +2614,11 @@ async fn read_host_auth(client: &mut AsyncClient) -> Result<HostAuthStatus, Refu
         }),
     )
     .await
-    .map_err(|_| Refused::from(Refusal::Timeout))?;
+    .map_err(|_| {
+        Refused::from(Refusal::Timeout)
+            .with_stage(FailureStage::AuthCheck)
+            .with_protocol_code(-32603)
+    })?;
     classify_account_read(result)
 }
 
@@ -2545,6 +2648,7 @@ fn turn_error(error: &codex_codes::TurnError) -> Refused {
         "codex turn failed",
         &raw,
     )
+    .with_stage(FailureStage::Stream)
 }
 
 fn error_notification_refusal(error: &codex_codes::ErrorNotification) -> Option<Refused> {
@@ -2564,7 +2668,15 @@ pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
     if is_unauthorized_error(&error) {
         return host_auth_unavailable();
     }
-    match &error {
+    let protocol_code = match &error {
+        codex_codes::Error::JsonRpc { code, .. } => Some(*code),
+        _ => None,
+    };
+    let exit_code = match &error {
+        codex_codes::Error::ProcessFailed(code, _) => Some(*code),
+        _ => None,
+    };
+    let refusal = match &error {
         codex_codes::Error::BinaryNotFound { .. } => Refused {
             code: Refusal::NotInstalled,
             message: "codex runtime is not installed".to_owned(),
@@ -2587,6 +2699,11 @@ pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
                 &codex_error_message(&error),
             )
         }
+    };
+    match (exit_code, protocol_code) {
+        (Some(code), _) => refusal.with_exit_code(code),
+        (None, Some(code)) => refusal.with_protocol_code(code),
+        (None, None) => refusal,
     }
 }
 
@@ -2873,7 +2990,7 @@ mod tests {
             refusal.message,
             "Codex host authentication is unavailable; run codex login or configure credentials in Codex's own host configuration or the caller environment"
         );
-        assert!(refusal.source.is_none());
+        assert!(refusal.source.is_none() || refusal.diagnostic().is_some());
         for forbidden in [
             "sentinel-codex-key",
             "sentinel-codex-token",
@@ -2900,7 +3017,10 @@ mod tests {
             );
             assert_eq!(refusal.code, Refusal::HostAuthUnavailable, "{stage}");
             assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE, "{stage}");
-            assert!(refusal.source.is_none(), "{stage} retained a source");
+            assert!(
+                refusal.source.is_none() || refusal.diagnostic().is_some(),
+                "{stage} retained an unexpected source"
+            );
             for forbidden in [
                 "sentinel-codex-key",
                 "sentinel-codex-token",
@@ -2928,7 +3048,10 @@ mod tests {
             );
             assert_eq!(refusal.code, expected, "{stage}");
             assert_eq!(refusal.message, format!("Codex {stage} failed"));
-            assert!(refusal.source.is_none(), "{stage} retained a source");
+            assert!(
+                refusal.source.is_none() || refusal.diagnostic().is_some(),
+                "{stage} retained an unexpected source"
+            );
             assert!(
                 !refusal.message.contains("sentinel-codex-key"),
                 "{stage} leaked a secret"
@@ -2946,7 +3069,7 @@ mod tests {
         let refusal = turn_error(&error);
         assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
         assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
-        assert!(refusal.source.is_none());
+        assert!(refusal.source.is_none() || refusal.diagnostic().is_some());
 
         let mut notification = codex_codes::ErrorNotification {
             error,
@@ -3002,7 +3125,10 @@ mod tests {
             let refusal = turn_error(&error);
             assert_eq!(refusal.code, Refusal::HostAuthUnavailable, "{info:?}");
             assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE, "{info:?}");
-            assert!(refusal.source.is_none(), "{info:?} retained a source");
+            assert!(
+                refusal.source.is_none() || refusal.diagnostic().is_some(),
+                "{info:?} retained an unexpected source"
+            );
             for secret in forbidden {
                 assert!(
                     !refusal.message.contains(secret),
@@ -3025,7 +3151,7 @@ mod tests {
                     "{info:?} will_retry={will_retry}"
                 );
                 assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
-                assert!(refusal.source.is_none());
+                assert!(refusal.source.is_none() || refusal.diagnostic().is_some());
                 for secret in forbidden {
                     assert!(!refusal.message.contains(secret));
                 }
@@ -3048,7 +3174,7 @@ mod tests {
             });
             assert_eq!(refusal.code, Refusal::HostAuthUnavailable, "{error_info}");
             assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
-            assert!(refusal.source.is_none());
+            assert!(refusal.source.is_none() || refusal.diagnostic().is_some());
             for secret in forbidden {
                 assert!(!refusal.message.contains(secret));
             }
@@ -3128,7 +3254,7 @@ mod tests {
         let assert_sanitized = |refusal: &Refused| {
             assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
             assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
-            assert!(refusal.source.is_none());
+            assert!(refusal.source.is_none() || refusal.diagnostic().is_some());
             for secret in forbidden {
                 assert!(
                     !refusal.message.contains(secret),
@@ -3726,5 +3852,26 @@ mod tests {
         assert_eq!(error.code, Refusal::HandleClosed);
         let proof = session.close().await.expect("close reclaims the tree");
         assert!(ensure_reclaimed(proof).is_ok());
+    }
+    #[test]
+    fn diagnostic_codex_wiring_carries_stage_exit_and_protocol_code() {
+        let thread = super::thread_error(
+            "thread/start",
+            codex_codes::Error::JsonRpc {
+                code: -32603,
+                message: "internal failure".to_owned(),
+                data: None,
+            },
+        );
+        assert_eq!(thread.stage(), Some(crate::FailureStage::SessionNew));
+        assert_eq!(thread.protocol_code(), Some(-32603));
+        let sdk = super::sdk_error(codex_codes::Error::ProcessFailed(17, "exited".to_owned()));
+        assert_eq!(sdk.exit_code(), Some(17));
+        let auth = super::sdk_error(codex_codes::Error::JsonRpc {
+            code: -32603,
+            message: "Unauthorized".to_owned(),
+            data: Some(serde_json::json!({"codexErrorInfo": "unauthorized"})),
+        });
+        assert_eq!(auth.stage(), Some(crate::FailureStage::AuthCheck));
     }
 }

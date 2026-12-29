@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::discovery_impl::AbortOnDrop;
 use crate::driver_io::{StderrTail, drain_stderr_tail};
-use crate::refusal::{host_auth_unavailable, upstream_refusal};
+use crate::refusal::{FailureStage, host_auth_unavailable, upstream_refusal};
 
 const SEALED_ARGS: &[&str] = &["--profile", "sdk"];
 const SEALED_OPTIONS: &[&str] = &["--profile"];
@@ -121,7 +121,7 @@ fn sdk_error(error: DshError) -> Refused {
     if auth_failure {
         return host_auth_unavailable(DriverId::Dsh);
     }
-    match &error {
+    let refusal = match &error {
         DshError::RequestTimeout { .. } => Refused {
             code: Refusal::Timeout,
             message: "DSH protocol deadline elapsed".to_owned(),
@@ -149,6 +149,14 @@ fn sdk_error(error: DshError) -> Refused {
             source: None,
             prompt_dispatched: false,
         },
+    };
+    if let DshError::JsonRpc {
+        code: Some(code), ..
+    } = &error
+    {
+        refusal.with_protocol_code(*code)
+    } else {
+        refusal
     }
 }
 
@@ -572,6 +580,7 @@ async fn dump_dsh_default_model_with_budget(
             Refusal::ProbeFailed,
             "DSH default model discovery cannot create temporary directory",
         )
+        .with_stage(FailureStage::Startup)
     })?;
     let mut args: Vec<OsString> = SEALED_ARGS.iter().map(OsString::from).collect();
     args.push(OsString::from("--dump-config"));
@@ -591,6 +600,7 @@ async fn dump_dsh_default_model_with_budget(
                 Refusal::ProbeFailed,
                 "DSH default model discovery failed to start",
             )
+            .with_stage(FailureStage::Spawn)
         })?;
     let (mut tree, stdio) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
@@ -623,20 +633,24 @@ async fn dump_dsh_default_model_with_budget(
             Refusal::ProbeFailed,
             "DSH default model discovery timed out",
         )
+        .with_stage(FailureStage::Startup)
     })?;
     let bytes = bytes.map_err(|_| {
         refused(
             Refusal::ProbeFailed,
             "DSH default model discovery output failed or exceeded limit",
         )
+        .with_stage(FailureStage::Startup)
     })?;
     let status = status.map_err(|_| {
         refused(
             Refusal::ProbeFailed,
             "DSH default model discovery exit status could not be observed",
         )
+        .with_stage(FailureStage::Startup)
     })?;
     if !status.success() {
+        let exit_code = status.code().unwrap_or(-1);
         let auth_failure = {
             let tail = stderr_tail
                 .lock()
@@ -644,24 +658,28 @@ async fn dump_dsh_default_model_with_budget(
             stderr_is_auth_failure(&tail)
         };
         if auth_failure {
-            return Err(host_auth_unavailable(DriverId::Dsh));
+            return Err(host_auth_unavailable(DriverId::Dsh).with_exit_code(exit_code));
         }
         return Err(refused(
             Refusal::ProbeFailed,
             "DSH default model discovery exited with failure",
-        ));
+        )
+        .with_stage(FailureStage::Startup)
+        .with_exit_code(exit_code));
     }
     let yaml = std::str::from_utf8(&bytes).map_err(|_| {
         refused(
             Refusal::ProbeFailed,
             "DSH default model discovery output is not valid UTF-8",
         )
+        .with_stage(FailureStage::Startup)
     })?;
     parse_dsh_default_model(yaml).ok_or_else(|| {
         refused(
             Refusal::ProbeFailed,
             "DSH default model is missing from runtime configuration",
         )
+        .with_stage(FailureStage::Startup)
     })
 }
 
@@ -669,7 +687,9 @@ async fn dump_dsh_catalog_with_budget(
     verified: &VerifiedRuntime,
     budget: Duration,
 ) -> Result<ModelCatalog, Refused> {
-    let (provider, model) = dump_dsh_default_model_with_budget(verified, budget).await?;
+    let (provider, model) = dump_dsh_default_model_with_budget(verified, budget)
+        .await
+        .map_err(|error| error.with_stage(FailureStage::Catalog))?;
     let entry = ProviderInfo::new(
         provider.clone(),
         vec![ModelInfo::new(model.clone(), None, None).with_is_default(true)],
@@ -749,7 +769,11 @@ impl Client {
                         break;
                     }
                     Err(error) => {
-                        let _ = tx.send(Incoming::Failed(sdk_error(error))).await;
+                        let _ = tx
+                            .send(Incoming::Failed(
+                                sdk_error(error).with_default_stage(FailureStage::Stream),
+                            ))
+                            .await;
                         break;
                     }
                 }
@@ -797,7 +821,7 @@ impl Client {
         if auth_failure {
             host_auth_unavailable(DriverId::Dsh).with_prompt_dispatched(error.prompt_dispatched)
         } else {
-            error
+            error.with_default_stage(FailureStage::Stream)
         }
     }
 
@@ -818,7 +842,9 @@ impl Client {
             ),
         )
         .await
-        .map_err(|_| refused(Refusal::Timeout, "DSH write deadline elapsed"))?
+        .map_err(|_| {
+            refused(Refusal::Timeout, "DSH write deadline elapsed").with_stage(FailureStage::Stream)
+        })?
         .map_err(sdk_error)?;
         Ok(id)
     }
@@ -849,7 +875,8 @@ impl Client {
         {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => Err(self.classify_error(error).await),
-            Err(_) => Err(refused(Refusal::Timeout, "DSH request deadline elapsed")),
+            Err(_) => Err(refused(Refusal::Timeout, "DSH request deadline elapsed")
+                .with_stage(FailureStage::Stream)),
         }
     }
 
@@ -911,7 +938,10 @@ impl Client {
                             }
                         }
                     }
-                    Some(Incoming::Closed) | None => return Err(protocol_error("DSH transport closed")),
+                    Some(Incoming::Closed) | None => {
+                        return Err(protocol_error("DSH transport closed")
+                            .with_stage(FailureStage::Stream));
+                    }
                     Some(Incoming::Failed(error)) => return Err(error),
                 }
             }
@@ -1014,7 +1044,8 @@ fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
                 Refusal::ProtocolError,
                 "DSH protocol request failed",
                 &error.message,
-            ))
+            )
+            .with_protocol_code(error.code.unwrap_or(-32603)))
         }
     }
 }
@@ -1084,15 +1115,15 @@ async fn spawn_connected(
         stderr: StdioMode::Piped,
     };
     let supervisor = Supervisor::new();
-    let (spawned, stderr) = supervisor
-        .spawn_with_stderr(spec)
-        .await
-        .map_err(|error| Refused {
+    let (spawned, stderr) = supervisor.spawn_with_stderr(spec).await.map_err(|error| {
+        Refused {
             code: error.code,
             message: "DSH runtime failed to start".to_owned(),
             source: Some(Box::new(error)),
             prompt_dispatched: false,
-        })?;
+        }
+        .with_stage(FailureStage::Spawn)
+    })?;
     let (tree, pipes) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
     let stderr_task = tokio::spawn(drain_stderr_tail(stderr, Arc::clone(&stderr_tail)));
@@ -1261,7 +1292,10 @@ impl Driver for DshDriver {
         )
         .await?;
         let Connected { mut client, tree } = connected;
-        let result = client.initialize(&cwd).await;
+        let result = client
+            .initialize(&cwd)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Initialize));
         let proof = reclaim_tree(
             tree,
             ReclaimReason::Shutdown,
@@ -1384,8 +1418,14 @@ impl DshDriver {
         let initialized = if resume_pending {
             // Validate a resume token eagerly so a bad token fails open, not first turn.
             let result = async {
-                client.initialize(&cwd).await?;
-                client.resume_session().await?;
+                client
+                    .initialize(&cwd)
+                    .await
+                    .map_err(|error| error.with_default_stage(FailureStage::Initialize))?;
+                client
+                    .resume_session()
+                    .await
+                    .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
                 Ok::<(), Refused>(())
             }
             .await;
@@ -1398,7 +1438,8 @@ impl DshDriver {
                     Err(reclaim) => Err(Refused {
                         source: Some(Box::new(error)),
                         ..reclaim
-                    }),
+                    }
+                    .with_stage(FailureStage::Reclaim)),
                 };
             }
             true
@@ -1753,7 +1794,8 @@ impl Drop for TurnDropGuard<'_> {
                 let _ = request.reply.send(Err(Refused::new(
                     Refusal::HandleClosed,
                     "DSH turn was dropped before completion",
-                )));
+                )
+                .with_stage(FailureStage::Cancel)));
             }
         }
     }
@@ -1771,7 +1813,8 @@ impl DshSession {
             let _ = request.reply.send(Err(Refused::new(
                 Refusal::InvalidInput,
                 "DSH turn ended before steer was delivered",
-            )));
+            )
+            .with_stage(FailureStage::PromptDispatch)));
         }
     }
 
@@ -1783,11 +1826,14 @@ impl DshSession {
     ) -> Result<TurnOutcome, Refused> {
         let mut cancelled = self.closed_rx.clone();
         if *cancelled.borrow_and_update() {
-            return Err(refused(Refusal::Cancelled, "DSH turn cancelled"));
+            return Err(
+                refused(Refusal::Cancelled, "DSH turn cancelled").with_stage(FailureStage::Cancel)
+            );
         }
         tokio::select! {
             biased;
             _ = cancelled.changed() => Err(refused(Refusal::Cancelled, "DSH turn cancelled")
+                .with_stage(FailureStage::Cancel)
                 .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
             result = async {
                 if !self.initialized.load(Ordering::Acquire) {
@@ -1843,19 +1889,31 @@ impl Session for DshSession {
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
-        let content = match request {
-            TurnRequest::Agentic { prompt } => vec![crate::ContentBlock::Text { text: prompt }],
-            TurnRequest::Multimodal { content } => content,
-            TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
-            TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
-        };
-        let content_blocks = dsh_content_blocks(content)?;
+        let content =
+            match request {
+                TurnRequest::Agentic { prompt } => vec![crate::ContentBlock::Text { text: prompt }],
+                TurnRequest::Multimodal { content } => content,
+                TurnRequest::StructuredShot(_) => {
+                    return Err(Refused::from(Refusal::Unsupported)
+                        .with_stage(FailureStage::PromptDispatch));
+                }
+                TurnRequest::PureReasoning(_) => {
+                    return Err(Refused::from(Refusal::Unsupported)
+                        .with_stage(FailureStage::PromptDispatch));
+                }
+            };
+        let content_blocks = dsh_content_blocks(content)
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
         self.fail_pending_steers().await;
         let mut client = self.client.lock().await;
         self.cancel_requested.store(false, Ordering::Release);
@@ -1906,18 +1964,19 @@ impl Session for DshSession {
                     usage: None,
                 });
             }
-            let cancel_result =
-                match &turn_result {
-                    Ok(outcome) if outcome.stop == StopReason::Cancelled => Ok(()),
-                    Ok(_) => Err(Refused::from(Refusal::InvalidInput)
-                        .with_prompt_dispatched(prompt_dispatched)),
-                    Err(error) => Err(Refused {
-                        code: error.code,
-                        message: error.message.clone(),
-                        source: None,
-                        prompt_dispatched: error.prompt_dispatched,
-                    }),
-                };
+            let cancel_result = match &turn_result {
+                Ok(outcome) if outcome.stop == StopReason::Cancelled => Ok(()),
+                Ok(_) => Err(Refused::from(Refusal::InvalidInput)
+                    .with_stage(FailureStage::Cancel)
+                    .with_prompt_dispatched(prompt_dispatched)),
+                Err(error) => Err(Refused {
+                    code: error.code,
+                    message: error.message.clone(),
+                    source: None,
+                    prompt_dispatched: error.prompt_dispatched,
+                }
+                .with_stage(FailureStage::Cancel)),
+            };
             *self.cancel_complete.lock().await = Some(cancel_result);
         } else {
             *self.cancel_complete.lock().await = Some(Ok(()));
@@ -1930,13 +1989,15 @@ impl Session for DshSession {
 
     async fn steer(&self, prompt: String) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         if !self.active_turn.load(Ordering::Acquire) {
-            return Err(Refused::new(
-                Refusal::InvalidInput,
-                "no active turn to steer",
-            ));
+            return Err(
+                Refused::new(Refusal::InvalidInput, "no active turn to steer")
+                    .with_stage(FailureStage::PromptDispatch),
+            );
         }
         let (sender, receiver) = oneshot::channel();
         self.pending_steer.lock().await.push(SteerRequest {
@@ -1956,13 +2017,13 @@ impl Session for DshSession {
 
     async fn cancel(&self) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Cancel));
         }
         if !self.active_turn.load(Ordering::Acquire) {
-            return Err(Refusal::InvalidInput.into());
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
-            return Err(Refusal::InvalidInput.into());
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         // DSH exposes no cancel RPC; cancellation reclaims the process tree and
         // the settled turn result carries the exact prompt_dispatched state.
@@ -1981,7 +2042,8 @@ impl Session for DshSession {
                         message: error.message.clone(),
                         source: None,
                         prompt_dispatched: error.prompt_dispatched,
-                    }),
+                    }
+                    .with_stage(FailureStage::Cancel)),
                 });
             if let Some(result) = stored {
                 return result;
@@ -1993,11 +2055,14 @@ impl Session for DshSession {
                 } else {
                     Refused::from(Refusal::Timeout)
                 }
+                .with_stage(FailureStage::Cancel)
                 .with_prompt_dispatched(dispatched));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched));
+                return Err(Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::Cancel)
+                    .with_prompt_dispatched(dispatched));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -2013,13 +2078,13 @@ impl Session for DshSession {
         self.closed_tx.send_replace(true);
         let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?;
+            .map_err(|_| Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim))?;
         if let Some(proof) = self.close_proof.lock().await.clone() {
             return ensure_reclaimed(&proof).map(|()| proof);
         }
         let tree = self.tree.lock().await.take();
         let Some(tree) = tree else {
-            return Err(Refusal::ReclaimUnverified.into());
+            return Err(Refused::from(Refusal::ReclaimUnverified).with_stage(FailureStage::Reclaim));
         };
         let (reason, abort) = if active {
             (ReclaimReason::Cancelled, AbortObservation::Requested)
@@ -2989,7 +3054,7 @@ for line in sys.stdin:
             });
             assert_eq!(refusal.code, expected, "{message}");
             assert!(!refusal.prompt_dispatched);
-            assert!(refusal.source.is_none());
+            assert!(refusal.source.is_none() || refusal.diagnostic().is_some());
             for forbidden in [
                 "sk-live-secret",
                 "/Users/private",
@@ -3200,5 +3265,34 @@ for line in sys.stdin:
         let proof = session.close().await.expect("close reclaims the tree");
         ensure_reclaimed(&proof).expect("clean reclaim");
         drop(child);
+    }
+    #[test]
+    fn diagnostic_dsh_wiring_carries_stage_and_protocol_code() {
+        let refusal = super::sdk_error(DshError::JsonRpc {
+            code: Some(-32042),
+            message: "opaque peer text".to_owned(),
+            data: None,
+        });
+        assert_eq!(refusal.protocol_code(), Some(-32042));
+        let auth = super::host_auth_unavailable(DriverId::Dsh);
+        assert_eq!(auth.stage(), Some(crate::FailureStage::AuthCheck));
+        let timeout = super::sdk_error(DshError::RequestTimeout {
+            method: "session.prompt".to_owned(),
+            source: {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .expect("runtime");
+                rt.block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_millis(1), async {
+                        std::future::pending::<()>().await
+                    })
+                    .await
+                    .expect_err("elapsed")
+                })
+            },
+            profile: None,
+        });
+        assert_eq!(timeout.code, Refusal::Timeout);
     }
 }

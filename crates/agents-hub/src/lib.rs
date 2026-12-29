@@ -76,7 +76,7 @@ pub use handles::{
 };
 pub use hub::{AgentsHub, canonical_cwd, same_transport};
 pub use manifest::{CatalogBinding, CatalogParser, CliRecipe, ProfileBinding};
-pub use refusal::{RecoveryClass, Refusal, Refused};
+pub use refusal::{DiagnosticContext, FailureStage, RecoveryClass, Refusal, Refused};
 pub use supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,
     TreeExit,

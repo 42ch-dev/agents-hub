@@ -309,6 +309,7 @@ fn untrusted_refusal(reason: TrustFailureReason) -> Refused {
         source: Some(Box::new(reason)),
         prompt_dispatched: false,
     }
+    .with_stage(crate::refusal::FailureStage::Trust)
 }
 
 /// Applies the executable trust rules and bounded shebang chain validation.
@@ -1033,6 +1034,23 @@ impl RuntimeRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_untrusted_refusal_carries_trust_stage() {
+        use super::{Refusal, untrusted_refusal};
+        use std::error::Error;
+        let error = untrusted_refusal(super::TrustFailureReason::NotExecutable);
+        assert_eq!(error.code, Refusal::UntrustedFile);
+        assert_eq!(error.stage(), Some(crate::FailureStage::Trust));
+        let wrapper = error.source().expect("diagnostic wrapper");
+        assert_eq!(
+            wrapper
+                .source()
+                .and_then(|source| source.downcast_ref::<super::TrustFailureReason>()),
+            Some(&super::TrustFailureReason::NotExecutable)
+        );
+    }
+
     fn fixture_bindings() -> Vec<super::ProfileBinding> {
         vec![super::ProfileBinding {
             id: "agentic".to_owned(),

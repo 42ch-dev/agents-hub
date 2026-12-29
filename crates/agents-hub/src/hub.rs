@@ -14,7 +14,7 @@ use crate::handles::{
     VerifiedRuntime,
 };
 use crate::manifest::{CliRecipe, Entry, Manifest, ProfileBinding};
-use crate::refusal::{Refusal, Refused};
+use crate::refusal::{FailureStage, Refusal, Refused};
 use crate::{
     Attestation, Capabilities, CapabilitySupportSet, CatalogReason, CatalogSource, CatalogTier,
     Driver, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ModelSelection, ProbeReport,
@@ -166,11 +166,14 @@ impl AgentsHub {
         if let Some(manifest) = &self.manifest {
             return Ok(manifest.clone());
         }
-        Discovery::builtin_manifest().map_err(|error| Refused {
-            code: Refusal::Internal,
-            message: error.to_string(),
-            source: None,
-            prompt_dispatched: false,
+        Discovery::builtin_manifest().map_err(|error| {
+            Refused {
+                code: Refusal::Internal,
+                message: error.to_string(),
+                source: None,
+                prompt_dispatched: false,
+            }
+            .with_stage(FailureStage::Discovery)
         })
     }
 
@@ -288,6 +291,7 @@ impl AgentsHub {
                     &spec.id,
                     "program or shebang interpreter is not a trusted file",
                 )
+                .with_stage(FailureStage::Trust)
             })?
         } else {
             let manifest = Manifest {
@@ -336,14 +340,16 @@ impl AgentsHub {
                         Refusal::NotInstalled,
                         &spec.id,
                         "program is not installed on the PATH",
-                    ));
+                    )
+                    .with_stage(FailureStage::Discovery));
                 }
                 Some(Discovered::ProbeFailed(_)) => {
                     return Err(refusal(
                         Refusal::ProbeFailed,
                         &spec.id,
                         "PATH discovery probe failed",
-                    ));
+                    )
+                    .with_stage(FailureStage::Discovery));
                 }
                 Some(Discovered::UntrustedFile(_)) => {
                     return Err(refusal(
@@ -357,7 +363,8 @@ impl AgentsHub {
                         Refusal::ProbeFailed,
                         &spec.id,
                         "PATH discovery produced no verdict",
-                    ));
+                    )
+                    .with_stage(FailureStage::Discovery));
                 }
             }
         };
@@ -614,13 +621,16 @@ impl AgentsHub {
             let (tier, reason) = self.unbound_catalog_tier(&verified);
             return Err(catalog_refusal(tier, reason));
         };
-        let mut models = if catalog.source.is_cli() {
-            self.list_cli_catalog(&verified, catalog.source, &catalog.recipes)
-                .await?
-        } else {
-            self.list_driver_catalog(runtime, &verified, catalog)
-                .await?
-        };
+        let mut models = async {
+            if catalog.source.is_cli() {
+                self.list_cli_catalog(&verified, catalog.source, &catalog.recipes)
+                    .await
+            } else {
+                self.list_driver_catalog(runtime, &verified, catalog).await
+            }
+        }
+        .await
+        .map_err(|error: Refused| error.with_default_stage(FailureStage::Catalog))?;
         models.harness_id = verified.entry_id.clone();
         Ok(models.sanitized())
     }
@@ -920,10 +930,12 @@ impl AgentsHub {
             (Err(turn_error), Err(mut close_error)) => {
                 close_error.prompt_dispatched |= turn_error.prompt_dispatched;
                 close_error.message = format!("{}; turn error: {turn_error}", close_error.message);
-                if close_error.source.is_none() {
-                    close_error.source = Some(Box::new(turn_error));
+                if !close_error.has_cause() {
+                    close_error = close_error
+                        .with_stage(FailureStage::Reclaim)
+                        .with_cause(turn_error);
                 }
-                Err(close_error)
+                Err(close_error.with_default_stage(FailureStage::Reclaim))
             }
         }
     }
@@ -1206,6 +1218,7 @@ fn catalog_refusal(tier: CatalogTier, reason: CatalogReason) -> Refused {
         source: None,
         prompt_dispatched: false,
     }
+    .with_stage(FailureStage::Catalog)
 }
 
 fn missing_driver(transport: &Transport) -> Refused {
