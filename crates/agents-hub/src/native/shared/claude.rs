@@ -1508,8 +1508,7 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
             message: "claude protocol deadline elapsed".to_owned(),
             source: None,
             prompt_dispatched: false,
-        }
-        .with_stage(FailureStage::Stream),
+        },
         ClaudeError::Protocol(message) | ClaudeError::Unknown(message) => {
             upstream_refusal(Refusal::ProtocolError, "claude protocol failed", message)
         }
@@ -3042,7 +3041,13 @@ exec sleep 15
     fn diagnostic_claude_wiring_carries_stage_and_auth_stage() {
         let timeout = super::sdk_error(ClaudeError::Timeout);
         assert_eq!(timeout.code, Refusal::Timeout);
-        assert_eq!(timeout.stage(), Some(crate::FailureStage::Stream));
+        assert_eq!(timeout.stage(), None);
+        let handshake = super::sdk_error(ClaudeError::Timeout)
+            .with_default_stage(crate::FailureStage::Initialize);
+        assert_eq!(handshake.stage(), Some(crate::FailureStage::Initialize));
+        let streaming =
+            super::sdk_error(ClaudeError::Timeout).with_default_stage(crate::FailureStage::Stream);
+        assert_eq!(streaming.stage(), Some(crate::FailureStage::Stream));
         let auth = super::host_auth_unavailable();
         assert_eq!(auth.stage(), Some(crate::FailureStage::AuthCheck));
         let invalid = super::validate_model_id("--dangerous").expect_err("invalid model");

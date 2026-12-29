@@ -11,11 +11,12 @@ use std::time::Duration;
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    AbortObservation, AgentsHub, Attestation, Capabilities, Cleanup, Driver, DriverId, FrameSink,
-    HostAuthStatus, LeaderExit, ProbeReport, ProfileBinding, PureReasoningSupport, ReclaimProof,
-    ReclaimReason, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome,
-    TurnRequest, VerifiedRuntime,
+    AbortObservation, AgentsHub, Attestation, Capabilities, Cleanup, DiscoveryOptions,
+    DoctorOptions, Driver, DriverId, FrameSink, HostAuthStatus, LeaderExit, ProbeReport,
+    ProfileBinding, PureReasoningSupport, ReclaimProof, ReclaimReason, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
+    StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome, TurnRequest,
+    VerifiedRuntime,
 };
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -325,4 +326,77 @@ async fn lifecycle_events_are_sanitized_and_carry_no_secret_payloads() {
             "missing sanitized field {field}: {captured:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn caller_supplied_entry_and_binding_queries_are_never_logged() {
+    let subscriber = Arc::new(Capture::default());
+    let dispatch = tracing::Dispatch::new(Arc::clone(&subscriber));
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+
+    let hub = AgentsHub::with_drivers(vec![Arc::new(StubDriver)], PathBuf::from(PATH_SENTINEL))
+        .with_manifest(Manifest::new(2, Vec::new()));
+    let sentinel = format!("{PATH_SENTINEL}?token={TOKEN_SENTINEL}");
+    let found = hub
+        .find_runtime_with_options(&sentinel, DiscoveryOptions::default())
+        .await
+        .expect("unknown entry resolves to none");
+    assert!(found.is_none());
+    let summary = hub
+        .discover_summary(DiscoveryOptions::default())
+        .await
+        .expect("discover summary");
+    assert!(summary.is_empty());
+    let doctor_error = hub
+        .doctor(DoctorOptions::new().with_entry(Some(sentinel.clone())))
+        .await
+        .expect_err("unknown doctor filter");
+    assert_eq!(doctor_error.code, Refusal::InvalidInput);
+
+    let runtime = fixture_runtime(&hub);
+    let cwd = tempfile::tempdir().expect("session cwd");
+    let binding_error = hub
+        .open_session(
+            &runtime,
+            SessionOptions::new(cwd.path()).with_binding(Some(sentinel)),
+        )
+        .await
+        .err()
+        .expect("unknown binding");
+    assert_eq!(binding_error.code, Refusal::InvalidInput);
+
+    let captured = subscriber.metadata.lock().expect("capture lock");
+    let mut discover_events = 0;
+    let mut open_events = 0;
+    for line in captured.iter() {
+        assert!(!line.contains(PATH_SENTINEL), "tracing leaked path: {line}");
+        assert!(
+            !line.contains(TOKEN_SENTINEL),
+            "tracing leaked token: {line}"
+        );
+        if let Some(value) = line.strip_prefix("entry_id=") {
+            assert!(
+                matches!(value, "none" | "fixture"),
+                "non-canonical entry_id field: {line}"
+            );
+        }
+        if let Some(value) = line.strip_prefix("binding=") {
+            assert!(
+                matches!(value, "none" | "agentic"),
+                "non-canonical binding field: {line}"
+            );
+        }
+        if let Some(operation) = line.strip_prefix("operation=") {
+            match operation {
+                "discover" => discover_events += 1,
+                "open" => open_events += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        discover_events >= 3,
+        "find_runtime/discover_summary/doctor must emit discover events"
+    );
+    assert!(open_events >= 1, "open_session must emit an open event");
 }

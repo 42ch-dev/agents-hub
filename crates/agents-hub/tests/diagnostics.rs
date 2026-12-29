@@ -230,3 +230,30 @@ async fn diagnostic_catalog_refusal_carries_catalog_stage() {
     assert_eq!(error.stage(), Some(FailureStage::Catalog));
     let _ = directory.keep();
 }
+
+#[test]
+fn code_builders_preserve_real_stages_and_never_fabricate_startup() {
+    let staged = Refused::from(Refusal::Timeout)
+        .with_stage(FailureStage::Initialize)
+        .with_exit_code(17)
+        .with_protocol_code(-32000);
+    assert_eq!(staged.stage(), Some(FailureStage::Initialize));
+    assert_eq!(staged.exit_code(), Some(17));
+    assert_eq!(staged.protocol_code(), Some(-32000));
+
+    let spawn = Refused::from(Refusal::SpawnFailed)
+        .with_exit_code(127)
+        .with_stage(FailureStage::Spawn)
+        .with_protocol_code(-32001);
+    assert_eq!(spawn.stage(), Some(FailureStage::Spawn));
+    assert_eq!(spawn.exit_code(), Some(127));
+    assert_eq!(spawn.protocol_code(), Some(-32001));
+
+    let no_stage = Refused::from(Refusal::Timeout)
+        .with_exit_code(1)
+        .with_protocol_code(-32002);
+    assert_eq!(no_stage.stage(), None, "codes must not fabricate Startup");
+    assert_eq!(no_stage.exit_code(), Some(1));
+    assert_eq!(no_stage.protocol_code(), Some(-32002));
+    assert!(no_stage.diagnostic().is_none());
+}

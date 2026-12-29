@@ -23,11 +23,9 @@ pub(crate) fn classify_reclaim(proof: ReclaimProof, cause: Refused) -> Refused {
         Ok(()) => cause,
         Err(reclaim) => {
             let prompt_dispatched = cause.prompt_dispatched;
-            Refused {
-                source: Some(Box::new(cause)),
-                prompt_dispatched,
-                ..reclaim
-            }
+            reclaim
+                .with_cause(cause)
+                .with_prompt_dispatched(prompt_dispatched)
         }
     }
 }
@@ -165,15 +163,24 @@ mod tests {
                 Refusal::ProtocolError,
                 Refusal::Timeout,
             ] {
-                let error = classify_reclaim(proof.clone(), primary(cause));
+                let error = classify_reclaim(
+                    proof.clone(),
+                    primary(cause).with_stage(FailureStage::Initialize),
+                );
                 assert_eq!(error.code, expected, "{case}/{cause:?}");
                 assert_eq!(
-                    error
-                        .source
-                        .as_ref()
-                        .and_then(|source| source.downcast_ref::<Refused>())
-                        .map(|cause| cause.code),
-                    Some(cause),
+                    error.stage(),
+                    Some(FailureStage::Reclaim),
+                    "{case}/{cause:?}"
+                );
+                let chained = std::error::Error::source(&error)
+                    .and_then(std::error::Error::source)
+                    .and_then(|source| source.downcast_ref::<Refused>())
+                    .expect("original cause chained under reclaim diagnostic");
+                assert_eq!(chained.code, cause, "{case}/{cause:?}");
+                assert_eq!(
+                    chained.stage(),
+                    Some(FailureStage::Initialize),
                     "{case}/{cause:?}"
                 );
                 assert!(error.prompt_dispatched, "{case}/{cause:?}");

@@ -74,6 +74,7 @@ pub(crate) fn kill_now(id: crate::supervise::TreeId) -> Result<(), String> {
 
 #[cfg(unix)]
 mod unix {
+    use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
     use rustix::io::Errno;
@@ -89,6 +90,7 @@ mod unix {
         comm: String,
     }
 
+    #[derive(Debug)]
     enum GroupState {
         Gone,
         ZombiesOnly,
@@ -106,6 +108,35 @@ mod unix {
     enum SignalError {
         Denied(String),
         Other(String),
+    }
+
+    #[derive(Debug)]
+    enum PidInspection {
+        Live(ProcEntry),
+        Zombie,
+        Absent,
+    }
+
+    #[derive(Default)]
+    struct ObservedSurvivors {
+        live: BTreeMap<u32, Survivor>,
+    }
+
+    impl ObservedSurvivors {
+        fn record(&mut self, survivors: &[Survivor]) {
+            for survivor in survivors {
+                self.live.insert(survivor.pid, survivor.clone());
+            }
+        }
+
+        fn pids(&self) -> Vec<u32> {
+            self.live.keys().copied().collect()
+        }
+    }
+
+    struct GroupSnapshot {
+        entries: Vec<ProcEntry>,
+        direct: BTreeMap<u32, Result<PidInspection, String>>,
     }
 
     fn pid_from_raw(raw: u32) -> Option<Pid> {
@@ -127,28 +158,102 @@ mod unix {
         }
     }
 
-    async fn observe_group(pgid: u32, leader_pid: u32, leader_exited: bool) -> GroupState {
+    async fn observe_group(
+        pgid: u32,
+        leader_pid: u32,
+        leader_exited: bool,
+        tracked: &mut ObservedSurvivors,
+        verify_tracked: bool,
+    ) -> GroupState {
         // `/proc` reads and `proc_pidinfo` calls are blocking syscalls; keep them
         // off Tokio worker threads so polling never stalls unrelated tasks.
-        let entries =
-            match tokio::task::spawn_blocking(move || enumerate_group(pgid, leader_pid)).await {
-                Ok(Ok(entries)) => entries,
-                Ok(Err(error)) => return GroupState::Unverified(error),
-                Err(error) => {
-                    return GroupState::Unverified(format!(
-                        "process-group enumeration task failed: {error}"
-                    ));
+        let known_pids = if verify_tracked {
+            tracked.pids()
+        } else {
+            Vec::new()
+        };
+        let snapshot = match tokio::task::spawn_blocking(move || {
+            let entries = enumerate_group(pgid, leader_pid)?;
+            let mut direct = BTreeMap::new();
+            if verify_tracked {
+                for pid in known_pids {
+                    if entries.iter().any(|entry| entry.pid == pid) {
+                        continue;
+                    }
+                    direct.insert(pid, inspect_pid(pid));
                 }
-            };
-        let live: Vec<Survivor> = entries
+            }
+            Ok(GroupSnapshot { entries, direct })
+        })
+        .await
+        {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(error)) => return GroupState::Unverified(error),
+            Err(error) => {
+                return GroupState::Unverified(format!(
+                    "process-group enumeration task failed: {error}"
+                ));
+            }
+        };
+        classify_group(
+            pgid,
+            snapshot.entries,
+            probe_group(pgid),
+            leader_exited,
+            tracked,
+            &snapshot.direct,
+            verify_tracked,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "reclaim observation classification"
+    )]
+    fn classify_group(
+        pgid: u32,
+        entries: Vec<ProcEntry>,
+        probe: Probe,
+        leader_exited: bool,
+        tracked: &mut ObservedSurvivors,
+        direct: &BTreeMap<u32, Result<PidInspection, String>>,
+        verify_tracked: bool,
+    ) -> GroupState {
+        let mut live: Vec<Survivor> = entries
             .iter()
             .filter(|entry| !entry.zombie)
             .map(|entry| Survivor::new(entry.pid, entry.ppid, entry.comm.clone()))
             .collect();
-        match probe_group(pgid) {
+        tracked.record(&live);
+        let mut zombies = entries.iter().any(|entry| entry.zombie);
+        if verify_tracked {
+            for &pid in tracked.live.keys() {
+                if entries.iter().any(|entry| entry.pid == pid) {
+                    continue;
+                }
+                match direct.get(&pid) {
+                    Some(Ok(PidInspection::Live(entry))) => {
+                        live.push(Survivor::new(entry.pid, entry.ppid, entry.comm.clone()));
+                    }
+                    Some(Ok(PidInspection::Zombie)) => zombies = true,
+                    Some(Ok(PidInspection::Absent)) => {}
+                    Some(Err(detail)) => {
+                        return GroupState::Unverified(format!(
+                            "previously observed survivor {pid} could not be verified: {detail}"
+                        ));
+                    }
+                    None => {
+                        return GroupState::Unverified(format!(
+                            "previously observed survivor {pid} could not be accounted for"
+                        ));
+                    }
+                }
+            }
+        }
+        match probe {
             Probe::Present => {
                 if live.is_empty() {
-                    if entries.is_empty() {
+                    if entries.is_empty() && !zombies {
                         GroupState::Unverified(format!(
                             "process group {pgid} probe succeeded but enumeration was empty"
                         ))
@@ -162,7 +267,7 @@ mod unix {
             Probe::Absent => {
                 if !live.is_empty() {
                     GroupState::Alive(live)
-                } else if entries.is_empty() {
+                } else if entries.is_empty() && !zombies {
                     GroupState::Gone
                 } else {
                     GroupState::ZombiesOnly
@@ -173,7 +278,7 @@ mod unix {
                     // Enumeration is independent evidence; a denied probe must not erase it.
                     GroupState::Alive(live)
                 } else if leader_exited {
-                    if entries.is_empty() {
+                    if entries.is_empty() && !zombies {
                         GroupState::Gone
                     } else {
                         GroupState::ZombiesOnly
@@ -227,10 +332,23 @@ mod unix {
         }
     }
 
-    async fn wait_clear(pgid: u32, leader_pid: u32, grace: Duration, poll: Duration) -> bool {
+    async fn wait_clear(
+        pgid: u32,
+        leader_pid: u32,
+        grace: Duration,
+        poll: Duration,
+        tracked: &mut ObservedSurvivors,
+    ) -> bool {
         let start = Instant::now();
         loop {
-            let state = observe_group(pgid, leader_pid, leader_exited_now(leader_pid)).await;
+            let state = observe_group(
+                pgid,
+                leader_pid,
+                leader_exited_now(leader_pid),
+                tracked,
+                false,
+            )
+            .await;
             if matches!(state, GroupState::Gone | GroupState::ZombiesOnly) {
                 return true;
             }
@@ -295,12 +413,13 @@ mod unix {
         let mut signal_error: Option<SignalError> = None;
         let mut escalated = false;
         let mut group_clear = false;
+        let mut tracked = ObservedSurvivors::default();
 
         if !leader_reaped {
             // An observation failure leaves the leader owned and unreaped; do not
             // use a failed observation as evidence that the group is already clear.
             let leader_exited = !leader_observation_failed && leader_exited_now(id.pid);
-            let initial = observe_group(id.pgid, id.pid, leader_exited).await;
+            let initial = observe_group(id.pgid, id.pid, leader_exited, &mut tracked, false).await;
 
             // Early-exit fast path: an exited leader with no live group members needs no signal.
             if matches!(initial, GroupState::Gone | GroupState::ZombiesOnly)
@@ -345,13 +464,27 @@ mod unix {
             if let Err(error) = send(id.pgid, Signal::TERM) {
                 signal_error = Some(error);
             }
-            group_clear = wait_clear(id.pgid, id.pid, request.budget.term_grace, poll).await;
+            group_clear = wait_clear(
+                id.pgid,
+                id.pid,
+                request.budget.term_grace,
+                poll,
+                &mut tracked,
+            )
+            .await;
             if !group_clear {
                 escalated = true;
                 if let Err(error) = send(id.pgid, Signal::KILL) {
                     signal_error.get_or_insert(error);
                 }
-                group_clear = wait_clear(id.pgid, id.pid, request.budget.kill_grace, poll).await;
+                group_clear = wait_clear(
+                    id.pgid,
+                    id.pid,
+                    request.budget.kill_grace,
+                    poll,
+                    &mut tracked,
+                )
+                .await;
             }
         }
 
@@ -375,7 +508,8 @@ mod unix {
         let leader_exited_evidence = leader_reaped
             || matches!(leader_exit, LeaderExit::Exited | LeaderExit::Gone)
             || leader_exited_now(id.pid);
-        let final_state = observe_group(id.pgid, id.pid, leader_exited_evidence).await;
+        let final_state =
+            observe_group(id.pgid, id.pid, leader_exited_evidence, &mut tracked, true).await;
         let mut tree_exit = match &final_state {
             GroupState::Gone => TreeExit::Gone,
             GroupState::ZombiesOnly => TreeExit::ZombiesOnly,
@@ -446,6 +580,22 @@ mod unix {
     fn enumerate_group(pgid: u32, leader_pid: u32) -> Result<Vec<ProcEntry>, String> {
         let _ = (pgid, leader_pid);
         Err("native process-group enumeration is unsupported on this platform".to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn inspect_pid(pid: u32) -> Result<PidInspection, String> {
+        macos::inspect_pid(pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inspect_pid(pid: u32) -> Result<PidInspection, String> {
+        linux::inspect_pid(pid)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn inspect_pid(pid: u32) -> Result<PidInspection, String> {
+        let _ = pid;
+        Err("native process inspection is unsupported on this platform".to_string())
     }
 
     /// Raw `/proc/<pid>/stat` fields needed to decide tree membership. `comm`
@@ -723,7 +873,7 @@ mod unix {
             Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
         }
 
-        fn inspect(pid: u32, pgid: u32) -> Result<Option<ProcEntry>, String> {
+        fn read_bsd_info(pid: u32) -> Result<Option<ProcBsdInfo>, String> {
             let mut info = ProcBsdInfo::default();
             clear_errno();
             // SAFETY: info is a correctly sized ProcBsdInfo written by the OS.
@@ -739,14 +889,7 @@ mod unix {
             let errno = current_errno();
             if written <= 0 {
                 if errno == 0 || errno == rustix::io::Errno::SRCH.raw_os_error() {
-                    // The pid was listed in the group but is no longer inspectable;
-                    // macOS reports zombies as ESRCH, so this member is non-live.
-                    return Ok(Some(ProcEntry {
-                        zombie: true,
-                        pid,
-                        ppid: 0,
-                        comm: String::new(),
-                    }));
+                    return Ok(None);
                 }
                 return Err(format!(
                     "proc_pidinfo({pid}) failed: {}",
@@ -758,9 +901,10 @@ mod unix {
                     "proc_pidinfo({pid}) returned short info ({written} bytes)"
                 ));
             }
-            if info.pbi_pid != pid || info.pbi_pgid != pgid {
-                return Ok(None);
-            }
+            Ok(Some(info))
+        }
+
+        fn proc_entry(pid: u32, info: &ProcBsdInfo) -> Result<ProcEntry, String> {
             let zombie = match info.pbi_status {
                 PBI_STATUS_ZOMBIE => true,
                 PBI_STATUS_MIN..=PBI_STATUS_MAX => false,
@@ -776,12 +920,44 @@ mod unix {
                     comm
                 }
             });
-            Ok(Some(ProcEntry {
+            Ok(ProcEntry {
                 zombie,
                 pid,
                 ppid: info.pbi_ppid,
                 comm,
-            }))
+            })
+        }
+
+        fn inspect(pid: u32, pgid: u32) -> Result<Option<ProcEntry>, String> {
+            let Some(info) = read_bsd_info(pid)? else {
+                // The pid was listed in the group but is no longer inspectable;
+                // macOS reports zombies as ESRCH, so this member is non-live.
+                return Ok(Some(ProcEntry {
+                    zombie: true,
+                    pid,
+                    ppid: 0,
+                    comm: String::new(),
+                }));
+            };
+            if info.pbi_pid != pid || info.pbi_pgid != pgid {
+                return Ok(None);
+            }
+            Ok(Some(proc_entry(pid, &info)?))
+        }
+
+        pub(super) fn inspect_pid(pid: u32) -> Result<super::PidInspection, String> {
+            let Some(info) = read_bsd_info(pid)? else {
+                return Ok(super::PidInspection::Absent);
+            };
+            if info.pbi_pid != pid {
+                return Ok(super::PidInspection::Absent);
+            }
+            let entry = proc_entry(pid, &info)?;
+            if entry.zombie {
+                Ok(super::PidInspection::Zombie)
+            } else {
+                Ok(super::PidInspection::Live(entry))
+            }
         }
 
         pub(super) fn enumerate_group(pgid: u32) -> Result<Vec<ProcEntry>, String> {
@@ -797,7 +973,7 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     mod linux {
-        use super::{ProcEntry, parse_proc_stat_raw, select_tree_entries};
+        use super::{PidInspection, ProcEntry, parse_proc_stat_raw, select_tree_entries};
 
         pub(super) fn enumerate_group(
             pgid: u32,
@@ -838,11 +1014,168 @@ mod unix {
             }
             select_tree_entries(pgid, leader_pid, parsed)
         }
+
+        pub(super) fn inspect_pid(pid: u32) -> Result<PidInspection, String> {
+            let stat_path = format!("/proc/{pid}/stat");
+            let stat = match std::fs::read(&stat_path) {
+                Ok(stat) => stat,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+                {
+                    return Ok(PidInspection::Absent);
+                }
+                Err(error) => return Err(format!("cannot read {stat_path}: {error}")),
+            };
+            let entry = parse_proc_stat_raw(pid, &stat)?.into_entry()?;
+            if entry.zombie {
+                Ok(PidInspection::Zombie)
+            } else {
+                Ok(PidInspection::Live(entry))
+            }
+        }
     }
 
     #[cfg(test)]
     mod tests {
-        use super::{parse_proc_stat, parse_proc_stat_raw, select_tree_entries};
+        use std::collections::BTreeMap;
+
+        use super::{
+            GroupState, ObservedSurvivors, PidInspection, Probe, ProcEntry, classify_group,
+            parse_proc_stat, parse_proc_stat_raw, select_tree_entries,
+        };
+
+        fn live_entry(pid: u32, ppid: u32, comm: &str) -> ProcEntry {
+            ProcEntry {
+                zombie: false,
+                pid,
+                ppid,
+                comm: comm.to_owned(),
+            }
+        }
+
+        #[test]
+        fn reparented_observed_survivor_is_rechecked_on_final_observation() {
+            let mut tracked = ObservedSurvivors::default();
+            let initial = classify_group(
+                100,
+                vec![live_entry(101, 100, "detached-child")],
+                Probe::Present,
+                false,
+                &mut tracked,
+                &BTreeMap::new(),
+                false,
+            );
+            match initial {
+                GroupState::Alive(survivors) => {
+                    assert_eq!(survivors.len(), 1);
+                    assert_eq!(survivors[0].pid, 101);
+                }
+                other => panic!("initial survivor must be live, got {other:?}"),
+            }
+
+            // The leader exited and the detached child was reparented outside
+            // both the original process group and the leader ancestry, so
+            // enumeration no longer returns it. The final observation must
+            // re-check the previously observed pid directly.
+            let mut direct = BTreeMap::new();
+            direct.insert(
+                101,
+                Ok(PidInspection::Live(live_entry(101, 1, "detached-child"))),
+            );
+            let final_state = classify_group(
+                100,
+                Vec::new(),
+                Probe::Absent,
+                true,
+                &mut tracked,
+                &direct,
+                true,
+            );
+            match final_state {
+                GroupState::Alive(survivors) => {
+                    assert_eq!(survivors.len(), 1);
+                    assert_eq!(survivors[0].pid, 101);
+                    assert_eq!(survivors[0].ppid, 1);
+                }
+                other => panic!("reparented survivor must not prove Gone: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn tracked_survivor_recheck_accounts_for_absent_zombie_and_unverified_pids() {
+            for (inspection, expect_gone) in [
+                (Ok(PidInspection::Absent), true),
+                (Ok(PidInspection::Zombie), false),
+            ] {
+                let mut tracked = ObservedSurvivors::default();
+                classify_group(
+                    100,
+                    vec![live_entry(101, 100, "child")],
+                    Probe::Present,
+                    false,
+                    &mut tracked,
+                    &BTreeMap::new(),
+                    false,
+                );
+                let mut direct = BTreeMap::new();
+                direct.insert(101, inspection);
+                let final_state = classify_group(
+                    100,
+                    Vec::new(),
+                    Probe::Absent,
+                    true,
+                    &mut tracked,
+                    &direct,
+                    true,
+                );
+                match final_state {
+                    GroupState::Gone => assert!(expect_gone),
+                    GroupState::ZombiesOnly => assert!(!expect_gone),
+                    other => panic!("unexpected final state: {other:?}"),
+                }
+            }
+
+            let mut tracked = ObservedSurvivors::default();
+            classify_group(
+                100,
+                vec![live_entry(101, 100, "child")],
+                Probe::Present,
+                false,
+                &mut tracked,
+                &BTreeMap::new(),
+                false,
+            );
+            let final_state = classify_group(
+                100,
+                Vec::new(),
+                Probe::Absent,
+                true,
+                &mut tracked,
+                &BTreeMap::new(),
+                true,
+            );
+            assert!(
+                matches!(final_state, GroupState::Unverified(_)),
+                "unaccounted survivor must fail closed"
+            );
+
+            let mut direct = BTreeMap::new();
+            direct.insert(101, Err("permission denied".to_owned()));
+            let final_state = classify_group(
+                100,
+                Vec::new(),
+                Probe::Absent,
+                true,
+                &mut tracked,
+                &direct,
+                true,
+            );
+            assert!(
+                matches!(final_state, GroupState::Unverified(_)),
+                "direct inspection failure must fail closed"
+            );
+        }
 
         fn stat_line(pid: u32, comm: &[u8], state: &[u8], ppid: u32, pgrp: i64) -> Vec<u8> {
             let mut line = format!("{pid} (").into_bytes();

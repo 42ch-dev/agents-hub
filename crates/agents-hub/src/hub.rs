@@ -292,7 +292,13 @@ impl AgentsHub {
     ) -> Result<Option<RuntimeHandle>, Refused> {
         #[cfg(feature = "tracing")]
         let started = crate::trace_events::timer();
-        let result = match self.manifest() {
+        let manifest = self.manifest();
+        #[cfg(feature = "tracing")]
+        let trace_entry = manifest
+            .as_ref()
+            .ok()
+            .and_then(|manifest| canonical_entry_id(manifest, entry_id));
+        let result = match manifest {
             Ok(manifest) => {
                 let env = ProbeEnv::current();
                 let report =
@@ -304,7 +310,7 @@ impl AgentsHub {
         #[cfg(feature = "tracing")]
         crate::trace_events::emit(
             "discover",
-            Some(entry_id),
+            trace_entry.as_deref(),
             None,
             None,
             result.as_ref().err().and_then(Refused::stage),
@@ -321,6 +327,16 @@ impl AgentsHub {
             .resolve(runtime)
             .ok()
             .map(|verified| verified.entry_id.clone())
+    }
+
+    #[cfg(feature = "tracing")]
+    fn canonical_binding_for(&self, runtime: &RuntimeHandle, binding_id: &str) -> Option<String> {
+        let verified = self.registry.resolve(runtime).ok()?;
+        verified
+            .bindings
+            .iter()
+            .find(|binding| binding.id == binding_id)
+            .map(|binding| binding.id.clone())
     }
 
     /// Registers a custom ACP agent subprocess after validation and trust checks.
@@ -944,6 +960,10 @@ impl AgentsHub {
         let started = crate::trace_events::timer();
         #[cfg(feature = "tracing")]
         let entry_id = self.entry_id_for(runtime);
+        #[cfg(feature = "tracing")]
+        let trace_binding = requested_binding
+            .as_deref()
+            .and_then(|binding| self.canonical_binding_for(runtime, binding));
         let cwd = match canonical_cwd(&options.cwd) {
             Ok(cwd) => cwd,
             Err(error) => {
@@ -951,7 +971,7 @@ impl AgentsHub {
                 crate::trace_events::emit(
                     "open",
                     entry_id.as_deref(),
-                    requested_binding.as_deref(),
+                    trace_binding.as_deref(),
                     Some(profile),
                     error.stage(),
                     started.elapsed(),
@@ -969,7 +989,7 @@ impl AgentsHub {
                     crate::trace_events::emit(
                         "open",
                         entry_id.as_deref(),
-                        requested_binding.as_deref(),
+                        trace_binding.as_deref(),
                         Some(profile),
                         error.stage(),
                         started.elapsed(),
@@ -1496,6 +1516,18 @@ impl BoundedSession {
             }
         }
     }
+}
+
+#[cfg(feature = "tracing")]
+fn canonical_entry_id(manifest: &Manifest, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let wanted = trimmed.to_lowercase();
+    manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id.trim().to_lowercase() == wanted)
+        .or_else(|| manifest.normalize(trimmed))
+        .map(|entry| entry.id.clone())
 }
 
 /// Maps a transport with no registered driver to an actionable `UNSUPPORTED` refusal.

@@ -2,8 +2,11 @@
 //! portable output-schema validation.
 
 use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
 use std::time::Instant;
 
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -47,7 +50,7 @@ impl RuntimeStatus {
 }
 
 /// Joined entry metadata, discovery verdict and adaptation rows for one manifest entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[non_exhaustive]
 pub struct RuntimeSummary {
     /// Canonical manifest entry identifier.
@@ -74,6 +77,48 @@ pub struct RuntimeSummary {
     pub host_auth: HostAuthStatus,
     /// Discovery tier this entry's catalog binding can reach.
     pub catalog_tier: CatalogTier,
+}
+
+impl fmt::Debug for RuntimeSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RuntimeSummary")
+            .field("entry", &self.entry)
+            .field("display_name", &self.display_name)
+            .field("homepage", &self.homepage)
+            .field("login_hint", &self.login_hint)
+            .field("install_hint", &self.install_hint)
+            .field("status", &self.status)
+            .field("runtime", &self.runtime.as_ref().map(|_| "<redacted>"))
+            .field("trust_failure_reason", &self.trust_failure_reason)
+            .field("adaptation", &self.adaptation)
+            .field("profile_bindings", &self.profile_bindings)
+            .field("host_auth", &self.host_auth)
+            .field("catalog_tier", &self.catalog_tier)
+            .finish()
+    }
+}
+
+impl Serialize for RuntimeSummary {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut state = serializer.serialize_struct("RuntimeSummary", 12)?;
+        state.serialize_field("entry", &self.entry)?;
+        state.serialize_field("display_name", &self.display_name)?;
+        state.serialize_field("homepage", &self.homepage)?;
+        state.serialize_field("login_hint", &self.login_hint)?;
+        state.serialize_field("install_hint", &self.install_hint)?;
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("runtime", &Option::<()>::None)?;
+        state.serialize_field("trust_failure_reason", &self.trust_failure_reason)?;
+        state.serialize_field("adaptation", &self.adaptation)?;
+        state.serialize_field("profile_bindings", &self.profile_bindings)?;
+        state.serialize_field("host_auth", &self.host_auth)?;
+        state.serialize_field("catalog_tier", &self.catalog_tier)?;
+        state.end()
+    }
 }
 
 impl RuntimeSummary {
@@ -151,7 +196,7 @@ impl DoctorOptions {
 }
 
 /// Sanitized diagnosis for one manifest entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[non_exhaustive]
 pub struct DoctorEntry {
     /// Canonical manifest entry identifier.
@@ -190,6 +235,60 @@ pub struct DoctorEntry {
     pub probe_failure_stage: Option<FailureStage>,
     /// Refusal code reported by the optional live handshake probe.
     pub probe_refusal: Option<Refusal>,
+}
+
+impl fmt::Debug for DoctorEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DoctorEntry")
+            .field("entry", &self.entry)
+            .field("display_name", &self.display_name)
+            .field("homepage", &self.homepage)
+            .field("login_hint", &self.login_hint)
+            .field("install_hint", &self.install_hint)
+            .field("status", &self.status)
+            .field("runtime", &self.runtime.as_ref().map(|_| "<redacted>"))
+            .field("trust_failure_reason", &self.trust_failure_reason)
+            .field("fix_hint", &self.fix_hint)
+            .field("adaptation", &self.adaptation)
+            .field("profile_bindings", &self.profile_bindings)
+            .field("host_auth", &self.host_auth)
+            .field("catalog_tier", &self.catalog_tier)
+            .field("probe_profile", &self.probe_profile)
+            .field("probe_latency_ms", &self.probe_latency_ms)
+            .field("probe_host_auth", &self.probe_host_auth)
+            .field("probe_failure_stage", &self.probe_failure_stage)
+            .field("probe_refusal", &self.probe_refusal)
+            .finish()
+    }
+}
+
+impl Serialize for DoctorEntry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut state = serializer.serialize_struct("DoctorEntry", 18)?;
+        state.serialize_field("entry", &self.entry)?;
+        state.serialize_field("display_name", &self.display_name)?;
+        state.serialize_field("homepage", &self.homepage)?;
+        state.serialize_field("login_hint", &self.login_hint)?;
+        state.serialize_field("install_hint", &self.install_hint)?;
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("runtime", &Option::<()>::None)?;
+        state.serialize_field("trust_failure_reason", &self.trust_failure_reason)?;
+        state.serialize_field("fix_hint", &self.fix_hint)?;
+        state.serialize_field("adaptation", &self.adaptation)?;
+        state.serialize_field("profile_bindings", &self.profile_bindings)?;
+        state.serialize_field("host_auth", &self.host_auth)?;
+        state.serialize_field("catalog_tier", &self.catalog_tier)?;
+        state.serialize_field("probe_profile", &self.probe_profile)?;
+        state.serialize_field("probe_latency_ms", &self.probe_latency_ms)?;
+        state.serialize_field("probe_host_auth", &self.probe_host_auth)?;
+        state.serialize_field("probe_failure_stage", &self.probe_failure_stage)?;
+        state.serialize_field("probe_refusal", &self.probe_refusal)?;
+        state.end()
+    }
 }
 
 impl DoctorEntry {
@@ -234,10 +333,28 @@ impl AgentsHub {
         &self,
         options: DiscoveryOptions,
     ) -> Result<Vec<RuntimeSummary>, Refused> {
-        let manifest = self.manifest()?;
-        let env = ProbeEnv::current();
-        let report = Discovery::run_with_options(&manifest, &env, self.registry(), &options).await;
-        Ok(summaries_from_report(self, &manifest, &report))
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
+        let result: Result<Vec<RuntimeSummary>, Refused> = async {
+            let manifest = self.manifest()?;
+            let env = ProbeEnv::current();
+            let report =
+                Discovery::run_with_options(&manifest, &env, self.registry(), &options).await;
+            Ok(summaries_from_report(self, &manifest, &report))
+        }
+        .await;
+        #[cfg(feature = "tracing")]
+        crate::trace_events::emit(
+            "discover",
+            None,
+            None,
+            None,
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            None,
+        );
+        result
     }
 
     /// Diagnoses selected manifest entries without sending prompts or reading credentials.
@@ -246,60 +363,84 @@ impl AgentsHub {
     /// Returns `INTERNAL` when the built-in manifest is invalid, or `INVALID_INPUT`
     /// for a blank or unknown entry filter.
     pub async fn doctor(&self, options: DoctorOptions) -> Result<DoctorReport, Refused> {
-        let manifest = self.manifest()?;
-        let wanted = resolve_entry_filter(&manifest, options.entry.as_deref())?;
-        let env = ProbeEnv::current();
-        let report =
-            Discovery::run_with_options(&manifest, &env, self.registry(), &options.discovery).await;
-        let mut summaries = summaries_from_report(self, &manifest, &report);
-        if let Some(wanted) = wanted {
-            summaries.retain(|summary| summary.entry == wanted);
-        }
-        let mut entries = Vec::with_capacity(summaries.len());
-        for summary in summaries {
-            let mut entry = DoctorEntry::from_summary(&summary);
-            if options.probe
-                && let (Some(handle), Some(profile)) = (
-                    summary.runtime.as_ref(),
-                    summary.adaptation.supported_profiles.first().copied(),
-                )
+        #[cfg(feature = "tracing")]
+        let started = crate::trace_events::timer();
+        #[cfg(feature = "tracing")]
+        let mut trace_entry: Option<String> = None;
+        let result: Result<DoctorReport, Refused> = async {
+            let manifest = self.manifest()?;
+            let wanted = resolve_entry_filter(&manifest, options.entry.as_deref())?;
+            #[cfg(feature = "tracing")]
             {
-                let started = Instant::now();
-                let result = self.probe_for(handle, profile).await;
-                entry.probe_profile = Some(profile);
-                entry.probe_latency_ms =
-                    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                match result {
-                    Ok(probe) => {
-                        entry.probe_host_auth = Some(probe.host_auth);
-                        entry.host_auth = self
-                            .host_auth_status_for(handle, profile)
-                            .unwrap_or(probe.host_auth);
-                    }
-                    Err(error) => {
-                        entry.probe_failure_stage = error.stage();
-                        entry.probe_refusal = Some(error.code);
-                        entry.probe_host_auth =
-                            Some(self.host_auth_status_for(handle, profile).unwrap_or(
-                                if error.code == Refusal::HostAuthUnavailable {
-                                    HostAuthStatus::Unavailable
-                                } else {
-                                    HostAuthStatus::Unobserved
-                                },
-                            ));
-                        if error.code == Refusal::HostAuthUnavailable {
-                            entry.host_auth = HostAuthStatus::Unavailable;
+                trace_entry = wanted.clone();
+            }
+            let env = ProbeEnv::current();
+            let report =
+                Discovery::run_with_options(&manifest, &env, self.registry(), &options.discovery)
+                    .await;
+            let mut summaries = summaries_from_report(self, &manifest, &report);
+            if let Some(wanted) = wanted {
+                summaries.retain(|summary| summary.entry == wanted);
+            }
+            let mut entries = Vec::with_capacity(summaries.len());
+            for summary in summaries {
+                let mut entry = DoctorEntry::from_summary(&summary);
+                if options.probe
+                    && let (Some(handle), Some(profile)) = (
+                        summary.runtime.as_ref(),
+                        summary.adaptation.supported_profiles.first().copied(),
+                    )
+                {
+                    let started = Instant::now();
+                    let result = self.probe_for(handle, profile).await;
+                    entry.probe_profile = Some(profile);
+                    entry.probe_latency_ms =
+                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    match result {
+                        Ok(probe) => {
+                            entry.probe_host_auth = Some(probe.host_auth);
+                            entry.host_auth = self
+                                .host_auth_status_for(handle, profile)
+                                .unwrap_or(probe.host_auth);
+                        }
+                        Err(error) => {
+                            entry.probe_failure_stage = error.stage();
+                            entry.probe_refusal = Some(error.code);
+                            entry.probe_host_auth =
+                                Some(self.host_auth_status_for(handle, profile).unwrap_or(
+                                    if error.code == Refusal::HostAuthUnavailable {
+                                        HostAuthStatus::Unavailable
+                                    } else {
+                                        HostAuthStatus::Unobserved
+                                    },
+                                ));
+                            if error.code == Refusal::HostAuthUnavailable {
+                                entry.host_auth = HostAuthStatus::Unavailable;
+                            }
                         }
                     }
+                    refresh_binding_host_auth(self, handle, &mut entry.profile_bindings);
+                    refresh_binding_host_auth(self, handle, &mut entry.adaptation.profile_bindings);
+                    entry.host_auth = aggregate_host_auth(&entry.profile_bindings);
                 }
-                refresh_binding_host_auth(self, handle, &mut entry.profile_bindings);
-                refresh_binding_host_auth(self, handle, &mut entry.adaptation.profile_bindings);
-                entry.host_auth = aggregate_host_auth(&entry.profile_bindings);
+                entry.fix_hint = doctor_fix_hint(&entry);
+                entries.push(entry);
             }
-            entry.fix_hint = doctor_fix_hint(&entry);
-            entries.push(entry);
+            Ok(DoctorReport { entries })
         }
-        Ok(DoctorReport { entries })
+        .await;
+        #[cfg(feature = "tracing")]
+        crate::trace_events::emit(
+            "discover",
+            trace_entry.as_deref(),
+            None,
+            None,
+            result.as_ref().err().and_then(Refused::stage),
+            started.elapsed(),
+            result.as_ref().err().map(|error| &error.code),
+            None,
+        );
+        result
     }
 
     /// Opens a session, streams one turn to `on_frame`, and always closes the session.
@@ -320,16 +461,19 @@ impl AgentsHub {
         request: TurnRequest,
         on_frame: impl FnMut(TurnFrame) -> Result<(), Refused> + Send,
     ) -> Result<(TurnOutcome, ReclaimProof), Refused> {
-        let session = self.open_session(runtime, options).await?;
+        let session: Arc<dyn crate::Session> =
+            Arc::from(self.open_session(runtime, options).await?);
+        let close_guard = CloseGuard::new(session);
         let mut sink = CallbackSink { on_frame };
-        let turn_result = session.turn(request, &mut sink).await;
-        let close_result = match session.close().await {
+        let turn_result = close_guard.session().turn(request, &mut sink).await;
+        let close_result = match close_guard.session().close().await {
             Ok(proof) => match reclaim_failure(&proof) {
                 Some(error) => Err(error),
                 None => Ok(proof),
             },
             Err(error) => Err(error),
         };
+        drop(close_guard.disarm());
         combine_turn_close(turn_result, close_result)
     }
 }
@@ -509,6 +653,39 @@ where
     }
 }
 
+struct CloseGuard {
+    session: Option<Arc<dyn crate::Session>>,
+}
+
+impl CloseGuard {
+    fn new(session: Arc<dyn crate::Session>) -> Self {
+        Self {
+            session: Some(session),
+        }
+    }
+
+    fn session(&self) -> &Arc<dyn crate::Session> {
+        self.session.as_ref().expect("close guard is armed")
+    }
+
+    fn disarm(mut self) -> Arc<dyn crate::Session> {
+        self.session.take().expect("close guard is armed")
+    }
+}
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = session.close().await;
+            });
+        }
+    }
+}
+
 fn reclaim_failure(proof: &ReclaimProof) -> Option<Refused> {
     let (code, class) = match (&proof.tree_exit, &proof.cleanup) {
         (TreeExit::Alive { .. }, _) => (Refusal::DescendantsAlive, "DescendantsAlive"),
@@ -580,25 +757,25 @@ fn display_pointer(pointer: &str) -> &str {
 }
 
 fn reject_forbidden_keywords(value: &Value, pointer: &str) -> Result<(), Refused> {
-    match value {
-        Value::Object(map) => {
-            for (key, child) in map {
-                let child_pointer = join_pointer(pointer, key);
-                if FORBIDDEN_KEYWORDS.contains(&key.as_str()) {
-                    return Err(invalid_input(format!(
-                        "portable output schema does not allow `{key}` at {child_pointer}"
-                    )));
-                }
-                reject_forbidden_keywords(child, &child_pointer)?;
-            }
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    for key in object.keys() {
+        if FORBIDDEN_KEYWORDS.contains(&key.as_str()) {
+            return Err(invalid_input(format!(
+                "portable output schema does not allow `{key}` at {}",
+                join_pointer(pointer, key)
+            )));
         }
-        Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                let child_pointer = join_pointer(pointer, &index.to_string());
-                reject_forbidden_keywords(item, &child_pointer)?;
-            }
+    }
+    if let Some(Value::Object(properties)) = object.get("properties") {
+        let properties_pointer = join_pointer(pointer, "properties");
+        for (name, schema) in properties {
+            reject_forbidden_keywords(schema, &join_pointer(&properties_pointer, name))?;
         }
-        _ => {}
+    }
+    if let Some(items) = object.get("items") {
+        reject_forbidden_keywords(items, &join_pointer(pointer, "items"))?;
     }
     Ok(())
 }

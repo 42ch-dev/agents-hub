@@ -57,6 +57,10 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     poll: Duration::from_millis(10),
 };
 
+fn timeout_refusal(stage: FailureStage) -> Refused {
+    Refused::from(Refusal::Timeout).with_stage(stage)
+}
+
 /// Driver for the Codex app-server.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CodexDriver;
@@ -409,11 +413,7 @@ impl Driver for CodexDriver {
                 }),
             )
             .await
-            .map_err(|_| {
-                Refused::from(Refusal::Timeout)
-                    .with_stage(FailureStage::Initialize)
-                    .with_protocol_code(-32603)
-            })?
+            .map_err(|_| timeout_refusal(FailureStage::Initialize))?
             .map_err(|error| sdk_error(error).with_default_stage(FailureStage::Initialize))?;
             read_host_auth(&mut client).await
         })
@@ -454,9 +454,7 @@ impl Driver for CodexDriver {
             .await),
             Err(_) => Err(reclaim_handshake_failure(
                 tree,
-                Refused::from(Refusal::Timeout)
-                    .with_stage(FailureStage::Initialize)
-                    .with_protocol_code(-32603),
+                timeout_refusal(FailureStage::Initialize),
                 || drop(client),
             )
             .await),
@@ -705,11 +703,7 @@ pub(crate) async fn spawn_connected(
             }),
         )
         .await
-        .map_err(|_| {
-            Refused::from(Refusal::Timeout)
-                .with_stage(FailureStage::Initialize)
-                .with_protocol_code(-32603)
-        })?
+        .map_err(|_| timeout_refusal(FailureStage::Initialize))?
         .map_err(|error| sdk_error(error).with_default_stage(FailureStage::Initialize))?;
 
         read_host_auth(&mut client).await?;
@@ -738,11 +732,7 @@ pub(crate) async fn spawn_connected(
                 }),
             )
             .await
-            .map_err(|_| {
-                Refused::from(Refusal::Timeout)
-                    .with_stage(FailureStage::SessionNew)
-                    .with_protocol_code(-32603)
-            })?
+            .map_err(|_| timeout_refusal(FailureStage::SessionNew))?
             .map_err(|error| thread_error("thread/resume", error))?;
             checked_thread(
                 "thread/resume",
@@ -771,11 +761,7 @@ pub(crate) async fn spawn_connected(
                 }),
             )
             .await
-            .map_err(|_| {
-                Refused::from(Refusal::Timeout)
-                    .with_stage(FailureStage::SessionNew)
-                    .with_protocol_code(-32603)
-            })?
+            .map_err(|_| timeout_refusal(FailureStage::SessionNew))?
             .map_err(|error| thread_error("thread/start", error))?;
             checked_thread(
                 "thread/start",
@@ -884,18 +870,12 @@ async fn list_codex_models(
             }),
         )
         .await
-        .map_err(|_| {
-            Refused::from(Refusal::Timeout)
-                .with_stage(FailureStage::Initialize)
-                .with_protocol_code(-32603)
-        })?
+        .map_err(|_| timeout_refusal(FailureStage::Initialize))?
         .map_err(|error| sdk_error(error).with_default_stage(FailureStage::Catalog))?;
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(Refused::from(Refusal::Timeout)
-                .with_stage(FailureStage::Catalog)
-                .with_protocol_code(-32603));
+            return Err(timeout_refusal(FailureStage::Catalog));
         }
         let provider_response = tokio::time::timeout(
             HANDSHAKE_REQUEST_BUDGET.min(remaining),
@@ -905,11 +885,7 @@ async fn list_codex_models(
             ),
         )
         .await
-        .map_err(|_| {
-            Refused::from(Refusal::Timeout)
-                .with_stage(FailureStage::Catalog)
-                .with_protocol_code(-32603)
-        })?;
+        .map_err(|_| timeout_refusal(FailureStage::Catalog))?;
         let (providers, summaries, default_provider) = match provider_response {
             Ok(response) => {
                 let ModelProviderListResponse {
@@ -944,7 +920,7 @@ async fn list_codex_models(
             Err(codex_codes::Error::JsonRpc { code: -32601, .. }) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(Refused::from(Refusal::Timeout));
+                    return Err(timeout_refusal(FailureStage::Catalog));
                 }
                 let response = tokio::time::timeout(
                     HANDSHAKE_REQUEST_BUDGET.min(remaining),
@@ -954,11 +930,7 @@ async fn list_codex_models(
                     ),
                 )
                 .await
-                .map_err(|_| {
-                    Refused::from(Refusal::Timeout)
-                        .with_stage(FailureStage::Catalog)
-                        .with_protocol_code(-32603)
-                })?
+                .map_err(|_| timeout_refusal(FailureStage::Catalog))?
                 .map_err(|error| sdk_error(error).with_default_stage(FailureStage::Catalog))?;
                 let provider = fallback_config_provider(response);
                 (vec![provider.clone()], Vec::new(), Some(provider))
@@ -986,7 +958,7 @@ async fn list_codex_models(
                 pages += 1;
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(Refused::from(Refusal::Timeout));
+                    return Err(timeout_refusal(FailureStage::Catalog));
                 }
                 let page_budget = HANDSHAKE_REQUEST_BUDGET.min(remaining);
                 let response = tokio::time::timeout(
@@ -1010,11 +982,7 @@ async fn list_codex_models(
                         }
                         return Err(sdk_error(error).with_default_stage(FailureStage::Catalog));
                     }
-                    Err(_) => {
-                        return Err(Refused::from(Refusal::Timeout)
-                            .with_stage(FailureStage::Catalog)
-                            .with_protocol_code(-32603));
-                    }
+                    Err(_) => return Err(timeout_refusal(FailureStage::Catalog)),
                 };
                 let ModelListResponse { data, next_cursor } = response;
                 models.extend(
@@ -1056,9 +1024,7 @@ async fn list_codex_models(
         Err(_) => {
             return Err(reclaim_handshake_failure(
                 tree,
-                Refused::from(Refusal::Timeout)
-                    .with_stage(FailureStage::Catalog)
-                    .with_protocol_code(-32603),
+                timeout_refusal(FailureStage::Catalog),
                 || drop(client),
             )
             .await);
@@ -2618,11 +2584,7 @@ async fn read_host_auth(client: &mut AsyncClient) -> Result<HostAuthStatus, Refu
         }),
     )
     .await
-    .map_err(|_| {
-        Refused::from(Refusal::Timeout)
-            .with_stage(FailureStage::AuthCheck)
-            .with_protocol_code(-32603)
-    })?;
+    .map_err(|_| timeout_refusal(FailureStage::AuthCheck))?;
     classify_account_read(result)
 }
 
@@ -3337,7 +3299,11 @@ mod tests {
         }))
         .expect_err("generic account/read failure");
         assert_eq!(failure.code, Refusal::ProtocolError);
-        assert!(failure.source.is_none() || failure.diagnostic().is_some());
+        assert!(
+            failure.source.is_none()
+                || failure.diagnostic().is_some()
+                || failure.protocol_code().is_some()
+        );
         for secret in forbidden {
             assert!(
                 !failure.message.contains(secret),
@@ -3869,6 +3835,11 @@ mod tests {
         );
         assert_eq!(thread.stage(), Some(crate::FailureStage::SessionNew));
         assert_eq!(thread.protocol_code(), Some(-32603));
+        let local_timeout = super::timeout_refusal(crate::FailureStage::Initialize);
+        assert_eq!(local_timeout.code, Refusal::Timeout);
+        assert_eq!(local_timeout.stage(), Some(crate::FailureStage::Initialize));
+        assert_eq!(local_timeout.protocol_code(), None);
+        assert_eq!(local_timeout.exit_code(), None);
         let sdk = super::sdk_error(codex_codes::Error::ProcessFailed(17, "exited".to_owned()));
         assert_eq!(sdk.exit_code(), Some(17));
         let auth = super::sdk_error(codex_codes::Error::JsonRpc {

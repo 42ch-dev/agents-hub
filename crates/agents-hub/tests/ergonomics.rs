@@ -207,6 +207,18 @@ mod fixtures {
         // Summary serializes to sanitized fields only.
         let encoded = serde_json::to_string(&summaries).expect("serialize summaries");
         assert!(!encoded.contains(&bin.display().to_string()));
+        let token = fixture
+            .runtime
+            .as_ref()
+            .expect("verified fixture handle")
+            .as_str()
+            .to_owned();
+        assert!(token.starts_with("rt_"));
+        assert!(!encoded.contains(&token), "JSON leaked runtime token");
+        assert!(!encoded.contains("rt_"), "JSON leaked runtime token prefix");
+        let debug = format!("{summaries:?}");
+        assert!(!debug.contains(&token), "Debug leaked runtime token");
+        assert!(!debug.contains("rt_"), "Debug leaked runtime token prefix");
         let _: Vec<RuntimeSummary> = serde_json::from_str(&encoded).expect("round trip");
     }
 
@@ -261,6 +273,27 @@ mod fixtures {
         assert!(!encoded.contains(&bin.display().to_string()));
         assert!(!encoded.contains("--prompt"));
         assert!(!encoded.contains("API_KEY"));
+        let token = fixture
+            .runtime
+            .as_ref()
+            .expect("verified fixture handle")
+            .as_str()
+            .to_owned();
+        assert!(token.starts_with("rt_"));
+        assert!(
+            !encoded.contains(&token),
+            "doctor JSON leaked runtime token"
+        );
+        assert!(
+            !encoded.contains("rt_"),
+            "doctor JSON leaked runtime token prefix"
+        );
+        let debug = format!("{report:?}");
+        assert!(!debug.contains(&token), "doctor Debug leaked runtime token");
+        assert!(
+            !debug.contains("rt_"),
+            "doctor Debug leaked runtime token prefix"
+        );
     }
 
     #[tokio::test]
@@ -298,6 +331,7 @@ mod fixtures {
     enum StreamTurn {
         Frames(usize),
         Fail(Refusal),
+        Pending,
     }
 
     #[derive(Clone)]
@@ -396,6 +430,11 @@ mod fixtures {
                     let _ = request;
                     Err(Refused::new(*code, "fixture turn failure").with_prompt_dispatched(true))
                 }
+                StreamTurn::Pending => {
+                    let _ = request;
+                    let _ = sink;
+                    std::future::pending().await
+                }
             }
         }
 
@@ -433,6 +472,14 @@ mod fixtures {
     }
 
     fn runtime_for(turn: StreamTurn, close: StreamClose) -> (AgentsHub, RuntimeHandle) {
+        let (hub, runtime, _) = runtime_for_with_closed(turn, close);
+        (hub, runtime)
+    }
+
+    fn runtime_for_with_closed(
+        turn: StreamTurn,
+        close: StreamClose,
+    ) -> (AgentsHub, RuntimeHandle, Arc<AtomicUsize>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let executable_path = dir.path().join("fixture");
         executable(dir.path(), "fixture", 0o755);
@@ -450,12 +497,12 @@ mod fixtures {
             vec![Arc::new(StreamOnceDriver {
                 turn,
                 close,
-                closed,
+                closed: Arc::clone(&closed),
             })],
             std::env::temp_dir(),
         );
         let handle = hub.registry().issue(runtime);
-        (hub, handle)
+        (hub, handle, closed)
     }
 
     fn request() -> TurnRequest {
@@ -485,6 +532,29 @@ mod fixtures {
         assert_eq!(outcome.usage.expect("usage").output_tokens, 7);
         assert_eq!(proof.tree_exit, TreeExit::Gone);
         assert_eq!(frames.lock().expect("frames lock").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stream_once_cancellation_during_turn_still_attempts_close() {
+        let (hub, runtime, closed) =
+            runtime_for_with_closed(StreamTurn::Pending, StreamClose::Proof(clean_proof()));
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(50),
+            hub.stream_once(&runtime, SessionOptions::new(hub.cwd()), request(), |_| {
+                Ok(())
+            }),
+        )
+        .await;
+        assert!(timed_out.is_err(), "turn must remain pending");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while closed.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            closed.load(Ordering::SeqCst),
+            1,
+            "cancelled stream_once must still attempt session close"
+        );
     }
 
     #[tokio::test]
@@ -630,6 +700,30 @@ fn portable_output_schema_accepts_strict_object_subset() {
         "properties": {"value": {"type": ["null", "boolean"]}}
     });
     validate_portable_output_schema(&nullable_first).expect("nullable pair order");
+}
+
+#[test]
+fn portable_output_schema_allows_forbidden_keyword_property_names() {
+    use agents_hub::validate_portable_output_schema;
+
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["$ref", "oneOf", "anyOf", "allOf", "const"],
+        "properties": {
+            "$ref": {"type": "string"},
+            "oneOf": {"type": "integer"},
+            "anyOf": {"type": ["string", "null"]},
+            "allOf": {"type": "boolean"},
+            "const": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["oneOf"],
+                "properties": {"oneOf": {"type": "string"}}
+            }
+        }
+    });
+    validate_portable_output_schema(&schema).expect("keyword-named properties are valid data");
 }
 
 #[test]

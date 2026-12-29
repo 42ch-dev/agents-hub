@@ -1040,12 +1040,17 @@ fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
                     "DSH runtime has no adapter registered for the loopback provider",
                 ));
             }
-            Err(upstream_refusal(
-                Refusal::ProtocolError,
-                "DSH protocol request failed",
-                &error.message,
-            )
-            .with_protocol_code(error.code.unwrap_or(-32603)))
+            {
+                let refusal = upstream_refusal(
+                    Refusal::ProtocolError,
+                    "DSH protocol request failed",
+                    &error.message,
+                );
+                match error.code {
+                    Some(code) => Err(refusal.with_protocol_code(code)),
+                    None => Err(refusal),
+                }
+            }
         }
     }
 }
@@ -3054,7 +3059,11 @@ for line in sys.stdin:
             });
             assert_eq!(refusal.code, expected, "{message}");
             assert!(!refusal.prompt_dispatched);
-            assert!(refusal.source.is_none() || refusal.diagnostic().is_some());
+            assert!(
+                refusal.source.is_none()
+                    || refusal.diagnostic().is_some()
+                    || refusal.protocol_code().is_some()
+            );
             for forbidden in [
                 "sk-live-secret",
                 "/Users/private",
