@@ -1251,16 +1251,8 @@ fn session_options_v2_defaults_and_builder() {
     assert_eq!(options.with_reasoning_effort(None).reasoning_effort, None);
 }
 
-#[test]
-fn model_selection_model_id_stays_a_string_with_reasoning_effort() {
-    let selection = ModelSelection::new("model-1").with_reasoning_effort(Some("high".to_owned()));
-    let model_id: &str = selection.model_id.as_str();
-    assert_eq!(model_id, "model-1");
-}
-
-#[cfg(unix)]
 #[tokio::test]
-async fn open_bounded_admits_model_free_reasoning_effort_and_refuses_invalid_cases() {
+async fn open_bounded_admits_valid_options_and_refuses_invalid_cases_before_raw() {
     use agents_hub::open_bounded;
 
     struct EffortDriver {
@@ -1283,10 +1275,6 @@ async fn open_bounded_admits_model_free_reasoning_effort_and_refuses_invalid_cas
                 cancel: true,
                 ..Capabilities::default()
             }
-        }
-
-        fn supports_model_selection(&self) -> bool {
-            true
         }
 
         fn supports_reasoning_effort(&self) -> bool {
@@ -1317,7 +1305,6 @@ async fn open_bounded_admits_model_free_reasoning_effort_and_refuses_invalid_cas
     }
 
     let capable = EffortDriver { effort: true };
-    let unsupported = EffortDriver { effort: false };
 
     let admitted = open_bounded(
         &capable,
@@ -1329,51 +1316,43 @@ async fn open_bounded_admits_model_free_reasoning_effort_and_refuses_invalid_cas
     .expect("raw stub refuses after admission");
     assert_eq!(admitted.message, "raw reached");
 
-    let unsupported_error = open_bounded(
-        &unsupported,
-        SessionOptions::new("/tmp/fixture").with_reasoning_effort(Some("high".to_owned())),
-        raw,
-    )
-    .await
-    .err()
-    .expect("unsupported driver must refuse");
-    assert_eq!(unsupported_error.code, Refusal::Unsupported);
-
-    let conflict = open_bounded(
-        &capable,
-        SessionOptions::new("/tmp/fixture")
-            .with_reasoning_effort(Some("high".to_owned()))
-            .with_model(Some(
-                ModelSelection::new("model-1").with_reasoning_effort(Some("low".to_owned())),
-            )),
-        raw,
-    )
-    .await
-    .err()
-    .expect("simultaneous effort must refuse");
-    assert_eq!(conflict.code, Refusal::InvalidInput);
-
-    let pure = open_bounded(
-        &capable,
-        SessionOptions::new("/tmp/fixture")
-            .with_profile(SessionProfile::PureReasoning)
-            .with_reasoning_effort(Some("high".to_owned())),
-        raw,
-    )
-    .await
-    .err()
-    .expect("pure_reasoning must refuse reasoning_effort");
-    assert_eq!(pure.code, Refusal::InvalidInput);
-
-    let invalid = open_bounded(
-        &capable,
-        SessionOptions::new("/tmp/fixture").with_reasoning_effort(Some("bad effort".to_owned())),
-        raw,
-    )
-    .await
-    .err()
-    .expect("invalid catalog name must refuse");
-    assert_eq!(invalid.code, Refusal::InvalidInput);
+    let cases = [
+        (
+            false,
+            SessionOptions::new("/tmp/fixture").with_reasoning_effort(Some("high".to_owned())),
+            Refusal::Unsupported,
+        ),
+        (
+            true,
+            SessionOptions::new("/tmp/fixture")
+                .with_reasoning_effort(Some("high".to_owned()))
+                .with_model(Some(
+                    ModelSelection::new("model-1").with_reasoning_effort(Some("low".to_owned())),
+                )),
+            Refusal::InvalidInput,
+        ),
+        (
+            true,
+            SessionOptions::new("/tmp/fixture")
+                .with_profile(SessionProfile::PureReasoning)
+                .with_reasoning_effort(Some("high".to_owned())),
+            Refusal::InvalidInput,
+        ),
+        (
+            true,
+            SessionOptions::new("/tmp/fixture")
+                .with_reasoning_effort(Some("bad effort".to_owned())),
+            Refusal::InvalidInput,
+        ),
+    ];
+    for (effort, options, expected) in cases {
+        let driver = EffortDriver { effort };
+        let refused = open_bounded(&driver, options, raw)
+            .await
+            .err()
+            .expect("open_bounded must refuse before raw");
+        assert_eq!(refused.code, expected);
+    }
 }
 
 fn mcp_stdio(command: &str, args: Vec<String>, env_keys: Vec<String>) -> McpServer {

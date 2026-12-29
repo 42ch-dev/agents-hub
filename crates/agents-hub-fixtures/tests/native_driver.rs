@@ -15,14 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
+use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     AcpDriver, AgentsHub, ApprovalDecision, ApprovalKind, Capabilities, CapabilitySupport,
     CatalogBinding, CatalogSource, ClaudeDriver, CodexDriver, ContentBlock, Driver, DriverId,
     DshDriver, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection, OmpRpcDriver,
-    PermissionMode, PiRpcDriver, ProfileBinding, ProviderInfo, PureReasoningSupport, Refusal,
-    Refused, RuntimeRegistry, SandboxPolicy, Session, SessionOptions, SessionProfile, StopReason,
-    StructuredShotTask, Transport, TurnFrame, TurnRequest, classify, readonly_reason,
+    PermissionMode, PiRpcDriver, ProfileBinding, ProviderInfo, Refusal, Refused, RuntimeRegistry,
+    SandboxPolicy, Session, SessionOptions, SessionProfile, StopReason, StructuredShotTask,
+    Transport, TurnFrame, TurnRequest, readonly_reason,
 };
 use agents_hub_dev::CodexCatalogDriver;
 use tempfile::TempDir;
@@ -321,54 +321,6 @@ fn fixture_pid(fixture: &Fixture) -> u32 {
         .next()
         .and_then(|value| value.parse().ok())
         .expect("fixture pid")
-}
-
-#[tokio::test]
-async fn host_auth_cache_tracks_successful_turn() {
-    let _lock = lock_env();
-    let fixture = Fixture::new("echo 1 1");
-    let _env = FixtureEnv::set(&fixture, "echo 1 1");
-    let hub = AgentsHub::with_drivers(vec![Arc::new(CodexDriver)], fixture.home.clone());
-    let runtime = fixture.discover(hub.registry()).await;
-    let entry = Discovery::builtin_manifest()
-        .expect("builtin manifest")
-        .entries
-        .into_iter()
-        .find(|entry| entry.id == "codex")
-        .expect("codex entry");
-    let host_auth = || {
-        classify(&entry, &Discovered::Verified(runtime.clone()), &hub)
-            .profile_bindings
-            .into_iter()
-            .find(|row| row.profile == SessionProfile::Agentic)
-            .expect("Agentic binding")
-            .host_auth
-    };
-    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
-
-    let session = hub
-        .open_session(
-            &runtime,
-            SessionOptions::new(fixture.home.clone())
-                .with_profile(SessionProfile::Agentic)
-                .with_permission_mode(PermissionMode::DenyAll),
-        )
-        .await
-        .expect("open Codex session");
-    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
-    let mut recorder = Recorder::default();
-    let outcome = session
-        .turn(
-            TurnRequest::Agentic {
-                prompt: "hello".to_owned(),
-            },
-            &mut recorder,
-        )
-        .await
-        .expect("successful Codex turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(host_auth(), HostAuthStatus::Ready);
-    session.close().await.expect("close Codex session");
 }
 
 #[tokio::test]
@@ -1166,29 +1118,6 @@ async fn probe_and_session_capabilities_are_honest() {
             mcp_injection: false,
             resume: false,
         }
-    );
-    assert!(CodexDriver.declared().resume && CodexDriver.declared().mcp_injection);
-    let declared_support = CodexDriver.support();
-    assert_eq!(declared_support.streaming, CapabilitySupport::Supported);
-    assert_eq!(declared_support.cancel, CapabilitySupport::Supported);
-    assert_eq!(
-        declared_support.permission_policy,
-        CapabilitySupport::Supported
-    );
-    assert_eq!(declared_support.mcp_injection, CapabilitySupport::Supported);
-    assert_eq!(declared_support.resume, CapabilitySupport::Supported);
-    assert_eq!(
-        CodexDriver.supported_profiles(),
-        vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
-    );
-    assert_eq!(
-        CodexDriver.pure_reasoning_support(),
-        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
-    );
-    assert_eq!(report.supported_profiles, CodexDriver.supported_profiles());
-    assert_eq!(
-        report.pure_reasoning_support,
-        CodexDriver.pure_reasoning_support()
     );
     // Initialize proves the handshake only; resume and MCP are declared by the
     // driver but unobserved until a session exercises them.

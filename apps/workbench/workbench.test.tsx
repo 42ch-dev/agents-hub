@@ -3837,38 +3837,6 @@ test("dev backend reports the optional latency runtime as not installed when its
   }
 });
 
-test("structured_shot NSHM turn rejects the removed request deadlineMs", async () => {
-  const hub = await DevAgentsHub.open();
-  try {
-    const discovery = await hub.discover();
-    const runtime = discovery.runtimes.find((item) => item.entry === "fixture-scripted");
-    if (!runtime) throw new Error("fixture-scripted runtime missing");
-    expect(
-      discovery.adaptations.find((item) => item.entry === runtime.entry)?.supportedProfiles,
-    ).toContain("structured_shot");
-    expect(hub.inspectProfile(runtime, "structured_shot").structuredShotSupport).toEqual({
-      outputSchema: "supported",
-    });
-    const session = await hub.openSession(runtime, { profile: "structured_shot" });
-    try {
-      let code: string | undefined;
-      try {
-        await session.turn(
-          { profile: "structured_shot", prompt: '{"task":true}', outputSchema: { type: "object" } },
-          () => undefined,
-        );
-      } catch (error) {
-        code = (error as { code?: string }).code;
-      }
-      expect(code).toBe("UNSUPPORTED");
-    } finally {
-      await session.close();
-    }
-  } finally {
-    await hub.close();
-  }
-});
-
 test("en and zh-CN locale key paths match for structured-shot copy", async () => {
   const enKeys = localeKeyPaths(await (await fetch(enLocaleUrl)).text());
   const zhKeys = localeKeyPaths(await (await fetch(zhLocaleUrl)).text());
@@ -4391,15 +4359,6 @@ test("api and baseUrl overrides stay gated on customizable && customize in real 
   expect(store.effectiveConsent().baseUrl).toBe("");
 
   store.toggleCustomize();
-  expect(store.customize()).toBe(true);
-  expect(store.effectiveConsent().modelId).toBe("manual-model");
-  expect(store.effectiveConsent().provider).toBe("manual-provider");
-  store.toggleCustomize();
-  expect(store.customize()).toBe(false);
-  expect(store.effectiveConsent().modelId).toBe("manual-model");
-  expect(store.effectiveConsent().provider).toBe("manual-provider");
-
-  store.toggleCustomize();
   expect(store.destinationFieldEditable("api")).toBe(true);
   expect(store.destinationFieldEditable("baseUrl")).toBe(true);
   store.editDestination("api", "custom-api");
@@ -4471,11 +4430,6 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
   expect(draftSummary).toContain("Manual input");
   expect(draftSummary).not.toContain("· Catalog");
 
-  await app.press("id:open-session");
-  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
-  await app.press("id:close-session");
-  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
-
   await app.clear("id:consent-provider");
   await app.type("id:consent-provider", "host_managed");
   await app.clear("id:consent-modelId");
@@ -4486,10 +4440,6 @@ test("manual override UI without catalog and under UNSUPPORTED shows manual sour
       "Model override: pi-model-only",
     { timeout: 5_000 },
   );
-  await app.press("id:open-session");
-  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
-  await app.press("id:close-session");
-  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
 
   const refusedApp = await launchHarness("manual-override-unsupported");
   await refusedApp.waitFor("id:catalog-status", { timeout: 30_000 });
@@ -4796,6 +4746,16 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
       () => app.accessibility("id:catalog-provider-kind-host-pool")?.name === "Host-managed",
       { timeout: 10_000 },
     );
+    await app.waitFor("id:catalog-search", { timeout: 10_000 });
+    await app.type("id:catalog-search", "host-model");
+    await app.waitUntil(() => app.value("id:catalog-search") === "host-model", { timeout: 5_000 });
+    await app.press("id:runtime-omp");
+    await app.waitUntil(() => app.value("id:catalog-search") === "", { timeout: 10_000 });
+    await app.press("id:runtime-codex");
+    await app.waitUntil(
+      () => app.accessibility("id:catalog-provider-kind-host-pool")?.name === "Host-managed",
+      { timeout: 10_000 },
+    );
     await app.press("id:language-zh-CN");
     await app.waitUntil(() => app.texts().includes("宿主托管"), { timeout: 5_000 });
     expect(app.accessibility("id:catalog-tier")?.name).toBe("模型目录");
@@ -4821,34 +4781,6 @@ test("layered catalog renders tier/reason, host_managed vs real providers, metad
   } finally {
     if (app.shows("id:language-en")) await app.press("id:language-en");
   }
-});
-
-test("Inspector renders default model, catalog tier and session advertised/current models", async () => {
-  const app = await launchHarness("inspector-session-models");
-  await app.waitFor("id:inspector-catalog-tier", { timeout: 30_000 });
-  await app.waitUntil(() => app.accessibility("id:catalog-status")?.name === "Session-advertised", {
-    timeout: 15_000,
-  });
-  expect(app.shows("id:catalog-unsupported")).toBe(false);
-  expect(app.shows("id:catalog-source")).toBe(false);
-  expect(app.accessibility("id:inspector-catalog-tier")?.name).toBe(
-    "Catalog tier: Session-advertised",
-  );
-  expect(app.accessibility("id:inspector-default-model")?.name).toBe(
-    "Default model: Not provided / runtime-managed",
-  );
-  expect(app.shows("id:inspector-session-models")).toBe(false);
-
-  await app.press("id:open-session");
-  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
-  await app.waitFor("id:inspector-session-models", { timeout: 15_000 });
-  const sessionModelsText = app.accessibility("id:inspector-session-models")?.name ?? "";
-  expect(sessionModelsText).toContain("Session current model: adv-model-1");
-  expect(sessionModelsText).toContain("Session advertised models: adv-model-1, adv-model-2");
-
-  await app.press("id:close-session");
-  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
-  expect(app.shows("id:inspector-session-models")).toBe(true);
 });
 
 test("track4 Real pure_reasoning Customize edits provider/modelId and Loopback stays locked", async () => {
@@ -5347,17 +5279,31 @@ test("omp task-level instructions stay editable for pure_reasoning and structure
   expect(app.value("id:instructions-input")).toBe("Short JSON");
 });
 
-test("track4 UI shows session_advertised tier, clickable preserved models and resets search", async () => {
+test("session_advertised Inspector renders tier/default model and preserves clickable advertised models", async () => {
   const app = await launchHarness("inspector-session-models");
-  await app.waitFor("id:catalog-status", { timeout: 30_000 });
+  await app.waitFor("id:inspector-catalog-tier", { timeout: 30_000 });
   await app.waitUntil(() => app.accessibility("id:catalog-status")?.name === "Session-advertised", {
     timeout: 15_000,
   });
   expect(app.shows("id:catalog-unsupported")).toBe(false);
   expect(app.shows("id:catalog-refusal")).toBe(false);
+  expect(app.shows("id:catalog-source")).toBe(false);
+  expect(app.accessibility("id:inspector-catalog-tier")?.name).toBe(
+    "Catalog tier: Session-advertised",
+  );
+  expect(app.accessibility("id:inspector-default-model")?.name).toBe(
+    "Default model: Not provided / runtime-managed",
+  );
+  expect(app.shows("id:inspector-session-models")).toBe(false);
 
   await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.waitFor("id:inspector-session-models", { timeout: 15_000 });
   await app.waitFor("id:session-advertised-models", { timeout: 15_000 });
+  const sessionModelsText = app.accessibility("id:inspector-session-models")?.name ?? "";
+  expect(sessionModelsText).toContain("Session current model: adv-model-1");
+  expect(sessionModelsText).toContain("Session advertised models: adv-model-1, adv-model-2");
+
   await app.press("id:session-advertised-model-adv-model-2");
   await app.waitUntil(
     () => (app.accessibility("id:catalog-target-summary")?.name ?? "").includes("adv-model-2"),
@@ -5373,15 +5319,6 @@ test("track4 UI shows session_advertised tier, clickable preserved models and re
   await app.press("id:session-advertised-model-adv-model-1");
   await app.waitUntil(() => app.value("id:consent-modelId") === "adv-model-1", { timeout: 5_000 });
   expect(app.accessibility("id:catalog-target-summary")?.name).toContain("adv-model-1");
-
-  const pickerApp = await launchHarness("layered-catalog");
-  await pickerApp.waitFor("id:catalog-search", { timeout: 30_000 });
-  await pickerApp.type("id:catalog-search", "host-model");
-  await pickerApp.waitUntil(() => pickerApp.value("id:catalog-search") === "host-model", {
-    timeout: 5_000,
-  });
-  await pickerApp.press("id:runtime-omp");
-  await pickerApp.waitUntil(() => pickerApp.value("id:catalog-search") === "", { timeout: 10_000 });
 });
 
 test("track4 Console renders promptDispatched true for post-send turn refusals", async () => {

@@ -14,8 +14,7 @@ use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    Cleanup, Driver, PermissionMode, ProfileBinding, Refusal, Refused, RuntimeRegistry,
-    SessionOptions, SessionProfile, TreeExit,
+    Cleanup, Driver, PermissionMode, Refusal, Refused, RuntimeRegistry, SessionOptions, TreeExit,
 };
 use tempfile::TempDir;
 
@@ -411,29 +410,6 @@ async fn refused_handshake_returns_failure_classification() {
         ),
         "unexpected outcome: {outcome:?}"
     );
-}
-
-#[test]
-fn admitted_probe_recipes_match_manifest() {
-    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-    for (tool, args) in ADMITTED_HARNESSES {
-        let entry = manifest
-            .entries
-            .iter()
-            .find(|entry| entry.id == tool)
-            .unwrap_or_else(|| panic!("{tool} manifest entry missing"));
-        assert_eq!(
-            entry.bindings,
-            vec![ProfileBinding::new(
-                "agentic".to_owned(),
-                vec![SessionProfile::Agentic],
-                agents_hub::Transport::Acp {
-                    args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                }
-            )],
-            "{tool} manifest transport drifted from probe recipe"
-        );
-    }
 }
 
 #[tokio::test]

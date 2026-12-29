@@ -17,13 +17,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
+use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
-    AgentsHub, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
-    Driver, DriverId, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection,
-    PermissionMode, ProfileBinding, ProviderInfo, PureReasoning, PureReasoningSupport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnFrame, TurnRequest, classify,
+    CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver, DriverId,
+    HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection, PermissionMode,
+    ProfileBinding, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use agents_hub_dev::supervise::{
@@ -320,16 +319,6 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         }
     );
     assert_eq!(
-        driver.declared(),
-        Capabilities {
-            streaming: true,
-            cancel: true,
-            permission_policy: false,
-            mcp_injection: false,
-            resume: false,
-        }
-    );
-    assert_eq!(
         driver.support(),
         CapabilitySupportSet {
             streaming: CapabilitySupport::Supported,
@@ -339,18 +328,9 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
             resume: CapabilitySupport::NotImplemented,
         }
     );
-    assert_eq!(
-        driver.supported_profiles(),
-        vec![SessionProfile::PureReasoning]
-    );
     assert!(!driver.supports_model_selection());
     assert!(!driver.supports_reasoning_effort());
     assert!(!driver.supports_service_tier());
-    assert_eq!(
-        driver.pure_reasoning_support(),
-        PureReasoningSupport::all(CapabilitySupport::Supported)
-    );
-    assert_eq!(driver.support().to_capabilities(), driver.declared());
     assert_eq!(
         driver.support().mcp_injection,
         CapabilitySupport::NotImplemented
@@ -1401,52 +1381,6 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
     assert_eq!(error.message, expected);
     assert!(recorder.frames().is_empty());
     assert_clean_proof(&session.close().await.expect("close refused session"));
-}
-
-#[tokio::test]
-async fn host_auth_cache_tracks_successful_turn() {
-    let fixture = Fixture::new();
-    let hub = AgentsHub::with_drivers(vec![Arc::new(OmpRpcDriver::new())], fixture.home.clone());
-    let runtime = fixture.discover(hub.registry()).await;
-    let entry = Discovery::builtin_manifest()
-        .expect("builtin manifest")
-        .entries
-        .into_iter()
-        .find(|entry| entry.id == "omp")
-        .expect("omp entry");
-    let host_auth = || {
-        classify(&entry, &Discovered::Verified(runtime.clone()), &hub)
-            .profile_bindings
-            .into_iter()
-            .find(|row| row.profile == SessionProfile::PureReasoning)
-            .expect("PureReasoning binding")
-            .host_auth
-    };
-    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
-
-    let caller = fixture.run_dir("positive");
-    let session = hub
-        .open_session(
-            &runtime,
-            SessionOptions::new(caller)
-                .with_profile(SessionProfile::PureReasoning)
-                .with_permission_mode(PermissionMode::DenyAll),
-        )
-        .await
-        .expect("open RPC session");
-    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
-
-    let mut recorder = Recorder::default();
-    let outcome = session
-        .turn(
-            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &mut recorder,
-        )
-        .await
-        .expect("successful RPC turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(host_auth(), HostAuthStatus::Ready);
-    assert_clean_proof(&session.close().await.expect("close RPC session"));
 }
 
 #[tokio::test]

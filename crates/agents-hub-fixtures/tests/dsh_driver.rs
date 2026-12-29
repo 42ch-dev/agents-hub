@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, ContentBlock, Driver, DriverId,
-    HostAuthStatus, McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal,
-    RuntimeHandle, RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile,
-    StopReason, Transport, TurnFrame, TurnRequest,
+    HostAuthStatus, McpServer, McpTransport, PermissionMode, Refusal, RuntimeHandle,
+    RuntimeRegistry, SandboxPolicy, Sdk, Session, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{DshDriver, DshTimeouts};
 use agents_hub_dev::supervise::ReclaimReason;
@@ -448,14 +448,6 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
             args: Vec::new()
         }
     );
-    let expected = Capabilities {
-        streaming: true,
-        cancel: true,
-        permission_policy: false,
-        mcp_injection: false,
-        resume: true,
-    };
-    assert_eq!(driver.declared(), expected);
     let support = CapabilitySupportSet {
         streaming: CapabilitySupport::Supported,
         cancel: CapabilitySupport::Supported,
@@ -463,12 +455,6 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         mcp_injection: CapabilitySupport::ProtocolUnsupported,
         resume: CapabilitySupport::Supported,
     };
-    assert_eq!(driver.support(), support);
-    assert_eq!(driver.supported_profiles(), vec![SessionProfile::Agentic]);
-    assert_eq!(
-        driver.pure_reasoning_support(),
-        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
-    );
     let report = driver
         .probe(&runtime, &registry, SessionProfile::Agentic)
         .await

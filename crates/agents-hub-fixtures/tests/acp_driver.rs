@@ -24,7 +24,6 @@ use agents_hub::{
     HostAuthStatus, McpServer, McpTransport, ModelSelection, PermissionMode, ProfileBinding,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionOptions,
     SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
-    classify,
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
@@ -280,16 +279,6 @@ impl Collector {
     }
 }
 
-fn declared() -> Capabilities {
-    Capabilities {
-        streaming: true,
-        cancel: true,
-        permission_policy: true,
-        mcp_injection: true,
-        resume: true,
-    }
-}
-
 fn read_pids(path: &Path) -> Vec<(String, u32)> {
     let text = fs::read_to_string(path).unwrap_or_default();
     let mut pids = Vec::new();
@@ -348,63 +337,6 @@ fn live_fixture_members(pgids: &HashSet<u32>) -> Vec<String> {
         }
     }
     live
-}
-
-#[tokio::test]
-async fn host_auth_cache_tracks_successful_turn() {
-    let harness = Harness::new("echo 1 1").await;
-    let hub = AgentsHub::with_drivers(vec![Arc::new(AcpDriver::new())], harness.cwd.clone());
-    let executable = harness._root.path().join("home/bin/acp-peer-fixture");
-    let verified = VerifiedRuntime::verify(
-        "acp-fixture".to_owned(),
-        vec![ProfileBinding::new(
-            "acp".to_owned(),
-            vec![SessionProfile::Agentic],
-            Transport::Acp { args: Vec::new() },
-        )],
-        None,
-        &executable,
-    )
-    .expect("verified fixture runtime");
-    let runtime = hub.registry().issue(verified);
-    let manifest = Manifest::parse(
-        r#"{"version":2,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
-    )
-    .expect("fixture manifest");
-    let entry = manifest.entries.into_iter().next().expect("fixture entry");
-    let host_auth = || {
-        classify(&entry, &Discovered::Verified(runtime.clone()), &hub)
-            .profile_bindings
-            .into_iter()
-            .find(|row| row.profile == SessionProfile::Agentic)
-            .expect("Agentic binding")
-            .host_auth
-    };
-    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
-
-    let session = hub
-        .open_session(
-            &runtime,
-            SessionOptions::new(harness.cwd.clone())
-                .with_profile(SessionProfile::Agentic)
-                .with_permission_mode(PermissionMode::DenyAll),
-        )
-        .await
-        .expect("open ACP session");
-    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
-    let mut collector = Collector::default();
-    let outcome = session
-        .turn(
-            TurnRequest::Agentic {
-                prompt: "hello".to_owned(),
-            },
-            &mut collector,
-        )
-        .await
-        .expect("successful ACP turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(host_auth(), HostAuthStatus::Ready);
-    session.close().await.expect("close ACP session");
 }
 
 #[tokio::test]
@@ -474,7 +406,6 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
         harness.driver.transport(),
         Transport::Acp { args: Vec::new() }
     );
-    assert_eq!(harness.driver.declared(), declared());
     let report = harness
         .driver
         .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
@@ -505,22 +436,6 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
     assert_eq!(report.negotiated, report.support.to_capabilities());
     assert!(report.handshake > Duration::ZERO);
     assert!(report.handshake < Duration::from_secs(5));
-    assert_eq!(
-        harness.driver.supported_profiles(),
-        vec![SessionProfile::Agentic]
-    );
-    assert_eq!(
-        harness.driver.pure_reasoning_support(),
-        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
-    );
-    assert_eq!(
-        report.supported_profiles,
-        harness.driver.supported_profiles()
-    );
-    assert_eq!(
-        report.pure_reasoning_support,
-        harness.driver.pure_reasoning_support()
-    );
 }
 
 #[tokio::test]

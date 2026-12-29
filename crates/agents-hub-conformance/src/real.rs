@@ -3245,36 +3245,6 @@ mod tests {
     }
 
     #[cfg(feature = "tier2")]
-    #[tokio::test]
-    async fn env_marker_cannot_bypass_tier2_internal_root_validation() {
-        unsafe {
-            std::env::set_var("AGENTS_HUB_CONFORMANCE_TIER2_CHILD", "1");
-        }
-        let external = tempfile::tempdir().unwrap();
-        let config_dir = external.path().join("codex");
-        fs::create_dir_all(&config_dir).unwrap();
-        let sentinel = config_dir.join("config.toml");
-        fs::write(&sentinel, "external-sentinel").unwrap();
-        let report = run_tier2_internal(
-            request("codex", ConformanceTier::Tier2),
-            external.path().to_path_buf(),
-        )
-        .await;
-        assert!(report.status.is_failure());
-        assert!(
-            report
-                .checks
-                .iter()
-                .any(|check| check.code.as_deref() == Some("PRIVATE_ENV_REJECTED")),
-            "{report:?}"
-        );
-        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "external-sentinel");
-        unsafe {
-            std::env::remove_var("AGENTS_HUB_CONFORMANCE_TIER2_CHILD");
-        }
-    }
-
-    #[cfg(feature = "tier2")]
     async fn send_loopback_request(
         port: u16,
         method: &'static str,

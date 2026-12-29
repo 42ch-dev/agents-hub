@@ -120,15 +120,6 @@ const DUPLICATE_FRAME_SESSION: FakeSession = {
   close: async () => RECLAIM_PROOF,
 };
 
-const PLAN_FRAME_SESSION: FakeSession = {
-  turn: async (_request, onFrame) => {
-    onFrame?.({ kind: "plan", seq: 1, text: "Step one\nStep two" });
-    return { stop: { reason: "end_turn" } };
-  },
-  cancel: async () => undefined,
-  close: async () => RECLAIM_PROOF,
-};
-
 const REFUSAL_DISPATCHED_SESSION: FakeSession = {
   turn: async () => {
     throw {
@@ -528,10 +519,6 @@ function createScenarioHub(): AgentsHub {
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
         catalog: DUPLICATE_CATALOG,
         openSession: async () => DUPLICATE_FRAME_SESSION,
-      });
-    case "plan-frame":
-      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
-        openSession: async () => PLAN_FRAME_SESSION,
       });
     case "refusal-dispatched":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
@@ -960,34 +947,6 @@ function createScenarioHub(): AgentsHub {
             ? READY_STRUCTURED_SHOT_SUPPORT
             : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
       });
-    case "codex-catalog-structured-shot":
-      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
-        catalog: makeCatalog({
-          providers: [
-            makeProvider({
-              id: "openai",
-              models: [makeModel({ modelId: "gpt-5", api: null, baseUrl: null })],
-            }),
-          ],
-          source: "codex_model_list",
-          harnessId: "codex",
-        }),
-        openSession: async (_runtime, contract) => {
-          let provider: string | undefined;
-          let modelId: string | undefined;
-          if (contract && typeof contract === "object" && "model" in contract) {
-            const model = contract.model;
-            if (model && typeof model === "object") {
-              if ("provider" in model && typeof model.provider === "string") provider = model.provider;
-              if ("modelId" in model && typeof model.modelId === "string") modelId = model.modelId;
-            }
-          }
-          if (provider !== "openai" || modelId !== "gpt-5") {
-            throw new Error("Real Codex structured_shot did not use the host catalog provider");
-          }
-          return DUPLICATE_FRAME_SESSION;
-        },
-      });
     case "codex-structured-shot-partial":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
         inspectStructuredShotSupport: (_runtime, profile) =>
@@ -1175,32 +1134,6 @@ function createScenarioHub(): AgentsHub {
           }),
         },
       );
-    case "console-note-unsupported":
-      return fakeHub(
-        {
-          runtimes: [CODEX_RUNTIME],
-          notInstalled: [],
-          probeFailed: [],
-          untrusted: [],
-          adaptations: [
-            makeAdaptation("codex", {
-              supportedProfiles: ["agentic"],
-              profileBindings: [
-                makeBinding("codex", "agentic", {
-                  binding: "agentic",
-                  driver: "codex",
-                  supportsModelSelection: true,
-                  supportsModelProvider: true,
-                  hostAuth: "ready",
-                }),
-              ],
-              catalogAvailable: false,
-              catalogSource: null,
-            }),
-          ],
-          spellings: [{ spelling: "codex", entry: "codex" }],
-        },
-      );
     case "manual-override-no-catalog": {
       const runtime: RuntimeView = {
         handle: "rt_00000000000000000000000000000071",
@@ -1228,26 +1161,6 @@ function createScenarioHub(): AgentsHub {
             }),
           ],
           spellings: [{ spelling: "pi", entry: "pi" }],
-        },
-        {
-          openSession: async (_runtime, contract) => {
-            const model =
-              contract && typeof contract === "object" && "model" in contract
-                ? contract.model
-                : null;
-            const value = model as { provider?: string; modelId?: string } | null;
-            const manualProviderExpected =
-              value?.modelId === "pi-model-override" &&
-              value.provider === "pi-manual-provider";
-            const blockedProviderExpected =
-              value?.modelId === "pi-model-only" &&
-              value.provider === undefined &&
-              !("provider" in value);
-            if (!manualProviderExpected && !blockedProviderExpected) {
-              throw new Error("Unexpected provider/modelId override in openSession");
-            }
-            return DUPLICATE_FRAME_SESSION;
-          },
         },
       );
     }

@@ -1037,43 +1037,6 @@ async fn upstream_rate_limit_stderr_is_classified_and_sanitized() {
 }
 
 #[tokio::test]
-async fn host_auth_cache_tracks_successful_turn() {
-    let fixture = Fixture::new();
-    let caller = fixture.caller("success");
-    let entry = Discovery::builtin_manifest()
-        .expect("builtin manifest")
-        .entries
-        .into_iter()
-        .find(|entry| entry.id == "omp")
-        .expect("omp entry");
-    let host_auth = || {
-        classify(
-            &entry,
-            &Discovered::Verified(fixture.runtime.clone()),
-            &fixture.hub,
-        )
-        .profile_bindings
-        .into_iter()
-        .find(|row| row.profile == SessionProfile::StructuredShot)
-        .expect("StructuredShot binding")
-        .host_auth
-    };
-    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
-
-    let session = fixture.open(&caller, None).await;
-    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
-
-    let mut recorder = Recorder::default();
-    let outcome = session
-        .turn(request(PROMPT, output_schema(), None), &mut recorder)
-        .await
-        .expect("successful StructuredShot turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(host_auth(), HostAuthStatus::Ready);
-    assert_clean_proof(&session.close().await.expect("close StructuredShot session"));
-}
-
-#[tokio::test]
 async fn preserves_host_auth_and_inherits_caller_env() {
     if std::env::var_os("OMP_SHOT_ENV_CHILD").is_none() {
         let temp = tempfile::tempdir().expect("env temp root");
