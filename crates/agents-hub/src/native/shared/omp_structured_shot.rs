@@ -366,8 +366,12 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
         if matches!(error.code, Refusal::ProtocolError | Refusal::ProbeFailed)
             && summary.as_deref() == Some("auth_error")
         {
-            return host_auth_unavailable(DriverId::OmpStructuredShot)
+            let auth = host_auth_unavailable(DriverId::OmpStructuredShot)
                 .with_prompt_dispatched(error.prompt_dispatched);
+            return match error.protocol_code() {
+                Some(code) => auth.with_protocol_code(code),
+                None => auth,
+            };
         }
         if error.code == Refusal::ProtocolError
             && let Some(marker) = summary.as_deref().and_then(|reason| match reason {
@@ -900,9 +904,7 @@ impl Driver for OmpStructuredShotDriver {
                 if code == Some(0) {
                     Ok(())
                 } else {
-                    Err(refused(Refusal::ProbeFailed, "omp headless probe failed")
-                        .with_stage(FailureStage::Startup)
-                        .with_exit_code(code.unwrap_or(-1)))
+                    Err(probe_exit_refusal(code))
                 }
             });
         let proof = tree
@@ -1024,6 +1026,15 @@ impl Driver for OmpStructuredShotDriver {
             #[cfg(test)]
             reclaim_proof_override: None,
         }) as Box<dyn Session>)
+    }
+}
+
+fn probe_exit_refusal(code: Option<i32>) -> Refused {
+    let refusal = refused(Refusal::ProbeFailed, "omp headless probe failed")
+        .with_stage(FailureStage::Startup);
+    match code {
+        Some(exit_code) => refusal.with_exit_code(exit_code),
+        None => refusal,
     }
 }
 
@@ -1469,6 +1480,7 @@ impl Session for OmpStructuredShotSession {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::VerifiedRuntime;
     use crate::hub::BoundedSession;
     use std::error::Error;
     use std::os::unix::fs::PermissionsExt;
@@ -2630,6 +2642,35 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     }
 
     #[tokio::test]
+    async fn probe_signal_exit_reports_no_exit_code() {
+        let root = tempfile::tempdir().expect("fixture root");
+        write_executable(root.path(), "#!/bin/sh\nkill -TERM $$\n");
+        let verified = VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "structured_shot".to_owned(),
+                profiles: vec![SessionProfile::StructuredShot],
+                transport: Transport::Headless {
+                    protocol: PROTOCOL.to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &root.path().join("omp"),
+        )
+        .expect("verify omp fixture");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let error = OmpStructuredShotDriver::new()
+            .probe(&runtime, &registry, SessionProfile::StructuredShot)
+            .await
+            .expect_err("signal exit must refuse probe");
+        assert_eq!(error.code, Refusal::ProbeFailed);
+        assert_eq!(error.stage(), Some(crate::FailureStage::Startup));
+        assert_eq!(error.exit_code(), None);
+    }
+
+    #[tokio::test]
     async fn run_turn_protocol_error_with_auth_stderr_maps_to_sanitized_host_auth() {
         let script = protocol_script(
             "cat >/dev/null\nprintf '%s\\n' '401 Unauthorized: API_KEY=sentinel-structured-shot-key /private/path' >&2\nexit 1\n",
@@ -3088,5 +3129,20 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let cancelled = super::refused(Refusal::InvalidInput, "fixture")
             .with_stage(crate::FailureStage::Cancel);
         assert_eq!(cancelled.stage(), Some(crate::FailureStage::Cancel));
+        let unobserved = super::probe_exit_refusal(None);
+        assert_eq!(unobserved.code, Refusal::ProbeFailed);
+        assert_eq!(unobserved.stage(), Some(crate::FailureStage::Startup));
+        assert_eq!(unobserved.exit_code(), None);
+        let observed = super::probe_exit_refusal(Some(3));
+        assert_eq!(observed.exit_code(), Some(3));
+
+        let mut auth_stderr = StderrTail::default();
+        auth_stderr.push(b"401 Unauthorized: API_KEY=secret\n");
+        let auth = super::append_stderr_diagnostic(
+            super::refused(Refusal::ProtocolError, "primary").with_protocol_code(-32092),
+            &auth_stderr,
+        );
+        assert_eq!(auth.code, Refusal::HostAuthUnavailable);
+        assert_eq!(auth.protocol_code(), Some(-32092));
     }
 }

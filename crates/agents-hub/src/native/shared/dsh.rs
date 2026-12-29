@@ -121,13 +121,23 @@ fn is_auth_failure(text: &str) -> bool {
 }
 
 fn sdk_error(error: DshError) -> Refused {
+    let protocol_code = match &error {
+        DshError::JsonRpc {
+            code: Some(code), ..
+        } => Some(*code),
+        _ => None,
+    };
     let auth_failure = match &error {
         DshError::JsonRpc { message, .. } => is_auth_failure(message),
         DshError::TransportClosed(message) => is_auth_failure(message),
         _ => false,
     };
     if auth_failure {
-        return host_auth_unavailable(DriverId::Dsh);
+        let auth = host_auth_unavailable(DriverId::Dsh);
+        return match protocol_code {
+            Some(code) => auth.with_protocol_code(code),
+            None => auth,
+        };
     }
     let refusal = match &error {
         DshError::RequestTimeout { .. } => Refused {
@@ -158,13 +168,9 @@ fn sdk_error(error: DshError) -> Refused {
             prompt_dispatched: false,
         },
     };
-    if let DshError::JsonRpc {
-        code: Some(code), ..
-    } = &error
-    {
-        refusal.with_protocol_code(*code)
-    } else {
-        refusal
+    match protocol_code {
+        Some(code) => refusal.with_protocol_code(code),
+        None => refusal,
     }
 }
 
@@ -658,22 +664,26 @@ async fn dump_dsh_default_model_with_budget(
         .with_stage(FailureStage::Startup)
     })?;
     if !status.success() {
-        let exit_code = status.code().unwrap_or(-1);
+        let exit_code = status.code();
         let auth_failure = {
             let tail = stderr_tail
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             stderr_is_auth_failure(&tail)
         };
-        if auth_failure {
-            return Err(host_auth_unavailable(DriverId::Dsh).with_exit_code(exit_code));
+        let mut error = if auth_failure {
+            host_auth_unavailable(DriverId::Dsh)
+        } else {
+            refused(
+                Refusal::ProbeFailed,
+                "DSH default model discovery exited with failure",
+            )
+            .with_stage(FailureStage::Startup)
+        };
+        if let Some(code) = exit_code {
+            error = error.with_exit_code(code);
         }
-        return Err(refused(
-            Refusal::ProbeFailed,
-            "DSH default model discovery exited with failure",
-        )
-        .with_stage(FailureStage::Startup)
-        .with_exit_code(exit_code));
+        return Err(error);
     }
     let yaml = std::str::from_utf8(&bytes).map_err(|_| {
         refused(
@@ -777,11 +787,7 @@ impl Client {
                         break;
                     }
                     Err(error) => {
-                        let _ = tx
-                            .send(Incoming::Failed(
-                                sdk_error(error).with_default_stage(FailureStage::Stream),
-                            ))
-                            .await;
+                        let _ = tx.send(Incoming::Failed(sdk_error(error))).await;
                         break;
                     }
                 }
@@ -827,9 +833,14 @@ impl Client {
             stderr_is_auth_failure(&tail)
         };
         if auth_failure {
-            host_auth_unavailable(DriverId::Dsh).with_prompt_dispatched(error.prompt_dispatched)
+            let auth = host_auth_unavailable(DriverId::Dsh)
+                .with_prompt_dispatched(error.prompt_dispatched);
+            match error.protocol_code() {
+                Some(code) => auth.with_protocol_code(code),
+                None => auth,
+            }
         } else {
-            error.with_default_stage(FailureStage::Stream)
+            error
         }
     }
 
@@ -850,9 +861,7 @@ impl Client {
             ),
         )
         .await
-        .map_err(|_| {
-            refused(Refusal::Timeout, "DSH write deadline elapsed").with_stage(FailureStage::Stream)
-        })?
+        .map_err(|_| refused(Refusal::Timeout, "DSH write deadline elapsed"))?
         .map_err(sdk_error)?;
         Ok(id)
     }
@@ -862,6 +871,7 @@ impl Client {
         method: &str,
         params: Value,
         capture_notifications: bool,
+        stage: FailureStage,
     ) -> Result<Value, Refused> {
         let timeout = if method == "initialize" {
             self.timeouts
@@ -873,7 +883,9 @@ impl Client {
         let deadline = Instant::now() + timeout;
         let id = match self.write(method, params, deadline).await {
             Ok(id) => id,
-            Err(error) => return Err(self.classify_error(error).await),
+            Err(error) => {
+                return Err(self.classify_error(error).await.with_default_stage(stage));
+            }
         };
         match tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
@@ -882,9 +894,10 @@ impl Client {
         .await
         {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(self.classify_error(error).await),
-            Err(_) => Err(refused(Refusal::Timeout, "DSH request deadline elapsed")
-                .with_stage(FailureStage::Stream)),
+            Ok(Err(error)) => Err(self.classify_error(error).await.with_default_stage(stage)),
+            Err(_) => {
+                Err(refused(Refusal::Timeout, "DSH request deadline elapsed").with_stage(stage))
+            }
         }
     }
 
@@ -947,8 +960,7 @@ impl Client {
                         }
                     }
                     Some(Incoming::Closed) | None => {
-                        return Err(protocol_error("DSH transport closed")
-                            .with_stage(FailureStage::Stream));
+                        return Err(protocol_error("DSH transport closed"));
                     }
                     Some(Incoming::Failed(error)) => return Err(error),
                 }
@@ -969,6 +981,7 @@ impl Client {
                 "initialize",
                 serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?,
                 false,
+                FailureStage::Initialize,
             )
             .await?;
         let result: InitializeResult = serde_json::from_value(value)
@@ -989,6 +1002,7 @@ impl Client {
             "session/resume",
             serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?,
             false,
+            FailureStage::SessionNew,
         )
         .await?;
         Ok(())
@@ -1038,7 +1052,11 @@ fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
         deepseek_harness_sdk::JsonRpcResponseOutcome::Success { result } => Ok(result),
         deepseek_harness_sdk::JsonRpcResponseOutcome::Error { error } => {
             if is_auth_failure(&error.message) {
-                return Err(host_auth_unavailable(DriverId::Dsh));
+                let auth = host_auth_unavailable(DriverId::Dsh);
+                return Err(match error.code {
+                    Some(code) => auth.with_protocol_code(code),
+                    None => auth,
+                });
             }
             if error.code == Some(-32603)
                 && error.message == "no adapter registered for provider \"loopback\""
@@ -1663,7 +1681,7 @@ async fn deliver_steers(
             let params =
                 serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?;
             let value = client
-                .request("session/prompt", params, true)
+                .request("session/prompt", params, true, FailureStage::PromptDispatch)
                 .await
                 .map_err(prompt_dispatch_stage)?;
             let receipt: SessionPromptResult = serde_json::from_value(value)
@@ -1696,7 +1714,7 @@ async fn run_turn(
         .map_err(|error| prompt_dispatch_stage(sdk_error(DshError::Json(error))))?;
     dispatched.store(true, Ordering::Release);
     let value = client
-        .request("session/prompt", params, true)
+        .request("session/prompt", params, true, FailureStage::PromptDispatch)
         .await
         .map_err(|error| prompt_dispatch_stage(error.with_prompt_dispatched(true)))?;
     let result = async {
@@ -3353,6 +3371,97 @@ for line in sys.stdin:
         assert_eq!(error.code, Refusal::ProtocolError);
         assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
         assert_eq!(error.protocol_code(), Some(-32043));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_failures_carry_operation_stages_and_protocol_codes() {
+        let (mut client, tx, _child) = notification_test_client(4).await;
+        tx.send(Incoming::Frame(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32041, "message": "initialize rejected"}
+        })))
+        .await
+        .expect("send initialize error");
+        let error = client
+            .initialize(Path::new("/"))
+            .await
+            .expect_err("initialize error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::Initialize));
+        assert_eq!(error.protocol_code(), Some(-32041));
+
+        let (mut client, _tx, _child) = notification_test_client(4).await;
+        client.timeouts.initialize_timeout = Some(Duration::from_millis(30));
+        let error = client
+            .initialize(Path::new("/"))
+            .await
+            .expect_err("initialize timeout must refuse");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert_eq!(error.stage(), Some(FailureStage::Initialize));
+
+        let (mut client, _tx, _child) = notification_test_client(4).await;
+        client.timeouts.request_timeout = Some(Duration::from_millis(30));
+        let error = client
+            .resume_session()
+            .await
+            .expect_err("resume timeout must refuse");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auth_reclassification_preserves_protocol_code() {
+        let error = super::sdk_error(DshError::JsonRpc {
+            code: Some(-32042),
+            message: "401 Unauthorized: API_KEY=secret".to_owned(),
+            data: None,
+        });
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(error.protocol_code(), Some(-32042));
+        assert_eq!(error.stage(), Some(FailureStage::AuthCheck));
+        assert!(!error.message.contains("secret"));
+
+        let response = JsonRpcResponse {
+            id: JsonRpcId::Number(1),
+            outcome: deepseek_harness_sdk::JsonRpcResponseOutcome::Error {
+                error: deepseek_harness_sdk::JsonRpcErrorBody {
+                    code: Some(-32043),
+                    message: "Unauthorized".to_owned(),
+                    data: None,
+                },
+            },
+        };
+        let error = response_value(response).expect_err("auth response must refuse");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(error.protocol_code(), Some(-32043));
+
+        let (mut client, _tx, _child) = notification_test_client(4).await;
+        client
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(b"401 Unauthorized: API_KEY=secret\n");
+        let error = client
+            .classify_error(protocol_error("failed").with_protocol_code(-32044))
+            .await;
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(error.protocol_code(), Some(-32044));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signal_exit_leaves_exit_code_unobserved() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(dir.path(), "dsh-signal-exit", "#!/bin/sh\nkill -TERM $$\n");
+        let error = dump_dsh_default_model_with_budget(&verified, Duration::from_secs(1))
+            .await
+            .expect_err("signal exit must refuse");
+        assert_eq!(error.code, Refusal::ProbeFailed);
+        assert_eq!(error.stage(), Some(FailureStage::Startup));
+        assert_eq!(error.exit_code(), None);
     }
 
     #[test]

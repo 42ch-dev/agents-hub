@@ -200,13 +200,17 @@ fn is_unauthorized_error(error: &codex_codes::Error) -> bool {
 }
 
 fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
-    if is_unauthorized_error(&error) {
-        return host_auth_unavailable();
-    }
     let protocol_code = match &error {
         codex_codes::Error::JsonRpc { code, .. } => Some(*code),
         _ => None,
     };
+    if is_unauthorized_error(&error) {
+        let auth = host_auth_unavailable();
+        return match protocol_code {
+            Some(code) => auth.with_protocol_code(code),
+            None => auth,
+        };
+    }
     let exit_code = match &error {
         codex_codes::Error::ProcessFailed(code, _) => Some(*code),
         _ => None,
@@ -2633,13 +2637,17 @@ fn error_notification_refusal(error: &codex_codes::ErrorNotification) -> Option<
 }
 
 pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
-    if is_unauthorized_error(&error) {
-        return host_auth_unavailable();
-    }
     let protocol_code = match &error {
         codex_codes::Error::JsonRpc { code, .. } => Some(*code),
         _ => None,
     };
+    if is_unauthorized_error(&error) {
+        let auth = host_auth_unavailable();
+        return match protocol_code {
+            Some(code) => auth.with_protocol_code(code),
+            None => auth,
+        };
+    }
     let exit_code = match &error {
         codex_codes::Error::ProcessFailed(code, _) => Some(*code),
         _ => None,
@@ -3852,5 +3860,16 @@ mod tests {
             data: Some(serde_json::json!({"codexErrorInfo": "unauthorized"})),
         });
         assert_eq!(auth.stage(), Some(crate::FailureStage::AuthCheck));
+        assert_eq!(auth.protocol_code(), Some(-32603));
+        let thread_auth = super::thread_error(
+            "thread/start",
+            codex_codes::Error::JsonRpc {
+                code: -32091,
+                message: "not logged in".to_owned(),
+                data: Some(serde_json::json!({"codexErrorInfo": "unauthorized"})),
+            },
+        );
+        assert_eq!(thread_auth.code, Refusal::HostAuthUnavailable);
+        assert_eq!(thread_auth.protocol_code(), Some(-32091));
     }
 }

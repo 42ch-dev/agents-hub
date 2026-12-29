@@ -501,7 +501,11 @@ const MISSING_DEFAULT_MODEL_MESSAGE: &str =
 
 fn map_catalog_error(error: Refused, pre_ready: bool, stderr: &StderrTail) -> Refused {
     let mapped = if error.code == Refusal::ProtocolError && stderr.is_auth_failure() {
-        host_auth_unavailable(DriverId::OmpRpc)
+        let auth = host_auth_unavailable(DriverId::OmpRpc);
+        match error.protocol_code() {
+            Some(code) => auth.with_protocol_code(code),
+            None => auth,
+        }
     } else if pre_ready
         && error.code == Refusal::ProtocolError
         && stderr.contains_missing_default_model()
@@ -2982,11 +2986,13 @@ mod tests {
         let mut auth = super::StderrTail::default();
         auth.push(b"401 Unauthorized: API_KEY=secret /private/path\n");
         let error = super::map_catalog_error(
-            super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout"),
+            super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout")
+                .with_protocol_code(-32089),
             true,
             &auth,
         );
         assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(error.protocol_code(), Some(-32089));
         assert_eq!(
             error.message,
             "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"

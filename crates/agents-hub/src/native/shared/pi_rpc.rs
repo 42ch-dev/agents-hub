@@ -828,8 +828,12 @@ impl Process {
             stderr_is_auth_failure(&tail)
         };
         if auth_failure {
-            return host_auth_unavailable(DriverId::PiRpc)
+            let auth = host_auth_unavailable(DriverId::PiRpc)
                 .with_prompt_dispatched(error.prompt_dispatched);
+            return match error.protocol_code() {
+                Some(code) => auth.with_protocol_code(code),
+                None => auth,
+            };
         }
         error
     }
@@ -1603,7 +1607,8 @@ impl PiRpcSession {
         let id = self.next_id("models");
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
-            return Err(protocol_error("pi RPC process is not running"));
+            return Err(protocol_error("pi RPC process is not running")
+                .with_default_stage(FailureStage::Catalog));
         };
         let data = request(
             &self.stdin,
@@ -1613,8 +1618,10 @@ impl PiRpcSession {
             Map::new(),
             self.timeouts.command,
         )
-        .await?;
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         parse_available_models(&data)
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     /// Queries the session's available models via `get_available_models` and
@@ -1748,7 +1755,8 @@ impl PiRpcSession {
         );
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
-            return Err(protocol_error("pi RPC process is not running"));
+            return Err(protocol_error("pi RPC process is not running")
+                .with_default_stage(FailureStage::SessionNew));
         };
         let data = request(
             &self.stdin,
@@ -1758,7 +1766,8 @@ impl PiRpcSession {
             extra,
             self.timeouts.command,
         )
-        .await?;
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
             return Err(
                 refused(Refusal::Cancelled, "pi RPC switch_session was cancelled")
@@ -2909,50 +2918,133 @@ done
         assert_clean_proof(&proof);
     }
     #[cfg(unix)]
-    #[tokio::test]
-    async fn send_prompt_and_steer_errors_carry_dispatch_or_stream_stage() {
+    async fn scripted_process(
+        frames: Vec<serde_json::Value>,
+    ) -> (
+        tokio::process::Child,
+        AsyncMutex<Option<ChildStdin>>,
+        Process,
+    ) {
         use std::process::Stdio;
 
+        let mut child = tokio::process::Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("cat fixture");
+        let stdin = AsyncMutex::new(Some(child.stdin.take().expect("cat stdin")));
+        let (sender, receiver) = mpsc::channel(8);
+        for frame in frames {
+            sender
+                .send(FrameEvent::Frame(
+                    frame.as_object().expect("frame object").clone(),
+                ))
+                .await
+                .expect("preload frame");
+        }
+        let process = Process {
+            tree: None,
+            frames: receiver,
+            reader: tokio::spawn(async {}),
+            stderr: Arc::new(StdMutex::new(StderrTail::default())),
+            stderr_task: None,
+            stdout_eof: Arc::new(AtomicBool::new(true)),
+        };
+        (child, stdin, process)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn available_models_and_switch_session_failures_carry_real_stages() {
+        let (child, stdin, process) = scripted_process(vec![serde_json::json!({
+            "type": "error",
+            "code": -32077,
+            "message": "models failed"
+        })])
+        .await;
+        let session = test_session();
+        *session.stdin.lock().await = stdin.lock().await.take();
+        *session.process.lock().await = Some(process);
+        let error = session
+            .available_models()
+            .await
+            .expect_err("models error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        assert_eq!(error.protocol_code(), Some(-32077));
+        drop(child);
+
+        let (child, stdin, process) = scripted_process(vec![serde_json::json!({
+            "type": "error",
+            "code": -32078,
+            "message": "switch failed"
+        })])
+        .await;
+        let session = test_session();
+        *session.stdin.lock().await = stdin.lock().await.take();
+        *session.process.lock().await = Some(process);
+        let error = session
+            .switch_session("session-1")
+            .await
+            .expect_err("switch_session error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+        assert_eq!(error.protocol_code(), Some(-32078));
+        drop(child);
+
+        let session = test_session();
+        let error = session
+            .available_models()
+            .await
+            .expect_err("missing process must refuse models");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        let error = session
+            .switch_session("session-1")
+            .await
+            .expect_err("missing process must refuse switch");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auth_reclassification_preserves_protocol_code() {
+        let frame = serde_json::json!({
+            "type": "error",
+            "code": -32021,
+            "message": "No API key found for the selected model; run /login"
+        });
+        let auth = pi_error(
+            frame.as_object().expect("object"),
+            "pi RPC returned an error",
+        );
+        assert_eq!(auth.code, Refusal::HostAuthUnavailable);
+        assert_eq!(auth.protocol_code(), Some(-32021));
+
+        let (_child, _stdin, mut process) = scripted_process(Vec::new()).await;
+        process
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(b"401 Unauthorized: API_KEY=sentinel-pi-key\n");
+        let classified = process
+            .classify(protocol_error("peer failed").with_protocol_code(-32022))
+            .await;
+        assert_eq!(classified.code, Refusal::HostAuthUnavailable);
+        assert_eq!(classified.protocol_code(), Some(-32022));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_prompt_and_steer_errors_carry_dispatch_or_stream_stage() {
         struct NullSink;
         impl FrameSink for NullSink {
             fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
                 Ok(())
             }
-        }
-
-        async fn scripted_process(
-            frames: Vec<serde_json::Value>,
-        ) -> (
-            tokio::process::Child,
-            AsyncMutex<Option<ChildStdin>>,
-            Process,
-        ) {
-            let mut child = tokio::process::Command::new("/bin/cat")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .expect("cat fixture");
-            let stdin = AsyncMutex::new(Some(child.stdin.take().expect("cat stdin")));
-            let (sender, receiver) = mpsc::channel(8);
-            for frame in frames {
-                sender
-                    .send(FrameEvent::Frame(
-                        frame.as_object().expect("frame object").clone(),
-                    ))
-                    .await
-                    .expect("preload frame");
-            }
-            let process = Process {
-                tree: None,
-                frames: receiver,
-                reader: tokio::spawn(async {}),
-                stderr: Arc::new(StdMutex::new(StderrTail::default())),
-                stderr_task: None,
-                stdout_eof: Arc::new(AtomicBool::new(true)),
-            };
-            (child, stdin, process)
         }
 
         let (_child, stdin, mut process) = scripted_process(vec![serde_json::json!({
