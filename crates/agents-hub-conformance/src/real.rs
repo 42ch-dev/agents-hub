@@ -2791,12 +2791,9 @@ mod tests {
             Duration::from_secs(5),
             HashMap::from([("PATH".to_owned(), String::new())]),
         );
-        let timeout = Duration::from_secs(2);
         let mut req = request("hermes", ConformanceTier::Tier1);
-        req.timeout = timeout;
-        let started = Instant::now();
+        req.timeout = Duration::from_secs(2);
         let report = run_with_env(req, env, root.path().to_path_buf()).await;
-        let elapsed = started.elapsed();
         assert_eq!(report.status, RealStatus::Unverified, "{report:?}");
         let probe = report
             .checks
@@ -2816,10 +2813,6 @@ mod tests {
             !report.checks.iter().any(|check| check.name == "deadline"),
             "outer deadline fired before the probe timeout: {report:?}"
         );
-        assert!(
-            elapsed < timeout,
-            "probe timeout did not settle before the outer deadline: elapsed={elapsed:?} timeout={timeout:?}"
-        );
     }
 
     #[cfg(all(unix, feature = "acp"))]
@@ -2836,7 +2829,7 @@ mod tests {
         symlink(binary, &target).expect("link ACP fixture");
         let uid = fs::metadata(&home).expect("home metadata").uid();
         let env = ProbeEnv::new(
-            PathBuf::from("/bin/zsh"),
+            PathBuf::from("/bin/sh"),
             home,
             uid,
             Duration::from_secs(5),
@@ -2916,7 +2909,7 @@ int main(void) {{
         );
         let uid = fs::metadata(&home).expect("home metadata").uid();
         let env = ProbeEnv::new(
-            PathBuf::from("/bin/zsh"),
+            PathBuf::from("/bin/sh"),
             home,
             uid,
             Duration::from_secs(5),

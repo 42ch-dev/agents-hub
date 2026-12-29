@@ -1801,6 +1801,20 @@ fn reclaim_abort_for(error: &Refused) -> AbortObservation {
     }
 }
 
+/// An active close owns the reclaim cause: a timeout stays a timeout, any
+/// other interrupted turn failure records an operator-requested cancellation.
+fn turn_reclaim_observation(error: &Refused, closed: bool) -> (ReclaimReason, AbortObservation) {
+    if closed {
+        let reason = if error.code == Refusal::Timeout {
+            ReclaimReason::Timeout
+        } else {
+            ReclaimReason::Cancelled
+        };
+        return (reason, AbortObservation::Requested);
+    }
+    (reclaim_reason_for(error), reclaim_abort_for(error))
+}
+
 struct ReclaimState {
     proof: Option<ReclaimProof>,
     started: bool,
@@ -2247,12 +2261,7 @@ impl Session for OmpRpcSession {
             return Err(error);
         };
         let closed = self.closed.load(Ordering::Acquire);
-        let reason = reclaim_reason_for(&error);
-        let abort = if error.code == Refusal::Cancelled || closed {
-            AbortObservation::Requested
-        } else {
-            reclaim_abort_for(&error)
-        };
+        let (reason, abort) = turn_reclaim_observation(&error, closed);
         let proof = self.reclaim_and_cache(process, reason, abort).await;
         self.closed.store(true, Ordering::Release);
         let cancelled = error.code == Refusal::Cancelled;
@@ -3505,6 +3514,112 @@ mod tests {
             env: Vec::new(),
         };
         let proof = session.close().await.expect("active close");
+        assert_eq!(proof.reason, ReclaimReason::Cancelled);
+        assert_eq!(proof.abort, AbortObservation::Requested);
+        super::ensure_reclaimed(proof).expect("clean reclaim");
+    }
+
+    #[test]
+    fn closed_turn_failure_records_timeout_or_cancelled_reason_and_requested_abort() {
+        let timeout = super::refused(Refusal::Timeout, "omp RPC timed out");
+        assert_eq!(
+            super::turn_reclaim_observation(&timeout, true),
+            (ReclaimReason::Timeout, AbortObservation::Requested)
+        );
+        let interrupted = super::refused(Refusal::Cancelled, "omp RPC cancelled");
+        assert_eq!(
+            super::turn_reclaim_observation(&interrupted, true),
+            (ReclaimReason::Cancelled, AbortObservation::Requested)
+        );
+        let broken = super::refused(Refusal::ProtocolError, "omp RPC protocol broke");
+        assert_eq!(
+            super::turn_reclaim_observation(&broken, true),
+            (ReclaimReason::Cancelled, AbortObservation::Requested)
+        );
+        assert_eq!(
+            super::turn_reclaim_observation(&broken, false),
+            (ReclaimReason::Shutdown, AbortObservation::NotRequested)
+        );
+        assert_eq!(
+            super::turn_reclaim_observation(&timeout, false),
+            (ReclaimReason::Timeout, AbortObservation::Requested)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_interrupting_turn_records_cancelled_reason_and_requested_abort() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("fixture root");
+        let program = root.path().join("omp");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").expect("write fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture mode");
+        let program = std::fs::canonicalize(&program).expect("canonical fixture");
+        let verified = super::VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![crate::SessionProfile::PureReasoning],
+                transport: crate::Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &program,
+        )
+        .expect("verified fixture");
+        let consent = crate::Destination {
+            provider: "fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "https://fixture.invalid".to_owned(),
+        };
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, root.path(), &consent, &[], &[])
+                .await
+                .expect("spawn fixture");
+        let session = OmpRpcSession {
+            handle: SessionHandle::mint(),
+            capabilities: super::declared_capabilities(),
+            timeouts: super::Timeouts::default(),
+            runtime: crate::RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            cancel_complete: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            prompt_dispatched: AtomicBool::new(false),
+            cancel_notify: Arc::new(Notify::new()),
+            turning: Mutex::new(()),
+            process: Mutex::new(Some(process)),
+            reclaim: super::ReclaimShared::new(),
+            extra_args: Vec::new(),
+            env: Vec::new(),
+        };
+        let pure = crate::PureReasoning::new(
+            consent,
+            "close-during-turn".to_owned(),
+            json!({"type": "object"}),
+        )
+        .expect("pure request");
+        let mut sink = DiscardSink;
+        let turn = session.turn(crate::TurnRequest::PureReasoning(pure), &mut sink);
+        tokio::pin!(turn);
+        tokio::select! {
+            result = &mut turn => panic!("hanging turn must stay pending: {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+        let (turn_result, proof) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(&mut turn, session.close())
+        })
+        .await
+        .expect("turn and close must settle");
+        let proof = proof.expect("close proof");
+        let error = turn_result.expect_err("close must interrupt the turn");
+        assert_eq!(error.code, Refusal::Cancelled);
         assert_eq!(proof.reason, ReclaimReason::Cancelled);
         assert_eq!(proof.abort, AbortObservation::Requested);
         super::ensure_reclaimed(proof).expect("clean reclaim");

@@ -331,7 +331,7 @@ jobs:
       - name: Conformance no-default-features tests
         if: always() && !cancelled() && steps.build-tests.outcome == 'success' && matrix.leg == 'shard-1'
         env:
-          CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/agents-hub-test-diagnostics-conformance
+          CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/agents-hub-test-diagnostics-conformance-nodefault
         run: |
           set -euo pipefail
           bash tooling/ci/test-supervisor.sh cargo test --locked -p agents-hub-conformance --no-default-features --test conformance
