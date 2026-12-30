@@ -5,7 +5,9 @@
 
 use std::process::{Command, Output};
 
-use agents_hub::{AgentsHub, DiscoveryOptions, DoctorOptions, DoctorReport, RuntimeStatus};
+use agents_hub::DoctorReport;
+#[cfg(unix)]
+use agents_hub::{AgentsHub, DiscoveryOptions, DoctorOptions, RuntimeStatus};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_agents-hub")
