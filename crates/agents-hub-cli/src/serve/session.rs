@@ -73,9 +73,10 @@ impl Drop for BusyGuard<'_> {
 }
 
 fn parse_permission(value: &str) -> Option<PermissionMode> {
+    // Accept both the CLI kebab-case spellings and the NSHM camelCase values.
     match value {
-        "deny-all" | "deny_all" => Some(PermissionMode::DenyAll),
-        "allow-all" | "allow_all" => Some(PermissionMode::AllowAll),
+        "deny-all" | "deny_all" | "denyAll" => Some(PermissionMode::DenyAll),
+        "allow-all" | "allow_all" | "allowAll" => Some(PermissionMode::AllowAll),
         "default" => Some(PermissionMode::Default),
         "interactive" => Some(PermissionMode::Interactive),
         _ => None,
@@ -261,7 +262,14 @@ impl Server {
     pub(crate) async fn session_set_model(&self, params: &Value) -> Result<Value, RpcError> {
         let obj = params_object(params)?;
         let entry = self.session_entry(obj)?;
-        let model = required_str(obj, "model")?.to_owned();
+        // `model` is the CLI spelling; `modelId` matches NSHM `ModelSelectionView.modelId`.
+        let model = match optional_str(obj, "model")? {
+            Some(value) if !value.trim().is_empty() => value.to_owned(),
+            _ => optional_str(obj, "modelId")?
+                .filter(|value| !value.trim().is_empty())
+                .ok_or(RpcError::InvalidParams("missing model"))?
+                .to_owned(),
+        };
         let mut selection = ModelSelection::new(model)
             .with_provider(optional_str(obj, "provider")?.map(str::to_owned));
         if let Some(effort) = optional_str(obj, "reasoningEffort")? {

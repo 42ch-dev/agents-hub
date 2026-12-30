@@ -245,6 +245,13 @@ impl ApprovalChannel {
     }
 
     /// Routes one client response message to its waiting approval handler.
+    ///
+    /// The server-to-client `session/approval_request` payload keeps the kernel
+    /// `ApprovalRequest` shape, whose `options[].decision` values are plain
+    /// strings such as `"allow_once"`. The client response `result` accepts
+    /// either that kernel decision string (`"allow_once"`, `"deny_once"`, ...)
+    /// or the NSHM tagged shape (`{"kind":"allow_once"}`,
+    /// `{"kind":"user_input","text":"..."}`). Anything else fails closed.
     pub fn route_response(&self, id: &str, message: &Value) {
         let Some(pending) = self.remove(id) else {
             return;
@@ -252,9 +259,9 @@ impl ApprovalChannel {
         let reply = if message.get("error").is_some() {
             ApprovalReply::Error
         } else if let Some(result) = message.get("result") {
-            match serde_json::from_value::<ApprovalDecision>(result.clone()) {
-                Ok(decision) => ApprovalReply::Decision(decision),
-                Err(_) => ApprovalReply::Malformed,
+            match parse_approval_decision(result) {
+                Some(decision) => ApprovalReply::Decision(decision),
+                None => ApprovalReply::Malformed,
             }
         } else {
             ApprovalReply::Malformed
@@ -300,6 +307,30 @@ impl ApprovalChannel {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id)
     }
+}
+
+/// Parses a client approval decision from the kernel string form or the NSHM tagged form.
+fn parse_approval_decision(value: &Value) -> Option<ApprovalDecision> {
+    if let Value::Object(obj) = value
+        && let Some(kind) = obj.get("kind").and_then(Value::as_str)
+    {
+        return match kind {
+            "allow_once" => Some(ApprovalDecision::AllowOnce),
+            "allow_always" => Some(ApprovalDecision::AllowAlways),
+            "deny_once" => Some(ApprovalDecision::DenyOnce),
+            "deny_always" => Some(ApprovalDecision::DenyAlways),
+            "cancel" => Some(ApprovalDecision::Cancel),
+            "user_input" => {
+                obj.get("text")
+                    .and_then(Value::as_str)
+                    .map(|text| ApprovalDecision::UserInput {
+                        text: text.to_owned(),
+                    })
+            }
+            _ => None,
+        };
+    }
+    serde_json::from_value(value.clone()).ok()
 }
 
 /// Returns the params object or an invalid-params error.
@@ -372,5 +403,45 @@ pub fn optional_string_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<St
             })
             .collect(),
         Some(_) => Err(RpcError::InvalidParams("parameter must be a string array")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_kernel_and_nshm_approval_decisions() {
+        for (value, expected) in [
+            (json!("allow_once"), ApprovalDecision::AllowOnce),
+            (json!("deny_once"), ApprovalDecision::DenyOnce),
+            (json!({"kind": "allow_once"}), ApprovalDecision::AllowOnce),
+            (
+                json!({"kind": "allow_always"}),
+                ApprovalDecision::AllowAlways,
+            ),
+            (json!({"kind": "deny_once"}), ApprovalDecision::DenyOnce),
+            (json!({"kind": "deny_always"}), ApprovalDecision::DenyAlways),
+            (json!({"kind": "cancel"}), ApprovalDecision::Cancel),
+            (
+                json!({"kind": "user_input", "text": "hello"}),
+                ApprovalDecision::UserInput {
+                    text: "hello".to_owned(),
+                },
+            ),
+        ] {
+            assert_eq!(parse_approval_decision(&value), Some(expected), "{value}");
+        }
+        for malformed in [
+            json!("allow_sometimes"),
+            json!({"kind": "allow_sometimes"}),
+            json!({"kind": "user_input"}),
+            json!({"kind": "user_input", "text": 7}),
+            json!({"kind": 7}),
+            json!(12345),
+            json!(null),
+        ] {
+            assert_eq!(parse_approval_decision(&malformed), None, "{malformed}");
+        }
     }
 }

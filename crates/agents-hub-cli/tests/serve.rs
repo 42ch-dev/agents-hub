@@ -295,8 +295,22 @@ impl Serve {
         result["sessionId"].as_str().expect("session id").to_owned()
     }
 
-    fn finish(mut self, timeout: Duration) -> (ExitStatus, Vec<Value>, String) {
-        drop(self.stdin.take());
+    fn finish(self, timeout: Duration) -> (ExitStatus, Vec<Value>, String) {
+        self.finish_inner(timeout, true)
+    }
+
+    fn finish_open_stdin(self, timeout: Duration) -> (ExitStatus, Vec<Value>, String) {
+        self.finish_inner(timeout, false)
+    }
+
+    fn finish_inner(
+        mut self,
+        timeout: Duration,
+        close_stdin: bool,
+    ) -> (ExitStatus, Vec<Value>, String) {
+        if close_stdin {
+            drop(self.stdin.take());
+        }
         let deadline = Instant::now() + timeout;
         let status = loop {
             match self.child.try_wait().expect("try_wait") {
@@ -310,6 +324,7 @@ impl Serve {
                 }
             }
         };
+        drop(self.stdin.take());
         if let Some(reader) = self.reader.take() {
             reader.join().expect("stdout reader");
         }
@@ -595,7 +610,14 @@ fn serve_approval_allow_and_deny_paths() {
         json!({"permission": "interactive", "approvalTimeoutMs": 5000}),
     );
 
-    for (decision, expected_delta) in [("allow_once", "approved"), ("deny_once", "denied")] {
+    // Server->client keeps kernel `ApprovalRequest` options (`decision` is a
+    // plain string); responses accept both plain strings and NSHM tagged shapes.
+    for (decision, expected_delta) in [
+        (json!("allow_once"), "approved"),
+        (json!("deny_once"), "denied"),
+        (json!({"kind": "allow_once"}), "approved"),
+        (json!({"kind": "deny_once"}), "denied"),
+    ] {
         let turn_id = serve.start_call(
             "session/turn",
             json!({"session": session_id, "prompt": "Use the tool"}),
@@ -623,7 +645,7 @@ fn serve_approval_allow_and_deny_paths() {
                 .is_some_and(|id| id.starts_with("approval-")),
             "approval id: {approval_id}"
         );
-        serve.respond(&approval_id, json!(decision));
+        serve.respond(&approval_id, decision);
         let turn = serve.wait_response(&turn_id, Duration::from_secs(10));
         assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
         assert!(
@@ -795,7 +817,7 @@ fn serve_eof_during_approval_fails_closed_and_reclaims() {
 }
 
 #[test]
-fn serve_sigint_and_sigterm_close_all_and_emit_hub_closed() {
+fn serve_sigint_and_sigterm_with_open_stdin_close_all_and_emit_hub_closed() {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -824,7 +846,7 @@ fn serve_sigint_and_sigterm_close_all_and_emit_hub_closed() {
         unsafe {
             kill(serve_pid, signal);
         }
-        let (status, messages, stderr) = serve.finish(Duration::from_secs(15));
+        let (status, messages, stderr) = serve.finish_open_stdin(Duration::from_secs(2));
         assert!(status.success(), "signal {signal} stderr: {stderr}");
         let closed = messages
             .iter()
@@ -834,6 +856,53 @@ fn serve_sigint_and_sigterm_close_all_and_emit_hub_closed() {
         assert_eq!(closed["params"]["reclaim"]["class"], "reclaimed");
         wait_process_gone(pid);
     }
+}
+
+#[test]
+fn serve_accepts_nshm_dto_aliases() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-aliases", Some("ok"));
+
+    for (alias, expected) in [
+        ("denyAll", "deny-all"),
+        ("allowAll", "allow-all"),
+        ("default", "default"),
+        ("interactive", "interactive"),
+    ] {
+        let open = serve.call(
+            "session/open",
+            json!({"runtime": runtime, "permission": alias}),
+        );
+        let result = open
+            .get("result")
+            .unwrap_or_else(|| panic!("open failed for {alias}: {open}"));
+        assert_eq!(result["permission"], expected, "alias {alias}: {open}");
+        let session_id = result["sessionId"].as_str().expect("session id").to_owned();
+        let close = serve.call("session/close", json!({"session": session_id}));
+        assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    }
+
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let by_model_id = serve.call(
+        "session/setModel",
+        json!({"session": session_id, "modelId": "mock-model-2"}),
+    );
+    assert_eq!(by_model_id["result"], json!({}), "{by_model_id}");
+    let current = serve.call("session/currentModel", json!({"session": session_id}));
+    assert_eq!(current["result"]["modelId"], "mock-model-2");
+
+    let by_model = serve.call(
+        "session/setModel",
+        json!({"session": session_id, "model": "mock-model"}),
+    );
+    assert_eq!(by_model["result"], json!({}), "{by_model}");
+    let current = serve.call("session/currentModel", json!({"session": session_id}));
+    assert_eq!(current["result"]["modelId"], "mock-model");
+
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
 }
 
 #[test]

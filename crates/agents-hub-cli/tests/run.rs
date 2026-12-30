@@ -573,6 +573,89 @@ fn run_sigint_during_slow_open_session_reclaims_and_exits_130() {
 
 #[cfg(unix)]
 #[test]
+fn run_ctrl_c_during_interactive_approval_with_stdin_open_exits_130() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    let fixture = mock_acp();
+    let mut child = Command::new(bin())
+        .args([
+            "run",
+            "--acp",
+            &fixture,
+            "--acp-arg",
+            "permission",
+            "--permission",
+            "interactive",
+            "Use the tool",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn agents-hub");
+    // Keep stdin open, as a terminal or supervisor does, until after exit.
+    let stdin = child.stdin.take().expect("piped stdin");
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    let stderr_clone = Arc::clone(&stderr_text);
+    let stderr_reader = std::thread::spawn(move || {
+        let mut chunk = [0_u8; 1024];
+        loop {
+            match stderr_pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => stderr_clone
+                    .lock()
+                    .expect("stderr buffer")
+                    .push_str(&String::from_utf8_lossy(&chunk[..n])),
+            }
+        }
+    });
+
+    let prompt_deadline = Instant::now() + Duration::from_secs(10);
+    while !stderr_text.lock().expect("stderr buffer").contains("[y/N]") {
+        if Instant::now() >= prompt_deadline {
+            let _ = child.kill();
+            panic!("approval prompt was not printed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: the target is the child process this test spawned.
+    unsafe {
+        kill(child.id() as i32, 2);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("agents-hub did not exit within 3s after SIGINT while stdin stayed open");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(stdin);
+    let mut out = String::new();
+    stdout_pipe.read_to_string(&mut out).expect("read stdout");
+    stderr_reader.join().expect("stderr reader");
+    let err = stderr_text.lock().expect("stderr buffer").clone();
+    assert_eq!(status.code(), Some(130), "stdout: {out} stderr: {err}");
+    assert!(out.contains("reclaim:"), "stdout: {out}");
+    assert!(out.contains("class=reclaimed"), "stdout: {out}");
+    assert!(err.contains("cancelled"), "stderr: {err}");
+}
+
+#[cfg(unix)]
+#[test]
 fn run_turn_error_still_closes_with_reclaim_and_is_sanitized() {
     let fixture = mock_acp();
     let output = run(&[

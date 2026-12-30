@@ -9,22 +9,39 @@ mod redact;
 mod run;
 mod serve;
 
-use std::process::ExitCode;
+use std::io::Write;
 
 use args::Command;
 use error::CliError;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("error: failed to start runtime");
+            std::process::exit(1);
+        }
+    };
+    let code = runtime.block_on(cli());
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // Exit explicitly so a pending blocking stdin read cannot stall runtime teardown.
+    std::process::exit(code);
+}
+
+async fn cli() -> i32 {
     #[cfg(target_os = "linux")]
     if let Err(error) = agents_hub::enable_child_subreaper() {
         eprintln!("warning: {}", error::refusal_line(&error));
     }
     match run().await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(error) => {
             eprintln!("error: {}", error.render());
-            ExitCode::from(error.exit_code())
+            i32::from(error.exit_code())
         }
     }
 }
