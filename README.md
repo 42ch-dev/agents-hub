@@ -9,6 +9,7 @@
 <p align="center">
   <a href="https://crates.io/crates/agents-hub"><img alt="crates.io agents-hub" src="https://img.shields.io/crates/v/agents-hub?label=agents-hub&amp;color=c2410c"></a>
   <a href="https://crates.io/crates/agents-hub-nshm"><img alt="crates.io agents-hub-nshm" src="https://img.shields.io/crates/v/agents-hub-nshm?label=agents-hub-nshm&amp;color=2563eb"></a>
+  <a href="https://crates.io/crates/agents-hub-cli"><img alt="crates.io agents-hub-cli" src="https://img.shields.io/crates/v/agents-hub-cli?label=agents-hub-cli&amp;color=7c3aed"></a>
   <a href="https://docs.rs/agents-hub"><img alt="docs.rs" src="https://img.shields.io/docsrs/agents-hub?label=docs.rs"></a>
   <a href="https://github.com/42ch-dev/agents-hub/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/42ch-dev/agents-hub/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-047857"></a>
@@ -39,18 +40,20 @@ Building on headless coding-agent CLIs usually means maintaining fragile subproc
 
 ### Standalone CLI (30 seconds)
 
-Build the non-published `agents-hub` binary and run a prompt-free diagnosis:
+Install the published `agents-hub-cli` crate and run a prompt-free diagnosis:
 
 ```sh
-cargo build -p agents-hub-cli
-./target/debug/agents-hub doctor
+cargo install agents-hub-cli
+agents-hub doctor
 ```
+
+Prefer building from a repository checkout? `cargo build -p agents-hub-cli` builds the same binary at `./target/debug/agents-hub`.
 
 Run one bounded turn against an installed harness by id or alias, or against any ACP stdio program. No harness installed? Use the bundled mock ACP test double:
 
 ```sh
-./target/debug/agents-hub run --agent codex "Reply with OK"
-./target/debug/agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
+agents-hub run --agent codex "Reply with OK"
+agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
 ```
 
 `run` streams text live, supports `--permission interactive` (`[y/N]` approvals on stderr), cancels cooperatively on `Ctrl-C`, and always prints a `ReclaimProof`. See the [CLI reference](docs/cli.md) for all flags, JSON NDJSON events, exit codes, and sanitization rules.
@@ -144,12 +147,13 @@ Hosts bind to one of 7 drivers, and not every driver supports every capability, 
 
 ## Dual hosts and features
 
-Both crates share the same kernel, use Rust edition 2024, and ship under Apache-2.0. The non-published `crates/agents-hub-cli` binary exposes `doctor`, `run`, and `serve` over the same kernel.
+All three crates are published on crates.io, share the same kernel, use Rust edition 2024, and ship under Apache-2.0. `agents-hub-cli` is the standalone `agents-hub` binary exposing `doctor`, `run`, and `serve` over the same kernel.
 
 | Host | Crate | Default features | MSRV | Floor |
 |---|---|---|---|---|
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers` | `1.89` | — |
 | Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.1` |
+| Standalone CLI | [`agents-hub-cli`](crates/agents-hub-cli/README.md) | `all-drivers` | `1.89` | — |
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|
@@ -186,6 +190,7 @@ Use `default-features = false` on `agents-hub` for a slim kernel-only build. Ope
 | [Supported harnesses](docs/supported-harnesses.md) | Manifest table, capability matrix, catalog recipes, and verification tiers. |
 | [`agents-hub` crate README](crates/agents-hub/README.md) | Rust crate API overview and feature reference. |
 | [`agents-hub-nshm` crate README](crates/agents-hub-nshm/README.md) | Native Shell crate contract and feature reference. |
+| [`agents-hub-cli` crate README](crates/agents-hub-cli/README.md) | Standalone CLI install, `doctor`/`run`/`serve` usage, and security summary. |
 
 ## License
 

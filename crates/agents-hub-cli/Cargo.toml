@@ -1,11 +1,16 @@
 [package]
 name = "agents-hub-cli"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 rust-version = "1.89"
-publish = false
+publish = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
+description = "Standalone CLI and stdio JSON-RPC 2.0 daemon for agents-hub local coding-agent harnesses"
+keywords = ["agents", "harness", "acp", "cli", "json-rpc"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["src/**", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
 
 [[bin]]
 name = "agents-hub"

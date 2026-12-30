@@ -26,7 +26,7 @@ import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
 // not a claim that each crate depends on every earlier one. `agents-hub-fixtures`,
 // `agents-hub-conformance` and `agents-hub-loopback` are private
 // (`publish = false`) and are not checked here.
-export const PUBLISHABLE = ['agents-hub', 'agents-hub-nshm'];
+export const PUBLISHABLE = ['agents-hub', 'agents-hub-nshm', 'agents-hub-cli'];
 
 function walkRustSources(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -255,6 +255,25 @@ function readManifest(path, errors) {
   }
 }
 
+// `[[bin]]` headers are not TOML tables the parser above models; scan the raw
+// manifest the same way cargo discovers a binary target.
+function hasBinSection(rawManifest) {
+  return rawManifest
+    .split('\n')
+    .some((line) => /^\s*\[\[\s*bin\s*\]\]\s*$/.test(stripComment(line)));
+}
+
+// A crate with no library target ships no Rust API to diff; only its binary
+// behavior is its contract. `[lib]` or `src/lib.rs` marks a library target.
+export function isBinaryOnlyCrate(rootDir, crate, toml) {
+  const crateDir = join(rootDir, 'crates', crate);
+  const manifestPath = join(crateDir, 'Cargo.toml');
+  const rawManifest = existsSync(manifestPath) ? readFileSync(manifestPath, 'utf8') : '';
+  const hasLib = Boolean(toml?.lib) || existsSync(join(crateDir, 'src', 'lib.rs'));
+  const hasBin = hasBinSection(rawManifest) || existsSync(join(crateDir, 'src', 'main.rs'));
+  return !hasLib && hasBin;
+}
+
 // An internal path dependency is publishable only when it also pins `version`;
 // cargo strips `path` on publish and resolves the declared version instead.
 function depNeedsVersion(spec) {
@@ -369,6 +388,9 @@ function declarationParts(source, start) {
 export function checkPublicApiEvolution(rootDir) {
   const errors = [];
   for (const crate of PUBLISHABLE) {
+    const manifestPath = join(rootDir, 'crates', crate, 'Cargo.toml');
+    const toml = existsSync(manifestPath) ? parseToml(readFileSync(manifestPath, 'utf8')) : null;
+    if (isBinaryOnlyCrate(rootDir, crate, toml)) continue;
     for (const file of publicApiSources(rootDir, crate)) {
       const path = join(rootDir, 'crates', crate, file);
       if (!existsSync(path)) continue;
@@ -448,11 +470,7 @@ export function checkManifests(rootDir) {
         errors.push(`agents-hub: \`fixture\` is a test-only feature and must not ship in the published crate`);
       }
       const source = readFileSync(join(rootDir, 'crates', crate, 'Cargo.toml'), 'utf8');
-      if (
-        source
-          .split('\n')
-          .some((line) => /^\s*\[\[\s*bin\s*\]\]\s*$/.test(stripComment(line)))
-      ) {
+      if (hasBinSection(source)) {
         errors.push(`agents-hub: a \`[[bin]]\` target must not ship in the published crate`);
       }
     }
@@ -566,6 +584,13 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, st
 
   try {
     for (const crate of PUBLISHABLE) {
+      const manifest = parseToml(
+        readFileSync(join(rootDir, 'crates', crate, 'Cargo.toml'), 'utf8'),
+      );
+      if (isBinaryOnlyCrate(rootDir, crate, manifest)) {
+        console.log(`${crate} is a binary-only crate; its API diff is skipped`);
+        continue;
+      }
       let publishable;
       try {
         publishable = publishableAtBaseline(rootDir, tag, crate);
@@ -577,9 +602,6 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, st
         console.log(`${crate} was not published at ${tag}; its API diff is skipped until the first upload`);
         continue;
       }
-      const manifest = parseToml(
-        readFileSync(join(rootDir, 'crates', crate, 'Cargo.toml'), 'utf8'),
-      );
       const modes = ['--all-features'];
       if (defaultFeaturesDiffer(manifest.features)) modes.push('--default-features');
       for (const mode of modes) {

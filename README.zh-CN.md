@@ -9,6 +9,7 @@
 <p align="center">
   <a href="https://crates.io/crates/agents-hub"><img alt="crates.io agents-hub" src="https://img.shields.io/crates/v/agents-hub?label=agents-hub&amp;color=c2410c"></a>
   <a href="https://crates.io/crates/agents-hub-nshm"><img alt="crates.io agents-hub-nshm" src="https://img.shields.io/crates/v/agents-hub-nshm?label=agents-hub-nshm&amp;color=2563eb"></a>
+  <a href="https://crates.io/crates/agents-hub-cli"><img alt="crates.io agents-hub-cli" src="https://img.shields.io/crates/v/agents-hub-cli?label=agents-hub-cli&amp;color=7c3aed"></a>
   <a href="https://docs.rs/agents-hub"><img alt="docs.rs" src="https://img.shields.io/docsrs/agents-hub?label=docs.rs"></a>
   <a href="https://github.com/42ch-dev/agents-hub/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/42ch-dev/agents-hub/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-047857"></a>
@@ -39,18 +40,20 @@
 
 ### 独立 CLI（30 秒）
 
-构建非发布二进制 `agents-hub` 并运行无提示诊断：
+安装已发布的 `agents-hub-cli` crate 并运行无提示诊断：
 
 ```sh
-cargo build -p agents-hub-cli
-./target/debug/agents-hub doctor
+cargo install agents-hub-cli
+agents-hub doctor
 ```
+
+想从源码构建？`cargo build -p agents-hub-cli` 会在 `./target/debug/agents-hub` 生成同一二进制。
 
 按 id 或别名对已安装 harness 跑一个有界回合，也可以直接跑任意 ACP stdio 程序。没有安装 harness？使用仓库自带的 mock ACP 测试替身：
 
 ```sh
-./target/debug/agents-hub run --agent codex "Reply with OK"
-./target/debug/agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
+agents-hub run --agent codex "Reply with OK"
+agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
 ```
 
 `run` 实时流式输出文本，支持 `--permission interactive`（stderr 上的 `[y/N]` 审批），在 `Ctrl-C` 时协作取消，并始终打印 `ReclaimProof`。完整参数、JSON NDJSON 事件、退出码与脱敏规则见 [CLI 参考](docs/cli.md)。
@@ -144,12 +147,13 @@ Native Shell 应用使用 `agents-hub-nshm` 边界；见 [Native Shell 快速开
 
 ## 双宿主与 feature
 
-两个 crate 共用同一内核，使用 Rust 2024 edition，采用 Apache-2.0 许可。非发布的 `crates/agents-hub-cli` 二进制在同一内核上提供 `doctor`、`run` 与 `serve`。
+三个 crate 均已发布到 crates.io，共用同一内核，使用 Rust 2024 edition，采用 Apache-2.0 许可。`agents-hub-cli` 是独立的 `agents-hub` 二进制，在同一内核上提供 `doctor`、`run` 与 `serve`。
 
 | 宿主 | Crate | 默认 feature | MSRV | 依赖下限 |
 |---|---|---|---|---|
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers` | `1.89` | — |
 | Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.1` |
+| 独立 CLI | [`agents-hub-cli`](crates/agents-hub-cli/README.md) | `all-drivers` | `1.89` | — |
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|
@@ -186,6 +190,7 @@ Native Shell 应用使用 `agents-hub-nshm` 边界；见 [Native Shell 快速开
 | [支持的 harness](docs/supported-harnesses.md) | 清单表、能力矩阵、模型目录配方与验证分层。 |
 | [`agents-hub` crate README](crates/agents-hub/README.md) | Rust crate API 概览与 feature 说明。 |
 | [`agents-hub-nshm` crate README](crates/agents-hub-nshm/README.md) | Native Shell crate 契约与 feature 说明。 |
+| [`agents-hub-cli` crate README](crates/agents-hub-cli/README.md) | 独立 CLI 安装、`doctor`/`run`/`serve` 用法与安全摘要。 |
 
 ## 许可证
 

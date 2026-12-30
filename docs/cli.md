@@ -4,9 +4,16 @@
 non-Rust workflows a terminal entry point (`doctor`, `run`) and an NDJSON
 JSON-RPC 2.0 daemon (`serve`) over stdio.
 
-The binary lives in `crates/agents-hub-cli` (`publish = false`, `[[bin]] name =
-"agents-hub"`, Rust edition 2024, MSRV `1.89`, minimal dependencies with a
-hand-rolled argument parser). Build it from a repository checkout:
+The binary is the published `agents-hub-cli` crate in `crates/agents-hub-cli`
+(`[[bin]] name = "agents-hub"`, Rust edition 2024, MSRV `1.89`, minimal
+dependencies with a hand-rolled argument parser). Install it from crates.io:
+
+```sh
+cargo install agents-hub-cli
+agents-hub --help
+```
+
+Or build it from a repository checkout:
 
 ```sh
 cargo build -p agents-hub-cli

@@ -12,7 +12,7 @@
 # no local publishable workspace dependencies also get a full publish dry-run,
 # including Cargo's unpacked-tarball verify. Packages that depend on unpublished
 # workspace crates skip the dry-run; their real-registry gate is the post-upload
-# `verify-agents-hub-nshm` job.
+# `verify-agents-hub-nshm` and `verify-agents-hub-cli` jobs.
 #
 # `--registry crates-io` selects the registry a local source replacement might
 # otherwise stand in for.

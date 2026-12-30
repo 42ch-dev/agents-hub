@@ -10,6 +10,7 @@ import { baselineTag } from '../git/baseline.mjs';
 import {
   checkManifests,
   checkPublicApiEvolution,
+  isBinaryOnlyCrate,
   isSemver,
   main,
   parseToml,
@@ -44,12 +45,15 @@ const crateToml = (
   writeFileSync(join(dir, 'Cargo.toml'), body);
 };
 
-// The internal edges the two public crates ship: each entry lists the crates
+// The internal edges the three public crates ship: each entry lists the crates
 // below it in publish order, and each pin carries the workspace version.
 const PUBLIC_DEPS = {
   'agents-hub': [],
   'agents-hub-nshm': ['agents-hub'],
+  'agents-hub-cli': ['agents-hub'],
 };
+
+const CLI_BIN = '\n[[bin]]\nname = "agents-hub"\npath = "src/main.rs"\n';
 
 // `publish = false`: never packaged for the registry, so the rules above do not
 // reach them.
@@ -61,7 +65,7 @@ const cleanFixture = (root) => {
     const deps = PUBLIC_DEPS[name]
       .map((dep) => `${dep} = { path = "../${dep}", version = "0.2.0" }\n`)
       .join('');
-    crateToml(root, name, { deps });
+    crateToml(root, name, { deps, extra: name === 'agents-hub-cli' ? CLI_BIN : '' });
   }
   for (const name of PRIVATE_CRATES) {
     crateToml(root, name, {
@@ -197,6 +201,77 @@ test('checks agents-hub tarball surface, nshm bins, workspace SemVer, and clean 
   }
 });
 
+test('enforces crates.io manifest rules on agents-hub-cli', () => {
+  assert.ok(PUBLISHABLE.includes('agents-hub-cli'));
+  for (const [label, opts, terms] of [
+    [
+      'publish = false',
+      { publish: 'false', deps: 'agents-hub = { path = "../agents-hub", version = "0.2.0" }\n' },
+      ['agents-hub-cli', 'publish = false'],
+    ],
+    [
+      'versionless path dep',
+      { deps: 'agents-hub = { path = "../agents-hub" }\n' },
+      ['agents-hub-cli', '`agents-hub`', 'without `version`'],
+    ],
+    [
+      'exact pin',
+      { deps: 'agents-hub = { path = "../agents-hub", version = "=0.2.0" }\n' },
+      ['agents-hub-cli', 'exact SemVer pin'],
+    ],
+  ]) {
+    const root = fixture(cleanFixture);
+    crateToml(root, 'agents-hub-cli', { ...opts, extra: CLI_BIN });
+    assertHasError(checkManifests(root), terms, label);
+  }
+});
+
+test('isBinaryOnlyCrate requires a binary target and no library target', () => {
+  const root = fixture(cleanFixture);
+  const toml = (crate) =>
+    parseToml(readFileSync(join(root, 'crates', crate, 'Cargo.toml'), 'utf8'));
+  assert.equal(isBinaryOnlyCrate(root, 'agents-hub-cli', toml('agents-hub-cli')), true);
+  assert.equal(isBinaryOnlyCrate(root, 'agents-hub', toml('agents-hub')), false);
+
+  const withLibSource = fixture(cleanFixture);
+  apiSource(withLibSource, 'agents-hub-cli', 'lib.rs', '');
+  assert.equal(
+    isBinaryOnlyCrate(withLibSource, 'agents-hub-cli', toml('agents-hub-cli')),
+    false,
+    'src/lib.rs is a library target',
+  );
+
+  const withLibTable = fixture(cleanFixture);
+  const libTableManifest =
+    '[package]\nname = "agents-hub-cli"\nversion.workspace = true\npublish = true\n' +
+    '[[bin]]\nname = "agents-hub"\npath = "src/main.rs"\n[lib]\nname = "agents_hub_cli"\n';
+  writeFileSync(join(withLibTable, 'crates/agents-hub-cli/Cargo.toml'), libTableManifest);
+  assert.equal(
+    isBinaryOnlyCrate(withLibTable, 'agents-hub-cli', parseToml(libTableManifest)),
+    false,
+    '[lib] is a library target',
+  );
+
+  const withMainOnly = fixture(cleanFixture);
+  writeFileSync(
+    join(withMainOnly, 'crates/agents-hub-cli/Cargo.toml'),
+    '[package]\nname = "agents-hub-cli"\nversion.workspace = true\npublish = true\n',
+  );
+  apiSource(withMainOnly, 'agents-hub-cli', 'main.rs', 'fn main() {}\n');
+  assert.equal(
+    isBinaryOnlyCrate(withMainOnly, 'agents-hub-cli', null),
+    true,
+    'src/main.rs is a binary target',
+  );
+
+  const neither = fixture(cleanFixture);
+  writeFileSync(
+    join(neither, 'crates/agents-hub-cli/Cargo.toml'),
+    '[package]\nname = "agents-hub-cli"\nversion.workspace = true\npublish = true\n',
+  );
+  assert.equal(isBinaryOnlyCrate(neither, 'agents-hub-cli', null), false);
+});
+
 const apiSource = (root, crate, file, source) => {
   const path = join(root, 'crates', crate, 'src', file);
   mkdirSync(dirname(path), { recursive: true });
@@ -230,6 +305,16 @@ test('checkPublicApiEvolution enforces non_exhaustive and masks char/string/comm
     const TEXT: &str = "pub enum Text { One }";
   `);
   assert.deepEqual(checkPublicApiEvolution(clean), []);
+});
+
+test('checkPublicApiEvolution skips binary-only crates but audits them when a library target exists', () => {
+  const binary = fixture(cleanFixture);
+  apiSource(binary, 'agents-hub-cli', 'main.rs', 'pub enum Cli { One }\n');
+  assert.deepEqual(checkPublicApiEvolution(binary), []);
+
+  const library = fixture(cleanFixture);
+  apiSource(library, 'agents-hub-cli', 'lib.rs', 'pub enum Cli { One }\n');
+  assert.match(checkPublicApiEvolution(library)[0], /public enum Cli must be #\[non_exhaustive\]/);
 });
 
 test('checkPublicApiEvolution follows pub use selectors and skips private modules', () => {
@@ -383,6 +468,22 @@ test('diffs the crates the baseline tag shipped and skips the names it did not p
       workspace(root);
       crateToml(root, 'agents-hub', { deps: '' });
       crateToml(root, 'agents-hub-nshm', { publish: 'false', deps: '' });
+      crateToml(root, 'agents-hub-cli', { deps: '', extra: CLI_BIN });
+    },
+  );
+});
+
+test('skips binary-only crates in the API diff even when the baseline tag published them', () => {
+  withTaggedCli(
+    (root) => `${PROBE_OK}\necho "$@" >> "${join(root, 'cargo-args.log')}"\nexit 0\n`,
+    ({ root, bin, commit }) => {
+      commit('next');
+      const run = runCheck(root, bin);
+      assert.equal(run.status, 0, run.stderr);
+      const diffs = readFileSync(join(root, 'cargo-args.log'), 'utf8');
+      assert.ok(diffs.includes('-p agents-hub '));
+      assert.ok(!diffs.includes('-p agents-hub-cli'), diffs);
+      assert.ok(run.stdout.includes('agents-hub-cli is a binary-only crate'), run.stdout);
     },
   );
 });
@@ -412,6 +513,7 @@ test('checks default features separately when they differ from all features', ()
         deps: 'agents-hub = { path = "../agents-hub", version = "0.2.0" }\n',
         features: 'default = []\nacp = ["agents-hub/acp"]',
       });
+      crateToml(root, 'agents-hub-cli', { deps: '', extra: CLI_BIN });
     },
   );
 });

@@ -38,9 +38,10 @@ Choose `agents-hub` for Rust services, CLIs, and applications that embed the ker
 in process. Choose `agents-hub-nshm` for Native Shell 0.11 apps that need a JavaScript
 boundary that hides commands, paths, process handles, and environment details. Both
 crates publish docs.rs metadata with `all-features` and `docsrs` doc-cfg annotations.
-The non-published `agents-hub` binary in `crates/agents-hub-cli` exposes the kernel to
+The published `agents-hub-cli` crate (binary `agents-hub`) exposes the kernel to
 terminals and non-Rust runtimes through `doctor`, `run`, and an NDJSON JSON-RPC 2.0
-`serve` daemon; see the [CLI reference](cli.md).
+`serve` daemon; install it with `cargo install agents-hub-cli` or see the
+[CLI reference](cli.md).
 
 Driver child processes on both hosts inherit your caller environment unchanged, and
 the kernel handles no provider secrets. Read [Credentials and process
@@ -173,7 +174,7 @@ warm across runs (`nsh` target directories and `~/.cache/nsh`) keyed by toolchai
 |---|---|---|
 | `crates/agents-hub` | yes | Kernel contracts, manifest, pure-Rust discovery, trust verification, supervision, reclaim proofs, drivers, and examples. |
 | `crates/agents-hub-nshm` | yes | Opaque Native Shell 0.11 boundary over `agents-hub`. |
-| `crates/agents-hub-cli` | no (`publish = false`) | Standalone `agents-hub` binary with `doctor`, `run`, and the NDJSON JSON-RPC 2.0 `serve` daemon; see the [CLI reference](cli.md). |
+| `crates/agents-hub-cli` | yes | Standalone `agents-hub` binary with `doctor`, `run`, and the NDJSON JSON-RPC 2.0 `serve` daemon; see the [CLI reference](cli.md). |
 | `crates/agents-hub-dev` | no (`publish = false`) | Development-only `DevAgentsHub` and `DevSession`, Mock fixtures, and optional loopback wrapping. Its `supervise` module re-includes `crates/agents-hub/src/supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows) through `#[path]` attributes. |
 | `crates/agents-hub-fixtures` | no (`publish = false`) | Deterministic fixture binaries and fixture-driven driver tests. |
 | `crates/agents-hub-conformance` | no (`publish = false`) | Black-box conformance suite and real-binary matrix runner. |

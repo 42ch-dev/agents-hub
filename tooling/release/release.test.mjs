@@ -548,6 +548,7 @@ describe("release workflow", () => {
       "docs/quickstart-nshm.md",
       "crates/agents-hub/README.md",
       "crates/agents-hub-nshm/README.md",
+      "crates/agents-hub-cli/README.md",
     ]) {
       assert.equal(staged.includes(rejected), false, `release bump must not stage ${rejected}`);
     }
@@ -598,9 +599,25 @@ describe("release workflow", () => {
       "verify-agents-hub-nshm must not persist checkout credentials",
     );
 
+    const verifyCli = jobs.get("verify-agents-hub-cli");
+    assert.ok(verifyCli, "verify-agents-hub-cli job must exist");
+    assert.deepEqual(jobNeeds(verifyCli), ["prepare", "publish-agents-hub"]);
+    assert.deepEqual(jobPermissions(verifyCli), ["contents: read"]);
+    assert.doesNotMatch(verifyCli, /id-token:/);
+    assert.doesNotMatch(verifyCli, /secrets\.|CARGO_REGISTRY_TOKEN/);
+    assert.deepEqual(jobRunCommands(verifyCli), [
+      "cargo publish -p agents-hub-cli --locked --dry-run --registry crates-io",
+    ]);
+    assert.match(
+      verifyCli,
+      /^\s+persist-credentials:\s*false$/m,
+      "verify-agents-hub-cli must not persist checkout credentials",
+    );
+
     const publishJobs = [...jobs.keys()].filter((id) => id.startsWith("publish-"));
     assert.deepEqual(publishJobs.sort(), [
       "publish-agents-hub",
+      "publish-agents-hub-cli",
       "publish-agents-hub-nshm",
     ]);
     assert.deepEqual(jobNeeds(jobs.get("publish-agents-hub")), [
@@ -612,6 +629,12 @@ describe("release workflow", () => {
       "preflight",
       "publish-agents-hub",
       "verify-agents-hub-nshm",
+    ]);
+    assert.deepEqual(jobNeeds(jobs.get("publish-agents-hub-cli")), [
+      "prepare",
+      "preflight",
+      "publish-agents-hub",
+      "verify-agents-hub-cli",
     ]);
     for (const job of publishJobs) {
       const block = jobs.get(job);
@@ -634,11 +657,12 @@ describe("release workflow", () => {
     assert.deepEqual(jobNeeds(finalize).slice().sort(), [
       "prepare",
       "publish-agents-hub",
+      "publish-agents-hub-cli",
       "publish-agents-hub-nshm",
     ]);
     assert.equal(
       jobFoldedScalar(finalize, "if"),
-      "always() && !cancelled() && needs.prepare.result == 'success' && needs.publish-agents-hub.result == 'success' && needs.publish-agents-hub-nshm.result == 'success'",
+      "always() && !cancelled() && needs.prepare.result == 'success' && needs.publish-agents-hub.result == 'success' && needs.publish-agents-hub-nshm.result == 'success' && needs.publish-agents-hub-cli.result == 'success'",
     );
   });
 
