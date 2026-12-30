@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -16,6 +16,7 @@ use nsh_core::element::{Answer, Callback, Instance, JsError, class};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
+use crate::abort::AbortSignal;
 use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN};
 use crate::views::{
     ApprovalAnswer, ApprovalRequestView, CapabilityView, ModelSelectionView, ModelView,
@@ -25,6 +26,17 @@ use crate::views::{
 
 /// Default wall-clock bound for one approval callback when no turn timeout is set.
 pub(crate) const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Strong session references retained by the NSHM hub for `closeAll()` retries.
+///
+/// Retry invariant: core `close_all()` re-inserts weak refs for sessions whose
+/// close failed while still alive; these strong refs keep the wrapped session
+/// alive so a retry calls close again.
+pub(crate) type SessionTracker = Arc<Mutex<Vec<Arc<dyn DriverSession>>>>;
+
+pub(crate) fn new_session_tracker() -> SessionTracker {
+    Arc::new(Mutex::new(Vec::new()))
+}
 
 fn approval_unavailable() -> Refused {
     Refused::new(Refusal::Cancelled, "approval callback unavailable")
@@ -569,6 +581,28 @@ fn join_refusal<T>(
     joined.unwrap_or_else(|_| Err(Refused::from(Refusal::Internal)))
 }
 
+async fn cancel_on_abort(
+    session: &Arc<dyn DriverSession>,
+    turn_started: bool,
+    previous_dispatched: bool,
+    observed_clear: bool,
+) -> Refused {
+    let cancel_error = match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
+        Ok(Err(error)) => Some(error),
+        _ => None,
+    };
+    let dispatched = turn_started
+        && if previous_dispatched {
+            observed_clear && session.prompt_dispatched()
+        } else {
+            cancel_error
+                .as_ref()
+                .is_some_and(|error| error.prompt_dispatched)
+                || session.prompt_dispatched()
+        };
+    Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched)
+}
+
 pub(crate) async fn close_session(
     session: Arc<dyn DriverSession>,
 ) -> Result<ReclaimProof, Refused> {
@@ -583,8 +617,22 @@ pub(crate) async fn stream_turn(
     on_approval: Option<&Callback<ApprovalRequestView, ApprovalAnswer>>,
     approval: Option<&ApprovalBridge>,
     turn_timeout: Option<Duration>,
+    signal: Option<AbortSignal>,
 ) -> Result<TurnOutcomeView, JsError> {
+    if signal.as_ref().is_some_and(AbortSignal::aborted) {
+        return Err(refusal_to_js_error(
+            cancel_on_abort(&session, false, false, false).await,
+        ));
+    }
+    let previous_dispatched = session.prompt_dispatched();
     let cancel_session = Arc::clone(&session);
+    let observe_session = Arc::clone(&session);
+    let turn_started = Arc::new(AtomicBool::new(false));
+    let observed_clear = Arc::new(AtomicBool::new(false));
+    let turn_started_notify = Arc::new(tokio::sync::Notify::new());
+    let task_turn_started = Arc::clone(&turn_started);
+    let task_observed_clear = Arc::clone(&observed_clear);
+    let task_turn_started_notify = Arc::clone(&turn_started_notify);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let task = BackgroundTask::spawn(async move {
         let mut sink = JsFrameSink {
@@ -592,7 +640,19 @@ pub(crate) async fn stream_turn(
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
         };
-        session.turn(request, &mut sink).await
+        let turn = async move { session.turn(request, &mut sink).await };
+        tokio::pin!(turn);
+        std::future::poll_fn(|cx| {
+            let poll = turn.as_mut().poll(cx);
+            if !task_turn_started.swap(true, Ordering::SeqCst) {
+                task_turn_started_notify.notify_one();
+            }
+            if !task_observed_clear.load(Ordering::SeqCst) && !observe_session.prompt_dispatched() {
+                task_observed_clear.store(true, Ordering::SeqCst);
+            }
+            poll
+        })
+        .await
     });
     let (approval_rx, _activation) = match (approval, on_approval) {
         (Some(bridge), Some(_)) => {
@@ -609,13 +669,19 @@ pub(crate) async fn stream_turn(
         on_approval,
         approval_rx,
         cancel_session,
+        turn_started,
+        turn_started_notify,
+        previous_dispatched,
+        observed_clear,
         turn_timeout,
+        signal,
     )
     .await
     .map(TurnOutcomeView::from)
     .map_err(refusal_to_js_error)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump_frames<T>(
     mut task: BackgroundTask<Result<T, Refused>>,
     receiver: &mut mpsc::UnboundedReceiver<FrameView>,
@@ -623,13 +689,24 @@ async fn pump_frames<T>(
     on_approval: Option<&Callback<ApprovalRequestView, ApprovalAnswer>>,
     mut approval_rx: Option<mpsc::UnboundedReceiver<ApprovalJob>>,
     session: Arc<dyn DriverSession>,
+    turn_started: Arc<AtomicBool>,
+    turn_started_notify: Arc<tokio::sync::Notify>,
+    previous_dispatched: bool,
+    observed_clear: Arc<AtomicBool>,
     turn_timeout: Option<Duration>,
+    signal: Option<AbortSignal>,
 ) -> Result<T, Refused> {
     let mut pending: Vec<PendingApproval> = Vec::new();
     let mut deadline =
         turn_timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
     let mut paused_at: Option<tokio::time::Instant> = None;
     let result = loop {
+        if turn_started.load(Ordering::SeqCst)
+            && !observed_clear.load(Ordering::SeqCst)
+            && !session.prompt_dispatched()
+        {
+            observed_clear.store(true, Ordering::SeqCst);
+        }
         tokio::select! {
             biased;
             joined = &mut task => {
@@ -641,6 +718,72 @@ async fn pump_frames<T>(
                     }
                 }
                 break result;
+            }
+            _ = async {
+                match signal.as_ref() {
+                    Some(signal) => signal.wait().await,
+                    None => std::future::pending::<()>().await,
+                }
+                while !turn_started.load(Ordering::SeqCst) {
+                    turn_started_notify.notified().await;
+                }
+            }, if signal.is_some() => {
+                let cancel_error =
+                    match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
+                        Ok(Err(error)) => Some(error),
+                        _ => None,
+                    };
+                if previous_dispatched && !observed_clear.load(Ordering::SeqCst) {
+                    // Ambiguous reused-session abort: accept settlement evidence from the turn task.
+                    let settled = tokio::time::timeout(Duration::from_millis(500), async {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                joined = &mut task => break Some(join_refusal(joined)),
+                                frame = receiver.recv() => {
+                                    if frame.is_none() {
+                                        break Some(join_refusal((&mut task).await));
+                                    }
+                                }
+                                job = async {
+                                    approval_rx
+                                        .as_mut()
+                                        .expect("approval channel")
+                                        .recv()
+                                        .await
+                                }, if approval_rx.is_some() => match job {
+                                    Some(job) => {
+                                        let _ = job.reply.send(Err(approval_unavailable()));
+                                    }
+                                    None => approval_rx = None,
+                                },
+                            }
+                        }
+                    })
+                    .await;
+                    let dispatched = match settled {
+                        Ok(Some(Err(error))) => error.prompt_dispatched,
+                        Ok(Some(Ok(_))) => session.prompt_dispatched(),
+                        _ => match cancel_error.as_ref() {
+                            // INVALID_INPUT also signals a duplicate cancel on an active turn.
+                            Some(error) if error.code == Refusal::InvalidInput => {
+                                session.prompt_dispatched()
+                            }
+                            Some(error) => error.prompt_dispatched,
+                            None => session.prompt_dispatched(),
+                        },
+                    };
+                    break Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched));
+                }
+                let dispatched = if previous_dispatched {
+                    session.prompt_dispatched()
+                } else {
+                    cancel_error
+                        .as_ref()
+                        .is_some_and(|error| error.prompt_dispatched)
+                        || session.prompt_dispatched()
+                };
+                break Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched));
             }
             frame = receiver.recv() => match frame {
                 Some(frame) => {
@@ -674,6 +817,12 @@ async fn pump_frames<T>(
                 },
                 None => approval_rx = None,
             },
+            _ = tokio::time::sleep(Duration::from_millis(10)),
+                if previous_dispatched && !observed_clear.load(Ordering::SeqCst) => {
+                if turn_started.load(Ordering::SeqCst) && !session.prompt_dispatched() {
+                    observed_clear.store(true, Ordering::SeqCst);
+                }
+            }
             done = next_approval(&mut pending), if !pending.is_empty() => {
                 if let PendingOutcome::Answered(result, reply) = done {
                     let decision = match result {
@@ -704,6 +853,9 @@ async fn pump_frames<T>(
             }
         }
     };
+    task.0.abort();
+    receiver.close();
+    while receiver.try_recv().is_ok() {}
     for pending in pending.drain(..) {
         let _ = pending.reply.send(Err(approval_unavailable()));
     }
@@ -725,22 +877,49 @@ pub struct Session {
     approval: Option<Arc<ApprovalBridge>>,
     turn_gate: Arc<AsyncMutex<()>>,
     turn_timeout: Option<Duration>,
+    tracker: Option<SessionTracker>,
 }
 
 impl Session {
+    #[cfg(test)]
     pub(crate) fn new(
         session: Box<dyn DriverSession>,
         profile: SessionProfileView,
         approval: Option<Arc<ApprovalBridge>>,
         turn_timeout: Option<Duration>,
     ) -> Self {
+        Self::from_shared(Arc::from(session), profile, approval, turn_timeout, None)
+    }
+
+    pub(crate) fn tracked(
+        session: Arc<dyn DriverSession>,
+        profile: SessionProfileView,
+        approval: Option<Arc<ApprovalBridge>>,
+        turn_timeout: Option<Duration>,
+        tracker: SessionTracker,
+    ) -> Self {
+        tracker
+            .lock()
+            .expect("session tracker poisoned")
+            .push(Arc::clone(&session));
+        Self::from_shared(session, profile, approval, turn_timeout, Some(tracker))
+    }
+
+    fn from_shared(
+        session: Arc<dyn DriverSession>,
+        profile: SessionProfileView,
+        approval: Option<Arc<ApprovalBridge>>,
+        turn_timeout: Option<Duration>,
+        tracker: Option<SessionTracker>,
+    ) -> Self {
         Self {
-            session: Arc::from(session),
+            session,
             profile,
             cancel: Arc::new(AsyncMutex::new(None)),
             approval,
             turn_gate: Arc::new(AsyncMutex::new(())),
             turn_timeout,
+            tracker,
         }
     }
 
@@ -752,7 +931,8 @@ impl Session {
         session: &Arc<dyn DriverSession>,
         profile: SessionProfileView,
         request: TurnRequestView,
-    ) -> Result<TurnRequest, JsError> {
+    ) -> Result<(TurnRequest, Option<AbortSignal>), JsError> {
+        let signal = request.signal;
         if request
             .profile
             .is_some_and(|requested| requested != profile)
@@ -827,15 +1007,39 @@ impl Session {
         if let TurnRequest::PureReasoning(pure) = &request
             && !session.pure_reasoning_support().is_supported()
         {
+            if signal.as_ref().is_some_and(AbortSignal::aborted) {
+                return Err(refusal_to_js_error(
+                    cancel_on_abort(session, false, false, false).await,
+                ));
+            }
             let driver = Arc::clone(session);
-            let attestation =
-                join_refusal(BackgroundTask::spawn(async move { driver.attest().await }).await)
-                    .map_err(refusal_to_js_error)?;
+            let mut attestation = BackgroundTask::spawn(async move { driver.attest().await });
+            let attestation = tokio::select! {
+                biased;
+                joined = &mut attestation => {
+                    join_refusal(joined).map_err(refusal_to_js_error)?
+                }
+                () = async {
+                    match signal.as_ref() {
+                        Some(signal) => signal.wait().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if signal.is_some() => {
+                    return Err(refusal_to_js_error(
+                        cancel_on_abort(session, false, false, false).await,
+                    ));
+                }
+            };
+            if signal.as_ref().is_some_and(AbortSignal::aborted) {
+                return Err(refusal_to_js_error(
+                    cancel_on_abort(session, false, false, false).await,
+                ));
+            }
             attestation
                 .check_prelude(&pure.destination)
                 .map_err(refusal_to_js_error)?;
         }
-        Ok(request)
+        Ok((request, signal))
     }
 }
 
@@ -863,11 +1067,25 @@ impl Session {
                 value.turn_timeout,
             )
         });
-        let _turn = turn_gate.lock().await;
+        let gate_signal = request.signal.clone();
+        let _turn = tokio::select! {
+            biased;
+            gate = turn_gate.lock() => gate,
+            () = async {
+                match gate_signal.as_ref() {
+                    Some(signal) => signal.wait().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if gate_signal.is_some() => {
+                return Err(refusal_to_js_error(
+                    Refused::from(Refusal::Cancelled).with_prompt_dispatched(false),
+                ));
+            }
+        };
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let request = Self::prepare_turn(&session, profile, request).await?;
+        let (request, signal) = Self::prepare_turn(&session, profile, request).await?;
         stream_turn(
             session,
             request,
@@ -875,6 +1093,7 @@ impl Session {
             on_approval.as_ref(),
             approval.as_deref(),
             turn_timeout,
+            signal,
         )
         .await
     }
@@ -967,8 +1186,13 @@ impl Session {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let session = this.with(|value| value.session.clone());
+        let (session, turn_gate) =
+            this.with(|value| (value.session.clone(), value.turn_gate.clone()));
         let selection: agents_hub::ModelSelection = selection.into();
+        let _gate = turn_gate.lock().await;
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
         join_refusal(BackgroundTask::spawn(async move { session.set_model(selection).await }).await)
             .map_err(refusal_to_js_error)
     }
@@ -1026,8 +1250,14 @@ impl Session {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let session = this.with(|value| value.session.clone());
-        let cancel = this.with(|value| value.cancel.clone());
+        let (session, cancel, tracker) = this.with(|value| {
+            (
+                value.session.clone(),
+                value.cancel.clone(),
+                value.tracker.clone(),
+            )
+        });
+        let tracked = tracker.as_ref().map(|_| session.clone());
         let pending = cancel.lock().await.take();
         let mut close = BackgroundTask::spawn(async move { session.close().await });
         let mut proof = None;
@@ -1071,6 +1301,12 @@ impl Session {
         };
         match proof {
             Ok(proof) => {
+                if let (Some(tracker), Some(tracked)) = (tracker, tracked) {
+                    tracker
+                        .lock()
+                        .expect("session tracker poisoned")
+                        .retain(|entry| !Arc::ptr_eq(entry, &tracked));
+                }
                 this.dispose();
                 match cancel_error {
                     Some(error) => Err(refusal_to_js_error(error)),
@@ -1124,7 +1360,7 @@ impl FrameSink for JsFrameSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::FRAME_OVERHEAD_BYTES;
+    use crate::events::{FRAME_OVERHEAD_BYTES, USAGE_FRAME_BYTES};
     use crate::views::{Cleanup as CleanupView, ReclaimClass, TreeExit as TreeExitView};
     use agents_hub::{
         AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
@@ -1236,6 +1472,30 @@ mod tests {
     }
 
     #[test]
+    fn usage_frame_is_mapped_and_charged_against_turn_budget() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let mut sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
+        };
+        sink.push(TurnFrame::Usage {
+            usage: agents_hub::Usage::new(7, 9).into(),
+        })
+        .expect("usage frame within budget");
+        let frame = receiver.try_recv().expect("forwarded usage frame");
+        assert!(matches!(
+            frame,
+            FrameView::Usage { seq: 1, usage }
+                if usage.input_tokens == 7 && usage.output_tokens == 9
+        ));
+        assert_eq!(
+            sink.budget.lock().expect("budget").bytes,
+            USAGE_FRAME_BYTES + FRAME_OVERHEAD_BYTES
+        );
+    }
+
+    #[test]
     fn sink_refuses_empty_delta_flood_before_unbounded_queue_growth() {
         let (sender, _receiver) = mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
@@ -1283,6 +1543,11 @@ mod tests {
             None,
             None,
             Arc::new(ZombieDriver),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
+            false,
+            Arc::new(AtomicBool::new(false)),
+            None,
             None,
         )
         .await;
@@ -1346,6 +1611,7 @@ mod tests {
             None,
             None,
             Some(Duration::from_millis(20)),
+            None,
         )
         .await
         .expect_err("refused cancel must surface instead of TIMEOUT");
@@ -1378,6 +1644,7 @@ mod tests {
             None,
             None,
             Some(Duration::from_millis(20)),
+            None,
         )
         .await
         .expect_err("bounded interactive turn must time out");
@@ -1493,6 +1760,7 @@ mod tests {
             output_schema: None,
             instructions: None,
             attachments: Vec::new(),
+            signal: None,
         }
     }
 
@@ -1504,6 +1772,7 @@ mod tests {
             output_schema: Some(schema),
             instructions: None,
             attachments: Vec::new(),
+            signal: None,
         }
     }
 
@@ -1512,7 +1781,7 @@ mod tests {
         let prompt = "\\ /Users/private/file api_key".to_owned();
         let output_schema = json!({"data": "x".repeat(70 * 1024)});
         let driver = gated_driver(CapabilitySupport::ProtocolUnsupported);
-        let prepared = Session::prepare_turn(
+        let (prepared, _signal) = Session::prepare_turn(
             &driver,
             SessionProfileView::StructuredShot,
             structured_request(&prompt, output_schema.clone()),
@@ -1529,7 +1798,7 @@ mod tests {
     #[tokio::test]
     async fn prepare_turn_uses_pure_reasoning_support_for_prelude_gate() {
         let supported = gated_driver(CapabilitySupport::Supported);
-        let prepared = Session::prepare_turn(
+        let (prepared, _signal) = Session::prepare_turn(
             &supported,
             SessionProfileView::PureReasoning,
             pure_request(),
@@ -1554,9 +1823,10 @@ mod tests {
         let driver = gated_driver(CapabilitySupport::Supported);
         let mut pure = pure_request();
         pure.instructions = Some("caller @ instruction".to_owned());
-        let prepared = Session::prepare_turn(&driver, SessionProfileView::PureReasoning, pure)
-            .await
-            .expect("pure request with instructions prepares");
+        let (prepared, _signal) =
+            Session::prepare_turn(&driver, SessionProfileView::PureReasoning, pure)
+                .await
+                .expect("pure request with instructions prepares");
         let TurnRequest::PureReasoning(pure) = prepared else {
             panic!("expected PureReasoning request");
         };
@@ -1564,7 +1834,7 @@ mod tests {
 
         let mut structured = structured_request(r#"{"task":true}"#, json!({"type": "object"}));
         structured.instructions = Some("structured @ instruction".to_owned());
-        let prepared =
+        let (prepared, _signal) =
             Session::prepare_turn(&driver, SessionProfileView::StructuredShot, structured)
                 .await
                 .expect("structured-shot request with instructions prepares");
@@ -1585,6 +1855,127 @@ mod tests {
             .await
             .expect_err("instructions are rejected for agentic turns");
         assert_eq!(error.code(), Some("INVALID_INPUT"));
+    }
+
+    struct AttestGateDriver {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        attest_calls: Arc<std::sync::atomic::AtomicUsize>,
+        cancel_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DriverSession for AttestGateDriver {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn pure_reasoning_support(&self) -> PureReasoningSupport {
+            PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            self.attest_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            self.cancel_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    fn abort_cancelled(error: &JsError) -> bool {
+        if error.code() != Some("CANCELLED") {
+            return false;
+        }
+        let JsError::Fields(fields) = error else {
+            return false;
+        };
+        fields
+            .field("promptDispatched")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+    }
+
+    #[tokio::test]
+    async fn prepare_turn_aborted_signal_cancels_before_attestation() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let attest_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let driver: Arc<dyn DriverSession> = Arc::new(AttestGateDriver {
+            entered,
+            release,
+            attest_calls: Arc::clone(&attest_calls),
+            cancel_calls: Arc::clone(&cancel_calls),
+        });
+        let signal = AbortSignal::default();
+        signal.abort();
+        let mut request = pure_request();
+        request.signal = Some(signal);
+        let error = Session::prepare_turn(&driver, SessionProfileView::PureReasoning, request)
+            .await
+            .expect_err("already-aborted request must cancel before attestation");
+        assert!(abort_cancelled(&error), "unexpected: {error:?}");
+        assert_eq!(attest_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn prepare_turn_abort_during_attestation_cancels() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let attest_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let driver: Arc<dyn DriverSession> = Arc::new(AttestGateDriver {
+            entered: Arc::clone(&entered),
+            release,
+            attest_calls: Arc::clone(&attest_calls),
+            cancel_calls: Arc::clone(&cancel_calls),
+        });
+        let signal = AbortSignal::default();
+        let aborter = tokio::spawn({
+            let signal = signal.clone();
+            async move {
+                entered.notified().await;
+                signal.abort();
+            }
+        });
+        let mut request = pure_request();
+        request.signal = Some(signal.clone());
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            Session::prepare_turn(&driver, SessionProfileView::PureReasoning, request),
+        )
+        .await
+        .expect("abort during attestation must not hang")
+        .expect_err("aborted attestation must cancel");
+        aborter.await.expect("aborter");
+        assert!(signal.aborted());
+        assert!(abort_cancelled(&error), "unexpected: {error:?}");
+        assert_eq!(attest_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

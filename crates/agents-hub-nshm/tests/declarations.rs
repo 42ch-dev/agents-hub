@@ -50,7 +50,14 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             "missing adaptation view field {field}:\n{dts}"
         );
     }
-    let tokens: Vec<&str> = dts
+    // `FailureStage` is the one approved declaration carrying the sanitized
+    // `"spawn"` stage literal; every other host-detail token stays forbidden.
+    let host_surface: String = dts
+        .lines()
+        .filter(|line| !line.starts_with("export type FailureStage ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tokens: Vec<&str> = host_surface
         .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
         .collect();
     for word in [
@@ -70,6 +77,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
     for signature in [
         "static open(options?: OpenOptions | null): Promise<AgentsHub>",
         "discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>",
+        "discoverSummary(options?: DiscoveryOptionsView | null): Promise<(RuntimeSummaryView)[]>",
+        "doctor(options?: DoctorOptionsView | null): Promise<DoctorReportView>",
         "findRuntime(entry: string, options?: DiscoveryOptionsView | null): Promise<RuntimeView | null>",
         "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
         "inspectProfileBinding(runtime: RuntimeView, binding: string, profile: SessionProfileView): ProfileBindingView",
@@ -82,7 +91,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "static refusalRetryable(error: unknown): boolean",
         "static refusalRecoveryClass(error: unknown): RecoveryClass",
         "static refusalTrustReason(error: unknown): TrustFailureReason | null",
+        "static refusalStage(error: unknown): FailureStage | null",
+        "static refusalExitCode(error: unknown): number | null",
+        "static refusalProtocolCode(error: unknown): number | null",
+        "static validateOutputSchema(schema: unknown): void",
         "close(): Promise<void>",
+        "closeAll(): Promise<ReclaimProofView>",
         "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null, onApproval?: ((request: ApprovalRequestView) => ApprovalDecisionView | Promise<ApprovalDecisionView>) | null): Promise<TurnOutcomeView>",
         "id(): string",
         "resumeToken(): string | null",
@@ -130,6 +144,10 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("permissionMode?: PermissionMode | null;"),
         "missing ContractView permission mode field:\n{dts}"
     );
+    assert!(
+        dts.contains("signal?: AbortSignal | null;"),
+        "missing TurnRequestView signal field:\n{dts}"
+    );
     for declaration in [
         "export type AdaptationStatus = \"ready\" | \"unadapted\" | \"probe_failed\";",
         "export type AdaptationReason = \"none\" | \"not_installed\" | \"driver_not_registered\" | \"untrusted_file\" | \"discovery_probe_failed\";",
@@ -156,6 +174,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "export type TrustFailureReason = \"unreadable\" | \"not_regular_file\" | \"not_executable\" | \"world_writable\" | \"foreign_owner\" | \"identity_unobservable\" | \"identity_changed\" | \"shebang_chain_too_deep\" | \"shebang_line_too_long\" | \"shebang_not_utf8\" | \"empty_shebang\" | \"shebang_not_absolute\" | \"dacl_unreadable\" | \"untrusted_dacl\" | \"untrusted_owner\" | \"unsupported_platform\";",
         "export type RecoveryClass = \"retry\" | \"caller_action\" | \"external_action\" | \"permanent\";",
         "export type ApprovalKindView = \"tool_call\" | \"command_execution\" | \"file_change\" | \"permissions\" | \"user_input\" | \"other\";",
+        "export type RuntimeStatus = \"verified\" | \"not_installed\" | \"probe_failed\" | \"untrusted\";",
+        "export type FailureStage = \"discovery\" | \"trust\" | \"spawn\" | \"startup\" | \"initialize\" | \"session_new\" | \"auth_check\" | \"prelude_seal\" | \"prompt_dispatch\" | \"stream\" | \"approval\" | \"cancel\" | \"reclaim\" | \"catalog\";",
         "export type ApprovalDecisionView =",
         "| { kind: \"allow_once\" }",
         "| { kind: \"allow_always\" }",
@@ -212,7 +232,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 27] = [
+    let expectations: [(&str, &[&str]); 31] = [
         (
             "DiscoveryView",
             &[
@@ -250,6 +270,10 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             "AdaptationView",
             &[
                 "entry: string;",
+                "displayName?: string | null;",
+                "homepage?: string | null;",
+                "loginHint?: string | null;",
+                "installHint?: string | null;",
                 "status: AdaptationStatus;",
                 "reason: AdaptationReason;",
                 "supportedProfiles: (SessionProfileView)[];",
@@ -277,6 +301,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "supportsSteering?: boolean | null;",
                 "supportsSandboxPolicy?: boolean | null;",
                 "supportsInstructions?: boolean | null;",
+                "supportsPersistSession?: boolean | null;",
                 "supportsMaxTurns?: boolean | null;",
                 "supportsSessionEnv?: boolean | null;",
                 "supportsSetModel?: boolean | null;",
@@ -443,6 +468,56 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "outputSchema?: unknown | null;",
                 "instructions?: string | null;",
                 "attachments?: (ContentBlockView)[];",
+                "signal?: AbortSignal | null;",
+            ],
+        ),
+        (
+            "RuntimeSummaryView",
+            &[
+                "entry: string;",
+                "displayName?: string | null;",
+                "homepage?: string | null;",
+                "loginHint?: string | null;",
+                "installHint?: string | null;",
+                "status: RuntimeStatus;",
+                "runtime?: RuntimeView | null;",
+                "trustFailureReason?: TrustFailureReason | null;",
+                "adaptation: AdaptationView;",
+                "profileBindings: (ProfileBindingView)[];",
+                "hostAuth: HostAuthStatus;",
+                "catalogTier: CatalogTier;",
+            ],
+        ),
+        (
+            "DoctorOptionsView",
+            &[
+                "discovery?: DiscoveryOptionsView | null;",
+                "probe?: boolean | null;",
+                "entry?: string | null;",
+            ],
+        ),
+        ("DoctorReportView", &["entries: (DoctorEntryView)[];"]),
+        (
+            "DoctorEntryView",
+            &[
+                "entry: string;",
+                "displayName?: string | null;",
+                "homepage?: string | null;",
+                "loginHint?: string | null;",
+                "installHint?: string | null;",
+                "status: RuntimeStatus;",
+                "runtime?: RuntimeView | null;",
+                "trustFailureReason?: TrustFailureReason | null;",
+                "fixHint?: string | null;",
+                "adaptation: AdaptationView;",
+                "profileBindings: (ProfileBindingView)[];",
+                "hostAuth: HostAuthStatus;",
+                "catalogTier: CatalogTier;",
+                "probeProfile?: SessionProfileView | null;",
+                "probeLatencyMs?: number | null;",
+                "probeHostAuth?: HostAuthStatus | null;",
+                "probeFailureStage?: FailureStage | null;",
+                "probeRefusal?: RefusalCode | null;",
             ],
         ),
         (
@@ -505,6 +580,7 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         "tool_call_update",
         "status",
         "plan",
+        "usage",
     ] {
         assert!(
             dts.contains(&format!("kind: \"{kind}\"")),
@@ -547,7 +623,11 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         .split("\nexport interface ")
         .next()
         .expect("event union only");
-    assert_eq!(union.matches("seq: number;").count(), 6);
+    assert_eq!(union.matches("seq: number;").count(), 7);
+    assert!(
+        union.contains("usage: UsageView;"),
+        "missing live usage frame payload:\n{union}"
+    );
     for forbidden in [
         "delta?:",
         "input_preview",

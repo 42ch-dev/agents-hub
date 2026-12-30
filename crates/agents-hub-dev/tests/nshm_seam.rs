@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use agents_hub_dev::{DevAgentsHub, DevSession, HubFake};
 use agents_hub_nshm::{
     AdaptationReason, AdaptationStatus, CatalogSource, ContractView, DestinationView,
-    DiscoveryOptionsView, DiscoveryView, DriverId, ModelSelectionView, ReclaimClass, RuntimeView,
-    SessionProfileView, StopReason, TreeExit, TurnRequestView,
+    DiscoveryOptionsView, DiscoveryView, DriverId, HostAuthStatus, ModelSelectionView,
+    ReclaimClass, RuntimeStatus, RuntimeView, SessionProfileView, StopReason, TreeExit,
+    TurnRequestView,
 };
 use nsh_core::element::Instance;
 use nsh_core::fake::Fake;
@@ -247,6 +248,37 @@ async fn missing_latency_helper_is_reported_as_not_installed() {
         .expect("latency adaptation");
     assert_eq!(adaptation.status, AdaptationStatus::Unadapted);
     assert_eq!(adaptation.reason, AdaptationReason::NotInstalled);
+
+    let summaries = DevAgentsHub::discover_summary(hub.clone(), None)
+        .await
+        .expect("discover summary");
+    let summary = summaries
+        .iter()
+        .find(|summary| summary.entry == "fixture-latency-process")
+        .expect("latency summary");
+    assert_eq!(summary.status, RuntimeStatus::NotInstalled);
+    assert!(summary.runtime.is_none());
+    assert_eq!(summary.adaptation.status, AdaptationStatus::Unadapted);
+    assert_eq!(summary.adaptation.reason, AdaptationReason::NotInstalled);
+    assert_eq!(summary.profile_bindings, adaptation.profile_bindings);
+    assert_eq!(summary.host_auth, HostAuthStatus::Unobserved);
+    assert_eq!(summary.catalog_tier, adaptation.catalog_tier);
+
+    let report = DevAgentsHub::doctor(hub.clone(), None)
+        .await
+        .expect("doctor");
+    let doctor = report
+        .entries
+        .iter()
+        .find(|entry| entry.entry == "fixture-latency-process")
+        .expect("latency doctor entry");
+    assert_eq!(doctor.status, RuntimeStatus::NotInstalled);
+    assert_eq!(doctor.adaptation.status, AdaptationStatus::Unadapted);
+    assert_eq!(doctor.adaptation.reason, AdaptationReason::NotInstalled);
+    assert_eq!(doctor.profile_bindings, adaptation.profile_bindings);
+    assert_eq!(doctor.host_auth, HostAuthStatus::Unobserved);
+    assert_eq!(doctor.catalog_tier, adaptation.catalog_tier);
+    assert!(doctor.fix_hint.is_some());
     DevAgentsHub::close(hub).await.expect("close hub");
 }
 

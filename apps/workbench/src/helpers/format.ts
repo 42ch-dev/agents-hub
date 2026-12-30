@@ -146,6 +146,10 @@ export function frameDetail(frame: FrameView): string {
     case "tool_call_update": return `${frame.id} ${frame.output}`;
     case "status": return frame.message;
     case "plan": return frame.text;
+    case "usage": return t("console.usageSummary", {
+      inputTokens: frame.usage.inputTokens,
+      outputTokens: frame.usage.outputTokens,
+    });
   }
 }
 

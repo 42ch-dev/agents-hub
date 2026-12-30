@@ -8,6 +8,8 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
+use crate::views::UsageView;
+
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_TOOL_NAME_BYTES: usize = 128;
 /// Explicit per-turn frame memory guard. Exceeding it returns a clear
@@ -16,6 +18,8 @@ pub(crate) const MAX_BYTES_PER_TURN: usize = 64 * 1024 * 1024;
 /// Fixed per-frame memory cost charged for every variant so empty payloads
 /// still count against the per-turn queue budget.
 pub(crate) const FRAME_OVERHEAD_BYTES: usize = 64;
+/// Fixed bounded per-frame cost charged for a usage snapshot.
+pub(crate) const USAGE_FRAME_BYTES: usize = 64;
 
 /// One ordered, allowlisted event delivered for a turn.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +81,13 @@ pub enum FrameView {
         /// Plan or status text, truncated to the metadata byte limit.
         text: String,
     },
+    /// Live token usage reported mid-turn by the harness.
+    Usage {
+        /// Monotonic per-turn sequence number.
+        seq: u64,
+        /// Reported usage so far.
+        usage: UsageView,
+    },
 }
 
 impl FrameView {
@@ -89,7 +100,8 @@ impl FrameView {
             | Self::ToolCall { seq, .. }
             | Self::ToolCallUpdate { seq, .. }
             | Self::Status { seq, .. }
-            | Self::Plan { seq, .. } => *seq,
+            | Self::Plan { seq, .. }
+            | Self::Usage { seq, .. } => *seq,
         }
     }
 
@@ -120,6 +132,7 @@ impl FrameView {
                 .saturating_add(diff.as_ref().map_or(0, String::len)),
             Self::Status { .. } => 8,
             Self::Plan { text, .. } => text.len(),
+            Self::Usage { .. } => USAGE_FRAME_BYTES,
         };
         payload.saturating_add(FRAME_OVERHEAD_BYTES)
     }
@@ -302,6 +315,14 @@ impl FrameView {
                 )?;
                 host.set_field(object, "text", text.to_js(host)?.into_raw())?;
             }
+            Self::Usage { usage, .. } => {
+                host.set_field(
+                    object,
+                    "kind",
+                    JsOwned::new(host, host.new_string("usage")?).into_raw(),
+                )?;
+                host.set_field(object, "usage", usage.to_js(host)?.into_raw())?;
+            }
         }
         Ok(owned)
     }
@@ -312,8 +333,9 @@ impl JsValue for FrameView {
         types.declare("FrameView", |types| {
             let common = "  seq: number;\n";
             let tool_call_status = ToolCallStatusView::ts_type(types);
+            let usage = UsageView::ts_type(types);
             format!(
-                "export type FrameView =\n  | {{ kind: \"text\";\n{common}  delta: string; }}\n  | {{ kind: \"thought\";\n{common}  delta: string; }}\n  | {{ kind: \"tool_call\";\n{common}  id: string;\n  name: string;\n  input: {}; }}\n  | {{ kind: \"tool_call_update\";\n{common}  id: string;\n  output: string;\n  status?: {tool_call_status} | null;\n  isError?: boolean | null;\n  exitCode?: number | null;\n  diff?: string | null; }}\n  | {{ kind: \"status\";\n{common}  message: {}; }}\n  | {{ kind: \"plan\";\n{common}  text: string; }}",
+                "export type FrameView =\n  | {{ kind: \"text\";\n{common}  delta: string; }}\n  | {{ kind: \"thought\";\n{common}  delta: string; }}\n  | {{ kind: \"tool_call\";\n{common}  id: string;\n  name: string;\n  input: {}; }}\n  | {{ kind: \"tool_call_update\";\n{common}  id: string;\n  output: string;\n  status?: {tool_call_status} | null;\n  isError?: boolean | null;\n  exitCode?: number | null;\n  diff?: string | null; }}\n  | {{ kind: \"status\";\n{common}  message: {}; }}\n  | {{ kind: \"plan\";\n{common}  text: string; }}\n  | {{ kind: \"usage\";\n{common}  usage: {usage}; }}",
                 Value::ts_type(types),
                 StatusMessage::ts_type(types),
             )
@@ -412,6 +434,10 @@ impl EventMapper {
             TurnFrame::Plan { text } => FrameView::Plan {
                 seq,
                 text: truncate_utf8(text, MAX_METADATA_BYTES),
+            },
+            TurnFrame::Usage { usage } => FrameView::Usage {
+                seq,
+                usage: UsageView::from(usage.to_usage()),
             },
             // Unknown non-error variants are preserved without fabricating a failure.
             _ => FrameView::Plan {
@@ -861,6 +887,46 @@ mod tests {
             message: StatusMessage::Running,
         };
         assert_eq!(status.budget_bytes(), 8 + FRAME_OVERHEAD_BYTES);
+    }
+
+    #[test]
+    fn maps_usage_frame_with_sequence_and_fixed_budget() {
+        use agents_hub::Usage;
+
+        let usage = Usage {
+            input_tokens: 10,
+            output_tokens: 20,
+            cache_read_tokens: Some(3),
+            cache_write_tokens: Some(4),
+            reasoning_tokens: Some(5),
+            cost_usd: Some(0.0125),
+            context_window_used: Some(900),
+            context_window_size: Some(200_000),
+        };
+        let mut mapper = EventMapper::default();
+        let mapped = mapper.map(TurnFrame::Usage {
+            usage: usage.into(),
+        });
+        assert_eq!(mapped.seq(), 1);
+        assert_eq!(
+            mapped,
+            FrameView::Usage {
+                seq: 1,
+                usage: UsageView::from(usage),
+            }
+        );
+        assert_eq!(
+            mapped.budget_bytes(),
+            USAGE_FRAME_BYTES + FRAME_OVERHEAD_BYTES
+        );
+        let sparse = mapper.map(TurnFrame::Usage {
+            usage: Usage::new(0, 0).into(),
+        });
+        assert_eq!(sparse.seq(), 2);
+        assert_eq!(
+            sparse.budget_bytes(),
+            USAGE_FRAME_BYTES + FRAME_OVERHEAD_BYTES
+        );
     }
 
     #[test]

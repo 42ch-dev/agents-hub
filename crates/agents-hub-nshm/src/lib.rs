@@ -46,15 +46,21 @@ use agents_hub::{
 #[cfg(test)]
 use async_trait::async_trait;
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
+use tokio::sync::RwLock;
 
+mod abort;
 mod events;
 mod session;
 mod views;
+pub use abort::AbortSignal;
 #[cfg(test)]
 use events::EventMapper;
 pub use events::{FrameView, StatusMessage, ToolCallStatusView};
 pub use session::Session;
-use session::{ApprovalBridge, DEFAULT_APPROVAL_TIMEOUT, close_session, stream_turn};
+use session::{
+    ApprovalBridge, DEFAULT_APPROVAL_TIMEOUT, SessionTracker, close_session, new_session_tracker,
+    stream_turn,
+};
 #[cfg(test)]
 use session::{FrameBudget, JsFrameSink};
 use views::handle_closed;
@@ -64,13 +70,15 @@ pub use views::{
     ApprovalRequestView, CapabilitySupport, CapabilitySupportView, CapabilityView, CatalogReason,
     CatalogSource, CatalogTier, Cleanup, ClientInfoView, ContentBlockView, ContractView,
     DestinationView, DiscoveryFailureReason, DiscoveryFailureView, DiscoveryOptionsView,
-    DiscoveryView, DriverId, EnvVarView, HostAuthStatus, LeaderExit, McpServerView,
-    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
-    ProfileBindingView, ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass,
-    ReclaimProofView, ReclaimReason, RecoveryClass, RefusalCode, RefusalProbe, RefusalTrustProbe,
-    RefusalView, RunOnceResultView, RuntimeView, SandboxPolicyView, SessionProfileView,
-    SpellingView, StopReason, StopView, StructuredShotSupportView, TreeExit, TrustFailureReason,
-    TurnOutcomeView, TurnRequestView, UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
+    DiscoveryView, DoctorEntryView, DoctorOptionsView, DoctorReportView, DriverId, EnvVarView,
+    FailureStage, HostAuthStatus, LeaderExit, McpServerView, ModelCatalogView, ModelSelectionView,
+    ModelView, OpenOptions, PermissionMode, ProbeView, ProfileBindingView, ProviderKind,
+    ProviderView, PureReasoningSupportView, ReclaimClass, ReclaimProofView, ReclaimReason,
+    RecoveryClass, RefusalCode, RefusalDiagnosticProbe, RefusalProbe, RefusalTrustProbe,
+    RefusalView, RunOnceResultView, RuntimeStatus, RuntimeSummaryView, RuntimeView,
+    SandboxPolicyView, SessionProfileView, SpellingView, StopReason, StopView,
+    StructuredShotSupportView, TreeExit, TrustFailureReason, TurnOutcomeView, TurnRequestView,
+    UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -136,6 +144,8 @@ struct RegisteredExtraRuntime {
 pub struct AgentsHub {
     hub: agents_hub::AgentsHub,
     extra_runtimes: Vec<RegisteredExtraRuntime>,
+    lifecycle: Arc<RwLock<()>>,
+    sessions: SessionTracker,
 }
 
 impl AgentsHub {
@@ -173,6 +183,8 @@ impl AgentsHub {
         Self {
             hub,
             extra_runtimes,
+            lifecycle: Arc::new(RwLock::new(())),
+            sessions: new_session_tracker(),
         }
     }
 }
@@ -188,6 +200,8 @@ impl AgentsHub {
         Ok(Self {
             hub,
             extra_runtimes: Vec::new(),
+            lifecycle: Arc::new(RwLock::new(())),
+            sessions: new_session_tracker(),
         })
     }
 
@@ -238,6 +252,32 @@ impl AgentsHub {
     #[must_use]
     pub fn refusal_trust_reason(error: RefusalTrustProbe) -> Option<TrustFailureReason> {
         views::refusal_trust_reason(error)
+    }
+
+    /// Returns the sanitized failure stage attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_stage(error: RefusalDiagnosticProbe) -> Option<FailureStage> {
+        views::refusal_stage(error)
+    }
+
+    /// Returns the process exit code attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_exit_code(error: RefusalDiagnosticProbe) -> Option<i32> {
+        views::refusal_exit_code(error)
+    }
+
+    /// Returns the protocol error code attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_protocol_code(error: RefusalDiagnosticProbe) -> Option<i64> {
+        views::refusal_protocol_code(error)
+    }
+
+    /// Validates a JSON Schema against the portable strict-object subset.
+    ///
+    /// # Errors
+    /// Returns `INVALID_INPUT` naming the JSON pointer when the schema leaves the subset.
+    pub fn validate_output_schema(schema: serde_json::Value) -> Result<(), JsError> {
+        agents_hub::validate_portable_output_schema(&schema).map_err(refusal_to_js_error)
     }
 
     /// Discovers verified runtime handles without exposing host details.
@@ -303,7 +343,7 @@ impl AgentsHub {
                 .cloned()
                 .unwrap_or(Discovered::NotInstalled);
             let adaptation = agents_hub::classify(entry, &discovered, &hub);
-            view.adaptations.push(adaptation_view(adaptation));
+            view.adaptations.push(adaptation_view(entry, adaptation));
             if runtime_entries.contains(&entry.id) {
                 continue;
             }
@@ -334,7 +374,7 @@ impl AgentsHub {
             });
             let adaptation =
                 agents_hub::classify(&extra.entry, &Discovered::Verified(extra.handle), &hub);
-            let mut adaptation = adaptation_view(adaptation);
+            let mut adaptation = adaptation_view(&extra.entry, adaptation);
             if let Some(source) = extra.catalog_source {
                 adaptation.catalog_available = true;
                 adaptation.catalog_source = Some(source);
@@ -344,6 +384,94 @@ impl AgentsHub {
             view.adaptations.push(adaptation);
         }
         Ok(view)
+    }
+
+    /// Runs discovery and returns joined metadata, verdict and adaptation rows per manifest entry.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` when the hub is disposed or a refusal when discovery fails.
+    pub async fn discover_summary(
+        this: Instance<Self>,
+        options: Option<DiscoveryOptionsView>,
+    ) -> Result<Vec<RuntimeSummaryView>, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let (hub, extra_runtimes) =
+            this.with(|value| (value.hub.clone(), value.extra_runtimes.clone()));
+        let options: agents_hub::DiscoveryOptions =
+            options.map_or_else(agents_hub::DiscoveryOptions::new, Into::into);
+        let summary_hub = hub.clone();
+        let summaries =
+            nsh_core::element::background(
+                async move { summary_hub.discover_summary(options).await },
+            )
+            .await
+            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+            .map_err(refusal_to_js_error)?;
+        let mut views: Vec<RuntimeSummaryView> = summaries
+            .into_iter()
+            .map(RuntimeSummaryView::from)
+            .collect();
+        for extra in extra_runtimes {
+            let runtime_handle = extra.handle.as_str().to_owned();
+            let adaptation =
+                agents_hub::classify(&extra.entry, &Discovered::Verified(extra.handle), &hub);
+            let profile_bindings: Vec<ProfileBindingView> = adaptation
+                .profile_bindings
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect();
+            let host_auth = aggregate_host_auth(&profile_bindings);
+            let mut adaptation = adaptation_view(&extra.entry, adaptation);
+            let mut catalog_tier = adaptation.catalog_tier;
+            if let Some(source) = extra.catalog_source {
+                adaptation.catalog_available = true;
+                adaptation.catalog_source = Some(source);
+                adaptation.catalog_tier = CatalogTier::Catalog;
+                adaptation.catalog_reason = None;
+                catalog_tier = CatalogTier::Catalog;
+            }
+            views.push(RuntimeSummaryView {
+                entry: extra.entry.id.clone(),
+                display_name: extra.entry.display_name.clone(),
+                homepage: extra.entry.homepage.clone(),
+                login_hint: extra.entry.login_hint.clone(),
+                install_hint: extra.entry.install_hint.clone(),
+                status: RuntimeStatus::Verified,
+                runtime: Some(RuntimeView {
+                    handle: runtime_handle,
+                    entry: extra.entry.id.clone(),
+                }),
+                trust_failure_reason: None,
+                adaptation,
+                profile_bindings,
+                host_auth,
+                catalog_tier,
+            });
+        }
+        Ok(views)
+    }
+
+    /// Diagnoses selected manifest entries without sending prompts or reading credentials.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` when the hub is disposed or a refusal when diagnosis fails.
+    pub async fn doctor(
+        this: Instance<Self>,
+        options: Option<DoctorOptionsView>,
+    ) -> Result<DoctorReportView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let hub = this.with(|value| value.hub.clone());
+        let options = options.map_or_else(agents_hub::DoctorOptions::new, Into::into);
+        let report = nsh_core::element::background(async move { hub.doctor(options).await })
+            .await
+            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+            .map_err(refusal_to_js_error)?;
+        Ok(report.into())
     }
 
     /// Resolves a canonical entry id or alias to a verified runtime without exposing host details.
@@ -585,12 +713,19 @@ impl AgentsHub {
             return Err(handle_closed());
         }
         let profile_name = contract.profile;
+        let lifecycle = this.with(|value| value.lifecycle.clone());
+        let _guard = lifecycle.read().await;
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
         let opened = open_core_session(&this, runtime, contract).await?;
-        Ok(Session::new(
-            opened.session,
+        let sessions = this.with(|value| value.sessions.clone());
+        Ok(Session::tracked(
+            Arc::from(opened.session),
             profile_name,
             opened.approval,
             opened.turn_timeout,
+            sessions,
         ))
     }
 
@@ -615,12 +750,19 @@ impl AgentsHub {
             return Err(handle_closed());
         }
         let profile_name = contract.profile;
-        let opened = open_core_session(&this, runtime, contract).await?;
+        let lifecycle = this.with(|value| value.lifecycle.clone());
+        let opened = {
+            let _guard = lifecycle.read().await;
+            if this.is_disposed() {
+                return Err(handle_closed());
+            }
+            open_core_session(&this, runtime, contract).await?
+        };
         let approval = opened.approval;
         let turn_timeout = opened.turn_timeout;
         let session: Arc<dyn agents_hub::Session> = Arc::from(opened.session);
-        let request = match Session::prepare_turn(&session, profile_name, request).await {
-            Ok(request) => request,
+        let (request, signal) = match Session::prepare_turn(&session, profile_name, request).await {
+            Ok(prepared) => prepared,
             Err(error) => {
                 return match close_session(session).await {
                     Ok(_) => Err(error),
@@ -637,6 +779,7 @@ impl AgentsHub {
             on_approval.as_ref(),
             approval.as_deref(),
             turn_timeout,
+            signal,
         )
         .await;
         let close_result = close_session(session).await;
@@ -655,17 +798,54 @@ impl AgentsHub {
         }
     }
 
-    /// Releases this hub boundary.
+    /// Reclaims every tracked live session before releasing this hub boundary.
     ///
     /// # Errors
-    /// Returns `HANDLE_CLOSED` when the hub is already closed.
+    /// Returns `HANDLE_CLOSED` when the hub is already closed, or the reclaim
+    /// refusal without disposing the hub so the caller can retry.
     pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
             return Err(handle_closed());
         }
+        let lifecycle = this.with(|value| value.lifecycle.clone());
+        let _guard = lifecycle.write().await;
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        reclaim_all(&this).await?;
         this.dispose();
         Ok(())
     }
+
+    /// Reclaims every tracked live session without releasing this hub.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` when the hub is already closed, or the first
+    /// deterministic reclaim refusal from an active session.
+    pub async fn close_all(this: Instance<Self>) -> Result<ReclaimProofView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let lifecycle = this.with(|value| value.lifecycle.clone());
+        let _guard = lifecycle.write().await;
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        reclaim_all(&this).await.map(ReclaimProofView::from)
+    }
+}
+
+async fn reclaim_all(this: &Instance<AgentsHub>) -> Result<agents_hub::ReclaimProof, JsError> {
+    let (hub, sessions) = this.with(|value| (value.hub.clone(), value.sessions.clone()));
+    let result = nsh_core::element::background(async move { hub.close_all().await })
+        .await
+        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+        .map_err(refusal_to_js_error);
+    // Failed reclaims stay tracked so `closeAll()` retries close them again.
+    if result.is_ok() {
+        sessions.lock().expect("session tracker poisoned").clear();
+    }
+    result
 }
 
 fn probe_view(
@@ -825,19 +1005,38 @@ fn merge_close_error(close_error: Refused, context: &JsError, label: &str) -> Js
             .unwrap_or(false),
         _ => false,
     };
-    JsError::Error(format!(
-        "{}; {label}: {context_message}",
-        close_error.message
-    ))
-    .with_code(close_error.code.as_str())
-    .with(
-        "promptDispatched",
-        close_error.prompt_dispatched || context_dispatched,
-    )
+    let message = format!("{}; {label}: {context_message}", close_error.message);
+    let dispatched = close_error.prompt_dispatched || context_dispatched;
+    let mut error = refusal_to_js_error(close_error).with("promptDispatched", dispatched);
+    if let JsError::Fields(fields) = &mut error {
+        fields.message = message;
+    }
+    error
 }
 
-fn adaptation_view(adaptation: Adaptation) -> AdaptationView {
-    AdaptationView::from(adaptation)
+fn adaptation_view(entry: &agents_hub::manifest::Entry, adaptation: Adaptation) -> AdaptationView {
+    let mut view = AdaptationView::from(adaptation);
+    view.display_name = entry.display_name.clone();
+    view.homepage = entry.homepage.clone();
+    view.login_hint = entry.login_hint.clone();
+    view.install_hint = entry.install_hint.clone();
+    view
+}
+
+fn aggregate_host_auth(rows: &[ProfileBindingView]) -> HostAuthStatus {
+    if rows
+        .iter()
+        .any(|row| row.host_auth == HostAuthStatus::Ready)
+    {
+        HostAuthStatus::Ready
+    } else if rows
+        .iter()
+        .any(|row| row.host_auth == HostAuthStatus::Unavailable)
+    {
+        HostAuthStatus::Unavailable
+    } else {
+        HostAuthStatus::Unobserved
+    }
 }
 
 #[cfg(test)]
@@ -1226,7 +1425,7 @@ mod tests {
         discovered: &Discovered,
         hub: &agents_hub::AgentsHub,
     ) -> AdaptationView {
-        super::adaptation_view(agents_hub::classify(entry, discovered, hub))
+        super::adaptation_view(entry, agents_hub::classify(entry, discovered, hub))
     }
 
     #[test]
@@ -1269,9 +1468,13 @@ mod tests {
         );
         for item in items {
             let object = item.as_object().expect("adaptation object");
-            assert_eq!(object.len(), 9, "unexpected adaptation fields: {object:?}");
+            assert_eq!(object.len(), 13, "unexpected adaptation fields: {object:?}");
             for field in [
                 "entry",
+                "displayName",
+                "homepage",
+                "loginHint",
+                "installHint",
                 "status",
                 "reason",
                 "supportedProfiles",
@@ -1287,15 +1490,24 @@ mod tests {
                 );
             }
         }
-        for forbidden in ["/", "--mode", "--profile", "secret", &host_token] {
+        for forbidden in ["--mode", "--profile", "secret", &host_token] {
             assert!(
                 !encoded.contains(forbidden),
                 "adaptations leak {forbidden:?}: {encoded}"
             );
         }
         let expected_adaptation = |entry: &str, reason: &str| {
+            let manifest_entry = manifest
+                .entries
+                .iter()
+                .find(|candidate| candidate.id == entry)
+                .expect("manifest entry");
             json!({
                 "entry": entry,
+                "displayName": manifest_entry.display_name.clone(),
+                "homepage": manifest_entry.homepage.clone(),
+                "loginHint": manifest_entry.login_hint.clone(),
+                "installHint": manifest_entry.install_hint.clone(),
                 "status": "probe_failed",
                 "reason": reason,
                 "supportedProfiles": ["agentic"],
@@ -1320,6 +1532,7 @@ mod tests {
                     "supportsSteering": false,
                     "supportsSandboxPolicy": false,
                     "supportsInstructions": false,
+                    "supportsPersistSession": false,
                     "supportsMaxTurns": false,
                     "supportsSessionEnv": false,
                     "supportsSetModel": false,
@@ -1474,6 +1687,7 @@ mod tests {
         cancelled: AtomicUsize,
         turn_error: Option<Refusal>,
         close_error: Option<Refusal>,
+        close_diagnostics: bool,
         pure_reasoning: bool,
         turn_dispatched: AtomicBool,
     }
@@ -1612,7 +1826,14 @@ mod tests {
         async fn close(&self) -> Result<ReclaimProof, Refused> {
             self.state.closes.fetch_add(1, Ordering::SeqCst);
             if let Some(error) = self.state.close_error {
-                return Err(error.into());
+                let mut refused: Refused = error.into();
+                if self.state.close_diagnostics {
+                    refused = refused
+                        .with_stage(agents_hub::FailureStage::Reclaim)
+                        .with_exit_code(23)
+                        .with_protocol_code(-32001);
+                }
+                return Err(refused);
             }
             Ok(ReclaimProof::new(
                 None,
@@ -1669,6 +1890,15 @@ mod tests {
             pure_reasoning,
             ..BoundaryState::default()
         });
+        register_boundary_driver_state(hub, protocol, state, profiles)
+    }
+
+    fn register_boundary_driver_state(
+        hub: &AgentsHub,
+        protocol: &str,
+        state: Arc<BoundaryState>,
+        profiles: Vec<SessionProfile>,
+    ) -> (RuntimeView, Arc<BoundaryState>, tempfile::TempDir) {
         let transport = Transport::Rpc {
             protocol: protocol.to_owned(),
             args: Vec::new(),
@@ -1703,6 +1933,21 @@ mod tests {
             state,
             dir,
         )
+    }
+
+    fn refusal_diagnostic_fields(error: &JsError) -> Option<(&str, Option<i32>, Option<i64>)> {
+        let JsError::Fields(fields) = error else {
+            return None;
+        };
+        let stage = fields.field("stage").and_then(serde_json::Value::as_str)?;
+        let exit_code = fields
+            .field("exitCode")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok());
+        let protocol_code = fields
+            .field("protocolCode")
+            .and_then(serde_json::Value::as_i64);
+        Some((stage, exit_code, protocol_code))
     }
 
     fn agentic_contract() -> ContractView {
@@ -1746,6 +1991,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
             None,
             None,
@@ -1786,6 +2032,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
             None,
             None,
@@ -1876,6 +2123,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
             None,
             None,
@@ -1938,6 +2186,92 @@ mod tests {
         .expect_err("double failure");
         assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
         assert_eq!(prompt_dispatched(&error), Some(true));
+    }
+
+    #[tokio::test]
+    async fn run_once_double_failure_preserves_close_diagnostics() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let state = Arc::new(BoundaryState {
+            permission_policy: true,
+            turn_error: Some(Refusal::ProtocolError),
+            close_error: Some(Refusal::DescendantsAlive),
+            close_diagnostics: true,
+            turn_dispatched: AtomicBool::new(true),
+            ..BoundaryState::default()
+        });
+        let (runtime, _state, _dir) = register_boundary_driver_state(
+            &hub,
+            "run-once-diagnostic-failure",
+            state,
+            vec![SessionProfile::Agentic],
+        );
+        let error = AgentsHub::run_once(
+            Instance::new(hub),
+            runtime,
+            agentic_contract(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .expect_err("double failure must refuse");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+        assert_eq!(prompt_dispatched(&error), Some(true));
+        assert_eq!(
+            refusal_diagnostic_fields(&error),
+            Some(("reclaim", Some(23), Some(-32001)))
+        );
+        assert!(
+            error.message().contains("turn error"),
+            "missing turn context: {}",
+            error.message()
+        );
+        let JsError::Fields(fields) = &error else {
+            panic!("double failure must attach fields");
+        };
+        let probe: RefusalDiagnosticProbe = nsh_core::element::from_json(&json!({
+            "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+            "stage": fields.field("stage").cloned().unwrap_or(serde_json::Value::Null),
+            "exitCode": fields.field("exitCode").cloned().unwrap_or(serde_json::Value::Null),
+            "protocolCode": fields.field("protocolCode").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+        .expect("diagnostic probe");
+        assert_eq!(
+            AgentsHub::refusal_stage(probe.clone()),
+            Some(FailureStage::Reclaim)
+        );
+        assert_eq!(AgentsHub::refusal_exit_code(probe.clone()), Some(23));
+        assert_eq!(AgentsHub::refusal_protocol_code(probe), Some(-32001));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_close_error_preserves_untrusted_trust_reason_and_stage() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file = directory.path().join("not-executable");
+        std::fs::write(&file, "#!/bin/sh\n").expect("fixture");
+        let bindings = vec![agents_hub::ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Rpc {
+                protocol: "merge-trust-fixture".to_owned(),
+                args: Vec::new(),
+            },
+        )];
+        let close_error =
+            agents_hub::VerifiedRuntime::verify("untrusted".to_owned(), bindings, None, &file)
+                .expect_err("untrusted runtime");
+        let context =
+            refusal_to_js_error(Refused::from(Refusal::ProtocolError).with_prompt_dispatched(true));
+        let error = merge_close_error(close_error, &context, "turn error");
+        assert_eq!(error.code(), Some("UNTRUSTED_FILE"));
+        assert_eq!(prompt_dispatched(&error), Some(true));
+        assert!(error.message().contains("turn error"));
+        let JsError::Fields(fields) = &error else {
+            panic!("double failure must attach fields");
+        };
+        assert_eq!(fields.field("stage"), Some(&json!("trust")));
+        assert_eq!(fields.field("trustReason"), Some(&json!("not_executable")));
     }
 
     #[tokio::test]
@@ -2056,6 +2390,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
         )
         .await
@@ -2071,12 +2406,13 @@ mod tests {
                 output_schema: Some(json!({"type": "object"})),
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
         )
         .await
         .expect("valid structured-shot request");
         assert_eq!(
-            prepared,
+            prepared.0,
             TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
                 r#"{"task":true}"#.to_owned(),
                 json!({"type": "object"}),
@@ -2097,6 +2433,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
         )
         .await
@@ -2112,6 +2449,7 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
         )
         .await
@@ -2197,13 +2535,14 @@ mod tests {
                 output_schema: None,
                 instructions: None,
                 attachments: Vec::new(),
+                signal: None,
             },
         )
         .await
         .expect("agentic request");
         let started = Instant::now();
         let error = driver
-            .turn(request, &mut NullSink)
+            .turn(request.0, &mut NullSink)
             .await
             .expect_err("bounded turn must time out");
         assert_eq!(error.code, Refusal::Timeout);
@@ -2441,6 +2780,8 @@ mod tests {
         let instance = Instance::new(AgentsHub {
             hub,
             extra_runtimes: Vec::new(),
+            lifecycle: Arc::new(RwLock::new(())),
+            sessions: new_session_tracker(),
         });
         let session = Instance::new(
             AgentsHub::open_session(
@@ -2606,6 +2947,7 @@ done
             output_schema: Some(serde_json::json!({"type": "object"})),
             instructions: None,
             attachments: Vec::new(),
+            signal: None,
         }
     }
 
@@ -2624,7 +2966,7 @@ done
         let prompt_log = temp.path().join("prompts.log");
         let (session, driver_session) =
             open_omp_session(temp.path(), &prompt_log, "[]", MODEL, MODEL).await;
-        let request = Session::prepare_turn(
+        let (request, _signal) = Session::prepare_turn(
             &driver_session,
             SessionProfileView::PureReasoning,
             turn_request(Some(consent())),
@@ -2674,7 +3016,7 @@ done
                 list_model,
             )
             .await;
-            let request = Session::prepare_turn(
+            let (request, _signal) = Session::prepare_turn(
                 &driver_session,
                 SessionProfileView::PureReasoning,
                 turn_request(Some(consent())),
