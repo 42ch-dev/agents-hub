@@ -5460,6 +5460,42 @@ mod reclaim_and_abort_boundary {
     }
 
     #[tokio::test]
+    async fn already_aborted_signal_on_reused_session_reports_current_turn_not_dispatched() {
+        let (instance, runtime, _directory, state) = reclaim_hub().await;
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
+                .await
+                .expect("open session"),
+        );
+        state.release_turn.notify_one();
+        Session::turn(
+            session.clone(),
+            TurnRequestView::new("first".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .expect("first turn succeeds");
+        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
+        assert_eq!(state.turns.load(Ordering::SeqCst), 1);
+
+        let request: TurnRequestView = nsh_core::element::from_json(&json!({
+            "prompt": "second",
+            "signal": {"aborted": true}
+        }))
+        .expect("aborted signal request");
+        let error = Session::turn(session.clone(), request, None, None)
+            .await
+            .expect_err("already-aborted signal must refuse on reused session");
+        assert_eq!(error.code(), Some("CANCELLED"));
+        assert_eq!(prompt_dispatched(&error), Some(false));
+        assert_eq!(state.turns.load(Ordering::SeqCst), 1);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        AgentsHub::close(instance).await.expect("close hub");
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn already_aborted_signal_cancels_run_once_without_prompt_dispatch() {
         let (instance, runtime, _directory, state) = reclaim_hub().await;
         let request: TurnRequestView = nsh_core::element::from_json(&json!({
@@ -5482,6 +5518,46 @@ mod reclaim_and_abort_boundary {
         assert_eq!(state.turns.load(Ordering::SeqCst), 0);
         assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+        AgentsHub::close(instance).await.expect("close hub");
+    }
+
+    #[tokio::test]
+    async fn already_aborted_signal_on_reused_run_once_reports_not_dispatched() {
+        let (instance, runtime, _directory, state) = reclaim_hub().await;
+        state.release_turn.notify_one();
+        AgentsHub::run_once(
+            instance.clone(),
+            runtime.clone(),
+            agentic_contract(),
+            TurnRequestView::new("first".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .expect("first runOnce succeeds");
+        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
+        assert_eq!(state.turns.load(Ordering::SeqCst), 1);
+
+        let request: TurnRequestView = nsh_core::element::from_json(&json!({
+            "prompt": "second",
+            "signal": {"aborted": true}
+        }))
+        .expect("aborted signal request");
+        let error = AgentsHub::run_once(
+            instance.clone(),
+            runtime,
+            agentic_contract(),
+            request,
+            None,
+            None,
+        )
+        .await
+        .expect_err("already-aborted runOnce must refuse on reused state");
+        assert_eq!(error.code(), Some("CANCELLED"));
+        assert_eq!(prompt_dispatched(&error), Some(false));
+        assert_eq!(state.turns.load(Ordering::SeqCst), 1);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(state.closes.load(Ordering::SeqCst), 2);
         AgentsHub::close(instance).await.expect("close hub");
     }
 

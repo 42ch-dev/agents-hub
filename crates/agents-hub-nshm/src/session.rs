@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -570,15 +570,16 @@ fn join_refusal<T>(
     joined.unwrap_or_else(|_| Err(Refused::from(Refusal::Internal)))
 }
 
-async fn cancel_on_abort(session: &Arc<dyn DriverSession>) -> Refused {
+async fn cancel_on_abort(session: &Arc<dyn DriverSession>, turn_started: bool) -> Refused {
     let cancel_error = match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
         Ok(Err(error)) => Some(error),
         _ => None,
     };
-    let dispatched = cancel_error
-        .as_ref()
-        .is_some_and(|error| error.prompt_dispatched)
-        || session.prompt_dispatched();
+    let dispatched = turn_started
+        && (cancel_error
+            .as_ref()
+            .is_some_and(|error| error.prompt_dispatched)
+            || session.prompt_dispatched());
     Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched)
 }
 
@@ -599,11 +600,14 @@ pub(crate) async fn stream_turn(
     signal: Option<AbortSignal>,
 ) -> Result<TurnOutcomeView, JsError> {
     if signal.as_ref().is_some_and(AbortSignal::aborted) {
-        return Err(refusal_to_js_error(cancel_on_abort(&session).await));
+        return Err(refusal_to_js_error(cancel_on_abort(&session, false).await));
     }
     let cancel_session = Arc::clone(&session);
+    let turn_started = Arc::new(AtomicBool::new(false));
+    let task_turn_started = Arc::clone(&turn_started);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let task = BackgroundTask::spawn(async move {
+        task_turn_started.store(true, Ordering::SeqCst);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -626,6 +630,7 @@ pub(crate) async fn stream_turn(
         on_approval,
         approval_rx,
         cancel_session,
+        turn_started,
         turn_timeout,
         signal,
     )
@@ -642,6 +647,7 @@ async fn pump_frames<T>(
     on_approval: Option<&Callback<ApprovalRequestView, ApprovalAnswer>>,
     mut approval_rx: Option<mpsc::UnboundedReceiver<ApprovalJob>>,
     session: Arc<dyn DriverSession>,
+    turn_started: Arc<AtomicBool>,
     turn_timeout: Option<Duration>,
     signal: Option<AbortSignal>,
 ) -> Result<T, Refused> {
@@ -668,7 +674,9 @@ async fn pump_frames<T>(
                     None => std::future::pending::<()>().await,
                 }
             }, if signal.is_some() => {
-                break Err(cancel_on_abort(&session).await);
+                break Err(
+                    cancel_on_abort(&session, turn_started.load(Ordering::SeqCst)).await,
+                );
             }
             frame = receiver.recv() => match frame {
                 Some(frame) => {
@@ -1340,6 +1348,7 @@ mod tests {
             None,
             None,
             Arc::new(ZombieDriver),
+            Arc::new(AtomicBool::new(false)),
             None,
             None,
         )
