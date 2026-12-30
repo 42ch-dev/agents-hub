@@ -3080,6 +3080,7 @@ exec sleep 15
             assert!(ensure_reclaimed(&proof).is_ok(), "{label}");
         }
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn public_preconditions_carry_prompt_and_prelude_stages() {
         struct NullSink;
