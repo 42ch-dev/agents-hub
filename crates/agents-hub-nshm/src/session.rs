@@ -604,16 +604,26 @@ pub(crate) async fn stream_turn(
     }
     let cancel_session = Arc::clone(&session);
     let turn_started = Arc::new(AtomicBool::new(false));
+    let turn_started_notify = Arc::new(tokio::sync::Notify::new());
     let task_turn_started = Arc::clone(&turn_started);
+    let task_turn_started_notify = Arc::clone(&turn_started_notify);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let task = BackgroundTask::spawn(async move {
-        task_turn_started.store(true, Ordering::SeqCst);
         let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
         };
-        session.turn(request, &mut sink).await
+        let turn = async move { session.turn(request, &mut sink).await };
+        tokio::pin!(turn);
+        std::future::poll_fn(|cx| {
+            let poll = turn.as_mut().poll(cx);
+            if !task_turn_started.swap(true, Ordering::SeqCst) {
+                task_turn_started_notify.notify_one();
+            }
+            poll
+        })
+        .await
     });
     let (approval_rx, _activation) = match (approval, on_approval) {
         (Some(bridge), Some(_)) => {
@@ -631,6 +641,7 @@ pub(crate) async fn stream_turn(
         approval_rx,
         cancel_session,
         turn_started,
+        turn_started_notify,
         turn_timeout,
         signal,
     )
@@ -648,6 +659,7 @@ async fn pump_frames<T>(
     mut approval_rx: Option<mpsc::UnboundedReceiver<ApprovalJob>>,
     session: Arc<dyn DriverSession>,
     turn_started: Arc<AtomicBool>,
+    turn_started_notify: Arc<tokio::sync::Notify>,
     turn_timeout: Option<Duration>,
     signal: Option<AbortSignal>,
 ) -> Result<T, Refused> {
@@ -673,10 +685,11 @@ async fn pump_frames<T>(
                     Some(signal) => signal.wait().await,
                     None => std::future::pending::<()>().await,
                 }
+                while !turn_started.load(Ordering::SeqCst) {
+                    turn_started_notify.notified().await;
+                }
             }, if signal.is_some() => {
-                break Err(
-                    cancel_on_abort(&session, turn_started.load(Ordering::SeqCst)).await,
-                );
+                break Err(cancel_on_abort(&session, true).await);
             }
             frame = receiver.recv() => match frame {
                 Some(frame) => {
@@ -867,10 +880,28 @@ impl Session {
         if let TurnRequest::PureReasoning(pure) = &request
             && !session.pure_reasoning_support().is_supported()
         {
+            if signal.as_ref().is_some_and(AbortSignal::aborted) {
+                return Err(refusal_to_js_error(cancel_on_abort(session, false).await));
+            }
             let driver = Arc::clone(session);
-            let attestation =
-                join_refusal(BackgroundTask::spawn(async move { driver.attest().await }).await)
-                    .map_err(refusal_to_js_error)?;
+            let mut attestation = BackgroundTask::spawn(async move { driver.attest().await });
+            let attestation = tokio::select! {
+                biased;
+                joined = &mut attestation => {
+                    join_refusal(joined).map_err(refusal_to_js_error)?
+                }
+                () = async {
+                    match signal.as_ref() {
+                        Some(signal) => signal.wait().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if signal.is_some() => {
+                    return Err(refusal_to_js_error(cancel_on_abort(session, false).await));
+                }
+            };
+            if signal.as_ref().is_some_and(AbortSignal::aborted) {
+                return Err(refusal_to_js_error(cancel_on_abort(session, false).await));
+            }
             attestation
                 .check_prelude(&pure.destination)
                 .map_err(refusal_to_js_error)?;
@@ -1349,6 +1380,7 @@ mod tests {
             None,
             Arc::new(ZombieDriver),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
             None,
             None,
         )
@@ -1657,6 +1689,127 @@ mod tests {
             .await
             .expect_err("instructions are rejected for agentic turns");
         assert_eq!(error.code(), Some("INVALID_INPUT"));
+    }
+
+    struct AttestGateDriver {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        attest_calls: Arc<std::sync::atomic::AtomicUsize>,
+        cancel_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DriverSession for AttestGateDriver {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn pure_reasoning_support(&self) -> PureReasoningSupport {
+            PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            self.attest_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            self.cancel_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    fn abort_cancelled(error: &JsError) -> bool {
+        if error.code() != Some("CANCELLED") {
+            return false;
+        }
+        let JsError::Fields(fields) = error else {
+            return false;
+        };
+        fields
+            .field("promptDispatched")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+    }
+
+    #[tokio::test]
+    async fn prepare_turn_aborted_signal_cancels_before_attestation() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let attest_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let driver: Arc<dyn DriverSession> = Arc::new(AttestGateDriver {
+            entered,
+            release,
+            attest_calls: Arc::clone(&attest_calls),
+            cancel_calls: Arc::clone(&cancel_calls),
+        });
+        let signal = AbortSignal::default();
+        signal.abort();
+        let mut request = pure_request();
+        request.signal = Some(signal);
+        let error = Session::prepare_turn(&driver, SessionProfileView::PureReasoning, request)
+            .await
+            .expect_err("already-aborted request must cancel before attestation");
+        assert!(abort_cancelled(&error), "unexpected: {error:?}");
+        assert_eq!(attest_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn prepare_turn_abort_during_attestation_cancels() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let attest_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let driver: Arc<dyn DriverSession> = Arc::new(AttestGateDriver {
+            entered: Arc::clone(&entered),
+            release,
+            attest_calls: Arc::clone(&attest_calls),
+            cancel_calls: Arc::clone(&cancel_calls),
+        });
+        let signal = AbortSignal::default();
+        let aborter = tokio::spawn({
+            let signal = signal.clone();
+            async move {
+                entered.notified().await;
+                signal.abort();
+            }
+        });
+        let mut request = pure_request();
+        request.signal = Some(signal.clone());
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            Session::prepare_turn(&driver, SessionProfileView::PureReasoning, request),
+        )
+        .await
+        .expect("abort during attestation must not hang")
+        .expect_err("aborted attestation must cancel");
+        aborter.await.expect("aborter");
+        assert!(signal.aborted());
+        assert!(abort_cancelled(&error), "unexpected: {error:?}");
+        assert_eq!(attest_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

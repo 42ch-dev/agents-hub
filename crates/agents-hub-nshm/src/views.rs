@@ -1956,7 +1956,7 @@ pub struct StopView {
     pub reason: StopReason,
 }
 
-/// Reported token usage for one completed turn.
+/// Reported token usage for a completed turn or a live mid-turn snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, JsObject)]
 #[prop(exact)]
 pub struct UsageView {
@@ -3311,11 +3311,18 @@ pub fn refusal_to_js_error(refused: agents_hub::Refused) -> JsError {
     let stage = refused.stage();
     let exit_code = refused.exit_code();
     let protocol_code = refused.protocol_code();
-    let trust_reason = refused
+    let mut trust_reason = None;
+    let mut source = refused
         .source
         .as_deref()
-        .and_then(|source| source.downcast_ref::<CoreTrustFailureReason>())
-        .map(CoreTrustFailureReason::as_str);
+        .map(|source| source as &(dyn std::error::Error + 'static));
+    while let Some(current) = source {
+        if let Some(reason) = current.downcast_ref::<CoreTrustFailureReason>() {
+            trust_reason = Some(reason.as_str());
+            break;
+        }
+        source = current.source();
+    }
     let mut error = JsError::Error(refused.message)
         .with_code(refused.code.as_str())
         .with("promptDispatched", refused.prompt_dispatched);

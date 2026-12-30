@@ -2018,9 +2018,12 @@ impl nsh_core::element::CallbackHandle for ApprovalCallback {
     }
 }
 
+type HostFunctions = std::rc::Rc<std::cell::RefCell<Vec<std::rc::Rc<dyn Fn()>>>>;
+
 #[derive(Clone)]
 struct JsonTestHost {
     values: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
+    functions: HostFunctions,
     frames: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>>,
     post_threads: std::rc::Rc<std::cell::RefCell<Vec<std::thread::ThreadId>>>,
     #[cfg(all(feature = "acp", unix))]
@@ -2031,6 +2034,7 @@ impl JsonTestHost {
     fn new() -> Self {
         Self {
             values: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            functions: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             frames: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             post_threads: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             #[cfg(all(feature = "acp", unix))]
@@ -2042,6 +2046,7 @@ impl JsonTestHost {
     fn with_approval(approval: std::rc::Rc<ApprovalControl>) -> Self {
         Self {
             values: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            functions: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             frames: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             post_threads: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
             approval: Some(approval),
@@ -2064,6 +2069,21 @@ impl JsonTestHost {
 
     fn get(&self, raw: nsh_core::element::JsRaw) -> serde_json::Value {
         self.values.borrow()[raw.0[0] as usize].clone()
+    }
+
+    fn call_registered_listener(&self, signal: nsh_core::element::JsRaw) {
+        let id = self
+            .get(signal)
+            .get("__listener")
+            .and_then(serde_json::Value::as_u64)
+            .expect("registered listener");
+        let function = self
+            .functions
+            .borrow()
+            .get(id as usize)
+            .cloned()
+            .expect("listener function");
+        function();
     }
 }
 
@@ -2255,6 +2275,46 @@ impl nsh_core::element::JsHost for JsonTestHost {
     }
     fn new_object(&self) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
         Ok(self.put(serde_json::Value::Object(serde_json::Map::new())))
+    }
+    fn new_function(
+        &self,
+        f: Box<dyn Fn()>,
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        let mut functions = self.functions.borrow_mut();
+        functions.push(std::rc::Rc::from(f));
+        let id = functions.len() - 1;
+        drop(functions);
+        Ok(self.put(serde_json::json!({"__function": id})))
+    }
+    fn invoke(
+        &self,
+        v: nsh_core::element::JsRaw,
+        name: &str,
+        args: &[nsh_core::element::JsRaw],
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        use nsh_core::element::PropError;
+        if name == "addEventListener" {
+            let listener = args
+                .get(1)
+                .copied()
+                .ok_or_else(|| PropError("missing listener".into()))?;
+            let listener = self
+                .get(listener)
+                .get("__function")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| PropError("listener is not a function".into()))?;
+            let mut values = self.values.borrow_mut();
+            let target = values
+                .get_mut(v.0[0] as usize)
+                .ok_or_else(|| PropError("signal is not an object".into()))?;
+            let map = target
+                .as_object_mut()
+                .ok_or_else(|| PropError("signal is not an object".into()))?;
+            map.insert("__listener".to_owned(), serde_json::Value::from(listener));
+            drop(values);
+            return Ok(self.put(serde_json::Value::Null));
+        }
+        Err(PropError(format!("method {name} is not available")))
     }
     fn set_field(
         &self,
@@ -3623,6 +3683,40 @@ fn refusal_diagnostics_propagate_without_changing_refusal_view() {
     assert_eq!(AgentsHub::refusal_protocol_code(probe), None);
 }
 
+#[cfg(unix)]
+#[test]
+fn verified_runtime_untrusted_refusal_exposes_trust_reason_and_stage() {
+    use agents_hub::{ProfileBinding, SessionProfile, Transport, VerifiedRuntime};
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let file = directory.path().join("not-executable");
+    std::fs::write(&file, "#!/bin/sh\n").expect("fixture");
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::Rpc {
+            protocol: "untrusted-fixture".to_owned(),
+            args: Vec::new(),
+        },
+    )];
+    let refused = VerifiedRuntime::verify("untrusted".to_owned(), bindings, None, &file)
+        .expect_err("regular file is not executable");
+    assert_eq!(refused.code, Refusal::UntrustedFile);
+    let error = agents_hub_nshm::refusal_to_js_error(refused);
+    let nsh_core::element::JsError::Fields(fields) = &error else {
+        panic!("trust refusal must attach fields");
+    };
+    assert_eq!(
+        fields.field("code"),
+        Some(&serde_json::json!("UNTRUSTED_FILE"))
+    );
+    assert_eq!(fields.field("stage"), Some(&serde_json::json!("trust")));
+    assert_eq!(
+        fields.field("trustReason"),
+        Some(&serde_json::json!("not_executable"))
+    );
+}
+
 #[test]
 fn refusal_diagnostic_helpers_reject_unknown_codes_and_malformed_fields() {
     use agents_hub_nshm::RefusalDiagnosticProbe;
@@ -4255,8 +4349,8 @@ mod approval_boundary_tests {
         VerifiedRuntime,
     };
     use agents_hub_nshm::{
-        AgentsHub, ApprovalAnswer, ApprovalRequestView, ContractView, ExtraRuntime, FrameView,
-        PermissionMode, Session, SessionProfileView, TurnRequestView,
+        AbortSignal, AgentsHub, ApprovalAnswer, ApprovalRequestView, ContractView, ExtraRuntime,
+        FrameView, PermissionMode, Session, SessionProfileView, TurnRequestView,
     };
     use async_trait::async_trait;
     use nsh_core::element::{Arg, Callback, Instance, JsIn};
@@ -5116,6 +5210,305 @@ mod approval_boundary_tests {
         assert_eq!(message, "approval callback unavailable");
         AgentsHub::close(instance).await.expect("close hub");
     }
+
+    struct AbortApprovalState {
+        approval_done: tokio::sync::Notify,
+        push_frames: tokio::sync::Notify,
+        turn_dropped: tokio::sync::Notify,
+        approval_result: Mutex<Option<Result<ApprovalDecision, Refused>>>,
+        abort_signal: Mutex<Option<AbortSignal>>,
+        turn_active: std::sync::atomic::AtomicBool,
+    }
+
+    impl AbortApprovalState {
+        fn new() -> Self {
+            Self {
+                approval_done: tokio::sync::Notify::new(),
+                push_frames: tokio::sync::Notify::new(),
+                turn_dropped: tokio::sync::Notify::new(),
+                approval_result: Mutex::new(None),
+                abort_signal: Mutex::new(None),
+                turn_active: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    struct AbortApprovalDriver {
+        state: Arc<AbortApprovalState>,
+    }
+
+    #[async_trait]
+    impl Driver for AbortApprovalDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Rpc {
+                protocol: "agents-hub-abort-approval-boundary".to_owned(),
+                args: Vec::new(),
+            }
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<agents_hub::ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            options: SessionOptions,
+        ) -> Result<Box<dyn DriverSession>, Refused> {
+            Ok(Box::new(AbortApprovalSession {
+                handler: options.approval_handler,
+                state: Arc::clone(&self.state),
+            }))
+        }
+    }
+
+    struct AbortApprovalSession {
+        handler: Option<Arc<dyn ApprovalHandler>>,
+        state: Arc<AbortApprovalState>,
+    }
+
+    struct AbortTurnGuard(Arc<AbortApprovalState>);
+
+    impl Drop for AbortTurnGuard {
+        fn drop(&mut self) {
+            self.0
+                .turn_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.0.turn_dropped.notify_one();
+        }
+    }
+
+    #[async_trait]
+    impl DriverSession for AbortApprovalSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            self.state
+                .turn_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _guard = AbortTurnGuard(Arc::clone(&self.state));
+            let handler = self
+                .handler
+                .clone()
+                .ok_or_else(|| Refused::from(Refusal::Cancelled))?;
+            let state = Arc::clone(&self.state);
+            tokio::spawn(async move {
+                let request = ApprovalRequest::new("req-abort", ApprovalKind::ToolCall, "Run tool");
+                let result = handler.approve(request).await;
+                *state.approval_result.lock().expect("approval result") = Some(result);
+                state.approval_done.notify_one();
+            });
+            let mut pushed = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = self.state.push_frames.notified(), if !pushed => {
+                        sink.push(TurnFrame::Text { delta: "late frame".to_owned() })?;
+                        pushed = true;
+                        let signal = self
+                            .state
+                            .abort_signal
+                            .lock()
+                            .expect("abort signal")
+                            .clone();
+                        if let Some(signal) = signal {
+                            signal.abort();
+                        }
+                    }
+                    () = std::future::pending::<()>() => {}
+                }
+            }
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Ok(ReclaimProof::new(
+                None,
+                agents_hub::ReclaimReason::Shutdown,
+                agents_hub::LeaderExit::Gone,
+                agents_hub::TreeExit::Gone,
+                agents_hub::AbortObservation::NotRequested,
+                agents_hub::Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            ))
+        }
+    }
+
+    async fn abort_approval_hub() -> (
+        Instance<AgentsHub>,
+        agents_hub_nshm::RuntimeView,
+        tempfile::TempDir,
+        Arc<AbortApprovalState>,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let script = directory.path().join("abort-approval-runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("script mode");
+        let transport = Transport::Rpc {
+            protocol: "agents-hub-abort-approval-boundary".to_owned(),
+            args: Vec::new(),
+        };
+        let bindings = vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            transport,
+        )];
+        let entry = agents_hub::manifest::Entry::new(
+            "abort-approval-boundary".to_owned(),
+            None,
+            None,
+            Vec::new(),
+            bindings.clone(),
+            None,
+        );
+        let runtime = VerifiedRuntime::verify(
+            "abort-approval-boundary".to_owned(),
+            bindings,
+            None,
+            &script,
+        )
+        .expect("verified runtime");
+        let state = Arc::new(AbortApprovalState::new());
+        let hub = AgentsHub::with_extra_runtimes(
+            vec![Arc::new(AbortApprovalDriver {
+                state: Arc::clone(&state),
+            }) as Arc<dyn Driver>],
+            directory.path(),
+            vec![ExtraRuntime::new(entry, runtime)],
+        );
+        let instance = Instance::new(hub);
+        let discovery = AgentsHub::discover(instance.clone(), None)
+            .await
+            .expect("discover abort approval runtime");
+        let runtime = discovery
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.entry == "abort-approval-boundary")
+            .cloned()
+            .expect("abort approval runtime view");
+        (instance, runtime, directory, state)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_turn_abort_cleans_up_queued_frames_and_pending_approval() {
+        let (instance, runtime, _directory, state) = abort_approval_hub().await;
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, interactive_contract())
+                .await
+                .expect("open session"),
+        );
+        let (control, mut events) = ApprovalControl::new();
+        let host = JsonTestHost::with_approval(control.clone());
+        let frames = frame_callback(&host);
+        let callback = approval_callback(&host, "deferred");
+        let signal = AbortSignal::default();
+        *state.abort_signal.lock().expect("abort signal") = Some(signal.clone());
+        let request = TurnRequestView::new("hello".to_owned()).with_signal(Some(signal));
+        let turn_session = session.clone();
+        let turn_host = host.clone();
+        let turn_control = control.clone();
+        let turn_state = Arc::clone(&state);
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let turn = tokio::task::spawn_local(async move {
+                    Session::turn(turn_session, request, Some(frames), Some(callback)).await
+                });
+                tokio::time::timeout(Duration::from_secs(2), events.recv())
+                    .await
+                    .expect("approval request posted")
+                    .expect("approval event");
+                assert!(!turn.is_finished());
+                assert_eq!(turn_control.requests.borrow().len(), 1);
+                assert!(turn_host.frames().is_empty());
+                turn_state.push_frames.notify_one();
+                let error = tokio::time::timeout(Duration::from_secs(2), turn)
+                    .await
+                    .expect("aborted turn settles")
+                    .expect("turn task")
+                    .expect_err("aborted turn refuses");
+                assert_eq!(error.code(), Some("CANCELLED"));
+                let nsh_core::element::JsError::Fields(fields) = &error else {
+                    panic!("abort refusal must attach fields");
+                };
+                assert_eq!(
+                    fields
+                        .field("promptDispatched")
+                        .and_then(serde_json::Value::as_bool),
+                    Some(false)
+                );
+                assert!(
+                    turn_host.frames().is_empty(),
+                    "queued frames must not be delivered after abort"
+                );
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
+            .await
+            .expect("turn future dropped");
+        assert!(!state.turn_active.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(2), state.approval_done.notified())
+            .await
+            .expect("pending approval rejected");
+        let approval = state
+            .approval_result
+            .lock()
+            .expect("approval result")
+            .take()
+            .expect("approval outcome");
+        let refused = approval.expect_err("pending approval must be rejected");
+        assert_eq!(refused.code, Refusal::Cancelled);
+        assert_eq!(refused.message, "approval callback unavailable");
+        close_approval_session(instance, session).await;
+    }
 }
 
 #[cfg(unix)]
@@ -5149,6 +5542,15 @@ mod reclaim_and_abort_boundary {
         prompt_dispatched: AtomicBool,
         turn_active: AtomicBool,
         hang: AtomicBool,
+        gate_open: AtomicBool,
+        open_entered: Notify,
+        release_open: Notify,
+        gate_close: AtomicBool,
+        close_entered: Notify,
+        release_close: Notify,
+        gate_dispatch: AtomicBool,
+        before_dispatch_entered: Notify,
+        release_dispatch: Notify,
         turn_entered: Notify,
         turn_dropped: Notify,
         release_turn: Notify,
@@ -5199,6 +5601,10 @@ mod reclaim_and_abort_boundary {
             _registry: &RuntimeRegistry,
             _options: SessionOptions,
         ) -> Result<Box<dyn DriverSession>, Refused> {
+            if self.state.gate_open.load(Ordering::SeqCst) {
+                self.state.open_entered.notify_one();
+                self.state.release_open.notified().await;
+            }
             Ok(Box::new(ReclaimSession {
                 state: self.state.clone(),
             }))
@@ -5248,8 +5654,13 @@ mod reclaim_and_abort_boundary {
         ) -> Result<TurnOutcome, Refused> {
             self.state.turns.fetch_add(1, Ordering::SeqCst);
             self.state.turn_active.store(true, Ordering::SeqCst);
-            self.state.prompt_dispatched.store(true, Ordering::SeqCst);
             let _turned = TurnDrop(self.state.clone());
+            if self.state.gate_dispatch.load(Ordering::SeqCst) {
+                self.state.prompt_dispatched.store(false, Ordering::SeqCst);
+                self.state.before_dispatch_entered.notify_one();
+                self.state.release_dispatch.notified().await;
+            }
+            self.state.prompt_dispatched.store(true, Ordering::SeqCst);
             self.state.turn_entered.notify_one();
             if self.state.hang.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
@@ -5268,6 +5679,10 @@ mod reclaim_and_abort_boundary {
 
         async fn close(&self) -> Result<ReclaimProof, Refused> {
             self.state.closes.fetch_add(1, Ordering::SeqCst);
+            if self.state.gate_close.load(Ordering::SeqCst) {
+                self.state.close_entered.notify_one();
+                self.state.release_close.notified().await;
+            }
             if self.state.close_failures.swap(0, Ordering::SeqCst) > 0 {
                 return Err(Refused::from(Refusal::ProtocolError));
             }
@@ -5400,6 +5815,148 @@ mod reclaim_and_abort_boundary {
             .expect("retry close succeeds");
         assert_eq!(state.closes.load(Ordering::SeqCst), 2);
         assert!(instance.is_disposed());
+    }
+
+    #[test]
+    fn js_signal_listener_registration_triggers_abort() {
+        use nsh_core::element::{JsIn, JsValue};
+
+        let host = super::JsonTestHost::new();
+        let raw = host.put(json!({"aborted": false}));
+        let signal =
+            <AbortSignal as JsValue>::from_js(JsIn::new(&host, raw)).expect("signal listener");
+        assert!(!signal.aborted());
+        host.call_registered_listener(raw);
+        assert!(signal.aborted());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_close_waits_for_in_flight_open_and_reclaims() {
+        let (instance, runtime, _directory, state) = reclaim_hub().await;
+        state.gate_open.store(true, Ordering::SeqCst);
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let open_instance = instance.clone();
+                let open_runtime = runtime.clone();
+                let open = tokio::task::spawn_local(async move {
+                    AgentsHub::open_session(open_instance, open_runtime, agentic_contract()).await
+                });
+                state.open_entered.notified().await;
+                let close_instance = instance.clone();
+                let close =
+                    tokio::task::spawn_local(async move { AgentsHub::close(close_instance).await });
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                assert!(
+                    !close.is_finished(),
+                    "close must wait for an in-flight open"
+                );
+                assert!(!instance.is_disposed());
+                state.release_open.notify_one();
+                let session = open
+                    .await
+                    .expect("open task")
+                    .expect("in-flight open completes");
+                let _session = Instance::new(session);
+                close
+                    .await
+                    .expect("close task")
+                    .expect("close reclaims the in-flight session");
+                assert!(instance.is_disposed());
+                assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+                assert_eq!(state.turns.load(Ordering::SeqCst), 0);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_started_first_rejects_new_open() {
+        let (instance, runtime, _directory, state) = reclaim_hub().await;
+        let _live = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime.clone(), agentic_contract())
+                .await
+                .expect("live session"),
+        );
+        state.gate_close.store(true, Ordering::SeqCst);
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let close_instance = instance.clone();
+                let close =
+                    tokio::task::spawn_local(async move { AgentsHub::close(close_instance).await });
+                state.close_entered.notified().await;
+                let open_instance = instance.clone();
+                let open_runtime = runtime.clone();
+                let open = tokio::task::spawn_local(async move {
+                    AgentsHub::open_session(open_instance, open_runtime, agentic_contract()).await
+                });
+                tokio::task::yield_now().await;
+                assert!(
+                    !open.is_finished(),
+                    "new open must wait for close to finish"
+                );
+                state.release_close.notify_one();
+                close
+                    .await
+                    .expect("close task")
+                    .expect("close disposes hub");
+                let error = match open.await.expect("open task") {
+                    Ok(_) => panic!("closed hub rejects a new open"),
+                    Err(error) => error,
+                };
+                assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+                assert!(instance.is_disposed());
+                assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reused_session_early_mid_turn_abort_reports_not_dispatched() {
+        let (instance, runtime, _directory, state) = reclaim_hub().await;
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
+                .await
+                .expect("open session"),
+        );
+        state.release_turn.notify_one();
+        Session::turn(
+            session.clone(),
+            TurnRequestView::new("first".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .expect("first turn succeeds");
+        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
+        state.turn_dropped.notified().await;
+
+        state.gate_dispatch.store(true, Ordering::SeqCst);
+        let signal = AbortSignal::default();
+        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
+        let abort_state = state.clone();
+        let abort_signal = signal.clone();
+        let aborter = tokio::spawn(async move {
+            abort_state.before_dispatch_entered.notified().await;
+            abort_signal.abort();
+        });
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            Session::turn(session.clone(), request, None, None),
+        )
+        .await
+        .expect("early abort must settle")
+        .expect_err("early aborted turn must refuse");
+        aborter.await.expect("aborter");
+        assert_eq!(error.code(), Some("CANCELLED"));
+        assert_eq!(prompt_dispatched(&error), Some(false));
+        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
+            .await
+            .expect("background turn task dropped");
+        assert!(!state.turn_active.load(Ordering::SeqCst));
+        AgentsHub::close(instance).await.expect("close hub");
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

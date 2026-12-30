@@ -624,6 +624,10 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         .next()
         .expect("event union only");
     assert_eq!(union.matches("seq: number;").count(), 7);
+    assert!(
+        union.contains("usage: UsageView;"),
+        "missing live usage frame payload:\n{union}"
+    );
     for forbidden in [
         "delta?:",
         "input_preview",

@@ -10,7 +10,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
 };
@@ -20,7 +20,8 @@ use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 #[derive(Default)]
 struct State {
     aborted: AtomicBool,
-    wakers: Mutex<Vec<Waker>>,
+    wakers: Mutex<Vec<(u64, Waker)>>,
+    next_id: AtomicU64,
 }
 
 /// A JS `AbortSignal`, or a Rust-side one that never aborts unless
@@ -48,7 +49,7 @@ impl AbortSignal {
         if !self.0.aborted.swap(true, Ordering::AcqRel) {
             let wakers =
                 std::mem::take(&mut *self.0.wakers.lock().unwrap_or_else(|e| e.into_inner()));
-            for waker in wakers {
+            for (_, waker) in wakers {
                 waker.wake();
             }
         }
@@ -56,28 +57,57 @@ impl AbortSignal {
 
     /// Settles once it aborted (at once when it already has).
     pub fn wait(&self) -> impl Future<Output = ()> + use<> {
-        Aborted(self.0.clone())
+        Aborted {
+            state: self.0.clone(),
+            registration: None,
+        }
     }
 }
 
-struct Aborted(Arc<State>);
+struct Aborted {
+    state: Arc<State>,
+    registration: Option<u64>,
+}
 
 impl Future for Aborted {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.0.aborted.load(Ordering::Acquire) {
+        let this = self.get_mut();
+        if this.state.aborted.load(Ordering::Acquire) {
             return Poll::Ready(());
         }
-        let mut wakers = self.0.wakers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wakers = this.state.wakers.lock().unwrap_or_else(|e| e.into_inner());
         // Checked again under the lock `abort` takes, so a wake is not lost.
-        if self.0.aborted.load(Ordering::Acquire) {
+        if this.state.aborted.load(Ordering::Acquire) {
             return Poll::Ready(());
         }
-        if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
-            wakers.push(cx.waker().clone());
+        match this.registration {
+            Some(id) => {
+                if let Some((_, waker)) = wakers.iter_mut().find(|(key, _)| *key == id) {
+                    if !waker.will_wake(cx.waker()) {
+                        *waker = cx.waker().clone();
+                    }
+                } else {
+                    wakers.push((id, cx.waker().clone()));
+                }
+            }
+            None => {
+                let id = this.state.next_id.fetch_add(1, Ordering::Relaxed);
+                this.registration = Some(id);
+                wakers.push((id, cx.waker().clone()));
+            }
         }
         Poll::Pending
+    }
+}
+
+impl Drop for Aborted {
+    fn drop(&mut self) {
+        if let Some(id) = self.registration.take() {
+            let mut wakers = self.state.wakers.lock().unwrap_or_else(|e| e.into_inner());
+            wakers.retain(|(key, _)| *key != id);
+        }
     }
 }
 
@@ -98,6 +128,8 @@ impl JsValue for AbortSignal {
             signal.abort();
             return Ok(signal);
         }
+        // shortcut: mirrors nsh-core 0.11.1; the JS listener stays attached until
+        // abort or GC, so callers should pass a one-shot signal per turn.
         let host = value.host();
         let listener = {
             let signal = signal.clone();
@@ -145,6 +177,21 @@ mod tests {
         assert!(signal.aborted());
         assert!(wait.as_mut().poll(&mut cx).is_ready());
         assert!(std::pin::pin!(signal.wait()).poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn dropping_wait_removes_registered_waker() {
+        let signal = AbortSignal::default();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        {
+            let mut wait = std::pin::pin!(signal.wait());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(signal.0.wakers.lock().expect("wakers").len(), 1);
+        }
+        assert!(signal.0.wakers.lock().expect("wakers").is_empty());
+        signal.abort();
+        assert!(signal.aborted());
     }
 
     #[test]

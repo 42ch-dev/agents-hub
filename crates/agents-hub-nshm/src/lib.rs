@@ -46,6 +46,7 @@ use agents_hub::{
 #[cfg(test)]
 use async_trait::async_trait;
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
+use tokio::sync::RwLock;
 
 mod abort;
 mod events;
@@ -140,6 +141,7 @@ struct RegisteredExtraRuntime {
 pub struct AgentsHub {
     hub: agents_hub::AgentsHub,
     extra_runtimes: Vec<RegisteredExtraRuntime>,
+    lifecycle: Arc<RwLock<()>>,
 }
 
 impl AgentsHub {
@@ -177,6 +179,7 @@ impl AgentsHub {
         Self {
             hub,
             extra_runtimes,
+            lifecycle: Arc::new(RwLock::new(())),
         }
     }
 }
@@ -192,6 +195,7 @@ impl AgentsHub {
         Ok(Self {
             hub,
             extra_runtimes: Vec::new(),
+            lifecycle: Arc::new(RwLock::new(())),
         })
     }
 
@@ -660,6 +664,11 @@ impl AgentsHub {
             return Err(handle_closed());
         }
         let profile_name = contract.profile;
+        let lifecycle = this.with(|value| value.lifecycle.clone());
+        let _guard = lifecycle.read().await;
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
         let opened = open_core_session(&this, runtime, contract).await?;
         Ok(Session::new(
             opened.session,
@@ -690,7 +699,14 @@ impl AgentsHub {
             return Err(handle_closed());
         }
         let profile_name = contract.profile;
-        let opened = open_core_session(&this, runtime, contract).await?;
+        let lifecycle = this.with(|value| value.lifecycle.clone());
+        let opened = {
+            let _guard = lifecycle.read().await;
+            if this.is_disposed() {
+                return Err(handle_closed());
+            }
+            open_core_session(&this, runtime, contract).await?
+        };
         let approval = opened.approval;
         let turn_timeout = opened.turn_timeout;
         let session: Arc<dyn agents_hub::Session> = Arc::from(opened.session);
@@ -740,6 +756,11 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(handle_closed());
         }
+        let lifecycle = this.with(|value| value.lifecycle.clone());
+        let _guard = lifecycle.write().await;
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
         reclaim_all(&this).await?;
         this.dispose();
         Ok(())
@@ -751,6 +772,11 @@ impl AgentsHub {
     /// Returns `HANDLE_CLOSED` when the hub is already closed, or the first
     /// deterministic reclaim refusal from an active session.
     pub async fn close_all(this: Instance<Self>) -> Result<ReclaimProofView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let lifecycle = this.with(|value| value.lifecycle.clone());
+        let _guard = lifecycle.write().await;
         if this.is_disposed() {
             return Err(handle_closed());
         }
@@ -923,15 +949,13 @@ fn merge_close_error(close_error: Refused, context: &JsError, label: &str) -> Js
             .unwrap_or(false),
         _ => false,
     };
-    JsError::Error(format!(
-        "{}; {label}: {context_message}",
-        close_error.message
-    ))
-    .with_code(close_error.code.as_str())
-    .with(
-        "promptDispatched",
-        close_error.prompt_dispatched || context_dispatched,
-    )
+    let message = format!("{}; {label}: {context_message}", close_error.message);
+    let dispatched = close_error.prompt_dispatched || context_dispatched;
+    let mut error = refusal_to_js_error(close_error).with("promptDispatched", dispatched);
+    if let JsError::Fields(fields) = &mut error {
+        fields.message = message;
+    }
+    error
 }
 
 fn adaptation_view(entry: &agents_hub::manifest::Entry, adaptation: Adaptation) -> AdaptationView {
@@ -1591,6 +1615,7 @@ mod tests {
         cancelled: AtomicUsize,
         turn_error: Option<Refusal>,
         close_error: Option<Refusal>,
+        close_diagnostics: bool,
         pure_reasoning: bool,
         turn_dispatched: AtomicBool,
     }
@@ -1729,7 +1754,14 @@ mod tests {
         async fn close(&self) -> Result<ReclaimProof, Refused> {
             self.state.closes.fetch_add(1, Ordering::SeqCst);
             if let Some(error) = self.state.close_error {
-                return Err(error.into());
+                let mut refused: Refused = error.into();
+                if self.state.close_diagnostics {
+                    refused = refused
+                        .with_stage(agents_hub::FailureStage::Reclaim)
+                        .with_exit_code(23)
+                        .with_protocol_code(-32001);
+                }
+                return Err(refused);
             }
             Ok(ReclaimProof::new(
                 None,
@@ -1786,6 +1818,15 @@ mod tests {
             pure_reasoning,
             ..BoundaryState::default()
         });
+        register_boundary_driver_state(hub, protocol, state, profiles)
+    }
+
+    fn register_boundary_driver_state(
+        hub: &AgentsHub,
+        protocol: &str,
+        state: Arc<BoundaryState>,
+        profiles: Vec<SessionProfile>,
+    ) -> (RuntimeView, Arc<BoundaryState>, tempfile::TempDir) {
         let transport = Transport::Rpc {
             protocol: protocol.to_owned(),
             args: Vec::new(),
@@ -1820,6 +1861,21 @@ mod tests {
             state,
             dir,
         )
+    }
+
+    fn refusal_diagnostic_fields(error: &JsError) -> Option<(&str, Option<i32>, Option<i64>)> {
+        let JsError::Fields(fields) = error else {
+            return None;
+        };
+        let stage = fields.field("stage").and_then(serde_json::Value::as_str)?;
+        let exit_code = fields
+            .field("exitCode")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok());
+        let protocol_code = fields
+            .field("protocolCode")
+            .and_then(serde_json::Value::as_i64);
+        Some((stage, exit_code, protocol_code))
     }
 
     fn agentic_contract() -> ContractView {
@@ -2058,6 +2114,92 @@ mod tests {
         .expect_err("double failure");
         assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
         assert_eq!(prompt_dispatched(&error), Some(true));
+    }
+
+    #[tokio::test]
+    async fn run_once_double_failure_preserves_close_diagnostics() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let state = Arc::new(BoundaryState {
+            permission_policy: true,
+            turn_error: Some(Refusal::ProtocolError),
+            close_error: Some(Refusal::DescendantsAlive),
+            close_diagnostics: true,
+            turn_dispatched: AtomicBool::new(true),
+            ..BoundaryState::default()
+        });
+        let (runtime, _state, _dir) = register_boundary_driver_state(
+            &hub,
+            "run-once-diagnostic-failure",
+            state,
+            vec![SessionProfile::Agentic],
+        );
+        let error = AgentsHub::run_once(
+            Instance::new(hub),
+            runtime,
+            agentic_contract(),
+            TurnRequestView::new("hello".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .expect_err("double failure must refuse");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+        assert_eq!(prompt_dispatched(&error), Some(true));
+        assert_eq!(
+            refusal_diagnostic_fields(&error),
+            Some(("reclaim", Some(23), Some(-32001)))
+        );
+        assert!(
+            error.message().contains("turn error"),
+            "missing turn context: {}",
+            error.message()
+        );
+        let JsError::Fields(fields) = &error else {
+            panic!("double failure must attach fields");
+        };
+        let probe: RefusalDiagnosticProbe = nsh_core::element::from_json(&json!({
+            "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+            "stage": fields.field("stage").cloned().unwrap_or(serde_json::Value::Null),
+            "exitCode": fields.field("exitCode").cloned().unwrap_or(serde_json::Value::Null),
+            "protocolCode": fields.field("protocolCode").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+        .expect("diagnostic probe");
+        assert_eq!(
+            AgentsHub::refusal_stage(probe.clone()),
+            Some(FailureStage::Reclaim)
+        );
+        assert_eq!(AgentsHub::refusal_exit_code(probe.clone()), Some(23));
+        assert_eq!(AgentsHub::refusal_protocol_code(probe), Some(-32001));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_close_error_preserves_untrusted_trust_reason_and_stage() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file = directory.path().join("not-executable");
+        std::fs::write(&file, "#!/bin/sh\n").expect("fixture");
+        let bindings = vec![agents_hub::ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Rpc {
+                protocol: "merge-trust-fixture".to_owned(),
+                args: Vec::new(),
+            },
+        )];
+        let close_error =
+            agents_hub::VerifiedRuntime::verify("untrusted".to_owned(), bindings, None, &file)
+                .expect_err("untrusted runtime");
+        let context =
+            refusal_to_js_error(Refused::from(Refusal::ProtocolError).with_prompt_dispatched(true));
+        let error = merge_close_error(close_error, &context, "turn error");
+        assert_eq!(error.code(), Some("UNTRUSTED_FILE"));
+        assert_eq!(prompt_dispatched(&error), Some(true));
+        assert!(error.message().contains("turn error"));
+        let JsError::Fields(fields) = &error else {
+            panic!("double failure must attach fields");
+        };
+        assert_eq!(fields.field("stage"), Some(&json!("trust")));
+        assert_eq!(fields.field("trustReason"), Some(&json!("not_executable")));
     }
 
     #[tokio::test]
@@ -2566,6 +2708,7 @@ mod tests {
         let instance = Instance::new(AgentsHub {
             hub,
             extra_runtimes: Vec::new(),
+            lifecycle: Arc::new(RwLock::new(())),
         });
         let session = Instance::new(
             AgentsHub::open_session(
