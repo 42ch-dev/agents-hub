@@ -67,7 +67,7 @@ jobs:
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: nextest@0.9.152
-      - run: cargo nextest run --locked --profile ci --test-threads 4 --features agents-hub/all-drivers,agents-hub-nshm/all-drivers -p agents-hub -p agents-hub-fixtures -p agents-hub-nshm -p agents-hub-conformance -p agents-hub-dev
+      - run: cargo nextest run --locked --profile ci --test-threads 4 --features agents-hub/all-drivers,agents-hub-nshm/all-drivers -p agents-hub -p agents-hub-fixtures -p agents-hub-nshm -p agents-hub-conformance -p agents-hub-dev -p agents-hub-cli
       # nextest cannot execute doctests; run the workspace doctests explicitly
       # with the same driver feature groups as the Linux lane.
       - name: Doctests

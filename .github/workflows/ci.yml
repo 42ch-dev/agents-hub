@@ -91,7 +91,7 @@ jobs:
           set -euo pipefail
           result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
-  # The code lanes — `lint`, `tests`, `nshm`, `msrv`,
+  # The code lanes — `lint`, `tests`, `cli-smoke`, `nshm`, `msrv`,
   # `clippy-features`, `nsh-consumers` and `docs` — are independent: none needs
   # another, so a code change starts all of them at once, and `corpus` starts in
   # parallel with every one of them. `lint` and `tests` each own a
@@ -335,7 +335,6 @@ jobs:
         run: |
           set -euo pipefail
           bash tooling/ci/test-supervisor.sh cargo test --locked -p agents-hub-conformance --no-default-features --test conformance
-
       # Runs after a failure or cancellation, when the supervisor's diagnostics
       # directory holds the useful evidence. `runner.temp` is RUNNER_TEMP, the
       # base of the supervisor's default ${RUNNER_TEMP:-/tmp}/agents-hub-test-diagnostics.
@@ -363,6 +362,34 @@ jobs:
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 7
+
+  # The stdio clients exercise the standalone CLI binary end to end over Node.js
+  # and Python 3 stdlib against the deterministic mock ACP server. This job has
+  # no cache steps: the smoke run builds the CLI from the checked-out tree only,
+  # so no restored cache entry can influence the code under test.
+  cli-smoke:
+    needs: docs-only
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+      - name: Build agents-hub CLI
+        run: cargo build --locked -p agents-hub-cli
+      - name: Node and Python stdio smoke
+        env:
+          AGENTS_HUB_BIN: ${{ github.workspace }}/target/debug/agents-hub
+        run: bash examples/stdio-clients/smoke.sh
 
   # The Native Shell consumer proof. `nsh check` compiles the nshm into the app and type-checks
   # the fixture's TSX against the declarations it generates; `nsh test` runs the lifecycle on the
@@ -560,6 +587,10 @@ jobs:
             manifest: crates/agents-hub-nshm/Cargo.toml
             label: all-drivers
             args: "--features all-drivers"
+          - crate: agents-hub-cli
+            manifest: crates/agents-hub-cli/Cargo.toml
+            label: default
+            args: ""
     env:
       CRATE: ${{ matrix.crate }}
     steps:
@@ -830,7 +861,7 @@ jobs:
   # `always()` makes it run after a failed or skipped lane instead of being
   # skipped along with it, which is the whole point of an aggregate.
   rust:
-    needs: [docs-only, lint, tests, nshm, msrv, clippy-features, nsh-consumers, docs, corpus]
+    needs: [docs-only, lint, tests, cli-smoke, nshm, msrv, clippy-features, nsh-consumers, docs, corpus]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -841,6 +872,7 @@ jobs:
           DOCS_ONLY: ${{ needs.docs-only.outputs.is-docs-only }}
           LINT_RESULT: ${{ needs.lint.result }}
           TESTS_RESULT: ${{ needs.tests.result }}
+          CLI_SMOKE_RESULT: ${{ needs.cli-smoke.result }}
           NSHM_RESULT: ${{ needs.nshm.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
           CLIPPY_FEATURES_RESULT: ${{ needs.clippy-features.result }}
@@ -877,6 +909,7 @@ jobs:
           }
           require_lane lint "$LINT_RESULT"
           require_lane tests "$TESTS_RESULT"
+          require_lane cli-smoke "$CLI_SMOKE_RESULT"
           require_lane nshm "$NSHM_RESULT"
           require_lane msrv "$MSRV_RESULT"
           require_lane clippy-features "$CLIPPY_FEATURES_RESULT"

@@ -1,0 +1,342 @@
+#!/usr/bin/env node
+"use strict";
+
+// Minimal ACP stdio test double: ok (default), permission, permission-stuck, hang, leak, split-leak, split-leak-long, ignore-cancel, slow-init, or never-init mode.
+const mode = process.argv[2] || "ok";
+const canaryPath = ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/");
+const keyCanaryPath = ["", "Users", "canary-r5-victim-7719", ".ssh", "id_rsa"].join("/");
+const canaryToken = "sk" + "-" + "leakcanary123456789";
+const canaryEnv = process.env.SERVE_SECRET_TOKEN || "";
+const numericSecret = process.env.R5_NUM_SECRET ? Number(process.env.R5_NUM_SECRET) : 0;
+const extraLeak = [
+  canaryEnv ? ` env=${canaryEnv}` : "",
+  process.env.SHORT_SECRET_TOKEN ? ` short=${process.env.SHORT_SECRET_TOKEN}` : "",
+  process.env.PASSWORD ? ` pass=${process.env.PASSWORD}` : "",
+  process.env.TMPDIR
+    ? ` tmp=${process.env.TMPDIR.replace(/\/+$/, "")}/custom-tmp-file`
+    : "",
+  " var_tmp=/var/tmp/secret-tmp-file",
+].join("");
+
+if (process.env.MOCK_ACP_PID_FILE) {
+  try {
+    require("node:fs").writeFileSync(process.env.MOCK_ACP_PID_FILE, String(process.pid));
+  } catch {}
+}
+
+let buffer = "";
+let pendingPrompt = null;
+let pendingPermission = null;
+let currentModel = "mock-model";
+
+function modelConfigOptions() {
+  return [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: currentModel,
+      options: [
+        { value: "mock-model", name: "Mock Model" },
+        { value: "mock-model-2", name: "Mock Model 2" },
+      ],
+    },
+  ];
+}
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + "\n");
+}
+
+function reply(id, result) {
+  send({ jsonrpc: "2.0", id, result });
+}
+
+function update(update) {
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId: "mock-session", update },
+  });
+}
+
+function text(value, sessionUpdate = "agent_message_chunk") {
+  update({ sessionUpdate, content: { type: "text", text: value } });
+}
+
+function finishPrompt(id, stopReason) {
+  if (id !== null) reply(id, { stopReason });
+}
+
+function handle(message) {
+  if (message.id !== undefined && message.method === undefined) {
+    if (
+      pendingPermission !== null &&
+      message.id === pendingPermission &&
+      pendingPrompt !== null
+    ) {
+      const outcome = message.result && message.result.outcome;
+      const optionId = outcome && outcome.optionId;
+      const allowed = optionId === "allow-once";
+      pendingPermission = null;
+      const promptId = pendingPrompt;
+      pendingPrompt = null;
+      if (mode === "leak") {
+        text(`leak ${canaryPath} ${canaryToken}${extraLeak}`);
+      } else {
+        text(allowed ? "approved" : "denied");
+      }
+      finishPrompt(promptId, "end_turn");
+    }
+    return;
+  }
+  const { id, method } = message;
+  if (method === undefined) return;
+
+  if (method === "initialize") {
+    if (mode === "slow-init") {
+      setTimeout(
+        () => reply(id, {
+          protocolVersion: 1,
+          agentCapabilities: { promptCapabilities: { image: true } },
+        }),
+        5000,
+      );
+      return;
+    }
+    if (mode === "never-init") {
+      setInterval(() => {}, 10000);
+      return;
+    }
+    reply(id, {
+      protocolVersion: 1,
+      agentCapabilities: { promptCapabilities: { image: true } },
+    });
+    return;
+  }
+  if (method === "session/new") {
+    reply(id, {
+      sessionId: "mock-session",
+      configOptions: modelConfigOptions(),
+    });
+    return;
+  }
+  if (method === "session/set_config_option") {
+    const raw = message.params && message.params.value;
+    const next = typeof raw === "string" ? raw : raw && raw.value;
+    if (typeof next === "string") currentModel = next;
+    reply(id, { configOptions: modelConfigOptions() });
+    return;
+  }
+  if (method === "session/prompt") {
+    if (process.env.MOCK_ACP_PROMPT_FILE) {
+      try {
+        require("node:fs").writeFileSync(process.env.MOCK_ACP_PROMPT_FILE, "prompt");
+      } catch {}
+    }
+    if (mode === "error") {
+      send({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: "mock prompt failed" },
+      });
+      return;
+    }
+    if (mode === "leak") {
+      pendingPrompt = id;
+      pendingPermission = "perm-leak-1";
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId: "leak-call-1",
+        title: "Read secret file",
+        name: "read_file",
+        rawInput: {
+          path: canaryPath,
+          [keyCanaryPath]: "keypath",
+          [canaryEnv]: "keyenv",
+          numSecret: numericSecret,
+          env: {
+            API_KEY: canaryToken,
+            SERVE_SECRET_TOKEN: canaryEnv,
+            SHORT_SECRET_TOKEN: process.env.SHORT_SECRET_TOKEN,
+            PASSWORD: process.env.PASSWORD,
+            TMPDIR: process.env.TMPDIR,
+          },
+        },
+      });
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "leak-call-1",
+        status: "failed",
+        content: [
+          {
+            type: "content",
+            content: {
+              type: "text",
+              text: `stderr: failed to open ${canaryPath} token=${canaryToken}${extraLeak}`,
+            },
+          },
+        ],
+      });
+      send({
+        jsonrpc: "2.0",
+        id: pendingPermission,
+        method: "session/request_permission",
+        params: {
+          sessionId: "mock-session",
+          toolCall: {
+            toolCallId: "leak-call-1",
+            title: `Write ${canaryPath} token=${canaryToken}${extraLeak}`,
+            name: "write_file",
+            rawInput: {
+              path: canaryPath,
+              [keyCanaryPath]: "keypath",
+              [canaryEnv]: "keyenv",
+              numSecret: numericSecret,
+              command: `echo ${canaryToken}${extraLeak}`,
+              env: {
+                API_KEY: canaryToken,
+                SERVE_SECRET_TOKEN: canaryEnv,
+                SHORT_SECRET_TOKEN: process.env.SHORT_SECRET_TOKEN,
+                PASSWORD: process.env.PASSWORD,
+                TMPDIR: process.env.TMPDIR,
+              },
+            },
+          },
+          options: [
+            { optionId: "deny-once", name: "Deny", kind: "reject_once" },
+            { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+          ],
+        },
+      });
+      return;
+    }
+    if (mode === "split-leak-long") {
+      const longEnv = canaryEnv;
+      const midEnv = process.env.MID_SECRET_TOKEN || "";
+      const longPath =
+        "/Users/long-victim-9f27/" + "p".repeat(300) + "/path-tail-canary";
+      const longToken = "sk-" + "t".repeat(300) + "tokentailcanary";
+      const pemBody = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo".repeat(12);
+      const pem =
+        "-----BEGIN " +
+        "PRIVATE KEY-----\n" +
+        pemBody +
+        "\n-----END " +
+        "PRIVATE KEY-----";
+      const chunks = (value, size) => {
+        const out = [];
+        for (let i = 0; i < value.length; i += size) {
+          out.push(value.slice(i, i + size));
+        }
+        return out;
+      };
+      const deltas = ["split-long-ok ", ...chunks(longPath, 19), " "];
+      deltas.push(...chunks(longToken, 17), " ");
+      deltas.push(...chunks(pem, 23), " after-pem ");
+      if (longEnv) {
+        deltas.push("env=", ...chunks(longEnv, 13), " ");
+      }
+      if (midEnv) {
+        deltas.push("foo" + midEnv.slice(0, 1), midEnv.slice(1), " ");
+      }
+      deltas.push("visible-long-text");
+      for (const delta of deltas) {
+        text(delta);
+      }
+      reply(id, { stopReason: "end_turn" });
+      return;
+    }
+    if (mode === "split-leak") {
+      const splitDeltas = [
+        "split-ok ",
+        "/Us",
+        "ers/alice-other/.ssh/id_rsa ",
+        "/Us",
+        "ers/fake-victim-9f27/.ssh/id_rsa ",
+        "sk-",
+        "leakcanary123456789 ",
+        ...(canaryEnv ? ["env=", canaryEnv.slice(0, 5), canaryEnv.slice(5), " "] : []),
+        "visible-text",
+      ];
+      for (const delta of ["/Us", "ers/thought-victim/.ssh/id_rsa ", "sk-", "leakcanary123456789"]) {
+        text(delta, "agent_thought_chunk");
+      }
+      for (const delta of splitDeltas) {
+        text(delta);
+      }
+      reply(id, { stopReason: "end_turn" });
+      return;
+    }
+    if (mode === "permission" || mode === "permission-stuck") {
+      pendingPrompt = id;
+      pendingPermission = "perm-1";
+      send({
+        jsonrpc: "2.0",
+        id: pendingPermission,
+        method: "session/request_permission",
+        params: {
+          sessionId: "mock-session",
+          toolCall: {
+            toolCallId: "mock-call-1",
+            title: "Run the mock tool",
+            name: "mock.tool",
+          },
+          options: [
+            { optionId: "deny-once", name: "Deny", kind: "reject_once" },
+            { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+          ],
+        },
+      });
+      return;
+    }
+    if (mode === "hang") {
+      pendingPrompt = id;
+      text("waiting");
+      return;
+    }
+    if (mode === "ignore-cancel") {
+      pendingPrompt = id;
+      text("waiting");
+      return;
+    }
+    text("OK");
+    update({
+      sessionUpdate: "usage_update",
+      used: 1200,
+      size: 8192,
+      cost: { amount: 0.25, currency: "USD" },
+    });
+    reply(id, { stopReason: "end_turn" });
+    return;
+  }
+  if (method === "session/cancel") {
+    if (mode !== "ignore-cancel" && mode !== "permission-stuck" && pendingPrompt !== null) {
+      const promptId = pendingPrompt;
+      pendingPrompt = null;
+      pendingPermission = null;
+      finishPrompt(promptId, "cancelled");
+    }
+    return;
+  }
+  if (id !== undefined) reply(id, {});
+}
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    handle(message);
+  }
+});

@@ -17,7 +17,7 @@
 
 <p align="center"><a href="README.md">English</a> &middot; <strong>中文</strong></p>
 
-把本地编码 Agent CLI 接进自己的应用，通常意味着要维护一堆脆弱的子进程脚本、各不相同的流式协议和杀不干净的残留进程。`agents-hub` 为 Rust 和 Native Shell 应用提供统一的本地内核：自动发现可用工具、托管会话、流式输出，并在关闭时证明进程树已彻底回收。
+把本地编码 Agent CLI 接进自己的应用，通常意味着要维护一堆脆弱的子进程脚本、各不相同的流式协议和杀不干净的残留进程。`agents-hub` 为 Rust、Native Shell 与 stdio 客户端提供统一的本地内核：自动发现可用工具、托管会话、流式输出，并在关闭时证明进程树已彻底回收。
 
 ## 核心特性
 
@@ -26,8 +26,6 @@
 - **实时流式与人工审批** — 实时接收文本、工具调用和执行计划，支持回合中插话纠偏、图片/文件附件，高危操作可暂停交由人工审批。
 - **内核不碰 API 密钥** — 直接复用工具自身的登录态与调用方环境，认证失败只返回脱敏错误，不泄露子进程敏感输出。
 - **有界执行与回收证明** — 单一超时、干净取消，每次关闭会话都给出进程树回收证明，防止孤儿进程在后台空跑。
-
-需要查阅完整类型、能力矩阵与权限映射？见[概念与安全](docs/concepts-and-security.md)与[支持的 harness](docs/supported-harnesses.md)。
 
 <p align="center">
   <picture>
@@ -39,6 +37,24 @@
 
 ## 快速开始
 
+### 独立 CLI（30 秒）
+
+构建非发布二进制 `agents-hub` 并运行无提示诊断：
+
+```sh
+cargo build -p agents-hub-cli
+./target/debug/agents-hub doctor
+```
+
+按 id 或别名对已安装 harness 跑一个有界回合，也可以直接跑任意 ACP stdio 程序。没有安装 harness？使用仓库自带的 mock ACP 测试替身：
+
+```sh
+./target/debug/agents-hub run --agent codex "Reply with OK"
+./target/debug/agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
+```
+
+`run` 实时流式输出文本，支持 `--permission interactive`（stderr 上的 `[y/N]` 审批），在 `Ctrl-C` 时协作取消，并始终打印 `ReclaimProof`。完整参数、JSON NDJSON 事件、退出码与脱敏规则见 [CLI 参考](docs/cli.md)。
+
 ### Rust
 
 添加 `agents-hub`（默认 feature 为 `all-drivers`）以及启用 `macros` 和 `rt-multi-thread` 的 `tokio`。将 `<version>` 替换为 crates.io 上的版本，或直接运行 `cargo add agents-hub`。
@@ -49,119 +65,48 @@ agents-hub = "<version>"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-以下示例自动发现首个支持 `SessionProfile::Agentic` 的已验证运行时，通过 `TurnStream` 实时接收并打印文本帧，无论成功还是失败都会显式关闭会话，并在传播回合或关闭错误前检查回收证明。如需按 id 或别名指定已安装的 Agent，可改用 `hub.find_runtime("codex")`；零 CLI 快速试跑可使用 30 行的 `mock-acp` 测试替身（见[最小 ACP 测试替身](docs/quickstart-rust.md#minimal-acp-test-double-mock-acp)）。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。包含人工审批的完整交互示例见 [`crates/agents-hub/examples/stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs)。
+`hub.stream_once` 会打开会话、流式接收帧、在每条路径上关闭会话，并在返回前校验回收证明：
 
 ```rust,no_run
-use std::sync::Arc;
-use std::time::Duration;
-use agents_hub::{AgentsHub, Discovered, Session, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
+use agents_hub::{AgentsHub, SessionOptions, TurnFrame, TurnRequest};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hub = AgentsHub::new().with_cwd(std::env::current_dir()?);
-    let report = hub.discover_default().await?;
-    let mut runtime = None;
-    for (_, verdict) in report.candidates {
-        if let Discovered::Verified(handle) = verdict {
-            if hub.supported_profiles(&handle)?.contains(&SessionProfile::Agentic) {
-                runtime = Some(handle);
-                break;
-            }
-        }
-    }
-    let Some(runtime) = runtime else {
-        eprintln!("No verified agentic runtime found. Install a supported CLI or try the mock-acp test double: docs/quickstart-rust.md#minimal-acp-test-double-mock-acp");
-        return Ok(());
-    };
-    let options = SessionOptions::new(hub.cwd()).with_timeout(Some(Duration::from_secs(60)));
-    let session: Arc<dyn Session> = Arc::from(hub.open_session(&runtime, options).await?);
-    let mut stream = Arc::clone(&session).turn_stream(TurnRequest::agentic("Reply with OK".to_owned()));
-    let outcome = async move {
-        while let Some(frame) = stream.next_frame().await? {
-            if let TurnFrame::Text { delta } = frame { print!("{delta}"); }
-        }
-        stream.finish().await
-    }.await;
-    let proof = match session.close().await {
-        Ok(proof) => proof,
-        Err(close_error) => {
-            return Err(std::io::Error::other(match outcome {
-                Ok(_) => format!("close failed: {close_error}"),
-                Err(turn_error) => format!("turn failed: {turn_error}; close failed: {close_error}"),
-            }).into());
-        }
-    };
-    println!(
-        "\nreclaim={:?} reason={:?} leader={:?} tree={:?} abort={:?} cleanup={:?}",
-        proof.class(), proof.reason, proof.leader_exit, proof.tree_exit, proof.abort, proof.cleanup
-    );
-    let outcome = outcome?;
-    println!("stop={:?}", outcome.stop);
+    let runtime = hub.find_runtime("codex").await?.ok_or("codex is not verified on PATH")?;
+    let options = SessionOptions::new(hub.cwd())
+        .with_timeout(Some(std::time::Duration::from_secs(60)));
+    let (outcome, proof) = hub.stream_once(&runtime, options, TurnRequest::agentic("Reply with OK".to_owned()), |frame| {
+        if let TurnFrame::Text { delta } = frame { print!("{delta}"); }
+        Ok(())
+    }).await?;
+    println!("\nstop={:?} reclaim={:?}", outcome.stop, proof.class());
     Ok(())
 }
 ```
 
-### Native Shell
+`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。可将 `"codex"` 替换为任意清单 id/别名或 ACP mock。发现、profile、审批、模型与自定义驱动的完整说明见 [Rust 快速开始](docs/quickstart-rust.md) 与 [`stream_and_approve.rs`](https://github.com/42ch-dev/agents-hub/blob/main/crates/agents-hub/examples/stream_and_approve.rs)。
 
-[Native Shell](https://github.com/longbridge/nsh) 是一个原生桌面/应用外壳，内嵌 JavaScript/TypeScript 界面与 Rust 模块。`agents-hub-nshm` 将内核封装为 Rust 模块，通过不透明的 `AgentsHub` / `Session` 边界暴露给 TypeScript 调用方。
+### Node.js、Python 与 Native Shell
 
-在 `nsh.json` 中声明 `agents-hub-nshm` 并启用所需驱动 feature（默认值为 `[]`）。将 `<version>` 替换为 crates.io 上的版本，在 TypeScript 中导入已注册的模块名 `"agents-hub"`。
+`agents-hub serve` 通过 stdio 以 NDJSON JSON-RPC 2.0 暴露同一内核。零依赖客户端与 smoke 测试位于 [examples/stdio-clients/](examples/stdio-clients/README.md)；逐方法契约（运行时/会话方法、`session/frame`、双向 `session/approval_request`、错误与关闭回收）见 [CLI 参考](docs/cli.md#serve)。
 
-```json
-{
-  "dependencies": {
-    "agents-hub-nshm": {
-      "version": "<version>",
-      "features": ["all-drivers"]
-    }
-  }
-}
+```sh
+bash examples/stdio-clients/smoke.sh
 ```
 
-该边界只暴露 `AgentsHub` 与 `Session`，宿主命令、路径和进程 ID 始终留在内核内部。将示例中的 `cwd` 替换为项目目录。
-
-```ts
-import { AgentsHub } from "agents-hub";
-
-const hub = await AgentsHub.open({ cwd: "/path/to/project" });
-try {
-  const discovery = await hub.discover();
-  const runtime = discovery.runtimes.find((candidate) =>
-    discovery.adaptations.some(
-      (row) => row.entry === candidate.entry && row.supportedProfiles.includes("agentic"),
-    ),
-  );
-  if (!runtime) throw new Error("No trusted runtime with an agentic binding was found");
-
-  const session = await hub.openSession(runtime, {
-    profile: "agentic",
-    timeoutMs: 60_000,
-  });
-  try {
-    const deltas: string[] = [];
-    const outcome = await session.turn({ prompt: "Reply with OK" }, (frame) => {
-      if (frame.kind === "text") deltas.push(frame.delta);
-    });
-    console.log(deltas.join(""), outcome.stop.reason);
-  } finally {
-    const proof = await session.close();
-    console.log("reclaim:", proof.class);
-  }
-} finally {
-  await hub.close();
-}
-```
+Native Shell 应用使用 `agents-hub-nshm` 边界；见 [Native Shell 快速开始](docs/quickstart-nshm.md) 与 [`agents-hub-nshm` crate README](crates/agents-hub-nshm/README.md)。
 
 ## 安全与权限
 
 - **内核不处理凭据。** 内核从不读取、映射、注入或记录 provider API key 及凭据环境变量值。harness 通过自身的已存储登录信息或继承的环境变量完成认证。识别出的认证失败返回脱敏的 `HOST_AUTH_UNAVAILABLE` 拒绝，`Refused.message` 不复制子进程输出。
 - **继承调用方进程环境。** 生产驱动子进程原样继承调用方进程环境，不调用 `env_clear()`，也不按白名单清洗变量。调用方需要在启动前控制进程持有的环境变量。
-- **封闭的权限模式。** 默认的 `DenyAll` 拒绝转发的权限请求；`Default` 保持 fail-closed；`AllowAll` 与 `Interactive` 要求声明 `permission_policy`。`Interactive` 将每个请求路由到 `ApprovalHandler`（Rust）或 `onApproval`（Native Shell），缺少处理器、报错、超时或返回 `Cancel` 时均 fail-closed。
+- **封闭的权限模式。** 默认的 `DenyAll` 拒绝转发的权限请求；`Default` 保持 fail-closed；`AllowAll` 与 `Interactive` 要求声明 `permission_policy`。`Interactive` 将每个请求路由到 `ApprovalHandler`（Rust）、`onApproval`（Native Shell）或 `session/approval_request`（`serve`），缺少处理器、报错、超时或返回 `Cancel` 时均 fail-closed。
 
 > [!IMPORTANT]
 > 在 Native Shell 应用中，驱动子进程继承的环境变量**不受** `nsh.json` 中 JavaScript `process.env` 白名单的过滤。
 
-完整规则与各驱动映射（Codex 沙箱固定、Claude 权限路由、无权限路由驱动）见[凭据与进程环境策略](docs/concepts-and-security.md#credentials-and-process-environment)与[权限模式说明](docs/concepts-and-security.md#permission-modes)。
+独立 CLI 在写入 stdio 前还会对宿主路径、密钥模式与敏感环境变量值做脱敏。见[凭据与进程环境策略](docs/concepts-and-security.md#credentials-and-process-environment)、[权限模式说明](docs/concepts-and-security.md#permission-modes)与 [CLI 安全说明](docs/cli.md#security-and-sanitization)。
 
 ## 支持的 harness 与验证分层
 
@@ -171,10 +116,12 @@ try {
 
 | 层级 | 宿主 | 状态 |
 |---|---|---|
-| 实机验证 Tier-2（单一本地宿主，2026-12-29） | 3 个宿主：`codex 0.180.0`、`opencode 2.6.6`、`omp 19.8.15`（全部绑定） | `codex`、`opencode` 与 `omp`（`acp`）的发现/信任、Tier-1、`list_models`、干净回收与一致性 Tier-2 均通过。 |
-| 实机验证 Tier-1 + `list_models`（单一本地宿主，2026-12-29） | 6 个宿主：`kimi 2.7.2`、`pi 1.10.0`、`dsh 0.4.0-rc.1`（两个绑定）、`cursor-agent 2026.11.22-e9042b2`、`qodercli 1.1.103`、`agy 1.6.5` | 发现/信任、Tier-1、`list_models` 与干净回收均通过；Tier-2 在一致性套件中为 N/A。 |
+| 实机验证完整回合（单一本地宿主，2026-12-30） | 7 个宿主：`agy 1.6.5`、`qodercli 1.1.103`、`kimi 2.7.2`、`pi 1.10.0`、`dsh 0.4.0-rc.1`（两个绑定）、`cursor-agent 2026.11.22-e9042b2`、`omp 19.8.16`（`acp`） | 发现/信任、Tier-1、`list_models`、实时流式回合、协作取消与干净回收均通过；`omp` `acp` 的 Tier-2 loopback 通过，取消延迟 `2.603 ms`；`agy` 与 `omp` 版本高于固定版本。 |
+| Tier-2 loopback 基线（单一本地宿主，2026-12-30） | 2 个宿主：`codex 0.180.0`、`opencode 2.6.6` | Tier-1 与 Tier-2 loopback 通过（`codex` `host_auth=ready`）；真实模型 live 回合在 45s/60s 内 0 帧超时（`prompt_dispatched=true`），取消与回收干净。 |
 | SDK 支持（`claude-codes`） | 1 个宿主：`claude` | 通过 `claude-codes` SDK（`native_sdk`）支持（`permission_policy`、`structured_shot`、`StreamEvent` 增量流式输出、结构化认证拒绝），并由 CI 中的确定性 fixture 测试覆盖。 |
 | 未实机验证的社区 ACP 声明 | 16 个宿主：`hermes`、`devin`、`grok`、`qwen`、`copilot`、`amp`、`kiro-cli`、`kilo`、`vibe-acp`、`codebuddy`、`goose`、`gemini`、`mastracode`、`muse`、`command-code`、`prime-agent` | 未经真实二进制验证；`qwen --experimental-skills` 等风险提示见[社区 ACP 说明](docs/supported-harnesses.md#unverified-community-acp-claims-16-hosts)。 |
+
+`omp` `pure_reasoning` 的 Tier-2 loopback 通过，但带有咨询性取消延迟提示（`25.141 ms` 对比 `20 ms` 上限）；`omp` `structured_shot` 通过 Tier-1，但通用 loopback fixture 缺少 `yield` 工具调用。完整带日期明细见[验证分层](docs/supported-harnesses.md#verification-tiers)。
 
 > [!NOTE]
 > CI 仅执行确定性 fixture 测试，不运行真实 harness 二进制。
@@ -193,13 +140,11 @@ try {
 | `omp-structured-shot` | 是 | 是 | 否 | 否 | 否 | 否 | 是 | 取决于宿主 |
 | `pi-rpc` | 是 | 是 | 否 | 是 | 是 | 否 | 否 | 是 |
 
-`listModels` 读取已验证的宿主目录绑定，而非当前 profile：`acp` 宿主可声明 hub CLI 目录（如 `opencode`、`kimi`、`cursor-agent`、`qodercli`、`agy`），`omp` 宿主的目录可跨其绑定使用。
-
-`PureReasoning` 是高级模式，目前仅由 `omp-rpc`（`omp`）提供，并非默认的首次运行模式。
+`listModels` 读取已验证的宿主目录绑定，而非当前 profile：`acp` 宿主可声明 hub CLI 目录（如 `opencode`、`kimi`、`cursor-agent`、`qodercli`、`agy`），`omp` 宿主的目录可跨其绑定使用。`PureReasoning` 是高级模式，目前仅由 `omp-rpc`（`omp`）提供，并非默认的首次运行模式。
 
 ## 双宿主与 feature
 
-两个 crate 共用同一内核，使用 Rust 2024 edition，采用 Apache-2.0 许可。
+两个 crate 共用同一内核，使用 Rust 2024 edition，采用 Apache-2.0 许可。非发布的 `crates/agents-hub-cli` 二进制在同一内核上提供 `doctor`、`run` 与 `serve`。
 
 | 宿主 | Crate | 默认 feature | MSRV | 依赖下限 |
 |---|---|---|---|---|
@@ -214,30 +159,26 @@ try {
 
 使用 `default-features = false` 可构建仅含内核的精简 `agents-hub`。若运行时对应的驱动 feature 未启用，打开会话会返回 `UNSUPPORTED` 并指出所需 Cargo feature。已发布的 crate 不包含测试专用 Cargo feature 或 mock 产物。
 
-## 平台与 CI
+## 平台与范围
 
 - **运行时支持：** Linux、macOS 与 Windows。PR CI 在 `ubuntu-latest` 上运行；`macos.yml`、`windows.yml` 与 `nix.yml` 在向 `main` 推送、每日定时任务与手动触发时运行。触发规则见[宿主与平台](docs/hosts-and-platforms.md)。
-- **Windows 覆盖：** `windows.yml` 在 `windows-latest` 上验证 clippy、`agents-hub-nshm` 检查以及 Windows 库与集成测试，覆盖 NTFS DACL/SID 可执行文件信任、带安全批处理调用的 `PATHEXT`/`.cmd` 发现，以及带 PID 列表回收观测的 Win32 Job Object 监督。
-- **发现 shell：** 默认发现用纯 Rust 扫描 `PATH`（Windows 按 `PATHEXT` 解析，`.exe` 优先，并校验 `.cmd`/`.bat` 参数）。显式开启的登录 shell 探测在真实 `HOME` 下运行用户 shell，覆盖 `zsh`、`bash` 与 `fish`，回退 `/bin/sh`。
-
-## 桌面 workbench
-
-[`apps/workbench`](apps/workbench/README.md) 是 Native Shell 0.11 桌面应用（`dev.42ch.agents-hub.workbench`），支持交互式发现、profile 查看、握手探测和三种会话 profile。界面展示按绑定的 `hostAuth` 标记、`PermissionMode` 选择器（`none` / 默认 `denyAll` / `default` / `allowAll` / `interactive`）、HITL 审批提示、多模态附件、resume token 与 Resume、`SandboxPolicy` / `instructions` / `maxTurns`、回合中 `steer()`、`Plan` / 结构化 `tool_call_update` / 富 `UsageView` 渲染、脱敏 discovery 失败原因、`agentic` 与 `structured_shot` 模型选择、turn `usage` 摘要以及绑定选择器。它的 **Loopback / Mock** 模式使用未发布的 `crates/agents-hub-dev` crate 和仅监听 `127.0.0.1` 的脚本，生产驱动不包含回环 URL 推断或合成 `models.yml` 分支。[`examples/mstar-factory-desktop`](examples/mstar-factory-desktop/README.md) 演示了在 `agentic` 会话中接入 `mcpServers`。
+- **Windows 覆盖：** NTFS DACL/SID 可执行文件信任、带安全批处理调用的 `PATHEXT`/`.cmd` 发现，以及带 PID 列表回收观测的 Win32 Job Object 监督。
+- **发现 shell：** 默认发现用纯 Rust 扫描 `PATH`；显式开启的登录 shell 探测在真实 `HOME` 下运行用户 shell（`zsh`、`bash`、`fish`，回退 `/bin/sh`）。
+- **桌面 workbench：** [`apps/workbench`](apps/workbench/README.md) 是用于发现、探测、会话、审批与回收证明的 Native Shell 桌面界面。
+- **已知限制：** 见[已知限制与路线图](docs/hosts-and-platforms.md#known-limitations-and-roadmap)。
 
 ## 非目标
 
 - 不提供 PTY、终端 UI 或交互式 TUI 传输层。
 - 不提供托管服务、凭据保管库或 provider 代理；harness 自行持有凭据。
-- 不提供任意权限回调钩子；`PermissionMode` 为封闭枚举，`Interactive` 通过单个 fail-closed 的 `onApproval` / `ApprovalHandler` 回调路由审批。
-
-## 已知限制
-
-权威列表见[已知限制与路线图](docs/hosts-and-platforms.md#known-limitations-and-roadmap)：非 PR `windows.yml` 验证、Unix 进程组回收边界、未发布的 `crates/agents-hub-dev` 测试 crate、可选 Nix 工具、无 PTY/TUI 传输，以及不提供 PowerShell 或 `cmd` 登录 shell 探测。
+- 不提供任意权限回调钩子；`PermissionMode` 为封闭枚举，`Interactive` 通过单个 fail-closed 的 `onApproval` / `ApprovalHandler` / `session/approval_request` 边界路由审批。
 
 ## 文档
 
 | 文档 | 用途 |
 |---|---|
+| [CLI 参考](docs/cli.md) | `agents-hub` 的 `doctor`、`run` 与 `serve` JSON-RPC 2.0 契约、安全说明与 stdio 客户端。 |
+| [Stdio 客户端](examples/stdio-clients/README.md) | 零依赖 Node.js 与 Python 客户端，以及 `mock-acp` 与 `smoke.sh`。 |
 | [Rust 快速开始](docs/quickstart-rust.md) | Rust 下的首个回合、feature 选择、模型目录、审批与 steering。 |
 | [Native Shell 快速开始](docs/quickstart-nshm.md) | 模块配置、`AgentsHub` / `Session` 生命周期与 TypeScript 示例。 |
 | [概念与安全](docs/concepts-and-security.md) | 凭据、环境继承、权限模式、profile 与回收证明。 |

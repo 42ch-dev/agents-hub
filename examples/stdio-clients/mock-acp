@@ -1,0 +1,62 @@
+#!/usr/bin/env node
+// Minimal ACP stdio mock for the examples/stdio-clients smoke test.
+"use strict";
+
+let buffer = "";
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + "\n");
+}
+
+function handle(message) {
+  if (message.method === undefined || message.id === undefined) {
+    return;
+  }
+  const { id, method } = message;
+  if (method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: { protocolVersion: 1, agentCapabilities: {} },
+    });
+  } else if (method === "session/new") {
+    send({ jsonrpc: "2.0", id, result: { sessionId: "mock-session" } });
+  } else if (method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "mock-session",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "OK" },
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+  } else if (method === "session/cancel") {
+    // Cancel is a notification; nothing to answer.
+  } else {
+    send({ jsonrpc: "2.0", id, result: {} });
+  }
+}
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf("\n")) !== -1) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) {
+      continue;
+    }
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    handle(message);
+  }
+});

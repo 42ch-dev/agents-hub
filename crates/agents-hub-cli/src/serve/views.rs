@@ -1,0 +1,232 @@
+//! Sanitized JSON views aligned with the Native Shell DTO semantics.
+
+use agents_hub::{
+    AbortObservation, Adaptation, Capabilities, CapabilitySupportSet, Cleanup, DriverId,
+    LeaderExit, ModelCatalog, ModelInfo, ProbeReport, ProfileBindingAdaptation,
+    PureReasoningSupport, ReclaimClass, ReclaimProof, ReclaimReason, StructuredShotSupport,
+    TreeExit,
+};
+use serde_json::{Value, json};
+
+/// Projects runtime capabilities into the DTO boolean shape.
+pub fn capability_view(capabilities: Capabilities) -> Value {
+    json!({
+        "streaming": capabilities.streaming,
+        "cancel": capabilities.cancel,
+        "permissionPolicy": capabilities.permission_policy,
+        "mcpInjection": capabilities.mcp_injection,
+        "resume": capabilities.resume,
+    })
+}
+
+/// Projects per-capability support levels.
+pub fn capability_support_view(support: CapabilitySupportSet) -> Value {
+    json!({
+        "streaming": support.streaming.as_str(),
+        "cancel": support.cancel.as_str(),
+        "permissionPolicy": support.permission_policy.as_str(),
+        "mcpInjection": support.mcp_injection.as_str(),
+        "resume": support.resume.as_str(),
+    })
+}
+
+/// Projects PureReasoning-scoped support levels.
+pub fn pure_reasoning_view(support: PureReasoningSupport) -> Value {
+    json!({
+        "zeroToolSeal": support.zero_tool_seal.as_str(),
+        "destinationAttestation": support.destination_attestation.as_str(),
+    })
+}
+
+/// Projects StructuredShot-scoped support levels.
+pub fn structured_shot_view(support: StructuredShotSupport) -> Value {
+    json!({"outputSchema": support.output_schema.as_str()})
+}
+
+/// Projects one `(binding, profile)` adaptation row without host details.
+pub fn profile_binding_view(row: &ProfileBindingAdaptation) -> Value {
+    json!({
+        "binding": row.binding,
+        "profile": row.profile.as_str(),
+        "status": row.status.as_str(),
+        "reason": row.reason.as_str(),
+        "driver": row.driver.map(driver_literal),
+        "capabilities": capability_view(row.support.to_capabilities()),
+        "supportsModelSelection": row.supports_model_selection,
+        "supportsModelProvider": row.supports_model_provider,
+        "supportsReasoningEffort": row.supports_reasoning_effort,
+        "supportsServiceTier": row.supports_service_tier,
+        "supportsMultimodal": row.supports_multimodal,
+        "supportsSteering": row.supports_steering,
+        "supportsSandboxPolicy": row.supports_sandbox_policy,
+        "supportsInstructions": row.supports_instructions,
+        "supportsMaxTurns": row.supports_max_turns,
+        "supportsSessionEnv": row.supports_session_env,
+        "supportsSetModel": row.supports_set_model,
+        "supportsInteractiveApproval": row.supports_interactive_approval,
+        "support": capability_support_view(row.support),
+        "pureReasoningSupport": pure_reasoning_view(row.pure_reasoning_support),
+        "structuredShotSupport": structured_shot_view(row.structured_shot_support),
+        "hostAuth": row.host_auth.as_str(),
+    })
+}
+
+/// Projects one manifest entry adaptation verdict.
+pub fn adaptation_view(adaptation: &Adaptation) -> Value {
+    json!({
+        "entry": adaptation.entry,
+        "status": adaptation.status.as_str(),
+        "reason": adaptation.reason.as_str(),
+        "supportedProfiles": adaptation.supported_profiles.iter().map(|profile| profile.as_str()).collect::<Vec<_>>(),
+        "profileBindings": adaptation.profile_bindings.iter().map(profile_binding_view).collect::<Vec<_>>(),
+        "catalogAvailable": adaptation.catalog_available,
+        "catalogSource": adaptation.catalog_source.map(|source| source.as_str()),
+        "catalogTier": adaptation.catalog_tier.as_str(),
+        "catalogReason": adaptation.catalog_reason.map(|reason| reason.as_str()),
+    })
+}
+
+/// Projects one negotiated handshake report with an opaque runtime view.
+pub fn probe_view(report: &ProbeReport, runtime: Value) -> Value {
+    json!({
+        "runtime": runtime,
+        "driver": driver_literal(report.driver),
+        "profile": report.profile.as_str(),
+        "negotiated": capability_view(report.negotiated),
+        "support": capability_support_view(report.support),
+        "supportedProfiles": report.supported_profiles.iter().map(|profile| profile.as_str()).collect::<Vec<_>>(),
+        "pureReasoningSupport": pure_reasoning_view(report.pure_reasoning_support),
+        "structuredShotSupport": structured_shot_view(report.structured_shot_support),
+        "hostAuth": report.host_auth.as_str(),
+        "handshakeMs": report.handshake.as_secs_f64() * 1000.0,
+    })
+}
+
+/// Projects one model entry.
+pub fn model_view(model: &ModelInfo) -> Value {
+    json!({
+        "modelId": model.model_id,
+        "provider": model.provider,
+        "api": model.api,
+        "baseUrl": model.base_url,
+        "displayName": model.display_name,
+        "description": model.description,
+        "isDefault": model.is_default,
+        "contextWindow": model.context_window,
+        "maxOutputTokens": model.max_output_tokens,
+        "capabilities": model.capabilities,
+        "inputModalities": model.input_modalities,
+        "reasoningEfforts": model.reasoning_efforts,
+        "defaultReasoningEffort": model.default_reasoning_effort,
+        "serviceTiers": model.service_tiers,
+        "upgrade": model.upgrade,
+    })
+}
+
+/// Projects a sanitized runtime model catalog.
+pub fn model_catalog_view(catalog: ModelCatalog) -> Value {
+    let catalog = catalog.sanitized();
+    json!({
+        "providers": catalog.providers.iter().map(|provider| json!({
+            "id": provider.id,
+            "models": provider.models.iter().map(model_view).collect::<Vec<_>>(),
+            "kind": provider.kind.as_str(),
+            "displayName": provider.display_name,
+            "providerType": provider.provider_type,
+            "baseUrl": provider.base_url,
+            "isDefault": provider.is_default,
+            "canEdit": provider.can_edit,
+        })).collect::<Vec<_>>(),
+        "source": catalog.source.as_str(),
+        "customizable": catalog.customizable,
+        "readonlyReason": catalog.readonly_reason,
+        "harnessId": catalog.harness_id,
+        "defaultProvider": catalog.default_provider,
+        "defaultModel": catalog.default_model,
+        "droppedCount": catalog.dropped_count,
+    })
+}
+
+/// Projects reclaim facts without process names, ids or group identities.
+pub fn reclaim_view(proof: &ReclaimProof) -> Value {
+    let survivors = match &proof.tree_exit {
+        TreeExit::Alive { survivors } => survivors.len(),
+        _ => 0,
+    };
+    let (cleanup, escalated_to_kill) = match &proof.cleanup {
+        Cleanup::Done { escalated_to_kill } => ("done", *escalated_to_kill),
+        Cleanup::Failed { .. } => ("failed", false),
+        Cleanup::NotNeeded => ("not_needed", false),
+        _ => ("failed", false),
+    };
+    json!({
+        "reason": reclaim_reason_literal(proof.reason),
+        "leaderExit": leader_exit_literal(proof.leader_exit),
+        "treeExit": tree_exit_literal(&proof.tree_exit),
+        "survivors": survivors,
+        "abort": abort_literal(proof.abort),
+        "cleanup": cleanup,
+        "escalatedToKill": escalated_to_kill,
+        "class": reclaim_class_literal(proof.class()),
+    })
+}
+
+fn driver_literal(driver: DriverId) -> &'static str {
+    match driver {
+        DriverId::Acp => "acp",
+        DriverId::Claude => "claude",
+        DriverId::Codex => "codex",
+        DriverId::Dsh => "dsh",
+        DriverId::OmpRpc => "omp_rpc",
+        DriverId::OmpStructuredShot => "omp_structured_shot",
+        DriverId::PiRpc => "pi_rpc",
+        _ => "unknown",
+    }
+}
+
+fn reclaim_reason_literal(reason: ReclaimReason) -> &'static str {
+    match reason {
+        ReclaimReason::Cancelled => "cancelled",
+        ReclaimReason::Timeout => "timeout",
+        ReclaimReason::Shutdown => "shutdown",
+        _ => "shutdown",
+    }
+}
+
+fn leader_exit_literal(exit: LeaderExit) -> &'static str {
+    match exit {
+        LeaderExit::NotObserved => "not_observed",
+        LeaderExit::Exited => "exited",
+        LeaderExit::Gone => "gone",
+        _ => "not_observed",
+    }
+}
+
+fn tree_exit_literal(exit: &TreeExit) -> &'static str {
+    match exit {
+        TreeExit::Gone => "gone",
+        TreeExit::ZombiesOnly => "zombies_only",
+        TreeExit::Alive { .. } => "alive",
+        TreeExit::Unverified => "unverified",
+        _ => "unverified",
+    }
+}
+
+fn abort_literal(abort: AbortObservation) -> &'static str {
+    match abort {
+        AbortObservation::NotRequested => "not_requested",
+        AbortObservation::Requested => "requested",
+        _ => "not_requested",
+    }
+}
+
+fn reclaim_class_literal(class: ReclaimClass) -> &'static str {
+    match class {
+        ReclaimClass::Reclaimed => "reclaimed",
+        ReclaimClass::Cancelled => "cancelled",
+        ReclaimClass::Timeout => "timeout",
+        ReclaimClass::DescendantsAlive => "descendants_alive",
+        ReclaimClass::Unverified => "unverified",
+        _ => "unverified",
+    }
+}
