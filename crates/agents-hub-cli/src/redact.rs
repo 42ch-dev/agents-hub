@@ -83,7 +83,7 @@ impl Redactor {
         }
         let home = self.home.trim_end_matches(['/', '\\']);
         if home.len() > 1 && text.contains(home) {
-            text = text.replace(home, HOME_MARKER);
+            text = replace_home(&text, home);
         }
         redact_patterns(&text, &self.path_roots)
     }
@@ -186,6 +186,27 @@ fn redact_patterns(input: &str, path_roots: &[String]) -> String {
         out.push(ch);
         index += ch.len_utf8();
     }
+    out
+}
+
+fn replace_home(text: &str, home: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find(home) {
+        let start = cursor + offset;
+        let end = start + home.len();
+        // Only replace HOME at a path boundary so sibling paths like <home>-other stay for path redaction.
+        let before_ok = text[..start].chars().next_back().is_none_or(is_boundary);
+        let after_ok = text[end..].chars().next().is_none_or(is_boundary);
+        if before_ok && after_ok {
+            out.push_str(&text[cursor..start]);
+            out.push_str(HOME_MARKER);
+        } else {
+            out.push_str(&text[cursor..end]);
+        }
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
     out
 }
 
@@ -384,6 +405,34 @@ mod tests {
             "open <path> now"
         );
         assert_eq!(redactor.text(&var_tmp_path), "<path>");
+    }
+
+    #[test]
+    fn home_prefix_replacement_respects_path_boundaries() {
+        let redactor = redactor();
+        let home = ["", "Users", "alice"].join("/");
+        let suffix = ["", "secret.txt"].join("/");
+        let collision = format!("{home}-other{suffix}");
+        let output = redactor.text(&collision);
+        assert_eq!(output, "<path>");
+        assert!(!output.contains("alice-other"));
+        assert!(!output.contains("-other"));
+
+        for suffix in ["-other", ".bak", "_other", "2"] {
+            let path = format!("{home}{suffix}{}", ["", "secret.txt"].join("/"));
+            let output = redactor.text(&format!("open {path}"));
+            assert_eq!(output, "open <path>", "{suffix}");
+            assert!(!output.contains(&format!("alice{suffix}")), "{suffix}");
+        }
+
+        assert_eq!(
+            redactor.text(&format!("{home}/.ssh/id_rsa")),
+            "<home>/.ssh/id_rsa"
+        );
+        assert_eq!(redactor.text(&home), "<home>");
+        assert_eq!(redactor.text(&format!("{home}, next")), "<home>, next");
+        assert_eq!(redactor.text(&format!("\"{home}\"")), "\"<home>\"");
+        assert_eq!(redactor.text(&format!("path={home}")), "path=<home>");
     }
 
     #[test]
