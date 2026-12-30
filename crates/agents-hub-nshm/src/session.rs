@@ -28,6 +28,10 @@ use crate::views::{
 pub(crate) const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Strong session references retained by the NSHM hub for `closeAll()` retries.
+///
+/// Retry invariant: core `close_all()` re-inserts weak refs for sessions whose
+/// close failed while still alive; these strong refs keep the wrapped session
+/// alive so a retry calls close again.
 pub(crate) type SessionTracker = Arc<Mutex<Vec<Arc<dyn DriverSession>>>>;
 
 pub(crate) fn new_session_tracker() -> SessionTracker {
@@ -765,7 +769,7 @@ async fn pump_frames<T>(
                             Some(error) if error.code == Refusal::InvalidInput => {
                                 session.prompt_dispatched()
                             }
-                            Some(error) => error.prompt_dispatched || session.prompt_dispatched(),
+                            Some(error) => error.prompt_dispatched,
                             None => false,
                         },
                     };

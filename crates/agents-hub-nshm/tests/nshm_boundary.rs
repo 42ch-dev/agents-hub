@@ -5511,7 +5511,6 @@ mod approval_boundary_tests {
     }
 }
 
-#[cfg(unix)]
 mod reclaim_and_abort_boundary {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5566,6 +5565,7 @@ mod reclaim_and_abort_boundary {
         cancel_settles_with_ok: AtomicBool,
         cancel_refused_dispatched: AtomicBool,
         cancel_invalid_input: AtomicBool,
+        cancel_refused_not_dispatched: AtomicBool,
         before_reset_settles_error: AtomicBool,
         turn_cancel_requested: Notify,
     }
@@ -5715,6 +5715,13 @@ mod reclaim_and_abort_boundary {
             if self.state.cancel_refused_dispatched.load(Ordering::SeqCst) {
                 return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true));
             }
+            if self
+                .state
+                .cancel_refused_not_dispatched
+                .load(Ordering::SeqCst)
+            {
+                return Err(Refused::from(Refusal::Timeout));
+            }
             if self.state.cancel_settles_turn.load(Ordering::SeqCst) {
                 self.state.turn_cancel_requested.notify_one();
             }
@@ -5758,14 +5765,9 @@ mod reclaim_and_abort_boundary {
         tempfile::TempDir,
         Arc<ReclaimState>,
     ) {
-        use std::os::unix::fs::PermissionsExt;
-
         let state = Arc::new(ReclaimState::default());
         let directory = tempfile::tempdir().expect("tempdir");
-        let script = directory.path().join("reclaim-runtime");
-        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("script mode");
+        let executable = std::env::current_exe().expect("current exe");
         let transport = Transport::Rpc {
             protocol: "agents-hub-reclaim-boundary".to_owned(),
             args: Vec::new(),
@@ -5784,7 +5786,7 @@ mod reclaim_and_abort_boundary {
             None,
         );
         let runtime =
-            VerifiedRuntime::verify("reclaim-boundary".to_owned(), bindings, None, &script)
+            VerifiedRuntime::verify("reclaim-boundary".to_owned(), bindings, None, &executable)
                 .expect("verified runtime");
         let hub = AgentsHub::with_extra_runtimes(
             vec![Arc::new(ReclaimDriver {
@@ -6299,6 +6301,66 @@ mod reclaim_and_abort_boundary {
         tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
             .await
             .expect("background turn task settled");
+        assert!(!state.turn_active.load(Ordering::SeqCst));
+        AgentsHub::close(instance).await.expect("close hub");
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reused_session_abort_cancel_error_ignores_stale_session_dispatch() {
+        let (instance, runtime, _directory, state) = reclaim_hub().await;
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
+                .await
+                .expect("open session"),
+        );
+        state.release_turn.notify_one();
+        Session::turn(
+            session.clone(),
+            TurnRequestView::new("first".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .expect("first turn succeeds");
+        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
+        state.turn_dropped.notified().await;
+
+        state.gate_before_reset.store(true, Ordering::SeqCst);
+        state
+            .before_reset_settles_error
+            .store(true, Ordering::SeqCst);
+        state
+            .cancel_refused_not_dispatched
+            .store(true, Ordering::SeqCst);
+        let signal = AbortSignal::default();
+        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
+        let abort_state = state.clone();
+        let abort_signal = signal.clone();
+        let aborter = tokio::spawn(async move {
+            abort_state.before_reset_entered.notified().await;
+            abort_signal.abort();
+            abort_state.release_reset.notify_one();
+        });
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            Session::turn(session.clone(), request, None, None),
+        )
+        .await
+        .expect("hung pre-reset abort must settle")
+        .expect_err("aborted reused turn must refuse");
+        aborter.await.expect("aborter");
+        assert_eq!(error.code(), Some("CANCELLED"));
+        assert_eq!(prompt_dispatched(&error), Some(false));
+        assert!(
+            state.prompt_dispatched.load(Ordering::SeqCst),
+            "stale previous-turn session state must not override cancel-error evidence"
+        );
+        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
+            .await
+            .expect("background turn task aborted");
         assert!(!state.turn_active.load(Ordering::SeqCst));
         AgentsHub::close(instance).await.expect("close hub");
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);

@@ -841,6 +841,7 @@ async fn reclaim_all(this: &Instance<AgentsHub>) -> Result<agents_hub::ReclaimPr
         .await
         .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
         .map_err(refusal_to_js_error);
+    // Failed reclaims stay tracked so `closeAll()` retries close them again.
     if result.is_ok() {
         sessions.lock().expect("session tracker poisoned").clear();
     }
