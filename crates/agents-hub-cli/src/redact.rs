@@ -17,14 +17,17 @@ const SENSITIVE_ENV_MARKERS: [&str; 8] = [
     "COOKIE",
 ];
 
-const PATH_PREFIXES: [&str; 6] = [
-    concat!("/", "Users", "/"),
-    "/home/",
-    "/private/",
-    "/tmp/",
-    "/var/folders/",
-    "C:\\Users\\",
+const PATH_PREFIXES: [&str; 7] = [
+    concat!("/", "Users"),
+    "/home",
+    "/private",
+    "/tmp",
+    "/var/folders",
+    "C:\\Users",
+    "/var/tmp",
 ];
+
+const TEMP_ENV_KEYS: [&str; 3] = ["TMPDIR", "TEMP", "TMP"];
 
 /// Replaces the process HOME prefix, sensitive env values, host paths and secret patterns.
 #[must_use]
@@ -40,6 +43,7 @@ pub fn redact_json(value: &mut Value) {
 struct Redactor {
     home: String,
     env_values: Vec<String>,
+    path_roots: Vec<String>,
 }
 
 impl Redactor {
@@ -54,13 +58,18 @@ impl Redactor {
             })
             .unwrap_or_default();
         let mut env_values: Vec<String> = std::env::vars()
-            .filter(|(key, value)| value.len() >= 8 && is_sensitive_env_key(key))
+            .filter(|(key, value)| !value.is_empty() && is_sensitive_env_key(key))
             .map(|(_, value)| value)
             .collect();
         env_values
             .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
         env_values.dedup();
-        Self { home, env_values }
+        let path_roots = path_roots();
+        Self {
+            home,
+            env_values,
+            path_roots,
+        }
     }
 
     fn text(&self, input: &str) -> String {
@@ -74,7 +83,7 @@ impl Redactor {
         if home.len() > 1 && text.contains(home) {
             text = text.replace(home, HOME_MARKER);
         }
-        redact_patterns(&text)
+        redact_patterns(&text, &self.path_roots)
     }
 
     fn json(&self, value: &mut Value) {
@@ -104,6 +113,28 @@ impl Redactor {
     }
 }
 
+fn path_roots() -> Vec<String> {
+    let mut roots: Vec<String> = PATH_PREFIXES
+        .iter()
+        .map(|root| (*root).to_owned())
+        .collect();
+    let mut temp_dirs = vec![std::env::temp_dir().to_string_lossy().into_owned()];
+    for key in TEMP_ENV_KEYS {
+        if let Ok(value) = std::env::var(key) {
+            temp_dirs.push(value);
+        }
+    }
+    for temp_dir in temp_dirs {
+        let trimmed = temp_dir.trim_end_matches(['/', '\\']);
+        if !trimmed.is_empty() && trimmed != "/" {
+            roots.push(trimmed.to_owned());
+        }
+    }
+    roots.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    roots.dedup();
+    roots
+}
+
 fn is_sensitive_env_key(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     SENSITIVE_ENV_MARKERS
@@ -111,7 +142,7 @@ fn is_sensitive_env_key(key: &str) -> bool {
         .any(|marker| key.contains(marker))
 }
 
-fn redact_patterns(input: &str) -> String {
+fn redact_patterns(input: &str, path_roots: &[String]) -> String {
     let mut out = String::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
@@ -127,7 +158,7 @@ fn redact_patterns(input: &str) -> String {
                 index = end;
                 continue;
             }
-            if let Some(end) = path_end(input, index) {
+            if let Some(end) = path_end(input, index, path_roots) {
                 out.push_str(PATH_MARKER);
                 index = end;
                 continue;
@@ -146,13 +177,17 @@ fn is_boundary(prev: char) -> bool {
     !(prev.is_alphanumeric() || matches!(prev, '_' | '-' | '.'))
 }
 
-fn path_end(input: &str, index: usize) -> Option<usize> {
+fn path_end(input: &str, index: usize, roots: &[String]) -> Option<usize> {
     let rest = &input[index..];
-    let prefix = PATH_PREFIXES
-        .iter()
-        .find(|prefix| rest.starts_with(**prefix))?;
-    let content_start = index + prefix.len();
-    let mut end = content_start;
+    let root = roots.iter().find(|root| {
+        rest.starts_with(root.as_str())
+            && rest[root.len()..]
+                .chars()
+                .next()
+                .is_none_or(|ch| matches!(ch, '/' | '\\'))
+    })?;
+    let root_end = index + root.len();
+    let mut end = root_end;
     while end < input.len() {
         let ch = input[end..].chars().next()?;
         if ch.is_whitespace()
@@ -165,10 +200,10 @@ fn path_end(input: &str, index: usize) -> Option<usize> {
         }
         end += ch.len_utf8();
     }
-    while end > content_start && input[..end].ends_with('.') {
+    while end > root_end && input[..end].ends_with('.') {
         end -= 1;
     }
-    (end > content_start).then_some(end)
+    (end > index).then_some(end)
 }
 
 fn secret_end(input: &str, index: usize) -> Option<usize> {
@@ -295,6 +330,10 @@ mod tests {
         Redactor {
             home: ["", "Users", "alice"].join("/"),
             env_values: vec!["env-leak-canary-123456".to_owned()],
+            path_roots: PATH_PREFIXES
+                .iter()
+                .map(|root| (*root).to_owned())
+                .collect(),
         }
     }
 
@@ -323,6 +362,30 @@ mod tests {
         let windows_path = ["C:", "Users", "bob", "secret.txt"].join("\\");
         assert_eq!(redactor.text(&windows_path), "<path>");
         assert_eq!(redactor.text("env-leak-canary-123456"), "<redacted>");
+        let var_tmp_path = ["", "var", "tmp", "secret-tmp-file"].join("/");
+        assert_eq!(
+            redactor.text(&format!("open {var_tmp_path} now")),
+            "open <path> now"
+        );
+        assert_eq!(redactor.text(&var_tmp_path), "<path>");
+    }
+
+    #[test]
+    fn redacts_short_env_values_longest_first() {
+        let redactor = Redactor {
+            home: String::new(),
+            env_values: vec![
+                "longer-value".to_owned(),
+                "abc123".to_owned(),
+                "hunter2".to_owned(),
+            ],
+            path_roots: Vec::new(),
+        };
+        assert_eq!(
+            redactor.text("token=abc123 pass=hunter2 longer=longer-value"),
+            "token=<redacted> pass=<redacted> longer=<redacted>"
+        );
+        assert_eq!(redactor.text("abc"), "abc");
     }
 
     #[test]

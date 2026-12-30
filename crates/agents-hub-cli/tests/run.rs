@@ -49,6 +49,38 @@ fn assert_no_canaries(label: &str, text: &str, path: &str, token: &str) {
 }
 
 #[cfg(unix)]
+const SHORT_SECRET_TOKEN_CANARY: &str = "abc123";
+
+#[cfg(unix)]
+const SHORT_PASSWORD_CANARY: &str = "hunter2";
+
+#[cfg(unix)]
+const VAR_TMP_CANARY: &str = "/var/tmp/secret-tmp-file";
+
+#[cfg(unix)]
+fn custom_tmpdir() -> String {
+    ["", "var", "custom-tmpdir-4f2a"].join("/")
+}
+
+#[cfg(unix)]
+fn assert_no_extra_canaries(label: &str, text: &str) {
+    let tmp = custom_tmpdir();
+    let tmp_file = format!("{tmp}/custom-tmp-file");
+    for canary in [
+        SHORT_SECRET_TOKEN_CANARY,
+        SHORT_PASSWORD_CANARY,
+        VAR_TMP_CANARY,
+        tmp.as_str(),
+        tmp_file.as_str(),
+    ] {
+        assert!(
+            !text.contains(canary),
+            "{label} leaked canary {canary}: {text}"
+        );
+    }
+}
+
+#[cfg(unix)]
 fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(bin());
     command.args(args);
@@ -421,6 +453,122 @@ fn run_redacts_paths_secrets_and_env_values() {
     assert!(err.contains("[y/N]"), "stderr: {err}");
     assert!(err.contains("<path>"), "stderr: {err}");
     assert!(err.contains("<redacted>"), "stderr: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_redacts_short_env_values_and_temp_paths() {
+    let fixture = mock_acp();
+    let tmp = custom_tmpdir();
+    let env = [
+        ("SHORT_SECRET_TOKEN", SHORT_SECRET_TOKEN_CANARY),
+        ("PASSWORD", SHORT_PASSWORD_CANARY),
+        ("TMPDIR", tmp.as_str()),
+    ];
+    for extra in [Vec::<&str>::new(), vec!["--json"]] {
+        let mut args = vec!["run"];
+        args.extend(extra);
+        args.extend(["--acp", fixture.as_str(), "--acp-arg", "leak", "leak"]);
+        let output = run_with_env(&args, &env);
+        assert!(
+            output.status.success(),
+            "args {args:?} stderr: {}",
+            stderr(&output)
+        );
+        let out = stdout(&output);
+        let err = stderr(&output);
+        assert_no_extra_canaries("run stdout", &out);
+        assert_no_extra_canaries("run stderr", &err);
+        assert!(out.contains("<path>"), "stdout missing path marker: {out}");
+        assert!(
+            out.contains("<redacted>"),
+            "stdout missing redacted marker: {out}"
+        );
+    }
+
+    let interactive = run_with_stdin_env(
+        &[
+            "run",
+            "--acp",
+            &fixture,
+            "--acp-arg",
+            "leak",
+            "--permission",
+            "interactive",
+            "leak",
+        ],
+        Some("n\n"),
+        &env,
+    );
+    assert!(
+        interactive.status.success(),
+        "stderr: {}",
+        stderr(&interactive)
+    );
+    let out = stdout(&interactive);
+    let err = stderr(&interactive);
+    assert_no_extra_canaries("interactive stdout", &out);
+    assert_no_extra_canaries("interactive stderr", &err);
+    assert!(err.contains("[y/N]"), "stderr: {err}");
+    assert!(err.contains("<path>"), "stderr: {err}");
+    assert!(err.contains("<redacted>"), "stderr: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_sigint_during_slow_open_session_reclaims_and_exits_130() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    let fixture = mock_acp();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("mock.pid");
+    let pid_arg = pid_file.to_str().expect("pid path").to_owned();
+    let mut child = Command::new(bin())
+        .args(["run", "--acp", &fixture, "--acp-arg", "slow-init", "hello"])
+        .env("MOCK_ACP_PID_FILE", &pid_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn agents-hub");
+
+    let startup_deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_file.exists() {
+        if Instant::now() >= startup_deadline {
+            let _ = child.kill();
+            panic!("slow handshake did not start");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: the target is the child process this test spawned.
+    unsafe {
+        kill(child.id() as i32, 2);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("agents-hub did not exit within 3s after SIGINT");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let output = child.wait_with_output().expect("wait for output");
+    let out = stdout(&output);
+    let err = stderr(&output);
+    assert_eq!(status.code(), Some(130), "stdout: {out} stderr: {err}");
+    assert!(out.contains("reclaim:"), "stdout: {out}");
+    assert!(out.contains("class="), "stdout: {out}");
+    assert!(!out.contains(&fixture), "stdout leaked fixture path: {out}");
+    assert!(err.contains("cancelled"), "stderr: {err}");
 }
 
 #[cfg(unix)]

@@ -52,9 +52,33 @@ fn canary_token() -> String {
     ["sk", "-", "leakcanary123456789"].concat()
 }
 
+const SHORT_SECRET_TOKEN_CANARY: &str = "abc123";
+
+const SHORT_PASSWORD_CANARY: &str = "hunter2";
+
+const VAR_TMP_CANARY: &str = "/var/tmp/secret-tmp-file";
+
+fn custom_tmpdir() -> String {
+    ["", "var", "custom-tmpdir-4f2a"].join("/")
+}
+
 fn assert_no_canaries(label: &str, text: &str, path: &str, token: &str) {
-    for canary in [path, token, CANARY_ENV_VALUE] {
-        assert!(!text.contains(canary), "{label} leaked canary: {text}");
+    let tmp = custom_tmpdir();
+    let tmp_file = format!("{tmp}/custom-tmp-file");
+    for canary in [
+        path,
+        token,
+        CANARY_ENV_VALUE,
+        SHORT_SECRET_TOKEN_CANARY,
+        SHORT_PASSWORD_CANARY,
+        VAR_TMP_CANARY,
+        tmp.as_str(),
+        tmp_file.as_str(),
+    ] {
+        assert!(
+            !text.contains(canary),
+            "{label} leaked canary {canary}: {text}"
+        );
     }
 }
 
@@ -816,7 +840,13 @@ fn serve_sigint_and_sigterm_close_all_and_emit_hub_closed() {
 fn serve_redacts_paths_secrets_and_env_values() {
     let path = canary_path();
     let token = canary_token();
-    let mut serve = Serve::spawn(&[("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE)]);
+    let tmp = custom_tmpdir();
+    let mut serve = Serve::spawn(&[
+        ("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE),
+        ("SHORT_SECRET_TOKEN", SHORT_SECRET_TOKEN_CANARY),
+        ("PASSWORD", SHORT_PASSWORD_CANARY),
+        ("TMPDIR", tmp.as_str()),
+    ]);
     let runtime = serve.register_mock("mock-leak", Some("leak"));
     let session_id = serve.open_mock_session(
         &runtime,
@@ -858,6 +888,12 @@ fn serve_redacts_paths_secrets_and_env_values() {
         tool_call["input"]["env"]["SERVE_SECRET_TOKEN"],
         "<redacted>"
     );
+    assert_eq!(
+        tool_call["input"]["env"]["SHORT_SECRET_TOKEN"],
+        "<redacted>"
+    );
+    assert_eq!(tool_call["input"]["env"]["PASSWORD"], "<redacted>");
+    assert_eq!(tool_call["input"]["env"]["TMPDIR"], "<path>");
     let update = frames
         .iter()
         .find(|frame| frame["kind"] == "tool_call_update")

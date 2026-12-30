@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 "use strict";
 
-// Minimal ACP stdio test double: ok (default), permission, hang, leak, or ignore-cancel mode.
+// Minimal ACP stdio test double: ok (default), permission, hang, leak, ignore-cancel, or slow-init mode.
 const mode = process.argv[2] || "ok";
 const canaryPath = ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/");
 const canaryToken = "sk" + "-" + "leakcanary123456789";
 const canaryEnv = process.env.SERVE_SECRET_TOKEN || "";
-const canaryEnvSuffix = canaryEnv ? ` env=${canaryEnv}` : "";
+const extraLeak = [
+  canaryEnv ? ` env=${canaryEnv}` : "",
+  process.env.SHORT_SECRET_TOKEN ? ` short=${process.env.SHORT_SECRET_TOKEN}` : "",
+  process.env.PASSWORD ? ` pass=${process.env.PASSWORD}` : "",
+  process.env.TMPDIR
+    ? ` tmp=${process.env.TMPDIR.replace(/\/+$/, "")}/custom-tmp-file`
+    : "",
+  " var_tmp=/var/tmp/secret-tmp-file",
+].join("");
 
 if (process.env.MOCK_ACP_PID_FILE) {
   try {
@@ -73,7 +81,7 @@ function handle(message) {
       const promptId = pendingPrompt;
       pendingPrompt = null;
       if (mode === "leak") {
-        text(`leak ${canaryPath} ${canaryToken}${canaryEnvSuffix}`);
+        text(`leak ${canaryPath} ${canaryToken}${extraLeak}`);
       } else {
         text(allowed ? "approved" : "denied");
       }
@@ -85,6 +93,10 @@ function handle(message) {
   if (method === undefined) return;
 
   if (method === "initialize") {
+    if (mode === "slow-init") {
+      setTimeout(() => reply(id, { protocolVersion: 1, agentCapabilities: {} }), 5000);
+      return;
+    }
     reply(id, { protocolVersion: 1, agentCapabilities: {} });
     return;
   }
@@ -126,7 +138,13 @@ function handle(message) {
         name: "read_file",
         rawInput: {
           path: canaryPath,
-          env: { API_KEY: canaryToken, SERVE_SECRET_TOKEN: canaryEnv },
+          env: {
+            API_KEY: canaryToken,
+            SERVE_SECRET_TOKEN: canaryEnv,
+            SHORT_SECRET_TOKEN: process.env.SHORT_SECRET_TOKEN,
+            PASSWORD: process.env.PASSWORD,
+            TMPDIR: process.env.TMPDIR,
+          },
         },
       });
       update({
@@ -138,7 +156,7 @@ function handle(message) {
             type: "content",
             content: {
               type: "text",
-              text: `stderr: failed to open ${canaryPath} token=${canaryToken}${canaryEnvSuffix}`,
+              text: `stderr: failed to open ${canaryPath} token=${canaryToken}${extraLeak}`,
             },
           },
         ],
@@ -151,12 +169,18 @@ function handle(message) {
           sessionId: "mock-session",
           toolCall: {
             toolCallId: "leak-call-1",
-            title: `Write ${canaryPath} token=${canaryToken}${canaryEnvSuffix}`,
+            title: `Write ${canaryPath} token=${canaryToken}${extraLeak}`,
             name: "write_file",
             rawInput: {
               path: canaryPath,
-              command: `echo ${canaryToken}${canaryEnvSuffix}`,
-              env: { SERVE_SECRET_TOKEN: canaryEnv },
+              command: `echo ${canaryToken}${extraLeak}`,
+              env: {
+                API_KEY: canaryToken,
+                SERVE_SECRET_TOKEN: canaryEnv,
+                SHORT_SECRET_TOKEN: process.env.SHORT_SECRET_TOKEN,
+                PASSWORD: process.env.PASSWORD,
+                TMPDIR: process.env.TMPDIR,
+              },
             },
           },
           options: [

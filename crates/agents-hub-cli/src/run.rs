@@ -1,6 +1,8 @@
 //! `run` subcommand: one bounded streamed turn with proven reclaim.
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,12 +33,35 @@ pub async fn run(args: RunArgs) -> Result<(), CliError> {
         None => std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir()),
     };
     let hub = AgentsHub::new().with_cwd(cwd.clone());
-    let runtime = resolve_runtime(&hub, &args).await?;
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let runtime = tokio::select! {
+        biased;
+        _ = ctrl_c.as_mut() => return Err(interrupted_before_open(&hub, args.json).await),
+        runtime = resolve_runtime(&hub, &args) => runtime?,
+    };
     let options = session_options(&args, hub.cwd(), &cwd);
-    let session = hub.open_session(&runtime, options).await?;
+    let session = tokio::select! {
+        biased;
+        _ = ctrl_c.as_mut() => return Err(interrupted_before_open(&hub, args.json).await),
+        session = hub.open_session(&runtime, options) => session?,
+    };
     let control: Arc<dyn Session> = Arc::from(session);
     let request = TurnRequest::agentic(args.prompt);
-    drive_turn(&hub, control, request, args.json).await
+    drive_turn(&hub, control, request, args.json, ctrl_c.as_mut()).await
+}
+
+async fn interrupted_before_open(hub: &AgentsHub, json_mode: bool) -> CliError {
+    let mut renderer = Renderer::new(json_mode);
+    match hub.close_all().await {
+        Ok(proof) => {
+            if let Err(error) = renderer.reclaim(&proof) {
+                eprintln!("warning: {}", error.render());
+            }
+        }
+        Err(error) => eprintln!("warning: {}", error::refusal_line(&error)),
+    }
+    CliError::Cancelled
 }
 
 fn session_options(args: &RunArgs, default_cwd: &Path, cwd: &Path) -> SessionOptions {
@@ -91,17 +116,19 @@ async fn resolve_runtime(hub: &AgentsHub, args: &RunArgs) -> Result<RuntimeHandl
     )))
 }
 
-async fn drive_turn(
+async fn drive_turn<F>(
     hub: &AgentsHub,
     session: Arc<dyn Session>,
     request: TurnRequest,
     json_mode: bool,
-) -> Result<(), CliError> {
+    mut ctrl_c: Pin<&mut F>,
+) -> Result<(), CliError>
+where
+    F: Future<Output = std::io::Result<()>>,
+{
     let mut renderer = Renderer::new(json_mode);
     let mut stream = Arc::clone(&session).turn_stream(request);
     let control = stream.session_arc();
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
     let mut interrupted = false;
     let mut turn_error: Option<Refused> = None;
     let mut output_error: Option<CliError> = None;
@@ -109,7 +136,7 @@ async fn drive_turn(
     loop {
         tokio::select! {
             biased;
-            _ = &mut ctrl_c => {
+            _ = ctrl_c.as_mut() => {
                 interrupted = true;
                 break;
             }
