@@ -1517,12 +1517,14 @@ async fn handshake(
     }
     if let Some(supported) = frame.get("supportedProtocolVersions") {
         let Some(versions) = supported.as_array() else {
-            return Err(protocol_error(
-                "omp RPC supportedProtocolVersions is invalid",
-            ));
+            return Err(
+                protocol_error("omp RPC supportedProtocolVersions is invalid")
+                    .with_stage(FailureStage::Initialize),
+            );
         };
         if !versions.iter().any(|version| version.as_u64() == Some(2)) {
-            return Err(protocol_error("omp RPC does not support protocol 2"));
+            return Err(protocol_error("omp RPC does not support protocol 2")
+                .with_stage(FailureStage::Initialize));
         }
     }
     let mut extra = Map::new();

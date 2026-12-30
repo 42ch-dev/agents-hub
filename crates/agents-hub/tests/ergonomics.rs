@@ -13,9 +13,9 @@ mod fixtures {
     use agents_hub::manifest::Manifest;
     use agents_hub::{
         AbortObservation, AdaptationReason, AdaptationStatus, AgentsHub, Attestation, Capabilities,
-        CatalogTier, Cleanup, DoctorOptions, Driver, DriverId, FrameSink, HostAuthStatus,
-        LeaderExit, ProbeReport, PureReasoningSupport, ReclaimProof, ReclaimReason, Refusal,
-        Refused, RuntimeHandle, RuntimeRegistry, RuntimeStatus, RuntimeSummary, Session,
+        CatalogTier, Cleanup, DoctorOptions, Driver, DriverId, FailureStage, FrameSink,
+        HostAuthStatus, LeaderExit, ProbeReport, PureReasoningSupport, ReclaimProof, ReclaimReason,
+        Refusal, Refused, RuntimeHandle, RuntimeRegistry, RuntimeStatus, RuntimeSummary, Session,
         SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
         Transport, TreeExit, TrustFailureReason, TurnFrame, TurnOutcome, TurnRequest,
         VerifiedRuntime,
@@ -331,6 +331,7 @@ mod fixtures {
     enum StreamTurn {
         Frames(usize),
         Fail(Refusal),
+        FailUndispatched(Refusal),
         Pending,
     }
 
@@ -429,6 +430,10 @@ mod fixtures {
                 StreamTurn::Fail(code) => {
                     let _ = request;
                     Err(Refused::new(*code, "fixture turn failure").with_prompt_dispatched(true))
+                }
+                StreamTurn::FailUndispatched(code) => {
+                    let _ = request;
+                    Err(Refused::new(*code, "fixture undispatched failure"))
                 }
                 StreamTurn::Pending => {
                     let _ = request;
@@ -699,6 +704,21 @@ mod fixtures {
             .expect_err("turn error");
         assert_eq!(error.code, Refusal::ProtocolError);
         assert!(error.prompt_dispatched);
+        assert_eq!(error.stage(), Some(FailureStage::Stream));
+
+        let (hub, runtime) = runtime_for(
+            StreamTurn::FailUndispatched(Refusal::Unsupported),
+            StreamClose::Proof(clean_proof()),
+        );
+        let error = hub
+            .stream_once(&runtime, SessionOptions::new(hub.cwd()), request(), |_| {
+                Ok(())
+            })
+            .await
+            .expect_err("undispatched turn error");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert!(!error.prompt_dispatched);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
 
         // Close failure after a successful turn is returned and marked dispatched.
         let (hub, runtime) = runtime_for(

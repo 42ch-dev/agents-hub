@@ -2,7 +2,7 @@
 
 use crate::contracts::{McpServer, McpTransport, mcp_header_parts};
 use crate::manifest::Manifest;
-use crate::refusal::{Refusal, Refused};
+use crate::refusal::{FailureStage, Refusal, Refused};
 use crate::supervise::env::reserved_env_key;
 
 const MAX_RESUME_BYTES: usize = 512;
@@ -240,7 +240,8 @@ pub(crate) fn validate_acp_agent_spec(
             Refusal::UntrustedFile,
             &spec.id,
             "program or shebang interpreter is not a trusted file",
-        ));
+        )
+        .with_stage(FailureStage::Trust));
     }
     if spec.argv.iter().any(|arg| arg.contains('\0')) {
         return Err(invalid_input(

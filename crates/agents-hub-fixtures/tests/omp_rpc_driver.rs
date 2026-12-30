@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver, DriverId,
-    HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection, PermissionMode,
-    ProfileBinding, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    FailureStage, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection,
+    PermissionMode, ProfileBinding, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
+    TurnRequest,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use agents_hub_dev::supervise::{
@@ -1881,6 +1882,41 @@ async fn pre_prompt_seal_and_attestation_refusals_write_no_prompt() {
             "scenario {scenario}"
         );
         assert_clean_proof(&proof);
+    }
+}
+
+#[tokio::test]
+async fn protocol_version_handshake_failures_carry_initialize_stage() {
+    for (label, ready) in [
+        (
+            "invalid versions",
+            r#"{"type":"ready","supportedProtocolVersions":"bad"}"#,
+        ),
+        (
+            "unsupported protocol",
+            r#"{"type":"ready","supportedProtocolVersions":[1]}"#,
+        ),
+    ] {
+        let script = format!("#!/bin/sh\nprintf '%s\\n' '{ready}'\nexit 0\n");
+        let fixture = Fixture::with_launcher(&script);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+        let mut recorder = Recorder::default();
+        let (result, writes) = observe_prompt_writes(
+            &dir,
+            session.turn(
+                TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+                &mut recorder,
+            ),
+        )
+        .await;
+        let error = result.expect_err(label);
+        assert_eq!(error.code, Refusal::ProtocolError, "{label}");
+        assert_eq!(error.stage(), Some(FailureStage::Initialize), "{label}");
+        assert!(!error.prompt_dispatched, "{label}");
+        assert_eq!(writes, 0, "{label}");
+        let _ = session.close().await;
     }
 }
 
