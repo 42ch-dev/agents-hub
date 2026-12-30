@@ -7,10 +7,12 @@ use agents_hub::{
     ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalRequest, Capabilities,
     CapabilitySupportSet, CatalogReason as CoreCatalogReason, CatalogSource as CoreCatalogSource,
     CatalogTier as CoreCatalogTier, Cleanup as CoreCleanup, ClientInfo, ContentBlock,
-    DriverId as CoreDriverId, FailureStage as CoreFailureStage, LeaderExit as CoreLeaderExit,
-    McpServer, McpTransport, ModelCatalog, ModelInfo, ProfileBindingAdaptation, ProviderInfo,
+    DoctorEntry as CoreDoctorEntry, DoctorReport as CoreDoctorReport, DriverId as CoreDriverId,
+    FailureStage as CoreFailureStage, LeaderExit as CoreLeaderExit, McpServer, McpTransport,
+    ModelCatalog, ModelInfo, ProfileBindingAdaptation, ProviderInfo,
     ProviderKind as CoreProviderKind, PureReasoningSupport, ReclaimClass as CoreReclaimClass,
     ReclaimProof, ReclaimReason as CoreReclaimReason, RecoveryClass as CoreRecoveryClass, Refusal,
+    RuntimeStatus as CoreRuntimeStatus, RuntimeSummary as CoreRuntimeSummary,
     SandboxPolicy as CoreSandboxPolicy, SessionProfile, StopReason as CoreStopReason,
     StructuredShotSupport, TreeExit as CoreTreeExit, TrustFailureReason as CoreTrustFailureReason,
     TurnOutcome, Usage,
@@ -293,6 +295,8 @@ pub struct ProfileBindingView {
     pub supports_sandbox_policy: Option<bool>,
     /// Whether the binding driver accepts per-session instructions; always `Some` when projected.
     pub supports_instructions: Option<bool>,
+    /// Whether the binding driver honors persistent sessions; always `Some` when projected.
+    pub supports_persist_session: Option<bool>,
     /// Whether the binding driver enforces a per-session turn bound; always `Some` when projected.
     pub supports_max_turns: Option<bool>,
     /// Whether the binding driver applies a session environment overlay; always `Some` when projected.
@@ -330,6 +334,7 @@ fn assert_profile_binding_view_exhaustive(view: &ProfileBindingView) {
         supports_steering: _,
         supports_sandbox_policy: _,
         supports_instructions: _,
+        supports_persist_session: _,
         supports_max_turns: _,
         supports_session_env: _,
         supports_set_model: _,
@@ -392,6 +397,7 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
             supports_steering: Some(adaptation.supports_steering),
             supports_sandbox_policy: Some(adaptation.supports_sandbox_policy),
             supports_instructions: Some(adaptation.supports_instructions),
+            supports_persist_session: Some(adaptation.supports_persist_session),
             supports_max_turns: Some(adaptation.supports_max_turns),
             supports_session_env: Some(adaptation.supports_session_env),
             supports_set_model: Some(adaptation.supports_set_model),
@@ -411,6 +417,14 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
 pub struct AdaptationView {
     /// Manifest entry identifier.
     pub entry: String,
+    /// Human-readable harness name.
+    pub display_name: Option<String>,
+    /// Official project homepage.
+    pub homepage: Option<String>,
+    /// Short authentication hint.
+    pub login_hint: Option<String>,
+    /// Short installation hint.
+    pub install_hint: Option<String>,
     /// Aggregated host adaptation status literal.
     pub status: AdaptationStatus,
     /// Stable machine-readable reason key.
@@ -433,6 +447,10 @@ impl From<Adaptation> for AdaptationView {
     fn from(adaptation: Adaptation) -> Self {
         Self {
             entry: adaptation.entry,
+            display_name: None,
+            homepage: None,
+            login_hint: None,
+            install_hint: None,
             status: adaptation.status.into(),
             reason: adaptation.reason.into(),
             supported_profiles: adaptation
@@ -518,6 +536,282 @@ impl From<DiscoveryOptionsView> for agents_hub::DiscoveryOptions {
                     .map(std::path::PathBuf::from)
                     .collect(),
             )
+    }
+}
+
+/// Sanitized discovery verdict category for one manifest entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum RuntimeStatus {
+    /// A trusted executable was discovered and registered.
+    #[prop(rename = "verified")]
+    Verified,
+    /// No executable matching the entry was found on the search path.
+    #[prop(rename = "not_installed")]
+    NotInstalled,
+    /// Discovery could not obtain a clean probe batch.
+    #[prop(rename = "probe_failed")]
+    ProbeFailed,
+    /// A file was found but failed executable trust checks.
+    #[prop(rename = "untrusted")]
+    Untrusted,
+}
+
+impl From<CoreRuntimeStatus> for RuntimeStatus {
+    fn from(status: CoreRuntimeStatus) -> Self {
+        match status {
+            CoreRuntimeStatus::Verified => Self::Verified,
+            CoreRuntimeStatus::NotInstalled => Self::NotInstalled,
+            CoreRuntimeStatus::ProbeFailed => Self::ProbeFailed,
+            CoreRuntimeStatus::Untrusted => Self::Untrusted,
+            _ => Self::NotInstalled,
+        }
+    }
+}
+
+/// Joined entry metadata, discovery verdict and adaptation rows for one manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct RuntimeSummaryView {
+    /// Canonical manifest entry identifier.
+    pub entry: String,
+    /// Human-readable harness name.
+    pub display_name: Option<String>,
+    /// Official project homepage.
+    pub homepage: Option<String>,
+    /// Short authentication hint.
+    pub login_hint: Option<String>,
+    /// Short installation hint.
+    pub install_hint: Option<String>,
+    /// Sanitized discovery verdict category.
+    pub status: RuntimeStatus,
+    /// Verified runtime handle when the entry is verified.
+    pub runtime: Option<RuntimeView>,
+    /// Concrete trust failure reason when the entry is untrusted.
+    pub trust_failure_reason: Option<TrustFailureReason>,
+    /// Aggregated adaptation verdict for the entry.
+    pub adaptation: AdaptationView,
+    /// Per-binding, per-profile adaptation rows in manifest order.
+    pub profile_bindings: Vec<ProfileBindingView>,
+    /// Aggregated host authentication observed across the profile binding rows.
+    pub host_auth: HostAuthStatus,
+    /// Discovery tier this entry's catalog binding can reach.
+    pub catalog_tier: CatalogTier,
+}
+
+impl From<CoreRuntimeSummary> for RuntimeSummaryView {
+    fn from(summary: CoreRuntimeSummary) -> Self {
+        let CoreRuntimeSummary {
+            entry,
+            display_name,
+            homepage,
+            login_hint,
+            install_hint,
+            status,
+            runtime,
+            trust_failure_reason,
+            adaptation,
+            profile_bindings,
+            host_auth,
+            catalog_tier,
+            ..
+        } = summary;
+        let runtime = runtime.map(|handle| RuntimeView {
+            handle: handle.as_str().to_owned(),
+            entry: entry.clone(),
+        });
+        let mut adaptation = AdaptationView::from(adaptation);
+        adaptation.display_name = display_name.clone();
+        adaptation.homepage = homepage.clone();
+        adaptation.login_hint = login_hint.clone();
+        adaptation.install_hint = install_hint.clone();
+        Self {
+            entry,
+            display_name,
+            homepage,
+            login_hint,
+            install_hint,
+            status: status.into(),
+            runtime,
+            trust_failure_reason: trust_failure_reason
+                .and_then(|reason| TrustFailureReason::parse(reason.as_str())),
+            adaptation,
+            profile_bindings: profile_bindings.into_iter().map(Into::into).collect(),
+            host_auth: host_auth.into(),
+            catalog_tier: catalog_tier.into(),
+        }
+    }
+}
+
+/// Options controlling a doctor run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct DoctorOptionsView {
+    /// Discovery options for the underlying pure-Rust scan or opt-in login shell.
+    pub discovery: Option<DiscoveryOptionsView>,
+    /// Whether to run a prompt-free driver handshake probe for verified runtimes.
+    pub probe: Option<bool>,
+    /// Optional entry id, alias or command filter.
+    pub entry: Option<String>,
+}
+
+impl DoctorOptionsView {
+    /// Creates default doctor options: pure-Rust discovery, no live probe and no entry filter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the underlying discovery options.
+    #[must_use]
+    pub fn with_discovery(mut self, discovery: DiscoveryOptionsView) -> Self {
+        self.discovery = Some(discovery);
+        self
+    }
+
+    /// Sets whether verified runtimes receive a prompt-free handshake probe.
+    #[must_use]
+    pub fn with_probe(mut self, probe: bool) -> Self {
+        self.probe = Some(probe);
+        self
+    }
+
+    /// Sets an optional entry id, alias or command filter.
+    #[must_use]
+    pub fn with_entry(mut self, entry: Option<String>) -> Self {
+        self.entry = entry;
+        self
+    }
+}
+
+impl From<DoctorOptionsView> for agents_hub::DoctorOptions {
+    fn from(options: DoctorOptionsView) -> Self {
+        Self::new()
+            .with_discovery(
+                options
+                    .discovery
+                    .map_or_else(agents_hub::DiscoveryOptions::new, Into::into),
+            )
+            .with_probe(options.probe.unwrap_or(false))
+            .with_entry(options.entry)
+    }
+}
+
+/// Sanitized diagnosis for one manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct DoctorEntryView {
+    /// Canonical manifest entry identifier.
+    pub entry: String,
+    /// Human-readable harness name.
+    pub display_name: Option<String>,
+    /// Official project homepage.
+    pub homepage: Option<String>,
+    /// Short authentication hint.
+    pub login_hint: Option<String>,
+    /// Short installation hint.
+    pub install_hint: Option<String>,
+    /// Sanitized discovery verdict category.
+    pub status: RuntimeStatus,
+    /// Verified runtime handle when the entry is verified.
+    pub runtime: Option<RuntimeView>,
+    /// Concrete trust failure reason when the entry is untrusted.
+    pub trust_failure_reason: Option<TrustFailureReason>,
+    /// Human-readable, sanitized fix hint for a non-ready entry.
+    pub fix_hint: Option<String>,
+    /// Aggregated adaptation verdict for the entry.
+    pub adaptation: AdaptationView,
+    /// Per-binding, per-profile adaptation rows in manifest order.
+    pub profile_bindings: Vec<ProfileBindingView>,
+    /// Aggregated host authentication observed across the profile binding rows.
+    pub host_auth: HostAuthStatus,
+    /// Discovery tier this entry's catalog binding can reach.
+    pub catalog_tier: CatalogTier,
+    /// Profile used for the optional live handshake probe.
+    pub probe_profile: Option<SessionProfileView>,
+    /// Measured wall time of the optional live handshake probe in milliseconds.
+    pub probe_latency_ms: Option<u64>,
+    /// Host authentication reported by the optional live handshake probe.
+    pub probe_host_auth: Option<HostAuthStatus>,
+    /// Failure stage reported by the optional live handshake probe.
+    pub probe_failure_stage: Option<FailureStage>,
+    /// Refusal code reported by the optional live handshake probe.
+    pub probe_refusal: Option<RefusalCode>,
+}
+
+impl From<CoreDoctorEntry> for DoctorEntryView {
+    fn from(entry: CoreDoctorEntry) -> Self {
+        let CoreDoctorEntry {
+            entry,
+            display_name,
+            homepage,
+            login_hint,
+            install_hint,
+            status,
+            runtime,
+            trust_failure_reason,
+            fix_hint,
+            adaptation,
+            profile_bindings,
+            host_auth,
+            catalog_tier,
+            probe_profile,
+            probe_latency_ms,
+            probe_host_auth,
+            probe_failure_stage,
+            probe_refusal,
+            ..
+        } = entry;
+        let runtime = runtime.map(|handle| RuntimeView {
+            handle: handle.as_str().to_owned(),
+            entry: entry.clone(),
+        });
+        let mut adaptation = AdaptationView::from(adaptation);
+        adaptation.display_name = display_name.clone();
+        adaptation.homepage = homepage.clone();
+        adaptation.login_hint = login_hint.clone();
+        adaptation.install_hint = install_hint.clone();
+        Self {
+            entry,
+            display_name,
+            homepage,
+            login_hint,
+            install_hint,
+            status: status.into(),
+            runtime,
+            trust_failure_reason: trust_failure_reason
+                .and_then(|reason| TrustFailureReason::parse(reason.as_str())),
+            fix_hint,
+            adaptation,
+            profile_bindings: profile_bindings.into_iter().map(Into::into).collect(),
+            host_auth: host_auth.into(),
+            catalog_tier: catalog_tier.into(),
+            probe_profile: probe_profile.map(Into::into),
+            probe_latency_ms,
+            probe_host_auth: probe_host_auth.map(Into::into),
+            probe_failure_stage: probe_failure_stage.map(Into::into),
+            probe_refusal: probe_refusal.and_then(RefusalCode::from_refusal),
+        }
+    }
+}
+
+/// Sanitized diagnosis report covering every selected manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct DoctorReportView {
+    /// One sanitized diagnosis per selected manifest entry, in manifest order.
+    pub entries: Vec<DoctorEntryView>,
+}
+
+impl From<CoreDoctorReport> for DoctorReportView {
+    fn from(report: CoreDoctorReport) -> Self {
+        Self {
+            entries: report.entries.into_iter().map(Into::into).collect(),
+        }
     }
 }
 

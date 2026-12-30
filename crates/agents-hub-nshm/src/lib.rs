@@ -66,11 +66,12 @@ pub use views::{
     ApprovalRequestView, CapabilitySupport, CapabilitySupportView, CapabilityView, CatalogReason,
     CatalogSource, CatalogTier, Cleanup, ClientInfoView, ContentBlockView, ContractView,
     DestinationView, DiscoveryFailureReason, DiscoveryFailureView, DiscoveryOptionsView,
-    DiscoveryView, DriverId, EnvVarView, FailureStage, HostAuthStatus, LeaderExit, McpServerView,
-    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
-    ProfileBindingView, ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass,
-    ReclaimProofView, ReclaimReason, RecoveryClass, RefusalCode, RefusalDiagnosticProbe,
-    RefusalProbe, RefusalTrustProbe, RefusalView, RunOnceResultView, RuntimeView,
+    DiscoveryView, DoctorEntryView, DoctorOptionsView, DoctorReportView, DriverId, EnvVarView,
+    FailureStage, HostAuthStatus, LeaderExit, McpServerView, ModelCatalogView, ModelSelectionView,
+    ModelView, OpenOptions, PermissionMode, ProbeView, ProfileBindingView, ProviderKind,
+    ProviderView, PureReasoningSupportView, ReclaimClass, ReclaimProofView, ReclaimReason,
+    RecoveryClass, RefusalCode, RefusalDiagnosticProbe, RefusalProbe, RefusalTrustProbe,
+    RefusalView, RunOnceResultView, RuntimeStatus, RuntimeSummaryView, RuntimeView,
     SandboxPolicyView, SessionProfileView, SpellingView, StopReason, StopView,
     StructuredShotSupportView, TreeExit, TrustFailureReason, TurnOutcomeView, TurnRequestView,
     UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
@@ -261,6 +262,14 @@ impl AgentsHub {
         views::refusal_protocol_code(error)
     }
 
+    /// Validates a JSON Schema against the portable strict-object subset.
+    ///
+    /// # Errors
+    /// Returns `INVALID_INPUT` naming the JSON pointer when the schema leaves the subset.
+    pub fn validate_output_schema(schema: serde_json::Value) -> Result<(), JsError> {
+        agents_hub::validate_portable_output_schema(&schema).map_err(refusal_to_js_error)
+    }
+
     /// Discovers verified runtime handles without exposing host details.
     ///
     /// # Errors
@@ -324,7 +333,7 @@ impl AgentsHub {
                 .cloned()
                 .unwrap_or(Discovered::NotInstalled);
             let adaptation = agents_hub::classify(entry, &discovered, &hub);
-            view.adaptations.push(adaptation_view(adaptation));
+            view.adaptations.push(adaptation_view(entry, adaptation));
             if runtime_entries.contains(&entry.id) {
                 continue;
             }
@@ -355,7 +364,7 @@ impl AgentsHub {
             });
             let adaptation =
                 agents_hub::classify(&extra.entry, &Discovered::Verified(extra.handle), &hub);
-            let mut adaptation = adaptation_view(adaptation);
+            let mut adaptation = adaptation_view(&extra.entry, adaptation);
             if let Some(source) = extra.catalog_source {
                 adaptation.catalog_available = true;
                 adaptation.catalog_source = Some(source);
@@ -365,6 +374,51 @@ impl AgentsHub {
             view.adaptations.push(adaptation);
         }
         Ok(view)
+    }
+
+    /// Runs discovery and returns joined metadata, verdict and adaptation rows per manifest entry.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` when the hub is disposed or a refusal when discovery fails.
+    pub async fn discover_summary(
+        this: Instance<Self>,
+        options: Option<DiscoveryOptionsView>,
+    ) -> Result<Vec<RuntimeSummaryView>, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let hub = this.with(|value| value.hub.clone());
+        let options: agents_hub::DiscoveryOptions =
+            options.map_or_else(agents_hub::DiscoveryOptions::new, Into::into);
+        let summaries =
+            nsh_core::element::background(async move { hub.discover_summary(options).await })
+                .await
+                .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+                .map_err(refusal_to_js_error)?;
+        Ok(summaries
+            .into_iter()
+            .map(RuntimeSummaryView::from)
+            .collect())
+    }
+
+    /// Diagnoses selected manifest entries without sending prompts or reading credentials.
+    ///
+    /// # Errors
+    /// Returns `HANDLE_CLOSED` when the hub is disposed or a refusal when diagnosis fails.
+    pub async fn doctor(
+        this: Instance<Self>,
+        options: Option<DoctorOptionsView>,
+    ) -> Result<DoctorReportView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let hub = this.with(|value| value.hub.clone());
+        let options = options.map_or_else(agents_hub::DoctorOptions::new, Into::into);
+        let report = nsh_core::element::background(async move { hub.doctor(options).await })
+            .await
+            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+            .map_err(refusal_to_js_error)?;
+        Ok(report.into())
     }
 
     /// Resolves a canonical entry id or alias to a verified runtime without exposing host details.
@@ -880,8 +934,13 @@ fn merge_close_error(close_error: Refused, context: &JsError, label: &str) -> Js
     )
 }
 
-fn adaptation_view(adaptation: Adaptation) -> AdaptationView {
-    AdaptationView::from(adaptation)
+fn adaptation_view(entry: &agents_hub::manifest::Entry, adaptation: Adaptation) -> AdaptationView {
+    let mut view = AdaptationView::from(adaptation);
+    view.display_name = entry.display_name.clone();
+    view.homepage = entry.homepage.clone();
+    view.login_hint = entry.login_hint.clone();
+    view.install_hint = entry.install_hint.clone();
+    view
 }
 
 #[cfg(test)]
@@ -1270,7 +1329,7 @@ mod tests {
         discovered: &Discovered,
         hub: &agents_hub::AgentsHub,
     ) -> AdaptationView {
-        super::adaptation_view(agents_hub::classify(entry, discovered, hub))
+        super::adaptation_view(entry, agents_hub::classify(entry, discovered, hub))
     }
 
     #[test]
@@ -1313,9 +1372,13 @@ mod tests {
         );
         for item in items {
             let object = item.as_object().expect("adaptation object");
-            assert_eq!(object.len(), 9, "unexpected adaptation fields: {object:?}");
+            assert_eq!(object.len(), 13, "unexpected adaptation fields: {object:?}");
             for field in [
                 "entry",
+                "displayName",
+                "homepage",
+                "loginHint",
+                "installHint",
                 "status",
                 "reason",
                 "supportedProfiles",
@@ -1338,8 +1401,17 @@ mod tests {
             );
         }
         let expected_adaptation = |entry: &str, reason: &str| {
+            let manifest_entry = manifest
+                .entries
+                .iter()
+                .find(|candidate| candidate.id == entry)
+                .expect("manifest entry");
             json!({
                 "entry": entry,
+                "displayName": manifest_entry.display_name.clone(),
+                "homepage": manifest_entry.homepage.clone(),
+                "loginHint": manifest_entry.login_hint.clone(),
+                "installHint": manifest_entry.install_hint.clone(),
                 "status": "probe_failed",
                 "reason": reason,
                 "supportedProfiles": ["agentic"],
@@ -1364,6 +1436,7 @@ mod tests {
                     "supportsSteering": false,
                     "supportsSandboxPolicy": false,
                     "supportsInstructions": false,
+                    "supportsPersistSession": false,
                     "supportsMaxTurns": false,
                     "supportsSessionEnv": false,
                     "supportsSetModel": false,

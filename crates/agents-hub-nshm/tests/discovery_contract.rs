@@ -6,13 +6,15 @@ use agents_hub::{
     CatalogReason as CoreCatalogReason, CatalogSource as CoreCatalogSource,
     CatalogTier as CoreCatalogTier, Driver, DriverId, FrameSink, ModelCatalog, ModelInfo,
     ProfileBinding, ProviderInfo, ProviderKind as CoreProviderKind, ReclaimProof, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session as DriverSession, SessionHandle, SessionOptions,
-    SessionProfile, Transport, TurnOutcome, TurnRequest, VerifiedRuntime,
+    RuntimeHandle, RuntimeRegistry, RuntimeStatus as CoreRuntimeStatus, Session as DriverSession,
+    SessionHandle, SessionOptions, SessionProfile, Transport, TurnOutcome, TurnRequest,
+    VerifiedRuntime,
 };
 use agents_hub_nshm::{
     AdaptationView, AgentsHub, CatalogReason, CatalogSource, CatalogTier, ContractView,
-    ExtraRuntime, ModelCatalogView, ModelView, ProviderKind, ProviderView, Session,
-    SessionProfileView,
+    DiscoveryOptionsView, DoctorOptionsView, DoctorReportView, ExtraRuntime, FailureStage,
+    ModelCatalogView, ModelView, ProfileBindingView, ProviderKind, ProviderView, RefusalCode,
+    RuntimeStatus, RuntimeSummaryView, Session, SessionProfileView,
 };
 use async_trait::async_trait;
 use nsh_core::element::Instance;
@@ -1074,4 +1076,485 @@ async fn dev_agents_hub_find_runtime_delegates_and_never_returns_missing_latency
     assert!(unknown.is_none());
 
     DevAgentsHub::close(hub).await.expect("close dev hub");
+}
+
+#[tokio::test]
+async fn discover_summary_returns_joined_metadata_for_all_manifest_entries() {
+    let manifest = agents_hub::discovery::Discovery::builtin_manifest().expect("builtin manifest");
+    let hub = AgentsHub::with_extra_drivers(Vec::new(), std::env::temp_dir());
+    let instance = Instance::new(hub);
+    let summaries: Vec<RuntimeSummaryView> = AgentsHub::discover_summary(instance.clone(), None)
+        .await
+        .expect("discover summary");
+    assert_eq!(summaries.len(), manifest.entries.len());
+    for (summary, entry) in summaries.iter().zip(&manifest.entries) {
+        assert_eq!(summary.entry, entry.id);
+        assert_eq!(summary.display_name, entry.display_name);
+        assert_eq!(summary.homepage, entry.homepage);
+        assert_eq!(summary.login_hint, entry.login_hint);
+        assert_eq!(summary.install_hint, entry.install_hint);
+        assert_eq!(summary.adaptation.entry, entry.id);
+        assert_eq!(summary.adaptation.display_name, entry.display_name);
+        assert_eq!(summary.adaptation.homepage, entry.homepage);
+        assert_eq!(summary.adaptation.login_hint, entry.login_hint);
+        assert_eq!(summary.adaptation.install_hint, entry.install_hint);
+        let expected_bindings: usize = entry
+            .bindings
+            .iter()
+            .map(|binding| binding.profiles.len())
+            .sum();
+        assert_eq!(summary.profile_bindings.len(), expected_bindings);
+        assert_eq!(
+            summary.adaptation.profile_bindings,
+            summary.profile_bindings
+        );
+        assert!(
+            summary
+                .profile_bindings
+                .iter()
+                .all(|row| row.supports_persist_session.is_some())
+        );
+        match summary.status {
+            RuntimeStatus::Verified => {
+                let runtime = summary.runtime.as_ref().expect("verified runtime view");
+                assert_eq!(runtime.entry, entry.id);
+                assert!(runtime.handle.starts_with("rt_"));
+            }
+            RuntimeStatus::NotInstalled | RuntimeStatus::ProbeFailed | RuntimeStatus::Untrusted => {
+                assert!(
+                    summary.runtime.is_none(),
+                    "unexpected runtime for {}",
+                    entry.id
+                );
+            }
+            _ => panic!("unexpected runtime status"),
+        }
+    }
+    let json = nsh_core::element::to_json(&summaries[0]).expect("serialize summary view");
+    for key in [
+        "entry",
+        "displayName",
+        "homepage",
+        "loginHint",
+        "installHint",
+        "status",
+        "runtime",
+        "trustFailureReason",
+        "adaptation",
+        "profileBindings",
+        "hostAuth",
+        "catalogTier",
+    ] {
+        assert!(json.get(key).is_some(), "missing summary field {key}");
+    }
+    for (core, view) in [
+        (CoreRuntimeStatus::Verified, RuntimeStatus::Verified),
+        (CoreRuntimeStatus::NotInstalled, RuntimeStatus::NotInstalled),
+        (CoreRuntimeStatus::ProbeFailed, RuntimeStatus::ProbeFailed),
+        (CoreRuntimeStatus::Untrusted, RuntimeStatus::Untrusted),
+    ] {
+        assert_eq!(RuntimeStatus::from(core), view);
+    }
+    AgentsHub::close(instance.clone()).await.expect("close hub");
+    let error = AgentsHub::discover_summary(instance, None)
+        .await
+        .expect_err("disposed discover summary");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discover_summary_reports_untrusted_status_and_trust_reason() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("gemini");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let hub = AgentsHub::with_extra_drivers(Vec::new(), dir.path());
+    let instance = Instance::new(hub);
+    let options =
+        DiscoveryOptionsView::new().with_extra_dirs(vec![dir.path().display().to_string()]);
+    let summaries = AgentsHub::discover_summary(instance.clone(), Some(options))
+        .await
+        .expect("discover summary");
+    let gemini = summaries
+        .iter()
+        .find(|row| row.entry == "gemini")
+        .expect("gemini summary");
+    assert_eq!(gemini.status, RuntimeStatus::Untrusted);
+    assert!(gemini.runtime.is_none());
+    assert_eq!(
+        gemini.trust_failure_reason,
+        Some(agents_hub_nshm::TrustFailureReason::WorldWritable)
+    );
+    let json = nsh_core::element::to_json(gemini).expect("serialize summary");
+    assert_eq!(json["status"], "untrusted");
+    assert_eq!(json["trustFailureReason"], "world_writable");
+    assert_eq!(json["runtime"], serde_json::Value::Null);
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[tokio::test]
+async fn adaptation_view_metadata_and_discovery_output_remain_backward_compatible() {
+    let manifest = agents_hub::discovery::Discovery::builtin_manifest().expect("builtin manifest");
+    let hub = AgentsHub::with_extra_drivers(Vec::new(), std::env::temp_dir());
+    let instance = Instance::new(hub);
+    let discovery = AgentsHub::discover(instance.clone(), None)
+        .await
+        .expect("discover");
+    assert_eq!(discovery.adaptations.len(), manifest.entries.len());
+    let claude = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "claude")
+        .expect("claude manifest entry");
+    let adaptation = discovery
+        .adaptations
+        .iter()
+        .find(|adaptation| adaptation.entry == "claude")
+        .expect("claude adaptation");
+    assert_eq!(adaptation.display_name, claude.display_name);
+    assert_eq!(adaptation.homepage, claude.homepage);
+    assert_eq!(adaptation.login_hint, claude.login_hint);
+    assert_eq!(adaptation.install_hint, claude.install_hint);
+    let json = nsh_core::element::to_json(adaptation).expect("serialize adaptation");
+    assert_eq!(
+        json["displayName"],
+        serde_json::json!(claude.display_name.clone().expect("display name"))
+    );
+    for key in [
+        "entry",
+        "displayName",
+        "homepage",
+        "loginHint",
+        "installHint",
+        "status",
+        "reason",
+        "supportedProfiles",
+        "profileBindings",
+        "catalogAvailable",
+        "catalogSource",
+        "catalogTier",
+        "catalogReason",
+    ] {
+        assert!(json.get(key).is_some(), "missing adaptation field {key}");
+    }
+    assert!(
+        json["profileBindings"]
+            .as_array()
+            .expect("profile bindings")
+            .iter()
+            .all(|row| row.get("supportsPersistSession").is_some())
+    );
+    assert!(!discovery.spellings.is_empty());
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[tokio::test]
+async fn doctor_returns_sanitized_fix_hints_and_rejects_invalid_entry_filters() {
+    let defaults: DoctorOptionsView =
+        nsh_core::element::from_json(&serde_json::json!({})).expect("default doctor options");
+    assert_eq!(defaults, DoctorOptionsView::default());
+    let parsed: DoctorOptionsView = nsh_core::element::from_json(&serde_json::json!({
+        "discovery": {"extraDirs": ["extra-bin"]},
+        "probe": false,
+        "entry": "gemini"
+    }))
+    .expect("parsed doctor options");
+    let core: agents_hub::DoctorOptions = parsed.into();
+    assert!(!core.probe);
+    assert_eq!(core.entry.as_deref(), Some("gemini"));
+    assert_eq!(
+        core.discovery.extra_dirs,
+        [std::path::PathBuf::from("extra-bin")]
+    );
+
+    let manifest = agents_hub::discovery::Discovery::builtin_manifest().expect("builtin manifest");
+    let hub = AgentsHub::with_extra_drivers(Vec::new(), std::env::temp_dir());
+    let instance = Instance::new(hub);
+    let report: DoctorReportView = AgentsHub::doctor(instance.clone(), None)
+        .await
+        .expect("doctor report");
+    assert_eq!(report.entries.len(), manifest.entries.len());
+    for (entry_view, entry) in report.entries.iter().zip(&manifest.entries) {
+        assert_eq!(entry_view.entry, entry.id);
+        assert_eq!(entry_view.display_name, entry.display_name);
+        assert_eq!(entry_view.homepage, entry.homepage);
+        assert_eq!(entry_view.login_hint, entry.login_hint);
+        assert_eq!(entry_view.install_hint, entry.install_hint);
+        assert_eq!(entry_view.adaptation.entry, entry.id);
+        assert_eq!(entry_view.adaptation.display_name, entry.display_name);
+        assert_eq!(entry_view.adaptation.homepage, entry.homepage);
+        assert_eq!(entry_view.adaptation.login_hint, entry.login_hint);
+        assert_eq!(entry_view.adaptation.install_hint, entry.install_hint);
+        assert_eq!(
+            entry_view.adaptation.profile_bindings,
+            entry_view.profile_bindings
+        );
+        assert!(entry_view.probe_profile.is_none());
+        assert!(entry_view.probe_latency_ms.is_none());
+        assert!(entry_view.probe_host_auth.is_none());
+        assert!(entry_view.probe_failure_stage.is_none());
+        assert!(entry_view.probe_refusal.is_none());
+        if entry_view.status == RuntimeStatus::NotInstalled {
+            let expected = entry_view.install_hint.clone().unwrap_or_else(|| {
+                "Install the runtime and ensure its command is on PATH.".to_owned()
+            });
+            assert_eq!(entry_view.fix_hint.as_deref(), Some(expected.as_str()));
+        }
+        if matches!(
+            entry_view.status,
+            RuntimeStatus::Untrusted | RuntimeStatus::ProbeFailed
+        ) {
+            assert!(entry_view.fix_hint.is_some());
+        }
+    }
+    let filtered: DoctorReportView = AgentsHub::doctor(
+        instance.clone(),
+        Some(DoctorOptionsView::default().with_entry(Some("claude".to_owned()))),
+    )
+    .await
+    .expect("filtered doctor");
+    assert_eq!(filtered.entries.len(), 1);
+    assert_eq!(filtered.entries[0].entry, "claude");
+    let error = AgentsHub::doctor(
+        instance.clone(),
+        Some(DoctorOptionsView::default().with_entry(Some("  ".to_owned()))),
+    )
+    .await
+    .expect_err("blank entry filter");
+    assert_eq!(error.code(), Some("INVALID_INPUT"));
+    let json = nsh_core::element::to_json(&report).expect("serialize doctor report");
+    for key in [
+        "entry",
+        "displayName",
+        "homepage",
+        "loginHint",
+        "installHint",
+        "status",
+        "runtime",
+        "trustFailureReason",
+        "fixHint",
+        "adaptation",
+        "profileBindings",
+        "hostAuth",
+        "catalogTier",
+        "probeProfile",
+        "probeLatencyMs",
+        "probeHostAuth",
+        "probeFailureStage",
+        "probeRefusal",
+    ] {
+        assert!(
+            json["entries"][0].get(key).is_some(),
+            "missing doctor entry field {key}"
+        );
+    }
+    AgentsHub::close(instance.clone()).await.expect("close hub");
+    let error = AgentsHub::doctor(instance, None)
+        .await
+        .expect_err("disposed doctor");
+    assert_eq!(error.code(), Some("HANDLE_CLOSED"));
+}
+
+#[cfg(all(unix, feature = "acp"))]
+#[tokio::test]
+async fn doctor_probe_reports_refusal_stage_and_code_without_leaking_host_details() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("gemini");
+    std::fs::write(&script, "#!/bin/sh\n# probe-secret-marker\nexit 0\n").expect("write script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let hub = AgentsHub::with_extra_drivers(Vec::new(), dir.path());
+    let instance = Instance::new(hub);
+    let options = DoctorOptionsView::default()
+        .with_discovery(
+            DiscoveryOptionsView::new().with_extra_dirs(vec![dir.path().display().to_string()]),
+        )
+        .with_probe(true)
+        .with_entry(Some("gemini".to_owned()));
+    let report = AgentsHub::doctor(instance.clone(), Some(options))
+        .await
+        .expect("doctor probe report");
+    assert_eq!(report.entries.len(), 1);
+    let entry = &report.entries[0];
+    assert_eq!(entry.entry, "gemini");
+    assert_eq!(entry.status, RuntimeStatus::Verified);
+    assert_eq!(entry.probe_profile, Some(SessionProfileView::Agentic));
+    assert!(entry.probe_latency_ms.is_some());
+    assert!(entry.probe_host_auth.is_some());
+    assert!(matches!(
+        entry.probe_failure_stage,
+        Some(
+            FailureStage::Discovery
+                | FailureStage::Spawn
+                | FailureStage::Startup
+                | FailureStage::Initialize
+        )
+    ));
+    assert!(matches!(
+        entry.probe_refusal,
+        Some(
+            RefusalCode::ProbeFailed
+                | RefusalCode::ProtocolError
+                | RefusalCode::SpawnFailed
+                | RefusalCode::HostAuthUnavailable
+                | RefusalCode::Timeout
+        )
+    ));
+    let json = nsh_core::element::to_json(&report).expect("serialize doctor report");
+    let encoded = serde_json::to_string(&json).expect("json text");
+    for leaked in [dir.path().to_string_lossy().as_ref(), "probe-secret-marker"] {
+        assert!(
+            !encoded.contains(leaked),
+            "doctor report leaked {leaked:?}: {encoded}"
+        );
+    }
+    for key in [
+        "probeProfile",
+        "probeLatencyMs",
+        "probeHostAuth",
+        "probeFailureStage",
+        "probeRefusal",
+    ] {
+        assert!(json["entries"][0].get(key).is_some(), "missing {key}");
+    }
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[test]
+fn validate_output_schema_accepts_strict_object_and_rejects_forbidden_keywords() {
+    let valid = serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "answer": {"type": "string"},
+            "notes": {"type": ["string", "null"]},
+            "items": {
+                "type": "array",
+                "items": {"type": "integer"}
+            }
+        },
+        "required": ["answer", "notes", "items"]
+    });
+    AgentsHub::validate_output_schema(valid).expect("valid strict-object schema");
+    for (keyword, value) in [
+        ("$ref", serde_json::json!("#/definitions/x")),
+        ("oneOf", serde_json::json!([{"type": "string"}])),
+        ("anyOf", serde_json::json!([{"type": "string"}])),
+        ("allOf", serde_json::json!([{"type": "string"}])),
+        ("const", serde_json::json!("fixed")),
+    ] {
+        let mut root = serde_json::Map::new();
+        root.insert("type".to_owned(), serde_json::json!("object"));
+        root.insert("additionalProperties".to_owned(), serde_json::json!(false));
+        let mut property = serde_json::Map::new();
+        property.insert(keyword.to_owned(), value);
+        root.insert(
+            "properties".to_owned(),
+            serde_json::json!({"value": serde_json::Value::Object(property)}),
+        );
+        root.insert("required".to_owned(), serde_json::json!(["value"]));
+        let error = AgentsHub::validate_output_schema(serde_json::Value::Object(root))
+            .expect_err("forbidden keyword schema");
+        assert_eq!(error.code(), Some("INVALID_INPUT"), "{keyword}");
+        let pointer = format!("/properties/value/{keyword}");
+        assert!(
+            error.message().contains(&pointer),
+            "missing pointer {pointer}: {}",
+            error.message()
+        );
+    }
+    let error = AgentsHub::validate_output_schema(serde_json::json!({"type": "object"}))
+        .expect_err("missing additionalProperties");
+    assert_eq!(error.code(), Some("INVALID_INPUT"));
+    assert!(error.message().contains("/additionalProperties"));
+}
+
+struct PersistDriver {
+    supported: bool,
+}
+
+#[async_trait]
+impl Driver for PersistDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Acp
+    }
+
+    fn transport(&self) -> Transport {
+        Transport::Rpc {
+            protocol: "agents-hub-persist-session-contract".to_owned(),
+            args: Vec::new(),
+        }
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::Agentic]
+    }
+
+    fn supports_persist_session(&self) -> bool {
+        self.supported
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
+    ) -> Result<agents_hub::ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn DriverSession>, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+#[test]
+fn profile_binding_view_projects_persist_session_from_driver() {
+    for supported in [false, true] {
+        let driver = PersistDriver { supported };
+        let transport = driver.transport();
+        let entry = Entry::new(
+            "persist-contract".to_owned(),
+            Some("Persist Contract".to_owned()),
+            None,
+            Vec::new(),
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                transport,
+            )],
+            None,
+        );
+        let hub = agents_hub::AgentsHub::with_drivers(
+            vec![Arc::new(driver) as Arc<dyn Driver>],
+            std::env::temp_dir(),
+        );
+        let adaptation = agents_hub::classify(
+            &entry,
+            &agents_hub::discovery::Discovered::NotInstalled,
+            &hub,
+        );
+        let row = adaptation.profile_bindings.first().expect("binding row");
+        let view = ProfileBindingView::from(row.clone());
+        assert_eq!(view.supports_persist_session, Some(supported));
+        let json = nsh_core::element::to_json(&view).expect("serialize binding view");
+        assert_eq!(json["supportsPersistSession"], supported);
+    }
 }

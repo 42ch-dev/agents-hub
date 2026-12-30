@@ -72,6 +72,10 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
         json,
         serde_json::json!({
             "entry": "no-driver",
+            "displayName": null,
+            "homepage": null,
+            "loginHint": null,
+            "installHint": null,
             "status": "unadapted",
             "reason": "driver_not_registered",
             "supportedProfiles": [],
@@ -96,6 +100,7 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
                 "supportsSteering": false,
                 "supportsSandboxPolicy": false,
                 "supportsInstructions": false,
+                "supportsPersistSession": false,
                 "supportsMaxTurns": false,
                 "supportsSessionEnv": false,
                 "supportsSetModel": false,
