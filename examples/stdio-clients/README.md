@@ -9,6 +9,18 @@ Zero-dependency clients that drive `agents-hub serve` over NDJSON JSON-RPC 2.0.
 
 ## Usage
 
+Install the CLI with `cargo install agents-hub` and check your environment with
+`agents-hub doctor`:
+
+```sh
+cargo install agents-hub
+agents-hub doctor
+```
+
+From a repository checkout, run the smoke test (it builds the binary with
+`cargo build --locked -p agents-hub --bin agents-hub` when `AGENTS_HUB_BIN` is
+unset):
+
 ```sh
 bash examples/stdio-clients/smoke.sh
 ```

@@ -81,7 +81,10 @@ function publicApiSources(rootDir, crate) {
   const crateDir = join(rootDir, 'crates', crate);
   const srcDir = join(crateDir, 'src');
   if (!existsSync(srcDir)) return [];
-  const files = walkRustSources(srcDir);
+  const files = walkRustSources(srcDir).filter((path) => {
+    const rel = relative(crateDir, path).split(sep).join('/');
+    return rel !== 'src/main.rs' && !rel.startsWith('src/bin/');
+  });
   const exported = new Set();
   const moduleSelectors = [];
   for (const path of files) {
@@ -394,6 +397,32 @@ export function checkPublicApiEvolution(rootDir) {
   return errors;
 }
 
+// `[[bin]]` target names in declaration order; a section without `name` yields
+// null so an unnamed binary is rejected rather than silently allowed.
+function binTargetNames(source) {
+  const names = [];
+  let inBin = false;
+  let name = null;
+  const flush = () => {
+    if (inBin) names.push(name);
+  };
+  for (const raw of source.split('\n')) {
+    const line = stripComment(raw).trim();
+    if (!line) continue;
+    if (line.startsWith('[')) {
+      flush();
+      inBin = /^\[\[\s*bin\s*\]\]$/.test(line);
+      name = null;
+      continue;
+    }
+    if (!inBin) continue;
+    const kv = /^name\s*=\s*(.+)$/.exec(line);
+    if (kv) name = unquote(kv[1].trim());
+  }
+  flush();
+  return names;
+}
+
 // Static lints only — no git, no cargo. Returns the list of violations.
 export function checkManifests(rootDir) {
   const errors = [];
@@ -442,18 +471,24 @@ export function checkManifests(rootDir) {
     }
 
     if (crate === 'agents-hub') {
-      // Static guard for the published tarball: test fixtures and binaries live
-      // in agents-hub-fixtures, never in the public crate.
+      // Static guard for the published tarball: test fixtures live in
+      // agents-hub-fixtures, and the only binary is the `agents-hub` CLI.
       if (toml.features && 'fixture' in toml.features) {
         errors.push(`agents-hub: \`fixture\` is a test-only feature and must not ship in the published crate`);
       }
       const source = readFileSync(join(rootDir, 'crates', crate, 'Cargo.toml'), 'utf8');
-      if (
-        source
-          .split('\n')
-          .some((line) => /^\s*\[\[\s*bin\s*\]\]\s*$/.test(stripComment(line)))
-      ) {
-        errors.push(`agents-hub: a \`[[bin]]\` target must not ship in the published crate`);
+      const bins = binTargetNames(source);
+      if (bins.length !== 1) {
+        errors.push(
+          `agents-hub: exactly one \`[[bin]]\` target named "agents-hub" must ship (found ${bins.length})`,
+        );
+      }
+      for (const name of bins) {
+        if (name !== 'agents-hub') {
+          errors.push(
+            `agents-hub: \`[[bin]]\` target ${JSON.stringify(name)} is not allowed; only \`agents-hub\` may ship`,
+          );
+        }
       }
     }
   }

@@ -39,25 +39,27 @@ Building on headless coding-agent CLIs usually means maintaining fragile subproc
 
 ### Standalone CLI (30 seconds)
 
-Build the non-published `agents-hub` binary and run a prompt-free diagnosis:
+Install the published `agents-hub` crate and run a prompt-free diagnosis:
 
 ```sh
-cargo build -p agents-hub-cli
-./target/debug/agents-hub doctor
+cargo install agents-hub
+agents-hub doctor
 ```
+
+From a repository checkout, build the same binary with `cargo build -p agents-hub --bin agents-hub` and substitute `./target/debug/agents-hub` below.
 
 Run one bounded turn against an installed harness by id or alias, or against any ACP stdio program. No harness installed? Use the bundled mock ACP test double:
 
 ```sh
-./target/debug/agents-hub run --agent codex "Reply with OK"
-./target/debug/agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
+agents-hub run --agent codex "Reply with OK"
+agents-hub run --acp "$PWD/examples/stdio-clients/mock-acp" "Reply with OK"
 ```
 
 `run` streams text live, supports `--permission interactive` (`[y/N]` approvals on stderr), cancels cooperatively on `Ctrl-C`, and always prints a `ReclaimProof`. See the [CLI reference](docs/cli.md) for all flags, JSON NDJSON events, exit codes, and sanitization rules.
 
 ### Rust
 
-Add `agents-hub` (default feature `all-drivers`) and `tokio` with `macros` and `rt-multi-thread`. Replace `<version>` with the version on crates.io, or run `cargo add agents-hub`.
+Add `agents-hub` (default features `all-drivers` and `cli`) and `tokio` with `macros` and `rt-multi-thread`. Replace `<version>` with the version on crates.io, or run `cargo add agents-hub`. For a library-only build, set `default-features = false`.
 
 ```toml
 [dependencies]
@@ -144,20 +146,21 @@ Hosts bind to one of 7 drivers, and not every driver supports every capability, 
 
 ## Dual hosts and features
 
-Both crates share the same kernel, use Rust edition 2024, and ship under Apache-2.0. The non-published `crates/agents-hub-cli` binary exposes `doctor`, `run`, and `serve` over the same kernel.
+Both crates share the same kernel, use Rust edition 2024, and ship under Apache-2.0. The `crates/agents-hub` crate also ships the `agents-hub` binary (`doctor`, `run`, and `serve`) behind its default `cli` feature.
 
 | Host | Crate | Default features | MSRV | Floor |
 |---|---|---|---|---|
-| Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers` | `1.89` | — |
+| Rust | [`agents-hub`](crates/agents-hub/README.md) | `all-drivers`, `cli` | `1.89` | — |
 | Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | `[]` | `1.97` | `nsh-core` `0.11.1` |
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|
-| `default` | `all-drivers` | `[]` (none) |
+| `default` | `all-drivers`, `cli` | `[]` (none) |
 | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc` | yes | forwarded to `agents-hub` |
 | `all-drivers` | yes (7 drivers) | yes (7 drivers) |
+| `cli` | yes (`agents-hub` binary) | no |
 
-Use `default-features = false` on `agents-hub` for a slim kernel-only build. Opening a session whose driver feature is disabled returns `UNSUPPORTED` and names the required Cargo feature. Published crates ship no test-only Cargo features or mock artifacts.
+Use `default-features = false` on `agents-hub` for a slim kernel-only build without drivers or the CLI binary. Opening a session whose driver feature is disabled returns `UNSUPPORTED` and names the required Cargo feature. Published crates ship no test-only Cargo features or mock artifacts.
 
 ## Platforms and scope
 

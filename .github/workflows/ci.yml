@@ -385,7 +385,7 @@ jobs:
           node-version: 24.18.1
           package-manager-cache: false
       - name: Build agents-hub CLI
-        run: cargo build --locked -p agents-hub-cli
+        run: cargo build --locked -p agents-hub --bin agents-hub
       - name: Node and Python stdio smoke
         env:
           AGENTS_HUB_BIN: ${{ github.workspace }}/target/debug/agents-hub
@@ -587,10 +587,6 @@ jobs:
             manifest: crates/agents-hub-nshm/Cargo.toml
             label: all-drivers
             args: "--features all-drivers"
-          - crate: agents-hub-cli
-            manifest: crates/agents-hub-cli/Cargo.toml
-            label: default
-            args: ""
     env:
       CRATE: ${{ matrix.crate }}
     steps:
