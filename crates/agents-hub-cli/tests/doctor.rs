@@ -115,11 +115,11 @@ fn unknown_flag_and_missing_value_exit_2() {
 }
 
 #[test]
-fn serve_is_recognized_but_not_implemented_and_run_requires_a_prompt() {
-    let serve = run(&["serve"]);
+fn serve_rejects_options_and_run_requires_a_prompt() {
+    let serve = run(&["serve", "--bogus"]);
     assert_eq!(serve.status.code(), Some(2));
     assert!(
-        stderr(&serve).contains("not implemented"),
+        stderr(&serve).contains("usage error"),
         "stderr: {}",
         stderr(&serve)
     );

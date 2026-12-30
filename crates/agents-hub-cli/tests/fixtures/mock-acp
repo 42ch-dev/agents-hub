@@ -4,9 +4,32 @@
 // Minimal ACP stdio test double: ok (default), permission, or hang mode.
 const mode = process.argv[2] || "ok";
 
+if (process.env.MOCK_ACP_PID_FILE) {
+  try {
+    require("node:fs").writeFileSync(process.env.MOCK_ACP_PID_FILE, String(process.pid));
+  } catch {}
+}
+
 let buffer = "";
 let pendingPrompt = null;
 let pendingPermission = null;
+let currentModel = "mock-model";
+
+function modelConfigOptions() {
+  return [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: currentModel,
+      options: [
+        { value: "mock-model", name: "Mock Model" },
+        { value: "mock-model-2", name: "Mock Model 2" },
+      ],
+    },
+  ];
+}
 
 function send(message) {
   process.stdout.write(JSON.stringify(message) + "\n");
@@ -58,7 +81,17 @@ function handle(message) {
     return;
   }
   if (method === "session/new") {
-    reply(id, { sessionId: "mock-session" });
+    reply(id, {
+      sessionId: "mock-session",
+      configOptions: modelConfigOptions(),
+    });
+    return;
+  }
+  if (method === "session/set_config_option") {
+    const raw = message.params && message.params.value;
+    const next = typeof raw === "string" ? raw : raw && raw.value;
+    if (typeof next === "string") currentModel = next;
+    reply(id, { configOptions: modelConfigOptions() });
     return;
   }
   if (method === "session/prompt") {

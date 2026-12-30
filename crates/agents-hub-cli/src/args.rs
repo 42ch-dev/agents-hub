@@ -73,7 +73,7 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Run the `run` subcommand.
     Run(RunArgs),
-    /// Recognized `serve` subcommand, implemented in a later task.
+    /// Run the NDJSON JSON-RPC 2.0 `serve` subcommand.
     Serve,
     /// Print usage text.
     Help,
@@ -95,7 +95,12 @@ where
         "--version" | "-V" => Ok(Command::Version),
         "doctor" => parse_doctor(iter.collect()),
         "run" => parse_run(iter.collect()),
-        "serve" => Ok(Command::Serve),
+        "serve" => {
+            if iter.next().is_some() {
+                return Err(CliError::usage("serve accepts no options"));
+            }
+            Ok(Command::Serve)
+        }
         _ => Err(CliError::usage("unknown subcommand; use --help for usage")),
     }
 }
@@ -404,10 +409,11 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_serve() {
+    fn recognizes_serve_and_rejects_options() {
         assert_eq!(
             parse(strings(&["serve"])).expect("serve parses"),
             Command::Serve
         );
+        assert!(parse(strings(&["serve", "--bogus"])).is_err());
     }
 }

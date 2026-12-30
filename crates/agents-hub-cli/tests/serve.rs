@@ -1,0 +1,789 @@
+//! Integration tests for `agents-hub serve` (NDJSON JSON-RPC 2.0 daemon).
+
+#![cfg(unix)]
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_agents-hub")
+}
+
+fn mock_acp() -> String {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock-acp");
+    path.to_str().expect("utf8 fixture path").to_owned()
+}
+
+fn untrusted_codex_dir() -> (tempfile::TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("codex");
+    std::fs::write(&path, b"#!/bin/sh\n").expect("write fixture");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let dir_arg = dir.path().to_str().expect("utf-8 tempdir").to_owned();
+    (dir, dir_arg)
+}
+
+fn assert_no_host_leak(text: &str, extra: &str) {
+    assert!(!text.contains(extra), "output leaked {extra}: {text}");
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = home.to_string_lossy();
+        if !home.is_empty() {
+            assert!(!text.contains(&*home), "output leaked home path: {text}");
+        }
+    }
+}
+
+fn process_exists(pid: i32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: signal 0 only probes whether the pid exists.
+    unsafe { kill(pid, 0) == 0 }
+}
+
+fn wait_process_gone(pid: i32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_exists(pid) {
+        if Instant::now() >= deadline {
+            panic!("mock-acp child {pid} is still alive");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct Serve {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: Receiver<Value>,
+    inbox: VecDeque<Value>,
+    reader: Option<JoinHandle<()>>,
+    stderr: Arc<Mutex<String>>,
+    stderr_reader: Option<JoinHandle<()>>,
+    next_id: u64,
+}
+
+impl Serve {
+    fn spawn(extra_env: &[(&str, &str)]) -> Self {
+        let mut command = Command::new(bin());
+        command
+            .arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("spawn agents-hub serve");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let value: Value = serde_json::from_str(&line)
+                    .unwrap_or_else(|_| panic!("non-JSON stdout line: {line}"));
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let stderr_pipe = child.stderr.take().expect("piped stderr");
+        let stderr_clone = Arc::clone(&stderr);
+        let stderr_reader = thread::spawn(move || {
+            let mut text = stderr_clone.lock().expect("stderr lock");
+            for line in BufReader::new(stderr_pipe).lines().map_while(Result::ok) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        });
+        Self {
+            child,
+            stdin: Some(stdin),
+            rx,
+            inbox: VecDeque::new(),
+            reader: Some(reader),
+            stderr,
+            stderr_reader: Some(stderr_reader),
+            next_id: 0,
+        }
+    }
+
+    fn pid(&self) -> i32 {
+        self.child.id() as i32
+    }
+
+    fn send(&mut self, value: &Value) {
+        self.send_line(&serde_json::to_string(value).expect("serialize message"));
+    }
+
+    fn send_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        writeln!(stdin, "{line}").expect("write line");
+        stdin.flush().expect("flush stdin");
+    }
+
+    fn next_message(&mut self, timeout: Duration) -> Value {
+        if let Some(message) = self.inbox.pop_front() {
+            return message;
+        }
+        self.rx
+            .recv_timeout(timeout)
+            .unwrap_or_else(|_| panic!("timed out waiting for serve output"))
+    }
+
+    fn wait_for(&mut self, timeout: Duration, predicate: impl Fn(&Value) -> bool) -> Value {
+        let mut skipped = VecDeque::new();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let message = if let Some(message) = self.inbox.pop_front() {
+                message
+            } else {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("timed out waiting for message");
+                match self.rx.recv_timeout(remaining) {
+                    Ok(message) => message,
+                    Err(_) => panic!("timed out waiting for message"),
+                }
+            };
+            if predicate(&message) {
+                while let Some(skipped) = skipped.pop_back() {
+                    self.inbox.push_front(skipped);
+                }
+                return message;
+            }
+            skipped.push_back(message);
+        }
+    }
+
+    fn wait_response(&mut self, id: &Value, timeout: Duration) -> Value {
+        self.wait_for(timeout, |message| {
+            message.get("id") == Some(id)
+                && (message.get("result").is_some() || message.get("error").is_some())
+        })
+    }
+
+    fn start_call(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        json!(id)
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.start_call(method, params);
+        self.wait_response(&id, Duration::from_secs(15))
+    }
+
+    fn respond(&mut self, id: &Value, result: Value) {
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+
+    fn frames(&self, session_id: &str) -> Vec<Value> {
+        self.inbox
+            .iter()
+            .filter(|message| {
+                message.get("method") == Some(&json!("session/frame"))
+                    && message["params"]["sessionId"] == json!(session_id)
+            })
+            .map(|message| message["params"]["frame"].clone())
+            .collect()
+    }
+
+    fn register_mock(&mut self, id: &str, mode: Option<&str>) -> String {
+        let fixture = mock_acp();
+        let argv: Vec<&str> = mode.into_iter().collect();
+        let response = self.call(
+            "hub/registerAcpAgent",
+            json!({"id": id, "program": fixture, "argv": argv}),
+        );
+        let result = response
+            .get("result")
+            .unwrap_or_else(|| panic!("register failed: {response}"));
+        let runtime = result["handle"]
+            .as_str()
+            .expect("runtime handle")
+            .to_owned();
+        assert!(runtime.starts_with("rt-"), "{response}");
+        assert_eq!(result["entry"], id);
+        assert_no_host_leak(&response.to_string(), &fixture);
+        runtime
+    }
+
+    fn open_mock_session(&mut self, runtime: &str, extra: Value) -> String {
+        let mut params = json!({"runtime": runtime});
+        if let (Some(object), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        let response = self.call("session/open", params);
+        let result = response
+            .get("result")
+            .unwrap_or_else(|| panic!("open failed: {response}"));
+        result["sessionId"].as_str().expect("session id").to_owned()
+    }
+
+    fn finish(mut self, timeout: Duration) -> (ExitStatus, Vec<Value>, String) {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match self.child.try_wait().expect("try_wait") {
+                Some(status) => break status,
+                None => {
+                    if Instant::now() >= deadline {
+                        let _ = self.child.kill();
+                        panic!("agents-hub serve did not exit within {timeout:?}");
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("stdout reader");
+        }
+        if let Some(handle) = self.stderr_reader.take() {
+            handle.join().expect("stderr reader");
+        }
+        let mut messages: Vec<Value> = self.inbox.drain(..).collect();
+        while let Ok(message) = self.rx.try_recv() {
+            messages.push(message);
+        }
+        let stderr = self.stderr.lock().expect("stderr lock").clone();
+        (status, messages, stderr)
+    }
+}
+
+fn error_code(message: &Value) -> i64 {
+    message["error"]["code"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("missing error code: {message}"))
+}
+
+#[test]
+fn serve_round_trips_all_hub_methods() {
+    let (_dir, dir_arg) = untrusted_codex_dir();
+    let fixture = mock_acp();
+    let mut serve = Serve::spawn(&[]);
+
+    let discover = serve.call(
+        "hub/discover",
+        json!({"loginShell": false, "extraDirs": [dir_arg]}),
+    );
+    let result = &discover["result"];
+    let entries = result["entries"].as_array().expect("entries array");
+    let codex = entries
+        .iter()
+        .find(|entry| entry["entry"] == "codex")
+        .expect("codex entry");
+    assert_eq!(codex["status"], "untrusted");
+    assert_eq!(codex["trustFailureReason"], "world_writable");
+    assert_eq!(codex["runtime"], Value::Null);
+    assert!(codex["adaptation"]["profileBindings"].is_array());
+    assert!(
+        result["untrusted"]
+            .as_array()
+            .expect("untrusted")
+            .iter()
+            .any(|entry| entry == "codex")
+    );
+    assert!(result["runtimes"].is_array());
+    assert_no_host_leak(&discover.to_string(), &dir_arg);
+
+    let doctor = serve.call(
+        "hub/doctor",
+        json!({"entry": "codex", "extraDirs": [dir_arg]}),
+    );
+    let report = &doctor["result"];
+    assert_eq!(report["entries"].as_array().expect("entries").len(), 1);
+    assert_eq!(report["entries"][0]["entry"], "codex");
+    assert_eq!(report["entries"][0]["status"], "untrusted");
+    assert_eq!(
+        report["entries"][0]["trust_failure_reason"],
+        "world_writable"
+    );
+    assert!(report["entries"][0]["fix_hint"].is_string());
+    assert_eq!(report["entries"][0]["runtime"], Value::Null);
+    assert_no_host_leak(&doctor.to_string(), &dir_arg);
+
+    let find = serve.call(
+        "hub/findRuntime",
+        json!({"entry": "codex", "extraDirs": [dir_arg]}),
+    );
+    assert_eq!(find["result"], Value::Null);
+
+    let runtime = serve.register_mock("mock-hub", Some("ok"));
+
+    let inspect = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": runtime, "profile": "agentic"}),
+    );
+    let row = &inspect["result"];
+    assert_eq!(row["binding"], "acp");
+    assert_eq!(row["profile"], "agentic");
+    assert_eq!(row["status"], "ready");
+    assert_eq!(row["driver"], "acp");
+    assert!(row["supportsInteractiveApproval"].is_boolean());
+
+    let probe = serve.call(
+        "hub/probeFor",
+        json!({"runtime": runtime, "profile": "agentic"}),
+    );
+    let probe_result = &probe["result"];
+    assert_eq!(probe_result["runtime"]["handle"], runtime);
+    assert_eq!(probe_result["runtime"]["entry"], "mock-hub");
+    assert_eq!(probe_result["driver"], "acp");
+    assert_eq!(probe_result["profile"], "agentic");
+    assert_eq!(probe_result["negotiated"]["streaming"], true);
+    assert!(probe_result["hostAuth"].is_string());
+
+    // A registered custom ACP runtime has no catalog binding, so listModels
+    // returns the sanitized UNSUPPORTED refusal instead of leaking host detail.
+    let models = serve.call("hub/listModels", json!({"runtime": runtime}));
+    assert_eq!(error_code(&models), -32000);
+    assert_eq!(models["error"]["data"]["refusal"], "UNSUPPORTED");
+    assert_no_host_leak(&models.to_string(), &fixture);
+
+    let close_all = serve.call("hub/closeAll", json!({}));
+    assert_eq!(close_all["result"]["reclaim"]["class"], "reclaimed");
+
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_round_trips_all_session_methods() {
+    let fixture = mock_acp();
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-session", Some("ok"));
+
+    let open = serve.call(
+        "session/open",
+        json!({"runtime": runtime, "profile": "agentic", "permission": "deny-all"}),
+    );
+    let open_result = &open["result"];
+    let session_id = open_result["sessionId"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    assert!(session_id.starts_with("sess-"));
+    assert_eq!(open_result["profile"], "agentic");
+    assert_eq!(open_result["permission"], "deny-all");
+    assert_eq!(open_result["capabilities"]["streaming"], true);
+    assert_no_host_leak(&open.to_string(), &fixture);
+
+    let advertised = serve.call("session/advertisedModels", json!({"session": session_id}));
+    let models = advertised["result"].as_array().expect("advertised models");
+    assert!(
+        models.iter().any(|model| model["modelId"] == "mock-model"),
+        "models: {advertised}"
+    );
+
+    let current = serve.call("session/currentModel", json!({"session": session_id}));
+    assert_eq!(current["result"]["modelId"], "mock-model");
+
+    let set_model = serve.call(
+        "session/setModel",
+        json!({"session": session_id, "model": "mock-model-2"}),
+    );
+    assert_eq!(set_model["result"], json!({}));
+    let current = serve.call("session/currentModel", json!({"session": session_id}));
+    assert_eq!(current["result"]["modelId"], "mock-model-2");
+
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "Reply with OK"}),
+    );
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    assert_eq!(turn["result"]["usage"]["context_window_used"], 1200);
+    let frames = serve.frames(&session_id);
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["kind"] == "text" && frame["delta"] == "OK"),
+        "frames: {frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["kind"] == "usage" && frame["usage"]["context_window_used"] == 1200),
+        "frames: {frames:?}"
+    );
+
+    // ACP does not implement mid-turn steering; either success or the sanitized
+    // UNSUPPORTED refusal is a valid round-trip answer.
+    let steer = serve.call(
+        "session/steer",
+        json!({"session": session_id, "prompt": "steer"}),
+    );
+    if let Some(error) = steer.get("error") {
+        assert_eq!(error["code"], -32000);
+        assert_eq!(error["data"]["refusal"], "UNSUPPORTED");
+    } else {
+        assert_eq!(steer["result"], json!({}));
+    }
+
+    let cancel = serve.call("session/cancel", json!({"session": session_id}));
+    assert_eq!(cancel["result"], json!({}));
+
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+
+    let closed = serve.call("session/cancel", json!({"session": session_id}));
+    assert_eq!(error_code(&closed), -32602);
+
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_cancel_interrupts_running_turn_concurrently() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-hang", Some("hang"));
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+
+    let turn_id = serve.start_call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "wait"}),
+    );
+    serve.wait_for(Duration::from_secs(10), |message| {
+        message.get("method") == Some(&json!("session/frame"))
+            && message["params"]["frame"]["delta"] == "waiting"
+    });
+    let cancel = serve.call("session/cancel", json!({"session": session_id}));
+    assert_eq!(cancel["result"], json!({}));
+    let turn = serve.wait_response(&turn_id, Duration::from_secs(10));
+    assert_eq!(turn["result"]["stop"], "cancelled", "turn: {turn}");
+
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_approval_allow_and_deny_paths() {
+    let fixture = mock_acp();
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-approval", Some("permission"));
+    let session_id = serve.open_mock_session(
+        &runtime,
+        json!({"permission": "interactive", "approvalTimeoutMs": 5000}),
+    );
+
+    for (decision, expected_delta) in [("allow_once", "approved"), ("deny_once", "denied")] {
+        let turn_id = serve.start_call(
+            "session/turn",
+            json!({"session": session_id, "prompt": "Use the tool"}),
+        );
+        let approval = serve.wait_for(Duration::from_secs(10), |message| {
+            message.get("method") == Some(&json!("session/approval_request"))
+        });
+        assert_eq!(approval["params"]["sessionId"], session_id);
+        let request = &approval["params"]["request"];
+        assert_eq!(request["id"], "mock-call-1");
+        assert_eq!(request["kind"], "tool_call");
+        assert!(request["title"].is_string());
+        let options = request["options"].as_array().expect("options");
+        assert!(
+            options
+                .iter()
+                .any(|option| option["decision"] == "allow_once"),
+            "options: {options:?}"
+        );
+        assert_no_host_leak(&approval.to_string(), &fixture);
+        let approval_id = approval["id"].clone();
+        assert!(
+            approval_id
+                .as_str()
+                .is_some_and(|id| id.starts_with("approval-")),
+            "approval id: {approval_id}"
+        );
+        serve.respond(&approval_id, json!(decision));
+        let turn = serve.wait_response(&turn_id, Duration::from_secs(10));
+        assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+        assert!(
+            serve
+                .frames(&session_id)
+                .iter()
+                .any(|frame| frame["kind"] == "text" && frame["delta"] == expected_delta),
+            "frames: {:?}",
+            serve.frames(&session_id)
+        );
+    }
+
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_approval_fail_closed_on_timeout_error_and_malformed() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-fail-closed", Some("permission"));
+
+    // Timeout: no client response must end in a deny, never an allow.
+    let timeout_session = serve.open_mock_session(
+        &runtime,
+        json!({"permission": "interactive", "approvalTimeoutMs": 150}),
+    );
+    let turn_id = serve.start_call(
+        "session/turn",
+        json!({"session": timeout_session, "prompt": "Use the tool"}),
+    );
+    serve.wait_for(Duration::from_secs(10), |message| {
+        message.get("method") == Some(&json!("session/approval_request"))
+    });
+    let turn = serve.wait_response(&turn_id, Duration::from_secs(10));
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    let frames = serve.frames(&timeout_session);
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["kind"] == "text" && frame["delta"] == "denied"),
+        "frames: {frames:?}"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| frame["kind"] == "text" && frame["delta"] == "approved"),
+        "frames: {frames:?}"
+    );
+    serve.call("session/close", json!({"session": timeout_session}));
+
+    // Error response and malformed result both fail closed.
+    for (label, is_error) in [("error", true), ("malformed", false)] {
+        let session_id = serve.open_mock_session(
+            &runtime,
+            json!({"permission": "interactive", "approvalTimeoutMs": 5000}),
+        );
+        let turn_id = serve.start_call(
+            "session/turn",
+            json!({"session": session_id, "prompt": "Use the tool"}),
+        );
+        let approval = serve.wait_for(Duration::from_secs(10), |message| {
+            message.get("method") == Some(&json!("session/approval_request"))
+        });
+        let approval_id = approval["id"].clone();
+        if is_error {
+            serve.send(&json!({
+                "jsonrpc": "2.0",
+                "id": approval_id,
+                "error": {"code": -32000, "message": "denied by client"},
+            }));
+        } else {
+            serve.respond(&approval_id, json!(12345));
+        }
+        let turn = serve.wait_response(&turn_id, Duration::from_secs(10));
+        assert_eq!(turn["result"]["stop"], "end_turn", "{label} turn: {turn}");
+        let frames = serve.frames(&session_id);
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame["kind"] == "text" && frame["delta"] == "denied"),
+            "{label} frames: {frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame["kind"] == "text" && frame["delta"] == "approved"),
+            "{label} frames: {frames:?}"
+        );
+        serve.call("session/close", json!({"session": session_id}));
+    }
+
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn serve_stdin_eof_closes_all_reclaims_child_and_emits_hub_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("mock.pid");
+    let pid_arg = pid_file.to_str().expect("pid path").to_owned();
+    let mut serve = Serve::spawn(&[("MOCK_ACP_PID_FILE", &pid_arg)]);
+    let runtime = serve.register_mock("mock-eof", Some("ok"));
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "Reply with OK"}),
+    );
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("pid file written")
+        .trim()
+        .parse()
+        .expect("pid integer");
+    assert!(process_exists(pid), "mock-acp should be running before EOF");
+
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(15));
+    assert!(status.success(), "stderr: {stderr}");
+    let closed = messages
+        .iter()
+        .rev()
+        .find(|message| message.get("method") == Some(&json!("hub/closed")))
+        .expect("hub/closed notification");
+    assert_eq!(closed["params"]["reclaim"]["class"], "reclaimed");
+    assert_eq!(messages.last(), Some(closed), "hub/closed must be last");
+    wait_process_gone(pid);
+}
+
+#[test]
+fn serve_eof_during_approval_fails_closed_and_reclaims() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("mock.pid");
+    let pid_arg = pid_file.to_str().expect("pid path").to_owned();
+    let mut serve = Serve::spawn(&[("MOCK_ACP_PID_FILE", &pid_arg)]);
+    let runtime = serve.register_mock("mock-eof-approval", Some("permission"));
+    let session_id = serve.open_mock_session(
+        &runtime,
+        json!({"permission": "interactive", "approvalTimeoutMs": 300_000}),
+    );
+    let _turn_id = serve.start_call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "Use the tool"}),
+    );
+    serve.wait_for(Duration::from_secs(10), |message| {
+        message.get("method") == Some(&json!("session/approval_request"))
+    });
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("pid file written")
+        .trim()
+        .parse()
+        .expect("pid integer");
+
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(15));
+    assert!(status.success(), "stderr: {stderr}");
+    let text = serde_json::to_string(&messages).expect("serialize messages");
+    assert!(
+        !text.contains("\"delta\":\"approved\""),
+        "approval failed open: {text}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.get("method") == Some(&json!("hub/closed"))),
+        "missing hub/closed: {text}"
+    );
+    wait_process_gone(pid);
+}
+
+#[test]
+fn serve_sigint_and_sigterm_close_all_and_emit_hub_closed() {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    for signal in [2, 15] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("mock.pid");
+        let pid_arg = pid_file.to_str().expect("pid path").to_owned();
+        let mut serve = Serve::spawn(&[("MOCK_ACP_PID_FILE", &pid_arg)]);
+        let runtime = serve.register_mock("mock-signal", Some("hang"));
+        let session_id = serve.open_mock_session(&runtime, json!({}));
+        let _turn_id = serve.start_call(
+            "session/turn",
+            json!({"session": session_id, "prompt": "wait"}),
+        );
+        serve.wait_for(Duration::from_secs(10), |message| {
+            message.get("method") == Some(&json!("session/frame"))
+                && message["params"]["frame"]["delta"] == "waiting"
+        });
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("pid file written")
+            .trim()
+            .parse()
+            .expect("pid integer");
+        let serve_pid = serve.pid();
+        // SAFETY: the target is the child process this test spawned.
+        unsafe {
+            kill(serve_pid, signal);
+        }
+        let (status, messages, stderr) = serve.finish(Duration::from_secs(15));
+        assert!(status.success(), "signal {signal} stderr: {stderr}");
+        let closed = messages
+            .iter()
+            .rev()
+            .find(|message| message.get("method") == Some(&json!("hub/closed")))
+            .unwrap_or_else(|| panic!("signal {signal} missing hub/closed"));
+        assert_eq!(closed["params"]["reclaim"]["class"], "reclaimed");
+        wait_process_gone(pid);
+    }
+}
+
+#[test]
+fn serve_maps_errors_and_sanitizes_refusals() {
+    let fixture = mock_acp();
+    let mut serve = Serve::spawn(&[]);
+
+    serve.send_line("not json");
+    let parse = serve.next_message(Duration::from_secs(10));
+    assert_eq!(parse["id"], Value::Null);
+    assert_eq!(error_code(&parse), -32700);
+
+    let unknown = serve.call("hub/nope", json!({}));
+    assert_eq!(error_code(&unknown), -32601);
+
+    serve.send(&json!({"jsonrpc": "1.0", "id": 99, "method": "hub/closeAll"}));
+    let invalid = serve.wait_response(&json!(99), Duration::from_secs(10));
+    assert_eq!(error_code(&invalid), -32600);
+
+    let missing = serve.call("session/open", json!({}));
+    assert_eq!(error_code(&missing), -32602);
+
+    let runtime = serve.register_mock("mock-error", Some("error"));
+    let bad_profile = serve.call(
+        "session/open",
+        json!({"runtime": runtime, "profile": "bogus"}),
+    );
+    assert_eq!(error_code(&bad_profile), -32602);
+
+    let unknown_runtime = serve.call(
+        "hub/inspectProfile",
+        json!({"runtime": "rt-missing", "profile": "agentic"}),
+    );
+    assert_eq!(error_code(&unknown_runtime), -32000);
+    assert_eq!(
+        unknown_runtime["error"]["data"]["refusal"],
+        "UNKNOWN_RUNTIME"
+    );
+
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "hello"}),
+    );
+    assert_eq!(error_code(&turn), -32000, "turn: {turn}");
+    let error = &turn["error"];
+    assert!(error["data"]["refusal"].is_string(), "error: {error}");
+    let message = error["message"].as_str().expect("message");
+    assert!(
+        !message.contains("mock prompt failed"),
+        "raw peer text leaked: {message}"
+    );
+    assert_no_host_leak(&turn.to_string(), &fixture);
+
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
