@@ -12,10 +12,12 @@ use agents_hub::{
 };
 use agents_hub_nshm::{
     AdaptationView, AgentsHub, CatalogReason, CatalogSource, CatalogTier, ContractView,
-    DiscoveryOptionsView, DoctorOptionsView, DoctorReportView, ExtraRuntime, FailureStage,
-    ModelCatalogView, ModelView, ProfileBindingView, ProviderKind, ProviderView, RefusalCode,
-    RuntimeStatus, RuntimeSummaryView, Session, SessionProfileView,
+    DiscoveryOptionsView, DoctorOptionsView, DoctorReportView, ExtraRuntime, ModelCatalogView,
+    ModelView, ProfileBindingView, ProviderKind, ProviderView, RuntimeStatus, RuntimeSummaryView,
+    Session, SessionProfileView,
 };
+#[cfg(all(unix, feature = "acp"))]
+use agents_hub_nshm::{FailureStage, RefusalCode};
 use async_trait::async_trait;
 use nsh_core::element::Instance;
 
