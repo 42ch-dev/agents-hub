@@ -272,6 +272,12 @@ jobs:
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: nextest@0.9.152
+      - name: Set up Node.js
+        if: matrix.leg == 'shard-1'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
       # Build the workspace binaries under the compile budget before nextest's
       # process-per-test execution, so a cold compile cannot consume its wall.
       # The explicit feature groups enable driver tests without loopback's
@@ -335,6 +341,16 @@ jobs:
         run: |
           set -euo pipefail
           bash tooling/ci/test-supervisor.sh cargo test --locked -p agents-hub-conformance --no-default-features --test conformance
+      # The stdio clients exercise the standalone CLI binary end to end over
+      # Node.js and Python 3 stdlib against the deterministic mock ACP server.
+      - name: Node and Python stdio smoke
+        if: always() && !cancelled() && steps.build-tests.outcome == 'success' && matrix.leg == 'shard-1'
+        env:
+          AGENTS_HUB_BIN: ${{ github.workspace }}/target/debug/agents-hub
+        run: |
+          set -euo pipefail
+          cargo build --locked -p agents-hub-cli
+          bash examples/stdio-clients/smoke.sh
 
       # Runs after a failure or cancellation, when the supervisor's diagnostics
       # directory holds the useful evidence. `runner.temp` is RUNNER_TEMP, the
@@ -560,6 +576,10 @@ jobs:
             manifest: crates/agents-hub-nshm/Cargo.toml
             label: all-drivers
             args: "--features all-drivers"
+          - crate: agents-hub-cli
+            manifest: crates/agents-hub-cli/Cargo.toml
+            label: default
+            args: ""
     env:
       CRATE: ${{ matrix.crate }}
     steps:

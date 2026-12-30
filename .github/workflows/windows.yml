@@ -34,6 +34,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - run: cargo clippy --locked -p agents-hub --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked -p agents-hub-cli --all-targets -- -D warnings
       - run: cargo check --locked -p agents-hub-nshm --all-targets --all-features
       # Integration targets that are `#![cfg(unix)]` (acp_agent,
       # acp_handshake_probes, handles and discovery) build as empty test
@@ -51,3 +52,4 @@ jobs:
       # checks; real-binary runs stay Unix-only.
       - run: cargo test --locked -p agents-hub-conformance
       - run: cargo test --locked -p agents-hub-nshm --all-features --tests
+      - run: cargo test --locked -p agents-hub-cli
