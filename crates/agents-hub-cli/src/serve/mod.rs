@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agents_hub::{
     AcpAgentSpec, AgentsHub, ClientInfo, DiscoveryOptions, DoctorOptions, FailureStage, ProbeEnv,
@@ -268,6 +269,7 @@ impl Server {
     }
 
     async fn hub_close_all(&self) -> Result<Value, RpcError> {
+        self.flush_all_session_frames().await;
         self.approvals.fail_all();
         let proof = self.hub.close_all().await?;
         self.sessions
@@ -278,6 +280,7 @@ impl Server {
     }
 
     async fn shutdown(&self) -> Result<(), CliError> {
+        self.flush_all_session_frames().await;
         self.out.suppress();
         self.approvals.fail_all();
         let result = self.hub.close_all().await;
@@ -340,6 +343,8 @@ pub async fn run() -> Result<(), CliError> {
         }
     });
     let mut tasks = JoinSet::new();
+    let mut reap = tokio::time::interval(Duration::from_millis(250));
+    reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let shutdown = wait_for_shutdown();
     tokio::pin!(shutdown);
     loop {
@@ -363,12 +368,14 @@ pub async fn run() -> Result<(), CliError> {
                     }
                 }
             }
+            _ = reap.tick() => {}
         }
+        // Reap completed RPC tasks so a long-lived daemon stays bounded by concurrency.
+        while tasks.try_join_next().is_some() {}
     }
-    // Stop normal traffic, cancel in-flight RPCs (dropping any pending open_session
-    // also drops its process tree), then close tracked sessions and emit hub/closed.
-    server.out.suppress();
-    server.approvals.fail_all();
+    // Cancel in-flight RPCs (dropping any pending open_session also drops its
+    // process tree), then flush pending redaction carry, close tracked sessions
+    // and emit hub/closed.
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     server.shutdown().await

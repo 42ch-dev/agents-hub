@@ -75,8 +75,9 @@ try {
   const closed = await call("session/close", { session: frameSession });
   const reclaim = closed.reclaim;
   if (reclaim?.class !== "reclaimed") fail(`unclean reclaim: ${JSON.stringify(reclaim)}`);
+  const closedProc = new Promise((resolve) => proc.once("close", resolve));
   proc.stdin.end();
-  const code = await new Promise((resolve) => proc.once("exit", resolve));
+  const code = await closedProc;
   if (code !== 0) fail(`agents-hub serve exited with ${code}`);
   if (closedReclaim?.class !== "reclaimed") {
     fail(`unclean shutdown reclaim: ${JSON.stringify(closedReclaim)}`);

@@ -18,7 +18,7 @@ use crate::approval::InteractiveApprovalHandler;
 use crate::args::RunArgs;
 use crate::error::{self, CliError};
 use crate::json;
-use crate::redact::{redact_json, redact_text};
+use crate::redact::{RedactStream, redact_json, redact_text};
 
 /// Maximum wait for a cancelled turn to settle before reclaiming.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
@@ -333,6 +333,8 @@ async fn cancel_with_grace(
 struct Renderer {
     json: bool,
     text_open: bool,
+    text: RedactStream,
+    thought: RedactStream,
 }
 
 impl Renderer {
@@ -340,23 +342,68 @@ impl Renderer {
         Self {
             json,
             text_open: false,
+            text: RedactStream::new(),
+            thought: RedactStream::new(),
         }
     }
 
     fn frame(&mut self, frame: TurnFrame) -> Result<(), CliError> {
         if self.json {
             let mut value = serde_json::to_value(&frame).map_err(|_| CliError::Output)?;
+            let kind = value
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            match kind.as_str() {
+                "text" => {
+                    let delta = value["delta"].as_str().unwrap_or_default().to_owned();
+                    let flushed = self.text.push(&delta);
+                    if flushed.is_empty() {
+                        return Ok(());
+                    }
+                    value["delta"] = Value::String(flushed);
+                }
+                "thought" => {
+                    let delta = value["delta"].as_str().unwrap_or_default().to_owned();
+                    let flushed = self.thought.push(&delta);
+                    if flushed.is_empty() {
+                        return Ok(());
+                    }
+                    value["delta"] = Value::String(flushed);
+                }
+                _ => self.flush_streams()?,
+            }
             if let Value::Object(map) = &mut value {
                 map.insert("type".to_owned(), Value::String("frame".to_owned()));
             }
             return self.write_json(&value);
         }
         match frame {
-            TurnFrame::Text { delta } => self.write_text(&redact_text(&delta)),
+            TurnFrame::Text { delta } => {
+                let flushed = self.text.push(&delta);
+                if flushed.is_empty() {
+                    Ok(())
+                } else {
+                    self.write_text(&flushed)
+                }
+            }
             TurnFrame::Thought { delta } => {
-                eprintln!("[thought] {}", redact_text(&delta));
+                let flushed = self.thought.push(&delta);
+                if !flushed.is_empty() {
+                    eprintln!("[thought] {flushed}");
+                }
                 Ok(())
             }
+            other => {
+                self.flush_streams()?;
+                self.human_frame(other)
+            }
+        }
+    }
+
+    fn human_frame(&mut self, frame: TurnFrame) -> Result<(), CliError> {
+        match frame {
             TurnFrame::ToolCall { id, name, .. } => {
                 eprintln!("[tool] {} id={}", redact_text(&name), redact_text(&id));
                 Ok(())
@@ -411,6 +458,27 @@ impl Renderer {
         }
     }
 
+    fn flush_streams(&mut self) -> Result<(), CliError> {
+        let text = self.text.finish();
+        let thought = self.thought.finish();
+        if self.json {
+            if !text.is_empty() {
+                self.write_json(&json!({"type": "frame", "kind": "text", "delta": text}))?;
+            }
+            if !thought.is_empty() {
+                self.write_json(&json!({"type": "frame", "kind": "thought", "delta": thought}))?;
+            }
+        } else {
+            if !text.is_empty() {
+                self.write_text(&text)?;
+            }
+            if !thought.is_empty() {
+                eprintln!("[thought] {thought}");
+            }
+        }
+        Ok(())
+    }
+
     fn write_text(&mut self, delta: &str) -> Result<(), CliError> {
         json::write_fragment(delta)?;
         if !delta.is_empty() {
@@ -420,6 +488,7 @@ impl Renderer {
     }
 
     fn finish_text(&mut self) -> Result<(), CliError> {
+        self.flush_streams()?;
         if self.text_open && !self.json {
             self.text_open = false;
             json::write_line("")?;
@@ -428,6 +497,7 @@ impl Renderer {
     }
 
     fn outcome(&mut self, outcome: &TurnOutcome) -> Result<(), CliError> {
+        self.flush_streams()?;
         if self.json {
             self.write_json(&json!({
                 "type": "outcome",
@@ -442,6 +512,7 @@ impl Renderer {
     }
 
     fn cancelled_outcome(&mut self, usage: Option<agents_hub::Usage>) -> Result<(), CliError> {
+        self.flush_streams()?;
         if self.json {
             self.write_json(&json!({
                 "type": "outcome",
@@ -456,6 +527,7 @@ impl Renderer {
     }
 
     fn error_outcome(&mut self, error: &Refused) -> Result<(), CliError> {
+        self.flush_streams()?;
         if self.json {
             self.write_json(&json!({
                 "type": "outcome",
@@ -468,6 +540,7 @@ impl Renderer {
     }
 
     fn reclaim(&mut self, proof: &ReclaimProof) -> Result<(), CliError> {
+        self.flush_streams()?;
         if self.json {
             return self.write_json(&reclaim_value(proof));
         }

@@ -1191,6 +1191,105 @@ fn serve_redacts_paths_secrets_and_env_values() {
 }
 
 #[test]
+fn serve_redacts_split_canaries_across_frames() {
+    let path = canary_path();
+    let token = canary_token();
+    let split_path = ["", "Users", "alice-other", ".ssh", "id_rsa"].join("/");
+    let thought_path = ["", "Users", "thought-victim", ".ssh", "id_rsa"].join("/");
+    let canaries = [
+        path.as_str(),
+        split_path.as_str(),
+        thought_path.as_str(),
+        token.as_str(),
+        CANARY_ENV_VALUE,
+    ];
+    let mut serve = Serve::spawn(&[("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE)]);
+    let runtime = serve.register_mock("mock-split", Some("split-leak"));
+    let session_id = serve.open_mock_session(&runtime, json!({}));
+    let turn = serve.call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "split"}),
+    );
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    let raw = serve.raw_stdout();
+    for canary in canaries {
+        assert!(
+            !raw.contains(canary),
+            "serve stdout leaked split canary {canary}: {raw}"
+        );
+    }
+    let frames = serve.frames(&session_id);
+    let text: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "text")
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    let thought: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "thought")
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    assert!(text.contains("split-ok"), "text: {text}");
+    assert!(text.contains("visible-text"), "text: {text}");
+    assert!(text.contains("<path>"), "text: {text}");
+    assert!(text.contains("<redacted>"), "text: {text}");
+    assert!(thought.contains("<path>"), "thought: {thought}");
+    assert!(thought.contains("<redacted>"), "thought: {thought}");
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    let remaining = serde_json::to_string(&messages).expect("serialize messages");
+    for canary in canaries {
+        assert!(
+            !remaining.contains(canary),
+            "serve remaining leaked split canary {canary}: {remaining}"
+        );
+    }
+}
+
+#[test]
+fn serve_cancel_fails_pending_approval_promptly() {
+    let mut serve = Serve::spawn(&[]);
+    let runtime = serve.register_mock("mock-cancel-approval", Some("permission-stuck"));
+    let session_id = serve.open_mock_session(
+        &runtime,
+        json!({"permission": "interactive", "approvalTimeoutMs": 300_000}),
+    );
+    let turn_id = serve.start_call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "Use the tool"}),
+    );
+    let approval = serve.wait_for(Duration::from_secs(10), |message| {
+        message.get("method") == Some(&json!("session/approval_request"))
+    });
+    assert_eq!(approval["params"]["sessionId"], session_id);
+    let started = Instant::now();
+    let cancel = serve.call("session/cancel", json!({"session": session_id}));
+    assert_eq!(cancel["result"], json!({}));
+    let turn = serve.wait_response(&turn_id, Duration::from_secs(5));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "pending approval outlived session/cancel: {turn}"
+    );
+    assert!(
+        turn.get("result").is_some() || turn.get("error").is_some(),
+        "turn did not settle: {turn}"
+    );
+    let frames = serve.frames(&session_id);
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| frame["kind"] == "text" && frame["delta"] == "approved"),
+        "approval failed open: {frames:?}"
+    );
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+}
+
+#[test]
 fn serve_maps_errors_and_sanitizes_refusals() {
     let fixture = mock_acp();
     let mut serve = Serve::spawn(&[]);

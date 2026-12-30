@@ -298,8 +298,9 @@ Turn failures return `-32000` with sanitized refusal data.
   `session/currentModel` returns a `ModelView` or `null`.
 - `session/steer` forwards a mid-turn prompt and returns `{}`; drivers without
   steering return `-32000` `UNSUPPORTED`.
-- `session/cancel` requests cooperative cancellation and returns `{}`. It is
-  processed while a turn is still running.
+- `session/cancel` fails any pending approvals for the session, requests
+  cooperative cancellation, and returns `{}`. It is processed while a turn is
+  still running.
 - `session/close` fails any pending approvals for the session, closes it,
   removes it from the session table, and returns `{reclaim: ReclaimView}`.
   Calling a session method after close or with an unknown id returns `-32602`
@@ -426,7 +427,11 @@ non-agentic turn fields `instructions`, `outputSchema`, and `consent` with
   `protocolCode`, and `promptDispatched`.
 - **Redaction layer.** `run` (human and `--json`) and every `serve` stdout
   payload (including `session/frame`, `session/approval_request`, errors, and
-  `hub/closed`) pass through one redactor. It replaces the process `HOME`
+  `hub/closed`) pass through one redactor. Streamed text and thought deltas
+  keep a bounded per-stream carry buffer so a path, secret, or sensitive env
+  value split across deltas is redacted before it is written; pending carry is
+  flushed at turn end, before non-text frames, on session close, and on
+  shutdown. It replaces the process `HOME`
   prefix with `<home>`, host and temp paths (`/Users`, `/home`, `/private`,
   `/tmp`, `/var/folders`, `/var/tmp`, `C:\Users`, plus `TMPDIR`/`TEMP`/`TMP`)
   with `<path>`, and values of environment variables whose uppercased key
@@ -436,8 +441,8 @@ non-agentic turn fields `instructions`, `outputSchema`, and `consent` with
   `Bearer ...`, PEM private-key blocks) with `<redacted>`. JSON string values,
   object keys, and numeric scalars are redacted by the same pass.
 - `run --permission interactive` and `serve` with `permission: "interactive"`
-  fail closed on timeout, error, EOF, and shutdown, and never allow a request
-  without a valid client decision.
+  fail closed on timeout, error, EOF, cancel, turn end, and shutdown, and never
+  allow a request without a valid client decision.
 - The kernel handles zero provider credentials. Driver children inherit the
   caller process environment unchanged; hosts authenticate from their own
   stored login or inherited environment.

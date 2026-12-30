@@ -31,6 +31,17 @@ const PATH_PREFIXES: [&str; 7] = [
 
 const TEMP_ENV_KEYS: [&str; 3] = ["TMPDIR", "TEMP", "TMP"];
 
+const SECRET_PREFIXES: [&str; 12] = [
+    "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-",
+    "AKIA",
+];
+
+const BEARER_PREFIX: &str = "Bearer";
+const PEM_BEGIN: &str = "-----BEGIN ";
+
+/// Upper bound on the suffix held back between streamed deltas.
+const MAX_CARRY_CHARS: usize = 256;
+
 /// Replaces the process HOME prefix, sensitive env values, host paths and secret patterns.
 #[must_use]
 pub fn redact_text(input: &str) -> String {
@@ -40,6 +51,136 @@ pub fn redact_text(input: &str) -> String {
 /// Recursively redacts JSON string values, object keys, and sensitive numbers.
 pub fn redact_json(value: &mut Value) {
     Redactor::new().json(value);
+}
+
+/// Cross-frame redaction for streamed text and thought deltas.
+///
+/// A delta may split a path, secret or sensitive env value across frames, so
+/// each push holds back the longest suffix that could still extend into a
+/// protected token, redacts only the safe prefix, and returns that prefix.
+/// Call [`Self::finish`] at turn end or before emitting a non-text frame.
+pub struct RedactStream {
+    redactor: Redactor,
+    carry: String,
+}
+
+impl RedactStream {
+    /// Creates a stream redactor bound to the current process environment.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            redactor: Redactor::new(),
+            carry: String::new(),
+        }
+    }
+
+    /// Redacts `delta` together with any held suffix and returns the safe prefix.
+    pub fn push(&mut self, delta: &str) -> String {
+        if delta.is_empty() && self.carry.is_empty() {
+            return String::new();
+        }
+        let mut combined = std::mem::take(&mut self.carry);
+        combined.push_str(delta);
+        let hold = self.hold_len(&combined);
+        if hold > MAX_CARRY_CHARS {
+            // shortcut: token longer than the carry cap flushes without tail continuation, raise the cap if longer streams need continuity
+            return self.redactor.text(&combined);
+        }
+        let cut = combined.len() - hold;
+        self.carry = combined[cut..].to_owned();
+        if cut == 0 {
+            return String::new();
+        }
+        self.redactor.text(&combined[..cut])
+    }
+
+    /// Flushes the held suffix as redacted text and empties the carry buffer.
+    pub fn finish(&mut self) -> String {
+        let carry = std::mem::take(&mut self.carry);
+        self.redactor.text(&carry)
+    }
+
+    fn hold_len(&self, input: &str) -> usize {
+        for (pos, _) in input.char_indices() {
+            let rest = &input[pos..];
+            let boundary = input[..pos].chars().next_back().is_none_or(is_boundary);
+            let env_prefix = self
+                .redactor
+                .env_values
+                .iter()
+                .any(|value| value.starts_with(rest));
+            // A single mid-word character matching the first character of an env
+            // value would stall ordinary streaming text; two or more still catch splits.
+            if env_prefix && (boundary || rest.chars().nth(1).is_some()) {
+                return input.len() - pos;
+            }
+            if !boundary {
+                continue;
+            }
+            if self.literal_prefix(rest) || self.pattern_open(input, pos, rest) {
+                return input.len() - pos;
+            }
+        }
+        0
+    }
+
+    fn literal_prefix(&self, rest: &str) -> bool {
+        let home = self.redactor.home.trim_end_matches(['/', '\\']);
+        (home.len() > 1 && home.starts_with(rest))
+            || self
+                .redactor
+                .path_roots
+                .iter()
+                .any(|root| root.starts_with(rest))
+            || SECRET_PREFIXES
+                .iter()
+                .any(|prefix| prefix.starts_with(rest))
+            || BEARER_PREFIX.starts_with(rest)
+            || PEM_BEGIN.starts_with(rest)
+    }
+
+    fn pattern_open(&self, input: &str, pos: usize, rest: &str) -> bool {
+        for root in &self.redactor.path_roots {
+            if let Some(after) = rest.strip_prefix(root.as_str())
+                && after.starts_with(['/', '\\'])
+                && !after.chars().any(is_path_delimiter)
+            {
+                return true;
+            }
+        }
+        if let Some(tail) = rest.strip_prefix("sk-")
+            && tail.bytes().all(is_key_char)
+        {
+            return true;
+        }
+        for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+            if let Some(tail) = rest.strip_prefix(prefix)
+                && tail.bytes().all(is_ascii_alnum)
+            {
+                return true;
+            }
+        }
+        for prefix in ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"] {
+            if let Some(tail) = rest.strip_prefix(prefix)
+                && tail.bytes().all(is_slack_char)
+            {
+                return true;
+            }
+        }
+        if let Some(tail) = rest.strip_prefix("AKIA")
+            && tail.bytes().all(is_akia_char)
+        {
+            return true;
+        }
+        if let Some(tail) = rest.strip_prefix(BEARER_PREFIX) {
+            let trimmed = tail.trim_start_matches(char::is_whitespace);
+            let had_space = trimmed.len() != tail.len();
+            if (had_space || tail.is_empty()) && trimmed.bytes().all(is_bearer_char) {
+                return true;
+            }
+        }
+        rest.starts_with(PEM_BEGIN) && pem_end(input, pos).is_none_or(|end| end == input.len())
+    }
 }
 
 struct Redactor {
@@ -227,12 +368,7 @@ fn path_end(input: &str, index: usize, roots: &[String]) -> Option<usize> {
     let mut end = root_end;
     while end < input.len() {
         let ch = input[end..].chars().next()?;
-        if ch.is_whitespace()
-            || matches!(
-                ch,
-                '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '<' | '`' | '&' | '?' | '#' | '|'
-            )
-        {
+        if is_path_delimiter(ch) {
             break;
         }
         end += ch.len_utf8();
@@ -241,6 +377,14 @@ fn path_end(input: &str, index: usize, roots: &[String]) -> Option<usize> {
         end -= 1;
     }
     (end > index).then_some(end)
+}
+
+fn is_path_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '<' | '`' | '&' | '?' | '#' | '|'
+        )
 }
 
 fn secret_end(input: &str, index: usize) -> Option<usize> {
@@ -306,12 +450,11 @@ fn token_after(
 
 fn pem_end(input: &str, index: usize) -> Option<usize> {
     let rest = input.get(index..)?;
-    const BEGIN: &str = "-----BEGIN ";
     const KEY: &str = "PRIVATE KEY-----";
-    if !rest.starts_with(BEGIN) {
+    if !rest.starts_with(PEM_BEGIN) {
         return None;
     }
-    let after_begin = index + BEGIN.len();
+    let after_begin = index + PEM_BEGIN.len();
     let marker = input.get(after_begin..)?.find(KEY)?;
     let header_end = after_begin + marker + KEY.len();
     if marker > 0 && input[after_begin..after_begin + marker].contains(['\n', '\r']) {
@@ -559,6 +702,39 @@ mod tests {
         assert_eq!(value["array"][1], "str");
         assert_eq!(value["array"][2], Value::Bool(false));
         assert_eq!(value["array"][3], Value::Null);
+    }
+
+    #[test]
+    fn stream_redacts_patterns_split_across_deltas() {
+        let mut stream = RedactStream {
+            redactor: redactor(),
+            carry: String::new(),
+        };
+        let path = host_path();
+        let token = secret_token();
+        let env = "env-leak-canary-123456";
+        let mut out = String::new();
+        out.push_str(&stream.push("see /Us"));
+        out.push_str(&stream.push(&format!("{} ", &path[3..])));
+        out.push_str(&stream.push("sk-"));
+        out.push_str(&stream.push(&format!("{} ", &token[3..])));
+        out.push_str(&stream.push("env-leak"));
+        out.push_str(&stream.push("-canary-123456 "));
+        out.push_str(&stream.push("done"));
+        assert_eq!(out, "see <path> <redacted> <redacted> done");
+        assert!(!out.contains(&path), "{out}");
+        assert!(!out.contains(&token), "{out}");
+        assert!(!out.contains(env), "{out}");
+
+        let mut held = RedactStream {
+            redactor: redactor(),
+            carry: String::new(),
+        };
+        assert!(held.push("/Us").is_empty());
+        assert!(held.push(&path[3..]).is_empty());
+        assert_eq!(held.finish(), "<path>");
+        assert!(held.finish().is_empty());
+        assert_eq!(held.push("plain"), "plain");
     }
 
     #[test]

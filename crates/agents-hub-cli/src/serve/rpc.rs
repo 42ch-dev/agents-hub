@@ -410,6 +410,38 @@ pub fn optional_string_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<St
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn fail_session_removes_pending_approvals_and_closes_waiters() {
+        let channel = ApprovalChannel::new(Out::new());
+        let (sender, mut receiver) = oneshot::channel();
+        let (other_sender, mut other_receiver) = oneshot::channel();
+        {
+            let mut pending = channel.pending.lock().expect("pending lock");
+            pending.insert(
+                "approval-1".to_owned(),
+                PendingApproval {
+                    session_id: "sess-1".to_owned(),
+                    sender,
+                },
+            );
+            pending.insert(
+                "approval-2".to_owned(),
+                PendingApproval {
+                    session_id: "sess-2".to_owned(),
+                    sender: other_sender,
+                },
+            );
+        }
+        channel.fail_session("sess-1");
+        assert!(matches!(receiver.try_recv(), Ok(ApprovalReply::Closed)));
+        {
+            let pending = channel.pending.lock().expect("pending lock");
+            assert!(!pending.contains_key("approval-1"));
+            assert!(pending.contains_key("approval-2"));
+        }
+        assert!(other_receiver.try_recv().is_err());
+    }
+
     #[test]
     fn parses_kernel_and_nshm_approval_decisions() {
         for (value, expected) in [

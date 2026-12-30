@@ -3,13 +3,14 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, ContentBlock, ModelSelection,
-    PermissionMode, Refusal, Refused, Session, SessionOptions, SessionProfile, TurnRequest,
+    PermissionMode, Refusal, Refused, Session, SessionOptions, SessionProfile, TurnFrame,
+    TurnRequest,
 };
 use serde_json::{Map, Value, json};
 
@@ -18,15 +19,71 @@ use super::rpc::{
     ApprovalChannel, RpcError, optional_str, optional_u64, params_object, required_str,
 };
 use super::views::{capability_view, model_view, reclaim_view};
+use crate::redact::RedactStream;
 
 /// Default wait for a client approval response.
 const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 300_000;
+
+/// Streamed text/thought carry buffers for one session.
+struct FrameStreams {
+    text: RedactStream,
+    thought: RedactStream,
+}
+
+impl FrameStreams {
+    fn new() -> Self {
+        Self {
+            text: RedactStream::new(),
+            thought: RedactStream::new(),
+        }
+    }
+
+    fn accept(&mut self, frame: TurnFrame) -> Vec<TurnFrame> {
+        match frame {
+            TurnFrame::Text { delta } => {
+                let delta = self.text.push(&delta);
+                if delta.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![TurnFrame::Text { delta }]
+                }
+            }
+            TurnFrame::Thought { delta } => {
+                let delta = self.thought.push(&delta);
+                if delta.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![TurnFrame::Thought { delta }]
+                }
+            }
+            other => {
+                let mut frames = self.take_frames();
+                frames.push(other);
+                frames
+            }
+        }
+    }
+
+    fn take_frames(&mut self) -> Vec<TurnFrame> {
+        let mut frames = Vec::new();
+        let text = self.text.finish();
+        if !text.is_empty() {
+            frames.push(TurnFrame::Text { delta: text });
+        }
+        let thought = self.thought.finish();
+        if !thought.is_empty() {
+            frames.push(TurnFrame::Thought { delta: thought });
+        }
+        frames
+    }
+}
 
 /// One open session owned by the server.
 pub struct SessionEntry {
     pub(crate) session: Arc<dyn Session>,
     pub(crate) profile: SessionProfile,
     pub(crate) busy: AtomicBool,
+    frames: Mutex<FrameStreams>,
 }
 
 /// Approval handler that brokers decisions over `session/approval_request`.
@@ -64,11 +121,17 @@ impl ApprovalHandler for ServeApprovalHandler {
     }
 }
 
-struct BusyGuard<'a>(&'a AtomicBool);
+struct BusyGuard<'a> {
+    busy: &'a AtomicBool,
+    approvals: Arc<ApprovalChannel>,
+    session_id: String,
+}
 
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        // A turn that errors or is abandoned must not leave approval waiters pending.
+        self.approvals.fail_session(&self.session_id);
+        self.busy.store(false, Ordering::Release);
     }
 }
 
@@ -209,6 +272,7 @@ impl Server {
             session,
             profile,
             busy: AtomicBool::new(false),
+            frames: Mutex::new(FrameStreams::new()),
         });
         self.sessions
             .lock()
@@ -273,20 +337,31 @@ impl Server {
                 "session already has an active turn",
             ));
         }
-        let _busy = BusyGuard(&entry.busy);
+        let _busy = BusyGuard {
+            busy: &entry.busy,
+            approvals: Arc::clone(&self.approvals),
+            session_id: session_id.clone(),
+        };
         let mut stream = Arc::clone(&entry.session).turn_stream(request);
         let mut stream_error = None;
+        let mut send_failed = false;
         loop {
             match stream.next_frame().await {
                 Ok(Some(frame)) => {
-                    let frame = serde_json::to_value(&frame).map_err(|_| RpcError::Internal)?;
-                    self.out
-                        .send_notification(
-                            "session/frame",
-                            json!({"sessionId": session_id, "frame": frame}),
-                        )
-                        .await
-                        .map_err(|_| RpcError::Internal)?;
+                    let frames = entry
+                        .frames
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .accept(frame);
+                    for frame in frames {
+                        if self.send_frame(&session_id, frame).await.is_err() {
+                            send_failed = true;
+                            break;
+                        }
+                    }
+                    if send_failed {
+                        break;
+                    }
                 }
                 Ok(None) => break,
                 Err(error) => {
@@ -294,6 +369,10 @@ impl Server {
                     break;
                 }
             }
+        }
+        let _ = self.flush_session_frames(&session_id, &entry).await;
+        if send_failed {
+            return Err(RpcError::Internal);
         }
         let outcome = match stream_error {
             Some(error) => return Err(RpcError::Refusal(error)),
@@ -316,7 +395,9 @@ impl Server {
 
     pub(crate) async fn session_cancel(&self, params: &Value) -> Result<Value, RpcError> {
         let obj = params_object(params)?;
+        let session_id = required_str(obj, "session")?;
         let entry = self.session_entry(obj)?;
+        self.approvals.fail_session(session_id);
         entry.session.cancel().await?;
         Ok(json!({}))
     }
@@ -365,6 +446,7 @@ impl Server {
         let obj = params_object(params)?;
         let session_id = required_str(obj, "session")?;
         let entry = self.session_entry(obj)?;
+        let _ = self.flush_session_frames(session_id, &entry).await;
         self.approvals.fail_session(session_id);
         let proof = entry.session.close().await?;
         self.sessions
@@ -382,5 +464,45 @@ impl Server {
             .get(session_id)
             .cloned()
             .ok_or(RpcError::InvalidParams("unknown session"))
+    }
+
+    async fn send_frame(&self, session_id: &str, frame: TurnFrame) -> Result<(), RpcError> {
+        let frame = serde_json::to_value(&frame).map_err(|_| RpcError::Internal)?;
+        self.out
+            .send_notification(
+                "session/frame",
+                json!({"sessionId": session_id, "frame": frame}),
+            )
+            .await
+            .map_err(|_| RpcError::Internal)
+    }
+
+    async fn flush_session_frames(
+        &self,
+        session_id: &str,
+        entry: &SessionEntry,
+    ) -> Result<(), RpcError> {
+        let frames = entry
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_frames();
+        for frame in frames {
+            self.send_frame(session_id, frame).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn flush_all_session_frames(&self) {
+        let entries: Vec<(String, Arc<SessionEntry>)> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(id, entry)| (id.clone(), Arc::clone(entry)))
+            .collect();
+        for (session_id, entry) in &entries {
+            let _ = self.flush_session_frames(session_id, entry).await;
+        }
     }
 }

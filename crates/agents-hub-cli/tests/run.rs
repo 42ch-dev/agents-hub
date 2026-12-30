@@ -544,6 +544,73 @@ fn run_redacts_short_env_values_and_temp_paths() {
 
 #[cfg(unix)]
 #[test]
+fn run_redacts_split_canaries_across_streamed_deltas() {
+    let fixture = mock_acp();
+    let path = canary_path();
+    let token = canary_token();
+    let split_path = ["", "Users", "alice-other", ".ssh", "id_rsa"].join("/");
+    let thought_path = ["", "Users", "thought-victim", ".ssh", "id_rsa"].join("/");
+    let env = [("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE)];
+    let canaries = [
+        path.as_str(),
+        split_path.as_str(),
+        thought_path.as_str(),
+        token.as_str(),
+        CANARY_ENV_VALUE,
+    ];
+    for extra in [Vec::<&str>::new(), vec!["--json"]] {
+        let mut args = vec!["run"];
+        args.extend(extra);
+        args.extend(["--acp", fixture.as_str(), "--acp-arg", "split-leak", "leak"]);
+        let output = run_with_env(&args, &env);
+        assert!(
+            output.status.success(),
+            "args {args:?} stderr: {}",
+            stderr(&output)
+        );
+        let out = stdout(&output);
+        let err = stderr(&output);
+        for (label, text) in [("stdout", out.as_str()), ("stderr", err.as_str())] {
+            for canary in canaries {
+                assert!(
+                    !text.contains(canary),
+                    "{label} leaked split canary {canary}: {text}"
+                );
+            }
+        }
+        assert!(out.contains("split-ok"), "stdout: {out}");
+        assert!(
+            out.contains("visible-text"),
+            "stdout missing trailing text: {out}"
+        );
+        assert!(out.contains("<path>"), "stdout: {out}");
+        assert!(out.contains("<redacted>"), "stdout: {out}");
+        if args.contains(&"--json") {
+            let events: Vec<serde_json::Value> = out
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("NDJSON event"))
+                .collect();
+            let text: String = events
+                .iter()
+                .filter(|event| event["type"] == "frame" && event["kind"] == "text")
+                .filter_map(|event| event["delta"].as_str())
+                .collect();
+            let thought: String = events
+                .iter()
+                .filter(|event| event["type"] == "frame" && event["kind"] == "thought")
+                .filter_map(|event| event["delta"].as_str())
+                .collect();
+            assert!(text.contains("split-ok"), "text: {text}");
+            assert!(text.contains("<path>"), "text: {text}");
+            assert!(text.contains("<redacted>"), "text: {text}");
+            assert!(thought.contains("<path>"), "thought: {thought}");
+            assert!(thought.contains("<redacted>"), "thought: {thought}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn run_sigint_during_slow_open_session_reclaims_and_exits_130() {
     use std::process::Stdio;
     use std::time::{Duration, Instant};

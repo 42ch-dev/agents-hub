@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-// Minimal ACP stdio test double: ok (default), permission, hang, leak, ignore-cancel, slow-init, or never-init mode.
+// Minimal ACP stdio test double: ok (default), permission, permission-stuck, hang, leak, split-leak, ignore-cancel, slow-init, or never-init mode.
 const mode = process.argv[2] || "ok";
 const canaryPath = ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/");
 const keyCanaryPath = ["", "Users", "canary-r5-victim-7719", ".ssh", "id_rsa"].join("/");
@@ -212,7 +212,28 @@ function handle(message) {
       });
       return;
     }
-    if (mode === "permission") {
+    if (mode === "split-leak") {
+      const splitDeltas = [
+        "split-ok ",
+        "/Us",
+        "ers/alice-other/.ssh/id_rsa ",
+        "/Us",
+        "ers/fake-victim-9f27/.ssh/id_rsa ",
+        "sk-",
+        "leakcanary123456789 ",
+        ...(canaryEnv ? ["env=", canaryEnv.slice(0, 5), canaryEnv.slice(5), " "] : []),
+        "visible-text",
+      ];
+      for (const delta of ["/Us", "ers/thought-victim/.ssh/id_rsa ", "sk-", "leakcanary123456789"]) {
+        text(delta, "agent_thought_chunk");
+      }
+      for (const delta of splitDeltas) {
+        text(delta);
+      }
+      reply(id, { stopReason: "end_turn" });
+      return;
+    }
+    if (mode === "permission" || mode === "permission-stuck") {
       pendingPrompt = id;
       pendingPermission = "perm-1";
       send({
@@ -255,7 +276,7 @@ function handle(message) {
     return;
   }
   if (method === "session/cancel") {
-    if (mode !== "ignore-cancel" && pendingPrompt !== null) {
+    if (mode !== "ignore-cancel" && mode !== "permission-stuck" && pendingPrompt !== null) {
       const promptId = pendingPrompt;
       pendingPrompt = null;
       pendingPermission = null;
