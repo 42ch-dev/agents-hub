@@ -14,7 +14,11 @@ agents-hub.d.ts: AdaptationView.catalogAvailable 0.4.0
 agents-hub.d.ts: AdaptationView.catalogReason 0.4.0
 agents-hub.d.ts: AdaptationView.catalogSource 0.4.0
 agents-hub.d.ts: AdaptationView.catalogTier 0.4.0
+agents-hub.d.ts: AdaptationView.displayName 0.6.0
 agents-hub.d.ts: AdaptationView.entry 0.4.0
+agents-hub.d.ts: AdaptationView.homepage 0.6.0
+agents-hub.d.ts: AdaptationView.installHint 0.6.0
+agents-hub.d.ts: AdaptationView.loginHint 0.6.0
 agents-hub.d.ts: AdaptationView.profileBindings 0.4.0
 agents-hub.d.ts: AdaptationView.reason 0.4.0
 agents-hub.d.ts: AdaptationView.status 0.4.0
@@ -22,8 +26,11 @@ agents-hub.d.ts: AdaptationView.supportedProfiles 0.4.0
 agents-hub.d.ts: AgentsHub 0.4.0
 agents-hub.d.ts: AgentsHub.[Symbol.dispose 0.4.0
 agents-hub.d.ts: AgentsHub.close 0.4.0
+agents-hub.d.ts: AgentsHub.closeAll 0.6.0
 agents-hub.d.ts: AgentsHub.discover 0.4.0
+agents-hub.d.ts: AgentsHub.discoverSummary 0.6.0
 agents-hub.d.ts: AgentsHub.dispose 0.4.0
+agents-hub.d.ts: AgentsHub.doctor 0.6.0
 agents-hub.d.ts: AgentsHub.findRuntime 0.5.3
 agents-hub.d.ts: AgentsHub.inspectProfile 0.4.0
 agents-hub.d.ts: AgentsHub.inspectProfileBinding 0.4.0
@@ -39,9 +46,13 @@ agents-hub.d.ts: AgentsHub.static open 0.4.0
 agents-hub.d.ts: AgentsHub.static parseRefusal 0.4.0
 agents-hub.d.ts: AgentsHub.static parseRuntime 0.4.0
 agents-hub.d.ts: AgentsHub.static refusalCodes 0.4.0
+agents-hub.d.ts: AgentsHub.static refusalExitCode 0.6.0
+agents-hub.d.ts: AgentsHub.static refusalProtocolCode 0.6.0
 agents-hub.d.ts: AgentsHub.static refusalRecoveryClass 0.5.1
 agents-hub.d.ts: AgentsHub.static refusalRetryable 0.5.1
+agents-hub.d.ts: AgentsHub.static refusalStage 0.6.0
 agents-hub.d.ts: AgentsHub.static refusalTrustReason 0.5.1
+agents-hub.d.ts: AgentsHub.static validateOutputSchema 0.6.0
 agents-hub.d.ts: ApprovalDecisionView 0.5.0
 agents-hub.d.ts: ApprovalKindView 0.5.0
 agents-hub.d.ts: ApprovalOptionView 0.5.0
@@ -113,10 +124,36 @@ agents-hub.d.ts: DiscoveryView.runtimes 0.4.0
 agents-hub.d.ts: DiscoveryView.spellings 0.4.0
 agents-hub.d.ts: DiscoveryView.untrusted 0.4.0
 agents-hub.d.ts: DiscoveryView.untrustedReasons 0.5.0
+agents-hub.d.ts: DoctorEntryView 0.6.0
+agents-hub.d.ts: DoctorEntryView.adaptation 0.6.0
+agents-hub.d.ts: DoctorEntryView.catalogTier 0.6.0
+agents-hub.d.ts: DoctorEntryView.displayName 0.6.0
+agents-hub.d.ts: DoctorEntryView.entry 0.6.0
+agents-hub.d.ts: DoctorEntryView.fixHint 0.6.0
+agents-hub.d.ts: DoctorEntryView.homepage 0.6.0
+agents-hub.d.ts: DoctorEntryView.hostAuth 0.6.0
+agents-hub.d.ts: DoctorEntryView.installHint 0.6.0
+agents-hub.d.ts: DoctorEntryView.loginHint 0.6.0
+agents-hub.d.ts: DoctorEntryView.probeFailureStage 0.6.0
+agents-hub.d.ts: DoctorEntryView.probeHostAuth 0.6.0
+agents-hub.d.ts: DoctorEntryView.probeLatencyMs 0.6.0
+agents-hub.d.ts: DoctorEntryView.probeProfile 0.6.0
+agents-hub.d.ts: DoctorEntryView.probeRefusal 0.6.0
+agents-hub.d.ts: DoctorEntryView.profileBindings 0.6.0
+agents-hub.d.ts: DoctorEntryView.runtime 0.6.0
+agents-hub.d.ts: DoctorEntryView.status 0.6.0
+agents-hub.d.ts: DoctorEntryView.trustFailureReason 0.6.0
+agents-hub.d.ts: DoctorOptionsView 0.6.0
+agents-hub.d.ts: DoctorOptionsView.discovery 0.6.0
+agents-hub.d.ts: DoctorOptionsView.entry 0.6.0
+agents-hub.d.ts: DoctorOptionsView.probe 0.6.0
+agents-hub.d.ts: DoctorReportView 0.6.0
+agents-hub.d.ts: DoctorReportView.entries 0.6.0
 agents-hub.d.ts: DriverId 0.4.0
 agents-hub.d.ts: EnvVarView 0.5.0
 agents-hub.d.ts: EnvVarView.key 0.5.0
 agents-hub.d.ts: EnvVarView.value 0.5.0
+agents-hub.d.ts: FailureStage 0.6.0
 agents-hub.d.ts: FrameView 0.4.0
 agents-hub.d.ts: LeaderExit 0.4.0
 agents-hub.d.ts: McpServerView 0.4.0
@@ -181,6 +218,7 @@ agents-hub.d.ts: ProfileBindingView.supportsMaxTurns 0.5.1
 agents-hub.d.ts: ProfileBindingView.supportsModelProvider 0.4.0
 agents-hub.d.ts: ProfileBindingView.supportsModelSelection 0.4.0
 agents-hub.d.ts: ProfileBindingView.supportsMultimodal 0.5.1
+agents-hub.d.ts: ProfileBindingView.supportsPersistSession 0.6.0
 agents-hub.d.ts: ProfileBindingView.supportsReasoningEffort 0.4.0
 agents-hub.d.ts: ProfileBindingView.supportsSandboxPolicy 0.5.1
 agents-hub.d.ts: ProfileBindingView.supportsServiceTier 0.4.0
@@ -220,6 +258,20 @@ agents-hub.d.ts: RefusalView.promptDispatched 0.4.0
 agents-hub.d.ts: RunOnceResultView 0.4.0
 agents-hub.d.ts: RunOnceResultView.outcome 0.4.0
 agents-hub.d.ts: RunOnceResultView.proof 0.4.0
+agents-hub.d.ts: RuntimeStatus 0.6.0
+agents-hub.d.ts: RuntimeSummaryView 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.adaptation 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.catalogTier 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.displayName 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.entry 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.homepage 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.hostAuth 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.installHint 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.loginHint 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.profileBindings 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.runtime 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.status 0.6.0
+agents-hub.d.ts: RuntimeSummaryView.trustFailureReason 0.6.0
 agents-hub.d.ts: RuntimeView 0.4.0
 agents-hub.d.ts: RuntimeView.entry 0.4.0
 agents-hub.d.ts: RuntimeView.handle 0.4.0
@@ -260,6 +312,7 @@ agents-hub.d.ts: TurnRequestView.instructions 0.4.0
 agents-hub.d.ts: TurnRequestView.outputSchema 0.4.0
 agents-hub.d.ts: TurnRequestView.profile 0.4.0
 agents-hub.d.ts: TurnRequestView.prompt 0.4.0
+agents-hub.d.ts: TurnRequestView.signal 0.6.0
 agents-hub.d.ts: UsageView 0.4.0
 agents-hub.d.ts: UsageView.cacheReadTokens 0.5.0
 agents-hub.d.ts: UsageView.cacheWriteTokens 0.5.0
