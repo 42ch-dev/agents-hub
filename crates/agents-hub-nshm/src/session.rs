@@ -751,9 +751,13 @@ async fn pump_frames<T>(
                     })
                     .await;
                     let dispatched = match settled {
-                        Ok(Some(Err(error))) => error.prompt_dispatched,
+                        Ok(Some(Err(error))) => {
+                            error.prompt_dispatched || session.prompt_dispatched()
+                        }
                         Ok(Some(Ok(_))) => session.prompt_dispatched(),
-                        _ => false,
+                        _ => cancel_error
+                            .as_ref()
+                            .is_some_and(|error| error.prompt_dispatched),
                     };
                     break Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched));
                 }

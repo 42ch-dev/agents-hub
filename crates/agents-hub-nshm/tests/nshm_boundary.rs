@@ -5564,6 +5564,7 @@ mod reclaim_and_abort_boundary {
         burst_dispatch: AtomicBool,
         cancel_settles_turn: AtomicBool,
         cancel_settles_with_ok: AtomicBool,
+        cancel_refused_dispatched: AtomicBool,
         turn_cancel_requested: Notify,
     }
 
@@ -5702,6 +5703,9 @@ mod reclaim_and_abort_boundary {
 
         async fn cancel(&self) -> Result<(), Refused> {
             self.state.cancels.fetch_add(1, Ordering::SeqCst);
+            if self.state.cancel_refused_dispatched.load(Ordering::SeqCst) {
+                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true));
+            }
             if self.state.cancel_settles_turn.load(Ordering::SeqCst) {
                 self.state.turn_cancel_requested.notify_one();
             }
@@ -6149,6 +6153,61 @@ mod reclaim_and_abort_boundary {
         tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
             .await
             .expect("background turn task settled");
+        assert!(!state.turn_active.load(Ordering::SeqCst));
+        AgentsHub::close(instance).await.expect("close hub");
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reused_session_hung_turn_cancel_timeout_error_reports_dispatched() {
+        let (instance, runtime, _directory, state) = reclaim_hub().await;
+        let session = Instance::new(
+            AgentsHub::open_session(instance.clone(), runtime, agentic_contract())
+                .await
+                .expect("open session"),
+        );
+        state.release_turn.notify_one();
+        Session::turn(
+            session.clone(),
+            TurnRequestView::new("first".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .expect("first turn succeeds");
+        assert!(state.prompt_dispatched.load(Ordering::SeqCst));
+        state.turn_dropped.notified().await;
+        state.turn_entered.notified().await;
+
+        state.gate_dispatch.store(true, Ordering::SeqCst);
+        state.burst_dispatch.store(true, Ordering::SeqCst);
+        state.hang.store(true, Ordering::SeqCst);
+        state
+            .cancel_refused_dispatched
+            .store(true, Ordering::SeqCst);
+        let signal = AbortSignal::default();
+        let request = TurnRequestView::new("second".to_owned()).with_signal(Some(signal.clone()));
+        let abort_state = state.clone();
+        let abort_signal = signal.clone();
+        let aborter = tokio::spawn(async move {
+            abort_state.turn_entered.notified().await;
+            abort_signal.abort();
+        });
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            Session::turn(session.clone(), request, None, None),
+        )
+        .await
+        .expect("hung abort must settle")
+        .expect_err("aborted reused turn must refuse");
+        aborter.await.expect("aborter");
+        assert_eq!(error.code(), Some("CANCELLED"));
+        assert_eq!(prompt_dispatched(&error), Some(true));
+        assert_eq!(state.turns.load(Ordering::SeqCst), 2);
+        assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(2), state.turn_dropped.notified())
+            .await
+            .expect("background turn task aborted");
         assert!(!state.turn_active.load(Ordering::SeqCst));
         AgentsHub::close(instance).await.expect("close hub");
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);
