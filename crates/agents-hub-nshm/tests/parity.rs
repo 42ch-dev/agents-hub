@@ -298,11 +298,18 @@ fn is_scanned_rust_method(name: &str) -> bool {
 fn rust_surface_from_sources(
     lib_source: &str,
     hub_source: &str,
+    ergonomics_source: &str,
     contracts_source: &str,
 ) -> Result<BTreeSet<String>, String> {
     let mut surface = scan_lib_exports(lib_source);
     surface.extend(scan_impl_methods(
         hub_source,
+        "impl AgentsHub {",
+        "AgentsHub::",
+        true,
+    )?);
+    surface.extend(scan_impl_methods(
+        ergonomics_source,
         "impl AgentsHub {",
         "AgentsHub::",
         true,
@@ -320,6 +327,7 @@ fn rust_surface() -> BTreeSet<String> {
     rust_surface_from_sources(
         include_str!("../../agents-hub/src/lib.rs"),
         include_str!("../../agents-hub/src/hub.rs"),
+        include_str!("../../agents-hub/src/ergonomics.rs"),
         include_str!("../../agents-hub/src/contracts.rs"),
     )
     .expect("core Rust surface scan")
@@ -1182,6 +1190,30 @@ const RECLAIM_CLASS_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::ReclaimClass, Unverified, "unverified"),
 ];
 
+const FAILURE_STAGE_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::FailureStage, Discovery, "discovery"),
+    string_member!(agents_hub::FailureStage, Trust, "trust"),
+    string_member!(agents_hub::FailureStage, Spawn, "spawn"),
+    string_member!(agents_hub::FailureStage, Startup, "startup"),
+    string_member!(agents_hub::FailureStage, Initialize, "initialize"),
+    string_member!(agents_hub::FailureStage, SessionNew, "session_new"),
+    string_member!(agents_hub::FailureStage, AuthCheck, "auth_check"),
+    string_member!(agents_hub::FailureStage, PreludeSeal, "prelude_seal"),
+    string_member!(agents_hub::FailureStage, PromptDispatch, "prompt_dispatch"),
+    string_member!(agents_hub::FailureStage, Stream, "stream"),
+    string_member!(agents_hub::FailureStage, Approval, "approval"),
+    string_member!(agents_hub::FailureStage, Cancel, "cancel"),
+    string_member!(agents_hub::FailureStage, Reclaim, "reclaim"),
+    string_member!(agents_hub::FailureStage, Catalog, "catalog"),
+];
+
+const RUNTIME_STATUS_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::RuntimeStatus, Verified, "verified"),
+    string_member!(agents_hub::RuntimeStatus, NotInstalled, "not_installed"),
+    string_member!(agents_hub::RuntimeStatus, ProbeFailed, "probe_failed"),
+    string_member!(agents_hub::RuntimeStatus, Untrusted, "untrusted"),
+];
+
 const PAIRS: &[Pair] = &[
     Pair::dto(
         "RuntimeHandle",
@@ -1313,6 +1345,8 @@ const PAIRS: &[Pair] = &[
     ),
     Pair::string_union("Cleanup", "Cleanup", CLEANUP_MEMBERS),
     Pair::string_union("ReclaimClass", "ReclaimClass", RECLAIM_CLASS_MEMBERS),
+    Pair::string_union("FailureStage", "FailureStage", FAILURE_STAGE_MEMBERS),
+    Pair::string_union("RuntimeStatus", "RuntimeStatus", RUNTIME_STATUS_MEMBERS),
     Pair::method(
         "Refusal::ALL",
         "AgentsHub::refusalCodes",
@@ -1558,6 +1592,30 @@ const PAIRS: &[Pair] = &[
         "AdaptationView",
         &[
             field!(agents_hub::Adaptation, entry, "entry: string"),
+            qualified_field!(
+                agents_hub::manifest::Entry,
+                Entry,
+                display_name,
+                "displayName?: string | null"
+            ),
+            qualified_field!(
+                agents_hub::manifest::Entry,
+                Entry,
+                homepage,
+                "homepage?: string | null"
+            ),
+            qualified_field!(
+                agents_hub::manifest::Entry,
+                Entry,
+                login_hint,
+                "loginHint?: string | null"
+            ),
+            qualified_field!(
+                agents_hub::manifest::Entry,
+                Entry,
+                install_hint,
+                "installHint?: string | null"
+            ),
             field!(agents_hub::Adaptation, status, "status: AdaptationStatus"),
             field!(agents_hub::Adaptation, reason, "reason: AdaptationReason"),
             field!(
@@ -1666,6 +1724,11 @@ const PAIRS: &[Pair] = &[
                 agents_hub::ProfileBindingAdaptation,
                 supports_instructions,
                 "supportsInstructions?: boolean | null"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                supports_persist_session,
+                "supportsPersistSession?: boolean | null"
             ),
             field!(
                 agents_hub::ProfileBindingAdaptation,
@@ -1839,6 +1902,15 @@ const PAIRS: &[Pair] = &[
                 &[
                     method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
                     payload_field!(agents_hub::TurnFrame, Plan, text, "text: string"),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::TurnFrame,
+                Usage,
+                "usage",
+                &[
+                    method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
+                    payload_field!(agents_hub::TurnFrame, Usage, usage, "usage: UsageView"),
                 ]
             ),
         ],
@@ -2258,6 +2330,170 @@ const PAIRS: &[Pair] = &[
         ],
     ),
     Pair::dto(
+        "RuntimeSummary",
+        "RuntimeSummaryView",
+        &[
+            field!(agents_hub::RuntimeSummary, entry, "entry: string"),
+            field!(
+                agents_hub::RuntimeSummary,
+                display_name,
+                "displayName?: string | null"
+            ),
+            field!(
+                agents_hub::RuntimeSummary,
+                homepage,
+                "homepage?: string | null"
+            ),
+            field!(
+                agents_hub::RuntimeSummary,
+                login_hint,
+                "loginHint?: string | null"
+            ),
+            field!(
+                agents_hub::RuntimeSummary,
+                install_hint,
+                "installHint?: string | null"
+            ),
+            field!(agents_hub::RuntimeSummary, status, "status: RuntimeStatus"),
+            field!(
+                agents_hub::RuntimeSummary,
+                runtime,
+                "runtime?: RuntimeView | null"
+            ),
+            field!(
+                agents_hub::RuntimeSummary,
+                trust_failure_reason,
+                "trustFailureReason?: TrustFailureReason | null"
+            ),
+            field!(
+                agents_hub::RuntimeSummary,
+                adaptation,
+                "adaptation: AdaptationView"
+            ),
+            field!(
+                agents_hub::RuntimeSummary,
+                profile_bindings,
+                "profileBindings: (ProfileBindingView)[]"
+            ),
+            field!(
+                agents_hub::RuntimeSummary,
+                host_auth,
+                "hostAuth: HostAuthStatus"
+            ),
+            field!(
+                agents_hub::RuntimeSummary,
+                catalog_tier,
+                "catalogTier: CatalogTier"
+            ),
+        ],
+    ),
+    Pair::dto(
+        "DoctorOptions",
+        "DoctorOptionsView",
+        &[
+            field!(
+                agents_hub::DoctorOptions,
+                discovery,
+                "discovery?: DiscoveryOptionsView | null"
+            ),
+            field!(agents_hub::DoctorOptions, probe, "probe?: boolean | null"),
+            field!(agents_hub::DoctorOptions, entry, "entry?: string | null"),
+        ],
+    ),
+    Pair::dto(
+        "DoctorReport",
+        "DoctorReportView",
+        &[field!(
+            agents_hub::DoctorReport,
+            entries,
+            "entries: (DoctorEntryView)[]"
+        )],
+    ),
+    Pair::dto(
+        "DoctorEntry",
+        "DoctorEntryView",
+        &[
+            field!(agents_hub::DoctorEntry, entry, "entry: string"),
+            field!(
+                agents_hub::DoctorEntry,
+                display_name,
+                "displayName?: string | null"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                homepage,
+                "homepage?: string | null"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                login_hint,
+                "loginHint?: string | null"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                install_hint,
+                "installHint?: string | null"
+            ),
+            field!(agents_hub::DoctorEntry, status, "status: RuntimeStatus"),
+            field!(
+                agents_hub::DoctorEntry,
+                runtime,
+                "runtime?: RuntimeView | null"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                trust_failure_reason,
+                "trustFailureReason?: TrustFailureReason | null"
+            ),
+            field!(agents_hub::DoctorEntry, fix_hint, "fixHint?: string | null"),
+            field!(
+                agents_hub::DoctorEntry,
+                adaptation,
+                "adaptation: AdaptationView"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                profile_bindings,
+                "profileBindings: (ProfileBindingView)[]"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                host_auth,
+                "hostAuth: HostAuthStatus"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                catalog_tier,
+                "catalogTier: CatalogTier"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                probe_profile,
+                "probeProfile?: SessionProfileView | null"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                probe_latency_ms,
+                "probeLatencyMs?: number | null"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                probe_host_auth,
+                "probeHostAuth?: HostAuthStatus | null"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                probe_failure_stage,
+                "probeFailureStage?: FailureStage | null"
+            ),
+            field!(
+                agents_hub::DoctorEntry,
+                probe_refusal,
+                "probeRefusal?: RefusalCode | null"
+            ),
+        ],
+    ),
+    Pair::dto(
         "TurnRequestView",
         "TurnRequestView",
         &[
@@ -2287,12 +2523,37 @@ const PAIRS: &[Pair] = &[
                 attachments,
                 "attachments?: (ContentBlockView)[]"
             ),
+            field!(
+                agents_hub_nshm::TurnRequestView,
+                signal,
+                "signal?: AbortSignal | null"
+            ),
         ],
+    ),
+    Pair::method(
+        "AgentsHub::close_all",
+        "AgentsHub::closeAll",
+        "closeAll(): Promise<ReclaimProofView>",
     ),
     Pair::method(
         "AgentsHub::discover_with_options",
         "AgentsHub::discover",
         "discover(options?: DiscoveryOptionsView | null): Promise<DiscoveryView>",
+    ),
+    Pair::method(
+        "AgentsHub::discover_summary",
+        "AgentsHub::discoverSummary",
+        "discoverSummary(options?: DiscoveryOptionsView | null): Promise<(RuntimeSummaryView)[]>",
+    ),
+    Pair::method(
+        "AgentsHub::doctor",
+        "AgentsHub::doctor",
+        "doctor(options?: DoctorOptionsView | null): Promise<DoctorReportView>",
+    ),
+    Pair::method(
+        "validate_portable_output_schema",
+        "AgentsHub::validateOutputSchema",
+        "static validateOutputSchema(schema: unknown): void",
     ),
     Pair::method(
         "AgentsHub::find_runtime_with_options",
@@ -2615,10 +2876,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust session dispatch-state accessor; NSHM reports promptDispatched on refusals",
     ),
     (
-        "AgentsHub::close_all",
-        "Rust-only facade shutdown reclaim aggregation over active sessions",
-    ),
-    (
         "AgentsHub::register_driver_front",
         "Rust-only facade extension point for registering a custom driver",
     ),
@@ -2640,40 +2897,16 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust convenience wrapper over find_runtime_with_options; NSHM findRuntime(entry, options?) uses find_runtime_with_options",
     ),
     (
-        "FailureStage",
-        "Track 1 Rust-kernel diagnostic stage enum; Track 2 projects NSHM-facing diagnostics onto PAIRS",
+        "AgentsHub::stream_once",
+        "Rust-only streaming convenience compositor; NSHM streams through Session::turn and runOnce callbacks",
     ),
     (
         "DiagnosticContext",
-        "Track 1 Rust-kernel diagnostic context; Track 2 projects NSHM-facing diagnostics onto PAIRS",
+        "Rust-only kernel diagnostic context; NSHM attaches its sanitized fields and parses them through the refusal helpers",
     ),
     (
         "UsageFrame",
-        "Track 1 Rust-kernel usage frame; Track 2 projects NSHM-facing usage frames onto PAIRS",
-    ),
-    (
-        "RuntimeStatus",
-        "Track 1 Rust-kernel discovery status; Track 2 projects NSHM-facing status onto PAIRS",
-    ),
-    (
-        "RuntimeSummary",
-        "Track 1 Rust-kernel discovery summary; Track 2 projects NSHM-facing summary onto PAIRS",
-    ),
-    (
-        "DoctorOptions",
-        "Track 1 Rust-kernel doctor options; NSHM exposes doctor through its own view layer",
-    ),
-    (
-        "DoctorReport",
-        "Track 1 Rust-kernel doctor report; NSHM exposes doctor through its own view layer",
-    ),
-    (
-        "DoctorEntry",
-        "Track 1 Rust-kernel doctor entry; NSHM exposes doctor through its own view layer",
-    ),
-    (
-        "validate_portable_output_schema",
-        "Track 1 Rust-kernel schema validator; NSHM exposes its own validation entry",
+        "Rust-only kernel usage frame wrapper; NSHM projects it through FrameView::Usage onto UsageView",
     ),
     (
         "enable_child_subreaper",
@@ -2713,6 +2946,18 @@ const NSHM_ONLY: &[(&str, &str)] = &[
     (
         "AgentsHub::refusalTrustReason",
         "NSHM additive sanitized trust-reason helper over refusal-shaped values",
+    ),
+    (
+        "AgentsHub::refusalStage",
+        "NSHM additive sanitized failure-stage helper over refusal-shaped values",
+    ),
+    (
+        "AgentsHub::refusalExitCode",
+        "NSHM additive process exit-code helper over refusal-shaped values",
+    ),
+    (
+        "AgentsHub::refusalProtocolCode",
+        "NSHM additive protocol error-code helper over refusal-shaped values",
     ),
     ("Session::dispose", "nsh-core automatic class disposal hook"),
     (
@@ -3068,6 +3313,24 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::AbortObservation>();
     let _ = TypeId::of::<agents_hub::LeaderExit>();
     let _ = TypeId::of::<agents_hub::ReclaimReason>();
+    let _ = TypeId::of::<agents_hub::FailureStage>();
+    let _ = TypeId::of::<agents_hub::DiagnosticContext>();
+    let _ = TypeId::of::<agents_hub::UsageFrame>();
+    let _ = TypeId::of::<agents_hub::RuntimeStatus>();
+    let _ = TypeId::of::<agents_hub::RuntimeSummary>();
+    let _ = TypeId::of::<agents_hub::DoctorOptions>();
+    let _ = TypeId::of::<agents_hub::DoctorReport>();
+    let _ = TypeId::of::<agents_hub::DoctorEntry>();
+    let _: fn(&serde_json::Value) -> Result<(), agents_hub::Refused> =
+        agents_hub::validate_portable_output_schema;
+    let _ = agents_hub::AgentsHub::close_all;
+    let _ = agents_hub::AgentsHub::discover_summary;
+    let _ = agents_hub::AgentsHub::doctor;
+    let _ = std::any::type_name::<agents_hub_nshm::AbortSignal>();
+    let _ = std::any::type_name::<agents_hub_nshm::RuntimeSummaryView>();
+    let _ = std::any::type_name::<agents_hub_nshm::DoctorOptionsView>();
+    let _ = std::any::type_name::<agents_hub_nshm::DoctorReportView>();
+    let _ = std::any::type_name::<agents_hub_nshm::DoctorEntryView>();
     let _ = std::any::type_name::<dyn agents_hub::Driver>();
     let _ = std::any::type_name::<dyn agents_hub::Session>();
     let _ = std::any::type_name::<dyn agents_hub::FrameSink>();
@@ -3223,6 +3486,18 @@ fn rust_names_exist() {
     let _ = std::any::type_name::<agents_hub_nshm::DiscoveryOptionsView>();
     let _: fn(agents_hub_nshm::DiscoveryOptionsView) -> agents_hub::DiscoveryOptions =
         agents_hub::DiscoveryOptions::from;
+    let _: fn(agents_hub::FailureStage) -> agents_hub_nshm::FailureStage =
+        agents_hub_nshm::FailureStage::from;
+    let _: fn(agents_hub::RuntimeStatus) -> agents_hub_nshm::RuntimeStatus =
+        agents_hub_nshm::RuntimeStatus::from;
+    let _: fn(agents_hub::RuntimeSummary) -> agents_hub_nshm::RuntimeSummaryView =
+        agents_hub_nshm::RuntimeSummaryView::from;
+    let _: fn(agents_hub::DoctorEntry) -> agents_hub_nshm::DoctorEntryView =
+        agents_hub_nshm::DoctorEntryView::from;
+    let _: fn(agents_hub::DoctorReport) -> agents_hub_nshm::DoctorReportView =
+        agents_hub_nshm::DoctorReportView::from;
+    let _: fn(agents_hub_nshm::DoctorOptionsView) -> agents_hub::DoctorOptions =
+        agents_hub::DoctorOptions::from;
 }
 
 fn debug_struct_fields(value: &impl std::fmt::Debug) -> BTreeSet<String> {
@@ -3271,6 +3546,7 @@ fn turn_frame_variant_name(frame: &agents_hub::TurnFrame) -> &'static str {
         agents_hub::TurnFrame::ToolCallUpdate { .. } => "ToolCallUpdate",
         agents_hub::TurnFrame::Status { .. } => "Status",
         agents_hub::TurnFrame::Plan { .. } => "Plan",
+        agents_hub::TurnFrame::Usage { .. } => "Usage",
         _ => "Unknown",
     }
 }
@@ -3423,6 +3699,7 @@ fn rust_projection_sources_are_anchored() {
             supports_steering,
             supports_sandbox_policy,
             supports_instructions,
+            supports_persist_session,
             supports_max_turns,
             supports_session_env,
             supports_set_model,
@@ -3446,6 +3723,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &bool = supports_steering;
         let _: &bool = supports_sandbox_policy;
         let _: &bool = supports_instructions;
+        let _: &bool = supports_persist_session;
         let _: &bool = supports_max_turns;
         let _: &bool = supports_session_env;
         let _: &bool = supports_set_model;
@@ -3472,6 +3750,7 @@ fn rust_projection_sources_are_anchored() {
             supports_steering,
             supports_sandbox_policy,
             supports_instructions,
+            supports_persist_session,
             supports_max_turns,
             supports_session_env,
             supports_set_model,
@@ -3496,6 +3775,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<bool> = supports_steering;
         let _: &Option<bool> = supports_sandbox_policy;
         let _: &Option<bool> = supports_instructions;
+        let _: &Option<bool> = supports_persist_session;
         let _: &Option<bool> = supports_max_turns;
         let _: &Option<bool> = supports_session_env;
         let _: &Option<bool> = supports_set_model;
@@ -3513,9 +3793,13 @@ fn rust_projection_sources_are_anchored() {
     let _ = agents_hub::AdaptationReason::ALL;
     let _ = agents_hub::AdaptationReason::as_str;
 
-    // Entry -> SpellingView
+    // Entry -> SpellingView and the adaptation metadata rows
     let _ = |entry: &agents_hub::manifest::Entry| {
         let _: &String = &entry.id;
+        let _: &Option<String> = &entry.display_name;
+        let _: &Option<String> = &entry.homepage;
+        let _: &Option<String> = &entry.login_hint;
+        let _: &Option<String> = &entry.install_hint;
         let _: &Option<String> = &entry.command;
         let _: &Vec<String> = &entry.aliases;
     };
@@ -3548,12 +3832,20 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::TurnFrame::Plan { text } => {
             let _: String = text;
         }
+        agents_hub::TurnFrame::Usage { usage } => {
+            let _: &agents_hub::UsageFrame = &usage;
+            let _: agents_hub::Usage = usage.to_usage();
+        }
         _ => {}
     };
-    let _ = |frame: agents_hub_nshm::FrameView| {
-        if let agents_hub_nshm::FrameView::Plan { seq, text } = frame {
+    let _ = |frame: agents_hub_nshm::FrameView| match frame {
+        agents_hub_nshm::FrameView::Plan { seq, text } => {
             let _: (u64, String) = (seq, text);
         }
+        agents_hub_nshm::FrameView::Usage { seq, usage } => {
+            let _: (u64, agents_hub_nshm::UsageView) = (seq, usage);
+        }
+        _ => {}
     };
     let table_variants: BTreeSet<&str> = PAIRS
         .iter()
@@ -3585,6 +3877,9 @@ fn rust_projection_sources_are_anchored() {
         }),
         turn_frame_variant_name(&agents_hub::TurnFrame::Plan {
             text: String::new(),
+        }),
+        turn_frame_variant_name(&agents_hub::TurnFrame::Usage {
+            usage: agents_hub::Usage::new(0, 0).into(),
         }),
     ]
     .into_iter()
@@ -3815,6 +4110,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<serde_json::Value> = &view.output_schema;
         let _: &Option<String> = &view.instructions;
         let _: &Vec<agents_hub_nshm::ContentBlockView> = &view.attachments;
+        let _: &Option<agents_hub_nshm::AbortSignal> = &view.signal;
     };
     let _ = |block: &agents_hub_nshm::ContentBlockView| match block {
         agents_hub_nshm::ContentBlockView::Text { text } => {
@@ -3842,6 +4138,74 @@ fn rust_projection_sources_are_anchored() {
         let _: bool = view.login_shell;
         let _: &Vec<String> = &view.extra_dirs;
     };
+
+    // FailureStage/RuntimeStatus literals and the joined discovery/doctor rows
+    let _ = agents_hub::FailureStage::ALL;
+    let _ = agents_hub::FailureStage::as_str;
+    let _ = |status: agents_hub::RuntimeStatus| match status {
+        agents_hub::RuntimeStatus::Verified
+        | agents_hub::RuntimeStatus::NotInstalled
+        | agents_hub::RuntimeStatus::ProbeFailed
+        | agents_hub::RuntimeStatus::Untrusted => {}
+        _ => {}
+    };
+    let _ = |summary: &agents_hub::RuntimeSummary| {
+        let _: &String = &summary.entry;
+        let _: &Option<String> = &summary.display_name;
+        let _: &Option<String> = &summary.homepage;
+        let _: &Option<String> = &summary.login_hint;
+        let _: &Option<String> = &summary.install_hint;
+        let _: agents_hub::RuntimeStatus = summary.status;
+        let _: &Option<agents_hub::RuntimeHandle> = &summary.runtime;
+        let _: &Option<agents_hub::TrustFailureReason> = &summary.trust_failure_reason;
+        let _: &agents_hub::Adaptation = &summary.adaptation;
+        let _: &Vec<agents_hub::ProfileBindingAdaptation> = &summary.profile_bindings;
+        let _: agents_hub::HostAuthStatus = summary.host_auth;
+        let _: agents_hub::CatalogTier = summary.catalog_tier;
+    };
+    let _ = |options: &agents_hub::DoctorOptions| {
+        let _: &agents_hub::DiscoveryOptions = &options.discovery;
+        let _: bool = options.probe;
+        let _: &Option<String> = &options.entry;
+    };
+    let _ = |entry: &agents_hub::DoctorEntry| {
+        let _: &String = &entry.entry;
+        let _: &Option<String> = &entry.display_name;
+        let _: &Option<String> = &entry.homepage;
+        let _: &Option<String> = &entry.login_hint;
+        let _: &Option<String> = &entry.install_hint;
+        let _: agents_hub::RuntimeStatus = entry.status;
+        let _: &Option<agents_hub::RuntimeHandle> = &entry.runtime;
+        let _: &Option<agents_hub::TrustFailureReason> = &entry.trust_failure_reason;
+        let _: &Option<String> = &entry.fix_hint;
+        let _: &agents_hub::Adaptation = &entry.adaptation;
+        let _: &Vec<agents_hub::ProfileBindingAdaptation> = &entry.profile_bindings;
+        let _: agents_hub::HostAuthStatus = entry.host_auth;
+        let _: agents_hub::CatalogTier = entry.catalog_tier;
+        let _: &Option<agents_hub::SessionProfile> = &entry.probe_profile;
+        let _: &Option<u64> = &entry.probe_latency_ms;
+        let _: &Option<agents_hub::HostAuthStatus> = &entry.probe_host_auth;
+        let _: &Option<agents_hub::FailureStage> = &entry.probe_failure_stage;
+        let _: &Option<agents_hub::Refusal> = &entry.probe_refusal;
+    };
+    let _ = |report: &agents_hub::DoctorReport| {
+        let _: &Vec<agents_hub::DoctorEntry> = &report.entries;
+    };
+    let _: fn(&serde_json::Value) -> Result<(), agents_hub::Refused> =
+        agents_hub::validate_portable_output_schema;
+    let _ = std::any::type_name::<agents_hub_nshm::RuntimeSummaryView>();
+    let _ = std::any::type_name::<agents_hub_nshm::DoctorOptionsView>();
+    let _ = std::any::type_name::<agents_hub_nshm::DoctorReportView>();
+    let _ = std::any::type_name::<agents_hub_nshm::DoctorEntryView>();
+    let _ = std::any::type_name::<agents_hub_nshm::RuntimeStatus>();
+    let _: fn(agents_hub_nshm::DoctorOptionsView) -> agents_hub::DoctorOptions =
+        agents_hub::DoctorOptions::from;
+    let _: fn(agents_hub::RuntimeSummary) -> agents_hub_nshm::RuntimeSummaryView =
+        agents_hub_nshm::RuntimeSummaryView::from;
+    let _: fn(agents_hub::DoctorEntry) -> agents_hub_nshm::DoctorEntryView =
+        agents_hub_nshm::DoctorEntryView::from;
+    let _: fn(agents_hub::DoctorReport) -> agents_hub_nshm::DoctorReportView =
+        agents_hub_nshm::DoctorReportView::from;
 
     // AgentsHub::cwd -> OpenOptions.cwd; capability/refusal constant pairs
     let _: fn(&agents_hub::AgentsHub) -> &std::path::Path = agents_hub::AgentsHub::cwd;
@@ -4276,6 +4640,7 @@ fn diff_reports_a_second_impl_block_method() {
     let rust = rust_surface_from_sources(
         include_str!("../../agents-hub/src/lib.rs"),
         &hub_source,
+        include_str!("../../agents-hub/src/ergonomics.rs"),
         include_str!("../../agents-hub/src/contracts.rs"),
     )
     .expect("augmented rust surface");
@@ -4326,6 +4691,7 @@ fn scanner_fails_when_required_block_is_absent() {
         rust_surface_from_sources(
             include_str!("../../agents-hub/src/lib.rs"),
             "impl Other {}",
+            include_str!("../../agents-hub/src/ergonomics.rs"),
             include_str!("../../agents-hub/src/contracts.rs"),
         )
         .is_err()

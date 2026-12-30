@@ -17,11 +17,12 @@ use agents_hub::{
 pub(crate) use agents_hub::FailureStage;
 use agents_hub_nshm::{
     AcpAgentSpecView, AdaptationView, AgentsHub, ApprovalAnswer, ApprovalRequestView,
-    CapabilityView, CatalogSource, ContractView, DiscoveryOptionsView, DiscoveryView, FrameView,
-    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, ProbeView, ProfileBindingView,
-    RecoveryClass, RefusalCode, RefusalProbe, RefusalTrustProbe, RefusalView, RunOnceResultView,
-    RuntimeView, Session, SessionProfileView, TrustFailureReason, TurnOutcomeView, TurnRequestView,
-    refusal_to_js_error,
+    CapabilityView, CatalogSource, ContractView, DiscoveryOptionsView, DiscoveryView,
+    DoctorOptionsView, DoctorReportView, FrameView, ModelCatalogView, ModelSelectionView,
+    ModelView, OpenOptions, ProbeView, ProfileBindingView, ReclaimProofView, RecoveryClass,
+    RefusalCode, RefusalProbe, RefusalTrustProbe, RefusalView, RunOnceResultView,
+    RuntimeSummaryView, RuntimeView, Session, SessionProfileView, TrustFailureReason,
+    TurnOutcomeView, TurnRequestView, refusal_to_js_error,
 };
 use nsh_core::element::{Callback, Instance, JsError, Registry, class, native_module};
 
@@ -291,6 +292,30 @@ impl DevAgentsHub {
         Ok(view)
     }
 
+    /// Runs discovery and returns joined metadata, verdict and adaptation rows per manifest entry.
+    pub async fn discover_summary(
+        this: Instance<Self>,
+        options: Option<DiscoveryOptionsView>,
+    ) -> Result<Vec<RuntimeSummaryView>, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let hub = this.with(|value| value.hub.clone());
+        AgentsHub::discover_summary(hub, options).await
+    }
+
+    /// Diagnoses selected manifest entries without sending prompts or reading credentials.
+    pub async fn doctor(
+        this: Instance<Self>,
+        options: Option<DoctorOptionsView>,
+    ) -> Result<DoctorReportView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let hub = this.with(|value| value.hub.clone());
+        AgentsHub::doctor(hub, options).await
+    }
+
     /// Resolves a built-in or development-only runtime by canonical id or alias.
     ///
     /// A missing latency helper is never returned as a runtime.
@@ -431,6 +456,15 @@ impl DevAgentsHub {
         }
         let hub = this.with(|value| value.hub.clone());
         AgentsHub::run_once(hub, runtime, contract, request, on_frame, on_approval).await
+    }
+
+    /// Reclaims every tracked live session without disposing the hub.
+    pub async fn close_all(this: Instance<Self>) -> Result<ReclaimProofView, JsError> {
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
+        let hub = this.with(|value| value.hub.clone());
+        AgentsHub::close_all(hub).await
     }
 
     /// Releases this development hub boundary.

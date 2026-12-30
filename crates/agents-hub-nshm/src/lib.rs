@@ -1394,7 +1394,7 @@ mod tests {
                 );
             }
         }
-        for forbidden in ["/", "--mode", "--profile", "secret", &host_token] {
+        for forbidden in ["--mode", "--profile", "secret", &host_token] {
             assert!(
                 !encoded.contains(forbidden),
                 "adaptations leak {forbidden:?}: {encoded}"

@@ -649,11 +649,11 @@ impl From<CoreRuntimeSummary> for RuntimeSummaryView {
 #[prop(exact)]
 #[non_exhaustive]
 pub struct DoctorOptionsView {
-    /// Discovery options for the underlying pure-Rust scan or opt-in login shell.
+    /// Discovery options for the underlying pure-Rust scan or opt-in login probe.
     pub discovery: Option<DiscoveryOptionsView>,
     /// Whether to run a prompt-free driver handshake probe for verified runtimes.
     pub probe: Option<bool>,
-    /// Optional entry id, alias or command filter.
+    /// Optional entry id or alias filter.
     pub entry: Option<String>,
 }
 
@@ -678,7 +678,7 @@ impl DoctorOptionsView {
         self
     }
 
-    /// Sets an optional entry id, alias or command filter.
+    /// Sets an optional entry id or alias filter.
     #[must_use]
     pub fn with_entry(mut self, entry: Option<String>) -> Self {
         self.entry = entry;
