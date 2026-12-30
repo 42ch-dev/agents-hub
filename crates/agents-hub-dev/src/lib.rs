@@ -12,6 +12,9 @@ use agents_hub::manifest::Entry;
 use agents_hub::{
     Driver, ProfileBinding, Refusal, Refused, SessionProfile, Transport, VerifiedRuntime,
 };
+// Shared kernel supervise sources resolve `crate::FailureStage` from this root.
+#[allow(unused_imports)]
+pub(crate) use agents_hub::FailureStage;
 use agents_hub_nshm::{
     AcpAgentSpecView, AdaptationView, AgentsHub, ApprovalAnswer, ApprovalRequestView,
     CapabilityView, CatalogSource, ContractView, DiscoveryOptionsView, DiscoveryView, FrameView,

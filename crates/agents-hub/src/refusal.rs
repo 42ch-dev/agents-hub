@@ -643,7 +643,6 @@ impl Refused {
 
     /// Reattaches observed exit and protocol codes without changing the refusal code or message.
     #[cfg(any(
-        feature = "acp",
         feature = "claude",
         feature = "codex",
         feature = "dsh",
