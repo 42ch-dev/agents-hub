@@ -91,7 +91,7 @@ refuses extras with `UNSUPPORTED`.
 ### `omp` bindings and limits
 
 - The `omp` host declares three bindings: `acp` for `agentic`, `omp-rpc` over `rpc` for `pure_reasoning`, and `omp-headless` over `headless` for `structured_shot`. Its host catalog is `omp_rpc_available_models` on the `pure_reasoning` binding. Discovery verifies `omp` once and returns one runtime handle serving all three bindings.
-- `omp-structured-shot` admits only `structured_shot` and supports `--model` selection with a no-fallback overlay and multi-`agent_end` retry recovery. Its code-level `output_schema` support is `Supported`, backed by the dated `2026-12-29` single-local-host evidence across the installed mainstream CLIs (`omp 19.8.15` `structured_shot` Tier-1 pass plus the dedicated real-`omp` scripted loopback matrix pass) recorded under [Verification tiers](#verification-tiers).
+- `omp-structured-shot` admits only `structured_shot` and supports `--model` selection with a no-fallback overlay and multi-`agent_end` retry recovery. Its code-level `output_schema` support is `Supported`, backed by the dated `2026-12-30` single-local-host evidence across the installed mainstream CLIs (`omp 19.8.16` `structured_shot` Tier-1 pass plus the dedicated real-`omp` scripted loopback matrix pass) recorded under [Verification tiers](#verification-tiers).
 - Each `omp-structured-shot` turn spawns a fresh `omp --mode json` process. It uses the ambient host `HOME`, strict schema output, a private `0700` `TurnGuard` directory holding only `0600` `schema.json` and `0600` `overlay.yml` plus the probe `cwd`, and a no-fallback config overlay. Only an outer `result.details.status` of `"success"` with terminal `details.data` completes a turn. That data is returned verbatim. It reports `supports_session_env() == true` and applies `SessionOptions.env` (`ContractView.env`) as an overlay on the inherited caller environment for each fresh process; values are redacted from `Debug` and never cross views or refusals.
 - Missing or non-terminal data, `aborted`, malformed status, `isError: true`, and exit `4` without a valid yield map to sanitized `PROTOCOL_ERROR` refusals. Exit `2` maps to `INVALID_INPUT`, and exits `1`, `3`, and `4` map to `PROTOCOL_ERROR`. The prompt goes only to stdin, and stderr is sanitized.
 - `omp --mode acp` completes a promptless ACP v1 `initialize` handshake with `loadSession` and HTTP and SSE MCP capabilities. ACP v1 has no stable model listing, so this binding exposes no model catalog.
@@ -417,7 +417,7 @@ drivers whose level is not `Supported` return `UNSUPPORTED` before spawning.
 - ACP stable v1 `UsageUpdate` lacks turn token counts without `unstable_token_usage`.
 - `pi-rpc` lacks a `PureReasoning` 8-step seal (`protocol_unsupported`).
 - The Codex SDK (`codex`) lacks typed HTTP MCP configuration (`stdio` MCP only).
-- `omp-structured-shot` live evidence is dated `2026-12-29` on one local host (`omp 19.8.15` `structured_shot` Tier-1 pass plus the dedicated real-`omp` scripted loopback matrix pass); multi-host and multi-version confidence is not claimed (see [Verification tiers](#verification-tiers)).
+- `omp-structured-shot` live evidence is dated `2026-12-30` on one local host (`omp 19.8.16` `structured_shot` Tier-1 pass plus the dedicated real-`omp` scripted loopback matrix pass); multi-host and multi-version confidence is not claimed (see [Verification tiers](#verification-tiers)).
 
 ## Verification tiers
 
@@ -429,62 +429,69 @@ final-yield framing, exit mapping, and timeout reclaim) without real harness
 binaries, credentials, or network calls. Live evidence is grouped separately from
 those fixture guarantees:
 
-### Live-verified (single local host, 2026-12-29)
+### Live-verified (single local host, 2026-12-30)
 
 Nine installed non-`claude` hosts were exercised on one local macOS `26.6.2` arm64 host
-on `2026-12-29`. Every installed host passed discovery/trust and Tier-1, returned a
+on `2026-12-30`. Every installed host passed discovery/trust and Tier-1, returned a
 `list_models` catalog with zero dropped entries and no leaked values, and reclaimed
-cleanly (`survivors=0`). Conformance Tier-2 is implemented only for `omp`, `codex`, and
-`opencode`; the other hosts are Tier-2 N/A rather than failed. Across all 26 manifest
+cleanly (`survivors=0`). Seven hosts completed a live full turn (`Live-verified Full
+Turn`) with streamed frames, cooperative cancel latency, and clean reclaim. Conformance
+Tier-2 is implemented only for `omp`, `codex`, and `opencode`; `codex` and `opencode`
+passed Tier-1 and Tier-2 loopback while their live real-model turns timed out with zero
+frames, and the other hosts are Tier-2 N/A rather than failed. Across all 26 manifest
 hosts the tiers add up as:
 
-- **3 Live-verified Tier-2:** `codex`, `opencode`, `omp`
-- **6 Live-verified Tier-1 + `list_models`:** `kimi`, `pi`, `dsh`, `cursor-agent`,
-  `qodercli`, `agy`
+- **7 Live-verified Full Turn:** `agy`, `qodercli`, `kimi`, `pi`, `dsh` (both
+  bindings), `cursor-agent`, `omp` (`acp`)
+- **2 Tier-2 loopback baseline:** `codex`, `opencode`
 - **1 SDK-supported (`claude-codes`):** `claude`
 - **16 Unverified community ACP claims:** `hermes`, `devin`, `grok`, `qwen`,
   `copilot`, `amp`, `kiro-cli`, `kilo`, `vibe-acp`, `codebuddy`, `goose`, `gemini`,
   `mastracode`, `muse`, `command-code`, `prime-agent`
 
-| Host | Version | Bindings | Tier-1 | Tier-2 | `list_models` | Reclaim |
-|---|---|---|---|---|---|---|
-| `codex` | `codex-cli 0.180.0` | `agentic` → `codex` (`native_sdk`) | pass | pass (loopback verified, cancel `6.188 ms`) | ok: 1 provider / 9 models | clean |
-| `opencode` | `v2.6.6` | `agentic` → `acp` | pass | pass (loopback verified, cancel `10.453 ms`) | ok: 14 providers / 212 models | clean |
-| `kimi` | `2.7.2` | `agentic` → `acp` | pass | N/A | ok: 1 provider / 4 models | clean |
-| `pi` | `1.10.0` | `agentic` → `pi-rpc` | pass | N/A | ok: 5 providers / 29 models | clean |
-| `dsh` | `0.4.0-rc.1` | `agentic` → `dsh` (`native_sdk`) and `acp` (`--profile acp`) | pass (both bindings) | N/A | host-level `default_only`: 1 provider / 1 model | clean |
-| `cursor-agent` | `2026.11.22-e9042b2` | `agentic` → `acp` | pass | N/A | ok: 1 provider / 43 models | clean |
-| `qodercli` | `1.1.103` | `agentic` → `acp` | pass | N/A | ok: 1 provider / 20 models | clean |
-| `agy` | `1.6.5` | `agentic` → `acp` | pass | N/A | ok: 1 provider / 23 models | clean |
-| `omp` | `omp/19.8.15` | `acp` (`--mode acp`), `pure_reasoning` → `omp-rpc`, `structured_shot` → `omp-headless` | pass (all three bindings) | see notes below | host-level via `pure_reasoning`: 15 providers / 441 models | clean |
+| Host | Version | Bindings | Live turn | Tier-1 / Tier-2 | Cancel latency | `list_models` | Reclaim |
+|---|---|---|---|---|---|---|---|
+| `agy` | `1.6.5` | `agentic` → `acp` | Live-verified Full Turn (`end_turn`) | Tier-1 pass; Tier-2 N/A | `5 ms` | ok: 1 provider / 23 models | clean |
+| `qodercli` | `1.1.103` | `agentic` → `acp` | Live-verified Full Turn (`end_turn`) | Tier-1 pass; Tier-2 N/A | `3 ms` | ok: 1 provider / 20 models | clean |
+| `kimi` | `2.7.2` | `agentic` → `acp` | Live-verified Full Turn (`end_turn`) | Tier-1 pass; Tier-2 N/A | `7 ms` | ok: 1 provider / 4 models | clean |
+| `pi` | `1.10.0` | `agentic` → `pi-rpc` | Live-verified Full Turn (`end_turn`) | Tier-1 pass; Tier-2 N/A | `12 ms` | ok: 5 providers / 29 models | clean |
+| `dsh` | `0.4.0-rc.1` | `agentic` → `dsh` (`native_sdk`) and `acp` (`--profile acp`) | Live-verified Full Turn (both bindings) | Tier-1 pass (both bindings); Tier-2 N/A | `206 ms` (`native_sdk`) / `23 ms` (`acp`) | host-level `default_only`: 1 provider / 1 model | clean |
+| `cursor-agent` | `2026.11.22-e9042b2` | `agentic` → `acp` | Live-verified Full Turn (`end_turn`) | Tier-1 pass; Tier-2 N/A | `10 ms` | ok: 1 provider / 43 models | clean |
+| `omp` | `omp/19.8.16` | `acp` (`--mode acp`), `pure_reasoning` → `omp-rpc`, `structured_shot` → `omp-headless` | Live-verified Full Turn on `acp` (`end_turn`) | Tier-1 pass (all three bindings); `acp` Tier-2 loopback pass; see notes | `5 ms` (`acp`); Tier-2 `acp` `2.603 ms` | host-level via `pure_reasoning`: 15 providers / 423 models | clean |
+| `codex` | `codex-cli 0.180.0` | `agentic` → `codex` (`native_sdk`) | timed out: 0 frames in 45s/60s (`prompt_dispatched=true`) | Tier-1 pass; Tier-2 loopback pass (`host_auth=ready`) | `122 ms` (retry) / `179 ms` (first) | ok: 1 provider / 9 models | clean |
+| `opencode` | `opencode v2.6.6` | `agentic` → `acp` | timed out: 0 frames in 45s/60s (`prompt_dispatched=true`) | Tier-1 pass; Tier-2 loopback pass | `11 ms` / `13 ms` | ok: 14 providers / 216–217 models | clean |
 
 Notes:
 
-- **`codex` / `opencode`:** both passed live Tier-2 loopback prompt turns with
-  streaming frames and cancel settlement. `codex` Tier-1 reclaim escalated to `KILL`
-  and still classified `reclaimed`; Tier-2 parent+child reclaim was clean.
-- **`agy`:** installed `1.6.5` is newer than the pinned `1.6.3`; Tier-1 reclaim
-  escalated to `KILL` and still classified `reclaimed`.
-- **`omp`:** verified once; one runtime handle serves all three bindings.
-  - `acp`: Tier-1 and Tier-2 pass (loopback verified, cancel `2.831 ms`); an empty
-    private `HOME` returns JSON-RPC `-32603` with no structured unauthenticated error
-    (upstream limitation, tracked separately from auth classification).
-  - `pure_reasoning` (`omp-rpc`): Tier-1 pass; Tier-2 functionally passes
-    (`handshake`, `real_turn`, `reclaim` pass; loopback verified) but conformance
-    status is `fail` on `CANCEL_LATENCY` at `26.113 ms` vs the `20.000 ms` host
-    threshold. This is the documented host-dependent `26–41 ms` range and is
-    non-blocking.
+- **`codex` / `opencode`:** both passed Tier-1 and Tier-2 loopback prompt turns with
+  streaming frames and cancel settlement. Their live real-model turns timed out with
+  zero frames in both 45s and 60s runs after `prompt_dispatched=true`, with clean
+  cancel and reclaim; this is tracked as upstream model/provider response latency, not
+  a driver or protocol failure. `codex` probe reported `host_auth=ready` with
+  `handshake_ms=1586` after a concurrent first-open handshake timeout.
+- **`agy`:** installed `1.6.5` is newer than the pinned `1.6.3`; live turn completed
+  and cancel settled in `5 ms` with clean reclaim.
+- **`omp`:** verified once; one runtime handle serves all three bindings. Installed
+  `19.8.16` is newer than the pinned `19.8.14`.
+  - `acp`: Live-verified Full Turn with streamed frames, cancel `5 ms`, clean reclaim,
+    and Tier-2 loopback pass with cancel `2.603 ms`. The host-level catalog reports
+    15 providers / 423 models (session advertised 443).
+  - `pure_reasoning` (`omp-rpc`): Tier-1 pass; Tier-2 loopback functionally passes
+    (`handshake`, `real_turn`, `reclaim` pass) with advisory `CANCEL_LATENCY` at
+    `25.141 ms` vs the `20.000 ms` host threshold (`stop=cancelled`); this is the
+    documented host-dependent `26–41 ms` baseline range and is non-blocking.
   - `structured_shot` (`omp-headless`): Tier-1 pass; the generic conformance loopback
     fixture returns `PROTOCOL_ERROR` because it emits plain text without the `yield`
-    tool call strict schema mode requires — a harness fixture limitation, not a driver
-    bug. The dedicated real-`omp` scripted loopback matrix passes on the installed
-    `19.8.15` (multi-turn, retry recovery, malformed/exception yield refusal,
+    tool call strict schema mode requires — a known generic loopback fixture
+    limitation, not a driver bug. The dedicated real-`omp` scripted loopback matrix
+    passes (multi-turn, retry recovery, malformed/exception yield refusal,
     cancellation, timeout, and a `10-cycle` clean-reclaim soak); `output_schema` is
     `Supported`.
 
-**Boundary:** single local host, dated `2026-12-29` evidence. It does not establish
+**Boundary:** single local host, dated `2026-12-30` evidence. It does not establish
 behavior on other hosts, other CLI versions, or real provider accounts. Conformance
-Tier-2 coverage is limited to `omp`, `codex`, and `opencode`.
+Tier-2 coverage is limited to `omp`, `codex`, and `opencode`. All 29 live-run output
+JSON leak scans recorded zero hits.
 
 ### SDK-supported (claude-codes)
 

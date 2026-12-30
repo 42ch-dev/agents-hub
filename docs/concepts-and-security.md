@@ -369,6 +369,7 @@ Frames are payload-faithful and not semantically redacted by the boundary. Befor
 
 - **Frame stream.** `Session::turn(&self, request, sink)` streams ordered `TurnFrame` values: `Text { delta }`, `Thought { delta }`, `ToolCall { id, name, input }`, `ToolCallUpdate { id, output, status, is_error, exit_code, diff }`, `Status { message }`, and `Plan { text }`. `status` is an optional `ToolCallStatus` (`Pending`, `Running`, `Completed`, `Failed`); `is_error`, `exit_code`, and `diff` are optional structured details. `FrameSink` requires `Send` and is implemented for `()`, `Vec<TurnFrame>`, `FnMut(TurnFrame) -> Result<(), Refused> + Send`, `Mutex<Vec<TurnFrame>>`, and `Arc<Mutex<Vec<TurnFrame>>>`. Native Shell `session.turn(request, onFrame?, onApproval?)` takes optional frame and approval callbacks and delivers frames in order with a per-turn monotonic `seq`.
 - **Payload fidelity.** Model text, thought text, structured-shot data, tool names, and tool inputs and outputs pass through faithfully. The Native Shell mapper validates opaque metadata and tool-name character sets, but it does not rewrite model text or tool paths. A valid JSON escape, `api_key` text, or a large text payload is not converted into a failed status. Frames are never silently truncated or rewritten: one explicit per-turn memory guard (`MAX_BYTES_PER_TURN = 64 MiB`) returns a clear `PROTOCOL_ERROR` refusal when exceeded, and `Plan` text is bounded only to the 64 KiB metadata byte limit.
+- **CLI/serve redaction boundary.** The standalone `agents-hub` binary (`run --json`, human tool output, and every `serve` stdout payload including frames and approvals) applies a separate redaction pass before writing stdio: host paths become `<path>`, the process home becomes `<home>`, and secret patterns or sensitive environment values become `<redacted>`. Interactive approvals fail closed on timeout, error, EOF, and shutdown. See [CLI security notes](cli.md#security-and-sanitization).
 - **Turn requests.**
   - Rust `TurnRequest` is `#[non_exhaustive]` with `Agentic { prompt }`, `Multimodal { content: Vec<ContentBlock> }`, `PureReasoning(PureReasoning)`, and `StructuredShot(StructuredShotTask)` variants. Build plain or multimodal agentic requests with `TurnRequest::agentic(prompt)` or `TurnRequest::multimodal(blocks)`. `ContentBlock` is `Text { text }`, `ImageBase64 { media_type, data }`, `ImagePath { path }`, or `FileRef { path, mime_type }`.
   - Build a StructuredShot request with `StructuredShotTask::new(prompt, output_schema)` and `with_prompt`, `with_output_schema`, or `with_instructions`.
@@ -401,17 +402,20 @@ signal to handle remaining descendants rather than a successful cleanup.
 ## Verification tiers and limitations
 
 Verification evidence is tiered in [supported harnesses](supported-harnesses.md#verification-tiers)
-for all 26 manifest hosts: **3 Live-verified Tier-2** (`codex`, `opencode`, `omp`),
-**6 Live-verified Tier-1 + `list_models`** (`kimi`, `pi`, `dsh`, `cursor-agent`,
-`qodercli`, `agy`), **1 SDK-supported (`claude-codes`)** (`claude`), and
+for all 26 manifest hosts: **7 Live-verified Full Turn** (`agy`, `qodercli`, `kimi`,
+`pi`, `dsh` both bindings, `cursor-agent`, `omp` `acp`), **2 Tier-2 loopback
+baseline** (`codex`, `opencode`), **1 SDK-supported (`claude-codes`)** (`claude`), and
 **16 Unverified community ACP claims** (`hermes`, `devin`, `grok`, `qwen`, `copilot`,
 `amp`, `kiro-cli`, `kilo`, `vibe-acp`, `codebuddy`, `goose`, `gemini`, `mastracode`,
-`muse`, `command-code`, `prime-agent`). The dated `2026-12-29` live evidence is single local
+`muse`, `command-code`, `prime-agent`). The dated `2026-12-30` live evidence is single local
 host; it covers discovery/trust, Tier-1, `list_models`, and clean reclaim for the nine
-installed non-`claude` hosts and their 12 tested host/binding runs; `claude` remains
-SDK-supported via `claude-codes` and the 16 community ACP claims remain unverified;
-conformance Tier-2 is implemented only for `omp`, `codex`, and `opencode`. Absent
-binaries, dry-run rows, and `unsupported` results never count
+installed non-`claude` hosts and their 12 tested host/binding runs. `codex` and
+`opencode` passed Tier-1 and Tier-2 loopback while their live real-model turns timed out
+with zero frames; `omp`'s `pure_reasoning` loopback carries an advisory cancel latency
+and `omp`'s `structured_shot` generic-loopback fixture lacks the `yield` tool call.
+`claude` remains SDK-supported via `claude-codes` and the 16 community ACP claims remain
+unverified; conformance Tier-2 is implemented only for `omp`, `codex`, and `opencode`.
+Absent binaries, dry-run rows, and `unsupported` results never count
 as passes; CI does not execute real harness binaries. Dated installed-host records
 live in [CHANGELOG.md](../CHANGELOG.md). Platform, packaging, and known limitations are
 maintained in [hosts and platforms](hosts-and-platforms.md#known-limitations-and-roadmap).

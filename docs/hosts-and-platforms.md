@@ -38,6 +38,9 @@ Choose `agents-hub` for Rust services, CLIs, and applications that embed the ker
 in process. Choose `agents-hub-nshm` for Native Shell 0.11 apps that need a JavaScript
 boundary that hides commands, paths, process handles, and environment details. Both
 crates publish docs.rs metadata with `all-features` and `docsrs` doc-cfg annotations.
+The non-published `agents-hub` binary in `crates/agents-hub-cli` exposes the kernel to
+terminals and non-Rust runtimes through `doctor`, `run`, and an NDJSON JSON-RPC 2.0
+`serve` daemon; see the [CLI reference](cli.md).
 
 Driver child processes on both hosts inherit your caller environment unchanged, and
 the kernel handles no provider secrets. Read [Credentials and process
@@ -92,9 +95,9 @@ tests, MSRVs, rustdoc, Native Shell consumers, and docs on every Ubuntu Linux ru
 dedicated off-PR workflows cover macOS, Windows, and Nix. Driver behavior
 in the support matrix is backed by deterministic fixture tests, not by assuming every
 built-in host binary is installed; live evidence tiers for the 26 manifest hosts
-(3 Live-verified Tier-2, 6 Live-verified Tier-1 + `list_models`, 16 Unverified
-community ACP claims, and 1 SDK-supported `claude-codes`), including the dated
-`2026-12-29` single-local-host evidence for the installed mainstream CLIs, are recorded
+(7 Live-verified Full Turn, 2 Tier-2 loopback baseline, 16 Unverified community ACP
+claims, and 1 SDK-supported `claude-codes`), including the dated `2026-12-30`
+single-local-host evidence for the installed mainstream CLIs, are recorded
 in [supported harnesses](supported-harnesses.md#verification-tiers). For two-tier host-auth
 classification and installed-host auth limits, see [Host-owned authentication and
 sanitized refusal](concepts-and-security.md#host-owned-authentication-and-sanitized-refusal).
@@ -170,6 +173,7 @@ warm across runs (`nsh` target directories and `~/.cache/nsh`) keyed by toolchai
 |---|---|---|
 | `crates/agents-hub` | yes | Kernel contracts, manifest, pure-Rust discovery, trust verification, supervision, reclaim proofs, drivers, and examples. |
 | `crates/agents-hub-nshm` | yes | Opaque Native Shell 0.11 boundary over `agents-hub`. |
+| `crates/agents-hub-cli` | no (`publish = false`) | Standalone `agents-hub` binary with `doctor`, `run`, and the NDJSON JSON-RPC 2.0 `serve` daemon; see the [CLI reference](cli.md). |
 | `crates/agents-hub-dev` | no (`publish = false`) | Development-only `DevAgentsHub` and `DevSession`, Mock fixtures, and optional loopback wrapping. Its `supervise` module re-includes `crates/agents-hub/src/supervise/{reclaim,request,spawn,tree}.rs` (and `win32_job.rs` on Windows) through `#[path]` attributes. |
 | `crates/agents-hub-fixtures` | no (`publish = false`) | Deterministic fixture binaries and fixture-driven driver tests. |
 | `crates/agents-hub-conformance` | no (`publish = false`) | Black-box conformance suite and real-binary matrix runner. |
@@ -186,6 +190,7 @@ through public extension points such as `Driver`, `AgentsHub::with_drivers`,
 ## Examples and fixtures
 
 - `crates/agents-hub/examples/discover_and_run.rs`: minimal Rust discovery, profile support, probe, session, and reclaim example. Run `cargo run -p agents-hub --example discover_and_run --features all-drivers`.
+- [`examples/stdio-clients`](../examples/stdio-clients/README.md): zero-dependency Node.js and Python clients for `agents-hub serve`, a minimal ACP mock, and `smoke.sh`.
 - [`examples/mind-viewer-pure-reasoning`](../examples/mind-viewer-pure-reasoning/README.md): Native Shell PureReasoning prototype.
 - [`examples/mstar-factory-desktop`](../examples/mstar-factory-desktop/README.md): Native Shell probe, session, `mcpServers` wiring, and reclaim prototype.
 - `fixtures/agents-hub-consumer`: Native Shell boundary consumer tests.

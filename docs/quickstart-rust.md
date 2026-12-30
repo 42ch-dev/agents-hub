@@ -2,6 +2,8 @@
 
 This guide shows you how to run an agentic turn with `agents-hub` and then adapt discovery, profiles, permission modes, model selection, MCP servers, and custom ACP agents.
 
+Prefer no Rust setup? The standalone `agents-hub` CLI (`doctor`, `run`, `serve`) and zero-dependency Node.js/Python clients cover the same kernel; see the [CLI reference](cli.md) and [stdio clients](../examples/stdio-clients/README.md).
+
 To compile-check every Rust snippet in the public documentation, run `bash docs/check-rust-snippets.sh` from the repository root.
 
 ## Run your first agentic turn
@@ -42,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-You should see one line with a stop reason, a frame count, and a reclaim class. `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`, so routed permission prompts are rejected by default. If no installed harness verifies and admits `agentic`, the loop exits without printing a turn result.
+You should see one line with a stop reason, a frame count, and a reclaim class. `SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`, so routed permission prompts are rejected by default. If no installed harness verifies and admits `agentic`, the loop exits without printing a turn result. For a one-call open/stream/close helper that always verifies the reclaim proof, use `hub.stream_once` as shown in the [repository README](../README.md).
 
 ## Select driver features
 
