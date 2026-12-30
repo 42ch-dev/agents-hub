@@ -986,3 +986,46 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
     .expect_err("full parse rejects unknown catalog binding");
     assert!(matches!(unknown_catalog, ManifestError::UnknownCatalogBinding(id) if id == "missing"));
 }
+
+#[test]
+fn builtin_manifest_entries_all_have_non_empty_display_name() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    assert_eq!(manifest.entries.len(), 26);
+    for entry in &manifest.entries {
+        let display_name = entry.display_name.as_deref().unwrap_or_default();
+        assert!(
+            !display_name.trim().is_empty(),
+            "{} lacks display_name",
+            entry.id
+        );
+        if let Some(homepage) = &entry.homepage {
+            assert!(
+                homepage.starts_with("https://"),
+                "{} homepage must be https",
+                entry.id
+            );
+        }
+    }
+}
+
+#[test]
+fn entry_metadata_round_trips_and_builders_set_fields() {
+    let entry = three_entries().entries.remove(0);
+    assert!(entry.homepage.is_none());
+    let built = entry
+        .clone()
+        .with_homepage(Some("https://example.test/cli".into()))
+        .with_login_hint(Some("Run `cli login`.".into()))
+        .with_install_hint(Some("npm install -g cli".into()));
+    assert_eq!(built.homepage.as_deref(), Some("https://example.test/cli"));
+    assert_eq!(built.login_hint.as_deref(), Some("Run `cli login`."));
+    assert_eq!(built.install_hint.as_deref(), Some("npm install -g cli"));
+    let encoded = serde_json::to_string(&built).expect("serialize entry");
+    let decoded: Entry = serde_json::from_str(&encoded).expect("deserialize entry");
+    assert_eq!(decoded, built);
+    let legacy: Entry = serde_json::from_str(&serde_json::to_string(&entry).expect("legacy"))
+        .expect("deserialize legacy entry");
+    assert!(legacy.homepage.is_none());
+    assert!(legacy.login_hint.is_none());
+    assert!(legacy.install_hint.is_none());
+}

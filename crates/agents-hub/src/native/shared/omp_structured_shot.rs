@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
-use crate::refusal::{host_auth_unavailable, upstream_refusal};
+use crate::refusal::{FailureStage, host_auth_unavailable, upstream_refusal};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor, TreeExit,
@@ -367,7 +367,8 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
             && summary.as_deref() == Some("auth_error")
         {
             return host_auth_unavailable(DriverId::OmpStructuredShot)
-                .with_prompt_dispatched(error.prompt_dispatched);
+                .with_prompt_dispatched(error.prompt_dispatched)
+                .with_observed_codes(&error);
         }
         if error.code == Refusal::ProtocolError
             && let Some(marker) = summary.as_deref().and_then(|reason| match reason {
@@ -385,7 +386,8 @@ fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused 
                 "omp headless request failed",
                 marker,
             )
-            .with_prompt_dispatched(error.prompt_dispatched);
+            .with_prompt_dispatched(error.prompt_dispatched)
+            .with_observed_codes(&error);
         }
         error.message = match summary {
             Some(reason) => format!(
@@ -463,7 +465,10 @@ async fn spawn_process(
             stderr: StdioMode::Piped,
         })
         .await
-        .map_err(|_| refused(Refusal::SpawnFailed, "omp headless process failed to start"))
+        .map_err(|_| {
+            refused(Refusal::SpawnFailed, "omp headless process failed to start")
+                .with_stage(FailureStage::Spawn)
+        })
 }
 
 async fn write_prompt(
@@ -476,7 +481,9 @@ async fn write_prompt(
     let write = async {
         dispatched.store(true, Ordering::Release);
         stdin.write_all(prompt.as_bytes()).await.map_err(|_| {
-            protocol_error("omp headless prompt write failed").with_prompt_dispatched(true)
+            protocol_error("omp headless prompt write failed")
+                .with_stage(FailureStage::PromptDispatch)
+                .with_prompt_dispatched(true)
         })
     };
     tokio::pin!(write);
@@ -486,6 +493,7 @@ async fn write_prompt(
             _ = cancel_notify.notified() => {
                 if cancel_requested.load(Ordering::Acquire) {
                     return Err(Refused::from(Refusal::Cancelled)
+                        .with_stage(FailureStage::Cancel)
                         .with_prompt_dispatched(dispatched.load(Ordering::Acquire)));
                 }
             }
@@ -503,7 +511,7 @@ async fn next_line(
 ) -> Result<Option<Vec<u8>>, Refused> {
     loop {
         if cancel_requested.load(Ordering::Acquire) {
-            return Err(Refusal::Cancelled.into());
+            return Err(Refused::from(Refusal::Cancelled).with_stage(FailureStage::Cancel));
         }
         let read = crate::driver_io::read_line_limited(reader, MAX_LINE_BYTES);
         tokio::pin!(read);
@@ -526,7 +534,8 @@ async fn next_line(
             biased;
             _ = cancel_notify.notified() => {
                 if cancel_requested.load(Ordering::Acquire) {
-                    return Err(Refusal::Cancelled.into());
+                    return Err(Refused::from(Refusal::Cancelled)
+                        .with_stage(FailureStage::Cancel));
                 }
             }
             () = &mut grace => return Ok(None),
@@ -656,7 +665,8 @@ fn with_reclaim_verdict<T>(result: Result<T, Refused>, proof: &ReclaimProof) -> 
                     .err()
                     .map(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>),
                 prompt_dispatched,
-            })
+            }
+            .with_stage(FailureStage::Reclaim))
         }
     }
 }
@@ -666,19 +676,31 @@ fn outcome_for_exit(
     yielded: Option<Value>,
     agent_end: bool,
 ) -> Result<String, Refused> {
+    let with_exit = |error: Refused| match code {
+        Some(exit_code) => error
+            .with_stage(FailureStage::Stream)
+            .with_exit_code(exit_code),
+        None => error.with_stage(FailureStage::Stream),
+    };
     match (code, yielded, agent_end) {
         (Some(0), Some(yielded), true) => serde_json::to_string(&yielded)
-            .map_err(|_| protocol_error("omp headless yield cannot be encoded")),
-        (Some(0) | Some(4), _, _) => Err(protocol_error(
+            .map_err(|_| with_exit(protocol_error("omp headless yield cannot be encoded"))),
+        (Some(0) | Some(4), _, _) => Err(with_exit(protocol_error(
             "omp headless exited without a structured yield",
-        )),
-        (Some(2), _, _) => Err(refused(
+        ))),
+        (Some(2), _, _) => Err(with_exit(refused(
             Refusal::InvalidInput,
             "omp headless rejected the schema or input",
-        )),
-        (Some(1), _, _) => Err(protocol_error("omp headless request failed (exit 1)")),
-        (Some(3), _, _) => Err(protocol_error("omp headless cost cap refused the request")),
-        _ => Err(protocol_error("omp headless exited unexpectedly")),
+        ))),
+        (Some(1), _, _) => Err(with_exit(protocol_error(
+            "omp headless request failed (exit 1)",
+        ))),
+        (Some(3), _, _) => Err(with_exit(protocol_error(
+            "omp headless cost cap refused the request",
+        ))),
+        _ => Err(with_exit(protocol_error(
+            "omp headless exited unexpectedly",
+        ))),
     }
 }
 
@@ -848,22 +870,27 @@ impl Driver for OmpStructuredShotDriver {
         binding_id: Option<&str>,
     ) -> Result<ProbeReport, Refused> {
         if profile != SessionProfile::StructuredShot {
-            return Err(Refusal::Unsupported.into());
+            return Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew));
         }
         let started = Instant::now();
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
             .binding_matching(profile, binding_id, &self.transport())
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
+        validate_transport(&binding.transport)
+            .map_err(|error| error.with_default_stage(FailureStage::Startup))?;
         let launch_args = compose_launch_args(
             HEADLESS_ARGS,
             HEADLESS_SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Append,
-        )?;
-        let guard = TurnGuard::new(None, None)?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
+        let guard = TurnGuard::new(None, None)
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let mut args: Vec<OsString> = launch_args.into_iter().map(OsString::from).collect();
         args.push(OsString::from("--version"));
         let (spawned, stderr) = spawn_process(&verified.canonical, &args, &guard.path, &[]).await?;
@@ -880,7 +907,7 @@ impl Driver for OmpStructuredShotDriver {
                 if code == Some(0) {
                     Ok(())
                 } else {
-                    Err(refused(Refusal::ProbeFailed, "omp headless probe failed"))
+                    Err(probe_exit_refusal(code))
                 }
             });
         let proof = tree
@@ -896,7 +923,9 @@ impl Driver for OmpStructuredShotDriver {
             let tail = stderr_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return Err(append_stderr_diagnostic(error, &tail));
+            return Err(
+                append_stderr_diagnostic(error, &tail).with_default_stage(FailureStage::Startup)
+            );
         }
         let support = support_levels().narrowed(&declared_capabilities());
         Ok(ProbeReport {
@@ -920,7 +949,10 @@ impl Driver for OmpStructuredShotDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_unbounded(runtime, registry, options).await?;
+        let session = self
+            .open_unbounded(runtime, registry, options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 
@@ -931,7 +963,7 @@ impl Driver for OmpStructuredShotDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         if options.profile != SessionProfile::StructuredShot {
-            return Err(Refusal::Unsupported.into());
+            return Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew));
         }
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
@@ -941,31 +973,39 @@ impl Driver for OmpStructuredShotDriver {
                 options.binding.as_deref(),
                 &self.transport(),
             )
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
+        validate_transport(&binding.transport)
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         compose_launch_args(
             HEADLESS_ARGS,
             HEADLESS_SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Append,
-        )?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
             refused(
                 Refusal::InvalidInput,
                 "omp headless working directory is missing",
             )
+            .with_stage(FailureStage::SessionNew)
         })?;
         if !cwd.is_dir() {
             return Err(refused(
                 Refusal::InvalidInput,
                 "omp headless working directory is not a directory",
-            ));
+            )
+            .with_stage(FailureStage::SessionNew));
         }
         if let Some(model) = &options.model {
-            validate_model_selection(model)?;
+            validate_model_selection(model)
+                .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         }
         if let Some(effort) = &options.reasoning_effort {
-            validate_effort(effort)?;
+            validate_effort(effort)
+                .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         }
         let reasoning_effort = options.reasoning_effort.clone().or_else(|| {
             options
@@ -1003,6 +1043,15 @@ impl Driver for OmpStructuredShotDriver {
     }
 }
 
+fn probe_exit_refusal(code: Option<i32>) -> Refused {
+    let refusal = refused(Refusal::ProbeFailed, "omp headless probe failed")
+        .with_stage(FailureStage::Startup);
+    match code {
+        Some(exit_code) => refusal.with_exit_code(exit_code),
+        None => refusal,
+    }
+}
+
 async fn wait_for_exit(tree: &mut ProcessTree, deadline: Instant) -> Result<Option<i32>, Refused> {
     loop {
         match tree.leader() {
@@ -1017,7 +1066,7 @@ async fn wait_for_exit(tree: &mut ProcessTree, deadline: Instant) -> Result<Opti
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(Refusal::Timeout.into());
+            return Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::Startup));
         }
         tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
     }
@@ -1193,8 +1242,10 @@ impl OmpStructuredShotSession {
         task: crate::StructuredShotTask,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        let overlay = render_overlay(self.model.as_ref())?;
-        let guard = TurnGuard::new(Some(&task.output_schema), Some(&overlay))?;
+        let overlay = render_overlay(self.model.as_ref())
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
+        let guard = TurnGuard::new(Some(&task.output_schema), Some(&overlay))
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
         let mut args: Vec<OsString> = self.args.iter().map(OsString::from).collect();
         args.push(OsString::from("--config"));
         args.push(OsString::from(guard.overlay_path()));
@@ -1216,10 +1267,14 @@ impl OmpStructuredShotSession {
         let (stdio, stderr_state, stderr_task) = {
             let mut process = self.process.lock().await;
             if self.closed.load(Ordering::Acquire) {
-                return Err(Refusal::HandleClosed.into());
+                return Err(
+                    Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+                );
             }
             if self.cancel_requested.load(Ordering::Acquire) {
-                return Err(Refusal::Cancelled.into());
+                return Err(
+                    Refused::from(Refusal::Cancelled).with_stage(FailureStage::PromptDispatch)
+                );
             }
             self.reclaim.reset();
             let (spawned, stderr) =
@@ -1250,11 +1305,17 @@ impl OmpStructuredShotSession {
             barrier.release.notified().await;
         }
         let result = if self.cancel_requested.load(Ordering::Acquire) {
-            let prompt_dispatched = match &result {
-                Ok(_) => true,
-                Err(error) => error.prompt_dispatched,
+            let (prompt_dispatched, observed) = match &result {
+                Ok(_) => (true, None),
+                Err(error) => (error.prompt_dispatched, Some(error)),
             };
-            Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(prompt_dispatched))
+            let mut cancelled = Refused::from(Refusal::Cancelled)
+                .with_stage(FailureStage::Cancel)
+                .with_prompt_dispatched(prompt_dispatched);
+            if let Some(error) = observed {
+                cancelled = cancelled.with_observed_codes(error);
+            }
+            Err(cancelled)
         } else {
             result
         };
@@ -1277,7 +1338,7 @@ impl OmpStructuredShotSession {
             let tail = stderr_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            append_stderr_diagnostic(error, &tail)
+            append_stderr_diagnostic(error, &tail).with_default_stage(FailureStage::Stream)
         });
         let result = with_reclaim_verdict(result, &proof);
         let cancelled = self.cancel_requested.load(Ordering::Acquire);
@@ -1297,7 +1358,8 @@ impl OmpStructuredShotSession {
             }
             Err(error) => return Err(error),
         };
-        sink.push(TurnFrame::Text { delta })?;
+        sink.push(TurnFrame::Text { delta })
+            .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
         Ok(TurnOutcome {
             stop: StopReason::EndTurn,
             usage: None,
@@ -1324,7 +1386,7 @@ impl Session for OmpStructuredShotSession {
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::PreludeSeal))
     }
 
     async fn turn(
@@ -1333,14 +1395,20 @@ impl Session for OmpStructuredShotSession {
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         let TurnRequest::StructuredShot(task) = request else {
-            return Err(Refusal::Unsupported.into());
+            return Err(
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::PromptDispatch)
+            );
         };
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
@@ -1368,13 +1436,13 @@ impl Session for OmpStructuredShotSession {
 
     async fn cancel(&self) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Cancel));
         }
         if !self.active.load(Ordering::Acquire) {
-            return Err(Refusal::InvalidInput.into());
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
-            return Err(Refusal::InvalidInput.into());
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         #[cfg(test)]
         if let Some(barrier) = &self.spawn_barrier {
@@ -1391,7 +1459,7 @@ impl Session for OmpStructuredShotSession {
         ensure_reclaimed(&proof)?;
         let _turning = tokio::time::timeout(CANCEL_JOIN_BUDGET, self.turning.lock())
             .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?;
+            .map_err(|_| Refused::from(Refusal::Timeout).with_stage(FailureStage::Cancel))?;
         Ok(())
     }
 
@@ -1423,7 +1491,7 @@ impl Session for OmpStructuredShotSession {
         let proof = self.reclaim(reason, abort).await;
         let _turning = tokio::time::timeout(CANCEL_JOIN_BUDGET, self.turning.lock())
             .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?;
+            .map_err(|_| Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim))?;
         ensure_reclaimed(&proof)?;
         Ok(proof)
     }
@@ -1432,7 +1500,9 @@ impl Session for OmpStructuredShotSession {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::VerifiedRuntime;
     use crate::hub::BoundedSession;
+    use std::error::Error;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     use std::task::Poll;
@@ -2273,7 +2343,7 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             assert_protocol_failure(&result, &frames, "failed final yield");
             let error = result.expect_err("failed final yield must refuse");
             assert_eq!(error.message, "omp headless yield tool failed");
-            assert!(error.source.is_none());
+            assert!(error.source.is_none() || error.diagnostic().is_some());
         }
     }
 
@@ -2499,7 +2569,7 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
                 &tail,
             );
             assert_eq!(error.code, expected, "{raw}");
-            assert!(error.source.is_none());
+            assert!(error.source.is_none() || error.diagnostic().is_some());
             assert!(!error.prompt_dispatched);
             for forbidden in ["secret", "alice", "API_KEY"] {
                 assert!(
@@ -2515,11 +2585,15 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             Refused {
                 prompt_dispatched: true,
                 ..refused(Refusal::ProtocolError, "primary")
-            },
+            }
+            .with_exit_code(1)
+            .with_protocol_code(-32091),
             &tail,
         );
         assert_eq!(error.code, Refusal::RateLimited);
         assert!(error.prompt_dispatched);
+        assert_eq!(error.exit_code(), Some(1));
+        assert_eq!(error.protocol_code(), Some(-32091));
     }
 
     #[test]
@@ -2537,7 +2611,10 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         ];
         for (code, reclassified) in cases {
             let mapped = append_stderr_diagnostic(refused(code, "primary refusal"), &auth);
-            assert!(mapped.source.is_none(), "{code:?} gained a source");
+            assert!(
+                mapped.source.is_none() || mapped.diagnostic().is_some(),
+                "{code:?} gained an unexpected source"
+            );
             if reclassified {
                 assert_eq!(mapped.code, Refusal::HostAuthUnavailable, "{code:?}");
                 for forbidden in [
@@ -2578,7 +2655,7 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
         let error = result.expect_err("invalid input must stay invalid input");
         assert_eq!(error.code, Refusal::InvalidInput);
-        assert!(error.source.is_none());
+        assert!(error.source.is_none() || error.diagnostic().is_some());
         assert!(
             frames.is_empty(),
             "invalid input emitted frames: {frames:?}"
@@ -2589,6 +2666,35 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     }
 
     #[tokio::test]
+    async fn probe_signal_exit_reports_no_exit_code() {
+        let root = tempfile::tempdir().expect("fixture root");
+        write_executable(root.path(), "#!/bin/sh\nkill -TERM $$\n");
+        let verified = VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "structured_shot".to_owned(),
+                profiles: vec![SessionProfile::StructuredShot],
+                transport: Transport::Headless {
+                    protocol: PROTOCOL.to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &root.path().join("omp"),
+        )
+        .expect("verify omp fixture");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let error = OmpStructuredShotDriver::new()
+            .probe(&runtime, &registry, SessionProfile::StructuredShot)
+            .await
+            .expect_err("signal exit must refuse probe");
+        assert_eq!(error.code, Refusal::ProbeFailed);
+        assert_eq!(error.stage(), Some(crate::FailureStage::Startup));
+        assert_eq!(error.exit_code(), None);
+    }
+
+    #[tokio::test]
     async fn run_turn_protocol_error_with_auth_stderr_maps_to_sanitized_host_auth() {
         let script = protocol_script(
             "cat >/dev/null\nprintf '%s\\n' '401 Unauthorized: API_KEY=sentinel-structured-shot-key /private/path' >&2\nexit 1\n",
@@ -2596,7 +2702,7 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
         let error = result.expect_err("protocol auth failure must refuse");
         assert_eq!(error.code, Refusal::HostAuthUnavailable);
-        assert!(error.source.is_none());
+        assert!(error.source.is_none() || error.diagnostic().is_some());
         assert!(frames.is_empty(), "auth failure emitted frames: {frames:?}");
         for forbidden in [
             "sentinel-structured-shot-key",
@@ -2634,13 +2740,19 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             .await
             .expect_err("failed reclaim must win over auth stderr");
         assert_eq!(error.code, Refusal::ReclaimUnverified);
-        let source = error
-            .source
-            .as_ref()
-            .and_then(|source| source.downcast_ref::<Refused>())
+        let mut current: &(dyn std::error::Error + 'static) = error
+            .source()
             .expect("primary auth refusal must remain the reclaim source");
+        let source = loop {
+            if let Some(refused) = current.downcast_ref::<Refused>() {
+                break refused;
+            }
+            current = current
+                .source()
+                .expect("primary auth refusal must remain reachable in the source chain");
+        };
         assert_eq!(source.code, Refusal::HostAuthUnavailable);
-        assert!(source.source.is_none());
+        assert!(!source.has_cause());
         assert_eq!(
             source.message,
             "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
@@ -3030,5 +3142,67 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         assert_eq!(error.code, Refusal::HandleClosed);
         let proof = session.close().await.expect("close");
         assert_clean_proof(&proof);
+    }
+    #[tokio::test]
+    async fn public_preconditions_carry_prelude_and_prompt_stages() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let session = test_session(root.path(), None);
+        let error = session.attest().await.expect_err("attest unsupported");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::PreludeSeal));
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut (),
+            )
+            .await
+            .expect_err("wrong request must refuse");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        session.closed.store(true, Ordering::Release);
+        let error = session
+            .turn(
+                TurnRequest::StructuredShot(crate::StructuredShotTask::new(
+                    "hello",
+                    serde_json::json!({"type": "object"}),
+                )),
+                &mut (),
+            )
+            .await
+            .expect_err("closed turn must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+    }
+
+    #[test]
+    fn diagnostic_structured_shot_wiring_carries_exit_code_and_stage() {
+        let refusal = super::outcome_for_exit(Some(2), None, false).expect_err("schema rejection");
+        assert_eq!(refusal.stage(), Some(crate::FailureStage::Stream));
+        assert_eq!(refusal.exit_code(), Some(2));
+        let auth = super::host_auth_unavailable(DriverId::OmpStructuredShot);
+        assert_eq!(auth.stage(), Some(crate::FailureStage::AuthCheck));
+        let cancelled = super::refused(Refusal::InvalidInput, "fixture")
+            .with_stage(crate::FailureStage::Cancel);
+        assert_eq!(cancelled.stage(), Some(crate::FailureStage::Cancel));
+        let unobserved = super::probe_exit_refusal(None);
+        assert_eq!(unobserved.code, Refusal::ProbeFailed);
+        assert_eq!(unobserved.stage(), Some(crate::FailureStage::Startup));
+        assert_eq!(unobserved.exit_code(), None);
+        let observed = super::probe_exit_refusal(Some(3));
+        assert_eq!(observed.exit_code(), Some(3));
+
+        let mut auth_stderr = StderrTail::default();
+        auth_stderr.push(b"401 Unauthorized: API_KEY=secret\n");
+        let auth = super::append_stderr_diagnostic(
+            super::refused(Refusal::ProtocolError, "primary")
+                .with_protocol_code(-32092)
+                .with_exit_code(1),
+            &auth_stderr,
+        );
+        assert_eq!(auth.code, Refusal::HostAuthUnavailable);
+        assert_eq!(auth.protocol_code(), Some(-32092));
+        assert_eq!(auth.exit_code(), Some(1));
     }
 }

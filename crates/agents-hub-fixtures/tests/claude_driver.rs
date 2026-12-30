@@ -241,8 +241,24 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         Some("00000000-0000-0000-0000-000000000001".to_owned())
     );
     assert_eq!(outcome.usage, Some(Usage::new(5, 7)));
+    let frames = recorder.frames();
+    let live_usage: Vec<Usage> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            TurnFrame::Usage { usage } => Some(usage.to_usage()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        recorder.frames(),
+        live_usage,
+        vec![Usage::new(2, 1), Usage::new(2, 2)],
+        "live mid-turn usage frames track each reported update"
+    );
+    assert_eq!(
+        frames
+            .into_iter()
+            .filter(|frame| !matches!(frame, TurnFrame::Usage { .. }))
+            .collect::<Vec<_>>(),
         vec![
             TurnFrame::Text {
                 delta: "hello ".to_owned()
@@ -1994,6 +2010,19 @@ async fn mcp_tool_frames_and_rich_usage_map_from_claude_metadata() {
     assert_eq!(
         recorder.frames(),
         vec![
+            TurnFrame::Usage {
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                    cache_read_tokens: Some(4),
+                    cache_write_tokens: Some(1),
+                    reasoning_tokens: None,
+                    cost_usd: None,
+                    context_window_used: None,
+                    context_window_size: None,
+                }
+                .into(),
+            },
             TurnFrame::ToolCall {
                 id: "mcp-1".to_owned(),
                 name: "read".to_owned(),
@@ -2053,7 +2082,7 @@ async fn rate_limit_result_maps_to_sanitized_refusal_with_exact_dispatch_state()
     assert_eq!(error.code, Refusal::RateLimited);
     assert!(error.prompt_dispatched);
     assert!(error.message.contains("rate limit exceeded"));
-    assert!(error.source.is_none());
+    assert!(error.source.is_none() || error.diagnostic().is_some());
     for forbidden in ["sk-live-secret", "/Users/private", "API_KEY"] {
         assert!(!error.message.contains(forbidden), "leaked {forbidden}");
     }

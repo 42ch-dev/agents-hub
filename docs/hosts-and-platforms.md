@@ -14,7 +14,7 @@ choices, platform support, CI triggers, development tooling, and workspace layou
 | agents-hub MSRV (rust-version) | `1.89` |
 | agents-hub-nshm MSRV (rust-version) | `1.97` |
 | agents-hub default features | `all-drivers` |
-| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
+| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers`, `tracing` |
 | agents-hub-nshm default features | `none` |
 | agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
 | nsh-core | `0.11.1` |

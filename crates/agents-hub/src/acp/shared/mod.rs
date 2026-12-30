@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::ChildStdout;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
-use crate::refusal::upstream_refusal;
+use crate::refusal::{FailureStage, upstream_refusal};
 use crate::supervise::{
     AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest,
     SpawnSpec, StdioMode, Supervisor, TreeStdio, ensure_reclaimed,
@@ -23,7 +23,7 @@ use crate::{
     HostAuthStatus, ModelInfo, ModelSelection, PermissionMode, ProbeReport, PureReasoningSupport,
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage,
+    Usage, UsageFrame,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -57,6 +57,7 @@ const SESSION_BUDGET: Duration = Duration::from_secs(30);
 // Total handshake bound covers every stage plus reclaim cleanup margin so a slow
 // initialize never starves session/new below its own stage budget.
 const HANDSHAKE_CLEANUP_MARGIN: Duration = Duration::from_secs(5);
+#[cfg(test)]
 const HANDSHAKE_BUDGET: Duration = STARTUP_BUDGET
     .saturating_add(INITIALIZE_BUDGET)
     .saturating_add(SESSION_BUDGET)
@@ -68,27 +69,110 @@ const EXIT_OBSERVATION_BUDGET: Duration = Duration::from_millis(500);
 const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
 const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "ACP host authentication is unavailable; log in with the ACP host or configure credentials in the ACP host's own configuration or the caller environment";
 
+/// Explicit ACP protocol-step deadline budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AcpTimeouts {
+    /// Bound from spawn to the first stdout byte.
+    pub startup: Duration,
+    /// Bound for the initialize response after the first byte.
+    pub initialize: Duration,
+    /// Bound for session/new, session/load and session/resume.
+    pub session: Duration,
+    /// Bound for a cancelled turn to settle.
+    pub cancel_wait: Duration,
+}
+
+impl Default for AcpTimeouts {
+    fn default() -> Self {
+        Self {
+            startup: STARTUP_BUDGET,
+            initialize: INITIALIZE_BUDGET,
+            session: SESSION_BUDGET,
+            cancel_wait: CANCEL_WAIT_BUDGET,
+        }
+    }
+}
+
+impl AcpTimeouts {
+    /// Creates the production ACP deadline budgets.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the first-byte startup budget.
+    #[must_use]
+    pub fn with_startup(mut self, startup: Duration) -> Self {
+        self.startup = startup;
+        self
+    }
+
+    /// Replaces the initialize response budget.
+    #[must_use]
+    pub fn with_initialize(mut self, initialize: Duration) -> Self {
+        self.initialize = initialize;
+        self
+    }
+
+    /// Replaces the session request budget.
+    #[must_use]
+    pub fn with_session(mut self, session: Duration) -> Self {
+        self.session = session;
+        self
+    }
+
+    /// Replaces the cancel wait budget.
+    #[must_use]
+    pub fn with_cancel_wait(mut self, cancel_wait: Duration) -> Self {
+        self.cancel_wait = cancel_wait;
+        self
+    }
+
+    fn handshake_budget(&self) -> Duration {
+        self.startup
+            .saturating_add(self.initialize)
+            .saturating_add(self.session)
+            .saturating_add(HANDSHAKE_CLEANUP_MARGIN)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Deadlines {
     started: Instant,
     latency_started: Instant,
+    timeouts: AcpTimeouts,
 }
 
 impl Deadlines {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_timeouts(AcpTimeouts::default())
+    }
+
+    fn with_timeouts(timeouts: AcpTimeouts) -> Self {
         let started = Instant::now();
         Self {
             started,
             latency_started: started,
+            timeouts,
         }
     }
 
     fn startup_deadline(&self) -> Instant {
-        self.started + STARTUP_BUDGET
+        self.started + self.timeouts.startup
     }
 
     fn total_deadline(&self) -> Instant {
-        self.started + HANDSHAKE_BUDGET
+        self.started + self.timeouts.handshake_budget()
+    }
+
+    fn initialize_budget(&self) -> Duration {
+        self.timeouts.initialize
+    }
+
+    fn session_budget(&self) -> Duration {
+        self.timeouts.session
     }
 
     fn mark_handshake_start(&mut self) {
@@ -124,6 +208,7 @@ impl Deadlines {
             if timed_out {
                 primary.message = format!("{}; TIMEOUT:shutdown", primary.message);
                 primary.code = Refusal::Timeout;
+                primary = primary.with_stage(FailureStage::Reclaim);
             }
             return primary;
         }
@@ -143,7 +228,7 @@ impl Deadlines {
             Refusal::ReclaimUnverified
         };
         primary.message = message;
-        primary
+        primary.with_stage(FailureStage::Reclaim)
     }
 }
 
@@ -271,6 +356,7 @@ impl HandshakeTrace {
                 self.summary()
             ),
         )
+        .with_stage(stage.failure_stage())
     }
 
     fn mark_startup_timeout(&self) {
@@ -285,7 +371,17 @@ impl HandshakeTrace {
         if self.startup_timed_out() {
             self.timeout(HandshakeStage::Startup)
         } else {
-            map_acp_error(error)
+            map_acp_error(error).with_default_stage(self.stage().failure_stage())
+        }
+    }
+}
+
+impl HandshakeStage {
+    const fn failure_stage(self) -> FailureStage {
+        match self {
+            Self::Startup => FailureStage::Startup,
+            Self::Initialize => FailureStage::Initialize,
+            Self::SessionNew => FailureStage::SessionNew,
         }
     }
 }
@@ -394,20 +490,24 @@ async fn wait_handshake<T>(
                 Err(refused(
                     Refusal::ProtocolError,
                     "ACP connection ended during handshake",
-                ))
+                )
+                .with_stage(trace.stage().failure_stage()))
             }
         }
         Err(_) => Err(trace.timeout(trace.stage())),
     }
 }
 
-async fn observe_leader_exit(tree: &mut ProcessTree, deadlines: &Deadlines) -> Option<bool> {
+async fn observe_leader_exit(
+    tree: &mut ProcessTree,
+    deadlines: &Deadlines,
+) -> Option<std::process::ExitStatus> {
     let deadline = deadlines
         .total_deadline()
         .min(Instant::now() + EXIT_OBSERVATION_BUDGET);
     loop {
         match tree.leader() {
-            LeaderState::Exited(status) => return Some(status.success()),
+            LeaderState::Exited(status) => return Some(status),
             LeaderState::Alive => {}
             LeaderState::AlreadyReaped | LeaderState::ObservationFailed => return None,
         }
@@ -451,11 +551,16 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
 }
 
 fn map_acp_error(error: AcpError) -> Refused {
+    let protocol_code = i64::from(i32::from(error.code));
     if error.code == ErrorCode::AUTH_REQUIRED {
-        return refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE);
+        return refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE)
+            .with_stage(FailureStage::AuthCheck)
+            .with_protocol_code(protocol_code);
     }
     if error.code == ErrorCode::REQUEST_CANCELLED {
-        return refused(Refusal::Cancelled, "ACP peer returned an error");
+        return refused(Refusal::Cancelled, "ACP peer returned an error")
+            .with_stage(FailureStage::Cancel)
+            .with_protocol_code(protocol_code);
     }
     // Peer text is classified and summarized only when it maps to an
     // actionable refusal, so unclassified peer text never reaches callers.
@@ -464,6 +569,7 @@ fn map_acp_error(error: AcpError) -> Refused {
         "ACP peer returned an error",
         &acp_error_detail(&error),
     )
+    .with_protocol_code(protocol_code)
 }
 
 fn acp_error_detail(error: &AcpError) -> String {
@@ -486,6 +592,7 @@ fn acp_error_detail(error: &AcpError) -> String {
 }
 
 fn map_session_load_error(error: AcpError) -> Refused {
+    let protocol_code = i64::from(i32::from(error.code));
     if error.code == ErrorCode::AUTH_REQUIRED {
         map_acp_error(error)
     } else {
@@ -493,10 +600,13 @@ fn map_session_load_error(error: AcpError) -> Refused {
             Refusal::CapabilityUnproven,
             "ACP peer rejected session/load",
         )
+        .with_stage(FailureStage::SessionNew)
+        .with_protocol_code(protocol_code)
     }
 }
 
 fn map_session_resume_error(error: AcpError) -> Refused {
+    let protocol_code = i64::from(i32::from(error.code));
     if error.code == ErrorCode::AUTH_REQUIRED {
         map_acp_error(error)
     } else {
@@ -504,6 +614,8 @@ fn map_session_resume_error(error: AcpError) -> Refused {
             Refusal::CapabilityUnproven,
             "ACP peer rejected session/resume",
         )
+        .with_stage(FailureStage::SessionNew)
+        .with_protocol_code(protocol_code)
     }
 }
 
@@ -591,7 +703,7 @@ async fn apply_session_config_option(
 ) -> Result<(), Refused> {
     let request = SetSessionConfigOptionRequest::new(session_id.clone(), option_id.clone(), value);
     let response = tokio::time::timeout(
-        deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+        deadlines.remaining(HandshakeStage::SessionNew, deadlines.session_budget()),
         connection.send_request(request).block_task(),
     )
     .await
@@ -609,21 +721,38 @@ async fn apply_session_config_option(
 }
 
 fn refine_process_exit_refusal(
-    refusal: &mut Refused,
-    exited_successfully: bool,
+    refusal: Refused,
+    status: std::process::ExitStatus,
     startup_timed_out: bool,
-) {
-    if refusal.code == Refusal::HostAuthUnavailable {
-        return;
-    }
-    if !exited_successfully {
-        *refusal = refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
+) -> Refused {
+    let observed_exit = refusal.exit_code();
+    let observed_protocol = refusal.protocol_code();
+    let exit_code = status.code().or(observed_exit);
+    let stage = refusal.stage().unwrap_or(FailureStage::Startup);
+    let refined = if refusal.code != Refusal::HostAuthUnavailable && !status.success() {
+        Some(refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully").with_stage(stage))
     } else if refusal.code == Refusal::Timeout && !startup_timed_out {
-        *refusal = refused(
-            Refusal::ProtocolError,
-            "ACP process closed before handshake completed",
-        );
+        Some(
+            refused(
+                Refusal::ProtocolError,
+                "ACP process closed before handshake completed",
+            )
+            .with_stage(stage),
+        )
+    } else {
+        None
+    };
+    let mut refusal = match refined {
+        Some(refined) => refined,
+        None => refusal,
+    };
+    if let Some(code) = exit_code {
+        refusal = refusal.with_exit_code(code);
     }
+    if let Some(code) = observed_protocol {
+        refusal = refusal.with_protocol_code(code);
+    }
+    refusal
 }
 
 fn acp_content_blocks(
@@ -729,9 +858,11 @@ fn map_mcp_servers(
                     return Err(refused(
                         Refusal::Unsupported,
                         "ACP peer does not advertise HTTP MCP transport",
-                    ));
+                    )
+                    .with_stage(FailureStage::SessionNew));
                 }
-                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys, session_env)?
+                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys, session_env)
+                    .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?
                     .into_iter()
                     .map(|(name, value)| HttpHeader::new(name, value))
                     .collect();
@@ -745,9 +876,11 @@ fn map_mcp_servers(
                     return Err(refused(
                         Refusal::Unsupported,
                         "ACP peer does not advertise SSE MCP transport",
-                    ));
+                    )
+                    .with_stage(FailureStage::SessionNew));
                 }
-                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys, session_env)?
+                let headers = crate::contracts::resolve_mcp_headers(&header_env_keys, session_env)
+                    .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?
                     .into_iter()
                     .map(|(name, value)| HttpHeader::new(name, value))
                     .collect();
@@ -949,7 +1082,9 @@ fn map_notification(
             .usage
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(usage);
-        return None;
+        return Some(TurnFrame::Usage {
+            usage: UsageFrame::from(usage),
+        });
     }
     if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
         let (advertised, current) = parse_model_config_options(Some(&update.config_options));
@@ -1026,16 +1161,20 @@ async fn spawn_acp(
     let verified = registry.resolve(runtime)?;
     let binding = verified
         .binding_matching(profile, binding_id, transport)
-        .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no matching ACP binding"))?;
+        .ok_or_else(|| {
+            refused(Refusal::Unsupported, "runtime has no matching ACP binding")
+                .with_stage(FailureStage::SessionNew)
+        })?;
     let Transport::Acp { args } = &binding.transport else {
-        return Err(refused(
-            Refusal::Unsupported,
-            "runtime transport is not ACP",
-        ));
+        return Err(
+            refused(Refusal::Unsupported, "runtime transport is not ACP")
+                .with_stage(FailureStage::SessionNew),
+        );
     };
     let program = verified.canonical.clone();
     let client_info = verified.client_info.clone();
-    let composed = compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, args, ExtraArgPolicy::Append)?;
+    let composed = compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, args, ExtraArgPolicy::Append)
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
     let os_args: Vec<OsString> = composed.iter().map(OsString::from).collect();
     let spec = SpawnSpec {
         program: &program,
@@ -1046,7 +1185,10 @@ async fn spawn_acp(
         stdout: StdioMode::Piped,
         stderr: StdioMode::Null,
     };
-    let spawned = supervisor.spawn(spec).await?;
+    let spawned = supervisor
+        .spawn(spec)
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Spawn))?;
     let (tree, stdio) = spawned.into_parts();
     Ok((tree, stdio, runtime.clone(), client_info))
 }
@@ -1143,13 +1285,13 @@ fn acp_response_for_decision(
 async fn interactive_permission_response(
     request: &RequestPermissionRequest,
     handler: Option<&dyn ApprovalHandler>,
-) -> RequestPermissionResponse {
+) -> Result<RequestPermissionResponse, Refused> {
     let Some(handler) = handler else {
-        return acp_denied(request);
+        return Ok(acp_denied(request));
     };
     match handler.approve(acp_approval_request(request)).await {
-        Ok(decision) => acp_response_for_decision(request, decision),
-        Err(_) => acp_denied(request),
+        Ok(decision) => Ok(acp_response_for_decision(request, decision)),
+        Err(refusal) => Err(refusal.with_default_stage(FailureStage::Approval)),
     }
 }
 
@@ -1167,6 +1309,7 @@ fn initialize_request(client_info: Option<&ClientInfo>) -> InitializeRequest {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AcpDriver {
     supervisor: Supervisor,
+    timeouts: AcpTimeouts,
 }
 
 impl AcpDriver {
@@ -1175,6 +1318,16 @@ impl AcpDriver {
     pub fn new() -> Self {
         Self {
             supervisor: Supervisor::new(),
+            timeouts: AcpTimeouts::default(),
+        }
+    }
+
+    /// Creates an ACP driver with explicit deadline budgets.
+    #[must_use]
+    pub fn with_timeouts(timeouts: AcpTimeouts) -> Self {
+        Self {
+            supervisor: Supervisor::new(),
+            timeouts,
         }
     }
 
@@ -1189,7 +1342,7 @@ impl AcpDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
-        let deadlines = Deadlines::new();
+        let deadlines = Deadlines::with_timeouts(self.timeouts);
         let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
             &self.supervisor,
@@ -1258,7 +1411,21 @@ impl AcpDriver {
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _cx| {
                     let response = if mode == PermissionMode::Interactive {
-                        interactive_permission_response(&request, approval_handler.as_deref()).await
+                        match interactive_permission_response(&request, approval_handler.as_deref())
+                            .await
+                        {
+                            Ok(response) => response,
+                            Err(refusal) => {
+                                return responder.respond_with_error(AcpError::new(
+                                    agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                                    refusal
+                                        .stage()
+                                        .map_or("approval handler refused".to_owned(), |stage| {
+                                            format!("approval handler refused at {stage}")
+                                        }),
+                                ));
+                            }
+                        }
                     } else {
                         permission_response(&request, mode)
                     };
@@ -1280,7 +1447,12 @@ impl AcpDriver {
                 .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
                     let init = match await_initialize_response(
                         &task_trace,
-                        || deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+                        || {
+                            deadlines.remaining(
+                                HandshakeStage::Initialize,
+                                deadlines.initialize_budget(),
+                            )
+                        },
                         connection
                             .send_request(initialize_request(client_info.as_ref()))
                             .block_task(),
@@ -1310,7 +1482,8 @@ impl AcpDriver {
                                 let _ = ready_tx.send(Err(refused(
                                     Refusal::Unsupported,
                                     "ACP agent does not advertise systemPrompt",
-                                )));
+                                )
+                                .with_stage(FailureStage::Initialize)));
                                 return Ok(());
                             }
                             Some(SystemPrompt::new(vec![ContentBlock::Text(
@@ -1332,7 +1505,8 @@ impl AcpDriver {
                         let _ = ready_tx.send(Err(refused(
                             Refusal::Unsupported,
                             "ACP peer does not advertise session/resume or session/load",
-                        )));
+                        )
+                        .with_stage(FailureStage::SessionNew)));
                         return Ok(());
                     }
                     let mcp_servers = match map_mcp_servers(
@@ -1342,7 +1516,8 @@ impl AcpDriver {
                     ) {
                         Ok(servers) => servers,
                         Err(error) => {
-                            let _ = ready_tx.send(Err(error));
+                            let _ = ready_tx
+                                .send(Err(error.with_default_stage(FailureStage::SessionNew)));
                             return Ok(());
                         }
                     };
@@ -1353,7 +1528,10 @@ impl AcpDriver {
                                 .mcp_servers(mcp_servers)
                                 .system_prompt(system_prompt.clone());
                             match tokio::time::timeout(
-                                deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                                deadlines.remaining(
+                                    HandshakeStage::SessionNew,
+                                    deadlines.session_budget(),
+                                ),
                                 connection.send_request(request).block_task(),
                             )
                             .await
@@ -1379,7 +1557,10 @@ impl AcpDriver {
                                 .mcp_servers(mcp_servers)
                                 .system_prompt(system_prompt.clone());
                             let load_result = tokio::time::timeout(
-                                deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                                deadlines.remaining(
+                                    HandshakeStage::SessionNew,
+                                    deadlines.session_budget(),
+                                ),
                                 connection.send_request(request).block_task(),
                             )
                             .await;
@@ -1404,7 +1585,8 @@ impl AcpDriver {
                             .mcp_servers(mcp_servers)
                             .system_prompt(system_prompt.clone());
                         match tokio::time::timeout(
-                            deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                            deadlines
+                                .remaining(HandshakeStage::SessionNew, deadlines.session_budget()),
                             connection.send_request(request).block_task(),
                         )
                         .await
@@ -1428,7 +1610,8 @@ impl AcpDriver {
                             let _ = ready_tx.send(Err(refused(
                                 Refusal::Unsupported,
                                 "ACP session does not advertise a model config option",
-                            )));
+                            )
+                            .with_stage(FailureStage::SessionNew)));
                             return Ok(());
                         };
                         let model_option_id = model_option.id.clone();
@@ -1454,7 +1637,8 @@ impl AcpDriver {
                             let _ = ready_tx.send(Err(refused(
                                 Refusal::Unsupported,
                                 "ACP session does not advertise a thought level config option",
-                            )));
+                            )
+                            .with_stage(FailureStage::SessionNew)));
                             return Ok(());
                         };
                         let thought_option_id = thought_option.id.clone();
@@ -1512,19 +1696,18 @@ impl AcpDriver {
                 connection_task: Mutex::new(Some(join)),
 
                 runtime: runtime_handle,
+                timeouts: self.timeouts,
                 closed: AtomicBool::new(false),
                 close_proof: Mutex::new(None),
                 prompt_dispatched: Arc::new(AtomicBool::new(false)),
             }),
-            Err(mut refusal) => {
-                if let Some(exited_successfully) = observe_leader_exit(&mut tree, &deadlines).await
-                {
-                    refine_process_exit_refusal(
-                        &mut refusal,
-                        exited_successfully,
-                        trace.startup_timed_out(),
-                    );
-                }
+            Err(refusal) => {
+                let refusal = match observe_leader_exit(&mut tree, &deadlines).await {
+                    Some(status) => {
+                        refine_process_exit_refusal(refusal, status, trace.startup_timed_out())
+                    }
+                    None => refusal,
+                };
 
                 join.abort();
                 let proof = tree.reclaim(deadlines.shutdown_request()).await;
@@ -1608,7 +1791,7 @@ impl Driver for AcpDriver {
         profile: SessionProfile,
         binding_id: Option<&str>,
     ) -> Result<ProbeReport, Refused> {
-        let mut deadlines = Deadlines::new();
+        let mut deadlines = Deadlines::with_timeouts(self.timeouts);
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
             &self.supervisor,
@@ -1620,7 +1803,8 @@ impl Driver for AcpDriver {
             &self.transport(),
             &[],
         )
-        .await?;
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Startup))?;
 
         let mode = PermissionMode::DenyAll;
         let trace = HandshakeTrace::new(deadlines.started);
@@ -1655,7 +1839,12 @@ impl Driver for AcpDriver {
                 .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
                     let outcome = match await_initialize_response(
                         &task_trace,
-                        || deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+                        || {
+                            deadlines.remaining(
+                                HandshakeStage::Initialize,
+                                deadlines.initialize_budget(),
+                            )
+                        },
                         connection
                             .send_request(initialize_request(client_info.as_ref()))
                             .block_task(),
@@ -1678,12 +1867,18 @@ impl Driver for AcpDriver {
                 .await;
             let _ = result;
         });
-        let mut handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
-        if let Err(refusal) = &mut handshake
-            && let Some(exited_successfully) = observe_leader_exit(&mut tree, &deadlines).await
-        {
-            refine_process_exit_refusal(refusal, exited_successfully, trace.startup_timed_out());
-        }
+        let handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
+        let handshake = match handshake {
+            Ok(value) => Ok(value),
+            Err(refusal) => match observe_leader_exit(&mut tree, &deadlines).await {
+                Some(status) => Err(refine_process_exit_refusal(
+                    refusal,
+                    status,
+                    trace.startup_timed_out(),
+                )),
+                None => Err(refusal),
+            },
+        };
         join.abort();
         let proof = tree.reclaim(deadlines.shutdown_request()).await;
         let handshake = match handshake {
@@ -1729,7 +1924,10 @@ impl Driver for AcpDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_unbounded(runtime, registry, options).await?;
+        let session = self
+            .open_unbounded(runtime, registry, options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 
@@ -1756,6 +1954,7 @@ pub struct AcpSession {
     connection_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 
     runtime: RuntimeHandle,
+    timeouts: AcpTimeouts,
     closed: AtomicBool,
     close_proof: Mutex<Option<ReclaimProof>>,
     prompt_dispatched: Arc<AtomicBool>,
@@ -1792,12 +1991,12 @@ impl AcpSession {
         let request =
             SetSessionConfigOptionRequest::new(self.session_id.clone(), option_id.clone(), value);
         let response = tokio::time::timeout(
-            SESSION_BUDGET,
+            self.timeouts.session,
             self.connection.send_request(request).block_task(),
         )
         .await
-        .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(map_acp_error)?;
+        .map_err(|_| Refused::from(Refusal::Timeout).with_stage(FailureStage::Catalog))?
+        .map_err(|error| map_acp_error(error).with_default_stage(FailureStage::Catalog))?;
         if !response.config_options.is_empty() {
             *config_options = Some(response.config_options);
         } else if let Some(options) = config_options.as_mut()
@@ -1830,12 +2029,14 @@ impl AcpSession {
             return Err(refused(
                 Refusal::Unsupported,
                 "ACP set_model does not accept a service tier override",
-            ));
+            )
+            .with_stage(FailureStage::Catalog));
         }
-        crate::contracts::validate_model_switch(&selection)?;
+        crate::contracts::validate_model_switch(&selection)
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         let _switch = self.shared.switch.lock().await;
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         if self
             .shared
@@ -1847,7 +2048,8 @@ impl AcpSession {
             return Err(refused(
                 Refusal::InvalidInput,
                 "cannot switch models during an active turn",
-            ));
+            )
+            .with_stage(FailureStage::Catalog));
         }
         let mut config_options = self
             .shared
@@ -1860,7 +2062,8 @@ impl AcpSession {
             return Err(refused(
                 Refusal::Unsupported,
                 "ACP session does not advertise a model config option",
-            ));
+            )
+            .with_stage(FailureStage::Catalog));
         };
         let model_option_id = model_option.id.clone();
         let thought_option_id = if selection.reasoning_effort.is_some() {
@@ -1870,7 +2073,8 @@ impl AcpSession {
                     return Err(refused(
                         Refusal::Unsupported,
                         "ACP session does not advertise a thought level config option",
-                    ));
+                    )
+                    .with_stage(FailureStage::Catalog));
                 }
             }
         } else {
@@ -1898,7 +2102,7 @@ impl AcpSession {
     /// Returned models pass through the catalog model sanitizer.
     pub async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         let models = self
             .shared
@@ -1918,7 +2122,7 @@ impl AcpSession {
     /// The returned model passes through the catalog model sanitizer.
     pub async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         let models = self
             .shared
@@ -1951,7 +2155,9 @@ impl AcpSession {
         let tree = self.process.lock().expect("process lock").take();
         let proof = match tree {
             Some(tree) => tree.reclaim(request).await,
-            None => return Err(Refusal::HandleClosed.into()),
+            None => {
+                return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Reclaim));
+            }
         };
         *self.close_proof.lock().expect("close proof lock") = Some(proof.clone());
         if let Some(handle) = self.connection_task.lock().expect("task lock").take() {
@@ -2054,30 +2260,41 @@ impl Session for AcpSession {
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         let content = match request {
             TurnRequest::PureReasoning(pure) => vec![crate::ContentBlock::Text {
-                text: crate::acp::pure::prepare_pure(pure).await?,
+                text: crate::acp::pure::prepare_pure(pure)
+                    .await
+                    .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal))?,
             }],
             TurnRequest::Agentic { prompt } => vec![crate::ContentBlock::Text { text: prompt }],
             TurnRequest::Multimodal { content } => content,
-            TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
+            TurnRequest::StructuredShot(_) => {
+                return Err(
+                    Refused::from(Refusal::Unsupported).with_stage(FailureStage::PromptDispatch)
+                );
+            }
         };
-        let blocks = acp_content_blocks(content, &self.prompt_capabilities)?;
+        let blocks = acp_content_blocks(content, &self.prompt_capabilities)
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
         let turn_id = self.shared.next_turn.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::channel(TURN_CHANNEL_CAPACITY);
         {
             let _switch = self.shared.switch.lock().await;
             let mut slot = self.shared.turn.lock().expect("turn slot lock");
             if self.closed.load(Ordering::SeqCst) {
-                return Err(Refusal::HandleClosed.into());
+                return Err(
+                    Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+                );
             }
             if slot.is_some() {
-                return Err(refused(
-                    Refusal::InvalidInput,
-                    "a turn is already in progress",
-                ));
+                return Err(
+                    refused(Refusal::InvalidInput, "a turn is already in progress")
+                        .with_stage(FailureStage::PromptDispatch),
+                );
             }
             *slot = Some((turn_id, tx.clone()));
             self.shared.active.send_replace(true);
@@ -2105,7 +2322,11 @@ impl Session for AcpSession {
                 .send_request(PromptRequest::new(session_id, blocks))
                 .block_task()
                 .await
-                .map_err(|error| map_acp_error(error).with_prompt_dispatched(true))
+                .map_err(|error| {
+                    map_acp_error(error)
+                        .with_stage(FailureStage::PromptDispatch)
+                        .with_prompt_dispatched(true)
+                })
                 .and_then(|response| {
                     map_stop(response.stop_reason)
                         .map(|stop| TurnOutcome {
@@ -2115,15 +2336,22 @@ impl Session for AcpSession {
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner()),
                         })
-                        .map_err(|error| error.with_prompt_dispatched(true))
+                        .map_err(|error| {
+                            error
+                                .with_stage(FailureStage::Stream)
+                                .with_prompt_dispatched(true)
+                        })
                 });
             finish_turn(&shared, turn_id, &tx, result).await;
         });
         loop {
             match rx.recv().await {
                 Some(TurnEvent::Frame(frame)) => {
-                    sink.push(frame)
-                        .map_err(|error| error.with_prompt_dispatched(true))?;
+                    sink.push(frame).map_err(|error| {
+                        error
+                            .with_default_stage(FailureStage::Stream)
+                            .with_prompt_dispatched(true)
+                    })?;
                 }
                 Some(TurnEvent::Done(result)) => {
                     guard.disarm();
@@ -2134,6 +2362,7 @@ impl Session for AcpSession {
                         Refusal::ProtocolError,
                         "turn event channel closed before the outcome",
                     )
+                    .with_stage(FailureStage::Stream)
                     .with_prompt_dispatched(true));
                 }
             }
@@ -2142,18 +2371,27 @@ impl Session for AcpSession {
 
     async fn cancel(&self) -> Result<(), Refused> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Cancel));
         }
         let mut active = self.shared.active.subscribe();
         self.connection
             .send_notification_to(Agent, CancelNotification::new(self.session_id.clone()))
-            .map_err(|error| map_acp_error(error).with_prompt_dispatched(*active.borrow()))?;
+            .map_err(|error| {
+                map_acp_error(error)
+                    .with_stage(FailureStage::Cancel)
+                    .with_prompt_dispatched(*active.borrow())
+            })?;
         if *active.borrow()
-            && tokio::time::timeout(CANCEL_WAIT_BUDGET, active.wait_for(|active| !*active))
-                .await
-                .is_err()
+            && tokio::time::timeout(
+                self.timeouts.cancel_wait,
+                active.wait_for(|active| !*active),
+            )
+            .await
+            .is_err()
         {
-            return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true));
+            return Err(Refused::from(Refusal::Timeout)
+                .with_stage(FailureStage::Cancel)
+                .with_prompt_dispatched(true));
         }
         Ok(())
     }
@@ -2232,8 +2470,8 @@ mod tests {
         ));
 
         // Stable ACP v1 `usage_update` carries context-window fill/size rather
-        // than turn input/output tokens, so it records context usage without
-        // emitting a frame or misreporting input/output tokens.
+        // than turn input/output tokens, so it records context usage and emits
+        // a live Usage frame without misreporting input/output tokens.
         let usage: SessionNotification = serde_json::from_value(serde_json::json!({
             "sessionId": "sess_1",
             "update": {
@@ -2245,7 +2483,13 @@ mod tests {
         }))
         .expect("usage_update deserializes");
         assert!(matches!(usage.update, SessionUpdate::UsageUpdate(_)));
-        assert!(map_notification(&usage, &shared).is_none());
+        let frame = map_notification(&usage, &shared).expect("usage frame emitted");
+        let TurnFrame::Usage { usage: reported } = frame else {
+            panic!("expected Usage frame");
+        };
+        assert_eq!(reported.to_usage().context_window_used, Some(1200));
+        assert_eq!(reported.to_usage().context_window_size, Some(8192));
+        assert_eq!(reported.to_usage().cost_usd, Some(0.25));
         let recorded = shared
             .usage
             .lock()
@@ -2271,7 +2515,7 @@ mod tests {
             refusal.message,
             "ACP host authentication is unavailable; log in with the ACP host or configure credentials in the ACP host's own configuration or the caller environment"
         );
-        assert!(refusal.source.is_none());
+        assert!(refusal.source.is_none() || refusal.diagnostic().is_some());
         for forbidden in [
             "sentinel-acp-key",
             "sentinel-acp-token",
@@ -2303,12 +2547,52 @@ mod tests {
 
     #[test]
     fn process_exit_does_not_overwrite_explicit_auth_refusal() {
-        for exited_successfully in [false, true] {
-            let mut refusal = refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE);
-            refine_process_exit_refusal(&mut refusal, exited_successfully, false);
+        for code in [0, 7] {
+            let refusal = refined(
+                refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE)
+                    .with_protocol_code(-32000),
+                code,
+            );
             assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
             assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+            assert_eq!(refusal.exit_code(), Some(code));
+            assert_eq!(refusal.protocol_code(), Some(-32000));
         }
+    }
+
+    fn refined(refusal: Refused, code: i32) -> Refused {
+        refine_process_exit_refusal(refusal, exit_status(code), false)
+    }
+
+    #[test]
+    fn process_exit_refusal_keeps_exit_code_and_existing_stage() {
+        let failed = refined(
+            refused(Refusal::Timeout, "timed out").with_stage(FailureStage::Initialize),
+            7,
+        );
+        assert_eq!(failed.code, Refusal::ProbeFailed);
+        assert_eq!(failed.stage(), Some(FailureStage::Initialize));
+        assert_eq!(failed.exit_code(), Some(7));
+
+        let closed = refined(
+            refused(Refusal::Timeout, "timed out").with_stage(FailureStage::Startup),
+            0,
+        );
+        assert_eq!(closed.code, Refusal::ProtocolError);
+        assert_eq!(closed.stage(), Some(FailureStage::Startup));
+        assert_eq!(closed.exit_code(), Some(0));
+    }
+
+    #[cfg(unix)]
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code << 8)
+    }
+
+    #[cfg(windows)]
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code as u32)
     }
 
     #[test]
@@ -2319,6 +2603,59 @@ mod tests {
         ));
         assert_eq!(refusal.code, Refusal::ProtocolError);
         assert_eq!(refusal.message, "ACP peer returned an error");
+    }
+
+    #[tokio::test]
+    async fn public_model_preconditions_carry_catalog_stage() {
+        let (session, _cancel_rx) = live_session("sess_1").await;
+        session.closed.store(true, Ordering::SeqCst);
+        let error = session
+            .advertised_models()
+            .await
+            .expect_err("closed advertised_models must refuse");
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        let error = session
+            .current_model()
+            .await
+            .expect_err("closed current_model must refuse");
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        let error = session
+            .set_model(ModelSelection::new("model"))
+            .await
+            .expect_err("closed set_model must refuse");
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+    }
+
+    #[test]
+    fn mcp_setup_failures_carry_session_new_stage() {
+        use agent_client_protocol::v1::schema::McpCapabilities;
+
+        let http_server = crate::McpServer::new(
+            "remote",
+            crate::McpTransport::Http {
+                url: "https://mcp.invalid".to_owned(),
+                header_env_keys: Vec::new(),
+            },
+        );
+        let error = map_mcp_servers(vec![http_server.clone()], &AgentCapabilities::new(), &[])
+            .expect_err("HTTP transport requires peer capability");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+
+        let capable =
+            AgentCapabilities::new().mcp_capabilities(McpCapabilities::new().http(true).sse(true));
+        let header_server = crate::McpServer::new(
+            "remote",
+            crate::McpTransport::Http {
+                url: "https://mcp.invalid".to_owned(),
+                header_env_keys: vec!["Authorization=API_KEY".to_owned()],
+            },
+        );
+        let invalid_env = [("API_KEY".to_owned(), "bad\nvalue".to_owned())];
+        let error = map_mcp_servers(vec![header_server], &capable, &invalid_env)
+            .expect_err("invalid header env value must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
     }
 
     #[test]
@@ -2391,6 +2728,32 @@ mod tests {
             deadlines.started + HANDSHAKE_BUDGET
         );
         assert!(deadlines.total_deadline() < now + HANDSHAKE_BUDGET);
+    }
+
+    #[test]
+    fn default_timeouts_exceed_legacy_initialize_bound() {
+        let defaults = AcpTimeouts::default();
+        assert!(defaults.initialize > Duration::from_secs(5));
+        assert_eq!(defaults.handshake_budget(), HANDSHAKE_BUDGET);
+    }
+
+    #[test]
+    fn custom_timeouts_scale_stage_and_total_deadlines() {
+        let timeouts = AcpTimeouts::default()
+            .with_startup(Duration::from_millis(200))
+            .with_initialize(Duration::from_millis(300))
+            .with_session(Duration::from_millis(400));
+        let deadlines = Deadlines::with_timeouts(timeouts);
+        assert_eq!(
+            deadlines.startup_deadline(),
+            deadlines.started + Duration::from_millis(200)
+        );
+        assert_eq!(
+            deadlines.total_deadline(),
+            deadlines.started + timeouts.handshake_budget()
+        );
+        assert_eq!(deadlines.initialize_budget(), Duration::from_millis(300));
+        assert_eq!(deadlines.session_budget(), Duration::from_millis(400));
     }
 
     #[test]
@@ -2643,6 +3006,7 @@ mod tests {
             process: Mutex::new(None),
             connection_task: Mutex::new(None),
             runtime: RuntimeHandle::mint(),
+            timeouts: AcpTimeouts::default(),
             closed: AtomicBool::new(false),
             close_proof: Mutex::new(None),
             prompt_dispatched: Arc::new(AtomicBool::new(false)),
@@ -3252,7 +3616,11 @@ mod tests {
             let refusal = map_acp_error(AcpError::new(ErrorCode::INTERNAL_ERROR, message));
             assert_eq!(refusal.code, expected, "{message}");
             assert!(!refusal.prompt_dispatched);
-            assert!(refusal.source.is_none());
+            assert!(
+                refusal.source.is_none()
+                    || refusal.diagnostic().is_some()
+                    || refusal.protocol_code().is_some()
+            );
             for forbidden in [
                 "sk-live-secret",
                 "/Users/private",

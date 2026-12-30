@@ -81,7 +81,7 @@ impl AdaptationReason {
 }
 
 /// The adaptation verdict for one `(binding, profile)` row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProfileBindingAdaptation {
     /// Binding identifier.
@@ -120,6 +120,9 @@ pub struct ProfileBindingAdaptation {
     /// Whether the registered driver accepts per-session instructions.
     /// Defaults to `false` when no driver is registered.
     pub supports_instructions: bool,
+    /// Whether the registered driver honors persistent sessions.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_persist_session: bool,
     /// Whether the registered driver enforces a per-session turn bound.
     /// Defaults to `false` when no driver is registered.
     pub supports_max_turns: bool,
@@ -141,7 +144,7 @@ pub struct ProfileBindingAdaptation {
 }
 
 /// The adaptation verdict for one manifest entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Adaptation {
     /// Manifest entry identifier.
@@ -203,6 +206,7 @@ impl ProfileBindingAdaptation {
             supports_steering,
             supports_sandbox_policy: false,
             supports_instructions: false,
+            supports_persist_session: false,
             supports_max_turns: false,
             supports_session_env: false,
             supports_set_model: false,
@@ -224,6 +228,13 @@ impl ProfileBindingAdaptation {
     #[must_use]
     pub const fn with_supports_instructions(mut self, supported: bool) -> Self {
         self.supports_instructions = supported;
+        self
+    }
+
+    /// Sets whether the driver honors persistent sessions.
+    #[must_use]
+    pub const fn with_supports_persist_session(mut self, supported: bool) -> Self {
+        self.supports_persist_session = supported;
         self
     }
 
@@ -392,6 +403,9 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
         let supports_instructions = driver
             .as_ref()
             .is_some_and(|driver| driver.supports_instructions());
+        let supports_persist_session = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_persist_session());
         let supports_max_turns = driver
             .as_ref()
             .is_some_and(|driver| driver.supports_max_turns());
@@ -443,6 +457,7 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
                 supports_steering,
                 supports_sandbox_policy,
                 supports_instructions,
+                supports_persist_session,
                 supports_max_turns,
                 supports_session_env,
                 supports_set_model,
@@ -600,6 +615,9 @@ mod tests {
             entries: vec![Entry {
                 id: "tool".to_owned(),
                 display_name: None,
+                homepage: None,
+                login_hint: None,
+                install_hint: None,
                 command: Some("tool".to_owned()),
                 aliases: vec!["tool-alias".to_owned()],
                 bindings: vec![ProfileBinding {
@@ -712,6 +730,9 @@ mod tests {
         Entry {
             id: "omp".to_owned(),
             display_name: None,
+            homepage: None,
+            login_hint: None,
+            install_hint: None,
             command: Some("omp".to_owned()),
             aliases: Vec::new(),
             bindings: vec![
@@ -927,6 +948,9 @@ mod tests {
         Entry {
             id: "host".to_owned(),
             display_name: None,
+            homepage: None,
+            login_hint: None,
+            install_hint: None,
             command: Some("host".to_owned()),
             aliases: Vec::new(),
             bindings: vec![ProfileBinding {

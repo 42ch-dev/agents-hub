@@ -2485,6 +2485,7 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("Transport", "Rust-only driver transport recipe"),
     ("AcpDriver", "feature-gated ACP driver"),
     ("AcpSession", "feature-gated ACP session"),
+    ("AcpTimeouts", "feature-gated ACP timeouts"),
     ("ClaudeDriver", "feature-gated Claude driver"),
     ("ClaudeSession", "feature-gated Claude session"),
     ("CodexDriver", "feature-gated Codex driver"),
@@ -2637,6 +2638,46 @@ const RUST_ONLY: &[(&str, &str)] = &[
     (
         "AgentsHub::find_runtime",
         "Rust convenience wrapper over find_runtime_with_options; NSHM findRuntime(entry, options?) uses find_runtime_with_options",
+    ),
+    (
+        "FailureStage",
+        "Track 1 Rust-kernel diagnostic stage enum; Track 2 projects NSHM-facing diagnostics onto PAIRS",
+    ),
+    (
+        "DiagnosticContext",
+        "Track 1 Rust-kernel diagnostic context; Track 2 projects NSHM-facing diagnostics onto PAIRS",
+    ),
+    (
+        "UsageFrame",
+        "Track 1 Rust-kernel usage frame; Track 2 projects NSHM-facing usage frames onto PAIRS",
+    ),
+    (
+        "RuntimeStatus",
+        "Track 1 Rust-kernel discovery status; Track 2 projects NSHM-facing status onto PAIRS",
+    ),
+    (
+        "RuntimeSummary",
+        "Track 1 Rust-kernel discovery summary; Track 2 projects NSHM-facing summary onto PAIRS",
+    ),
+    (
+        "DoctorOptions",
+        "Track 1 Rust-kernel doctor options; NSHM exposes doctor through its own view layer",
+    ),
+    (
+        "DoctorReport",
+        "Track 1 Rust-kernel doctor report; NSHM exposes doctor through its own view layer",
+    ),
+    (
+        "DoctorEntry",
+        "Track 1 Rust-kernel doctor entry; NSHM exposes doctor through its own view layer",
+    ),
+    (
+        "validate_portable_output_schema",
+        "Track 1 Rust-kernel schema validator; NSHM exposes its own validation entry",
+    ),
+    (
+        "enable_child_subreaper",
+        "Track 1 opt-in Linux subreaper helper; NSHM does not toggle process-global state",
     ),
 ];
 
@@ -3105,6 +3146,7 @@ fn rust_names_exist() {
     {
         let _ = TypeId::of::<agents_hub::AcpDriver>();
         let _ = TypeId::of::<agents_hub::AcpSession>();
+        let _ = TypeId::of::<agents_hub::AcpTimeouts>();
     }
     #[cfg(feature = "dsh")]
     {
@@ -3928,6 +3970,7 @@ fn profile_binding_projection_covers_every_kernel_field() {
             "supports_model_provider",
             "supports_model_selection",
             "supports_multimodal",
+            "supports_persist_session",
             "supports_reasoning_effort",
             "supports_sandbox_policy",
             "supports_service_tier",

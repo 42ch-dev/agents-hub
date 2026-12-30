@@ -797,11 +797,14 @@ impl CatalogCwd {
     pub(crate) fn new() -> Result<Self, Refused> {
         crate::driver_io::create_private_temp_dir("agents-hub-catalog")
             .map(Self)
-            .map_err(|_| Refused {
-                code: Refusal::SpawnFailed,
-                message: "catalog working directory cannot be created".to_owned(),
-                source: None,
-                prompt_dispatched: false,
+            .map_err(|_| {
+                Refused {
+                    code: Refusal::SpawnFailed,
+                    message: "catalog working directory cannot be created".to_owned(),
+                    source: None,
+                    prompt_dispatched: false,
+                }
+                .with_stage(crate::refusal::FailureStage::Catalog)
             })
     }
 

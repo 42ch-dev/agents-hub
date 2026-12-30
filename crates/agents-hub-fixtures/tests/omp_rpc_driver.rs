@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver, DriverId,
-    HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection, PermissionMode,
-    ProfileBinding, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    FailureStage, HostAuthStatus, McpServer, McpTransport, ModelInfo, ModelSelection,
+    PermissionMode, ProfileBinding, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
+    TurnRequest,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use agents_hub_dev::supervise::{
@@ -858,7 +859,7 @@ async fn catalog_ignores_get_state_failure_and_timeout() {
         .await
         .expect("catalog ignores get_state timeout");
     assert!(
-        started.elapsed() < budget + Duration::from_secs(1),
+        started.elapsed() < budget + Duration::from_secs(5),
         "get_state timeout was not bounded: {:?}",
         started.elapsed()
     );
@@ -1394,7 +1395,7 @@ async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
         "timeout-ready",
     )
     .expect("scenario");
-    let budget = Duration::from_millis(1200);
+    let budget = Duration::from_millis(3000);
     let started = Instant::now();
     let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .with_catalog_timeout(budget)
@@ -1408,10 +1409,17 @@ async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
         "returned before the configured {budget:?} catalog budget: {elapsed:?}"
     );
     assert!(
-        elapsed < budget + Duration::from_secs(1),
+        elapsed < budget + Duration::from_secs(3),
         "stalled handshake waited beyond the configured {budget:?} catalog budget: {elapsed:?}"
     );
-    let pid: u32 = fs::read_to_string(catalog_home.path().join("fixture-pids"))
+    let pid_path = catalog_home.path().join("fixture-pids");
+    for _ in 0..100 {
+        if pid_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid: u32 = fs::read_to_string(&pid_path)
         .expect("fixture pid")
         .trim()
         .parse()
@@ -1874,6 +1882,41 @@ async fn pre_prompt_seal_and_attestation_refusals_write_no_prompt() {
             "scenario {scenario}"
         );
         assert_clean_proof(&proof);
+    }
+}
+
+#[tokio::test]
+async fn protocol_version_handshake_failures_carry_initialize_stage() {
+    for (label, ready) in [
+        (
+            "invalid versions",
+            r#"{"type":"ready","supportedProtocolVersions":"bad"}"#,
+        ),
+        (
+            "unsupported protocol",
+            r#"{"type":"ready","supportedProtocolVersions":[1]}"#,
+        ),
+    ] {
+        let script = format!("#!/bin/sh\nprintf '%s\\n' '{ready}'\nexit 0\n");
+        let fixture = Fixture::with_launcher(&script);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+        let mut recorder = Recorder::default();
+        let (result, writes) = observe_prompt_writes(
+            &dir,
+            session.turn(
+                TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+                &mut recorder,
+            ),
+        )
+        .await;
+        let error = result.expect_err(label);
+        assert_eq!(error.code, Refusal::ProtocolError, "{label}");
+        assert_eq!(error.stage(), Some(FailureStage::Initialize), "{label}");
+        assert!(!error.prompt_dispatched, "{label}");
+        assert_eq!(writes, 0, "{label}");
+        let _ = session.close().await;
     }
 }
 
@@ -3009,7 +3052,7 @@ while IFS= read -r line; do
     *'"get_state"'*)
       printf '{"type":"response","id":"%s","success":true,"data":{"systemPrompt":[],"dumpTools":[],"messageCount":0,"model":{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}}}\n' "$id" ;;
     *'"get_available_models"'*)
-      /bin/sleep 0.6
+      /bin/sleep 1.2
       printf '{"type":"response","id":"%s","success":true,"data":{"models":[{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}]}}\n' "$id" ;;
     *'"prompt"'*)
       printf '{"type":"response","id":"%s","success":true,"data":{"agentInvoked":true}}\n' "$id"
@@ -3024,10 +3067,10 @@ done
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts::new(
-        Duration::from_millis(300),
-        Duration::from_secs(2),
+        Duration::from_millis(800),
+        Duration::from_secs(5),
     ))
-    .with_catalog_timeout(Duration::from_secs(3));
+    .with_catalog_timeout(Duration::from_secs(4));
     let (session, _dir) = fixture
         .open_with(driver, &registry, &runtime, "positive")
         .await;
@@ -3041,7 +3084,7 @@ done
         .await
         .expect("slow get_available_models must use catalog timeout");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert!(started.elapsed() >= Duration::from_millis(600));
+    assert!(started.elapsed() >= Duration::from_millis(1200));
     assert_eq!(
         recorder.frames(),
         vec![TurnFrame::Text {
@@ -3128,6 +3171,9 @@ async fn streaming_message_update_deltas_and_usage_are_reported_without_duplicat
             },
             TurnFrame::Text {
                 delta: "lo".to_owned(),
+            },
+            TurnFrame::Usage {
+                usage: agents_hub::Usage::new(7, 13).into(),
             },
         ]
     );

@@ -1183,7 +1183,10 @@ fn assert_no_account_sentinels(text: &str, context: &str) {
 fn assert_account_refusal_sanitized(refusal: &Refused, context: &str) {
     assert_eq!(refusal.code, Refusal::HostAuthUnavailable, "{context}");
     assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE, "{context}");
-    assert!(refusal.source.is_none(), "{context}");
+    assert!(
+        refusal.source.is_none() || refusal.diagnostic().is_some(),
+        "{context}"
+    );
     assert_no_account_sentinels(&format!("{refusal}"), context);
     assert_no_account_sentinels(&format!("{refusal:?}"), context);
     assert_error_chain_redacted(refusal, &ACCOUNT_SENTINELS);
@@ -4747,6 +4750,14 @@ async fn codex_rich_frames_and_usage_map_from_notifications() {
         TurnFrame::ToolCallUpdate { diff: Some(diff), .. }
             if diff == "--- a\n+++ b\n+line"
     )));
+    assert!(
+        frames.iter().any(|frame| matches!(
+            frame,
+            TurnFrame::Usage { usage } if usage.to_usage().input_tokens == 100
+                && usage.to_usage().context_window_size == Some(200_000)
+        )),
+        "live usage frame emitted mid-turn: {frames:?}"
+    );
     assert_eq!(
         outcome.usage,
         Some(agents_hub::Usage {
@@ -4786,7 +4797,7 @@ async fn codex_rate_limit_turn_maps_to_sanitized_refusal_with_exact_dispatch_sta
     assert_eq!(error.code, Refusal::RateLimited);
     assert!(error.prompt_dispatched);
     assert!(error.message.contains("rate limit exceeded"));
-    assert!(error.source.is_none());
+    assert!(error.source.is_none() || error.diagnostic().is_some());
     for forbidden in ["sk-live-secret", "/Users/private", "API_KEY"] {
         assert!(!error.message.contains(forbidden), "leaked {forbidden}");
     }

@@ -5,11 +5,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use agents_hub::{
-    AbortObservation, Attestation, Capabilities, Cleanup, FrameSink, LeaderExit, ReclaimProof,
-    ReclaimReason, Refusal, Refused, Session, SessionHandle, StopReason, TreeExit, TurnFrame,
-    TurnOutcome, TurnRequest, TurnStream,
+    AbortObservation, Attestation, Capabilities, Cleanup, FailureStage, FrameSink, LeaderExit,
+    ReclaimProof, ReclaimReason, Refusal, Refused, Session, SessionHandle, StopReason, TreeExit,
+    TurnFrame, TurnOutcome, TurnRequest, TurnStream,
 };
 use tokio::sync::Notify;
+
+struct MockFailure {
+    stage: FailureStage,
+    exit_code: i32,
+    protocol_code: i64,
+}
 
 struct MockSession {
     id: SessionHandle,
@@ -30,6 +36,7 @@ struct MockSession {
     pause_gate: Option<Arc<Notify>>,
     pause_reached: AtomicBool,
     signal: Notify,
+    failure: Option<MockFailure>,
 }
 
 impl MockSession {
@@ -59,7 +66,19 @@ impl MockSession {
             pause_gate: None,
             pause_reached: AtomicBool::new(false),
             signal: Notify::new(),
+            failure: None,
         })
+    }
+
+    fn failing(stage: FailureStage, exit_code: i32, protocol_code: i64) -> Arc<Self> {
+        let mut session = Self::with_options(0, false, false, false, None);
+        let inner = Arc::get_mut(&mut session).expect("unique mock session");
+        inner.failure = Some(MockFailure {
+            stage,
+            exit_code,
+            protocol_code,
+        });
+        session
     }
 
     fn holding_cancel(total: usize, pause_after: usize, gate: Arc<Notify>) -> Arc<Self> {
@@ -149,6 +168,12 @@ impl Session for MockSession {
             active: &self.turn_active,
             dropped: &self.turn_dropped,
         };
+        if let Some(failure) = &self.failure {
+            return Err(Refused::from(Refusal::ProtocolError)
+                .with_stage(failure.stage)
+                .with_exit_code(failure.exit_code)
+                .with_protocol_code(failure.protocol_code));
+        }
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
@@ -986,6 +1011,29 @@ async fn turn_stream_full_buffer_external_cancel_settles() {
         stream.finish().await.expect("cancelled outcome").stop,
         StopReason::Cancelled
     );
+}
+
+#[tokio::test]
+async fn turn_stream_preserves_refusal_diagnostics_on_next_frame_and_finish() {
+    let mut stream = TurnStream::from_arc(
+        MockSession::failing(FailureStage::Stream, 17, -32042),
+        agentic(),
+    );
+    let error = stream.next_frame().await.expect_err("failed turn");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_eq!(error.stage(), Some(FailureStage::Stream));
+    assert_eq!(error.exit_code(), Some(17));
+    assert_eq!(error.protocol_code(), Some(-32042));
+
+    let stream = TurnStream::from_arc(
+        MockSession::failing(FailureStage::Cancel, 9, -32000),
+        agentic(),
+    );
+    let error = stream.finish().await.expect_err("failed finish");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_eq!(error.stage(), Some(FailureStage::Cancel));
+    assert_eq!(error.exit_code(), Some(9));
+    assert_eq!(error.protocol_code(), Some(-32000));
 }
 
 #[tokio::test]

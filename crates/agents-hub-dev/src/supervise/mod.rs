@@ -24,6 +24,7 @@ mod tree;
 #[path = "../../../agents-hub/src/supervise/win32_job.rs"]
 mod win32_job;
 
+pub use reclaim::enable_child_subreaper;
 pub use request::{ReclaimBudget, ReclaimRequest};
 pub use spawn::{SpawnSpec, StdioMode, detached_command};
 pub use tree::{LeaderState, ProcessTree, SpawnedTree, Supervisor, TreeGuard, TreeId, TreeStdio};

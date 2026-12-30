@@ -300,6 +300,263 @@ pub(crate) fn host_auth_unavailable(host: super::DriverId) -> Refused {
         source: None,
         prompt_dispatched: false,
     }
+    .with_stage(FailureStage::AuthCheck)
+}
+
+/// Stable lifecycle stage where a refusal occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FailureStage {
+    /// Harness discovery.
+    Discovery,
+    /// Executable trust verification.
+    Trust,
+    /// Process spawn.
+    Spawn,
+    /// Runtime startup before the first protocol frame.
+    Startup,
+    /// Protocol initialize handshake.
+    Initialize,
+    /// Session creation, load, or resume.
+    SessionNew,
+    /// Host authentication check.
+    AuthCheck,
+    /// Prelude and attestation sealing.
+    PreludeSeal,
+    /// Prompt dispatch.
+    PromptDispatch,
+    /// Streaming turn frames.
+    Stream,
+    /// Approval routing.
+    Approval,
+    /// Cooperative cancellation.
+    Cancel,
+    /// Process-tree reclaim.
+    Reclaim,
+    /// Model catalog query.
+    Catalog,
+}
+
+impl FailureStage {
+    /// Every failure stage in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::Discovery,
+        Self::Trust,
+        Self::Spawn,
+        Self::Startup,
+        Self::Initialize,
+        Self::SessionNew,
+        Self::AuthCheck,
+        Self::PreludeSeal,
+        Self::PromptDispatch,
+        Self::Stream,
+        Self::Approval,
+        Self::Cancel,
+        Self::Reclaim,
+        Self::Catalog,
+    ];
+
+    /// Returns the stable snake_case literal for this stage.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::Trust => "trust",
+            Self::Spawn => "spawn",
+            Self::Startup => "startup",
+            Self::Initialize => "initialize",
+            Self::SessionNew => "session_new",
+            Self::AuthCheck => "auth_check",
+            Self::PreludeSeal => "prelude_seal",
+            Self::PromptDispatch => "prompt_dispatch",
+            Self::Stream => "stream",
+            Self::Approval => "approval",
+            Self::Cancel => "cancel",
+            Self::Reclaim => "reclaim",
+            Self::Catalog => "catalog",
+        }
+    }
+}
+
+impl fmt::Display for FailureStage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Sanitized structured context for a failure: stage, exit code, protocol code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DiagnosticContext {
+    /// Lifecycle stage where the failure occurred.
+    pub stage: FailureStage,
+    /// Optional process exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Optional protocol error code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_code: Option<i64>,
+}
+
+impl DiagnosticContext {
+    /// Creates a diagnostic context for one stage.
+    #[must_use]
+    pub const fn new(stage: FailureStage) -> Self {
+        Self {
+            stage,
+            exit_code: None,
+            protocol_code: None,
+        }
+    }
+
+    /// Records the process exit code.
+    #[must_use]
+    pub const fn with_exit_code(mut self, exit_code: i32) -> Self {
+        self.exit_code = Some(exit_code);
+        self
+    }
+
+    /// Records the protocol error code.
+    #[must_use]
+    pub const fn with_protocol_code(mut self, protocol_code: i64) -> Self {
+        self.protocol_code = Some(protocol_code);
+        self
+    }
+}
+
+impl fmt::Display for DiagnosticContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "stage={}", self.stage.as_str())?;
+        if let Some(exit_code) = self.exit_code {
+            write!(formatter, ", exit_code={exit_code}")?;
+        }
+        if let Some(protocol_code) = self.protocol_code {
+            write!(formatter, ", protocol_code={protocol_code}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Crate-private error wrapper carrying sanitized diagnostics inside `Refused.source`.
+struct RefusalDiagnostic {
+    /// Present only when a stage is known; codes alone never fabricate a stage.
+    context: Option<DiagnosticContext>,
+    exit_code: Option<i32>,
+    protocol_code: Option<i64>,
+    cause: Option<Box<dyn Error + Send + Sync>>,
+}
+
+impl RefusalDiagnostic {
+    fn codes(&self) -> (Option<i32>, Option<i64>) {
+        match &self.context {
+            Some(context) => (context.exit_code, context.protocol_code),
+            None => (self.exit_code, self.protocol_code),
+        }
+    }
+}
+
+impl fmt::Debug for RefusalDiagnostic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("RefusalDiagnostic");
+        if let Some(context) = &self.context {
+            debug.field("context", context);
+        } else {
+            debug
+                .field("exit_code", &self.exit_code)
+                .field("protocol_code", &self.protocol_code);
+        }
+        debug.finish()
+    }
+}
+
+impl fmt::Display for RefusalDiagnostic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(context) = &self.context {
+            return write!(formatter, "diagnostic: {context}");
+        }
+        write!(formatter, "diagnostic:")?;
+        if let Some(exit_code) = self.exit_code {
+            write!(formatter, " exit_code={exit_code}")?;
+        }
+        if let Some(protocol_code) = self.protocol_code {
+            write!(formatter, " protocol_code={protocol_code}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for RefusalDiagnostic {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.cause
+            .as_deref()
+            .map(|source| source as &(dyn Error + 'static))
+    }
+}
+
+fn existing_diagnostic<'a>(
+    source: Option<&'a (dyn Error + Send + Sync + 'static)>,
+) -> Option<&'a DiagnosticContext> {
+    let source = source?;
+    if let Some(wrapper) = source.downcast_ref::<RefusalDiagnostic>() {
+        if let Some(context) = &wrapper.context {
+            return Some(context);
+        }
+        return existing_diagnostic(
+            wrapper
+                .cause
+                .as_deref()
+                .map(|source| source as &(dyn Error + Send + Sync + 'static)),
+        );
+    }
+    if let Some(refused) = source.downcast_ref::<Refused>() {
+        return existing_diagnostic(
+            refused
+                .source
+                .as_deref()
+                .map(|source| source as &(dyn Error + Send + Sync + 'static)),
+        );
+    }
+    None
+}
+
+fn existing_codes(
+    source: Option<&(dyn Error + Send + Sync + 'static)>,
+) -> (Option<i32>, Option<i64>) {
+    let Some(source) = source else {
+        return (None, None);
+    };
+    if let Some(wrapper) = source.downcast_ref::<RefusalDiagnostic>() {
+        let (exit_code, protocol_code) = wrapper.codes();
+        let (cause_exit, cause_protocol) = existing_codes(
+            wrapper
+                .cause
+                .as_deref()
+                .map(|source| source as &(dyn Error + Send + Sync + 'static)),
+        );
+        return (exit_code.or(cause_exit), protocol_code.or(cause_protocol));
+    }
+    if let Some(refused) = source.downcast_ref::<Refused>() {
+        return existing_codes(
+            refused
+                .source
+                .as_deref()
+                .map(|source| source as &(dyn Error + Send + Sync + 'static)),
+        );
+    }
+    (None, None)
+}
+
+fn take_existing_cause(
+    source: Option<Box<dyn Error + Send + Sync>>,
+) -> Option<Box<dyn Error + Send + Sync>> {
+    match source {
+        Some(boxed) => match boxed.downcast::<RefusalDiagnostic>() {
+            Ok(wrapper) => wrapper.cause,
+            Err(boxed) => Some(boxed),
+        },
+        None => None,
+    }
 }
 
 /// A refusal code with caller-facing detail and an optional underlying cause.
@@ -332,6 +589,166 @@ impl Refused {
     pub fn with_prompt_dispatched(mut self, prompt_dispatched: bool) -> Self {
         self.prompt_dispatched = prompt_dispatched;
         self
+    }
+
+    /// Attaches a sanitized diagnostic context, preserving and chaining any existing source.
+    #[must_use]
+    pub fn with_diagnostic(mut self, context: DiagnosticContext) -> Self {
+        let (existing_exit, existing_protocol) = self.codes();
+        let merged = DiagnosticContext {
+            stage: context.stage,
+            exit_code: context.exit_code.or(existing_exit),
+            protocol_code: context.protocol_code.or(existing_protocol),
+        };
+        let existing_cause = take_existing_cause(self.source.take());
+        self.source = Some(Box::new(RefusalDiagnostic {
+            context: Some(merged),
+            exit_code: None,
+            protocol_code: None,
+            cause: existing_cause,
+        }));
+        self
+    }
+
+    /// Attaches a failure stage while preserving any existing exit or protocol code.
+    #[must_use]
+    pub fn with_stage(self, stage: FailureStage) -> Self {
+        let (exit_code, protocol_code) = self.codes();
+        self.with_diagnostic(DiagnosticContext {
+            stage,
+            exit_code,
+            protocol_code,
+        })
+    }
+
+    /// Records a process exit code without fabricating a stage when none is attached.
+    #[must_use]
+    pub fn with_exit_code(self, exit_code: i32) -> Self {
+        if let Some(context) = self.diagnostic().copied() {
+            return self.with_diagnostic(context.with_exit_code(exit_code));
+        }
+        let (existing_exit, protocol_code) = self.codes();
+        self.set_codes(Some(exit_code).or(existing_exit), protocol_code)
+    }
+
+    /// Records a protocol error code without fabricating a stage when none is attached.
+    #[must_use]
+    pub fn with_protocol_code(self, protocol_code: i64) -> Self {
+        if let Some(context) = self.diagnostic().copied() {
+            return self.with_diagnostic(context.with_protocol_code(protocol_code));
+        }
+        let (exit_code, existing_protocol) = self.codes();
+        self.set_codes(exit_code, Some(protocol_code).or(existing_protocol))
+    }
+
+    /// Reattaches observed exit and protocol codes without changing the refusal code or message.
+    #[cfg(any(
+        feature = "claude",
+        feature = "codex",
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        feature = "pi-rpc",
+        test
+    ))]
+    #[must_use]
+    pub(crate) fn with_observed_codes(self, observed: &Self) -> Self {
+        let (exit_code, protocol_code) = observed.codes();
+        let mut refusal = self;
+        if let Some(protocol_code) = protocol_code {
+            refusal = refusal.with_protocol_code(protocol_code);
+        }
+        if let Some(exit_code) = exit_code {
+            refusal = refusal.with_exit_code(exit_code);
+        }
+        refusal
+    }
+
+    fn codes(&self) -> (Option<i32>, Option<i64>) {
+        existing_codes(
+            self.source
+                .as_deref()
+                .map(|source| source as &(dyn Error + Send + Sync + 'static)),
+        )
+    }
+
+    fn set_codes(mut self, exit_code: Option<i32>, protocol_code: Option<i64>) -> Self {
+        let existing_cause = take_existing_cause(self.source.take());
+        self.source = Some(Box::new(RefusalDiagnostic {
+            context: None,
+            exit_code,
+            protocol_code,
+            cause: existing_cause,
+        }));
+        self
+    }
+
+    /// Returns the attached sanitized diagnostic context, when present.
+    #[must_use]
+    pub fn diagnostic(&self) -> Option<&DiagnosticContext> {
+        existing_diagnostic(
+            self.source
+                .as_deref()
+                .map(|source| source as &(dyn Error + Send + Sync + 'static)),
+        )
+    }
+
+    /// Returns the attached failure stage, when present.
+    #[must_use]
+    pub fn stage(&self) -> Option<FailureStage> {
+        self.diagnostic().map(|context| context.stage)
+    }
+
+    pub(crate) fn with_default_stage(self, stage: FailureStage) -> Self {
+        if self.stage().is_some() {
+            self
+        } else {
+            self.with_stage(stage)
+        }
+    }
+
+    pub(crate) fn has_cause(&self) -> bool {
+        match self.source.as_deref() {
+            Some(source) => match source.downcast_ref::<RefusalDiagnostic>() {
+                Some(wrapper) => wrapper.cause.is_some(),
+                None => true,
+            },
+            None => false,
+        }
+    }
+
+    pub(crate) fn with_cause(mut self, cause: Refused) -> Self {
+        let cause: Box<dyn Error + Send + Sync> = Box::new(cause);
+        match self.source.take() {
+            Some(existing) => match existing.downcast::<RefusalDiagnostic>() {
+                Ok(mut wrapper) => {
+                    wrapper.cause = Some(cause);
+                    self.source = Some(wrapper);
+                }
+                Err(existing) => {
+                    self.source = Some(Box::new(RefusalDiagnostic {
+                        context: Some(DiagnosticContext::new(FailureStage::Reclaim)),
+                        exit_code: None,
+                        protocol_code: None,
+                        cause: Some(existing),
+                    }));
+                }
+            },
+            None => self.source = Some(cause),
+        }
+        self
+    }
+
+    /// Returns the attached process exit code, when present.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<i32> {
+        self.codes().0
+    }
+
+    /// Returns the attached protocol error code, when present.
+    #[must_use]
+    pub fn protocol_code(&self) -> Option<i64> {
+        self.codes().1
     }
 }
 
@@ -1003,6 +1420,25 @@ impl Error for Refused {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_builders_keep_codes_across_default_stage() {
+        let coded = Refused::from(Refusal::ProtocolError)
+            .with_protocol_code(-32000)
+            .with_exit_code(9);
+        assert_eq!(coded.stage(), None);
+        let staged = coded.with_default_stage(FailureStage::Initialize);
+        assert_eq!(staged.stage(), Some(FailureStage::Initialize));
+        assert_eq!(staged.protocol_code(), Some(-32000));
+        assert_eq!(staged.exit_code(), Some(9));
+        let replacement = Refused::from(Refusal::HostAuthUnavailable)
+            .with_stage(FailureStage::AuthCheck)
+            .with_observed_codes(&staged);
+        assert_eq!(replacement.code, Refusal::HostAuthUnavailable);
+        assert_eq!(replacement.stage(), Some(FailureStage::AuthCheck));
+        assert_eq!(replacement.protocol_code(), Some(-32000));
+        assert_eq!(replacement.exit_code(), Some(9));
+    }
 
     #[test]
     fn upstream_classification_maps_actionable_failures() {

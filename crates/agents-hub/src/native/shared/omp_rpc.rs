@@ -23,7 +23,7 @@ use crate::{
     Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ProbeReport, PureReasoning,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage, VerifiedRuntime,
+    Usage, UsageFrame, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -35,7 +35,7 @@ use tokio::task::JoinHandle;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::native::pure::omp_rpc as pure_omp;
-use crate::refusal::{host_auth_unavailable, upstream_refusal};
+use crate::refusal::{FailureStage, host_auth_unavailable, upstream_refusal};
 
 const SEALED_ARGS: &[&str] = &[
     "--mode",
@@ -286,7 +286,8 @@ impl OmpRpcDriver {
             return Err(refused(
                 Refusal::Unsupported,
                 "omp RPC supports only PureReasoning sessions",
-            ));
+            )
+            .with_stage(FailureStage::SessionNew));
         }
         let binding = verified
             .binding_matching(
@@ -299,31 +300,35 @@ impl OmpRpcDriver {
                     Refusal::Unsupported,
                     "runtime has no matching binding for profile",
                 )
+                .with_stage(FailureStage::SessionNew)
             })?;
         if !matches!(&binding.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
         {
-            return Err(refused(
-                Refusal::Unsupported,
-                "runtime transport is not omp RPC",
-            ));
+            return Err(
+                refused(Refusal::Unsupported, "runtime transport is not omp RPC")
+                    .with_stage(FailureStage::SessionNew),
+            );
         }
         compose_launch_args(
             SEALED_ARGS,
             SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Append,
-        )?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
             refused(
                 Refusal::InvalidInput,
                 "omp RPC working directory is missing",
             )
+            .with_stage(FailureStage::SessionNew)
         })?;
         if !cwd.is_dir() {
             return Err(refused(
                 Refusal::InvalidInput,
                 "omp RPC working directory is not a directory",
-            ));
+            )
+            .with_stage(FailureStage::SessionNew));
         }
         let capabilities = support_levels()
             .narrowed(&Capabilities {
@@ -478,10 +483,21 @@ fn failed_response_error(frame: &Map<String, Value>, message: &str) -> Refused {
         .chain(nested_message)
         .collect::<Vec<_>>()
         .join(" ");
-    if is_auth_failure_text(&detail) {
+    let refusal = if is_auth_failure_text(&detail) {
         host_auth_unavailable(DriverId::OmpRpc)
     } else {
         upstream_refusal(Refusal::ProtocolError, message, &detail)
+    };
+    let protocol_code = frame.get("code").and_then(Value::as_i64).or_else(|| {
+        frame
+            .get("error")
+            .and_then(Value::as_object)
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_i64)
+    });
+    match protocol_code {
+        Some(code) => refusal.with_protocol_code(code),
+        None => refusal,
     }
 }
 
@@ -489,16 +505,17 @@ const MISSING_DEFAULT_MODEL_MESSAGE: &str =
     "omp RPC exited before ready: no default model selected";
 
 fn map_catalog_error(error: Refused, pre_ready: bool, stderr: &StderrTail) -> Refused {
-    if error.code == Refusal::ProtocolError && stderr.is_auth_failure() {
-        host_auth_unavailable(DriverId::OmpRpc)
+    let mapped = if error.code == Refusal::ProtocolError && stderr.is_auth_failure() {
+        host_auth_unavailable(DriverId::OmpRpc).with_observed_codes(&error)
     } else if pre_ready
         && error.code == Refusal::ProtocolError
         && stderr.contains_missing_default_model()
     {
-        refused(Refusal::ProbeFailed, MISSING_DEFAULT_MODEL_MESSAGE)
+        refused(Refusal::ProbeFailed, MISSING_DEFAULT_MODEL_MESSAGE).with_observed_codes(&error)
     } else {
         error
-    }
+    };
+    mapped.with_stage(FailureStage::Catalog)
 }
 
 fn append_catalog_stderr(mut error: Refused, stderr: &StderrTail) -> Refused {
@@ -613,15 +630,15 @@ async fn read_catalog(
         stderr: StdioMode::Piped,
     };
     let supervisor = Supervisor::new();
-    let (spawned, stderr) = supervisor
-        .spawn_with_stderr(spec)
-        .await
-        .map_err(|error| Refused {
+    let (spawned, stderr) = supervisor.spawn_with_stderr(spec).await.map_err(|error| {
+        Refused {
             code: Refusal::SpawnFailed,
             message: "omp RPC catalog process failed to start".to_owned(),
             source: Some(Box::new(error)),
             prompt_dispatched: false,
-        })?;
+        }
+        .with_stage(FailureStage::Catalog)
+    })?;
     let (tree, stdio) = spawned.into_parts();
     let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
     let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
@@ -822,10 +839,13 @@ impl Driver for OmpRpcDriver {
             return Err(refused(
                 Refusal::Unsupported,
                 "omp RPC supports only PureReasoning sessions",
-            ));
+            )
+            .with_stage(FailureStage::SessionNew));
         }
         let started = Instant::now();
-        read_catalog(runtime, registry, self.timeouts, false, binding_id).await?;
+        read_catalog(runtime, registry, self.timeouts, false, binding_id)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         let support = self.support();
         Ok(ProbeReport {
             runtime: runtime.clone(),
@@ -846,7 +866,9 @@ impl Driver for OmpRpcDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        read_catalog(runtime, registry, self.timeouts, true, None).await
+        read_catalog(runtime, registry, self.timeouts, true, None)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     async fn open(
@@ -856,7 +878,10 @@ impl Driver for OmpRpcDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_unbounded(runtime, registry, options).await?;
+        let session = self
+            .open_unbounded(runtime, registry, options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 
@@ -867,6 +892,7 @@ impl Driver for OmpRpcDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         self.open_session(runtime, registry, options)
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))
     }
 }
 
@@ -1188,7 +1214,7 @@ impl Process {
         &mut self,
         frame: &Map<String, Value>,
         consent: &Destination,
-    ) -> Result<(), Refused> {
+    ) -> Result<bool, Refused> {
         match frame.get("type").and_then(Value::as_str) {
             Some("retry_fallback_applied") => {
                 self.inbox_failure = Some(Refusal::ProtocolError);
@@ -1196,10 +1222,10 @@ impl Process {
             }
             Some("message_end") => {
                 let Some(message) = frame.get("message").and_then(Value::as_object) else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if message.get("role").and_then(Value::as_str) != Some("assistant") {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let provider = message.get("provider").and_then(Value::as_str);
                 let model = message.get("model").and_then(Value::as_str);
@@ -1232,10 +1258,11 @@ impl Process {
                 self.matched_assistant = true;
                 if let Some(usage) = message.get("usage").and_then(parse_usage) {
                     add_usage(&mut self.turn_usage, usage);
+                    return Ok(true);
                 }
-                Ok(())
+                Ok(false)
             }
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
@@ -1321,7 +1348,15 @@ impl Process {
                     return Err(protocol_error("omp RPC process closed its stdout"));
                 }
             };
-            self.observe(&frame, consent)?;
+            let usage_updated = self.observe(&frame, consent)?;
+            if usage_updated
+                && let Some(sink) = sink.as_deref_mut()
+                && let Some(usage) = self.turn_usage
+            {
+                sink.push(TurnFrame::Usage {
+                    usage: UsageFrame::from(usage),
+                })?;
+            }
             match frame.get("type").and_then(Value::as_str) {
                 Some("response") | Some("prompt_result") | Some("ready") => {
                     return Ok((frame, streamed_text));
@@ -1474,18 +1509,22 @@ async fn handshake(
             cancel_notify,
             consent,
         )
-        .await?;
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Initialize))?;
     if frame.get("type").and_then(Value::as_str) != Some("ready") {
-        return Err(protocol_error("omp RPC did not start with a ready frame"));
+        return Err(protocol_error("omp RPC did not start with a ready frame")
+            .with_stage(FailureStage::Initialize));
     }
     if let Some(supported) = frame.get("supportedProtocolVersions") {
         let Some(versions) = supported.as_array() else {
-            return Err(protocol_error(
-                "omp RPC supportedProtocolVersions is invalid",
-            ));
+            return Err(
+                protocol_error("omp RPC supportedProtocolVersions is invalid")
+                    .with_stage(FailureStage::Initialize),
+            );
         };
         if !versions.iter().any(|version| version.as_u64() == Some(2)) {
-            return Err(protocol_error("omp RPC does not support protocol 2"));
+            return Err(protocol_error("omp RPC does not support protocol 2")
+                .with_stage(FailureStage::Initialize));
         }
     }
     let mut extra = Map::new();
@@ -1500,7 +1539,8 @@ async fn handshake(
         cancel_notify,
         consent,
     )
-    .await?;
+    .await
+    .map_err(|error| error.with_default_stage(FailureStage::Initialize))?;
     Ok(())
 }
 
@@ -1533,8 +1573,10 @@ async fn run_prelude(
         cancel_notify,
         consent,
     )
-    .await?;
-    reject_enabled(&response)?;
+    .await
+    .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal))?;
+    reject_enabled(&response)
+        .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal))?;
     let mut compact = Map::new();
     compact.insert("enabled".to_owned(), Value::Bool(false));
     let response = request(
@@ -1547,8 +1589,10 @@ async fn run_prelude(
         cancel_notify,
         consent,
     )
-    .await?;
-    reject_enabled(&response)?;
+    .await
+    .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal))?;
+    reject_enabled(&response)
+        .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal))?;
     request(
         process,
         "clear",
@@ -1559,7 +1603,8 @@ async fn run_prelude(
         cancel_notify,
         consent,
     )
-    .await?;
+    .await
+    .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal))?;
     let state = request(
         process,
         "state",
@@ -1570,7 +1615,8 @@ async fn run_prelude(
         cancel_notify,
         consent,
     )
-    .await?;
+    .await
+    .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal))?;
     let models = request(
         process,
         "models",
@@ -1581,8 +1627,10 @@ async fn run_prelude(
         cancel_notify,
         consent,
     )
-    .await?;
+    .await
+    .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal))?;
     pure_omp::check_prelude(&state, &models, consent)
+        .map_err(|error| error.with_default_stage(FailureStage::PreludeSeal))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1606,7 +1654,7 @@ async fn send_prompt(
     let line = serde_json::to_string(&Value::Object(fields))
         .map_err(|_| protocol_error("omp RPC prompt cannot be serialized"))?;
     if line.contains('@') {
-        return Err(Refused::from(Refusal::InvalidInput));
+        return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::PromptDispatch));
     }
     let deadline = Instant::now() + timeouts.command;
     write_line(
@@ -1617,83 +1665,99 @@ async fn send_prompt(
         cancel_notify,
         Some(dispatched),
     )
-    .await?;
-    let result = async {
-        let response = process
-            .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
-            .await?;
-        if response.get("type").and_then(Value::as_str) != Some("response") {
-            return Err(protocol_error(
-                "omp RPC prompt returned an unexpected reply",
-            ));
+    .await
+    .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
+    let result =
+        async {
+            let response = process
+                .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
+                .await
+                .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
+            if response.get("type").and_then(Value::as_str) != Some("response") {
+                return Err(
+                    protocol_error("omp RPC prompt returned an unexpected reply")
+                        .with_stage(FailureStage::PromptDispatch),
+                );
+            }
+            if response.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
+                return Err(protocol_error("omp RPC prompt response id does not match")
+                    .with_stage(FailureStage::PromptDispatch));
+            }
+            if response.get("success").and_then(Value::as_bool) != Some(true) {
+                return Err(
+                    failed_response_error(&response, "omp RPC prompt was not successful")
+                        .with_stage(FailureStage::PromptDispatch),
+                );
+            }
+            if response
+                .get("data")
+                .and_then(Value::as_object)
+                .and_then(|data| data.get("agentInvoked"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                return Err(protocol_error("omp RPC prompt did not invoke the agent")
+                    .with_stage(FailureStage::PromptDispatch));
+            }
+            let (result, streamed_text) = process
+                .next_frame_streaming(None, cancel_requested, cancel_notify, consent, Some(sink))
+                .await
+                .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
+            if result.get("type").and_then(Value::as_str) != Some("prompt_result") {
+                return Err(protocol_error("omp RPC prompt result is missing")
+                    .with_stage(FailureStage::Stream));
+            }
+            if result.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
+                return Err(protocol_error("omp RPC prompt result id does not match")
+                    .with_stage(FailureStage::Stream));
+            }
+            if result.get("status").and_then(Value::as_str) != Some("completed") {
+                return Err(protocol_error("omp RPC prompt did not complete")
+                    .with_stage(FailureStage::Stream));
+            }
+            if result.get("sessionSettled").and_then(Value::as_bool) != Some(true) {
+                return Err(protocol_error("omp RPC session did not settle")
+                    .with_stage(FailureStage::Stream));
+            }
+            if !process.matched_assistant {
+                return Err(protocol_error("omp RPC assistant identity is missing")
+                    .with_stage(FailureStage::Stream));
+            }
+            let usage = result
+                .get("usage")
+                .and_then(parse_usage)
+                .or(process.turn_usage);
+            if !streamed_text {
+                let text_data = request(
+                    process,
+                    "text",
+                    "get_last_assistant_text",
+                    Map::new(),
+                    timeouts.command,
+                    cancel_requested,
+                    cancel_notify,
+                    consent,
+                )
+                .await?;
+                let text = text_data
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| protocol_error("omp RPC assistant text is missing"))?;
+                sink.push(TurnFrame::Text {
+                    delta: text.to_owned(),
+                })?;
+            }
+            Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage,
+            })
         }
-        if response.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
-            return Err(protocol_error("omp RPC prompt response id does not match"));
-        }
-        if response.get("success").and_then(Value::as_bool) != Some(true) {
-            return Err(failed_response_error(
-                &response,
-                "omp RPC prompt was not successful",
-            ));
-        }
-        if response
-            .get("data")
-            .and_then(Value::as_object)
-            .and_then(|data| data.get("agentInvoked"))
-            .and_then(Value::as_bool)
-            == Some(false)
-        {
-            return Err(protocol_error("omp RPC prompt did not invoke the agent"));
-        }
-        let (result, streamed_text) = process
-            .next_frame_streaming(None, cancel_requested, cancel_notify, consent, Some(sink))
-            .await?;
-        if result.get("type").and_then(Value::as_str) != Some("prompt_result") {
-            return Err(protocol_error("omp RPC prompt result is missing"));
-        }
-        if result.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
-            return Err(protocol_error("omp RPC prompt result id does not match"));
-        }
-        if result.get("status").and_then(Value::as_str) != Some("completed") {
-            return Err(protocol_error("omp RPC prompt did not complete"));
-        }
-        if result.get("sessionSettled").and_then(Value::as_bool) != Some(true) {
-            return Err(protocol_error("omp RPC session did not settle"));
-        }
-        if !process.matched_assistant {
-            return Err(protocol_error("omp RPC assistant identity is missing"));
-        }
-        let usage = result
-            .get("usage")
-            .and_then(parse_usage)
-            .or(process.turn_usage);
-        if !streamed_text {
-            let text_data = request(
-                process,
-                "text",
-                "get_last_assistant_text",
-                Map::new(),
-                timeouts.command,
-                cancel_requested,
-                cancel_notify,
-                consent,
-            )
-            .await?;
-            let text = text_data
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| protocol_error("omp RPC assistant text is missing"))?;
-            sink.push(TurnFrame::Text {
-                delta: text.to_owned(),
-            })?;
-        }
-        Ok(TurnOutcome {
-            stop: StopReason::EndTurn,
-            usage,
-        })
-    }
-    .await;
-    result.map_err(|error| error.with_prompt_dispatched(true))
+        .await;
+    result.map_err(|error| {
+        error
+            .with_default_stage(FailureStage::PromptDispatch)
+            .with_prompt_dispatched(true)
+    })
 }
 
 fn render_overlay(consent: &Destination) -> String {
@@ -1778,6 +1842,7 @@ fn with_reclaim_verdict(error: Refused, reclaim: Result<(), Refused>) -> Refused
                 source: Some(Box::new(error)),
                 prompt_dispatched,
             }
+            .with_stage(FailureStage::Reclaim)
         }
     }
 }
@@ -1915,6 +1980,7 @@ fn create_run_dir() -> Result<PathBuf, Refused> {
             Refusal::SpawnFailed,
             "omp RPC private run directory cannot be created",
         )
+        .with_stage(FailureStage::Spawn)
     })
 }
 
@@ -2029,10 +2095,13 @@ impl OmpRpcSession {
                 Refusal::SpawnFailed,
                 "omp RPC run directory cannot be prepared",
             )
+            .with_stage(FailureStage::Spawn)
         })?;
         let overlay = render_overlay(consent);
-        fs::write(&overlay_file, overlay)
-            .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC overlay cannot be written"))?;
+        fs::write(&overlay_file, overlay).map_err(|_| {
+            refused(Refusal::SpawnFailed, "omp RPC overlay cannot be written")
+                .with_stage(FailureStage::Spawn)
+        })?;
         let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
         let pinned_model = format!("{}/{}", consent.provider, consent.model_id);
         let overlay_arg = overlay_path.to_string_lossy().into_owned();
@@ -2067,16 +2136,15 @@ impl OmpRpcSession {
             stderr: StdioMode::Piped,
         };
         let supervisor = Supervisor::new();
-        let (spawned, stderr) =
-            supervisor
-                .spawn_with_stderr(spec)
-                .await
-                .map_err(|error| Refused {
-                    code: Refusal::SpawnFailed,
-                    message: "omp RPC process failed to start".to_owned(),
-                    source: Some(Box::new(error)),
-                    prompt_dispatched: false,
-                })?;
+        let (spawned, stderr) = supervisor.spawn_with_stderr(spec).await.map_err(|error| {
+            Refused {
+                code: Refusal::SpawnFailed,
+                message: "omp RPC process failed to start".to_owned(),
+                source: Some(Box::new(error)),
+                prompt_dispatched: false,
+            }
+            .with_stage(FailureStage::Spawn)
+        })?;
         let (tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
         let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
@@ -2104,7 +2172,8 @@ impl OmpRpcSession {
         pure: PureReasoning,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        let message = pure_omp::encode_prompt(&pure)?;
+        let message = pure_omp::encode_prompt(&pure)
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
         let mut guard = self.process.lock().await;
         if guard.is_none() {
             let process = self.create_process(&pure.destination).await?;
@@ -2168,18 +2237,19 @@ impl Session for OmpRpcSession {
 
     async fn attest(&self) -> Result<Attestation, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PreludeSeal));
         }
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PreludeSeal));
         }
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
             return Err(refused(
                 Refusal::ConsentMissing,
                 "omp RPC attestation requires a consent-bound process",
-            ));
+            )
+            .with_stage(FailureStage::PreludeSeal));
         };
         let consent = process.consent.clone();
         let result = run_prelude(
@@ -2216,17 +2286,25 @@ impl Session for OmpRpcSession {
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         let TurnRequest::PureReasoning(pure) = request else {
-            return Err(Refused::from(Refusal::Unsupported));
+            return Err(
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::PromptDispatch)
+            );
         };
         if pure.destination.has_blank_field() {
-            return Err(Refused::from(Refusal::ConsentMissing));
+            return Err(
+                Refused::from(Refusal::ConsentMissing).with_stage(FailureStage::PromptDispatch)
+            );
         }
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
@@ -2236,7 +2314,10 @@ impl Session for OmpRpcSession {
             session: self,
             armed: true,
         };
-        let result = self.run_turn(pure, sink).await;
+        let result = self
+            .run_turn(pure, sink)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch));
         let error = match result {
             Ok(outcome) => {
                 *self.cancel_complete.lock().await = Some(Ok(()));
@@ -2249,12 +2330,11 @@ impl Session for OmpRpcSession {
         };
         let process = self.process.lock().await.take();
         let Some(process) = process else {
-            *self.cancel_complete.lock().await = Some(Err(Refused {
-                code: error.code,
-                message: error.message.clone(),
-                source: None,
-                prompt_dispatched: error.prompt_dispatched,
-            }));
+            *self.cancel_complete.lock().await =
+                Some(Err(Refused::new(error.code, error.message.clone())
+                    .with_prompt_dispatched(error.prompt_dispatched)
+                    .with_observed_codes(&error)
+                    .with_stage(FailureStage::Cancel)));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
             drop_guard.armed = false;
@@ -2272,14 +2352,13 @@ impl Session for OmpRpcSession {
                 message: reclaim.message.clone(),
                 source: None,
                 prompt_dispatched: reclaim.prompt_dispatched || error.prompt_dispatched,
-            }),
+            }
+            .with_stage(FailureStage::Reclaim)),
             Ok(()) if cancelled => Ok(()),
-            Ok(()) => Err(Refused {
-                code: error.code,
-                message: error.message.clone(),
-                source: None,
-                prompt_dispatched: error.prompt_dispatched,
-            }),
+            Ok(()) => Err(Refused::new(error.code, error.message.clone())
+                .with_prompt_dispatched(error.prompt_dispatched)
+                .with_observed_codes(&error)
+                .with_stage(FailureStage::Cancel)),
         };
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
@@ -2290,13 +2369,13 @@ impl Session for OmpRpcSession {
 
     async fn cancel(&self) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Cancel));
         }
         if !self.active.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::InvalidInput));
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
-            return Err(Refused::from(Refusal::InvalidInput));
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         // omp RPC exposes no cancel request; cancellation retires the transport
         // and the settled turn result carries the exact prompt_dispatched state.
@@ -2310,12 +2389,10 @@ impl Session for OmpRpcSession {
                 .as_ref()
                 .map(|result| match result {
                     Ok(()) => Ok(()),
-                    Err(error) => Err(Refused {
-                        code: error.code,
-                        message: error.message.clone(),
-                        source: None,
-                        prompt_dispatched: error.prompt_dispatched,
-                    }),
+                    Err(error) => Err(Refused::new(error.code, error.message.clone())
+                        .with_prompt_dispatched(error.prompt_dispatched)
+                        .with_observed_codes(error)
+                        .with_stage(FailureStage::Cancel)),
                 });
             if let Some(result) = stored {
                 return result;
@@ -2323,14 +2400,20 @@ impl Session for OmpRpcSession {
             let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
             if !self.active.load(Ordering::Acquire) {
                 return if self.closed.load(Ordering::Acquire) {
-                    Err(Refused::from(Refusal::HandleClosed).with_prompt_dispatched(dispatched))
+                    Err(Refused::from(Refusal::HandleClosed)
+                        .with_stage(FailureStage::Cancel)
+                        .with_prompt_dispatched(dispatched))
                 } else {
-                    Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched))
+                    Err(Refused::from(Refusal::Timeout)
+                        .with_stage(FailureStage::Cancel)
+                        .with_prompt_dispatched(dispatched))
                 };
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched));
+                return Err(Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::Cancel)
+                    .with_prompt_dispatched(dispatched));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -2347,7 +2430,7 @@ impl Session for OmpRpcSession {
         self.cancel_notify.notify_one();
         let _turning = tokio::time::timeout(Duration::from_secs(5), self.turning.lock())
             .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?;
+            .map_err(|_| Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim))?;
         if let Some(proof) = self.reclaim.proof() {
             ensure_reclaimed(proof.clone())?;
             return Ok(proof);
@@ -2385,8 +2468,11 @@ mod tests {
         MAX_REASSEMBLED_BYTES, OmpRpcSession, ReclaimProof, ReclaimReason, TreeExit, decode_base64,
         ensure_reclaimed, failed_response_error, with_reclaim_verdict,
     };
-    use crate::{Refusal, RuntimeRegistry, Session, SessionHandle};
+    use crate::{
+        FailureStage, Refusal, Refused, RuntimeRegistry, Session, SessionHandle, TurnRequest,
+    };
     use serde_json::json;
+    use std::error::Error;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tokio::sync::{Mutex, Notify};
@@ -2546,6 +2632,20 @@ mod tests {
         assert_eq!(proof.tree_exit, TreeExit::Gone);
     }
 
+    fn chained_refusal(error: &Refused) -> &Refused {
+        let mut current: &(dyn std::error::Error + 'static) = error
+            .source()
+            .expect("refusal must preserve its original cause in the source chain");
+        loop {
+            if let Some(refused) = current.downcast_ref::<Refused>() {
+                return refused;
+            }
+            current = current
+                .source()
+                .expect("chained cause must remain reachable");
+        }
+    }
+
     #[test]
     fn turn_reclaim_verdict_preserves_original_launch_refusal() {
         let launch = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
@@ -2562,11 +2662,7 @@ mod tests {
         let launch = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
         let retained = with_reclaim_verdict(launch, ensure_reclaimed(failed_proof()));
         assert_eq!(retained.code, Refusal::ReclaimUnverified);
-        let source = retained
-            .source
-            .as_ref()
-            .and_then(|source| source.downcast_ref::<super::Refused>())
-            .expect("original launch refusal");
+        let source = chained_refusal(&retained);
         assert_eq!(source.code, Refusal::ProtocolError);
     }
 
@@ -2577,11 +2673,7 @@ mod tests {
             super::refused(Refusal::PreludeStateMissing, "fixture attestation failed");
         let retained = super::attestation_failure(attestation_error, proof);
         assert_eq!(retained.code, Refusal::ReclaimUnverified);
-        let source = retained
-            .source
-            .as_ref()
-            .and_then(|source| source.downcast_ref::<super::Refused>())
-            .expect("original attestation error");
+        let source = chained_refusal(&retained);
         assert_eq!(source.code, Refusal::PreludeStateMissing);
         let proof = ReclaimProof {
             tree_exit: TreeExit::Alive {
@@ -2905,11 +2997,15 @@ mod tests {
         let mut auth = super::StderrTail::default();
         auth.push(b"401 Unauthorized: API_KEY=secret /private/path\n");
         let error = super::map_catalog_error(
-            super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout"),
+            super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout")
+                .with_protocol_code(-32089)
+                .with_exit_code(5),
             true,
             &auth,
         );
         assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(error.protocol_code(), Some(-32089));
+        assert_eq!(error.exit_code(), Some(5));
         assert_eq!(
             error.message,
             "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
@@ -2950,7 +3046,7 @@ mod tests {
                 error.message,
                 "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
             );
-            assert!(error.source.is_none());
+            assert!(error.source.is_none() || error.diagnostic().is_some());
             for forbidden in [
                 "sentinel-rpc-key",
                 "sentinel-rpc-token",
@@ -2991,7 +3087,7 @@ mod tests {
             let error = prompt_failure(response).await;
             assert_eq!(error.code, Refusal::ProtocolError);
             assert_eq!(error.message, "omp RPC prompt was not successful");
-            assert!(error.source.is_none());
+            assert!(error.source.is_none() || error.diagnostic().is_some());
         }
     }
 
@@ -3724,5 +3820,59 @@ mod tests {
         assert_eq!(error.code, Refusal::HandleClosed);
         let proof = session.close().await.expect("close");
         super::ensure_reclaimed(proof).expect("clean reclaim");
+    }
+    #[tokio::test]
+    async fn public_operations_carry_real_stages() {
+        let session = session_with_proof(ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::NotObserved,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::NotNeeded,
+        ));
+        let pure = crate::PureReasoning::new(
+            crate::Destination::new(
+                "fixture".to_owned(),
+                "model".to_owned(),
+                "api".to_owned(),
+                "https://fixture.invalid".to_owned(),
+            ),
+            "hello".to_owned(),
+            json!({"type": "object"}),
+        )
+        .expect("valid pure request");
+        let error = session
+            .turn(TurnRequest::PureReasoning(pure), &mut ())
+            .await
+            .expect_err("closed turn must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        let error = session
+            .attest()
+            .await
+            .expect_err("closed attest must refuse");
+        assert_eq!(error.stage(), Some(FailureStage::PreludeSeal));
+    }
+
+    #[test]
+    fn diagnostic_omp_rpc_wiring_carries_protocol_code_and_reclaim_stage() {
+        let frame = serde_json::json!({
+            "type": "response",
+            "success": false,
+            "code": -32088,
+            "error": {"message": "opaque peer text"}
+        });
+        let refusal =
+            super::failed_response_error(frame.as_object().expect("frame object"), "omp failed");
+        assert_eq!(refusal.protocol_code(), Some(-32088));
+        let auth = super::host_auth_unavailable(crate::DriverId::OmpRpc);
+        assert_eq!(auth.stage(), Some(crate::FailureStage::AuthCheck));
+        let catalog = super::map_catalog_error(
+            super::protocol_error("fixture"),
+            false,
+            &super::StderrTail::default(),
+        );
+        assert_eq!(catalog.stage(), Some(crate::FailureStage::Catalog));
     }
 }

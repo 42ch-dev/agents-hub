@@ -20,9 +20,9 @@ use agent_client_protocol::v1::schema::{
     InitializeRequest, NewSessionRequest, SessionNotification,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client, on_receive_notification};
-use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
+use agents_hub::{AcpDriver, AcpTimeouts};
 use agents_hub::{
     CatalogBinding, Driver, PermissionMode, ProfileBinding, Refusal, RuntimeHandle,
     RuntimeRegistry, SessionOptions, SessionProfile, VerifiedRuntime,
@@ -45,6 +45,10 @@ struct Harness {
 
 impl Harness {
     async fn new(plan: &str) -> Self {
+        Self::new_with_timeouts(plan, AcpTimeouts::new()).await
+    }
+
+    async fn new_with_timeouts(plan: &str, timeouts: AcpTimeouts) -> Self {
         let guard = fixture_lock();
         let root = tempfile::tempdir().expect("temp root");
         let cwd = root.path().to_path_buf();
@@ -116,7 +120,7 @@ impl Harness {
             _pid_file: pid_file,
             registry,
             runtime,
-            driver: AcpDriver::new(),
+            driver: AcpDriver::with_timeouts(timeouts),
         }
     }
 
@@ -220,7 +224,11 @@ async fn delayed_first_byte_near_three_seconds_succeeds_for_probe_and_open() {
 
 #[tokio::test]
 async fn partial_initialize_frame_times_out_at_initialize_stage() {
-    let harness = Harness::new("stall-init").await;
+    let timeouts = AcpTimeouts::new()
+        .with_startup(Duration::from_secs(2))
+        .with_initialize(Duration::from_millis(400))
+        .with_session(Duration::from_secs(2));
+    let harness = Harness::new_with_timeouts("stall-init", timeouts).await;
     let started = Instant::now();
     let refusal = harness
         .driver
@@ -241,7 +249,7 @@ async fn partial_initialize_frame_times_out_at_initialize_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(29_900) && elapsed < Duration::from_secs(36),
+        elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(4),
         "initialize timeout elapsed {elapsed:?}"
     );
     assert!(
@@ -253,7 +261,11 @@ async fn partial_initialize_frame_times_out_at_initialize_stage() {
 
 #[tokio::test]
 async fn delayed_session_new_times_out_at_session_new_stage() {
-    let harness = Harness::new("delay-new 31000").await;
+    let timeouts = AcpTimeouts::new()
+        .with_startup(Duration::from_secs(2))
+        .with_initialize(Duration::from_secs(2))
+        .with_session(Duration::from_millis(400));
+    let harness = Harness::new_with_timeouts("delay-new 2000", timeouts).await;
     let started = Instant::now();
     let refusal = harness
         .driver
@@ -275,7 +287,7 @@ async fn delayed_session_new_times_out_at_session_new_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(29_900) && elapsed < Duration::from_secs(35),
+        elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(4),
         "session/new timeout elapsed {elapsed:?}"
     );
     assert!(

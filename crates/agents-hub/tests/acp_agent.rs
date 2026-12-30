@@ -11,8 +11,8 @@ use std::time::Duration;
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
-    HostAuthStatus, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, Transport, VerifiedBinding,
+    FailureStage, HostAuthStatus, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionOptions, SessionProfile, Transport, VerifiedBinding, VerifiedRuntime,
 };
 
 fn current_uid() -> u32 {
@@ -232,6 +232,7 @@ async fn spec_validation_rejects_bad_id_program_argv_and_client_info() {
             .await
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
+        assert_eq!(error.stage(), Some(FailureStage::Discovery), "{label}");
         assert!(
             error.message.starts_with("entry `") || error.message.starts_with("entry id: "),
             "{label}: {}",
@@ -347,6 +348,7 @@ async fn conflicting_spec_for_a_registered_id_is_invalid_input() {
             .await
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
+        assert_eq!(error.stage(), Some(FailureStage::Discovery), "{label}");
         assert!(
             error.message.contains("entry `custom-agent`"),
             "{label}: {}",
@@ -367,7 +369,20 @@ async fn conflicting_spec_for_a_registered_id_is_invalid_input() {
 #[tokio::test]
 async fn registration_reports_missing_and_untrusted_programs_without_host_paths() {
     let fixture = Fixture::new();
+    fixture.write_program("absolute-custom-acp", "#!/bin/sh\nexit 0\n", 0o777);
     let (hub, open_calls, probe_calls, _) = recording_hub(&fixture.cwd);
+    let absolute_untrusted = fixture.home.join("bin").join("absolute-custom-acp");
+    let error = hub
+        .register_acp_agent(
+            baseline_spec(&absolute_untrusted.to_string_lossy()),
+            &fixture.env(),
+        )
+        .await
+        .expect_err("world-writable absolute program");
+    assert_eq!(error.code, Refusal::UntrustedFile, "{error}");
+    assert_eq!(error.stage(), Some(FailureStage::Trust), "{error}");
+    assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
     let root = fixture.root_path();
 
     let missing = baseline_spec("missing-custom-acp-program");
@@ -376,6 +391,7 @@ async fn registration_reports_missing_and_untrusted_programs_without_host_paths(
         .await
         .expect_err("missing program");
     assert_eq!(error.code, Refusal::NotInstalled, "{error}");
+    assert_eq!(error.stage(), Some(FailureStage::Discovery), "{error}");
     assert!(
         error.message.contains("entry `custom-agent`")
             && !error.message.contains(&root)
@@ -390,6 +406,7 @@ async fn registration_reports_missing_and_untrusted_programs_without_host_paths(
         .await
         .expect_err("group-writable program");
     assert_eq!(error.code, Refusal::UntrustedFile, "{error}");
+    assert_eq!(error.stage(), Some(FailureStage::Trust), "{error}");
     assert!(
         error.message.contains("entry `custom-agent`")
             && !error.message.contains(&root)
@@ -411,6 +428,7 @@ async fn registration_reports_missing_and_untrusted_programs_without_host_paths(
         .await
         .expect_err("group-writable interpreter");
     assert_eq!(error.code, Refusal::UntrustedFile, "{error}");
+    assert_eq!(error.stage(), Some(FailureStage::Trust), "{error}");
     assert!(
         error.message.contains("entry `custom-agent`")
             && !error.message.contains(&root)
@@ -422,6 +440,65 @@ async fn registration_reports_missing_and_untrusted_programs_without_host_paths(
     assert!(hub.registry().list().is_empty());
     assert_eq!(open_calls.load(Ordering::SeqCst), 0);
     assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn invalid_id_refusal_carries_discovery_stage() {
+    let fixture = Fixture::new();
+    fixture.write_program("custom-acp-bin", "#!/bin/sh\nexit 0\n", 0o755);
+    let (hub, _, _, _) = recording_hub(&fixture.cwd);
+    let mut spec = baseline_spec("custom-acp-bin");
+    spec.id = "custom/agent".to_owned();
+    let error = hub
+        .register_acp_agent(spec, &fixture.env())
+        .await
+        .expect_err("invalid id");
+    assert_eq!(error.code, Refusal::InvalidInput, "{error}");
+    assert_eq!(error.stage(), Some(FailureStage::Discovery), "{error}");
+}
+
+#[tokio::test]
+async fn profile_queries_report_discovery_not_session_new_stages() {
+    let fixture = Fixture::new();
+    let (hub, _, _, _) = recording_hub(&fixture.cwd);
+    let bindings = vec![agents_hub::ProfileBinding::new(
+        "acp".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::Acp { args: Vec::new() },
+    )];
+    let runtime = hub.registry().issue(
+        VerifiedRuntime::verify(
+            "query-fixture".to_owned(),
+            bindings,
+            None,
+            Path::new("/bin/sh"),
+        )
+        .expect("verify runtime"),
+    );
+    let unsupported = hub
+        .capabilities_for(&runtime, SessionProfile::PureReasoning)
+        .expect_err("unsupported profile");
+    assert_eq!(unsupported.code, Refusal::Unsupported);
+    assert_eq!(unsupported.stage(), Some(FailureStage::Discovery));
+    let support = hub
+        .capability_support_for(&runtime, SessionProfile::PureReasoning)
+        .expect_err("unsupported support");
+    assert_eq!(support.stage(), Some(FailureStage::Discovery));
+    let probe = hub
+        .probe_for(&runtime, SessionProfile::PureReasoning)
+        .await
+        .expect_err("unsupported probe");
+    assert_eq!(probe.stage(), Some(FailureStage::Discovery));
+    let blank_binding = hub
+        .host_auth_status_for_binding(&runtime, "  ", SessionProfile::Agentic)
+        .expect_err("blank binding");
+    assert_eq!(blank_binding.code, Refusal::InvalidInput);
+    assert_eq!(blank_binding.stage(), Some(FailureStage::Discovery));
+    let blank_probe = hub
+        .probe_for_binding(&runtime, "  ", SessionProfile::Agentic)
+        .await
+        .expect_err("blank binding probe");
+    assert_eq!(blank_probe.stage(), Some(FailureStage::Discovery));
 }
 
 #[tokio::test]
@@ -529,13 +606,12 @@ async fn registered_runtime_is_usable_through_hub_probe_and_open() {
             .code,
         Refusal::UnknownRuntime
     );
-    assert_eq!(
-        hub.probe_for(&handle, SessionProfile::Agentic)
-            .await
-            .expect_err("closed handle")
-            .code,
-        Refusal::UnknownRuntime
-    );
+    let closed = hub
+        .probe_for(&handle, SessionProfile::Agentic)
+        .await
+        .expect_err("closed handle");
+    assert_eq!(closed.code, Refusal::UnknownRuntime);
+    assert_eq!(closed.stage(), Some(FailureStage::Discovery));
     let reissued = hub
         .register_acp_agent(baseline_spec("custom-acp-bin"), &fixture.env())
         .await
@@ -622,6 +698,7 @@ async fn invalidated_registration_is_reverified_before_succeeding() {
         .await
         .expect_err("re-verification refuses an untrusted program");
     assert_eq!(error.code, Refusal::UntrustedFile, "{error}");
+    assert_eq!(error.stage(), Some(FailureStage::Trust), "{error}");
     assert!(hub.registry().list().is_empty());
 }
 

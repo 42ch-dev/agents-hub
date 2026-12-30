@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 #[cfg(any(windows, test))]
-use crate::refusal::{Refusal, Refused};
+use crate::refusal::{FailureStage, Refusal, Refused};
 
 /// How a child's standard streams are wired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +128,8 @@ where
         return Err(Refused::new(
             Refusal::InvalidInput,
             "batch-file arguments must not contain cmd.exe metacharacters or quoting hazards",
-        ));
+        )
+        .with_stage(FailureStage::Spawn));
     }
     Ok(())
 }

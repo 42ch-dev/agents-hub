@@ -4,4 +4,4 @@ mod agentic;
 mod pure;
 mod shared;
 
-pub use shared::{AcpDriver, AcpSession};
+pub use shared::{AcpDriver, AcpSession, AcpTimeouts};

@@ -1181,6 +1181,9 @@ async fn resume_model_provider_catalog_switch_and_tools_usage_work() {
                 exit_code: None,
                 diff: None,
             },
+            TurnFrame::Usage {
+                usage: Usage::new(10, 20).into(),
+            },
         ]
     );
     assert_clean_proof(&session.close().await.expect("close"));

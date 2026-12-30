@@ -13,6 +13,7 @@ use crate::catalog::{CatalogCwd, is_unicode_format};
 use crate::discovery_impl::{AbortOnDrop, LeaderExitWait, flush_task};
 use crate::driver_io::StderrTail;
 use crate::manifest::{CatalogParser, CliRecipe};
+use crate::refusal::FailureStage;
 use crate::supervise::{
     AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec,
     StdioMode, Supervisor, classify_reclaim, ensure_reclaimed,
@@ -41,6 +42,7 @@ fn protocol_error(message: &str) -> Refused {
         source: None,
         prompt_dispatched: false,
     }
+    .with_stage(FailureStage::Catalog)
 }
 
 fn standard_auth_error_markers() -> Vec<String> {
@@ -132,6 +134,7 @@ fn cli_failure(tail: Option<&[u8]>, markers: &[String]) -> Refused {
             source: None,
             prompt_dispatched: false,
         }
+        .with_stage(FailureStage::Catalog)
     } else {
         protocol_error("catalog CLI exited unsuccessfully")
     }
@@ -159,11 +162,14 @@ async fn run_cli<S: AsRef<OsStr>>(
             StdioMode::Null
         },
     };
-    let spawn_failed = |error: Refused| Refused {
-        code: Refusal::SpawnFailed,
-        message: "catalog CLI process failed to start".to_owned(),
-        source: Some(Box::new(error)),
-        prompt_dispatched: false,
+    let spawn_failed = |error: Refused| {
+        Refused {
+            code: Refusal::SpawnFailed,
+            message: "catalog CLI process failed to start".to_owned(),
+            source: Some(Box::new(error)),
+            prompt_dispatched: false,
+        }
+        .with_stage(FailureStage::Catalog)
     };
     let (spawned, stderr) = if read_stderr {
         let (spawned, stderr) = Supervisor::new()
@@ -274,7 +280,8 @@ async fn run_cli<S: AsRef<OsStr>>(
                     message: "catalog CLI deadline elapsed".to_owned(),
                     source: None,
                     prompt_dispatched: false,
-                },
+                }
+                .with_stage(FailureStage::Catalog),
             ));
         }
     };
@@ -402,6 +409,7 @@ pub(crate) async fn list_cli_recipes_with_budget(
                 source: None,
                 prompt_dispatched: false,
             }
+            .with_stage(FailureStage::Catalog)
         }
     }))
 }
@@ -1628,7 +1636,7 @@ deepseek       bad model                 1M       1M       no        no\n",
         assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
         assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
         assert!(!refusal.message.contains("/secret/path"));
-        assert!(refusal.source.is_none());
+        assert!(refusal.source.is_none() || refusal.diagnostic().is_some());
         let refusal = cli_failure(Some(b"plain failure\n"), &markers);
         assert_eq!(refusal.code, Refusal::ProtocolError);
     }

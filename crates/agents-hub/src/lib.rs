@@ -34,11 +34,14 @@ mod contracts;
 #[path = "discovery/mod.rs"]
 mod discovery_impl;
 mod driver_io;
+mod ergonomics;
 mod handles;
 mod hub;
 pub mod manifest;
 mod refusal;
 pub(crate) mod supervise;
+#[cfg(feature = "tracing")]
+mod trace_events;
 
 pub use acp_agent::{AcpAgentSpec, ClientInfo, validate_mcp_server};
 pub use adaptation::{
@@ -56,7 +59,7 @@ pub use contracts::{
     ProbeReport, ProviderInfo, ProviderKind, PureReasoning, SandboxPolicy, Sdk, Session,
     SessionOptions, SessionProfile, SessionSeal, StopReason, StructuredShotTask,
     TURN_STREAM_CAPACITY, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    TurnStream, Usage, open_bounded, readonly_reason,
+    TurnStream, Usage, UsageFrame, open_bounded, readonly_reason,
 };
 /// Documented discovery contract; implementation details stay crate-private.
 pub mod discovery {
@@ -70,16 +73,20 @@ pub use discovery::{
     BatchProbe, Discovered, Discovery, DiscoveryClassification, DiscoveryOptions, DiscoveryReport,
     PathEnrichment, ProbeEnv, ProbeFailure, ProbeShell, ShellAnswer,
 };
+pub use ergonomics::{
+    DoctorEntry, DoctorOptions, DoctorReport, RuntimeStatus, RuntimeSummary,
+    validate_portable_output_schema,
+};
 pub use handles::{
     FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TrustFailureReason, VerifiedBinding,
     VerifiedCatalogBinding, VerifiedRuntime,
 };
 pub use hub::{AgentsHub, canonical_cwd, same_transport};
 pub use manifest::{CatalogBinding, CatalogParser, CliRecipe, ProfileBinding};
-pub use refusal::{RecoveryClass, Refusal, Refused};
+pub use refusal::{DiagnosticContext, FailureStage, RecoveryClass, Refusal, Refused};
 pub use supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,
-    TreeExit,
+    TreeExit, enable_child_subreaper,
 };
 
 #[cfg(feature = "acp")]
@@ -96,7 +103,7 @@ mod native;
 
 #[cfg(feature = "acp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "acp")))]
-pub use acp::{AcpDriver, AcpSession};
+pub use acp::{AcpDriver, AcpSession, AcpTimeouts};
 #[cfg(feature = "claude")]
 #[cfg_attr(docsrs, doc(cfg(feature = "claude")))]
 pub use native::{ClaudeDriver, ClaudeSession};

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args, mcp_env_value};
-use crate::refusal::{upstream_refusal, upstream_refusal_for};
+use crate::refusal::{FailureStage, upstream_refusal, upstream_refusal_for};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, Supervisor, TreeExit, TreeGuard, ensure_reclaimed,
@@ -26,7 +26,7 @@ use crate::{
     HostAuthStatus, McpServer, McpTransport, PermissionMode, ProbeReport, PureReasoningSupport,
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, ToolCallStatus, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, Usage,
+    TurnOutcome, TurnRequest, Usage, UsageFrame,
 };
 use async_trait::async_trait;
 use claude_codes::io::{
@@ -105,6 +105,7 @@ fn host_auth_unavailable() -> Refused {
         source: None,
         prompt_dispatched: false,
     }
+    .with_stage(FailureStage::AuthCheck)
 }
 
 fn claude_error_code(error_type: &str, status: Option<u16>) -> Option<Refusal> {
@@ -378,7 +379,7 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     ) {
         Ok(())
     } else {
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew))
     }
 }
 
@@ -451,7 +452,9 @@ async fn spawn_connected(
     } else {
         builder
     };
-    let mut command = builder.build_command().map_err(sdk_error)?;
+    let mut command = builder
+        .build_command()
+        .map_err(|error| sdk_error(error).with_default_stage(FailureStage::Spawn))?;
     if let Some(schema_json) = config.json_schema {
         command.args(CliFlag::JsonSchema(schema_json.to_owned()).to_args());
     }
@@ -475,11 +478,14 @@ async fn spawn_connected(
     let spawned = Supervisor::new()
         .spawn_command(command)
         .await
-        .map_err(|error| Refused {
-            code: error.code,
-            message: "claude runtime failed to start".to_owned(),
-            source: Some(Box::new(error)),
-            prompt_dispatched: false,
+        .map_err(|error| {
+            Refused {
+                code: error.code,
+                message: "claude runtime failed to start".to_owned(),
+                source: Some(Box::new(error)),
+                prompt_dispatched: false,
+            }
+            .with_stage(FailureStage::Spawn)
         })?;
     let (child, tree) = spawned.hand_over();
     let mut local_tree = match pending_tree {
@@ -503,13 +509,14 @@ async fn spawn_connected(
                 AbortObservation::NotRequested,
             )
             .await;
-            let primary = sdk_error(error);
+            let primary = sdk_error(error).with_default_stage(FailureStage::Initialize);
             return Err(match ensure_reclaimed(proof) {
                 Ok(()) => primary,
                 Err(reclaim) => Refused {
                     source: Some(Box::new(primary)),
                     ..reclaim
-                },
+                }
+                .with_stage(FailureStage::Reclaim),
             });
         }
     };
@@ -518,13 +525,16 @@ async fn spawn_connected(
             tokio::time::timeout(HANDSHAKE_BUDGET, client.enable_tool_approval()).await;
         let init_error = match initialized {
             Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(sdk_error(error)),
-            Err(_) => Some(Refused {
-                code: Refusal::Timeout,
-                message: "claude tool approval handshake timed out".to_owned(),
-                source: None,
-                prompt_dispatched: false,
-            }),
+            Ok(Err(error)) => Some(sdk_error(error).with_default_stage(FailureStage::Initialize)),
+            Err(_) => Some(
+                Refused {
+                    code: Refusal::Timeout,
+                    message: "claude tool approval handshake timed out".to_owned(),
+                    source: None,
+                    prompt_dispatched: false,
+                }
+                .with_stage(FailureStage::Initialize),
+            ),
         };
         if let Some(primary) = init_error {
             let tree = take_tree().expect("spawned tree is tracked");
@@ -540,7 +550,8 @@ async fn spawn_connected(
                 Err(reclaim) => Refused {
                     source: Some(Box::new(primary)),
                     ..reclaim
-                },
+                }
+                .with_stage(FailureStage::Reclaim),
             });
         }
     }
@@ -657,7 +668,9 @@ impl Driver for ClaudeDriver {
         registry.revalidate(runtime)?;
         let binding = verified
             .binding_matching(profile, binding_id, &self.transport())
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
         validate_transport(&binding.transport)?;
         validate_binding_args(&binding.transport)?;
         let temp_dir = std::env::temp_dir();
@@ -699,8 +712,12 @@ impl Driver for ClaudeDriver {
                 cancel: true,
                 ..Capabilities::default()
             }),
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err(Refused::from(Refusal::CapabilityUnproven)),
+            Ok(Err(error)) => return Err(error.with_default_stage(FailureStage::Initialize)),
+            Err(_) => {
+                return Err(
+                    Refused::from(Refusal::CapabilityUnproven).with_stage(FailureStage::Initialize)
+                );
+            }
         };
         let negotiated = support.to_capabilities();
         Ok(ProbeReport {
@@ -724,7 +741,10 @@ impl Driver for ClaudeDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_unbounded(runtime, registry, options).await?;
+        let session = self
+            .open_unbounded(runtime, registry, options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 
@@ -742,17 +762,22 @@ impl Driver for ClaudeDriver {
                 options.binding.as_deref(),
                 &self.transport(),
             )
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
         validate_transport(&binding.transport)?;
         validate_binding_args(&binding.transport)?;
-        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers, &options.env)? {
+        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers, &options.env)
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?
+        {
             Some(config) => Some(write_private_mcp_config(&config)?),
             None => None,
         };
-        let cwd = std::fs::canonicalize(&options.cwd)
-            .map_err(|_| Refused::from(Refusal::InvalidInput))?;
+        let cwd = std::fs::canonicalize(&options.cwd).map_err(|_| {
+            Refused::from(Refusal::InvalidInput).with_stage(FailureStage::SessionNew)
+        })?;
         if !cwd.is_dir() {
-            return Err(Refusal::InvalidInput.into());
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::SessionNew));
         }
         let observed = Capabilities {
             streaming: true,
@@ -764,7 +789,11 @@ impl Driver for ClaudeDriver {
         };
         let capabilities = support_levels().narrowed(&observed).to_capabilities();
         let model = match options.model.as_ref() {
-            Some(selection) => Some(validate_model_id(&selection.model_id)?.to_owned()),
+            Some(selection) => Some(
+                validate_model_id(&selection.model_id)
+                    .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?
+                    .to_owned(),
+            ),
             None => None,
         };
         let effort = options
@@ -777,7 +806,8 @@ impl Driver for ClaudeDriver {
                     .and_then(|selection| selection.reasoning_effort.as_deref())
             })
             .map(validate_effort)
-            .transpose()?;
+            .transpose()
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let (client, tree, mcp_config_guard) = match options.profile {
             SessionProfile::Agentic => {
                 let mcp_config_path = mcp_config_guard
@@ -809,7 +839,11 @@ impl Driver for ClaudeDriver {
                 )
             }
             SessionProfile::StructuredShot => (None, None, mcp_config_guard),
-            SessionProfile::PureReasoning => return Err(Refusal::Unsupported.into()),
+            SessionProfile::PureReasoning => {
+                return Err(
+                    Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+                );
+            }
         };
         Ok(Box::new(ClaudeSession {
             client: AsyncMutex::new(client),
@@ -955,7 +989,7 @@ fn process_output(
                 return Err(host_auth_unavailable());
             }
             if let Some(reported) = &message.message.usage {
-                state.usage = Some(Usage {
+                let usage = Usage {
                     input_tokens: u64::from(reported.input_tokens),
                     output_tokens: u64::from(reported.output_tokens),
                     cache_read_tokens: (reported.cache_read_input_tokens > 0)
@@ -966,7 +1000,11 @@ fn process_output(
                     cost_usd: None,
                     context_window_used: None,
                     context_window_size: None,
-                });
+                };
+                state.usage = Some(usage);
+                sink.push(TurnFrame::Usage {
+                    usage: UsageFrame::from(usage),
+                })?;
             }
             for block in &message.message.content {
                 match block {
@@ -1071,7 +1109,8 @@ fn process_output(
                             message: "claude structured output missing".to_owned(),
                             source: None,
                             prompt_dispatched: false,
-                        });
+                        }
+                        .with_stage(FailureStage::Stream));
                     };
                     sink.push(TurnFrame::Text {
                         delta: value.to_string(),
@@ -1097,7 +1136,8 @@ fn process_output(
                     message: "claude structured output retry limit exceeded".to_owned(),
                     source: None,
                     prompt_dispatched: false,
-                })
+                }
+                .with_stage(FailureStage::Stream))
             } else {
                 let raw = claude_result_error_text(&result);
                 let structured = claude_error_code(
@@ -1109,7 +1149,8 @@ fn process_output(
                     Refusal::ProtocolError,
                     "claude protocol failed",
                     &raw,
-                ))
+                )
+                .with_stage(FailureStage::Stream))
             }
         }
         ClaudeOutput::Error(error) => {
@@ -1127,7 +1168,8 @@ fn process_output(
                     Refusal::ProtocolError,
                     "claude protocol failed",
                     &raw,
-                ))
+                )
+                .with_stage(FailureStage::Stream))
             }
         }
         _ => Ok(ProcessAction::Continue),
@@ -1272,7 +1314,9 @@ async fn drain_stream(
                         ) => response,
                     };
                     if let Err(error) = client.send_control_response(response).await {
-                        return StreamPhase::Done(Err(sdk_error(error)));
+                        return StreamPhase::Done(Err(
+                            sdk_error(error).with_default_stage(FailureStage::Stream)
+                        ));
                     }
                     continue;
                 }
@@ -1281,13 +1325,19 @@ async fn drain_stream(
                     Ok(ProcessAction::Continue) => {}
                     Ok(ProcessAction::RespondControl(response)) => {
                         if let Err(error) = client.send_control_response(response).await {
-                            return StreamPhase::Done(Err(sdk_error(error)));
+                            return StreamPhase::Done(Err(
+                                sdk_error(error).with_default_stage(FailureStage::Stream)
+                            ));
                         }
                     }
                     Err(error) => return StreamPhase::Done(Err(error)),
                 }
             }
-            Err(error) => return StreamPhase::Done(Err(sdk_error(error))),
+            Err(error) => {
+                return StreamPhase::Done(Err(
+                    sdk_error(error).with_default_stage(FailureStage::Stream)
+                ));
+            }
         }
     }
 }
@@ -1457,9 +1507,11 @@ async fn probe_protocol_evidence(client: &mut AsyncClient) -> Result<(), Refused
             }
             Ok(_) => {}
             Err(ClaudeError::ConnectionClosed) => {
-                return Err(Refused::from(Refusal::CapabilityUnproven));
+                return Err(
+                    Refused::from(Refusal::CapabilityUnproven).with_stage(FailureStage::Initialize)
+                );
             }
-            Err(error) => return Err(sdk_error(error)),
+            Err(error) => return Err(sdk_error(error).with_default_stage(FailureStage::Initialize)),
         }
     }
 }
@@ -1556,7 +1608,9 @@ impl ClaudeSession {
     ) -> Result<TurnOutcome, Refused> {
         let mut client_guard = self.client.lock().await;
         let Some(client) = client_guard.as_mut() else {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         };
         let closed = {
             self.prompt_dispatched.store(true, Ordering::Release);
@@ -1577,7 +1631,11 @@ impl ClaudeSession {
                         () = close_wait => true,
                         result = &mut query => {
                             result
-                                .map_err(|error| sdk_error(error).with_prompt_dispatched(true))?;
+                                .map_err(|error| {
+                                    sdk_error(error)
+                                        .with_stage(FailureStage::PromptDispatch)
+                                        .with_prompt_dispatched(true)
+                                })?;
                             false
                         }
                     }
@@ -1585,10 +1643,11 @@ impl ClaudeSession {
                 ClaudePrompt::Blocks(blocks) => {
                     let send = async {
                         let input = claude_input(blocks)?;
-                        client
-                            .send(&input)
-                            .await
-                            .map_err(|error| sdk_error(error).with_prompt_dispatched(true))
+                        client.send(&input).await.map_err(|error| {
+                            sdk_error(error)
+                                .with_stage(FailureStage::PromptDispatch)
+                                .with_prompt_dispatched(true)
+                        })
                     };
                     tokio::pin!(send);
                     tokio::select! {
@@ -1621,7 +1680,11 @@ impl ClaudeSession {
         )
         .await;
         match phase {
-            StreamPhase::Done(result) => result.map_err(|error| error.with_prompt_dispatched(true)),
+            StreamPhase::Done(result) => result.map_err(|error| {
+                error
+                    .with_prompt_dispatched(true)
+                    .with_default_stage(FailureStage::Stream)
+            }),
             StreamPhase::Closed => Ok(cancelled_outcome()),
             StreamPhase::Cancelled => {
                 if self.closed.load(Ordering::Acquire) {
@@ -1642,9 +1705,13 @@ impl ClaudeSession {
                     Err(_) => {
                         self.closed.store(true, Ordering::Release);
                         self.close_notify.notify_one();
-                        Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(true))
+                        Err(Refused::from(Refusal::Timeout)
+                            .with_stage(FailureStage::Cancel)
+                            .with_prompt_dispatched(true))
                     }
-                    Ok(Err(error)) => Err(error.with_prompt_dispatched(true)),
+                    Ok(Err(error)) => Err(error
+                        .with_default_stage(FailureStage::Cancel)
+                        .with_prompt_dispatched(true)),
                 }
             }
         }
@@ -1716,7 +1783,8 @@ fn claude_content_blocks(content: Vec<crate::ContentBlock>) -> Result<Vec<Conten
             crate::ContentBlock::FileRef { .. } => Err(Refused::new(
                 Refusal::Unsupported,
                 "claude input does not accept file references",
-            )),
+            )
+            .with_stage(FailureStage::PromptDispatch)),
         })
         .collect()
 }
@@ -1727,7 +1795,8 @@ fn claude_image_block(data: String, media_type: &str) -> Result<ContentBlock, Re
         return Err(Refused::new(
             Refusal::Unsupported,
             "claude image media type is not supported",
-        ));
+        )
+        .with_stage(FailureStage::PromptDispatch));
     }
     Ok(ContentBlock::Image(ImageBlock {
         source: ImageSource {
@@ -1739,13 +1808,18 @@ fn claude_image_block(data: String, media_type: &str) -> Result<ContentBlock, Re
 }
 
 fn claude_input(blocks: Vec<ContentBlock>) -> Result<ClaudeInput, Refused> {
-    let content = serde_json::to_value(&blocks)
-        .map_err(|_| Refused::new(Refusal::InvalidInput, "claude content blocks are invalid"))?;
+    let content = serde_json::to_value(&blocks).map_err(|_| {
+        Refused::new(Refusal::InvalidInput, "claude content blocks are invalid")
+            .with_stage(FailureStage::PromptDispatch)
+    })?;
     serde_json::from_value(serde_json::json!({
         "type": "user",
         "message": {"role": "user", "content": content},
     }))
-    .map_err(|_| Refused::new(Refusal::InvalidInput, "claude content blocks are invalid"))
+    .map_err(|_| {
+        Refused::new(Refusal::InvalidInput, "claude content blocks are invalid")
+            .with_stage(FailureStage::PromptDispatch)
+    })
 }
 
 #[async_trait]
@@ -1771,9 +1845,9 @@ impl Session for ClaudeSession {
 
     async fn attest(&self) -> Result<Attestation, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PreludeSeal));
         }
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::PreludeSeal))
     }
 
     async fn turn(
@@ -1782,37 +1856,47 @@ impl Session for ClaudeSession {
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         self.prompt_dispatched.store(false, Ordering::Release);
         let (prompt, schema_json, instructions) = match (self.profile, request) {
             (SessionProfile::Agentic, TurnRequest::Agentic { prompt }) => {
                 (ClaudePrompt::Text(prompt), None, None)
             }
-            (SessionProfile::Agentic, TurnRequest::Multimodal { content }) => (
-                ClaudePrompt::Blocks(claude_content_blocks(content)?),
-                None,
-                None,
-            ),
+            (SessionProfile::Agentic, TurnRequest::Multimodal { content }) => {
+                let blocks = claude_content_blocks(content)
+                    .map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))?;
+                (ClaudePrompt::Blocks(blocks), None, None)
+            }
             (SessionProfile::StructuredShot, TurnRequest::StructuredShot(task)) => {
-                let schema_json =
-                    serde_json::to_string(&task.output_schema).map_err(|_| Refused {
+                let schema_json = serde_json::to_string(&task.output_schema).map_err(|_| {
+                    Refused {
                         code: Refusal::InvalidInput,
                         message: "claude output schema must be valid JSON".to_owned(),
                         source: None,
                         prompt_dispatched: false,
-                    })?;
+                    }
+                    .with_stage(FailureStage::PromptDispatch)
+                })?;
                 (
                     ClaudePrompt::Text(task.prompt),
                     Some(schema_json),
                     task.instructions,
                 )
             }
-            _ => return Err(Refusal::Unsupported.into()),
+            _ => {
+                return Err(
+                    Refused::from(Refusal::Unsupported).with_stage(FailureStage::PromptDispatch)
+                );
+            }
         };
         let is_structured_shot = schema_json.is_some();
         let mut drop_guard = TurnDropGuard {
@@ -1872,7 +1956,9 @@ impl Session for ClaudeSession {
                 if let Some(proof) = proof {
                     ensure_reclaimed(proof)?;
                 }
-                return Err(Refusal::HandleClosed.into());
+                return Err(
+                    Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+                );
             }
             *self.client.lock().await = Some(client);
             *tree_guard = lock_pending(&self.pending_tree).take();
@@ -1903,9 +1989,13 @@ impl Session for ClaudeSession {
                     Ok(())
                 };
                 let cancel_result = if let Err(reclaim) = &reclaim_result {
-                    Err(Refused::from(reclaim.code).with_prompt_dispatched(true))
+                    Err(Refused::from(reclaim.code)
+                        .with_stage(FailureStage::Reclaim)
+                        .with_prompt_dispatched(true))
                 } else if was_cancelled && outcome.stop != StopReason::Cancelled {
-                    Err(Refused::from(Refusal::InvalidInput).with_prompt_dispatched(true))
+                    Err(Refused::from(Refusal::InvalidInput)
+                        .with_stage(FailureStage::Cancel)
+                        .with_prompt_dispatched(true))
                 } else {
                     Ok(())
                 };
@@ -1931,14 +2021,18 @@ impl Session for ClaudeSession {
                     Ok(()) => error.code,
                     Err(reclaim) => reclaim.code,
                 };
-                let cancel_result =
-                    Err(Refused::from(cancel_code).with_prompt_dispatched(error.prompt_dispatched));
+                let cancel_result = Err(Refused::from(cancel_code)
+                    .with_prompt_dispatched(error.prompt_dispatched)
+                    .with_observed_codes(&error)
+                    .with_stage(FailureStage::Cancel));
                 *self.cancel_complete.lock().await = Some(cancel_result);
                 self.active_turn.store(false, Ordering::Release);
                 self.cancel_requested.store(false, Ordering::Release);
                 drop_guard.armed = false;
                 if let Err(reclaim) = result {
-                    return Err(reclaim.with_prompt_dispatched(error.prompt_dispatched));
+                    return Err(reclaim
+                        .with_stage(FailureStage::Reclaim)
+                        .with_prompt_dispatched(error.prompt_dispatched));
                 }
                 Err(error)
             }
@@ -1947,13 +2041,13 @@ impl Session for ClaudeSession {
 
     async fn cancel(&self) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refusal::HandleClosed.into());
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Cancel));
         }
         if !self.active_turn.load(Ordering::Acquire) {
-            return Err(Refusal::InvalidInput.into());
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
-            return Err(Refusal::InvalidInput.into());
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1962,12 +2056,10 @@ impl Session for ClaudeSession {
                 let guard = self.cancel_complete.lock().await;
                 guard.as_ref().map(|result| match result {
                     Ok(()) => Ok(()),
-                    Err(error) => Err(Refused {
-                        code: error.code,
-                        message: error.message.clone(),
-                        source: None,
-                        prompt_dispatched: error.prompt_dispatched,
-                    }),
+                    Err(error) => Err(Refused::new(error.code, error.message.clone())
+                        .with_prompt_dispatched(error.prompt_dispatched)
+                        .with_observed_codes(error)
+                        .with_stage(FailureStage::Cancel)),
                 })
             };
             if let Some(result) = stored {
@@ -1975,11 +2067,13 @@ impl Session for ClaudeSession {
             }
             if !self.active_turn.load(Ordering::Acquire) {
                 return Err(Refused::from(Refusal::HandleClosed)
+                    .with_stage(FailureStage::Cancel)
                     .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::Cancel)
                     .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
@@ -2041,7 +2135,7 @@ impl Session for ClaudeSession {
             // spawn that has not published its tree yet. Returning a synthetic
             // success here would hide a live process; fail honestly and let a
             // repeat close return the proof that turn caches after it wakes.
-            return Err(Refusal::Timeout.into());
+            return Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim));
         };
         let _ = self.client.lock().await.take();
         let _ = self.mcp_config_guard.lock().await.take();
@@ -2985,5 +3079,86 @@ exec sleep 15
             let proof = session.close().await.expect("idle close");
             assert!(ensure_reclaimed(&proof).is_ok(), "{label}");
         }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn public_preconditions_carry_prompt_and_prelude_stages() {
+        struct NullSink;
+        impl FrameSink for NullSink {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let (_root, session) = structured_shot_session("#!/bin/sh\nexit 0\n").await;
+        session.closed.store(true, Ordering::Release);
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut NullSink,
+            )
+            .await
+            .expect_err("closed turn must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        let error = session.attest().await.expect_err("attest unsupported");
+        assert_eq!(error.stage(), Some(FailureStage::PreludeSeal));
+
+        let (_root, session) = structured_shot_session("#!/bin/sh\nexit 0\n").await;
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &mut NullSink,
+            )
+            .await
+            .expect_err("unsupported profile/request must refuse");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        let error = session
+            .turn(
+                TurnRequest::Multimodal {
+                    content: vec![crate::ContentBlock::file_ref("/tmp/file", None)],
+                },
+                &mut NullSink,
+            )
+            .await
+            .expect_err("unsupported profile/request must refuse");
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+
+        let (_root, session) = fixture_session(HANDSHAKE_THEN_HANG).await;
+        let error = session
+            .turn(
+                TurnRequest::Multimodal {
+                    content: vec![crate::ContentBlock::file_ref("/tmp/file", None)],
+                },
+                &mut NullSink,
+            )
+            .await
+            .expect_err("file reference must refuse");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        let proof = session.close().await.expect("close fixture");
+        assert!(ensure_reclaimed(&proof).is_ok());
+    }
+
+    #[test]
+    fn diagnostic_claude_wiring_carries_stage_and_auth_stage() {
+        let timeout = super::sdk_error(ClaudeError::Timeout);
+        assert_eq!(timeout.code, Refusal::Timeout);
+        assert_eq!(timeout.stage(), None);
+        let handshake = super::sdk_error(ClaudeError::Timeout)
+            .with_default_stage(crate::FailureStage::Initialize);
+        assert_eq!(handshake.stage(), Some(crate::FailureStage::Initialize));
+        let streaming =
+            super::sdk_error(ClaudeError::Timeout).with_default_stage(crate::FailureStage::Stream);
+        assert_eq!(streaming.stage(), Some(crate::FailureStage::Stream));
+        let auth = super::host_auth_unavailable();
+        assert_eq!(auth.stage(), Some(crate::FailureStage::AuthCheck));
+        let invalid = super::validate_model_id("--dangerous").expect_err("invalid model");
+        assert_eq!(invalid.code, Refusal::InvalidInput);
     }
 }

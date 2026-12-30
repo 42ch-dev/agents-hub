@@ -17,7 +17,7 @@ use crate::catalog::cli::parse_available_models;
 use crate::catalog::{CatalogCwd, safe_catalog_model_id, safe_catalog_name};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::driver_io::{StderrTail, drain_stderr_tail, read_line_limited};
-use crate::refusal::{host_auth_unavailable, upstream_refusal};
+use crate::refusal::{FailureStage, host_auth_unavailable, upstream_refusal};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
@@ -27,7 +27,7 @@ use crate::{
     ContentBlock, Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo,
     ModelSelection, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
+    StopReason, ToolCallStatus, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, UsageFrame,
     VerifiedRuntime,
 };
 use async_trait::async_trait;
@@ -124,7 +124,7 @@ fn is_host_auth_error(frame: &Map<String, Value>) -> bool {
 }
 
 fn pi_error(frame: &Map<String, Value>, fallback: &str) -> Refused {
-    if is_host_auth_error(frame) {
+    let refusal = if is_host_auth_error(frame) {
         host_auth_unavailable(DriverId::PiRpc)
     } else {
         let detail = [frame.get("error"), frame.get("message")]
@@ -138,6 +138,17 @@ fn pi_error(frame: &Map<String, Value>, fallback: &str) -> Refused {
             .collect::<Vec<_>>()
             .join(" ");
         upstream_refusal(Refusal::ProtocolError, fallback, &detail)
+    };
+    let protocol_code = frame.get("code").and_then(Value::as_i64).or_else(|| {
+        frame
+            .get("error")
+            .and_then(Value::as_object)
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_i64)
+    });
+    match protocol_code {
+        Some(code) => refusal.with_protocol_code(code),
+        None => refusal,
     }
 }
 
@@ -467,7 +478,8 @@ async fn read_catalog(
     let binding = verified
         .catalog_binding()
         .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?;
-    validate_transport(&binding.transport)?;
+    validate_transport(&binding.transport)
+        .map_err(|error| error.with_default_stage(FailureStage::Startup))?;
     let launch_args = compose_launch_args(
         RPC_ARGS,
         RPC_SEALED_OPTIONS,
@@ -478,8 +490,14 @@ async fn read_catalog(
     let (stdin, process) = spawn_process(&verified, &launch_args, cwd.path(), &[]).await?;
     let session = new_session(stdin, process, timeouts, false);
     let result = async {
-        let destination = session.handshake(None).await?;
-        let providers = session.available_models_raw().await?;
+        let destination = session
+            .handshake(None)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
+        let providers = session
+            .available_models_raw()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         Ok((destination, providers))
     }
     .await;
@@ -507,9 +525,10 @@ async fn read_catalog(
                     message: reclaim.message,
                     source: Some(Box::new(error)),
                     prompt_dispatched: false,
-                });
+                }
+                .with_stage(FailureStage::Reclaim));
             }
-            Err(error)
+            Err(error.with_default_stage(FailureStage::Catalog))
         }
     }
 }
@@ -567,6 +586,10 @@ impl Driver for PiRpcDriver {
         true
     }
 
+    fn supports_persist_session(&self) -> bool {
+        true
+    }
+
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         matches!(source, CatalogSource::PiRpcAvailableModels)
     }
@@ -592,16 +615,21 @@ impl Driver for PiRpcDriver {
         registry.revalidate(runtime)?;
         let binding = verified
             .binding_matching(profile, binding_id, &self.transport())
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
         validate_transport(&binding.transport)?;
         let launch_args = compose_launch_args(
             RPC_ARGS,
             RPC_SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Append,
-        )?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let cwd = std::env::temp_dir();
-        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd, &[]).await?;
+        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd, &[])
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Startup))?;
         let session = new_session(stdin, process, self.timeouts, false);
         let handshake = session.handshake(None).await;
         let elapsed = started.elapsed();
@@ -645,9 +673,10 @@ impl Driver for PiRpcDriver {
                         message: reclaim.message,
                         source: Some(Box::new(error)),
                         prompt_dispatched: false,
-                    });
+                    }
+                    .with_stage(FailureStage::Reclaim));
                 }
-                Err(error)
+                Err(error.with_default_stage(FailureStage::Initialize))
             }
         }
     }
@@ -659,7 +688,10 @@ impl Driver for PiRpcDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_unbounded(runtime, registry, options).await?;
+        let session = self
+            .open_unbounded(runtime, registry, options)
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 
@@ -677,7 +709,9 @@ impl Driver for PiRpcDriver {
                 options.binding.as_deref(),
                 &self.transport(),
             )
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            .ok_or_else(|| {
+                Refused::from(Refusal::Unsupported).with_stage(FailureStage::SessionNew)
+            })?;
         validate_transport(&binding.transport)?;
         let persistent =
             self.persistent_sessions || options.persist_session || options.resume.is_some();
@@ -685,34 +719,45 @@ impl Driver for PiRpcDriver {
             options.resume.as_deref(),
             options.model.as_ref(),
             persistent,
-        )?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         let base_refs: Vec<&str> = base_args.iter().map(String::as_str).collect();
         let launch_args = compose_launch_args(
             &base_refs,
             RPC_SEALED_OPTIONS,
             binding.transport.args(),
             ExtraArgPolicy::Append,
-        )?;
-        let cwd = fs::canonicalize(&options.cwd)
-            .map_err(|_| refused(Refusal::InvalidInput, "pi RPC working directory is missing"))?;
+        )
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
+        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+            refused(Refusal::InvalidInput, "pi RPC working directory is missing")
+                .with_stage(FailureStage::SessionNew)
+        })?;
         if !cwd.is_dir() {
             return Err(refused(
                 Refusal::InvalidInput,
                 "pi RPC working directory is not a directory",
-            ));
+            )
+            .with_stage(FailureStage::SessionNew));
         }
         let env_overlay = crate::supervise::env::spawn_overlay(&options.env);
         let (stdin, process) = spawn_process(&verified, &launch_args, &cwd, &env_overlay).await?;
         let session = new_session(stdin, process, self.timeouts, persistent);
         let startup = async {
-            session.handshake(options.model.as_ref()).await?;
+            session
+                .handshake(options.model.as_ref())
+                .await
+                .map_err(|error| error.with_default_stage(FailureStage::Initialize))?;
             if let Some(effort) = options.reasoning_effort.as_deref().or_else(|| {
                 options
                     .model
                     .as_ref()
                     .and_then(|selection| selection.reasoning_effort.as_deref())
             }) {
-                session.set_thinking_level(effort).await?;
+                session
+                    .set_thinking_level_locked(effort)
+                    .await
+                    .map_err(|error| error.with_default_stage(FailureStage::Initialize))?;
             }
             Ok::<(), Refused>(())
         }
@@ -732,10 +777,11 @@ impl Driver for PiRpcDriver {
                         message: reclaim.message,
                         source: Some(Box::new(error)),
                         prompt_dispatched: false,
-                    });
+                    }
+                    .with_stage(FailureStage::Reclaim));
                 }
             }
-            return Err(error);
+            return Err(error.with_default_stage(FailureStage::Initialize));
         }
         Ok(Box::new(session) as Box<dyn Session>)
     }
@@ -805,7 +851,8 @@ impl Process {
         };
         if auth_failure {
             return host_auth_unavailable(DriverId::PiRpc)
-                .with_prompt_dispatched(error.prompt_dispatched);
+                .with_prompt_dispatched(error.prompt_dispatched)
+                .with_observed_codes(&error);
         }
         error
     }
@@ -891,7 +938,8 @@ async fn spawn_process(
                 message: "pi RPC process failed to start".to_owned(),
                 source: Some(Box::new(error)),
                 prompt_dispatched: false,
-            });
+            }
+            .with_stage(FailureStage::Spawn));
         }
     };
     let (tree, stdio) = spawned.into_parts();
@@ -1042,11 +1090,13 @@ async fn send_prompt(
     dispatched.store(true, Ordering::Release);
     if let Err(error) = write_command(stdin, &Value::Object(fields), timeouts.command).await {
         let error = process.classify(error).await;
-        return Err(error.with_prompt_dispatched(true));
+        return Err(error
+            .with_prompt_dispatched(true)
+            .with_default_stage(FailureStage::PromptDispatch));
     }
+    let mut accepted = false;
     let result = async {
         let ack_deadline = Instant::now() + timeouts.command;
-        let mut accepted = false;
         let mut turn_usage: Option<Usage> = None;
         let mut saw_message_end_usage = false;
         let mut last_tool_output: HashMap<String, String> = HashMap::new();
@@ -1109,7 +1159,8 @@ async fn send_prompt(
                         {
                             Ok(())
                         } else {
-                            Err(pi_error(&frame, "pi RPC steer was rejected"))
+                            Err(pi_error(&frame, "pi RPC steer was rejected")
+                                .with_default_stage(FailureStage::PromptDispatch))
                         };
                         if let Some(waiter) = pending_steer.lock().await.remove(steer_id) {
                             let _ = waiter.send(result);
@@ -1145,19 +1196,33 @@ async fn send_prompt(
                     {
                         saw_message_end_usage = true;
                         add_usage(&mut turn_usage, usage);
+                        if let Some(total) = turn_usage {
+                            sink.push(TurnFrame::Usage {
+                                usage: UsageFrame::from(total),
+                            })
+                            .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
+                        }
                     }
                 }
                 "agent_end" => {
                     if !saw_message_end_usage
                         && let Some(messages) = frame.get("messages").and_then(Value::as_array)
                     {
+                        let mut updated = false;
                         for message in messages {
                             if let Some(object) = message.as_object()
                                 && object.get("role").and_then(Value::as_str) == Some("assistant")
                                 && let Some(usage) = object.get("usage").and_then(parse_usage)
                             {
                                 add_usage(&mut turn_usage, usage);
+                                updated = true;
                             }
+                        }
+                        if updated && let Some(total) = turn_usage {
+                            sink.push(TurnFrame::Usage {
+                                usage: UsageFrame::from(total),
+                            })
+                            .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
                         }
                     }
                 }
@@ -1253,7 +1318,8 @@ async fn send_prompt(
                                 .ok_or_else(|| protocol_error("pi RPC text delta is missing"))?;
                             sink.push(TurnFrame::Text {
                                 delta: delta.to_owned(),
-                            })?;
+                            })
+                            .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
                         }
                         "thinking_delta" => {
                             let delta =
@@ -1262,7 +1328,8 @@ async fn send_prompt(
                                 })?;
                             sink.push(TurnFrame::Thought {
                                 delta: delta.to_owned(),
-                            })?;
+                            })
+                            .map_err(|error| error.with_default_stage(FailureStage::Stream))?;
                         }
                         _ => {}
                     }
@@ -1274,7 +1341,18 @@ async fn send_prompt(
     .await;
     match result {
         Ok(outcome) => Ok(outcome),
-        Err(error) => Err(process.classify(error).await.with_prompt_dispatched(true)),
+        Err(error) => {
+            let stage = if accepted {
+                FailureStage::Stream
+            } else {
+                FailureStage::PromptDispatch
+            };
+            Err(process
+                .classify(error)
+                .await
+                .with_prompt_dispatched(true)
+                .with_default_stage(stage))
+        }
     }
 }
 
@@ -1319,6 +1397,10 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
         Refusal::Timeout => ReclaimReason::Timeout,
         _ => ReclaimReason::Shutdown,
     }
+}
+
+fn cancel_protocol_error(message: impl Into<String>) -> Refused {
+    refused(Refusal::ProtocolError, message).with_stage(FailureStage::Cancel)
 }
 
 #[derive(Default)]
@@ -1535,16 +1617,17 @@ impl PiRpcSession {
 
     async fn available_models_raw(&self) -> Result<Vec<ProviderInfo>, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Catalog));
         }
         let id = self.next_id("models");
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
-            return Err(protocol_error("pi RPC process is not running"));
+            return Err(protocol_error("pi RPC process is not running")
+                .with_default_stage(FailureStage::Catalog));
         };
         let data = request(
             &self.stdin,
@@ -1554,8 +1637,10 @@ impl PiRpcSession {
             Map::new(),
             self.timeouts.command,
         )
-        .await?;
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         parse_available_models(&data)
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     /// Queries the session's available models via `get_available_models` and
@@ -1583,48 +1668,52 @@ impl PiRpcSession {
     /// Returns `INVALID_INPUT` when `provider` is missing or either field is
     /// unsafe, or a protocol/auth refusal if the RPC command fails.
     pub async fn set_model(&self, selection: &ModelSelection) -> Result<(), Refused> {
-        validate_model_selection(selection)?;
-        if let Some(effort) = selection.reasoning_effort.as_deref() {
-            validate_effort_level(effort)?;
-        }
-        let provider = selection.provider.as_deref().ok_or_else(|| {
-            refused(
-                Refusal::InvalidInput,
-                "pi RPC set_model requires an explicit provider",
+        async {
+            validate_model_selection(selection)?;
+            if let Some(effort) = selection.reasoning_effort.as_deref() {
+                validate_effort_level(effort)?;
+            }
+            let provider = selection.provider.as_deref().ok_or_else(|| {
+                refused(
+                    Refusal::InvalidInput,
+                    "pi RPC set_model requires an explicit provider",
+                )
+            })?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::HandleClosed));
+            }
+            let _turning = self.turning.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::HandleClosed));
+            }
+            let id = self.next_id("model");
+            let mut extra = Map::new();
+            extra.insert("provider".to_owned(), Value::String(provider.to_owned()));
+            extra.insert(
+                "modelId".to_owned(),
+                Value::String(selection.model_id.clone()),
+            );
+            let mut guard = self.process.lock().await;
+            let Some(process) = guard.as_mut() else {
+                return Err(protocol_error("pi RPC process is not running"));
+            };
+            request(
+                &self.stdin,
+                process,
+                &id,
+                "set_model",
+                extra,
+                self.timeouts.command,
             )
-        })?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            .await?;
+            if let Some(effort) = selection.reasoning_effort.as_deref() {
+                drop(guard);
+                self.set_thinking_level_locked(effort).await?;
+            }
+            Ok(())
         }
-        let _turning = self.turning.lock().await;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
-        }
-        let id = self.next_id("model");
-        let mut extra = Map::new();
-        extra.insert("provider".to_owned(), Value::String(provider.to_owned()));
-        extra.insert(
-            "modelId".to_owned(),
-            Value::String(selection.model_id.clone()),
-        );
-        let mut guard = self.process.lock().await;
-        let Some(process) = guard.as_mut() else {
-            return Err(protocol_error("pi RPC process is not running"));
-        };
-        request(
-            &self.stdin,
-            process,
-            &id,
-            "set_model",
-            extra,
-            self.timeouts.command,
-        )
-        .await?;
-        if let Some(effort) = selection.reasoning_effort.as_deref() {
-            drop(guard);
-            self.set_thinking_level_locked(effort).await?;
-        }
-        Ok(())
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     /// Sets the active session's thinking level via the `set_thinking_level` RPC command.
@@ -1634,15 +1723,19 @@ impl PiRpcSession {
     /// Returns `INVALID_INPUT` when `level` is unsafe, or a protocol/auth
     /// refusal if the RPC command fails.
     pub async fn set_thinking_level(&self, level: &str) -> Result<(), Refused> {
-        validate_effort_level(level)?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+        async {
+            validate_effort_level(level)?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::HandleClosed));
+            }
+            let _turning = self.turning.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::HandleClosed));
+            }
+            self.set_thinking_level_locked(level).await
         }
-        let _turning = self.turning.lock().await;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
-        }
-        self.set_thinking_level_locked(level).await
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::Catalog))
     }
 
     async fn set_thinking_level_locked(&self, level: &str) -> Result<(), Refused> {
@@ -1673,13 +1766,14 @@ impl PiRpcSession {
     /// Returns `INVALID_INPUT` for invalid tokens, `CANCELLED` if the peer
     /// reports `cancelled: true`, or a protocol/auth refusal on failure.
     pub async fn switch_session(&self, session_path: &str) -> Result<(), Refused> {
-        validate_resume(session_path)?;
+        validate_resume(session_path)
+            .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::SessionNew));
         }
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::SessionNew));
         }
         let id = self.next_id("session");
         let mut extra = Map::new();
@@ -1689,7 +1783,8 @@ impl PiRpcSession {
         );
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
-            return Err(protocol_error("pi RPC process is not running"));
+            return Err(protocol_error("pi RPC process is not running")
+                .with_default_stage(FailureStage::SessionNew));
         };
         let data = request(
             &self.stdin,
@@ -1699,12 +1794,13 @@ impl PiRpcSession {
             extra,
             self.timeouts.command,
         )
-        .await?;
+        .await
+        .map_err(|error| error.with_default_stage(FailureStage::SessionNew))?;
         if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
-            return Err(refused(
-                Refusal::Cancelled,
-                "pi RPC switch_session was cancelled",
-            ));
+            return Err(
+                refused(Refusal::Cancelled, "pi RPC switch_session was cancelled")
+                    .with_stage(FailureStage::Cancel),
+            );
         }
         Ok(())
     }
@@ -1721,7 +1817,8 @@ impl PiRpcSession {
             let _ = waiter.send(Err(Refused::new(
                 Refusal::InvalidInput,
                 "pi RPC turn ended before steer settled",
-            )));
+            )
+            .with_stage(FailureStage::PromptDispatch)));
         }
     }
 
@@ -1733,7 +1830,8 @@ impl PiRpcSession {
         let id = self.next_id("prompt");
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
-            return Err(protocol_error("pi RPC process is not running"));
+            return Err(protocol_error("pi RPC process is not running")
+                .with_stage(FailureStage::PromptDispatch));
         };
         tokio::select! {
             result = send_prompt(
@@ -1748,6 +1846,7 @@ impl PiRpcSession {
                 &self.prompt_dispatched,
             ) => result,
             () = self.close_notify.notified() => Err(Refused::from(Refusal::HandleClosed)
+                .with_stage(FailureStage::Cancel)
                 .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))),
         }
     }
@@ -1763,12 +1862,11 @@ impl PiRpcSession {
         let _ = self.stdin.lock().await.take();
         let process = self.process.lock().await.take();
         let Some(process) = process else {
-            *self.cancel_complete.lock().await = Some(Err(Refused {
-                code: error.code,
-                message: error.message.clone(),
-                source: None,
-                prompt_dispatched: error.prompt_dispatched,
-            }));
+            *self.cancel_complete.lock().await =
+                Some(Err(refused(error.code, error.message.clone())
+                    .with_prompt_dispatched(error.prompt_dispatched)
+                    .with_observed_codes(error)
+                    .with_stage(FailureStage::Cancel)));
             self.active.store(false, Ordering::Release);
             self.cancel_requested.store(false, Ordering::Release);
             return;
@@ -1785,12 +1883,10 @@ impl PiRpcSession {
         let cancel_result = match reclaim {
             Err(reclaim) => Err(reclaim.with_prompt_dispatched(error.prompt_dispatched)),
             Ok(()) if cancelled => Ok(()),
-            Ok(()) => Err(Refused {
-                code: error.code,
-                message: error.message.clone(),
-                source: None,
-                prompt_dispatched: error.prompt_dispatched,
-            }),
+            Ok(()) => Err(refused(error.code, error.message.clone())
+                .with_prompt_dispatched(error.prompt_dispatched)
+                .with_observed_codes(error)
+                .with_stage(FailureStage::Cancel)),
         };
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
@@ -1827,7 +1923,10 @@ impl Session for PiRpcSession {
     }
 
     async fn advertised_models(&self) -> Result<Vec<ModelInfo>, Refused> {
-        let providers = self.available_models().await?;
+        let providers = self
+            .available_models()
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?;
         Ok(providers
             .into_iter()
             .flat_map(|provider| {
@@ -1843,7 +1942,8 @@ impl Session for PiRpcSession {
     async fn current_model(&self) -> Result<Option<ModelInfo>, Refused> {
         Ok(self
             .current_destination()
-            .await?
+            .await
+            .map_err(|error| error.with_default_stage(FailureStage::Catalog))?
             .map(|(provider, model_id)| {
                 ModelInfo::new(model_id, None, None).with_provider(Some(provider))
             }))
@@ -1854,13 +1954,14 @@ impl Session for PiRpcSession {
             return Err(refused(
                 Refusal::Unsupported,
                 "pi RPC set_model does not accept a service tier override",
-            ));
+            )
+            .with_stage(FailureStage::Catalog));
         }
         PiRpcSession::set_model(self, &selection).await
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
-        Err(Refusal::Unsupported.into())
+        Err(Refused::from(Refusal::Unsupported).with_stage(FailureStage::PreludeSeal))
     }
 
     async fn turn(
@@ -1869,23 +1970,35 @@ impl Session for PiRpcSession {
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
-        let content = match request {
-            TurnRequest::Agentic { prompt } => vec![ContentBlock::Text { text: prompt }],
-            TurnRequest::Multimodal { content } => content,
-            TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
-            TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
-        };
+        let content =
+            match request {
+                TurnRequest::Agentic { prompt } => vec![ContentBlock::Text { text: prompt }],
+                TurnRequest::Multimodal { content } => content,
+                TurnRequest::StructuredShot(_) => {
+                    return Err(Refused::from(Refusal::Unsupported)
+                        .with_stage(FailureStage::PromptDispatch));
+                }
+                TurnRequest::PureReasoning(_) => {
+                    return Err(Refused::from(Refusal::Unsupported)
+                        .with_stage(FailureStage::PromptDispatch));
+                }
+            };
         let prompt = ContentBlock::plain_text(&content).ok_or_else(|| {
             Refused::new(
                 Refusal::Unsupported,
                 "pi RPC accepts plain-text prompts only",
             )
+            .with_stage(FailureStage::PromptDispatch)
         })?;
         self.cancel_requested.store(false, Ordering::Release);
         self.prompt_dispatched.store(false, Ordering::Release);
@@ -1902,10 +2015,12 @@ impl Session for PiRpcSession {
                 let cancel_result = if self.cancel_requested.load(Ordering::Acquire)
                     && outcome.stop != StopReason::Cancelled
                 {
-                    Some(Err(Refused::from(Refusal::ProtocolError)
-                        .with_prompt_dispatched(
-                            self.prompt_dispatched.load(Ordering::Acquire),
-                        )))
+                    Some(Err(cancel_protocol_error(
+                        "pi RPC turn completed after cancel",
+                    )
+                    .with_prompt_dispatched(
+                        self.prompt_dispatched.load(Ordering::Acquire),
+                    )))
                 } else {
                     Some(Ok(()))
                 };
@@ -1929,13 +2044,15 @@ impl Session for PiRpcSession {
 
     async fn steer(&self, prompt: String) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(
+                Refused::from(Refusal::HandleClosed).with_stage(FailureStage::PromptDispatch)
+            );
         }
         if !self.active.load(Ordering::Acquire) {
-            return Err(Refused::new(
-                Refusal::InvalidInput,
-                "no active turn to steer",
-            ));
+            return Err(
+                Refused::new(Refusal::InvalidInput, "no active turn to steer")
+                    .with_stage(FailureStage::PromptDispatch),
+            );
         }
         let id = self.next_id("steer");
         let (sender, receiver) = oneshot::channel();
@@ -1948,9 +2065,9 @@ impl Session for PiRpcSession {
             write_command(&self.stdin, &Value::Object(fields), self.timeouts.command).await
         {
             self.pending_steer.lock().await.remove(&id);
-            return Err(error);
+            return Err(error.with_default_stage(FailureStage::PromptDispatch));
         }
-        match tokio::time::timeout(self.timeouts.command, receiver).await {
+        let result = match tokio::time::timeout(self.timeouts.command, receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Refused::new(
                 Refusal::InvalidInput,
@@ -1960,18 +2077,19 @@ impl Session for PiRpcSession {
                 self.pending_steer.lock().await.remove(&id);
                 Err(Refused::from(Refusal::Timeout))
             }
-        }
+        };
+        result.map_err(|error| error.with_default_stage(FailureStage::PromptDispatch))
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::HandleClosed));
+            return Err(Refused::from(Refusal::HandleClosed).with_stage(FailureStage::Cancel));
         }
         if !self.active.load(Ordering::Acquire) {
-            return Err(Refused::from(Refusal::InvalidInput));
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
-            return Err(Refused::from(Refusal::InvalidInput));
+            return Err(Refused::from(Refusal::InvalidInput).with_stage(FailureStage::Cancel));
         }
         let id = self.next_id("abort");
         self.pending_abort.lock().await.push(id.clone());
@@ -1983,9 +2101,9 @@ impl Session for PiRpcSession {
         {
             self.pending_abort.lock().await.retain(|value| value != &id);
             self.cancel_requested.store(false, Ordering::Release);
-            return Err(
-                error.with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire))
-            );
+            return Err(error
+                .with_stage(FailureStage::Cancel)
+                .with_prompt_dispatched(self.prompt_dispatched.load(Ordering::Acquire)));
         }
         let deadline = Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
@@ -1995,14 +2113,20 @@ impl Session for PiRpcSession {
             let dispatched = self.prompt_dispatched.load(Ordering::Acquire);
             if !self.active.load(Ordering::Acquire) {
                 return if self.closed.load(Ordering::Acquire) {
-                    Err(Refused::from(Refusal::HandleClosed).with_prompt_dispatched(dispatched))
+                    Err(Refused::from(Refusal::HandleClosed)
+                        .with_stage(FailureStage::Cancel)
+                        .with_prompt_dispatched(dispatched))
                 } else {
-                    Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched))
+                    Err(Refused::from(Refusal::Timeout)
+                        .with_stage(FailureStage::Cancel)
+                        .with_prompt_dispatched(dispatched))
                 };
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(Refused::from(Refusal::Timeout).with_prompt_dispatched(dispatched));
+                return Err(Refused::from(Refusal::Timeout)
+                    .with_stage(FailureStage::Cancel)
+                    .with_prompt_dispatched(dispatched));
             }
             tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
         }
@@ -2017,7 +2141,9 @@ impl Session for PiRpcSession {
         {
             let mut stdin = match tokio::time::timeout(CLOSE_LOCK_BUDGET, self.stdin.lock()).await {
                 Ok(stdin) => stdin,
-                Err(_) => return Err(Refusal::Timeout.into()),
+                Err(_) => {
+                    return Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim));
+                }
             };
             let _ = stdin.take();
         }
@@ -2030,7 +2156,9 @@ impl Session for PiRpcSession {
         let mut process_guard =
             match tokio::time::timeout(CLOSE_LOCK_BUDGET, self.process.lock()).await {
                 Ok(guard) => guard,
-                Err(_) => return Err(Refusal::Timeout.into()),
+                Err(_) => {
+                    return Err(Refused::from(Refusal::Timeout).with_stage(FailureStage::Reclaim));
+                }
             };
         if let Some(proof) = self.close_shared.proof() {
             return Self::validate_close_proof(proof);
@@ -2719,7 +2847,7 @@ done
             );
             assert_eq!(error.code, expected, "{message}");
             assert!(!error.prompt_dispatched);
-            assert!(error.source.is_none());
+            assert!(error.source.is_none() || error.diagnostic().is_some());
             for forbidden in [
                 "sk-live-secret",
                 "/Users/private",
@@ -2816,5 +2944,327 @@ done
         assert_eq!(error.code, Refusal::HandleClosed);
         let proof = session.close().await.expect("close");
         assert_clean_proof(&proof);
+    }
+    #[cfg(unix)]
+    async fn scripted_process(
+        frames: Vec<serde_json::Value>,
+    ) -> (
+        tokio::process::Child,
+        AsyncMutex<Option<ChildStdin>>,
+        Process,
+    ) {
+        use std::process::Stdio;
+
+        let mut child = tokio::process::Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("cat fixture");
+        let stdin = AsyncMutex::new(Some(child.stdin.take().expect("cat stdin")));
+        let (sender, receiver) = mpsc::channel(8);
+        for frame in frames {
+            sender
+                .send(FrameEvent::Frame(
+                    frame.as_object().expect("frame object").clone(),
+                ))
+                .await
+                .expect("preload frame");
+        }
+        let process = Process {
+            tree: None,
+            frames: receiver,
+            reader: tokio::spawn(async {}),
+            stderr: Arc::new(StdMutex::new(StderrTail::default())),
+            stderr_task: None,
+            stdout_eof: Arc::new(AtomicBool::new(true)),
+        };
+        (child, stdin, process)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn available_models_and_switch_session_failures_carry_real_stages() {
+        let (child, stdin, process) = scripted_process(vec![serde_json::json!({
+            "type": "error",
+            "code": -32077,
+            "message": "models failed"
+        })])
+        .await;
+        let session = test_session();
+        *session.stdin.lock().await = stdin.lock().await.take();
+        *session.process.lock().await = Some(process);
+        let error = session
+            .available_models()
+            .await
+            .expect_err("models error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        assert_eq!(error.protocol_code(), Some(-32077));
+        drop(child);
+
+        let (child, stdin, process) = scripted_process(vec![serde_json::json!({
+            "type": "error",
+            "code": -32078,
+            "message": "switch failed"
+        })])
+        .await;
+        let session = test_session();
+        *session.stdin.lock().await = stdin.lock().await.take();
+        *session.process.lock().await = Some(process);
+        let error = session
+            .switch_session("session-1")
+            .await
+            .expect_err("switch_session error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+        assert_eq!(error.protocol_code(), Some(-32078));
+        drop(child);
+
+        let session = test_session();
+        let error = session
+            .available_models()
+            .await
+            .expect_err("missing process must refuse models");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        let error = session
+            .switch_session("session-1")
+            .await
+            .expect_err("missing process must refuse switch");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+
+        let session = test_session();
+        session.closed.store(true, Ordering::Release);
+        let error = session
+            .available_models()
+            .await
+            .expect_err("closed session must refuse models");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        assert_eq!(error.exit_code(), None);
+        assert_eq!(error.protocol_code(), None);
+
+        let session = test_session();
+        let error = session
+            .switch_session("")
+            .await
+            .expect_err("empty resume token must refuse switch");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::SessionNew));
+        assert_eq!(error.exit_code(), None);
+        assert_eq!(error.protocol_code(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auth_reclassification_preserves_protocol_code() {
+        let frame = serde_json::json!({
+            "type": "error",
+            "code": -32021,
+            "message": "No API key found for the selected model; run /login"
+        });
+        let auth = pi_error(
+            frame.as_object().expect("object"),
+            "pi RPC returned an error",
+        );
+        assert_eq!(auth.code, Refusal::HostAuthUnavailable);
+        assert_eq!(auth.protocol_code(), Some(-32021));
+
+        let (_child, _stdin, mut process) = scripted_process(Vec::new()).await;
+        process
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(b"401 Unauthorized: API_KEY=sentinel-pi-key\n");
+        let classified = process
+            .classify(protocol_error("peer failed").with_protocol_code(-32022))
+            .await;
+        assert_eq!(classified.code, Refusal::HostAuthUnavailable);
+        assert_eq!(classified.protocol_code(), Some(-32022));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_prompt_and_steer_errors_carry_dispatch_or_stream_stage() {
+        struct NullSink;
+        impl FrameSink for NullSink {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let (_child, stdin, mut process) = scripted_process(vec![serde_json::json!({
+            "type": "error",
+            "code": -32077,
+            "message": "peer text"
+        })])
+        .await;
+        let pending_abort = AsyncMutex::new(Vec::new());
+        let pending_steer = AsyncMutex::new(HashMap::new());
+        let dispatched = AtomicBool::new(false);
+        let error = send_prompt(
+            &stdin,
+            &mut process,
+            &pending_abort,
+            &pending_steer,
+            "prompt-1",
+            "hello",
+            &mut NullSink,
+            Timeouts::default(),
+            &dispatched,
+        )
+        .await
+        .expect_err("prompt error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        assert_eq!(error.protocol_code(), Some(-32077));
+        assert!(error.prompt_dispatched);
+
+        let (_child, stdin, mut process) = scripted_process(vec![
+            serde_json::json!({
+                "type": "response",
+                "id": "prompt-1",
+                "command": "prompt",
+                "success": true,
+                "data": {"disposition": "started"}
+            }),
+            serde_json::json!({
+                "type": "error",
+                "code": -32079,
+                "message": "stream failed"
+            }),
+        ])
+        .await;
+        let pending_abort = AsyncMutex::new(Vec::new());
+        let pending_steer = AsyncMutex::new(HashMap::new());
+        let dispatched = AtomicBool::new(false);
+        let error = send_prompt(
+            &stdin,
+            &mut process,
+            &pending_abort,
+            &pending_steer,
+            "prompt-1",
+            "hello",
+            &mut NullSink,
+            Timeouts::default(),
+            &dispatched,
+        )
+        .await
+        .expect_err("post-accept stream error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::Stream));
+        assert_eq!(error.protocol_code(), Some(-32079));
+        assert!(error.prompt_dispatched);
+
+        let (_child, stdin, mut process) = scripted_process(vec![
+            serde_json::json!({
+                "type": "response",
+                "id": "prompt-1",
+                "command": "prompt",
+                "success": true,
+                "data": {"disposition": "started"}
+            }),
+            serde_json::json!({
+                "type": "response",
+                "id": "steer-1",
+                "command": "steer",
+                "success": false,
+                "code": -32088,
+                "error": "rejected"
+            }),
+            serde_json::json!({"type": "agent_settled", "aborted": false}),
+        ])
+        .await;
+        let (sender, receiver) = oneshot::channel();
+        let pending_steer = AsyncMutex::new(HashMap::from([("steer-1".to_owned(), sender)]));
+        let pending_abort = AsyncMutex::new(Vec::new());
+        let dispatched = AtomicBool::new(false);
+        send_prompt(
+            &stdin,
+            &mut process,
+            &pending_abort,
+            &pending_steer,
+            "prompt-1",
+            "hello",
+            &mut NullSink,
+            Timeouts::default(),
+            &dispatched,
+        )
+        .await
+        .expect("prompt with rejected steer settles");
+        let error = receiver
+            .await
+            .expect("steer reply")
+            .expect_err("steer error must refuse");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+        assert_eq!(error.protocol_code(), Some(-32088));
+    }
+
+    #[tokio::test]
+    async fn public_preconditions_carry_prelude_and_model_stages() {
+        let session = test_session();
+        let error = session.attest().await.expect_err("attest unsupported");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(error.stage(), Some(FailureStage::PreludeSeal));
+
+        let error = session
+            .set_model(&ModelSelection::new("missing-provider"))
+            .await
+            .expect_err("missing provider must refuse");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+
+        session.closed.store(true, Ordering::Release);
+        let error = session
+            .set_model(&ModelSelection::new("model").with_provider(Some("provider".to_owned())))
+            .await
+            .expect_err("closed set_model must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        let error = session
+            .set_thinking_level("low")
+            .await
+            .expect_err("closed thinking must refuse");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+        let error = session
+            .current_model()
+            .await
+            .expect_err("closed current_model must refuse");
+        assert_eq!(error.stage(), Some(FailureStage::Catalog));
+    }
+
+    #[tokio::test]
+    async fn steer_early_errors_carry_prompt_dispatch_stage() {
+        let session = test_session();
+        let error = session
+            .steer("hello".to_owned())
+            .await
+            .expect_err("inactive turn must refuse steer");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+
+        session.closed.store(true, Ordering::Release);
+        let error = session
+            .steer("hello".to_owned())
+            .await
+            .expect_err("closed session must refuse steer");
+        assert_eq!(error.code, Refusal::HandleClosed);
+        assert_eq!(error.stage(), Some(FailureStage::PromptDispatch));
+    }
+
+    #[test]
+    fn diagnostic_pi_rpc_wiring_carries_stage_and_protocol_code() {
+        let frame = serde_json::json!({"type": "error", "code": -32077, "message": "peer text"});
+        let refusal = super::pi_error(frame.as_object().expect("frame object"), "pi failed");
+        assert_eq!(refusal.protocol_code(), Some(-32077));
+        let process = super::refused(Refusal::ProtocolError, "fixture");
+        assert_eq!(process.stage(), None);
+        let cancel = super::cancel_protocol_error("cancelled");
+        assert_eq!(cancel.stage(), Some(crate::FailureStage::Cancel));
     }
 }
