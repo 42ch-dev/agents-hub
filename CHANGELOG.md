@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-30
+
+### agents-hub
+
+- Core kernel diagnostics, optional tracing, live usage frame, persist_session honesty, and reclaim hardening ([#121](https://github.com/42ch-dev/agents-hub/pull/121))
+- NSHM close reclaim, AbortSignal, live usage, diagnostics, joined discovery and agent metadata ([#123](https://github.com/42ch-dev/agents-hub/pull/123))
+- Standalone agents-hub CLI (doctor, run, serve), stdio clients, refreshed docs and CI ([#122](https://github.com/42ch-dev/agents-hub/pull/122))
+
 ## [0.5.5] - 2026-12-29
 
 ### Dependencies
