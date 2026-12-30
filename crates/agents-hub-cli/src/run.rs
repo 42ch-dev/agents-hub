@@ -8,7 +8,7 @@ use agents_hub::{
     AbortObservation, AcpAgentSpec, AgentsHub, ApprovalHandler, Cleanup, DiscoveryOptions,
     LeaderExit, ModelSelection, PermissionMode, ProbeEnv, ReclaimClass, ReclaimProof,
     ReclaimReason, Refusal, Refused, RuntimeHandle, RuntimeStatus, Session, SessionOptions,
-    SessionProfile, TreeExit, TurnFrame, TurnOutcome, TurnRequest,
+    SessionProfile, TreeExit, TurnFrame, TurnOutcome, TurnRequest, TurnStream,
 };
 use serde_json::{Value, json};
 
@@ -16,6 +16,10 @@ use crate::approval::InteractiveApprovalHandler;
 use crate::args::RunArgs;
 use crate::error::{self, CliError};
 use crate::json;
+use crate::redact::{redact_json, redact_text};
+
+/// Maximum wait for a cancelled turn to settle before reclaiming.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
 
 /// Runs one bounded turn against a selected, named or discovered runtime.
 pub async fn run(args: RunArgs) -> Result<(), CliError> {
@@ -105,13 +109,9 @@ async fn drive_turn(
     loop {
         tokio::select! {
             biased;
-            _ = &mut ctrl_c, if !interrupted => {
+            _ = &mut ctrl_c => {
                 interrupted = true;
-                if let Err(error) = control.cancel().await {
-                    // Cancellation could not be confirmed; close still reclaims the tree.
-                    eprintln!("warning: {}", error::refusal_line(&error));
-                    break;
-                }
+                break;
             }
             next = stream.next_frame() => {
                 match next {
@@ -131,6 +131,14 @@ async fn drive_turn(
                     }
                 }
             }
+        }
+    }
+    if interrupted {
+        let (ended, error) =
+            cancel_with_grace(&control, &mut stream, &mut renderer, &mut output_error).await;
+        stream_ended = ended;
+        if turn_error.is_none() {
+            turn_error = error;
         }
     }
     let outcome_result: Result<Option<TurnOutcome>, Refused> = if stream_ended {
@@ -250,6 +258,51 @@ async fn drive_turn(
     Ok(())
 }
 
+/// Cancels cooperatively within a bounded grace window and honors a second SIGINT.
+async fn cancel_with_grace(
+    control: &Arc<dyn Session>,
+    stream: &mut TurnStream,
+    renderer: &mut Renderer,
+    output_error: &mut Option<CliError>,
+) -> (bool, Option<Refused>) {
+    let cancel = control.cancel();
+    tokio::pin!(cancel);
+    let deadline = tokio::time::sleep(CANCEL_GRACE);
+    tokio::pin!(deadline);
+    let second_ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(second_ctrl_c);
+    let mut cancel_pending = true;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut second_ctrl_c => return (false, None),
+            _ = &mut deadline => return (false, None),
+            result = &mut cancel, if cancel_pending => {
+                cancel_pending = false;
+                if let Err(error) = result {
+                    // Cancellation could not be confirmed; close still reclaims the tree.
+                    if error.code != Refusal::Cancelled && error.code != Refusal::Timeout {
+                        eprintln!("warning: {}", error::refusal_line(&error));
+                    }
+                    return (false, None);
+                }
+            }
+            next = stream.next_frame() => {
+                match next {
+                    Ok(Some(frame)) => {
+                        if let Err(error) = renderer.frame(frame) {
+                            *output_error = Some(error);
+                            return (false, None);
+                        }
+                    }
+                    Ok(None) => return (true, None),
+                    Err(error) => return (false, Some(error)),
+                }
+            }
+        }
+    }
+}
+
 struct Renderer {
     json: bool,
     text_open: bool,
@@ -272,13 +325,13 @@ impl Renderer {
             return self.write_json(&value);
         }
         match frame {
-            TurnFrame::Text { delta } => self.write_text(&delta),
+            TurnFrame::Text { delta } => self.write_text(&redact_text(&delta)),
             TurnFrame::Thought { delta } => {
-                eprintln!("[thought] {delta}");
+                eprintln!("[thought] {}", redact_text(&delta));
                 Ok(())
             }
             TurnFrame::ToolCall { id, name, .. } => {
-                eprintln!("[tool] {name} id={id}");
+                eprintln!("[tool] {} id={}", redact_text(&name), redact_text(&id));
                 Ok(())
             }
             TurnFrame::ToolCallUpdate { id, status, .. } => {
@@ -289,15 +342,15 @@ impl Renderer {
                     agents_hub::ToolCallStatus::Failed => "failed",
                     _ => "update",
                 });
-                eprintln!("[tool] id={id} status={status}");
+                eprintln!("[tool] id={} status={status}", redact_text(&id));
                 Ok(())
             }
             TurnFrame::Status { message } => {
-                eprintln!("[status] {message}");
+                eprintln!("[status] {}", redact_text(&message));
                 Ok(())
             }
             TurnFrame::Plan { text } => {
-                eprintln!("[plan] {text}");
+                eprintln!("[plan] {}", redact_text(&text));
                 Ok(())
             }
             TurnFrame::Usage { usage } => {
@@ -403,7 +456,9 @@ impl Renderer {
     }
 
     fn write_json(&mut self, value: &Value) -> Result<(), CliError> {
-        let text = serde_json::to_string(value).map_err(|_| CliError::Output)?;
+        let mut value = value.clone();
+        redact_json(&mut value);
+        let text = serde_json::to_string(&value).map_err(|_| CliError::Output)?;
         json::write_line(&text)
     }
 }

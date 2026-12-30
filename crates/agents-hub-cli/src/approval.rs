@@ -9,6 +9,8 @@ use agents_hub::{ApprovalDecision, ApprovalHandler, ApprovalKind, ApprovalReques
 use tokio::io::{AsyncBufReadExt, BufReader, Stdin};
 use tokio::sync::Mutex;
 
+use crate::redact::redact_text;
+
 /// Approval handler that prompts on stderr and reads one line from stdin.
 pub struct InteractiveApprovalHandler {
     stdin: Arc<Mutex<BufReader<Stdin>>>,
@@ -40,7 +42,8 @@ impl ApprovalHandler for InteractiveApprovalHandler {
     {
         Box::pin(async move {
             let kind = kind_literal(request.kind);
-            eprint!("approval required ({kind}) [y/N]: ");
+            let title = redact_text(&request.title);
+            eprint!("approval required ({kind}) {title} [y/N]: ");
             let _ = std::io::stderr().flush();
             let mut line = String::new();
             let read_result = {

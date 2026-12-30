@@ -4,6 +4,8 @@ use std::fmt;
 
 use agents_hub::Refused;
 
+use crate::redact::redact_text;
+
 /// A CLI failure with a stable exit code and sanitized rendering.
 #[derive(Debug)]
 pub enum CliError {
@@ -71,7 +73,7 @@ pub fn refusal_line(error: &Refused) -> String {
     if !details.is_empty() {
         line.push_str(&format!(" ({})", details.join(", ")));
     }
-    line
+    redact_text(&line)
 }
 
 /// Renders a refusal as a sanitized JSON object with stable diagnostic fields.
@@ -83,7 +85,7 @@ pub fn refusal_json(error: &Refused) -> serde_json::Value {
     );
     object.insert(
         "message".to_owned(),
-        serde_json::Value::String(error.message.clone()),
+        serde_json::Value::String(redact_text(&error.message)),
     );
     if let Some(stage) = error.stage() {
         object.insert(

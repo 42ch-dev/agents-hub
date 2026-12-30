@@ -5,6 +5,7 @@ mod args;
 mod doctor;
 mod error;
 mod json;
+mod redact;
 mod run;
 mod serve;
 

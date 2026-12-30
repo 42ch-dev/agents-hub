@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncWriteExt, Stdout};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
+use crate::redact::redact_json;
+
 /// JSON-RPC parse error code.
 pub const PARSE_ERROR: i64 = -32700;
 /// JSON-RPC invalid request code.
@@ -117,19 +119,19 @@ impl Out {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error.value()}),
         };
-        self.write(&message, false).await.is_ok()
+        self.write(message, false).await.is_ok()
     }
 
     /// Writes one JSON-RPC notification line.
     pub async fn send_notification(&self, method: &str, params: Value) -> Result<(), RpcError> {
         let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        self.write(&message, false).await
+        self.write(message, false).await
     }
 
     /// Writes one server-to-client JSON-RPC request line; false when suppressed.
     pub async fn send_request(&self, id: &str, method: &str, params: Value) -> bool {
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.write(&message, false).await.is_ok()
+        self.write(message, false).await.is_ok()
     }
 
     /// Writes the final shutdown notification even after normal traffic is suppressed.
@@ -139,11 +141,13 @@ impl Out {
         params: Value,
     ) -> Result<(), RpcError> {
         let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        self.write(&message, true).await
+        self.write(message, true).await
     }
 
-    async fn write(&self, message: &Value, final_message: bool) -> Result<(), RpcError> {
-        let mut text = serde_json::to_string(message).map_err(|_| RpcError::Internal)?;
+    async fn write(&self, mut message: Value, final_message: bool) -> Result<(), RpcError> {
+        // Every stdio payload (frames, approval requests, refusals) crosses this single redaction point.
+        redact_json(&mut message);
+        let mut text = serde_json::to_string(&message).map_err(|_| RpcError::Internal)?;
         text.push('\n');
         let mut stdout = self.inner.lock().await;
         if !final_message && self.closed.load(Ordering::Acquire) {

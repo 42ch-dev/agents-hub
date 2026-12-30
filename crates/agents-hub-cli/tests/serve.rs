@@ -42,6 +42,22 @@ fn assert_no_host_leak(text: &str, extra: &str) {
     }
 }
 
+const CANARY_ENV_VALUE: &str = "env-leak-canary-123456";
+
+fn canary_path() -> String {
+    ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/")
+}
+
+fn canary_token() -> String {
+    ["sk", "-", "leakcanary123456789"].concat()
+}
+
+fn assert_no_canaries(label: &str, text: &str, path: &str, token: &str) {
+    for canary in [path, token, CANARY_ENV_VALUE] {
+        assert!(!text.contains(canary), "{label} leaked canary: {text}");
+    }
+}
+
 fn process_exists(pid: i32) -> bool {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
@@ -66,6 +82,7 @@ struct Serve {
     rx: Receiver<Value>,
     inbox: VecDeque<Value>,
     reader: Option<JoinHandle<()>>,
+    raw_stdout: Arc<Mutex<String>>,
     stderr: Arc<Mutex<String>>,
     stderr_reader: Option<JoinHandle<()>>,
     next_id: u64,
@@ -86,11 +103,18 @@ impl Serve {
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let (tx, rx) = mpsc::channel();
+        let raw_stdout = Arc::new(Mutex::new(String::new()));
+        let raw_clone = Arc::clone(&raw_stdout);
         let reader = thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 if line.trim().is_empty() {
                     continue;
+                }
+                {
+                    let mut raw = raw_clone.lock().expect("raw stdout lock");
+                    raw.push_str(&line);
+                    raw.push('\n');
                 }
                 let value: Value = serde_json::from_str(&line)
                     .unwrap_or_else(|_| panic!("non-JSON stdout line: {line}"));
@@ -115,6 +139,7 @@ impl Serve {
             rx,
             inbox: VecDeque::new(),
             reader: Some(reader),
+            raw_stdout,
             stderr,
             stderr_reader: Some(stderr_reader),
             next_id: 0,
@@ -123,6 +148,10 @@ impl Serve {
 
     fn pid(&self) -> i32 {
         self.child.id() as i32
+    }
+
+    fn raw_stdout(&self) -> String {
+        self.raw_stdout.lock().expect("raw stdout lock").clone()
     }
 
     fn send(&mut self, value: &Value) {
@@ -781,6 +810,84 @@ fn serve_sigint_and_sigterm_close_all_and_emit_hub_closed() {
         assert_eq!(closed["params"]["reclaim"]["class"], "reclaimed");
         wait_process_gone(pid);
     }
+}
+
+#[test]
+fn serve_redacts_paths_secrets_and_env_values() {
+    let path = canary_path();
+    let token = canary_token();
+    let mut serve = Serve::spawn(&[("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE)]);
+    let runtime = serve.register_mock("mock-leak", Some("leak"));
+    let session_id = serve.open_mock_session(
+        &runtime,
+        json!({"permission": "interactive", "approvalTimeoutMs": 5000}),
+    );
+    let turn_id = serve.start_call(
+        "session/turn",
+        json!({"session": session_id, "prompt": "leak"}),
+    );
+    let approval = serve.wait_for(Duration::from_secs(10), |message| {
+        message.get("method") == Some(&json!("session/approval_request"))
+    });
+    assert_no_canaries("approval", &approval.to_string(), &path, &token);
+    let request = &approval["params"]["request"];
+    let title = request["title"].as_str().expect("approval title");
+    assert!(title.contains("<path>"), "title: {title}");
+    assert!(title.contains("<redacted>"), "title: {title}");
+    assert_eq!(request["detail"]["path"], "<path>");
+    let command = request["detail"]["command"]
+        .as_str()
+        .expect("approval command");
+    assert!(command.contains("<redacted>"), "command: {command}");
+    assert_no_canaries("detail", &request["detail"].to_string(), &path, &token);
+
+    let approval_id = approval["id"].clone();
+    serve.respond(&approval_id, json!("deny_once"));
+    let turn = serve.wait_response(&turn_id, Duration::from_secs(10));
+    assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    assert_no_canaries("turn", &turn.to_string(), &path, &token);
+
+    let frames = serve.frames(&session_id);
+    let tool_call = frames
+        .iter()
+        .find(|frame| frame["kind"] == "tool_call")
+        .expect("tool_call frame");
+    assert_eq!(tool_call["input"]["path"], "<path>");
+    assert_eq!(tool_call["input"]["env"]["API_KEY"], "<redacted>");
+    assert_eq!(
+        tool_call["input"]["env"]["SERVE_SECRET_TOKEN"],
+        "<redacted>"
+    );
+    let update = frames
+        .iter()
+        .find(|frame| frame["kind"] == "tool_call_update")
+        .expect("tool_call_update frame");
+    let output = update["output"].as_str().expect("tool output");
+    assert!(output.contains("<path>"), "output: {output}");
+    assert!(output.contains("<redacted>"), "output: {output}");
+    let text: String = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "text")
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    assert!(text.contains("<path>"), "text: {text}");
+    assert!(text.contains("<redacted>"), "text: {text}");
+    for frame in &frames {
+        assert_no_canaries("frame", &frame.to_string(), &path, &token);
+    }
+
+    let close = serve.call("session/close", json!({"session": session_id}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let raw = serve.raw_stdout();
+    assert_no_canaries("serve stdout", &raw, &path, &token);
+    assert!(raw.contains("<path>"), "stdout: {raw}");
+    assert!(raw.contains("<redacted>"), "stdout: {raw}");
+
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(10));
+    assert!(status.success(), "stderr: {stderr}");
+    let remaining = serde_json::to_string(&messages).expect("serialize messages");
+    assert_no_canaries("serve remaining", &remaining, &path, &token);
+    assert_no_canaries("serve stderr", &stderr, &path, &token);
 }
 
 #[test]

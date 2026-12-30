@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 "use strict";
 
-// Minimal ACP stdio test double: ok (default), permission, or hang mode.
+// Minimal ACP stdio test double: ok (default), permission, hang, leak, or ignore-cancel mode.
 const mode = process.argv[2] || "ok";
+const canaryPath = ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/");
+const canaryToken = "sk" + "-" + "leakcanary123456789";
+const canaryEnv = process.env.SERVE_SECRET_TOKEN || "";
+const canaryEnvSuffix = canaryEnv ? ` env=${canaryEnv}` : "";
 
 if (process.env.MOCK_ACP_PID_FILE) {
   try {
@@ -68,7 +72,11 @@ function handle(message) {
       pendingPermission = null;
       const promptId = pendingPrompt;
       pendingPrompt = null;
-      text(allowed ? "approved" : "denied");
+      if (mode === "leak") {
+        text(`leak ${canaryPath} ${canaryToken}${canaryEnvSuffix}`);
+      } else {
+        text(allowed ? "approved" : "denied");
+      }
       finishPrompt(promptId, "end_turn");
     }
     return;
@@ -108,6 +116,57 @@ function handle(message) {
       });
       return;
     }
+    if (mode === "leak") {
+      pendingPrompt = id;
+      pendingPermission = "perm-leak-1";
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId: "leak-call-1",
+        title: "Read secret file",
+        name: "read_file",
+        rawInput: {
+          path: canaryPath,
+          env: { API_KEY: canaryToken, SERVE_SECRET_TOKEN: canaryEnv },
+        },
+      });
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "leak-call-1",
+        status: "failed",
+        content: [
+          {
+            type: "content",
+            content: {
+              type: "text",
+              text: `stderr: failed to open ${canaryPath} token=${canaryToken}${canaryEnvSuffix}`,
+            },
+          },
+        ],
+      });
+      send({
+        jsonrpc: "2.0",
+        id: pendingPermission,
+        method: "session/request_permission",
+        params: {
+          sessionId: "mock-session",
+          toolCall: {
+            toolCallId: "leak-call-1",
+            title: `Write ${canaryPath} token=${canaryToken}${canaryEnvSuffix}`,
+            name: "write_file",
+            rawInput: {
+              path: canaryPath,
+              command: `echo ${canaryToken}${canaryEnvSuffix}`,
+              env: { SERVE_SECRET_TOKEN: canaryEnv },
+            },
+          },
+          options: [
+            { optionId: "deny-once", name: "Deny", kind: "reject_once" },
+            { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+          ],
+        },
+      });
+      return;
+    }
     if (mode === "permission") {
       pendingPrompt = id;
       pendingPermission = "perm-1";
@@ -135,6 +194,11 @@ function handle(message) {
       text("waiting");
       return;
     }
+    if (mode === "ignore-cancel") {
+      pendingPrompt = id;
+      text("waiting");
+      return;
+    }
     text("OK");
     update({
       sessionUpdate: "usage_update",
@@ -146,7 +210,7 @@ function handle(message) {
     return;
   }
   if (method === "session/cancel") {
-    if (pendingPrompt !== null) {
+    if (mode !== "ignore-cancel" && pendingPrompt !== null) {
       const promptId = pendingPrompt;
       pendingPrompt = null;
       pendingPermission = null;

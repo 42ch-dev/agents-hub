@@ -29,7 +29,42 @@ fn run(args: &[&str]) -> Output {
 }
 
 #[cfg(unix)]
+const CANARY_ENV_VALUE: &str = "env-leak-canary-123456";
+
+#[cfg(unix)]
+fn canary_path() -> String {
+    ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/")
+}
+
+#[cfg(unix)]
+fn canary_token() -> String {
+    ["sk", "-", "leakcanary123456789"].concat()
+}
+
+#[cfg(unix)]
+fn assert_no_canaries(label: &str, text: &str, path: &str, token: &str) {
+    for canary in [path, token, CANARY_ENV_VALUE] {
+        assert!(!text.contains(canary), "{label} leaked canary: {text}");
+    }
+}
+
+#[cfg(unix)]
+fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(bin());
+    command.args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("run agents-hub")
+}
+
+#[cfg(unix)]
 fn run_with_stdin(args: &[&str], input: Option<&str>) -> Output {
+    run_with_stdin_env(args, input, &[])
+}
+
+#[cfg(unix)]
+fn run_with_stdin_env(args: &[&str], input: Option<&str>, env: &[(&str, &str)]) -> Output {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -38,6 +73,9 @@ fn run_with_stdin(args: &[&str], input: Option<&str>) -> Output {
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
     if input.is_some() {
         command.stdin(Stdio::piped());
     } else {
@@ -184,8 +222,11 @@ fn run_interactive_approval_allows_and_denies() {
 }
 
 #[cfg(unix)]
-#[test]
-fn run_ctrl_c_cancels_and_still_prints_reclaim() {
+fn run_with_signals(
+    args: &[&str],
+    signals: &[i32],
+    timeout: std::time::Duration,
+) -> (std::process::ExitStatus, String, String) {
     use std::io::Read;
     use std::process::{ExitStatus, Stdio};
     use std::sync::mpsc;
@@ -209,9 +250,9 @@ fn run_ctrl_c_cancels_and_still_prints_reclaim() {
         }
     }
 
-    let fixture = mock_acp();
     let mut child = Command::new(bin())
-        .args(["run", "--acp", &fixture, "--acp-arg", "hang", "wait"])
+        .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -243,10 +284,15 @@ fn run_ctrl_c_cancels_and_still_prints_reclaim() {
         seen.push_str(&chunk);
     }
     let pid = child.id() as i32;
-    unsafe {
-        kill(pid, 2);
+    for (index, signal) in signals.iter().enumerate() {
+        unsafe {
+            kill(pid, *signal);
+        }
+        if index + 1 < signals.len() {
+            std::thread::sleep(Duration::from_millis(300));
+        }
     }
-    let status = wait_with_timeout(&mut child, Duration::from_secs(10));
+    let status = wait_with_timeout(&mut child, timeout);
     reader.join().expect("stdout reader");
     while let Ok(chunk) = rx.try_recv() {
         seen.push_str(&chunk);
@@ -257,11 +303,124 @@ fn run_ctrl_c_cancels_and_still_prints_reclaim() {
             .read_to_string(&mut stderr_text)
             .expect("read stderr");
     }
+    (status, seen, stderr_text)
+}
+
+#[cfg(unix)]
+#[test]
+fn run_ctrl_c_cancels_and_still_prints_reclaim() {
+    let fixture = mock_acp();
+    let (status, seen, stderr_text) = run_with_signals(
+        &["run", "--acp", &fixture, "--acp-arg", "hang", "wait"],
+        &[2],
+        std::time::Duration::from_secs(10),
+    );
     assert_eq!(status.code(), Some(130), "stderr: {stderr_text}");
     assert!(seen.contains("waiting"), "stdout: {seen}");
     assert!(seen.contains("reclaim:"), "stdout: {seen}");
     assert!(seen.contains("class=reclaimed"), "stdout: {seen}");
     assert!(stderr_text.contains("cancelled"), "stderr: {stderr_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_ctrl_c_bounds_uncooperative_cancel_and_prints_reclaim() {
+    let fixture = mock_acp();
+    let (status, seen, stderr_text) = run_with_signals(
+        &[
+            "run",
+            "--acp",
+            &fixture,
+            "--acp-arg",
+            "ignore-cancel",
+            "wait",
+        ],
+        &[2],
+        std::time::Duration::from_secs(5),
+    );
+    assert_eq!(status.code(), Some(130), "stderr: {stderr_text}");
+    assert!(seen.contains("waiting"), "stdout: {seen}");
+    assert!(seen.contains("reclaim:"), "stdout: {seen}");
+    assert!(seen.contains("class=reclaimed"), "stdout: {seen}");
+    assert!(stderr_text.contains("cancelled"), "stderr: {stderr_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_repeated_sigint_breaks_cancel_grace_and_prints_reclaim() {
+    let fixture = mock_acp();
+    let (status, seen, stderr_text) = run_with_signals(
+        &[
+            "run",
+            "--acp",
+            &fixture,
+            "--acp-arg",
+            "ignore-cancel",
+            "wait",
+        ],
+        &[2, 2],
+        std::time::Duration::from_secs(5),
+    );
+    assert_eq!(status.code(), Some(130), "stderr: {stderr_text}");
+    assert!(seen.contains("reclaim:"), "stdout: {seen}");
+    assert!(seen.contains("class=reclaimed"), "stdout: {seen}");
+    assert!(stderr_text.contains("cancelled"), "stderr: {stderr_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_redacts_paths_secrets_and_env_values() {
+    let fixture = mock_acp();
+    let path = canary_path();
+    let token = canary_token();
+    let env = [("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE)];
+    for extra in [Vec::<&str>::new(), vec!["--json"]] {
+        let mut args = vec!["run"];
+        args.extend(extra);
+        args.extend(["--acp", fixture.as_str(), "--acp-arg", "leak", "leak"]);
+        let output = run_with_env(&args, &env);
+        assert!(
+            output.status.success(),
+            "args {args:?} stderr: {}",
+            stderr(&output)
+        );
+        let out = stdout(&output);
+        let err = stderr(&output);
+        assert_no_canaries("run stdout", &out, &path, &token);
+        assert_no_canaries("run stderr", &err, &path, &token);
+        assert!(out.contains("<path>"), "stdout missing path marker: {out}");
+        assert!(
+            out.contains("<redacted>"),
+            "stdout missing redacted marker: {out}"
+        );
+    }
+
+    let interactive = run_with_stdin_env(
+        &[
+            "run",
+            "--acp",
+            &fixture,
+            "--acp-arg",
+            "leak",
+            "--permission",
+            "interactive",
+            "leak",
+        ],
+        Some("n\n"),
+        &env,
+    );
+    assert!(
+        interactive.status.success(),
+        "stderr: {}",
+        stderr(&interactive)
+    );
+    let out = stdout(&interactive);
+    let err = stderr(&interactive);
+    assert_no_canaries("interactive stdout", &out, &path, &token);
+    assert_no_canaries("interactive stderr", &err, &path, &token);
+    assert!(err.contains("[y/N]"), "stderr: {err}");
+    assert!(err.contains("<path>"), "stderr: {err}");
+    assert!(err.contains("<redacted>"), "stderr: {err}");
 }
 
 #[cfg(unix)]
