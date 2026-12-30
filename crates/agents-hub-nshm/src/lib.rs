@@ -57,7 +57,10 @@ pub use abort::AbortSignal;
 use events::EventMapper;
 pub use events::{FrameView, StatusMessage, ToolCallStatusView};
 pub use session::Session;
-use session::{ApprovalBridge, DEFAULT_APPROVAL_TIMEOUT, close_session, stream_turn};
+use session::{
+    ApprovalBridge, DEFAULT_APPROVAL_TIMEOUT, SessionTracker, close_session, new_session_tracker,
+    stream_turn,
+};
 #[cfg(test)]
 use session::{FrameBudget, JsFrameSink};
 use views::handle_closed;
@@ -142,6 +145,7 @@ pub struct AgentsHub {
     hub: agents_hub::AgentsHub,
     extra_runtimes: Vec<RegisteredExtraRuntime>,
     lifecycle: Arc<RwLock<()>>,
+    sessions: SessionTracker,
 }
 
 impl AgentsHub {
@@ -180,6 +184,7 @@ impl AgentsHub {
             hub,
             extra_runtimes,
             lifecycle: Arc::new(RwLock::new(())),
+            sessions: new_session_tracker(),
         }
     }
 }
@@ -196,6 +201,7 @@ impl AgentsHub {
             hub,
             extra_runtimes: Vec::new(),
             lifecycle: Arc::new(RwLock::new(())),
+            sessions: new_session_tracker(),
         })
     }
 
@@ -713,11 +719,13 @@ impl AgentsHub {
             return Err(handle_closed());
         }
         let opened = open_core_session(&this, runtime, contract).await?;
-        Ok(Session::new(
-            opened.session,
+        let sessions = this.with(|value| value.sessions.clone());
+        Ok(Session::tracked(
+            Arc::from(opened.session),
             profile_name,
             opened.approval,
             opened.turn_timeout,
+            sessions,
         ))
     }
 
@@ -828,11 +836,15 @@ impl AgentsHub {
 }
 
 async fn reclaim_all(this: &Instance<AgentsHub>) -> Result<agents_hub::ReclaimProof, JsError> {
-    let hub = this.with(|value| value.hub.clone());
-    nsh_core::element::background(async move { hub.close_all().await })
+    let (hub, sessions) = this.with(|value| (value.hub.clone(), value.sessions.clone()));
+    let result = nsh_core::element::background(async move { hub.close_all().await })
         .await
         .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-        .map_err(refusal_to_js_error)
+        .map_err(refusal_to_js_error);
+    if result.is_ok() {
+        sessions.lock().expect("session tracker poisoned").clear();
+    }
+    result
 }
 
 fn probe_view(
@@ -2768,6 +2780,7 @@ mod tests {
             hub,
             extra_runtimes: Vec::new(),
             lifecycle: Arc::new(RwLock::new(())),
+            sessions: new_session_tracker(),
         });
         let session = Instance::new(
             AgentsHub::open_session(

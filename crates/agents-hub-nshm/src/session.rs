@@ -27,6 +27,13 @@ use crate::views::{
 /// Default wall-clock bound for one approval callback when no turn timeout is set.
 pub(crate) const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Strong session references retained by the NSHM hub for `closeAll()` retries.
+pub(crate) type SessionTracker = Arc<Mutex<Vec<Arc<dyn DriverSession>>>>;
+
+pub(crate) fn new_session_tracker() -> SessionTracker {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
 fn approval_unavailable() -> Refused {
     Refused::new(Refusal::Cancelled, "approval callback unavailable")
 }
@@ -755,9 +762,16 @@ async fn pump_frames<T>(
                             error.prompt_dispatched || session.prompt_dispatched()
                         }
                         Ok(Some(Ok(_))) => session.prompt_dispatched(),
-                        _ => cancel_error
-                            .as_ref()
-                            .is_some_and(|error| error.prompt_dispatched),
+                        _ => {
+                            let inactive_driver = cancel_error
+                                .as_ref()
+                                .is_some_and(|error| error.code == Refusal::InvalidInput);
+                            !inactive_driver
+                                && (cancel_error
+                                    .as_ref()
+                                    .is_some_and(|error| error.prompt_dispatched)
+                                    || session.prompt_dispatched())
+                        }
                     };
                     break Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched));
                 }
@@ -863,22 +877,49 @@ pub struct Session {
     approval: Option<Arc<ApprovalBridge>>,
     turn_gate: Arc<AsyncMutex<()>>,
     turn_timeout: Option<Duration>,
+    tracker: Option<SessionTracker>,
 }
 
 impl Session {
+    #[cfg(test)]
     pub(crate) fn new(
         session: Box<dyn DriverSession>,
         profile: SessionProfileView,
         approval: Option<Arc<ApprovalBridge>>,
         turn_timeout: Option<Duration>,
     ) -> Self {
+        Self::from_shared(Arc::from(session), profile, approval, turn_timeout, None)
+    }
+
+    pub(crate) fn tracked(
+        session: Arc<dyn DriverSession>,
+        profile: SessionProfileView,
+        approval: Option<Arc<ApprovalBridge>>,
+        turn_timeout: Option<Duration>,
+        tracker: SessionTracker,
+    ) -> Self {
+        tracker
+            .lock()
+            .expect("session tracker poisoned")
+            .push(Arc::clone(&session));
+        Self::from_shared(session, profile, approval, turn_timeout, Some(tracker))
+    }
+
+    fn from_shared(
+        session: Arc<dyn DriverSession>,
+        profile: SessionProfileView,
+        approval: Option<Arc<ApprovalBridge>>,
+        turn_timeout: Option<Duration>,
+        tracker: Option<SessionTracker>,
+    ) -> Self {
         Self {
-            session: Arc::from(session),
+            session,
             profile,
             cancel: Arc::new(AsyncMutex::new(None)),
             approval,
             turn_gate: Arc::new(AsyncMutex::new(())),
             turn_timeout,
+            tracker,
         }
     }
 
@@ -1209,8 +1250,14 @@ impl Session {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let session = this.with(|value| value.session.clone());
-        let cancel = this.with(|value| value.cancel.clone());
+        let (session, cancel, tracker) = this.with(|value| {
+            (
+                value.session.clone(),
+                value.cancel.clone(),
+                value.tracker.clone(),
+            )
+        });
+        let tracked = tracker.as_ref().map(|_| session.clone());
         let pending = cancel.lock().await.take();
         let mut close = BackgroundTask::spawn(async move { session.close().await });
         let mut proof = None;
@@ -1254,6 +1301,12 @@ impl Session {
         };
         match proof {
             Ok(proof) => {
+                if let (Some(tracker), Some(tracked)) = (tracker, tracked) {
+                    tracker
+                        .lock()
+                        .expect("session tracker poisoned")
+                        .retain(|entry| !Arc::ptr_eq(entry, &tracked));
+                }
                 this.dispose();
                 match cancel_error {
                     Some(error) => Err(refusal_to_js_error(error)),
