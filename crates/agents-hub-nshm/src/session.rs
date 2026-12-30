@@ -717,13 +717,55 @@ async fn pump_frames<T>(
                     turn_started_notify.notified().await;
                 }
             }, if signal.is_some() => {
-                break Err(cancel_on_abort(
-                    &session,
-                    true,
-                    previous_dispatched,
-                    observed_clear.load(Ordering::SeqCst),
-                )
-                .await);
+                let cancel_error =
+                    match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
+                        Ok(Err(error)) => Some(error),
+                        _ => None,
+                    };
+                if previous_dispatched && !observed_clear.load(Ordering::SeqCst) {
+                    // Ambiguous reused-session abort: accept settlement evidence from the turn task.
+                    let settled = tokio::time::timeout(Duration::from_millis(500), async {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                joined = &mut task => break Some(join_refusal(joined)),
+                                frame = receiver.recv() => {
+                                    if frame.is_none() {
+                                        break Some(join_refusal((&mut task).await));
+                                    }
+                                }
+                                job = async {
+                                    approval_rx
+                                        .as_mut()
+                                        .expect("approval channel")
+                                        .recv()
+                                        .await
+                                }, if approval_rx.is_some() => match job {
+                                    Some(job) => {
+                                        let _ = job.reply.send(Err(approval_unavailable()));
+                                    }
+                                    None => approval_rx = None,
+                                },
+                            }
+                        }
+                    })
+                    .await;
+                    let dispatched = match settled {
+                        Ok(Some(Err(error))) => error.prompt_dispatched,
+                        Ok(Some(Ok(_))) => session.prompt_dispatched(),
+                        _ => false,
+                    };
+                    break Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched));
+                }
+                let dispatched = if previous_dispatched {
+                    session.prompt_dispatched()
+                } else {
+                    cancel_error
+                        .as_ref()
+                        .is_some_and(|error| error.prompt_dispatched)
+                        || session.prompt_dispatched()
+                };
+                break Err(Refused::from(Refusal::Cancelled).with_prompt_dispatched(dispatched));
             }
             frame = receiver.recv() => match frame {
                 Some(frame) => {
@@ -980,7 +1022,21 @@ impl Session {
                 value.turn_timeout,
             )
         });
-        let _turn = turn_gate.lock().await;
+        let gate_signal = request.signal.clone();
+        let _turn = tokio::select! {
+            biased;
+            gate = turn_gate.lock() => gate,
+            () = async {
+                match gate_signal.as_ref() {
+                    Some(signal) => signal.wait().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if gate_signal.is_some() => {
+                return Err(refusal_to_js_error(
+                    Refused::from(Refusal::Cancelled).with_prompt_dispatched(false),
+                ));
+            }
+        };
         if this.is_disposed() {
             return Err(handle_closed());
         }
@@ -1085,8 +1141,13 @@ impl Session {
         if this.is_disposed() {
             return Err(handle_closed());
         }
-        let session = this.with(|value| value.session.clone());
+        let (session, turn_gate) =
+            this.with(|value| (value.session.clone(), value.turn_gate.clone()));
         let selection: agents_hub::ModelSelection = selection.into();
+        let _gate = turn_gate.lock().await;
+        if this.is_disposed() {
+            return Err(handle_closed());
+        }
         join_refusal(BackgroundTask::spawn(async move { session.set_model(selection).await }).await)
             .map_err(refusal_to_js_error)
     }
