@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 "use strict";
 
-// Minimal ACP stdio test double: ok (default), permission, hang, leak, ignore-cancel, or slow-init mode.
+// Minimal ACP stdio test double: ok (default), permission, hang, leak, ignore-cancel, slow-init, or never-init mode.
 const mode = process.argv[2] || "ok";
 const canaryPath = ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/");
+const keyCanaryPath = ["", "Users", "canary-r5-victim-7719", ".ssh", "id_rsa"].join("/");
 const canaryToken = "sk" + "-" + "leakcanary123456789";
 const canaryEnv = process.env.SERVE_SECRET_TOKEN || "";
+const numericSecret = process.env.R5_NUM_SECRET ? Number(process.env.R5_NUM_SECRET) : 0;
 const extraLeak = [
   canaryEnv ? ` env=${canaryEnv}` : "",
   process.env.SHORT_SECRET_TOKEN ? ` short=${process.env.SHORT_SECRET_TOKEN}` : "",
@@ -94,10 +96,23 @@ function handle(message) {
 
   if (method === "initialize") {
     if (mode === "slow-init") {
-      setTimeout(() => reply(id, { protocolVersion: 1, agentCapabilities: {} }), 5000);
+      setTimeout(
+        () => reply(id, {
+          protocolVersion: 1,
+          agentCapabilities: { promptCapabilities: { image: true } },
+        }),
+        5000,
+      );
       return;
     }
-    reply(id, { protocolVersion: 1, agentCapabilities: {} });
+    if (mode === "never-init") {
+      setInterval(() => {}, 10000);
+      return;
+    }
+    reply(id, {
+      protocolVersion: 1,
+      agentCapabilities: { promptCapabilities: { image: true } },
+    });
     return;
   }
   if (method === "session/new") {
@@ -138,6 +153,9 @@ function handle(message) {
         name: "read_file",
         rawInput: {
           path: canaryPath,
+          [keyCanaryPath]: "keypath",
+          [canaryEnv]: "keyenv",
+          numSecret: numericSecret,
           env: {
             API_KEY: canaryToken,
             SERVE_SECRET_TOKEN: canaryEnv,
@@ -173,6 +191,9 @@ function handle(message) {
             name: "write_file",
             rawInput: {
               path: canaryPath,
+              [keyCanaryPath]: "keypath",
+              [canaryEnv]: "keyenv",
+              numSecret: numericSecret,
               command: `echo ${canaryToken}${extraLeak}`,
               env: {
                 API_KEY: canaryToken,

@@ -44,8 +44,14 @@ fn assert_no_host_leak(text: &str, extra: &str) {
 
 const CANARY_ENV_VALUE: &str = "env-leak-canary-123456";
 
+const R5_NUM_SECRET_CANARY: &str = "73910482";
+
 fn canary_path() -> String {
     ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/")
+}
+
+fn key_canary_path() -> String {
+    ["", "Users", "canary-r5-victim-7719", ".ssh", "id_rsa"].join("/")
 }
 
 fn canary_token() -> String {
@@ -65,10 +71,13 @@ fn custom_tmpdir() -> String {
 fn assert_no_canaries(label: &str, text: &str, path: &str, token: &str) {
     let tmp = custom_tmpdir();
     let tmp_file = format!("{tmp}/custom-tmp-file");
+    let key_path = key_canary_path();
     for canary in [
         path,
+        key_path.as_str(),
         token,
         CANARY_ENV_VALUE,
+        R5_NUM_SECRET_CANARY,
         SHORT_SECRET_TOKEN_CANARY,
         SHORT_PASSWORD_CANARY,
         VAR_TMP_CANARY,
@@ -97,6 +106,31 @@ fn wait_process_gone(pid: i32) {
             panic!("mock-acp child {pid} is still alive");
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_pid_file(path: &std::path::Path) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            return pid;
+        }
+        if Instant::now() >= deadline {
+            panic!("mock pid file was not written");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn signal(pid: i32, sig: i32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: the target is the child process this test spawned.
+    unsafe {
+        kill(pid, sig);
     }
 }
 
@@ -480,7 +514,9 @@ fn serve_round_trips_all_session_methods() {
         "session/turn",
         json!({"session": session_id, "prompt": "Reply with OK"}),
     );
+    // Wire shape: `stop` is a plain string, not an NSHM tagged object.
     assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    assert!(turn["result"]["stop"].is_string(), "turn: {turn}");
     assert_eq!(turn["result"]["usage"]["context_window_used"], 1200);
     let frames = serve.frames(&session_id);
     assert!(
@@ -494,6 +530,11 @@ fn serve_round_trips_all_session_methods() {
             .iter()
             .any(|frame| frame["kind"] == "usage" && frame["usage"]["context_window_used"] == 1200),
         "frames: {frames:?}"
+    );
+    // Wire shape: `session/frame` frames do not carry an NSHM `seq` field.
+    assert!(
+        frames.iter().all(|frame| frame.get("seq").is_none()),
+        "frames must not carry seq: {frames:?}"
     );
 
     // ACP does not implement mid-turn steering; either success or the sanitized
@@ -554,6 +595,41 @@ fn serve_session_rejects_non_agentic_open_and_unsupported_turn_fields() {
     assert_eq!(invalid["error"]["message"], "invalid profile", "{invalid}");
 
     let session_id = serve.open_mock_session(&runtime, json!({"profile": "agentic"}));
+    for profile in ["pure_reasoning", "structured_shot"] {
+        let turn = serve.call(
+            "session/turn",
+            json!({"session": session_id, "prompt": "Reply with OK", "profile": profile}),
+        );
+        assert_eq!(error_code(&turn), -32000, "turn profile {profile}: {turn}");
+        assert_eq!(
+            turn["error"]["message"], "capability not supported",
+            "turn profile {profile}: {turn}"
+        );
+        assert_eq!(
+            turn["error"]["data"]["refusal"], "UNSUPPORTED",
+            "turn profile {profile}: {turn}"
+        );
+        assert!(
+            turn["error"]["data"].get("stage").is_none(),
+            "turn profile refusal must be CLI-side: {turn}"
+        );
+        assert_no_host_leak(&turn.to_string(), &fixture);
+    }
+    for bad in [json!("bogus"), json!(42), json!(null), json!({})] {
+        let turn = serve.call(
+            "session/turn",
+            json!({"session": session_id, "prompt": "Reply with OK", "profile": bad}),
+        );
+        assert_eq!(error_code(&turn), -32602, "bad turn profile {bad}: {turn}");
+        assert_eq!(turn["error"]["message"], "invalid profile", "{turn}");
+    }
+    for params in [
+        json!({"session": session_id, "prompt": "Reply with OK"}),
+        json!({"session": session_id, "prompt": "Reply with OK", "profile": "agentic"}),
+    ] {
+        let turn = serve.call("session/turn", params);
+        assert_eq!(turn["result"]["stop"], "end_turn", "turn: {turn}");
+    }
     for (field, value) in [
         ("instructions", json!("be brief")),
         ("outputSchema", json!({"type": "object"})),
@@ -858,6 +934,81 @@ fn serve_sigint_and_sigterm_with_open_stdin_close_all_and_emit_hub_closed() {
     }
 }
 
+fn spawn_with_pid(mode: &str, id: &str) -> (tempfile::TempDir, Serve, Value, i32) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("mock.pid");
+    let pid_arg = pid_file.to_str().expect("pid path").to_owned();
+    let mut serve = Serve::spawn(&[("MOCK_ACP_PID_FILE", &pid_arg)]);
+    let runtime = serve.register_mock(id, Some(mode));
+    let open_id = serve.start_call("session/open", json!({"runtime": runtime}));
+    let pid = wait_for_pid_file(&pid_file);
+    (dir, serve, open_id, pid)
+}
+
+fn assert_shutdown_clean(
+    label: &str,
+    status: ExitStatus,
+    messages: &[Value],
+    stderr: &str,
+    open_id: &Value,
+) {
+    assert!(status.success(), "{label} stderr: {stderr}");
+    let closed = messages
+        .iter()
+        .rev()
+        .find(|message| message.get("method") == Some(&json!("hub/closed")))
+        .unwrap_or_else(|| panic!("{label} missing hub/closed: {messages:?}"));
+    assert_eq!(closed["params"]["reclaim"]["class"], "reclaimed");
+    assert_eq!(
+        messages.last(),
+        Some(closed),
+        "{label} hub/closed must be last: {messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message.get("id") == Some(open_id) && message.get("result").is_some()),
+        "{label} emitted session/open success after shutdown: {messages:?}"
+    );
+}
+
+#[test]
+fn serve_sigint_during_slow_session_open_exits_promptly() {
+    let (_dir, serve, open_id, pid) = spawn_with_pid("slow-init", "mock-slow-sigint");
+    let serve_pid = serve.pid();
+    signal(serve_pid, 2);
+    let (status, messages, stderr) = serve.finish_open_stdin(Duration::from_secs(2));
+    assert_shutdown_clean("SIGINT slow open", status, &messages, &stderr, &open_id);
+    wait_process_gone(pid);
+}
+
+#[test]
+fn serve_signals_during_never_answering_session_open_exit_promptly() {
+    for sig in [2, 15] {
+        let (_dir, serve, open_id, pid) =
+            spawn_with_pid("never-init", &format!("mock-never-sig{sig}"));
+        let serve_pid = serve.pid();
+        signal(serve_pid, sig);
+        let (status, messages, stderr) = serve.finish_open_stdin(Duration::from_secs(2));
+        assert_shutdown_clean(
+            &format!("signal {sig} never open"),
+            status,
+            &messages,
+            &stderr,
+            &open_id,
+        );
+        wait_process_gone(pid);
+    }
+}
+
+#[test]
+fn serve_stdin_eof_during_slow_session_open_exits_promptly() {
+    let (_dir, serve, open_id, pid) = spawn_with_pid("slow-init", "mock-slow-eof");
+    let (status, messages, stderr) = serve.finish(Duration::from_secs(2));
+    assert_shutdown_clean("EOF slow open", status, &messages, &stderr, &open_id);
+    wait_process_gone(pid);
+}
+
 #[test]
 fn serve_accepts_nshm_dto_aliases() {
     let mut serve = Serve::spawn(&[]);
@@ -869,6 +1020,7 @@ fn serve_accepts_nshm_dto_aliases() {
         ("default", "default"),
         ("interactive", "interactive"),
     ] {
+        // Wire shape: `session/open` permission output stays kernel kebab-case.
         let open = serve.call(
             "session/open",
             json!({"runtime": runtime, "permission": alias}),
@@ -883,6 +1035,22 @@ fn serve_accepts_nshm_dto_aliases() {
     }
 
     let session_id = serve.open_mock_session(&runtime, json!({}));
+    // NSHM camelCase attachment fields (`mediaType`/`mimeType`) map to kernel blocks.
+    let attachment_turn = serve.call(
+        "session/turn",
+        json!({
+            "session": session_id,
+            "prompt": "Reply with OK",
+            "attachments": [
+                {"type": "image_base64", "mediaType": "image/png", "data": "AAAA"},
+                {"type": "file_ref", "path": "notes.txt", "mimeType": "text/plain"},
+            ],
+        }),
+    );
+    assert_eq!(
+        attachment_turn["result"]["stop"], "end_turn",
+        "{attachment_turn}"
+    );
     let by_model_id = serve.call(
         "session/setModel",
         json!({"session": session_id, "modelId": "mock-model-2"}),
@@ -901,6 +1069,26 @@ fn serve_accepts_nshm_dto_aliases() {
 
     let close = serve.call("session/close", json!({"session": session_id}));
     assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+
+    // `session/open` accepts either a CLI model string or an NSHM model object.
+    let open = serve.call(
+        "session/open",
+        json!({"runtime": runtime, "model": {"modelId": "mock-model-2", "provider": "mock"}}),
+    );
+    let result = open
+        .get("result")
+        .unwrap_or_else(|| panic!("model object open failed: {open}"));
+    assert_eq!(result["permission"], "deny-all", "{open}");
+    let modeled = result["sessionId"].as_str().expect("session id").to_owned();
+    let current = serve.call("session/currentModel", json!({"session": modeled}));
+    assert_eq!(current["result"]["modelId"], "mock-model-2", "{current}");
+    let close = serve.call("session/close", json!({"session": modeled}));
+    assert_eq!(close["result"]["reclaim"]["class"], "reclaimed");
+    let invalid = serve.call(
+        "session/open",
+        json!({"runtime": runtime, "model": {"provider": "mock"}}),
+    );
+    assert_eq!(error_code(&invalid), -32602, "{invalid}");
     let (status, _messages, stderr) = serve.finish(Duration::from_secs(10));
     assert!(status.success(), "stderr: {stderr}");
 }
@@ -914,6 +1102,7 @@ fn serve_redacts_paths_secrets_and_env_values() {
         ("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE),
         ("SHORT_SECRET_TOKEN", SHORT_SECRET_TOKEN_CANARY),
         ("PASSWORD", SHORT_PASSWORD_CANARY),
+        ("R5_NUM_SECRET", R5_NUM_SECRET_CANARY),
         ("TMPDIR", tmp.as_str()),
     ]);
     let runtime = serve.register_mock("mock-leak", Some("leak"));
@@ -934,6 +1123,9 @@ fn serve_redacts_paths_secrets_and_env_values() {
     assert!(title.contains("<path>"), "title: {title}");
     assert!(title.contains("<redacted>"), "title: {title}");
     assert_eq!(request["detail"]["path"], "<path>");
+    assert_eq!(request["detail"]["<path>"], "keypath");
+    assert_eq!(request["detail"]["<redacted>"], "keyenv");
+    assert_eq!(request["detail"]["numSecret"], "<redacted>");
     let command = request["detail"]["command"]
         .as_str()
         .expect("approval command");
@@ -952,6 +1144,9 @@ fn serve_redacts_paths_secrets_and_env_values() {
         .find(|frame| frame["kind"] == "tool_call")
         .expect("tool_call frame");
     assert_eq!(tool_call["input"]["path"], "<path>");
+    assert_eq!(tool_call["input"]["<path>"], "keypath");
+    assert_eq!(tool_call["input"]["<redacted>"], "keyenv");
+    assert_eq!(tool_call["input"]["numSecret"], "<redacted>");
     assert_eq!(tool_call["input"]["env"]["API_KEY"], "<redacted>");
     assert_eq!(
         tool_call["input"]["env"]["SERVE_SECRET_TOKEN"],

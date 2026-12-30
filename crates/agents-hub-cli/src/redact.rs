@@ -27,6 +27,8 @@ const PATH_PREFIXES: [&str; 7] = [
     "/var/tmp",
 ];
 
+// JSON object keys and numeric scalars are redacted by the same text pass as strings.
+
 const TEMP_ENV_KEYS: [&str; 3] = ["TMPDIR", "TEMP", "TMP"];
 
 /// Replaces the process HOME prefix, sensitive env values, host paths and secret patterns.
@@ -35,7 +37,7 @@ pub fn redact_text(input: &str) -> String {
     Redactor::new().text(input)
 }
 
-/// Recursively redacts every string value in a JSON value.
+/// Recursively redacts JSON string values, object keys, and sensitive numbers.
 pub fn redact_json(value: &mut Value) {
     Redactor::new().json(value);
 }
@@ -98,9 +100,23 @@ impl Redactor {
                     self.json(item);
                 }
             }
+            Value::Number(number) => {
+                if self.try_text(&number.to_string()).is_some() {
+                    *value = Value::String(REDACTED_MARKER.to_owned());
+                }
+            }
             Value::Object(map) => {
-                for item in map.values_mut() {
-                    self.json(item);
+                let old = std::mem::take(map);
+                let mut entries: Vec<(String, String, Value)> = old
+                    .into_iter()
+                    .map(|(key, value)| (self.text(&key), key, value))
+                    .collect();
+                // Sort by (redacted key, original key) so collisions overwrite deterministically.
+                entries
+                    .sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+                for (key, _, mut value) in entries {
+                    self.json(&mut value);
+                    map.insert(key, value);
                 }
             }
             _ => {}
@@ -434,5 +450,80 @@ mod tests {
         assert_eq!(value["path"], "<path>");
         assert_eq!(value["nested"][0], "stderr: <redacted>");
         assert_eq!(value["nested"][1], 42);
+    }
+
+    #[test]
+    fn redacts_json_object_keys() {
+        let redactor = Redactor {
+            home: String::new(),
+            env_values: vec!["73910482".to_owned(), "env-leak-canary-123456".to_owned()],
+            path_roots: PATH_PREFIXES
+                .iter()
+                .map(|root| (*root).to_owned())
+                .collect(),
+        };
+        let path = host_path();
+        let token = secret_token();
+        let mut value = json!({
+            path.clone(): "keypath",
+            "env-leak-canary-123456": "keyenv",
+            "normal": "keep",
+        });
+        redactor.json(&mut value);
+        assert_eq!(value["<path>"], "keypath");
+        assert_eq!(value["normal"], "keep");
+        assert_eq!(value["<redacted>"], "keyenv");
+        let serialized = serde_json::to_string(&value).expect("serialize");
+        assert!(!serialized.contains(&path), "{serialized}");
+        assert!(
+            !serialized.contains("env-leak-canary-123456"),
+            "{serialized}"
+        );
+
+        let mut secret_key = json!({token.clone(): "keytoken"});
+        redactor.json(&mut secret_key);
+        assert_eq!(secret_key["<redacted>"], "keytoken");
+        let serialized = serde_json::to_string(&secret_key).expect("serialize");
+        assert!(!serialized.contains(&token), "{serialized}");
+    }
+
+    #[test]
+    fn redacts_json_numbers_matching_sensitive_env_and_preserves_others() {
+        let redactor = Redactor {
+            home: String::new(),
+            env_values: vec!["73910482".to_owned(), "1234".to_owned()],
+            path_roots: Vec::new(),
+        };
+        let mut value = json!({
+            "pin": 73910482,
+            "embedded": 987123456,
+            "plain": 42,
+            "bool": true,
+            "array": [73910482, "str", false, null],
+        });
+        redactor.json(&mut value);
+        assert_eq!(value["pin"], "<redacted>");
+        assert_eq!(value["embedded"], "<redacted>");
+        assert_eq!(value["plain"], 42);
+        assert_eq!(value["bool"], Value::Bool(true));
+        assert_eq!(value["array"][0], "<redacted>");
+        assert_eq!(value["array"][1], "str");
+        assert_eq!(value["array"][2], Value::Bool(false));
+        assert_eq!(value["array"][3], Value::Null);
+    }
+
+    #[test]
+    fn redacts_json_key_collisions_deterministically() {
+        let redactor = Redactor {
+            home: String::new(),
+            env_values: vec!["secret-alpha".to_owned(), "secret-zulu".to_owned()],
+            path_roots: Vec::new(),
+        };
+        let mut left = json!({"secret-zulu": "z", "secret-alpha": "a"});
+        let mut right = json!({"secret-alpha": "a", "secret-zulu": "z"});
+        redactor.json(&mut left);
+        redactor.json(&mut right);
+        assert_eq!(left["<redacted>"], "z");
+        assert_eq!(left, right);
     }
 }

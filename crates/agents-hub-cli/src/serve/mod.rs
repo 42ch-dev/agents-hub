@@ -15,6 +15,8 @@ use agents_hub::{
 };
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncBufReadExt;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::error::CliError;
 use rpc::{
@@ -321,53 +323,67 @@ impl Server {
 /// Runs the NDJSON JSON-RPC 2.0 daemon until stdin EOF or a shutdown signal.
 pub async fn run() -> Result<(), CliError> {
     let server = Server::new();
-    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
-    let mut buf = Vec::new();
+    let (lines_tx, mut lines_rx) = mpsc::channel::<Vec<u8>>(64);
+    tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if lines_tx.send(std::mem::take(&mut buf)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut tasks = JoinSet::new();
     let shutdown = wait_for_shutdown();
     tokio::pin!(shutdown);
     loop {
-        buf.clear();
         tokio::select! {
             biased;
             () = &mut shutdown => break,
-            read = reader.read_until(b'\n', &mut buf) => {
-                match read {
-                    Ok(0) => break,
-                    Ok(_) => match std::str::from_utf8(&buf) {
-                        Ok(line) => {
-                            let line = line.trim();
-                            if !line.is_empty() {
-                                handle_line(&server, line).await;
-                            }
+            incoming = lines_rx.recv() => {
+                let Some(line) = incoming else { break };
+                match std::str::from_utf8(&line) {
+                    Ok(line) => {
+                        let line = line.trim();
+                        if !line.is_empty() {
+                            handle_line(&server, line, &mut tasks);
                         }
-                        Err(_) => {
+                    }
+                    Err(_) => {
+                        let server = Arc::clone(&server);
+                        tasks.spawn(async move {
                             let _ = server.out.send_response(Value::Null, Err(RpcError::Parse)).await;
-                        }
-                    },
-                    Err(_) => break,
+                        });
+                    }
                 }
             }
         }
     }
+    // Stop normal traffic, cancel in-flight RPCs (dropping any pending open_session
+    // also drops its process tree), then close tracked sessions and emit hub/closed.
+    server.out.suppress();
+    server.approvals.fail_all();
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
     server.shutdown().await
 }
 
-async fn handle_line(server: &Arc<Server>, line: &str) {
+fn handle_line(server: &Arc<Server>, line: &str, tasks: &mut JoinSet<()>) {
     let value: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(_) => {
-            let _ = server
-                .out
-                .send_response(Value::Null, Err(RpcError::Parse))
-                .await;
+            respond(tasks, server, Value::Null, Err(RpcError::Parse));
             return;
         }
     };
     let Some(object) = value.as_object() else {
-        let _ = server
-            .out
-            .send_response(Value::Null, Err(RpcError::InvalidRequest))
-            .await;
+        respond(tasks, server, Value::Null, Err(RpcError::InvalidRequest));
         return;
     };
     let id = object.get("id").cloned();
@@ -375,26 +391,22 @@ async fn handle_line(server: &Arc<Server>, line: &str) {
         if let Some(Value::String(request_id)) = object.get("id") {
             server.approvals.route_response(request_id, &value);
         } else {
-            let _ = server
-                .out
-                .send_response(Value::Null, Err(RpcError::InvalidRequest))
-                .await;
+            respond(tasks, server, Value::Null, Err(RpcError::InvalidRequest));
         }
         return;
     };
     let Some(method) = method_value.as_str() else {
-        let _ = server
-            .out
-            .send_response(id.unwrap_or(Value::Null), Err(RpcError::InvalidRequest))
-            .await;
+        respond(
+            tasks,
+            server,
+            id.unwrap_or(Value::Null),
+            Err(RpcError::InvalidRequest),
+        );
         return;
     };
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         if let Some(id) = id {
-            let _ = server
-                .out
-                .send_response(id, Err(RpcError::InvalidRequest))
-                .await;
+            respond(tasks, server, id, Err(RpcError::InvalidRequest));
         }
         return;
     }
@@ -404,22 +416,27 @@ async fn handle_line(server: &Arc<Server>, line: &str) {
         return;
     };
     if !matches!(id, Value::String(_) | Value::Number(_) | Value::Null) {
-        let _ = server
-            .out
-            .send_response(Value::Null, Err(RpcError::InvalidRequest))
-            .await;
+        respond(tasks, server, Value::Null, Err(RpcError::InvalidRequest));
         return;
     }
-    if method == "session/turn" {
-        let server = Arc::clone(server);
-        tokio::spawn(async move {
-            let result = server.dispatch("session/turn", params).await;
-            let _ = server.out.send_response(id, result).await;
-        });
-    } else {
-        let result = server.dispatch(method, params).await;
+    let method = method.to_owned();
+    let server = Arc::clone(server);
+    tasks.spawn(async move {
+        let result = server.dispatch(&method, params).await;
         let _ = server.out.send_response(id, result).await;
-    }
+    });
+}
+
+fn respond(
+    tasks: &mut JoinSet<()>,
+    server: &Arc<Server>,
+    id: Value,
+    error: Result<Value, RpcError>,
+) {
+    let server = Arc::clone(server);
+    tasks.spawn(async move {
+        let _ = server.out.send_response(id, error).await;
+    });
 }
 
 async fn wait_for_shutdown() {

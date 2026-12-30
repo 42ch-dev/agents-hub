@@ -32,8 +32,16 @@ fn run(args: &[&str]) -> Output {
 const CANARY_ENV_VALUE: &str = "env-leak-canary-123456";
 
 #[cfg(unix)]
+const R5_NUM_SECRET_CANARY: &str = "73910482";
+
+#[cfg(unix)]
 fn canary_path() -> String {
     ["", "Users", "fake-victim-9f27", ".ssh", "id_rsa"].join("/")
+}
+
+#[cfg(unix)]
+fn key_canary_path() -> String {
+    ["", "Users", "canary-r5-victim-7719", ".ssh", "id_rsa"].join("/")
 }
 
 #[cfg(unix)]
@@ -43,7 +51,14 @@ fn canary_token() -> String {
 
 #[cfg(unix)]
 fn assert_no_canaries(label: &str, text: &str, path: &str, token: &str) {
-    for canary in [path, token, CANARY_ENV_VALUE] {
+    let key_path = key_canary_path();
+    for canary in [
+        path,
+        key_path.as_str(),
+        token,
+        CANARY_ENV_VALUE,
+        R5_NUM_SECRET_CANARY,
+    ] {
         assert!(!text.contains(canary), "{label} leaked canary: {text}");
     }
 }
@@ -405,7 +420,10 @@ fn run_redacts_paths_secrets_and_env_values() {
     let fixture = mock_acp();
     let path = canary_path();
     let token = canary_token();
-    let env = [("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE)];
+    let env = [
+        ("SERVE_SECRET_TOKEN", CANARY_ENV_VALUE),
+        ("R5_NUM_SECRET", R5_NUM_SECRET_CANARY),
+    ];
     for extra in [Vec::<&str>::new(), vec!["--json"]] {
         let mut args = vec!["run"];
         args.extend(extra);
@@ -425,6 +443,16 @@ fn run_redacts_paths_secrets_and_env_values() {
             out.contains("<redacted>"),
             "stdout missing redacted marker: {out}"
         );
+        if args.contains(&"--json") {
+            let tool_call = out
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|value| value["type"] == "frame" && value["kind"] == "tool_call")
+                .unwrap_or_else(|| panic!("missing tool_call frame: {out}"));
+            assert_eq!(tool_call["input"]["<path>"], "keypath", "{tool_call}");
+            assert_eq!(tool_call["input"]["<redacted>"], "keyenv", "{tool_call}");
+            assert_eq!(tool_call["input"]["numSecret"], "<redacted>", "{tool_call}");
+        }
     }
 
     let interactive = run_with_stdin_env(

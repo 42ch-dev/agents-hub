@@ -93,6 +93,51 @@ fn permission_literal(mode: PermissionMode) -> &'static str {
     }
 }
 
+/// Parses the `model` parameter: CLI string or NSHM `ModelSelectionView` object.
+fn parse_model(obj: &Map<String, Value>) -> Result<Option<ModelSelection>, RpcError> {
+    match obj.get("model") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty() => {
+            Ok(Some(ModelSelection::new(value.clone())))
+        }
+        Some(Value::String(_)) => Err(RpcError::InvalidParams("missing model")),
+        Some(Value::Object(model)) => {
+            let mut selection = ModelSelection::new(required_str(model, "modelId")?);
+            if let Some(provider) = optional_str(model, "provider")? {
+                selection = selection.with_provider(Some(provider.to_owned()));
+            }
+            if let Some(effort) = optional_str(model, "reasoningEffort")? {
+                selection = selection.with_reasoning_effort(Some(effort.to_owned()));
+            }
+            if let Some(tier) = optional_str(model, "serviceTier")? {
+                selection = selection.with_service_tier(Some(tier.to_owned()));
+            }
+            Ok(Some(selection))
+        }
+        Some(_) => Err(RpcError::InvalidParams(
+            "parameter must be a string or model object",
+        )),
+    }
+}
+
+/// Accepts the kernel snake_case block fields plus NSHM camelCase `mediaType`/`mimeType`.
+fn parse_attachment(value: Value) -> Result<ContentBlock, RpcError> {
+    let value = match value {
+        Value::Object(mut map) => {
+            for (camel, snake) in [("mediaType", "media_type"), ("mimeType", "mime_type")] {
+                if !map.contains_key(snake)
+                    && let Some(field) = map.remove(camel)
+                {
+                    map.insert(snake.to_owned(), field);
+                }
+            }
+            Value::Object(map)
+        }
+        other => other,
+    };
+    serde_json::from_value(value).map_err(|_| RpcError::InvalidParams("invalid attachments"))
+}
+
 impl Server {
     pub(crate) async fn session_open(&self, params: &Value) -> Result<Value, RpcError> {
         let obj = params_object(params)?;
@@ -114,7 +159,7 @@ impl Server {
             }
             None => PermissionMode::DenyAll,
         };
-        let model = optional_str(obj, "model")?;
+        let model = parse_model(obj)?;
         let effort = optional_str(obj, "effort")?;
         let timeout_ms = optional_u64(obj, "timeoutMs")?;
         let approval_timeout_ms = optional_u64(obj, "approvalTimeoutMs")?;
@@ -138,11 +183,14 @@ impl Server {
         if let Some(cwd) = cwd {
             options = options.with_cwd(PathBuf::from(cwd));
         }
+        let model_effort = model
+            .as_ref()
+            .and_then(|selection| selection.reasoning_effort.clone());
         if let Some(model) = model {
-            options = options.with_model(Some(ModelSelection::new(model)));
+            options = options.with_model(Some(model));
         }
-        if let Some(effort) = effort {
-            options = options.with_reasoning_effort(Some(effort.to_owned()));
+        if let Some(effort) = effort.map(str::to_owned).or(model_effort) {
+            options = options.with_reasoning_effort(Some(effort));
         }
         if let Some(ms) = timeout_ms {
             options = options.with_timeout(Some(Duration::from_millis(ms)));
@@ -166,6 +214,7 @@ impl Server {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.clone(), entry);
+        // Wire shape: permission is the kernel kebab-case literal ("deny-all", ...).
         Ok(json!({
             "sessionId": session_id,
             "runtime": runtime_id,
@@ -184,6 +233,19 @@ impl Server {
                 "session/turn supports agentic sessions only",
             ));
         }
+        if let Some(profile) = obj.get("profile") {
+            match profile {
+                Value::String(value) => {
+                    if super::parse_profile(value)? != SessionProfile::Agentic {
+                        return Err(RpcError::Refusal(Refused::new(
+                            Refusal::Unsupported,
+                            "serve sessions support only the agentic profile",
+                        )));
+                    }
+                }
+                _ => return Err(RpcError::InvalidParams("invalid profile")),
+            }
+        }
         for unsupported in ["instructions", "outputSchema", "consent"] {
             if obj.get(unsupported).is_some_and(|value| !value.is_null()) {
                 return Err(RpcError::InvalidParams("unsupported turn parameter"));
@@ -197,9 +259,8 @@ impl Server {
                     .cloned()
                     .ok_or(RpcError::InvalidParams("invalid attachments"))?
                     .into_iter()
-                    .map(serde_json::from_value)
-                    .collect::<Result<_, _>>()
-                    .map_err(|_| RpcError::InvalidParams("invalid attachments"))?;
+                    .map(parse_attachment)
+                    .collect::<Result<Vec<_>, _>>()?;
                 let mut content = Vec::with_capacity(blocks.len() + 1);
                 content.push(ContentBlock::text(prompt.to_owned()));
                 content.extend(blocks);
@@ -238,6 +299,7 @@ impl Server {
             Some(error) => return Err(RpcError::Refusal(error)),
             None => stream.finish().await?,
         };
+        // Wire shape: `stop` is a plain string and `session/frame` frames carry no `seq`.
         Ok(json!({
             "stop": serde_json::to_value(outcome.stop).map_err(|_| RpcError::Internal)?,
             "usage": serde_json::to_value(outcome.usage).map_err(|_| RpcError::Internal)?,
