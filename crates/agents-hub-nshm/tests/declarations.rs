@@ -547,7 +547,7 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         .split("\nexport interface ")
         .next()
         .expect("event union only");
-    assert_eq!(union.matches("seq: number;").count(), 6);
+    assert_eq!(union.matches("seq: number;").count(), 7);
     for forbidden in [
         "delta?:",
         "input_preview",

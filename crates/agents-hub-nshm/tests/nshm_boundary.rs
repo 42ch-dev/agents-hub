@@ -3442,6 +3442,257 @@ fn usage_view_projects_rich_usage_fields() {
 }
 
 #[test]
+fn usage_frame_serializes_exact_usage_view_with_kind_and_seq() {
+    use agents_hub_nshm::{FrameView, UsageView};
+
+    let frame = FrameView::Usage {
+        seq: 3,
+        usage: UsageView {
+            input_tokens: 10,
+            output_tokens: 20,
+            cache_read_tokens: Some(3),
+            cache_write_tokens: Some(4),
+            reasoning_tokens: Some(5),
+            cost_usd: Some(0.0125),
+            context_window_used: Some(900),
+            context_window_size: Some(200_000),
+        },
+    };
+    assert_eq!(frame.seq(), 3);
+    assert_eq!(
+        to_json(&frame),
+        serde_json::json!({
+            "kind": "usage",
+            "seq": 3.0,
+            "usage": {
+                "inputTokens": 10.0,
+                "outputTokens": 20.0,
+                "cacheReadTokens": 3.0,
+                "cacheWriteTokens": 4.0,
+                "reasoningTokens": 5.0,
+                "costUsd": 0.0125,
+                "contextWindowUsed": 900.0,
+                "contextWindowSize": 200000.0
+            }
+        })
+    );
+}
+
+#[test]
+fn failure_stage_matches_core_literals_and_parses_all_stages() {
+    use agents_hub::FailureStage as CoreFailureStage;
+    use agents_hub_nshm::FailureStage;
+    use nsh_core::element::PropEnum;
+
+    for (core, view, literal) in [
+        (
+            CoreFailureStage::Discovery,
+            FailureStage::Discovery,
+            "discovery",
+        ),
+        (CoreFailureStage::Trust, FailureStage::Trust, "trust"),
+        (CoreFailureStage::Spawn, FailureStage::Spawn, "spawn"),
+        (CoreFailureStage::Startup, FailureStage::Startup, "startup"),
+        (
+            CoreFailureStage::Initialize,
+            FailureStage::Initialize,
+            "initialize",
+        ),
+        (
+            CoreFailureStage::SessionNew,
+            FailureStage::SessionNew,
+            "session_new",
+        ),
+        (
+            CoreFailureStage::AuthCheck,
+            FailureStage::AuthCheck,
+            "auth_check",
+        ),
+        (
+            CoreFailureStage::PreludeSeal,
+            FailureStage::PreludeSeal,
+            "prelude_seal",
+        ),
+        (
+            CoreFailureStage::PromptDispatch,
+            FailureStage::PromptDispatch,
+            "prompt_dispatch",
+        ),
+        (CoreFailureStage::Stream, FailureStage::Stream, "stream"),
+        (
+            CoreFailureStage::Approval,
+            FailureStage::Approval,
+            "approval",
+        ),
+        (CoreFailureStage::Cancel, FailureStage::Cancel, "cancel"),
+        (CoreFailureStage::Reclaim, FailureStage::Reclaim, "reclaim"),
+        (CoreFailureStage::Catalog, FailureStage::Catalog, "catalog"),
+    ] {
+        assert_eq!(view.as_str(), literal);
+        assert_eq!(view.js_name(), literal);
+        assert_eq!(FailureStage::from(core), view);
+        assert_eq!(FailureStage::parse(literal), Some(view));
+        assert_eq!(to_json(&view), serde_json::json!(literal));
+    }
+    assert_eq!(FailureStage::parse("bogus"), None);
+    assert_eq!(FailureStage::parse("STREAM"), None);
+    assert_eq!(FailureStage::parse("/private/bin/tool"), None);
+}
+
+#[test]
+fn refusal_diagnostics_propagate_without_changing_refusal_view() {
+    use agents_hub::{FailureStage as CoreFailureStage, Refusal, Refused};
+    use agents_hub_nshm::{FailureStage, RefusalCode, RefusalDiagnosticProbe, RefusalProbe};
+
+    let error = agents_hub_nshm::refusal_to_js_error(
+        Refused::from(Refusal::ProtocolError)
+            .with_prompt_dispatched(true)
+            .with_stage(CoreFailureStage::Stream)
+            .with_exit_code(17)
+            .with_protocol_code(-32000),
+    );
+    let message = error.message().to_owned();
+    let nsh_core::element::JsError::Fields(fields) = &error else {
+        panic!("diagnostic refusal must attach fields");
+    };
+    assert_eq!(
+        fields.field("code"),
+        Some(&serde_json::json!("PROTOCOL_ERROR"))
+    );
+    assert_eq!(
+        fields.field("promptDispatched"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(fields.field("stage"), Some(&serde_json::json!("stream")));
+    assert_eq!(fields.field("exitCode"), Some(&serde_json::json!(17)));
+    assert_eq!(
+        fields.field("protocolCode"),
+        Some(&serde_json::json!(-32000))
+    );
+
+    let wire = serde_json::json!({
+        "code": fields.field("code").cloned().unwrap_or(serde_json::Value::Null),
+        "message": fields.message.clone(),
+        "promptDispatched": fields.field("promptDispatched").cloned().unwrap_or(serde_json::Value::Null),
+        "stage": fields.field("stage").cloned().unwrap_or(serde_json::Value::Null),
+        "exitCode": fields.field("exitCode").cloned().unwrap_or(serde_json::Value::Null),
+        "protocolCode": fields.field("protocolCode").cloned().unwrap_or(serde_json::Value::Null),
+    });
+    let probe: RefusalDiagnosticProbe =
+        nsh_core::element::from_json(&wire).expect("diagnostic probe");
+    assert_eq!(
+        AgentsHub::refusal_stage(probe.clone()),
+        Some(FailureStage::Stream)
+    );
+    assert_eq!(AgentsHub::refusal_exit_code(probe.clone()), Some(17));
+    assert_eq!(AgentsHub::refusal_protocol_code(probe), Some(-32000));
+
+    let refusal_probe: RefusalProbe = nsh_core::element::from_json(&wire).expect("refusal probe");
+    let view = AgentsHub::parse_refusal(refusal_probe).expect("parsed refusal");
+    assert_eq!(view.code, RefusalCode::ProtocolError);
+    assert_eq!(view.message, message);
+    assert!(view.prompt_dispatched);
+    let view_json = to_json(&view);
+    assert_eq!(
+        view_json,
+        serde_json::json!({
+            "code": "PROTOCOL_ERROR",
+            "message": message,
+            "promptDispatched": true,
+        })
+    );
+    assert_eq!(view_json.as_object().map(serde_json::Map::len), Some(3));
+
+    let plain = agents_hub_nshm::refusal_to_js_error(Refusal::InvalidInput.into());
+    let nsh_core::element::JsError::Fields(fields) = &plain else {
+        panic!("plain refusal must attach fields");
+    };
+    assert_eq!(fields.field("stage"), None);
+    assert_eq!(fields.field("exitCode"), None);
+    assert_eq!(fields.field("protocolCode"), None);
+    let probe: RefusalDiagnosticProbe =
+        nsh_core::element::from_json(&serde_json::json!({"code": "INVALID_INPUT"}))
+            .expect("plain diagnostic probe");
+    assert_eq!(AgentsHub::refusal_stage(probe.clone()), None);
+    assert_eq!(AgentsHub::refusal_exit_code(probe.clone()), None);
+    assert_eq!(AgentsHub::refusal_protocol_code(probe), None);
+}
+
+#[test]
+fn refusal_diagnostic_helpers_reject_unknown_codes_and_malformed_fields() {
+    use agents_hub_nshm::RefusalDiagnosticProbe;
+
+    for wire in [
+        serde_json::json!({
+            "stage": "stream",
+            "exitCode": 17,
+            "protocolCode": -32000
+        }),
+        serde_json::json!({
+            "code": "NOT_A_CODE",
+            "stage": "stream",
+            "exitCode": 17,
+            "protocolCode": -32000
+        }),
+        serde_json::json!({
+            "code": "/private/bin/tool",
+            "stage": "stream",
+            "exitCode": 17,
+            "protocolCode": -32000
+        }),
+    ] {
+        let probe: RefusalDiagnosticProbe =
+            nsh_core::element::from_json(&wire).expect("diagnostic probe");
+        assert_eq!(AgentsHub::refusal_stage(probe.clone()), None);
+        assert_eq!(AgentsHub::refusal_exit_code(probe.clone()), None);
+        assert_eq!(AgentsHub::refusal_protocol_code(probe), None);
+    }
+
+    let malformed: RefusalDiagnosticProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": "PROTOCOL_ERROR",
+        "stage": "/private/bin/tool",
+        "exitCode": "sk-secret",
+        "protocolCode": 1.5
+    }))
+    .expect("malformed diagnostic probe");
+    assert_eq!(AgentsHub::refusal_stage(malformed.clone()), None);
+    assert_eq!(AgentsHub::refusal_exit_code(malformed.clone()), None);
+    assert_eq!(AgentsHub::refusal_protocol_code(malformed.clone()), None);
+
+    let out_of_range: RefusalDiagnosticProbe = nsh_core::element::from_json(&serde_json::json!({
+        "code": "PROTOCOL_ERROR",
+        "stage": 123,
+        "exitCode": 2147483648_i64,
+        "protocolCode": -1.5
+    }))
+    .expect("out-of-range diagnostic probe");
+    assert_eq!(AgentsHub::refusal_stage(out_of_range.clone()), None);
+    assert_eq!(AgentsHub::refusal_exit_code(out_of_range.clone()), None);
+    assert_eq!(AgentsHub::refusal_protocol_code(out_of_range), None);
+
+    let valid_code_malformed_fields: RefusalDiagnosticProbe =
+        nsh_core::element::from_json(&serde_json::json!({
+            "code": "PROTOCOL_ERROR",
+            "stage": "not_a_stage",
+            "exitCode": 17.5,
+            "protocolCode": "secret"
+        }))
+        .expect("mixed diagnostic probe");
+    assert_eq!(
+        AgentsHub::refusal_stage(valid_code_malformed_fields.clone()),
+        None
+    );
+    assert_eq!(
+        AgentsHub::refusal_exit_code(valid_code_malformed_fields.clone()),
+        None
+    );
+    assert_eq!(
+        AgentsHub::refusal_protocol_code(valid_code_malformed_fields),
+        None
+    );
+}
+
+#[test]
 fn actionable_refusal_codes_round_trip_with_prompt_dispatched() {
     use agents_hub::Refusal;
     use agents_hub_nshm::{RefusalCode, RefusalProbe, refusal_to_js_error};

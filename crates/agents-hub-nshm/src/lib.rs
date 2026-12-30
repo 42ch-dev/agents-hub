@@ -66,13 +66,14 @@ pub use views::{
     ApprovalRequestView, CapabilitySupport, CapabilitySupportView, CapabilityView, CatalogReason,
     CatalogSource, CatalogTier, Cleanup, ClientInfoView, ContentBlockView, ContractView,
     DestinationView, DiscoveryFailureReason, DiscoveryFailureView, DiscoveryOptionsView,
-    DiscoveryView, DriverId, EnvVarView, HostAuthStatus, LeaderExit, McpServerView,
+    DiscoveryView, DriverId, EnvVarView, FailureStage, HostAuthStatus, LeaderExit, McpServerView,
     ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
     ProfileBindingView, ProviderKind, ProviderView, PureReasoningSupportView, ReclaimClass,
-    ReclaimProofView, ReclaimReason, RecoveryClass, RefusalCode, RefusalProbe, RefusalTrustProbe,
-    RefusalView, RunOnceResultView, RuntimeView, SandboxPolicyView, SessionProfileView,
-    SpellingView, StopReason, StopView, StructuredShotSupportView, TreeExit, TrustFailureReason,
-    TurnOutcomeView, TurnRequestView, UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
+    ReclaimProofView, ReclaimReason, RecoveryClass, RefusalCode, RefusalDiagnosticProbe,
+    RefusalProbe, RefusalTrustProbe, RefusalView, RunOnceResultView, RuntimeView,
+    SandboxPolicyView, SessionProfileView, SpellingView, StopReason, StopView,
+    StructuredShotSupportView, TreeExit, TrustFailureReason, TurnOutcomeView, TurnRequestView,
+    UsageView, parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -240,6 +241,24 @@ impl AgentsHub {
     #[must_use]
     pub fn refusal_trust_reason(error: RefusalTrustProbe) -> Option<TrustFailureReason> {
         views::refusal_trust_reason(error)
+    }
+
+    /// Returns the sanitized failure stage attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_stage(error: RefusalDiagnosticProbe) -> Option<FailureStage> {
+        views::refusal_stage(error)
+    }
+
+    /// Returns the process exit code attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_exit_code(error: RefusalDiagnosticProbe) -> Option<i32> {
+        views::refusal_exit_code(error)
+    }
+
+    /// Returns the protocol error code attached to a refusal-shaped error.
+    #[must_use]
+    pub fn refusal_protocol_code(error: RefusalDiagnosticProbe) -> Option<i64> {
+        views::refusal_protocol_code(error)
     }
 
     /// Discovers verified runtime handles without exposing host details.

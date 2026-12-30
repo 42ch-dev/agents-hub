@@ -1157,7 +1157,7 @@ impl FrameSink for JsFrameSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::FRAME_OVERHEAD_BYTES;
+    use crate::events::{FRAME_OVERHEAD_BYTES, USAGE_FRAME_BYTES};
     use crate::views::{Cleanup as CleanupView, ReclaimClass, TreeExit as TreeExitView};
     use agents_hub::{
         AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
@@ -1266,6 +1266,30 @@ mod tests {
                 },
             ))
         }
+    }
+
+    #[test]
+    fn usage_frame_is_mapped_and_charged_against_turn_budget() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let mut sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
+        };
+        sink.push(TurnFrame::Usage {
+            usage: agents_hub::Usage::new(7, 9).into(),
+        })
+        .expect("usage frame within budget");
+        let frame = receiver.try_recv().expect("forwarded usage frame");
+        assert!(matches!(
+            frame,
+            FrameView::Usage { seq: 1, usage }
+                if usage.input_tokens == 7 && usage.output_tokens == 9
+        ));
+        assert_eq!(
+            sink.budget.lock().expect("budget").bytes,
+            USAGE_FRAME_BYTES + FRAME_OVERHEAD_BYTES
+        );
     }
 
     #[test]

@@ -7,13 +7,13 @@ use agents_hub::{
     ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalRequest, Capabilities,
     CapabilitySupportSet, CatalogReason as CoreCatalogReason, CatalogSource as CoreCatalogSource,
     CatalogTier as CoreCatalogTier, Cleanup as CoreCleanup, ClientInfo, ContentBlock,
-    DriverId as CoreDriverId, LeaderExit as CoreLeaderExit, McpServer, McpTransport, ModelCatalog,
-    ModelInfo, ProfileBindingAdaptation, ProviderInfo, ProviderKind as CoreProviderKind,
-    PureReasoningSupport, ReclaimClass as CoreReclaimClass, ReclaimProof,
-    ReclaimReason as CoreReclaimReason, RecoveryClass as CoreRecoveryClass, Refusal,
+    DriverId as CoreDriverId, FailureStage as CoreFailureStage, LeaderExit as CoreLeaderExit,
+    McpServer, McpTransport, ModelCatalog, ModelInfo, ProfileBindingAdaptation, ProviderInfo,
+    ProviderKind as CoreProviderKind, PureReasoningSupport, ReclaimClass as CoreReclaimClass,
+    ReclaimProof, ReclaimReason as CoreReclaimReason, RecoveryClass as CoreRecoveryClass, Refusal,
     SandboxPolicy as CoreSandboxPolicy, SessionProfile, StopReason as CoreStopReason,
     StructuredShotSupport, TreeExit as CoreTreeExit, TrustFailureReason as CoreTrustFailureReason,
-    TurnOutcome,
+    TurnOutcome, Usage,
 };
 use nsh_core::element::{
     CallbackRet, JsError, JsHost, JsIn, JsObject, JsOwned, JsValue, PropEnum, PropError, TsTypes,
@@ -1711,16 +1711,22 @@ impl From<TurnOutcome> for TurnOutcomeView {
             stop: StopView {
                 reason: outcome.stop.into(),
             },
-            usage: outcome.usage.map(|usage| UsageView {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                cache_read_tokens: usage.cache_read_tokens,
-                cache_write_tokens: usage.cache_write_tokens,
-                reasoning_tokens: usage.reasoning_tokens,
-                cost_usd: usage.cost_usd,
-                context_window_used: usage.context_window_used,
-                context_window_size: usage.context_window_size,
-            }),
+            usage: outcome.usage.map(UsageView::from),
+        }
+    }
+}
+
+impl From<Usage> for UsageView {
+    fn from(usage: Usage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            cost_usd: usage.cost_usd,
+            context_window_used: usage.context_window_used,
+            context_window_size: usage.context_window_size,
         }
     }
 }
@@ -2648,6 +2654,121 @@ impl From<CoreRecoveryClass> for RecoveryClass {
     }
 }
 
+/// Stable lifecycle stage where a refusal occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
+pub enum FailureStage {
+    /// Harness discovery.
+    #[prop(rename = "discovery")]
+    Discovery,
+    /// Executable trust verification.
+    #[prop(rename = "trust")]
+    Trust,
+    /// Process spawn.
+    #[prop(rename = "spawn")]
+    Spawn,
+    /// Runtime startup before the first protocol frame.
+    #[prop(rename = "startup")]
+    Startup,
+    /// Protocol initialize handshake.
+    #[prop(rename = "initialize")]
+    Initialize,
+    /// Session creation, load, or resume.
+    #[prop(rename = "session_new")]
+    SessionNew,
+    /// Host authentication check.
+    #[prop(rename = "auth_check")]
+    AuthCheck,
+    /// Prelude and attestation sealing.
+    #[prop(rename = "prelude_seal")]
+    PreludeSeal,
+    /// Prompt dispatch.
+    #[prop(rename = "prompt_dispatch")]
+    PromptDispatch,
+    /// Streaming turn frames.
+    #[prop(rename = "stream")]
+    Stream,
+    /// Approval routing.
+    #[prop(rename = "approval")]
+    Approval,
+    /// Cooperative cancellation.
+    #[prop(rename = "cancel")]
+    Cancel,
+    /// Process-tree reclaim.
+    #[prop(rename = "reclaim")]
+    Reclaim,
+    /// Model catalog query.
+    #[prop(rename = "catalog")]
+    Catalog,
+}
+
+impl From<CoreFailureStage> for FailureStage {
+    fn from(stage: CoreFailureStage) -> Self {
+        match stage {
+            CoreFailureStage::Discovery => Self::Discovery,
+            CoreFailureStage::Trust => Self::Trust,
+            CoreFailureStage::Spawn => Self::Spawn,
+            CoreFailureStage::Startup => Self::Startup,
+            CoreFailureStage::Initialize => Self::Initialize,
+            CoreFailureStage::SessionNew => Self::SessionNew,
+            CoreFailureStage::AuthCheck => Self::AuthCheck,
+            CoreFailureStage::PreludeSeal => Self::PreludeSeal,
+            CoreFailureStage::PromptDispatch => Self::PromptDispatch,
+            CoreFailureStage::Stream => Self::Stream,
+            CoreFailureStage::Approval => Self::Approval,
+            CoreFailureStage::Cancel => Self::Cancel,
+            CoreFailureStage::Reclaim => Self::Reclaim,
+            CoreFailureStage::Catalog => Self::Catalog,
+            _ => unreachable!("failure stage projection must be updated"),
+        }
+    }
+}
+
+impl FailureStage {
+    /// Returns the stable snake_case literal for this stage.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::Trust => "trust",
+            Self::Spawn => "spawn",
+            Self::Startup => "startup",
+            Self::Initialize => "initialize",
+            Self::SessionNew => "session_new",
+            Self::AuthCheck => "auth_check",
+            Self::PreludeSeal => "prelude_seal",
+            Self::PromptDispatch => "prompt_dispatch",
+            Self::Stream => "stream",
+            Self::Approval => "approval",
+            Self::Cancel => "cancel",
+            Self::Reclaim => "reclaim",
+            Self::Catalog => "catalog",
+        }
+    }
+
+    /// Parses one stable snake_case literal, rejecting unknown input.
+    #[must_use]
+    pub fn parse(literal: &str) -> Option<Self> {
+        Some(match literal {
+            "discovery" => Self::Discovery,
+            "trust" => Self::Trust,
+            "spawn" => Self::Spawn,
+            "startup" => Self::Startup,
+            "initialize" => Self::Initialize,
+            "session_new" => Self::SessionNew,
+            "auth_check" => Self::AuthCheck,
+            "prelude_seal" => Self::PreludeSeal,
+            "prompt_dispatch" => Self::PromptDispatch,
+            "stream" => Self::Stream,
+            "approval" => Self::Approval,
+            "cancel" => Self::Cancel,
+            "reclaim" => Self::Reclaim,
+            "catalog" => Self::Catalog,
+            _ => return None,
+        })
+    }
+}
+
 /// A stable refusal code with caller-facing detail.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 pub struct RefusalView {
@@ -2706,6 +2827,68 @@ impl JsValue for RefusalProbe {
         }
         let dispatched = host.new_bool(self.prompt_dispatched);
         host.set_field(object, "promptDispatched", dispatched)?;
+        Ok(owned)
+    }
+}
+
+/// A non-throwing probe of a thrown refusal's diagnostic context.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalDiagnosticProbe {
+    /// The stable refusal code, when the input is a refusal-shaped object.
+    pub code: Option<String>,
+    /// The sanitized failure stage literal, when present and recognized.
+    pub stage: Option<FailureStage>,
+    /// The process exit code, when present and well-formed.
+    pub exit_code: Option<i32>,
+    /// The protocol error code, when present and well-formed.
+    pub protocol_code: Option<i64>,
+}
+
+impl JsValue for RefusalDiagnosticProbe {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "unknown".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        fn string_field(value: JsIn<'_>, key: &str) -> Option<String> {
+            value.field(key).ok()?.get().as_string()
+        }
+        Ok(Self {
+            code: string_field(value, "code"),
+            stage: string_field(value, "stage")
+                .as_deref()
+                .and_then(FailureStage::parse),
+            exit_code: value
+                .field("exitCode")
+                .ok()
+                .and_then(|field| <i32 as JsValue>::from_js(field.get()).ok()),
+            protocol_code: value
+                .field("protocolCode")
+                .ok()
+                .and_then(|field| <i64 as JsValue>::from_js(field.get()).ok()),
+        })
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        if let Some(code) = &self.code {
+            host.set_field(object, "code", host.new_string(code)?)?;
+        }
+        if let Some(stage) = self.stage {
+            host.set_field(object, "stage", stage.to_js(host)?.into_raw())?;
+        }
+        if let Some(exit_code) = self.exit_code {
+            host.set_field(object, "exitCode", exit_code.to_js(host)?.into_raw())?;
+        }
+        if let Some(protocol_code) = self.protocol_code {
+            host.set_field(
+                object,
+                "protocolCode",
+                protocol_code.to_js(host)?.into_raw(),
+            )?;
+        }
         Ok(owned)
     }
 }
@@ -2791,6 +2974,31 @@ pub(crate) fn refusal_trust_reason(error: RefusalTrustProbe) -> Option<TrustFail
     }
 }
 
+fn refusal_diagnostic_code(error: &RefusalDiagnosticProbe) -> Option<Refusal> {
+    Refusal::parse(error.code.as_deref()?)
+}
+
+/// Returns the sanitized failure stage attached to a refusal-shaped error.
+#[must_use]
+pub(crate) fn refusal_stage(error: RefusalDiagnosticProbe) -> Option<FailureStage> {
+    refusal_diagnostic_code(&error)?;
+    error.stage
+}
+
+/// Returns the process exit code attached to a refusal-shaped error.
+#[must_use]
+pub(crate) fn refusal_exit_code(error: RefusalDiagnosticProbe) -> Option<i32> {
+    refusal_diagnostic_code(&error)?;
+    error.exit_code
+}
+
+/// Returns the protocol error code attached to a refusal-shaped error.
+#[must_use]
+pub(crate) fn refusal_protocol_code(error: RefusalDiagnosticProbe) -> Option<i64> {
+    refusal_diagnostic_code(&error)?;
+    error.protocol_code
+}
+
 /// Reads a refusal code, message and dispatch state from a thrown error.
 #[must_use]
 pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
@@ -2806,19 +3014,30 @@ pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
 /// Converts a kernel refusal into a JavaScript error with its stable code.
 #[must_use]
 pub fn refusal_to_js_error(refused: agents_hub::Refused) -> JsError {
+    let stage = refused.stage();
+    let exit_code = refused.exit_code();
+    let protocol_code = refused.protocol_code();
     let trust_reason = refused
         .source
         .as_deref()
         .and_then(|source| source.downcast_ref::<CoreTrustFailureReason>())
         .map(CoreTrustFailureReason::as_str);
-    let error = JsError::Error(refused.message)
+    let mut error = JsError::Error(refused.message)
         .with_code(refused.code.as_str())
         .with("promptDispatched", refused.prompt_dispatched);
-    if let Some(reason) = trust_reason {
-        error.with("trustReason", reason)
-    } else {
-        error
+    if let Some(stage) = stage {
+        error = error.with("stage", stage.as_str());
     }
+    if let Some(exit_code) = exit_code {
+        error = error.with("exitCode", exit_code);
+    }
+    if let Some(protocol_code) = protocol_code {
+        error = error.with("protocolCode", protocol_code);
+    }
+    if let Some(reason) = trust_reason {
+        error = error.with("trustReason", reason);
+    }
+    error
 }
 
 /// Builds the disposed-handle refusal error.
