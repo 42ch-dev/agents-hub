@@ -38,6 +38,7 @@ const FIXTURE_FILES = [
   'crates/agents-hub/README.md',
   'crates/agents-hub-nshm/Cargo.toml',
   'crates/agents-hub-nshm/README.md',
+  'crates/agents-hub-cli/README.md',
   'scripts/real-binary-matrix.json',
 ];
 
@@ -296,6 +297,7 @@ test('A5 fails on broken, forbidden, escaping or crate-relative links', (t) =>
       ['escaping link', 'README.md', '\n[outside](../../../outside.md)\n', /link escapes repository root/],
       ['relative crate README link', 'crates/agents-hub/README.md', '\n[quickstart](docs/quickstart-rust.md)\n', /relative Markdown link not allowed in crate README/],
       ['relative NSHM crate README link', 'crates/agents-hub-nshm/README.md', '\n[quickstart](docs/quickstart-nshm.md)\n', /relative Markdown link not allowed in crate README/],
+      ['relative CLI crate README link', 'crates/agents-hub-cli/README.md', '\n[quickstart](docs/cli.md)\n', /relative Markdown link not allowed in crate README/],
       ['broken link in example README', 'examples/mind-viewer-pure-reasoning/README.md', '\n[missing](missing.md)\n', /broken local link/],
       ['forbidden link in example README', 'examples/mind-viewer-pure-reasoning/README.md', '\n[internal](../../.agents/specs/thing.md)\n', /forbidden link target/],
     ],
@@ -358,6 +360,7 @@ test('A6 rejects the workspace version literal and v-prefixed form in public doc
     ['root README', 'README.md'],
     ['crate README', 'crates/agents-hub/README.md'],
     ['NSHM crate README', 'crates/agents-hub-nshm/README.md'],
+    ['CLI crate README', 'crates/agents-hub-cli/README.md'],
     ['Workbench README', 'apps/workbench/README.md'],
   ];
   const forms = [
